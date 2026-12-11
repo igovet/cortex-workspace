@@ -592,19 +592,28 @@ impl crate::Service {
         let finish_task = (call.op == "product.integrate")
             .then(|| call.params["taskId"].as_str().map(str::to_owned))
             .flatten();
+        let owner_update = call.params["method"] == "update";
         let mut reply = self.machine_helper(call, false).await;
         // A Finish that brought its moved target into the task branch continues at once:
         // the coordinator resolves a stopped merge, or fresh checks of a clean one run.
         if let (Some(task), Some(project), Ok(reply)) =
             (finish_task, project.as_deref(), reply.as_mut())
         {
-            if reply["ok"] == true && reply["result"]["updating"] == true {
+            // The owner's Update from the target that stopped at a conflict continues the same
+            // way: the runtime hands the stopped merge to the coordinator, never the owner.
+            let update_conflict =
+                owner_update && reply["ok"] == false && reply["code"] == "merge_conflict";
+            if update_conflict || (reply["ok"] == true && reply["result"]["updating"] == true) {
                 let runtime = self.state.lock().await.native.get(project).cloned();
                 let handed = match runtime {
                     Some(runtime) => runtime.continue_finish_update(project, &task).await,
                     None => Ok(None),
                 };
-                reply["result"]["handedBack"] = json!(matches!(handed, Ok(Some(_))));
+                if update_conflict {
+                    reply["handedToCoordinator"] = json!(matches!(handed, Ok(Some(_))));
+                } else {
+                    reply["result"]["handedBack"] = json!(matches!(handed, Ok(Some(_))));
+                }
                 self.notifier.touch(project);
                 self.project_changed(project);
             }

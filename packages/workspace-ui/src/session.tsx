@@ -20,9 +20,9 @@ import { ActionBar, Page, StatusLane, Whole, type StripItem } from "./layout";
 import { TaskActions, TaskWorkDetails, taskWhyId, titleBlock } from "./task-chrome";
 import { inConflict, mergeControls, repoOf, sentence, stale, taskCheckout } from "./review-model";
 import type { Route } from "./router";
-import { ANSWERED_TEXT, age, attemptsSpentOn, automaticFinishTarget, clock, humanStatus, ownerHold, replanStopping, reviewDeadEnd, sprintRoute, stopReason, type OwnerHold } from "./selectors";
+import { ANSWERED_TEXT, age, attemptsSpentOn, automaticFinishTarget, clock, finishHandoff, humanStatus, ownerHold, replanStopping, reviewDeadEnd, sprintRoute, stopReason, type OwnerHold } from "./selectors";
 import { inTask, plainReason } from "./status-text";
-import { dispatchFace, dispatchReason, attemptsByNode, closeBlocked, contextOf, coordinatorLine, duration, elapsedOf, isFinished, messageDelivery, reviewLine, workersOutcome, phases, resumeState, sessionModel, taskSettings, tokens, unconfirmedState, verificationFace, workerLabel, workerState, workingNow, actorWorking, actorLine, type SessionModel } from "./session-model";
+import { dispatchFace, dispatchReason, runtimeMergeNotice, attemptsByNode, closeBlocked, contextOf, coordinatorLine, duration, elapsedOf, isFinished, messageDelivery, reviewLine, workersOutcome, phases, resumeState, sessionModel, taskSettings, tokens, unconfirmedState, verificationFace, workerLabel, workerState, workingNow, actorWorking, actorLine, type SessionModel } from "./session-model";
 import { externalWaiters, stateChip } from "./session-model";
 import { ComposerStatus, stateWords, type ComposerStatusProps, type StatusTone } from "./composer-status";
 import { until } from "./external-wait-model";
@@ -103,6 +103,10 @@ function resultHeld(m: SessionModel, pending: boolean): string | null {
   if (m.mode === "live") return "Waiting for your message";
   return null;
 }
+
+/** A step the runtime took on the task's behalf (a merge handed to the coordinator), as one quiet line in the conversation. */
+export const RuntimeNotice = (props: { text: string; at: number | null }) =>
+  <div class="answered" data-runtime-notice><I n="merge" s={14} /><span>{props.text}</span><Show when={props.at !== null}><span class="faint">{clock(props.at!)}</span></Show></div>;
 
 export function ConversationReply(props: { text: string; at?: number | null; latest?: boolean; children?: JSX.Element }) {
   return <div class="conversation-reply" classList={{ "conversation-reply-latest": props.latest }}>
@@ -1358,7 +1362,7 @@ export function Conversation(props: {
   });
   const waiting = () => runtimeVisible() && factsReady() && stranded() && m().view.task.observedPhase !== "recovery"
     && !isAnswered(m().view.task)
-    && (m().view.task.status === "needs_you" || m().view.task.conflict !== "none");
+    && (m().view.task.status === "needs_you" || (m().view.task.conflict !== "none" && !finishHandoff(m().view.task)));
   // The runtime continues an interrupted turn by itself within its 20 s grace; only a wait that outlasts it is drawn.
   const waitingShown = createSteady(() => waiting() || undefined, { showAfter: 35000 });
   const currentResult = () => runtimeVisible() && factsReady() && !!m().view.task.result && !held() && !resultContinued() && !planning();
@@ -1547,8 +1551,9 @@ export function Conversation(props: {
             const text = () => (entry(id) as Extract<TimelineEntry, { kind: "said" }>).text;
             // The runtime's record of this message (same text), when the facts carry it: its files and delivery state.
             const sent = () => sentByText().get(text().trim());
-            return <><div class="mine"><ResultText breaks text={text()} /><AttachChips files={sent()?.attachments} open /></div>
-              <Show when={sent()} fallback={<MessageTools text={text()} end />}>{s => <div class="mine-meta"><I n="check" s={12} />{messageDelivery(s(), paused())}<CopySource text={text()} /></div>}</Show></>;
+            const notice = () => runtimeMergeNotice(text(), sent()?.id);
+            return <Show when={!notice()} fallback={<RuntimeNotice text={notice()!} at={sent()?.at ?? null} />}><div class="mine"><ResultText breaks text={text()} /><AttachChips files={sent()?.attachments} open /></div>
+              <Show when={sent()} fallback={<MessageTools text={text()} end />}>{s => <div class="mine-meta"><I n="check" s={12} />{messageDelivery(s(), paused())}<CopySource text={text()} /></div>}</Show></Show>;
           })()}</Match>
           <Match when={entry(id).kind === "fold"}>{(() => {
             const f = () => entry(id) as Extract<TimelineEntry, { kind: "fold" }>;
@@ -1564,10 +1569,11 @@ export function Conversation(props: {
           </Match>
           <Match when={entry(id).kind === "message"}>{(() => {
             const x = () => message((entry(id) as Extract<TimelineEntry, { kind: "message" }>).messageId);
-            return <>
+            const notice = () => runtimeMergeNotice(x().text, x().id);
+            return <Show when={!notice()} fallback={<RuntimeNotice text={notice()!} at={x().at} />}>
               <div class="mine"><ResultText breaks text={x().text} /><AttachChips files={x().attachments} open /></div>
               <div class="mine-meta"><I n="check" s={12} />{messageDelivery(x(), paused())}<Show when={x().at !== null}><span>{clock(x().at)}</span></Show><CopySource text={x().text} /></div>
-            </>;
+            </Show>;
           })()}</Match>
           <Match when={entry(id).kind === "decision"}>{(() => {
             const d = () => decision((entry(id) as Extract<TimelineEntry, { kind: "decision" }>).decisionId);
@@ -1942,7 +1948,8 @@ export function TaskPage(props: { id: string }) {
       </>;
     },
   };
-  const titleWhy: StripItem = { id: "title-why", tone: "info", icon: <I n="alert" s={14} class="st-warn" />, domId: taskWhyId(props.id), get text() { return titleBlock(m()) ?? ""; } };
+  // A conflict with the task's coordinator reads as Cortex at work, not as a warning for the owner.
+  const titleWhy: StripItem = { id: "title-why", tone: "info", get icon() { return finishHandoff(m().view.task) ? <I n="loader" s={14} class="spin st-run" /> : <I n="alert" s={14} class="st-warn" />; }, domId: taskWhyId(props.id), get text() { return titleBlock(m()) ?? ""; } };
   // The same brief owner wait during an interruption the runtime continues by itself: drawn only once it lasts.
   const heldShown = createSteady(() => m().mode === "live" && !m().view.ownerDecision && m().view.task.observedPhase === "recovery" && run()?.kind === "held", { showAfter: 35000 });
   const status = createMemo<StripItem[]>(() => [

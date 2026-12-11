@@ -1736,6 +1736,33 @@ available again when the new result is ready; the target is changed only by the
 squash. A handoff that comes back unresolved, or a request that could not be
 confirmed, keeps the usual merge controls.
 
+The owner's **Update from <target>** takes the same route when it stops at
+conflicts: the service marks the merge `merge.finishUpdate` with `origin: update`
+(no confirmation is armed), and the runtime hands it to the task's coordinator with
+the same guidance, then requests fresh review and verification once it is resolved.
+The owner never has to press **Hand to the app**.
+
+While the coordinator has such a merge (before the runtime's handoff lands, while it
+is active, or while its delivery is reconciled), every place that would assign the
+work to the owner says instead **Cortex is resolving N conflicts from updating with
+<target>. Nothing is needed from you.** with a small spinner: the task page strip, the
+Changes panel, the result card, Work details and the project's Git page. The task
+sits in Working rather than Needs you, the conflict files read **Resolving**, Request
+changes and the request-changes note of the message box are not offered, and the
+choice buttons of the conflict view are fenced. **Resolve it myself…** in the Changes
+panel shows the manual merge controls. The runtime's own prompts to the coordinator
+(the merge handoff and the fresh-check request) appear in the conversation as one
+runtime line, such as **Cortex handed the merge conflicts to the coordinator**, never
+as the owner's message.
+
+The conflict view follows its own width. Below about 900 px the file list sits above
+the code; Ours and Theirs stack once a side would be narrower than 280 px, Base is
+shown only with **Show base**, and each side keeps whole lines and scrolls sideways.
+File paths shorten in the middle and show in full on hover. A file the service could
+not preview (too large, binary, or a type or mode change) shows one notice instead
+of columns, for a large file **This file is too large to preview here. Cortex
+resolves it; or open it in your editor.**, with **Open in the editor**.
+
 **Delete worktree folder** is also available when the worktree's only local work is
 the uncommitted accepted result (same content witness, no ignored files, no Git
 operation in progress). The folder is removed only after the commit and the squash

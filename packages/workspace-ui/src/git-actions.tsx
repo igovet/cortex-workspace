@@ -374,7 +374,8 @@ export function PullDialog(props: { checkoutId: string; taskId?: string; onClose
 /**
  * Update from target: the target branch's new commits merged into the task's own branch, in its worktree. The target is not
  * changed and nothing is rewritten. The tree the owner reviewed changes, so the reviewed result stops being current and any
- * acceptance of it is withdrawn; a conflict stays in the task, with its own conflict view and Abort merge.
+ * acceptance of it is withdrawn; a conflict stays in the task and is handed to its coordinator, with the conflict view and
+ * Abort merge still behind "Resolve it myself…".
  */
 export function UpdateDialog(props: { taskId: string; onClose: () => void }) {
   const ws = useWs();
@@ -391,7 +392,8 @@ export function UpdateDialog(props: { taskId: string; onClose: () => void }) {
     if (!v?.task.result || why() || working) return;
     working = true; setFailure("");
     void ws.busy(ws.run({ type: "update_from_target", taskId: v.id, confirmed: true, digest: v.task.result.digest, now: ws.store.clock() }).then(r => {
-      if (r.ok) { props.onClose(); ws.go({ name: "task", machine: v.machine.id, task: v.id, tab: "changes" }); } else setFailure(r.message);
+      // A conflict is not the owner's to resolve: Cortex hands it to the task's coordinator, and the task says so.
+      if (r.ok || r.outcome === "merge_conflict") { props.onClose(); ws.go({ name: "task", machine: v.machine.id, task: v.id, tab: "changes" }); } else setFailure(r.message);
     }).finally(() => { working = false; }), e.currentTarget as HTMLElement);
   };
   return <Show when={view()}>{v => <>
@@ -400,7 +402,7 @@ export function UpdateDialog(props: { taskId: string; onClose: () => void }) {
       <ul class="conseq">
         <li><I n="merge" s={14} /><span>Merges {behind() ? n(behind()!, "new commit") : "the new commits"} of <span class="mono">{target()}</span> into <span class="mono">{v().task.checkout.branch}</span>, in the task's worktree. <span class="mono">{target()}</span> is not changed, and no commit is rewritten.</span></li>
         <li><I n="alert" s={14} /><span>Result v{v().task.result?.version} was reviewed on the tree before this, so it is no longer current afterwards{v().task.acceptance ? <>: your acceptance{acceptedVersionSuffix(v().task.acceptance) ? ` of result${acceptedVersionSuffix(v().task.acceptance)}` : ""} is withdrawn</> : ""}. Request changes for fresh checks before it can be merged.</span></li>
-        <li><I n="pencil" s={14} /><span>If both changed the same lines, the update stops at the conflict in this task: resolve it there, or abort it, which returns the worktree exactly to how it is now.</span></li>
+        <li><I n="pencil" s={14} /><span>If both changed the same lines, the task's coordinator resolves the conflict and asks you in the conversation only if a product decision is needed. Fresh review and verification run afterwards.</span></li>
       </ul>
       <Show when={checkout() && trackedChanges(checkout()!) > 0}><Strip tone="warn" icon={<I n="alert" s={14} class="st-warn" />} action={<button class="btn btn-line btn-sm" onClick={() => ws.open({ kind: "commit", checkoutId: checkout()!.id, taskId: v().id })}>Commit…</button>}>The task's worktree has uncommitted changes. Commit them first; a merge over them could not be aborted exactly, and nothing is stashed.</Strip></Show>
       <Show when={failure()}><div role="alert" class="cap st-warn">{failure()} <Show when={conflictAt()}>{to => <A class="lnk" to={to()} onClick={() => props.onClose()}>Open the conflict</A>}</Show></div></Show>

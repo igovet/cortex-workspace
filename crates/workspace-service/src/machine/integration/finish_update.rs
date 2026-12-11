@@ -408,14 +408,21 @@ pub(super) async fn bring_in(
     }))
 }
 
-/// What the coordinator is told when the runtime hands it a merge started by Finish.
-pub(crate) fn guidance(target: &str) -> String {
+/// What the coordinator is told when the runtime hands it a merge started by Finish, or
+/// by the owner's Update from the target (`from_update`).
+pub(crate) fn guidance(target: &str, from_update: bool) -> String {
+    let start = if from_update {
+        format!("The owner asked to update this task branch from {target}, and bringing {target} in stopped at conflicts.")
+    } else {
+        format!("The owner confirmed Finish while {target} had moved ahead, so Cortex started bringing {target} into this task branch.")
+    };
     format!(
-        "The owner confirmed Finish while {target} had moved ahead, so Cortex started bringing {target} into this task branch. Resolve every conflict so that both the task's accepted change and the new {target} work are kept. Resolve purely mechanical conflicts (formatting, imports, independent additions, moved or renamed code) yourself without asking. Only when both sides changed the same behaviour and choosing the correct logic is a product decision, ask the owner in the task conversation: name the affected files, say what the task side does and what the {target} side does, and give your recommendation; then resolve as answered. After the merge is resolved, Cortex requests fresh review and verification of the merged result before it can be finished."
+        "{start} Resolve every conflict so that both the task's accepted change and the new {target} work are kept. Resolve purely mechanical conflicts (formatting, imports, independent additions, moved or renamed code) yourself without asking. Only when both sides changed the same behaviour and choosing the correct logic is a product decision, ask the owner in the task conversation: name the affected files, say what the task side does and what the {target} side does, and give your recommendation; then resolve as answered. After the merge is resolved, Cortex requests fresh review and verification of the merged result before it can be finished."
     )
 }
 
-/// The next runtime request for a merge that Finish started, or `None` when nothing is
+/// The next runtime request for a merge that Finish (or the owner's Update from the
+/// target, marked `origin: "update"`) started, or `None` when nothing is
 /// owed: hand a stopped merge to the coordinator once, or request fresh review and
 /// verification of a finished one once. Each request has a fixed identity, so a repeat
 /// is answered from the recorded request instead of being sent again.
@@ -438,7 +445,8 @@ pub(crate) fn next_request(record: &Value, project: &str, execution: &str) -> Op
     {
         return Some(json!({
             "projectId":project,"executionId":execution,"action":"handoff_merge",
-            "requestId":format!("finish-update-{id}"),"conflictId":id,"text":guidance(target),
+            "requestId":format!("finish-update-{id}"),"conflictId":id,
+            "text":guidance(target, merge["finishUpdate"]["origin"] == "update"),
         }));
     }
     if merge["finished"] == true && merge["freshChecks"]["state"] == "not_requested" {

@@ -649,6 +649,99 @@ describe("task merge recovery on real-port data", () => {
   });
 });
 
+describe("a merge Cortex hands to the task's coordinator", () => {
+  const big = "Preview limit reached. Resolve this file with Git/editor, git add the file, then Finish merge.";
+  const side = (ref: string, lines: string[]) => ({ ref, start: 1, lines, hit: [] });
+  const file = (path: string, note = "") => ({ path, blocks: [{ id: path, title: path, choice: null, cortexNote: note,
+    base: side("base", note ? [note] : ["a"]), ours: side("ours", note ? [note] : ["const longLineFromOurSide = 1;"]), theirs: side("theirs", note ? [note] : ["b"]),
+    results: { ours: side("", note ? [note] : ["o"]), theirs: side("", note ? [note] : ["t"]), both: side("", note ? [note, note] : ["o", "t"]), cortex: side("", []) } }] });
+  const files = [file("packages/workspace-ui/package.json", big), file("packages/workspace-ui/src/components/DetailView.tsx"), file("docs/project/architecture.md"),
+    file("a.txt"), file("b.txt"), file("c.txt")];
+  /** The record the service keeps right after the owner's Update or Finish stopped at six conflicts, before and after the runtime handed it over. */
+  function handed(state: "pending" | "active" | "returned") {
+    const s = machine([wireTask({executionId:"e",phase:"result",runtimeState:"COMPLETED",executionState:"result"})]);
+    const handoff = { state: state === "active" ? "active" : "returned", requestId:"finish-update-mc_1",executionId:"e",sourceRevision:"s",targetRevision:"t",
+      manifest:{sourceRevision:"s",targetRevision:"t",paths:files.map(f => f.path),complete:true,truncated:false} };
+    const merge = {...stoppedMerge(), files, finishUpdate:{target:"dev"}, handoff: state === "pending" ? null : handoff};
+    const conflict = state === "active" ? "resolving" : "conflict";
+    const answer = s.answers["machine.call"]!;
+    s.answers["machine.call"] = message => {
+      const call = message as {op:string};
+      if (call.op === "product.read") return {ok:true,result:{tasks:{"task-1":{merge,conflict,status:"ready_to_merge"}},sprints:[],messages:[
+        {id:"workspace-merge-1",taskId:"task-1",workerId:null,text:"The owner requested help with a task merge. Only act on a merge handoff if this turn contains its bound manifest; do not replay a prior merge action.",mode:"send_now",delivery:"recorded",at:1,deliveredAt:null,failure:null}]}};
+      return answer(message);
+    };
+    return s;
+  }
+  const SAYS = "Cortex is resolving 6 conflicts from updating with dev. Nothing is needed from you.";
+
+  for (const state of ["pending", "active"] as const) it(`says plainly that Cortex resolves it and asks nothing of the owner (${state})`, async () => {
+    await open(handed(state), TASK + "/changes/conflict");
+    const card = $("[data-cortex-resolving]")!;
+    expect(card.textContent).toContain(SAYS);
+    expect(card.querySelector(".spin")).not.toBeNull();
+    for (const words of ["Task merge needs attention", "Stage any manual resolutions", "App handoff recorded", "Resolve the conflict first"])
+      expect(document.body.textContent, words).not.toContain(words);
+    for (const label of ["Hand to the app", "Abort merge", "Finish merge", "Stop resolution"]) expect(button(label), label).toBeUndefined();
+    // Every conflicting file reads as being resolved, not as left to the owner.
+    expect(all("[data-file-state]").map(b => b.textContent)).toEqual(files.map(() => "Resolving"));
+    // The manual tools stay one deliberate step away.
+    button("Resolve it myself…")!.click();
+    await settled();
+    expect($("[data-cortex-resolving]")).toBeNull();
+    expect(button(state === "pending" ? "Hand to the app" : "Stop resolution")).toBeTruthy();
+  });
+
+  it("keeps the owner's controls when the handoff came back unresolved", async () => {
+    await open(handed("returned"), TASK + "/changes/conflict");
+    expect($("[data-cortex-resolving]")).toBeNull();
+    expect(document.body.textContent).toContain("Task merge needs attention");
+  });
+
+  it("drops the request-changes note and the conflict warning from the conversation", async () => {
+    await open(handed("pending"), TASK);
+    expect(document.body.textContent).not.toContain("Sending requests changes and reopens this task");
+    expect(document.body.textContent).not.toContain("Resolve the conflict first");
+    // The runtime's merge prompt is one quiet line, never an owner bubble with its instruction text.
+    expect(document.body.textContent).not.toContain("Only act on a merge handoff");
+    expect(all("[data-runtime-notice] > span:first-of-type").map(n => n.textContent)).toEqual(["Cortex handed the merge conflicts to the coordinator"]);
+    expect(all(".mine").some(b => b.textContent?.includes("merge"))).toBe(false);
+  });
+
+  it("shows a file too large to preview as one notice, with no repeated columns", async () => {
+    await open(handed("pending"), TASK + "/changes/conflict");
+    const notice = all("[data-preview-limit]");
+    expect(notice).toHaveLength(1);
+    expect(notice[0].textContent).toContain("This file is too large to preview here. Cortex resolves it; or open it in your editor.");
+    expect(document.body.textContent).not.toContain("Preview limit reached");
+    expect($(".cf3")).toBeNull();
+    expect(all(".cf-col b").map(b => b.textContent)).not.toContain("Result");
+    expect(button("Show base")).toBeUndefined();
+  });
+
+  it("lays the sides out for a narrow panel: whole paths on hover, Base behind a toggle, code that scrolls", async () => {
+    await open(handed("pending"), TASK + "/changes/conflict");
+    const names = all(".flist .fitem .mid");
+    expect(names.map(n => n.getAttribute("title"))).toEqual(files.map(f => f.path));
+    // The file name is kept whole and only the folders shorten.
+    expect(names[1].querySelector(".mid-b")!.textContent).toBe("DetailView.tsx");
+    (all(".flist .fitem")[1] as HTMLButtonElement).click();
+    await settled();
+    expect($(".cf-panel")).not.toBeNull();
+    expect(all(".cf3 .cf-side").map(c => c.dataset.side)).toEqual(["ours", "theirs"]);
+    button("Show base")!.click();
+    await settled();
+    expect(all(".cf3 .cf-side").map(c => c.dataset.side)).toEqual(["base", "ours", "theirs"]);
+    expect(all(".cf3 .cf-side .cf-code").length).toBe(3);
+    // While Cortex has the merge, nothing here offers a choice.
+    expect(button("Accept ours")).toBeUndefined();
+    const css = readFileSync(fileURLToPath(import.meta.url).replace(/test\/[^/]*$/, "src/review-surfaces.css"), "utf8");
+    expect(css).toContain("@container conflict (max-width: 900px)");
+    expect(css).toMatch(/\.cf-panel \.cf-code \.cl > \.c \{ white-space: pre;/);
+    expect(css).toMatch(/\.cf-panel \.cf3 \{ grid-template-columns: repeat\(auto-fit, minmax\(min\(280px, 100%\), 1fr\)\); \}/);
+  });
+});
+
 describe("Git on real data", () => {
   it("commits unstaged files in one request and opens cached Git while the next snapshot is pending", async () => {
     const s = machine([]);

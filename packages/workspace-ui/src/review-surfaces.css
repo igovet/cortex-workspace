@@ -236,3 +236,38 @@
     scrollbar-gutter: auto;
   }
 }
+
+/* Merge conflict view. It sits in the main page and in the narrow right panel, so it follows its own width (`conflict`):
+   below 900px the file list moves above the code, and sides stack once a code column would be narrower than 280px.
+   Code never wraps letter by letter: each side keeps its lines whole and scrolls sideways. */
+.cf-panel { container: conflict / inline-size; }
+.cf-panel > .rcard { flex: none; margin: 8px; }
+.cf-panel > .rcard + .rcard { margin-top: 0; }
+.cf-panel .rcard-h { flex-wrap: wrap; align-items: flex-start; padding-block: 9px; line-height: 20px; }
+.cf-panel .rcard-h > .i { margin-top: 3px; flex: none; }
+.cf-cortex-t { flex: 1 1 0; min-width: 0; overflow-wrap: anywhere; }
+.cf-cortex .lnk { font-size: var(--t-cap); }
+.cf-panel .cf-body { min-height: 320px; }
+.mid { display: flex; min-width: 0; overflow: hidden; white-space: nowrap; }
+.mid-a { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--fg-3); }
+.mid-b { flex: 0 0 auto; }
+.fitem > .mid { flex: 1 1 auto; }
+.cf-panel .fhead { min-width: 0; }
+.cf-panel .fhead .cf-path { display: flex; flex: 1 1 auto; min-width: 0; }
+.cf-panel .fhead .cf-of { flex: none; }
+.cf-panel .fhead .r { flex: none; gap: 4px; }
+.cf-panel .cf3 { grid-template-columns: repeat(auto-fit, minmax(min(280px, 100%), 1fr)); }
+/* Base is the reference: shown on request, across the full width above Ours and Theirs. */
+.cf-panel .cf3[data-sides="3"] > [data-side="base"] { grid-column: 1 / -1; }
+.cf-panel .cf3 > .cf-side { min-width: 0; border-left: 1px solid var(--line); border-top: 1px solid var(--line); margin-top: -1px; }
+.cf-panel .cf-code { overflow-x: auto; }
+.cf-panel .cf-code .code { min-width: 100%; width: max-content; }
+.cf-panel .cf-code .cl { grid-template-columns: 36px 6px max-content; }
+.cf-panel .cf-code .cl > .c { white-space: pre; overflow-wrap: normal; padding-right: 12px; }
+.cf-note { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 12px; padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--r-card); background: var(--bg-raised); font-size: var(--t-sec); line-height: 20px; }
+.cf-note > span { flex: 1 1 220px; min-width: 0; }
+@container conflict (max-width: 900px) {
+  .cf-panel .cf-body { grid-template-columns: minmax(0, 1fr); grid-template-rows: fit-content(168px) minmax(0, 1fr); }
+  .cf-panel .flist { border-right: 0; border-bottom: 1px solid var(--line); }
+  .cf-panel .fhead { height: auto; min-height: 34px; flex-wrap: wrap; padding-block: 4px; }
+}

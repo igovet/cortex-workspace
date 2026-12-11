@@ -9,11 +9,23 @@ export function boardPhase(state: WorkspaceState, taskId: string) {
   const task = entity(state.tasks, taskId);
   return boardPhaseForTask(task, machineFor(state, task).connection);
 }
+/** A stopped merge that the runtime hands, or has handed, to the task's coordinator: one that Finish or the owner's Update
+ *  from the target started (`merge.finishUpdate`). Not one whose handoff came back, failed or whose Git state is unknown. */
+export function mergeWithCoordinator(task: Task): boolean {
+  const merge = task.merge;
+  if (!merge?.finishUpdate?.target || merge.finished || task.status === "done" || task.status === "closed_unverified") return false;
+  if ((task.conflict !== "conflict" && task.conflict !== "resolving") || merge.gitState === "unknown") return false;
+  const state = merge.handoff?.state ?? null;
+  // Not handed yet: the runtime hands a stopped merge to the task's run on its own.
+  if (state === null) return merge.gitState === "stopped" && !!task.executionId;
+  return state === "active" || state === "dispatch_unknown";
+}
 export function boardPhaseForTask(task: Task, connection: Machine["connection"]) {
   if (task.archive) return "archive";
   if (task.closedAs === "unconfirmed") return "closed_unverified";
   if (connection !== "connected" || task.process === "unknown") return "unknown";
   // While Cortex works on a conflict nothing waits for the owner, so the task sits in Working.
+  if (mergeWithCoordinator(task)) return "working";
   if (task.conflict === "conflict" || task.conflict === "failed") return "needs_you";
   return task.status;
 }

@@ -1,6 +1,6 @@
 import { sessionInState, acceptedVersionSuffix, automaticQueueOf, readableCheckReason, ACCESS_MODES, effortLabel, emptySession, engineLabel, isAnswered, isOpen, LANGUAGES, machineDefaults } from "@cortex/workspace-domain";
 import type { Check, Decision, EngineKey, Machine, Message, SessionOptions, TaskSession, TaskSettings, TimelineEntry, Worker, WorkerRoute, WorkerStatus } from "@cortex/workspace-domain";
-import { automaticAcceptanceHold, automaticStaleResultHold, staleResult, clock, interruptedTurn, ownerHold, currentModelId, plainChoice, readyLabel, readyStep, replanStopping, sameBranch, type TaskView, type WorkspaceIndex } from "./selectors";
+import { automaticAcceptanceHold, automaticStaleResultHold, finishHandoff, staleResult, clock, interruptedTurn, ownerHold, currentModelId, plainChoice, readyLabel, readyStep, replanStopping, sameBranch, type TaskView, type WorkspaceIndex } from "./selectors";
 import { inTask, plainReason, resourceWaitLabel, STATUS_SETTINGS_PAGE } from "./status-text";
 import { workspaceCopy } from "./copy";
 
@@ -69,6 +69,22 @@ export const isFinished = (w: Worker) => FINISHED.includes(w.status) || replaced
 export function workerCounts(workers: Worker[]) {
   const count = (status: WorkerStatus) => workers.filter(w => w.status === status).length;
   return { active: workers.filter(w => ACTIVE.includes(w.status) && !replacedUnconfirmed(w)).length, done: count("completed"), cancelled: count("cancelled"), failed: count("failed"), replaced: workers.filter(replacedUnconfirmed).length };
+}
+/** Prompts the runtime itself sends the coordinator for a task merge. They are recorded on the owner's message route, but
+ *  the owner never wrote them: they read as one runtime line, never as an owner bubble, and their instruction text is not shown. */
+const RUNTIME_MERGE_PROMPTS: [string, string][] = [
+  ["The owner requested help with a task merge.", "Cortex handed the merge conflicts to the coordinator"],
+  ["The owner handed you one stopped merge", "Cortex handed the merge conflicts to the coordinator"],
+  ["The owner confirmed Finish while ", "Cortex handed the merge conflicts to the coordinator"],
+  ["The owner asked to update this task branch from ", "Cortex handed the merge conflicts to the coordinator"],
+  ["Run a fresh independent review and runtime verification for the resolved task merge", "Cortex asked for fresh review and verification of the merged result"],
+];
+/** The runtime line for a merge prompt Cortex sent (request ids `workspace-merge-…`), or null for the owner's own message. */
+export function runtimeMergeNotice(text: string, id?: string | null): string | null {
+  const body = text.trim();
+  const known = RUNTIME_MERGE_PROMPTS.find(([start]) => body.startsWith(start));
+  if (known) return known[1];
+  return id?.startsWith("workspace-merge-") ? "Cortex sent the coordinator the next step of the merge" : null;
 }
 /**
  * Where an owner message to the coordinator is, from the runtime's facts: taken from the queue by the service, recorded
@@ -247,7 +263,7 @@ function chipOf(m: SessionModel): Chip {
     if (run?.kind === "evidence") return { icon: "hourglass", tone: "st-warn", text: run.text };
     return { icon: "pause", tone: "st-warn", text: interruptedTurn(task.issue) ? "Interrupted" : "Stopped", next: "Waiting for you" };
   }
-  if (task.conflict === "resolving") return { icon: "loader", tone: "st-run", spin: true, text: "Resolving" };
+  if (task.conflict === "resolving" || finishHandoff(task)) return { icon: "loader", tone: "st-run", spin: true, text: "Resolving" };
   if (task.conflict !== "none") return { icon: "alert", tone: "st-bad", text: "Conflict" };
   switch (task.status) {
     case "draft": return { icon: "circle", tone: "st-idle", text: "Not started" };

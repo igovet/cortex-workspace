@@ -2,7 +2,7 @@ import { taskBranch } from "./task-branch";
 import { externalWaiters, recordedCoordinatorRoute } from "./session-model";
 import { createEffect, createMemo, createSignal, on, Show, type JSX } from "solid-js";
 import { capabilityOf, effectiveProfile, taskRenamable, type Activity, type CommandReceipt, type Task, type Worker } from "@cortex/workspace-domain";
-import { asOf, automaticAcceptanceHold, clock, dayClock, engineLimits, humanStatus, nothingToCommit, ownerHold, sameBranch, windowTitle, sprintModeLabel, sprintTitle, type TaskView } from "./selectors";
+import { asOf, automaticAcceptanceHold, clock, dayClock, engineLimits, finishHandoff, humanStatus, nothingToCommit, ownerHold, sameBranch, windowTitle, sprintModeLabel, sprintTitle, type TaskView } from "./selectors";
 import { useWs } from "./ctx";
 import { taskActionsFor } from "./task-actions-model";
 import { TaskMenuButton } from "./task-menu-trigger";
@@ -216,6 +216,8 @@ export function TaskWorkDetails(props: { m: SessionModel; now: number; progress:
   const checkout = createMemo(() => taskCheckout(ws.store.state(), t()));
   const blocks = () => ws.store.state().tasks.filter(x => x.dependencies.includes(t().id)).length;
   const note = () => {
+    const handed = finishHandoff(t());
+    if (handed) return handed.text;
     if (ws.store.mode === "real" && t().conflict !== "none") {
       const a = mergeControls(t());
       return a.uncertain || (a.inspect && !a.finish) ? "Inspect the merge before making changes."

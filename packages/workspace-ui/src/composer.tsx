@@ -1,6 +1,6 @@
 import { LoadingBar } from "./skeleton";
 import { shortcutKey } from "./markdown-field";
-import { currentModelId, plainChoice, classifiedPlanningFailure, stoppedPlanningComposerText } from "./selectors";
+import { currentModelId, finishHandoff, plainChoice, classifiedPlanningFailure, stoppedPlanningComposerText } from "./selectors";
 import { createEffect, createMemo, createRenderEffect, createSignal, createUniqueId, For, on, onCleanup, onMount, Show, untrack, useContext, type Accessor, type JSX } from "solid-js";
 import { capabilityOf, effortLabel, FEATURES, machineDefaults, machineEffort, modelLabel, orderedEfforts, resolveEffort, type Attachment, type AttachmentInput, type Message, type SessionOptions, type Sprint, type TaskSettings, type WorkspaceCommand } from "@cortex/workspace-domain";
 import { attachmentBytes, attachmentFile, attachmentName, attachmentPreview, attachmentRef, exceedsTextLimit, keepBytes, PASTE_ATTACH_CHARS, pastedText, pastedTextFile, prepareTextSubmission, readAttachments, sizeLabel, textAttachmentNote, textAtSelection, wireAttachments } from "./attachments";
@@ -1136,7 +1136,7 @@ export function Composer(props: { status?: JSX.Element; registerChanges?: (actio
     : mode() === "stopping" ? (text().trim() ? undefined : "Write a message first") : planningPending() ?? (files.busy() ? "Attachments are still loading" : text().trim() ? undefined : "Write a message first");
   const planningEffect = () => (changingRequest() ? (classifiedPlanningFailure(planning()!) ? "Sending your amendment starts planning again." : "Sending your changes resumes planning.") : props.folded ? "To the planner, not an answer to the question."
     : planning()!.planning === "ready" ? "Sending asks for changes to the plan. Create tasks waits for the revised plan." : undefined);
-  const effect = () => changeDraft() ? `Sending requests changes to v${changeDraft()!.version} and reopens this task. Acceptance of this result is cleared.` : planning() ? planningEffect() : reworking() ? "Sending reopens this task for rework" : (mode() === "review" ? "Sending requests changes and reopens this task. Acceptance of this result is cleared."
+  const effect = () => changeDraft() ? `Sending requests changes to v${changeDraft()!.version} and reopens this task. Acceptance of this result is cleared.` : planning() ? planningEffect() : reworking() ? "Sending reopens this task for rework" : (mode() === "review" && !(props.model() && finishHandoff(m().view.task)) ? "Sending requests changes and reopens this task. Acceptance of this result is cleared."
     : props.folded ? "To the coordinator, not an answer to the question." : undefined);
   const placeholder = () => changeDraft() ? "Say what should change. Tag @files or use /skills." : mode() === "paused" && !planning() ? "Write what changed — the task continues" : mode() === "stopping" ? "Send instructions to continue after the stop" : planning() ? "Message the planner, tag @files, or use /commands and /skills" : delivery() === "queue" && mode() === "live" ? "Message the coordinator — it will be queued" : SUGGEST_HINT;
   // `/` runs what this screen already offers: the title band's Stop or Resume, the delivery choice, the task's areas and New task.

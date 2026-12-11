@@ -1,7 +1,7 @@
 import { acceptedVersionSuffix, checkAcceptanceBlocker } from "@cortex/workspace-domain";
 import { repoOf, taskCheckout, worktreeWork } from "@cortex/workspace-domain";
 import type { Check, ConflictFile, DiffHunk, DiffLine, FileDiff, FolderEntry, FolderOverview, MergeState, ProjectRepo, RepoCheckout, Task, TaskChanges, WorkspaceState } from "@cortex/workspace-domain";
-import { checkCounts, staleResult, type ProjectSummary, type TaskView, type WorkspaceIndex } from "./selectors";
+import { checkCounts, finishHandoff, staleResult, type ProjectSummary, type TaskView, type WorkspaceIndex } from "./selectors";
 
 /** Read models for review, merge, Code and Git. Every count on those screens comes from here; nothing here changes state. */
 export const reviewFor = (state: WorkspaceState, taskId: string): TaskChanges | null => state.reviews.find(r => r.taskId === taskId) ?? null;
@@ -22,11 +22,13 @@ export const acceptNeedsTick = (task: Task) => task.reviewActions?.acknowledgeOp
   ?? (!!task.result && needsOverride(task.result.checks) && !(task.result.kind === "answer" && task.result.acceptanceAvailable && task.result.checks.length === 0));
 
 export const stale = staleResult;
+/** Why a conflict holds this task: the owner's own, or one Cortex resolves without the owner. */
+export const conflictReason = (task: Task) => finishHandoff(task)?.text ?? "Resolve the conflict first";
 /** Why the owner cannot accept this version now, or null when they can. */
 export function acceptBlocked(task: Task): string | null {
   if (!task.result) return "Available once a result is published";
   if (stale(task)) return `This version no longer matches the worktree. Request a new result`;
-  if (task.conflict !== "none") return "Resolve the conflict first";
+  if (task.conflict !== "none") return conflictReason(task);
   if (task.acceptance) return `${task.acceptance.automatic ? "Automatically accepted" : "You accepted"}${acceptedVersionSuffix(task.acceptance)}`;
   if (task.status === "done" || task.status === "closed_unverified") return "This task is closed";
   if (task.reviewActions?.accept === false) return task.reviewActions.reason ?? "Refresh this result before accepting";
@@ -41,14 +43,14 @@ export function acceptBlocked(task: Task): string | null {
 /** A reason as one sentence: it gets its full stop only when it has none of its own, so a strip never ends in "..". */
 export const sentence = (text: string) => { const t = text.trim(); return !t || /[.!?…]$/.test(t) ? t : `${t}.`; };
 /** Whether a result offers Request changes. A closed task has nothing left to change, and one being integrated is past review. */
-export const changesOffered = (task: Task) => (task.status === "review" || task.status === "ready_to_merge") && !task.integration;
+export const changesOffered = (task: Task) => (task.status === "review" || task.status === "ready_to_merge") && !task.integration && !finishHandoff(task);
 /** Whether a result card offers Accept at all. A closed task, or one working again after Request changes, has nothing to accept. */
 export const acceptOffered = (task: Task) => task.status !== "done" && task.status !== "closed_unverified" && task.status !== "working" && task.status !== "stopping";
 export function mergeBlocked(task: Task): string | null {
   if (task.status === "closed_unverified") return "This task is closed without verification";
   if (task.status === "done") return task.work === "merged" ? "This task is already merged" : "This task is closed";
   if (stale(task)) return "This result is stale. Request a new result or close the task as is";
-  if (task.conflict !== "none") return "Resolve the conflict first";
+  if (task.conflict !== "none") return conflictReason(task);
   if (!task.acceptance) return task.result ? `Accept v${task.result.version} first. Accepting is your decision, merging is a Git action.` : "Available once this task has an accepted result";
   return task.status === "ready_to_merge" ? null : "Available in Ready to merge";
 }
@@ -66,12 +68,12 @@ export function finishBlocked(task: Task): string | null {
   if (task.integrationFacts?.alreadyInTarget) return `Already in ${task.integrationFacts.targetBranch}. Close the task instead.`;
   if (task.integrationFacts?.sameBranch) {
     if (!task.integrationFacts.commitAvailable) return task.integrationFacts.reason ?? noCommitReason(task);
-    if (task.conflict !== "none") return "Resolve the conflict first";
+    if (task.conflict !== "none") return conflictReason(task);
     return task.acceptance ? task.status === "ready_to_merge" ? null : "Available after review" : acceptBlocked(task);
   }
   if (task.acceptance) return mergeBlocked(task);
   if (task.status !== "ready_to_merge") return mergeBlocked(task);
-  if (task.conflict !== "none") return "Resolve the conflict first";
+  if (task.conflict !== "none") return conflictReason(task);
   return acceptBlocked(task);
 }
 

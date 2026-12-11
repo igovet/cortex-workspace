@@ -1762,6 +1762,19 @@ async fn an_update_conflict_is_the_tasks_own_and_abort_returns_the_reviewed_tree
     assert_eq!(saved["merge"]["into"], "task");
     assert_eq!(saved["merge"]["files"][0]["path"], "a.txt");
     assert!(saved["requiresFreshResult"]["resultId"].is_string());
+    // The owner never has to hand it over: the runtime's next request gives the stopped
+    // merge to the coordinator, with guidance that names the owner's update.
+    assert_eq!(saved["merge"]["finishUpdate"]["target"], "main");
+    assert_eq!(saved["merge"]["finishUpdate"]["origin"], "update");
+    assert!(saved["merge"]["finishUpdate"]["confirmation"].is_null());
+    assert!(refused.message.contains("coordinator"), "{}", refused.message);
+    let request = crate::machine::merge_control::finish_update_request(&saved, "p1", "e1")
+        .expect("an owner update conflict is handed to the coordinator");
+    assert_eq!(request["action"], "handoff_merge");
+    assert_eq!(request["conflictId"], saved["merge"]["conflictId"]);
+    let text = request["text"].as_str().unwrap();
+    assert!(text.starts_with("The owner asked to update this task branch from main"), "{text}");
+    assert!(text.contains("mechanical") && text.contains("recommendation"), "{text}");
     // The task's Abort merge puts back the reviewed tree, and with it a current result.
     let mut product = super::super::native::product(&env.state, "p1").unwrap();
     let lock = Lock::new(&env.state, "machine.lock").unwrap();

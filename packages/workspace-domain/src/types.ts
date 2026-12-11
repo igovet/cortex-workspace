@@ -163,8 +163,10 @@ export type MergeState = MergeSeed & {
     manifest: { sourceRevision: string; targetRevision: string; paths: string[]; complete: boolean; truncated: boolean };
   } | null;
   freshChecks?: { state: "not_requested" | "request_unknown" | "requested"; revision: string; requestId?: string } | null;
-  /** Set when the owner's Finish brought its moved target into the task branch: Cortex continues the update on its own. */
+  /** Set when the owner's Finish (or Update from the target) brought the target into the task branch: Cortex continues the update on its own. */
   finishUpdate?: { target: string; targetRevision?: string; at?: number;
+    /** `update`: the owner's Update from the target started it (no Finish confirmation); its conflict is handed to the coordinator all the same. */
+    origin?: "update";
     /** The owner's Finish confirmation: while armed, Cortex accepts the fresh result and merges by itself once its checks pass. */
     confirmation?: { ref: string; state: "armed" | "released" | "used"; cycle?: number; reason?: string; targetBranch?: string; deleteWorktree?: boolean } | null } | null;
   source: string; into: string; startedAt: number | null; handedAt: number | null; finishedAt: number | null;

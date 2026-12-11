@@ -244,6 +244,12 @@ async fn merge(
             git,
         )
         .await?;
+        let mut merge = merge;
+        // The owner's update continues on its own: the runtime hands the stopped merge to the
+        // task's coordinator through the same route as a Finish update, then requests fresh
+        // checks once it is resolved. The owner is asked only for a product decision.
+        merge["finishUpdate"] = json!({"target":target,"targetRevision":target_revision,
+            "at":now_ms(),"origin":"update"});
         let n = merge["files"].as_array().map_or(0, Vec::len);
         record["requiresFreshResult"] = fresh;
         record["conflict"] = json!("conflict");
@@ -253,7 +259,7 @@ async fn merge(
         save(state, project, task, &record)?;
         return Err(refuse(
             "merge_conflict",
-            format!("Updating {source} from {target} stopped at {n} conflicting file{} in the task's worktree. Nothing was stashed or reset, and {target} was not changed. Resolve the conflict, or abort the update.", if n == 1 { "" } else { "s" }),
+            format!("Updating {source} from {target} stopped at {n} conflicting file{} in the task's worktree. Nothing was stashed or reset, and {target} was not changed. Cortex hands the conflict to the task's coordinator, which resolves it and asks you in the conversation only if a product decision is needed.", if n == 1 { "" } else { "s" }),
         ));
     }
     if !merged {

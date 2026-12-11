@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { emptyWorkspace, type Task, type WorkspaceState } from "@cortex/workspace-domain";
-import { buildIndex, finishUpdateState } from "../src/selectors";
+import { buildIndex, finishHandoff, finishUpdateState } from "../src/selectors";
+import { finishBlocked } from "../src/review-model";
+import { runtimeMergeNotice } from "../src/session-model";
 import { stoppedMerge, withTask } from "./support";
 
 /** A Finish that brought its moved target into the task branch: the task says plainly what Cortex is doing. */
@@ -50,5 +52,30 @@ describe("Finish update from the target", () => {
     // A released confirmation leaves the owner to accept and finish.
     const released = { ...checking, status: "review" as const, merge: { ...checking.merge!, finishUpdate: { target: "dev", confirmation: { ref: "fc-1", state: "released" as const } } } };
     expect(finishUpdateState(state(released).tasks[0])).toBeNull();
+  });
+  it("says Cortex resolves a merge handed, or about to be handed, to the coordinator, and nothing is needed from the owner", () => {
+    const files = ["a.txt", "b.txt"].map(path => ({ path, blocks: [] }));
+    const stopped = (patch: Partial<NonNullable<Task["merge"]>>): Task => state({ status: "ready_to_merge", conflict: "conflict", executionId: "e",
+      merge: { ...stoppedMerge(), files, finishUpdate: { target: "dev", origin: "update" }, handoff: null, ...patch } }).tasks[0];
+    const says = "Cortex is resolving 2 conflicts from updating with dev. Nothing is needed from you.";
+    // Before the runtime's handoff lands, while it is with the coordinator, and while its delivery is reconciled.
+    for (const task of [stopped({}), { ...stopped({ handoff: { ...handoff, state: "active" } }), conflict: "resolving" as const }, stopped({ handoff: { ...handoff, state: "dispatch_unknown" } })]) {
+      expect(finishHandoff(task)?.text).toBe(says);
+      expect(finishBlocked(task)).toBe(says);
+      expect(view(state(task)).fact.text).toBe("Updating from dev…");
+    }
+    // Back from the coordinator unresolved, failed, or a merge nobody hands over: the conflict is the owner's.
+    expect(finishHandoff(stopped({ handoff: { ...handoff, state: "returned" } }))).toBeNull();
+    expect(finishHandoff({ ...stopped({}), conflict: "failed" })).toBeNull();
+    expect(finishHandoff(stopped({ finishUpdate: null }))).toBeNull();
+    expect(finishBlocked(stopped({ finishUpdate: null }))).toBe("Resolve the conflict first");
+  });
+  it("reads the runtime's own merge prompts as runtime lines, never as the owner's words", () => {
+    expect(runtimeMergeNotice("The owner requested help with a task merge. Only act on a merge handoff if this turn contains its bound manifest; do not replay a prior merge action.", "workspace-merge-1"))
+      .toBe("Cortex handed the merge conflicts to the coordinator");
+    expect(runtimeMergeNotice("Run a fresh independent review and runtime verification for the resolved task merge at Git commit abc.", "workspace-merge-2"))
+      .toBe("Cortex asked for fresh review and verification of the merged result");
+    expect(runtimeMergeNotice("anything", "workspace-merge-3")).toBe("Cortex sent the coordinator the next step of the merge");
+    expect(runtimeMergeNotice("Please keep the old API", "m-1")).toBeNull();
   });
 });

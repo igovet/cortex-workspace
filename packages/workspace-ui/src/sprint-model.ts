@@ -1,7 +1,7 @@
 import { dependencyReady, isOpen, openPlanningQuestion, queueDrivenMode, runBlockerOf, runOrder, type AttachmentInput, type PlanItem, type Sprint, type Task, type TaskSession } from "@cortex/workspace-domain";
 import type { Ask } from "./questions";
 import { checksLine } from "./review-model";
-import { humanStatus, orderOf, readyLabel, readyStep, type TaskView, type WorkspaceIndex } from "./selectors";
+import { finishHandoff, humanStatus, orderOf, readyLabel, readyStep, type TaskView, type WorkspaceIndex } from "./selectors";
 
 export const itemTitle = (item: PlanItem) => item.title ?? item.description;
 
@@ -45,6 +45,7 @@ function wordOf(view: TaskView, next: boolean, index: WorkspaceIndex): Word {
   if (view.ownerIntegration) return { text: humanStatus(view.ownerIntegration.reason), tone: "st-warn", icon: "merge", group: "needs" };
   if (view.waitFact) return { ...view.waitFact, icon: "hourglass", group: "blocked" };
   if (view.automaticFact) return { ...view.automaticFact, icon: view.automaticFact.icon ?? "hourglass", group: view.automaticFact.spin ? "working" : "blocked" };
+  if (finishHandoff(t)) return { text: "Resolving", tone: "st-run", icon: "loader", spin: true, group: "working" };
   if (t.conflict !== "none") return { text: "Conflict", tone: "st-bad", icon: "alert", group: "working" };
   if (view.unknown) return { text: view.fact.text, tone: "st-idle", icon: "help", group: "working" };
   switch (t.status) {

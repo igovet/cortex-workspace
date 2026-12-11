@@ -1,4 +1,4 @@
-import { acceptedVersionSuffix, automaticQueueOf, boardPhaseForTask, deliverableWaitText, dependencyReady, descriptionLabel, isAnswered, isOpen, orderReasonText, plainModel } from "@cortex/workspace-domain";
+import { acceptedVersionSuffix, automaticQueueOf, boardPhaseForTask, deliverableWaitText, dependencyReady, descriptionLabel, isAnswered, isOpen, mergeWithCoordinator, orderReasonText, plainModel } from "@cortex/workspace-domain";
 import type { Decision as TaskDecision, Check, CheckOutcome, EngineWeeklyUsage, HoldActor, LiveSprintGraph, Machine, OwnerHoldAction, Project, PlanningFailure, Sprint, SprintOrder, SprintOrderPending, SprintRunMode, Task, TaskStatus, Worker, WorkspaceState } from "@cortex/workspace-domain";
 import type { Scope } from "./router";
 import { share } from "./stable";
@@ -378,6 +378,20 @@ export function sprintOutputWait(sprint: Sprint | null, taskId: string, pending?
   return pending?.taskId === taskId && pending.rank === null ? deliverableWaitText(pending.reason) : null;
 }
 
+/** A stopped merge that the runtime hands, or has handed, to the task's coordinator: one that
+ *  Finish or the owner's Update from the target started (`merge.finishUpdate`). The coordinator
+ *  resolves it and asks the owner only for a product decision, so nothing is needed from the owner.
+ *  Null once the handoff came back unresolved, failed or is uncertain: then the conflict is the owner's. */
+export function finishHandoff(task: Task): { target: string; files: number; text: string } | null {
+  const merge = task.merge, target = merge?.finishUpdate?.target;
+  if (!merge || !target || !mergeWithCoordinator(task)) return null;
+  const files = Math.max(merge.files.length, merge.handoff?.manifest?.paths?.length ?? 0);
+  const what = files > 0 ? `${files} conflict${files === 1 ? "" : "s"}` : "the conflicts";
+  return { target, files, text: `Cortex is resolving ${what} from updating with ${target}. Nothing is needed from you.` };
+}
+/** A conflict that is the owner's to act on: not one the task's coordinator resolves. */
+export const ownerConflict = (task: Task) => task.conflict !== "none" && !mergeWithCoordinator(task);
+
 /** A Finish that brought its moved target into the task branch, while Cortex updates the task:
  *  the coordinator resolves the stopped merge (asking the owner in the conversation only for a
  *  product decision), then fresh review and verification run. Null once the fresh result is ready,
@@ -390,7 +404,7 @@ export function finishUpdateState(task: Task): { kind: "question" | "updating"; 
   const armed = merge.finishUpdate?.confirmation?.state === "armed";
   if (task.status === "needs_you") return { kind: "question", target, text: "Waiting for your answer in the conversation", merges: armed };
   const text = armed ? `Updating from ${target}… Cortex will merge when checks pass` : `Updating from ${target}…`;
-  const resolving = !merge.finished && task.conflict !== "none" && merge.handoff?.state === "active";
+  const resolving = finishHandoff(task) !== null;
   const checking = merge.finished && merge.freshChecks?.state === "requested" && task.status !== "ready_to_merge" &&
     (task.status !== "review" || (armed && task.reviewActions?.accept !== false && task.reviewActions?.acknowledgeOpenChecks !== true));
   return resolving || checking ? { kind: "updating", target, text, merges: armed } : null;
@@ -655,7 +669,7 @@ export function buildIndex(state: WorkspaceState, now: number, orders: ReadonlyM
     const machine = machines.get(project.machineId)!, offline = machine.connection !== "connected";
     const own = projectViews.get(project.id) ?? [], active = own.filter(v => v.column !== "archive");
     const counts = Object.fromEntries(COLUMNS.map(c => [c.id, active.filter(v => v.column === c.id).length])) as Record<ColumnId, number>;
-    const conflicts = active.filter(v => v.task.conflict !== "none").length;
+    const conflicts = active.filter(v => ownerConflict(v.task)).length;
     const needsOwner = active.filter(needsOwnerInSidebar).length;
     const counted = (name: string, count: number, icon: string, tone: string) => ({ text: `${name} ${count}`, tone, badge: { name, count, icon } });
     const signal = offline ? { text: "Offline", tone: "muted" }
@@ -750,7 +764,7 @@ export function decisionOf(view: TaskView): Decision {
   if (hold?.code === "task_effects_unsettled" && hold.nextActor === "owner")
     return { ...base, kind: "Decision", icon: "alert", tone: "st-warn", ask: humanStatus(hold.reason) };
   if (automaticAcceptanceHold(view)) return { ...base, kind: "Verification", icon: "alert", tone: "st-warn", ask: view.fact.text };
-  if (task.conflict !== "none") return { ...base, kind: "Conflict", icon: "alert", tone: "st-bad", ask: `Merge conflict with ${view.target}` };
+  if (ownerConflict(task)) return { ...base, kind: "Conflict", icon: "alert", tone: "st-bad", ask: `Merge conflict with ${view.target}` };
   if (isAnswered(task)) return { ...base, kind: "Answered", icon: "check-circle", tone: "st-warn", ask: ANSWERED_TEXT };
   // The domain keeps the waiting reason as text, so the row label follows it rather than a separate kind.
   if (/permission/i.test(issue)) return { ...base, kind: "Permission", icon: "shield", tone: "st-warn", ask: issue };
@@ -785,7 +799,7 @@ export function cardFact(view: TaskView): Fact {
   const notice = !!view.task.warnings?.length || (!!view.task.observedPhase && view.task.observedPhase !== "not_started");
   if (view.unknown || notice || view.automaticFact || view.ownerDecision || view.ownerIntegration) return view.fact;
   // A run that failed or was cancelled waits on the owner too, but its own outcome is the fact to read.
-  const waiting = view.column === "needs" && (view.task.status === "needs_you" || view.task.conflict !== "none");
+  const waiting = view.column === "needs" && (view.task.status === "needs_you" || ownerConflict(view.task));
   if (waiting || view.column === "review" || view.column === "merge") {
     const d = attentionOf(view);
     return { text: d.ask, tone: d.tone, icon: d.icon };
@@ -939,7 +953,7 @@ function sprintProgress(index: WorkspaceIndex, sprint: Sprint): SprintProgress {
     else if (view.liveDecision || (queue?.taskId === id && queue.needsOwner)) count.waiting++;
     else if (task.status === "draft") count.notStarted++;
     // Hybrid accepts a passing result itself. Owner integration and blocked reviews still need the owner.
-    else if (view.column === "work" || task.conflict === "resolving" ||
+    else if (view.column === "work" || task.conflict === "resolving" || mergeWithCoordinator(task) ||
       (sprint.runMode === "hybrid" && view.column === "review")) count.working++;
     else if (awaitsOwner(view)) count.waiting++;
     else count.unavailable++;
@@ -1004,7 +1018,7 @@ export function activeProject(summary: ProjectSummary): ProjectSummary | null {
     if (needsOwnerInSidebar(view)) return true;
     const hold = automaticQueueOf(view.sprint);
     if (hold?.taskId === view.id && hold.needsOwner) return true;
-    if (view.liveDecision || task.conflict !== "none" || automaticAcceptanceHold(view)) return true;
+    if (view.liveDecision || ownerConflict(task) || mergeWithCoordinator(task) || automaticAcceptanceHold(view)) return true;
     if (task.status === "failed" || task.status === "cancelled") return !!ownerHold(view);
     return task.status === "paused" || view.column === "work" || view.column === "review" || view.column === "merge";
   });

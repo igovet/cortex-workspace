@@ -1,4 +1,4 @@
-import { createMemo, createSignal, createUniqueId, For, Show } from "solid-js";
+import { createMemo, createSignal, createUniqueId, For, Show, type Signal } from "solid-js";
 import { acceptedVersionSuffix, capabilityOf, type BlockChoice, type CodeSide, type ConflictBlock, type ConflictFile, type MergeState, type Task } from "@cortex/workspace-domain";
 import { useWs } from "./ctx";
 import { Code, GitLetter } from "./diff";
@@ -10,7 +10,7 @@ import { AcceptBlocker, AcceptButton, OpenChecks, Outcomes, ResultScope, resultC
 import { ResultText } from "./result-text";
 import { acceptBlocked, behindTarget, conflictFacts, mergeControls, repoOf, cxOf, blockWord, fileName, fileResolved, finishBlocked, noCommitReason, RESOLVE_STEPS, taskCheckout, type Cx } from "./review-model";
 import type { Route } from "./router";
-import { clock, nothingToCommit, readyLabel, sameBranch } from "./selectors";
+import { clock, finishHandoff, nothingToCommit, readyLabel, sameBranch } from "./selectors";
 import { closeBlocked, duration, type SessionModel } from "./session-model";
 import { Capped } from "./windowed";
 
@@ -41,7 +41,36 @@ function Steps(props: { merge: MergeState; line?: boolean }) {
   return <For each={RESOLVE_STEPS(file())}>{(label, i) => <><Show when={props.line && i() > 0}><I n="chevron-right" s={12} class="faint" /></Show>{step(label, i())}</>}</For>;
 }
 
+/** The owner chose to resolve a merge the task's coordinator has: kept per task and merge for this workspace while the app
+ *  runs, so the summary in Changes and the conflict view agree. */
+const myself = new WeakMap<object, Signal<ReadonlySet<string>>>();
+const myselfKey = (task: Task) => `${task.id}:${task.merge?.conflictId ?? ""}`;
+function useHanded() {
+  const ws = useWs();
+  const [chosen, setChosen] = myself.get(ws) ?? (() => { const made = createSignal<ReadonlySet<string>>(new Set()); myself.set(ws, made); return made; })();
+  return {
+    /** The coordinator resolves this merge and the owner has not taken it over: nothing is asked of the owner. */
+    of: (task: Task) => chosen().has(myselfKey(task)) ? null : finishHandoff(task),
+    takeOver: (task: Task) => setChosen(s => new Set(s).add(myselfKey(task))),
+  };
+}
+
+/** A conflict with the task's coordinator: one calm line, and the manual tools only behind "Resolve it myself…". */
+function CortexResolving(props: { task: Task; text: string }) {
+  const handed = useHanded();
+  return <div class="rcard cf-cortex" data-cortex-resolving>
+    <div class="rcard-h" role="status"><I n="loader" s={14} class="spin st-run" /><span class="cf-cortex-t">{props.text}</span></div>
+    <div class="rcard-b">The task's coordinator brings both sides together and asks you in the conversation only if a product decision is needed. Fresh review and verification run afterwards.</div>
+    <ActionBar place="card" class="rv-card-f"><button type="button" class="lnk" data-resolve-myself onClick={() => handed.takeOver(props.task)}>Resolve it myself…</button></ActionBar>
+  </div>;
+}
+
 function RealMergeStatus(props: { task: Task; route: TaskRoute; summary?: boolean }) {
+  const handed = useHanded();
+  return <Show when={handed.of(props.task)} fallback={<ManualMergeStatus {...props} />}>{h => <CortexResolving task={props.task} text={h().text} />}</Show>;
+}
+
+function ManualMergeStatus(props: { task: Task; route: TaskRoute; summary?: boolean }) {
   const ws = useWs();
   const t = () => props.task;
   const m = () => t().merge;
@@ -59,9 +88,9 @@ function RealMergeStatus(props: { task: Task; route: TaskRoute; summary?: boolea
   const button = (type: Parameters<typeof run>[0], label: string, primary = false) =>
     <button class={`btn ${primary ? "btn-primary" : "btn-line"} btn-sm`} disabled={busy()} {...ws.needs(type)} onClick={() => void run(type)}>{label}</button>;
   return <Show when={m()}>{merge => <div class="rcard">
-    <div class="rcard-h" role="status">{merge().finished
+    <div class="rcard-h" role="status"><span class="cf-cortex-t">{merge().finished
       ? (t().resolvedBy === "cortex" ? "Merge resolved by the app" : "Merge finished")
-      : a().legacy ? "Saved merge from an earlier version" : a().uncertain ? "Merge outcome unconfirmed" : a().active ? "App handoff recorded" : "Task merge needs attention"}</div>
+      : a().legacy ? "Saved merge from an earlier version" : a().uncertain ? "Merge outcome unconfirmed" : a().active ? "App handoff recorded" : "Task merge needs attention"}</span></div>
     <div class="rcard-b">
       {merge().finished ? (merge().freshChecks?.state === "requested"
         ? "Fresh review and verification requested. Use the task result to see the recorded outcomes."
@@ -234,28 +263,50 @@ export function ReadyPanel(props: { m: SessionModel; route: TaskRoute }) {
 
 const Lines = (props: { path: string; side: Pick<CodeSide, "start" | "lines" | "hit"> }) => <div class="code ws-free"><For each={props.side.lines}>{(line, i) =>
   <div class={`cl${props.side.hit.includes(i()) ? " hit" : ""}`}><span class="n">{props.side.start + i()}</span><span class="m"></span><span class="c"><Code path={props.path} text={line} /></span></div>}</For></div>;
-const Column = (props: { title: string; side: CodeSide; path: string }) => <div><div class="cf-col"><b>{props.title}</b><span class="mono">{props.side.ref}</span></div><Lines path={props.path} side={props.side} /></div>;
+const Column = (props: { title: string; side: CodeSide; path: string }) => <div class="cf-side" data-side={props.title.toLowerCase()}><div class="cf-col"><b>{props.title}</b><span class="mono">{props.side.ref}</span></div><div class="cf-code"><Lines path={props.path} side={props.side} /></div></div>;
 
-function Block(props: { taskId: string; file: ConflictFile; block: ConflictBlock; cx: Cx; fenced?: boolean }) {
+/** A path shortened in the middle: the folders give way first, the file name stays, and the whole path shows on hover. */
+export function MidPath(props: { path: string; class?: string }) {
+  const parts = () => {
+    const p = props.path, name = p.slice(p.lastIndexOf("/") + 1), keep = name.length > 24 ? 16 : name.length;
+    return [p.slice(0, p.length - keep), p.slice(p.length - keep)] as const;
+  };
+  return <span class={`mid${props.class ? ` ${props.class}` : ""}`} title={props.path}><span class="mid-a">{parts()[0]}</span><span class="mid-b">{parts()[1]}</span></span>;
+}
+
+/** A real conflict the service could not preview (too large, binary, a type or mode change) carries its one note in place of
+ *  every side's lines. That note is shown once; the columns and result lines would only repeat it. */
+export const unpreviewable = (block: ConflictBlock) => !!block.cortexNote
+  && [block.base, block.ours, block.theirs].every(side => side.lines.length <= 1 && (side.lines[0] ?? block.cortexNote) === block.cortexNote);
+export function previewNotice(note: string, cortex: boolean) {
+  const what = note.startsWith("Preview limit") ? "This file is too large to preview here."
+    : note.startsWith("Binary conflict") ? "This is a binary file, so it cannot be previewed here."
+    : "This conflict changes the file's type, link or mode, so it cannot be previewed here.";
+  return `${what} ${cortex ? "Cortex resolves it; or open it in your editor." : "Resolve it in your editor and stage it with git add, then Finish merge."}`;
+}
+
+function Block(props: { taskId: string; file: ConflictFile; block: ConflictBlock; cx: Cx; fenced?: boolean; base: boolean; cortex: boolean; editor?: Route }) {
   const ws = useWs();
   const pick = (choice: Exclude<BlockChoice, "cortex">) => ws.run({ type: "resolve_block", taskId: props.taskId, path: props.file.path, blockId: props.block.id, choice });
   const choice = () => props.block.choice;
   const preview = () => props.block.results[choice() ?? "both"];
-  const label = () => choice() === "cortex" ? "Resolved automatically. You review it in Ready to merge" : props.cx === "running" ? "Current preview. It will be replaced" : choice() ? `Your choice: Accept ${choice()}. This is what will be committed` : "Preview of Accept both. Nothing is chosen yet";
+  const label = () => choice() === "cortex" ? "Resolved automatically. You review it in Ready to merge" : props.cx === "running" || props.cortex ? "Current preview. It will be replaced" : choice() ? `Your choice: Accept ${choice()}. This is what will be committed` : "Preview of Accept both. Nothing is chosen yet";
   // Real helpers use this note for conflicts that require Git/editor resolution.
   // Demo blocks retain a future Cortex resolution note before any choice is made.
   const manualNote = () => ws.store.mode === "real" ? props.block.cortexNote : "";
   const editable = () => !props.fenced && (props.cx === "none" || props.cx === "failed");
   const btn = (c: Exclude<BlockChoice, "cortex">, text: string) => <button class={`btn ${choice() === c ? "btn-primary" : "btn-line"} btn-sm`} aria-pressed={choice() === c} {...ws.needs("resolve_block")} onClick={() => pick(c)}>{text}</button>;
-  return <>
-    <div class="cf3"><Column title="Base" side={props.block.base} path={props.file.path} /><Column title="Ours" side={props.block.ours} path={props.file.path} /><Column title="Theirs" side={props.block.theirs} path={props.file.path} /></div>
-    <Show when={manualNote() && choice() !== "cortex"}><div class="cf-block"><I n="alert" s={14} class="st-warn" /><span>{props.block.cortexNote}</span></div></Show>
+  return <Show when={!(manualNote() && unpreviewable(props.block))} fallback={
+    <div class="cf-note" role="note" data-preview-limit><I n="file" s={14} class="faint" /><span>{previewNotice(props.block.cortexNote, props.cortex)}</span>
+      <Show when={props.editor}>{to => <A class="btn btn-line btn-sm" to={to()}>Open in the editor</A>}</Show></div>}>
+    <div class="cf3" data-sides={props.base ? 3 : 2}><Show when={props.base}><Column title="Base" side={props.block.base} path={props.file.path} /></Show><Column title="Ours" side={props.block.ours} path={props.file.path} /><Column title="Theirs" side={props.block.theirs} path={props.file.path} /></div>
+    <Show when={manualNote() && choice() !== "cortex" && !props.cortex}><div class="cf-block"><I n="alert" s={14} class="st-warn" /><span>{props.block.cortexNote}</span></div></Show>
     <Show when={editable() && choice() !== "cortex" && !manualNote()}><div class="cf-block"><I n="alert" s={14} class="st-bad" /><span>{props.block.title}</span><span class="r">{btn("ours", "Accept ours")}{btn("theirs", "Accept theirs")}{btn("both", "Accept both")}</span></div></Show>
     <Show when={ws.store.mode !== "real" && props.cx === "running"}><div class="cf-block"><I n="loader" s={14} class="spin st-run" /><span>This block is being resolved. Your choices are paused until it finishes.</span></div></Show>
     <Show when={choice() === "cortex"}><div class="cf-block ok"><I n="check-circle" s={14} class="st-ok" /><span>{props.block.cortexNote}</span></div></Show>
     <div class="cf-col"><b>Result</b><span>{label()}</span></div>
-    <div class="cf-result"><Lines path={props.file.path} side={preview()} /></div>
-  </>;
+    <div class="cf-result cf-code"><Lines path={props.file.path} side={preview()} /></div>
+  </Show>;
 }
 
 /** Conflict preview and recovery; the live service decides when Git writes are safe. */
@@ -273,9 +324,14 @@ export function ConflictPanel(props: { m: SessionModel; route: TaskRoute }) {
   const abort = () => ws.run({ type: "abort_merge", taskId: t().id, now: ws.store.clock() });
   const elapsed = useTimer(() => merge()?.handedAt ?? null);
   const ready: Route = { name: "task", machine: props.route.machine, task: props.route.task, tab: "changes" };
+  // The task's coordinator has this merge: the view reads, and choices wait for "Resolve it myself…".
+  const handed = useHanded();
+  const cortex = () => !!handed.of(t());
+  const [base, setBase] = createSignal(false);
+  const editorAt = (path: string): Route => ({ name: "task", machine: props.route.machine, task: props.route.task, tab: "code", file: path });
   const canFinish = () => ((facts()?.left ?? 1) === 0 || ws.store.mode === "real") && (cx() === "none" || cx() === "failed");
   const AbortBtn = () => <button class="btn btn-line btn-sm" {...ws.needs("abort_merge")} onClick={abort}>Abort merge</button>;
-  return <Show when={merge()} fallback={<div class="note-panel task-panel"><span class="w500">No merge in progress</span><A class="lnk" to={ready}>Back to Changes</A></div>}>{m => <section class="task-panel" aria-label="Merge conflict">
+  return <Show when={merge()} fallback={<div class="note-panel task-panel"><span class="w500">No merge in progress</span><A class="lnk" to={ready}>Back to Changes</A></div>}>{m => <section class="task-panel cf-panel" aria-label="Merge conflict">
     <Show when={ws.store.mode === "real"}><RealMergeStatus task={t()} route={props.route} /></Show>
     <Show when={ws.store.mode !== "real"}>
     <Show when={cx() === "none" || cx() === "running"}><Strip tone="fail" icon={<I n="alert" s={14} class="st-bad" />} action={<AbortBtn />}>Merging <span class="mono">{m().source}</span> into <span class="mono">{m().into}</span> stopped at {m().files.length} conflict{m().files.length === 1 ? "" : "s"}. Nothing was stashed or reset.</Strip></Show>
@@ -299,16 +355,16 @@ export function ConflictPanel(props: { m: SessionModel; route: TaskRoute }) {
         <div class="flist">
           <div class="wg">Conflicts<Count n={m().files.length} /></div>
           {/* Keyed by path: a block resolved in the background updates its file's row instead of replacing the focused button. */}
-          <Keyed each={m().files} by={f => f.path}>{f => <button class="fitem" aria-current={current()?.path === f().path ? "true" : undefined} onClick={() => { setPicked(f().path); setBlockAt(0); }}><GitLetter status="C" /><span class="trunc">{fileName(f().path)}</span>
-            <Show when={!fileResolved(f())} fallback={<span class="r st-ok">Resolved</span>}><span class={`r ${cx() === "running" ? "st-run" : "st-bad"}`}>{cx() === "running" ? "Resolving" : `${f().blocks.filter(b => !b.choice).length} left`}</span></Show></button>}</Keyed>
+          <Keyed each={m().files} by={f => f.path}>{f => <button class="fitem" aria-current={current()?.path === f().path ? "true" : undefined} onClick={() => { setPicked(f().path); setBlockAt(0); }}><GitLetter status="C" /><MidPath path={f().path} />
+            <Show when={!fileResolved(f())} fallback={<span class="r st-ok">Resolved</span>}><span class={`r ${cx() === "running" || cortex() ? "st-run" : "st-bad"}`} data-file-state>{cx() === "running" || cortex() ? "Resolving" : `${f().blocks.filter(b => !b.choice).length} left`}</span></Show></button>}</Keyed>
           <Show when={m().clean.length > 0}><div class="wg">Merged cleanly<Count n={m().clean.length} /></div>
-            <Capped each={m().clean} limit={100} noun="files">{f => <div class="fitem"><GitLetter status={f.status} /><span class="trunc">{f.path}</span></div>}</Capped></Show>
+            <Capped each={m().clean} limit={100} noun="files">{f => <div class="fitem"><GitLetter status={f.status} /><MidPath path={f.path} /></div>}</Capped></Show>
         </div>
         <div class="cf-main">
-          <Show when={current()}>{f => <div class="fhead"><I n="file" s={14} class="faint" /><code>{f().path}</code><span>Block {Math.min(blockAt(), f().blocks.length - 1) + 1} of {f().blocks.length}</span>
-            <span class="r"><button data-tooltip="" class="ib ws-ib" classList={{ "ws-hide": blockAt() === 0 }} aria-label="Previous conflict" onClick={() => setBlockAt(n => Math.max(0, n - 1))}><I n="arrow-up" s={14} /></button>
+          <Show when={current()}>{f => <div class="fhead"><I n="file" s={14} class="faint" /><code class="cf-path"><MidPath path={f().path} /></code><Show when={f().blocks.length > 1}><span class="cf-of">Block {Math.min(blockAt(), f().blocks.length - 1) + 1} of {f().blocks.length}</span></Show>
+            <span class="r"><Show when={!(ws.store.mode === "real" && block() && block()!.cortexNote && unpreviewable(block()!))}><button type="button" class="btn btn-line btn-sm" aria-pressed={base()} data-toggle-base onClick={() => setBase(on => !on)}>{base() ? "Hide base" : "Show base"}</button></Show><button data-tooltip="" class="ib ws-ib" classList={{ "ws-hide": blockAt() === 0 }} aria-label="Previous conflict" onClick={() => setBlockAt(n => Math.max(0, n - 1))}><I n="arrow-up" s={14} /></button>
               <button data-tooltip="" class="ib ws-ib" classList={{ "ws-hide": blockAt() >= f().blocks.length - 1 }} aria-label="Next conflict" onClick={() => setBlockAt(n => Math.min(f().blocks.length - 1, n + 1))}><I n="arrow-down" s={14} /></button></span></div>}</Show>
-          <div class="cf-scroll"><Show when={current() && block()}><Block taskId={t().id} file={current()!} block={block()!} cx={cx()} fenced={ws.store.mode === "real" && !mergeControls(t()).abort} /></Show></div>
+          <div class="cf-scroll"><Show when={current() && block()}><Block taskId={t().id} file={current()!} block={block()!} cx={cx()} fenced={ws.store.mode === "real" && (!mergeControls(t()).abort || cortex())} base={base()} cortex={cortex()} editor={editorAt(current()!.path)} /></Show></div>
           <Show when={ws.store.mode !== "real"}><ActionBar class="rv-foot" start={<span class="cap muted tnum">{facts()!.resolved} of {facts()!.files} files resolved.</span>} hint={cx() === "running" ? "Abort merge stays available during this." : cx() === "done" ? "Nothing merges on its own." : "Finish merge verifies the Git index; stage all manual resolutions first."}>
             <Show when={cx() === "done"} fallback={<button class="btn btn-primary" aria-disabled={canFinish() ? undefined : "true"} data-why={canFinish() ? undefined : "Resolve every block first"} {...ws.needs("finish_merge")} onClick={() => { if (canFinish()) ws.run({ type: "finish_merge", taskId: t().id, now: ws.store.clock() }); }}>Finish merge</button>}>
               <A class="btn btn-primary" to={ready}>Review in Ready to merge</A></Show></ActionBar></Show>

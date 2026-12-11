@@ -8,9 +8,9 @@ import { DIRTY, operationWord, pullResolving, STOPPED, stoppedPull, trackedChang
 import { useWs } from "./ctx";
 import { A, Count, I, Keyed, MenuItem, Modal, showAt, Pop, useWantOverview } from "./kit";
 import { ActionBar, revealCutIn, SectionHead, Toolbar } from "./layout";
-import { conflictFacts, dirName, fileName, fileResolved, inConflict, mergeControls, worktreeRows, worktreeState, type WorktreeRow } from "./review-model";
+import { conflictFacts, conflictReason, dirName, fileName, fileResolved, inConflict, mergeControls, worktreeRows, worktreeState, type WorktreeRow } from "./review-model";
 import type { Route } from "./router";
-import { sameBranch, type ProjectSummary } from "./selectors";
+import { finishHandoff, sameBranch, type ProjectSummary } from "./selectors";
 import { Windowed } from "./windowed";
 
 const COLS = "minmax(0,1.5fr) minmax(0,1fr) 100px 110px 28px";
@@ -39,7 +39,7 @@ function Status(props: { repo: ProjectRepo; c: RepoCheckout; codeAt: (path: stri
   const group = (stage: GitFile["stage"]) => c().files.filter(f => f.stage === stage && !(stage === "unstaged" && conflicted().has(f.path)));
   const staged = () => group("staged").length + (merge()?.files.filter(fileResolved).length ?? 0) + (merge()?.clean.length ?? 0);
   // Nothing staged means everything is committed, as in most Git tools: the button never sits dead beside a list of changes.
-  const blocked = () => merge() ? "Resolve the conflict first" : stopped() ? STOPPED : !c().files.length ? "There are no changes to commit" : !c().draft.trim() ? "Write a commit message first" : undefined;
+  const blocked = () => merge() ? conflictReason(task()!.task) : stopped() ? STOPPED : !c().files.length ? "There are no changes to commit" : !c().draft.trim() ? "Write a commit message first" : undefined;
   const stagesAll = () => !merge() && group("staged").length === 0 && c().files.length > 0;
   const remote = () => !!props.repo.remote.trim();
   const noUpstream = () => c().upstream !== undefined ? !c().upstream : !props.repo.remote;
@@ -299,7 +299,10 @@ export function GitView(props: { summary: ProjectSummary; repo: ProjectRepo | nu
       <button class="btn btn-line btn-sm" onClick={() => ws.store.retryRepository(projectId())}>Retry</button>
     </div>}</Show>
     <Show when={showCheckout()} fallback={<Show when={!error()}><div class="note-panel" role="status">Loading repository…</div></Show>}>
-    <Show when={stuck()}>{v => <div class="strip bad"><I n="alert" s={14} class="st-bad" /><span>Merging <span class="mono">{v().task.merge?.source}</span> into <span class="mono">{v().task.merge?.into}</span>: {conflictFacts(v().task.merge!).leftFiles} file{conflictFacts(v().task.merge!).leftFiles === 1 ? "" : "s"} with conflicts.</span>
+    {/* A merge with the task's coordinator: nothing is asked of the owner here, and the manual tools stay in the task's Changes. */}
+    <Show when={stuck() && finishHandoff(stuck()!.task)}>{h => <div class="strip info" role="status" data-cortex-resolving><I n="loader" s={14} class="spin st-run" /><span>{h().text}</span>
+      <span class="acts"><A class="btn btn-line btn-sm" to={{ name: "task", machine: stuck()!.machine.id, task: stuck()!.id, tab: "changes" }}>Open the task</A></span></div>}</Show>
+    <Show when={stuck() && !finishHandoff(stuck()!.task) ? stuck() : null}>{v => <div class="strip bad"><I n="alert" s={14} class="st-bad" /><span>Merging <span class="mono">{v().task.merge?.source}</span> into <span class="mono">{v().task.merge?.into}</span>: {conflictFacts(v().task.merge!).leftFiles} file{conflictFacts(v().task.merge!).leftFiles === 1 ? "" : "s"} with conflicts.</span>
       <span class="acts"><A class="btn btn-primary btn-sm" to={{ name: "task", machine: v().machine.id, task: v().id, tab: "changes", sub: "conflict" }}>{ws.store.mode === "real" ? "Open the conflict" : "Resolve"}</A><Show when={ws.store.mode !== "real" || mergeControls(v().task).handoff}><button class="btn btn-line btn-sm" {...ws.needs("resolve_with_cortex")} onClick={() => ws.open({ kind: "cortex", taskId: v().id })}>{ws.store.mode === "real" ? "Hand to the app…" : "Resolve automatically…"}</button></Show><Show when={ws.store.mode !== "real" || mergeControls(v().task).abort}><button class="btn btn-line btn-sm" {...ws.needs("abort_merge")} onClick={() => ws.run({ type: "abort_merge", taskId: v().id, now: ws.store.clock() })}>Abort merge</button></Show></span></div>}</Show>
     <PullResolutionNotice checkout={props.checkout!} machine={props.summary.machine.id} />
     <Show when={stopped()}>{op => <StoppedPull checkout={props.checkout!} op={op()} />}</Show>
