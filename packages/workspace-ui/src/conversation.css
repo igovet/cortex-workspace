@@ -379,6 +379,9 @@
 .qa-context li + li { margin-top: 4px; }
 .qa-context li > div { color: var(--fg-2); font-size: 13px; }
 
+/* Attached files sit on the field's left edge with the same gap below as in the chat composer. */
+.task-conversation [data-question-form] .dc-answer > .ws-atts { padding: 0 0 8px; gap: 6px; }
+
 .task-conversation [data-question-form] .dc-answer > .mc-field {
   background: var(--bg-raised);
   border-radius: 12px;
