@@ -318,8 +318,9 @@ pub(super) fn require_ordinary_integration(
             return refuse("assignment_worktree_target_busy");
         }
     }
-    // Only writers actually released by the sprint can authorize branch
-    // advancement or intervening-file provenance.
+    // Only writers actually released by the sprint can authorize
+    // intervening working-file provenance. A branch advance is checked per
+    // transferred path against the committed tip by the integration itself.
     Ok(released)
 }
 

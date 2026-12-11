@@ -2542,7 +2542,7 @@ fn integrate_ordinary(
         policy::require_ordinary_assignment_integration(db, task, root, &paths)?;
         require_not_denied(db, task, &paths)?;
         let head = ordinary::integration_head(target, &source.base_sha,
-            source.ordinary_target_ref.as_deref(), earlier.as_ref().is_some_and(|peers| !peers.is_empty()))?;
+            source.ordinary_target_ref.as_deref())?;
         let earlier = earlier.map(|peers| serde_json::to_string(&peers)).transpose()?;
         let mut before = ordinary::Baseline::new();
         let mut original = ordinary::Baseline::new();
@@ -2551,8 +2551,11 @@ fn integrate_ordinary(
             let current = ordinary::version(target, path)?;
             let expected = ordinary_original(db, task, target, source, baseline, path)?;
             if current != expected {
-                let intervening = if let Some((_, hash)) = current.as_ref() {
+                // A runtime-recorded write or a commit on the destination branch
+                // explains the change; the three-way merge below combines it.
+                let intervening = if let Some(version @ (_, hash)) = current.as_ref() {
                     ordinary_intervening_writer(db, task, &source.id, root, path, hash, earlier.as_deref())?
+                        || ordinary::committed_since(target, &source.base_sha, &head, path, version)?
                 } else {
                     false
                 };
@@ -2809,6 +2812,82 @@ fn integration_candidates(db: &Connection, task: &str) -> CoreResult<Vec<(String
     Ok(rows)
 }
 
+/// A completed copy whose transfer was refused before any effect waits while
+/// other workers of the task are still live, instead of stopping the task and
+/// cancelling them. The refusal is about this copy only; once the live workers
+/// finish, the next pass retries it and an unchanged refusal follows the
+/// ordinary failure route with nothing live left to lose.
+fn defer_behind_live_writers(
+    store: &Store,
+    task: &str,
+    owner: &ownership::OwnerEpoch,
+    assignment: &str,
+    error: &CoreError,
+) -> CoreResult<bool> {
+    let code = error.code();
+    if !matches!(error, CoreError::Refused(_))
+        || !(code.starts_with("assignment_worktree_") || code == "worktree_binding_invalid")
+        || code == "assignment_worktree_outcome_unknown"
+    {
+        return Ok(false);
+    }
+    store.write(|db| {
+        ownership::check_tx(db, task, owner)?;
+        let mut live = db.prepare(
+            "SELECT DISTINCT assignment_ref FROM capacity_reservations
+             WHERE task_id=?1 AND kind='worker' AND state!='released'
+               AND assignment_ref IS NOT NULL AND assignment_ref!=?2
+             ORDER BY assignment_ref",
+        )?;
+        let live = live
+            .query_map((task, assignment), |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        if live.is_empty() {
+            return Ok(false);
+        }
+        let Some(revision) = db
+            .query_row(
+                "SELECT revision FROM assignment_worktrees WHERE task_id=? AND assignment_ref=?
+                 AND state='bound' ORDER BY revision DESC LIMIT 1",
+                (task, assignment),
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+        else {
+            return Ok(false);
+        };
+        let evidence = json!({
+            "revision":revision,"assignment_ref":assignment,"reason":code,
+            "waiting_for":live,
+        });
+        let previous: Option<String> = db
+            .query_row(
+                "SELECT payload_json FROM runtime_events WHERE task_id=? AND actor='runtime'
+                 AND type='ASSIGNMENT_WORKTREE_INTEGRATION_DEFERRED'
+                 AND json_extract(payload_json,'$.assignment_ref')=?
+                 ORDER BY id DESC LIMIT 1",
+                (task, assignment),
+                |row| row.get(0),
+            )
+            .optional()?;
+        if previous
+            .as_deref()
+            .map(serde_json::from_str::<serde_json::Value>)
+            .transpose()?
+            .as_ref()
+            != Some(&evidence)
+        {
+            event_tx(
+                db,
+                task,
+                "ASSIGNMENT_WORKTREE_INTEGRATION_DEFERRED",
+                evidence,
+            )?;
+        }
+        Ok(true)
+    })
+}
+
 /// Avoid taking the repository lock when only owner decisions are pending.
 pub fn has_integration_candidates(db: &Connection, task: &str) -> CoreResult<bool> {
     if crate::lifecycle::domain::task_tx(db, task)?.0 == crate::TaskState::WaitingUser {
@@ -3014,6 +3093,16 @@ fn integrate_ready_inner(
             {
                 return Ok(());
             }
+            Err(error)
+                if !preparing
+                    && !unfinished
+                    && !required
+                    && defer_behind_live_writers(store, task, owner, &assignment, &error)? =>
+            {
+                // Nothing was applied. The copy stays bound and its dependents
+                // wait; live siblings keep working and the next pass retries.
+                deferred = Some(CoreError::Refused("assignment_worktree_target_busy"));
+            }
             Err(error) => {
                 if disposition::ask(store, task, owner, &assignment, error.code())? {
                     if preparing {
@@ -3038,6 +3127,7 @@ mod tests {
     use super::*;
     include!("assignments/android_recovery_tests.rs");
     include!("assignments/cleanup_tests.rs");
+    include!("assignments/live_sibling_tests.rs");
     include!("assignments/missing_tests.rs");
     include!("assignments/required_disposition_tests.rs");
     include!("assignments/reproducible_output_tests.rs");
@@ -4263,7 +4353,8 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        // An unreleased earlier member cannot authorize HEAD advancement.
+        // A commit to other files advances the branch tip during the overlap.
+        // It does not touch the transferred paths, so the copy still integrates.
         fs::write(
             root.join("unrelated-head"),
             "changed branch tip during overlap\n",
@@ -4271,14 +4362,8 @@ mod tests {
         .unwrap();
         git(root, &["add", "--", "unrelated-head"]);
         git(root, &["commit", "-qm", "Unwitnessed head advance"]);
-        assert_eq!(
-            integrate(&store, "fixture", &android_owner, "a1")
-                .unwrap_err()
-                .code(),
-            "assignment_worktree_conflict"
-        );
-        git(root, &["reset", "--hard", "HEAD^"]);
         integrate(&store, "fixture", &android_owner, "a1").unwrap();
+        assert!(root.join("unrelated-head").exists());
         assert!(!root.join(old).exists());
         assert_eq!(fs::read(root.join(new)).unwrap(), b"earlier service\n");
         assert!(settings.path().is_dir());

@@ -366,6 +366,24 @@ Cortex leaves the destination and the isolated checkout intact and records the
 conflict. After applying the patch, it checks the index entries, removed paths,
 and the bytes and Git executable flag of resulting files.
 
+The destination branch may advance while a copy works, for example when the
+owner or another task commits to it. The copy still transfers when the
+destination has the same branch checked out and its tip descends from the
+copy's base; the integration records that tip as `target_head`. A commit that
+changed other files is no conflict. When a commit changed a transferred file
+and the destination file is exactly that committed version, Cortex rebases
+the copy's edit onto it with a three-way merge of the retained original, the
+committed version and the copy's version. A clean merge applies; an overlapping
+edit is recorded as a text conflict (`ASSIGNMENT_WORKTREE_CONFLICT`) for the
+resolver described above. A switched branch, a tip that does not descend from
+the base, an uncommitted edit of unknown origin and a removal of a changed file
+remain refusals that leave both checkouts intact.
+
+A refusal concerns only that copy. While another worker of the task is live,
+the copy waits bound and records `ASSIGNMENT_WORKTREE_INTEGRATION_DEFERRED`
+(`reason`, `waiting_for`) instead of stopping the task; see
+[failures and cancellation](../failures-and-cancellation/index.md#recovery-cancels-only-live-assignments).
+
 The number of supported changes has no fixed cap in the ordinary route. Cortex
 prepares per-file diffs and applies them in one Git operation. The ordinary
 reader still limits each file whose bytes it reads for the patch to 4 MiB. Git

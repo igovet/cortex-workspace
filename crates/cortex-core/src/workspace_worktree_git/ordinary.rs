@@ -106,19 +106,17 @@ pub(in crate::workspace) fn require_target(
     Ok(())
 }
 
-/// A serialized sprint may have finished its preceding member and advanced
-/// HEAD. Its retained branch and baseline must still identify the same line.
+/// The destination branch can advance while a copy works: a serialized sprint
+/// member, the owner or another task commits to it. The copy still transfers
+/// onto the same branch when the tip descends from the copy's base. The caller
+/// checks every transferred path against its retained original, or against its
+/// version committed at this tip, so a commit to other files is no conflict.
 pub(in crate::workspace) fn integration_head(
     root: &Path,
     base: &str,
     reference: Option<&str>,
-    allow_advance: bool,
 ) -> CoreResult<String> {
-    let head = if allow_advance {
-        line(root, &["rev-parse", "--verify", "HEAD^{commit}"])?
-    } else {
-        base.to_owned()
-    };
+    let head = line(root, &["rev-parse", "--verify", "HEAD^{commit}"])?;
     require_target(root, &head, reference)?;
     if head != base
         && !run(git(root).args(["merge-base", "--is-ancestor", base, &head]))?
@@ -1015,6 +1013,24 @@ pub(in crate::workspace) fn original(
     };
     let bytes = checked(git(root).args(["cat-file", "blob", &format!("{head}:{path}")]))?;
     Ok(Some((mode, digest(&bytes))))
+}
+
+/// True when the destination file is exactly the version committed at `head`
+/// and a commit after `base` changed it: a recorded commit, not an unknown
+/// working edit, explains why it differs from the copy's original.
+pub(in crate::workspace) fn committed_since(
+    root: &Path,
+    base: &str,
+    head: &str,
+    path: &str,
+    current: &Fingerprint,
+) -> CoreResult<bool> {
+    if head == base {
+        return Ok(false);
+    }
+    let empty = Baseline::new();
+    let committed = original(root, head, &empty, path)?;
+    Ok(committed.as_ref() == Some(current) && original(root, base, &empty, path)? != committed)
 }
 
 pub(in crate::workspace) type MergeOutcome =
