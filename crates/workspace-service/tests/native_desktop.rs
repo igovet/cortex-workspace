@@ -9764,17 +9764,30 @@ async fn bound_worktree_journey(attachment_store: Option<&cortex_core::store::St
             })
             .unwrap();
         {
-            // An ignored local artifact does not invalidate a deliverable check,
-            // but the stronger cleanup proof must retain this second checkout.
-            if label == "second" {
-                std::fs::write(w.path.join("local.tmp"), "keep me").unwrap();
-            }
+            // An ignored local artifact neither invalidates a deliverable check nor blocks the
+            // folder removal; an untracked file that is not ignored must retain this second checkout.
+            std::fs::write(w.path.join("local.tmp"), "ignored build output").unwrap();
             let facts = call("product.read", json!({})).await;
             let action = &facts["result"]["tasks"][&draft]["reviewActions"];
             assert_eq!(action["accept"], true, "{action}");
             let accept = call("product.task",json!({"action":"accept","taskId":draft,"version":action["version"],"digest":action["digest"]})).await;
             assert_eq!(accept["ok"], true, "{accept}");
+            if label == "second" {
+                std::fs::write(w.path.join("note.txt"), "keep me").unwrap();
+            }
             // Acceptance commits the accepted result on the task branch itself.
+            let after = call("product.read", json!({})).await;
+            let delete = &after["result"]["tasks"][&draft]["integrationFacts"]["deleteWorktree"];
+            if label == "first" {
+                assert_eq!(delete["available"], true, "{delete}");
+                assert_eq!(delete["ignored"], json!(["local.tmp"]), "{delete}");
+            } else {
+                assert_eq!(delete["available"], false, "{delete}");
+                assert!(delete["detail"].as_str().is_some_and(|d| d.contains("note.txt")), "{delete}");
+            }
+            if label == "second" {
+                std::fs::remove_file(w.path.join("note.txt")).unwrap();
+            }
             assert!(git(&w.path, &["status", "--porcelain", "--", "work.txt"]).is_empty());
             assert_eq!(git(&w.path, &["show", "HEAD:work.txt"]), label);
             assert!(git(&root, &["diff", "--cached", "--name-only"]).is_empty());
@@ -9791,34 +9804,10 @@ async fn bound_worktree_journey(attachment_store: Option<&cortex_core::store::St
                 "method":"squash","targetBranch":target,"confirmed":true,"digest":action["digest"],"message":format!("Merge {label}")})).await;
             assert_eq!(git(&root, &["show", &format!("{target}:work.txt")]), label);
             assert!(!git(&root, &["rev-parse", &format!("refs/heads/{}", w.branch)]).is_empty());
-            if label == "first" {
-                assert_eq!(
-                    merge["result"]["worktreeCleanup"]["status"], "removed",
-                    "{merge}"
-                );
-                assert!(!w.path.exists());
-                let missing = call(
-                    "repo.file",
-                    json!({"checkoutId":w.id,"taskId":draft,"file":"work.txt"}),
-                )
-                .await;
-                assert_eq!(missing["code"], "worktree_closed", "{missing}");
-            } else {
-                assert_eq!(
-                    merge["result"]["worktreeCleanup"]["reason"], "worktree_dirty",
-                    "{merge}"
-                );
-                assert_eq!(
-                    std::fs::read_to_string(w.path.join("local.tmp")).unwrap(),
-                    "keep me"
-                );
-                let retained = call(
-                    "repo.file",
-                    json!({"checkoutId":w.id,"taskId":draft,"file":"work.txt"}),
-                )
-                .await;
-                assert_eq!(retained["result"]["text"], "second", "{retained}");
-            }
+            assert_eq!(merge["result"]["worktreeCleanup"]["status"], "removed", "{merge}");
+            assert!(!w.path.exists(), "ignored files go with the folder");
+            let missing = call("repo.file", json!({"checkoutId":w.id,"taskId":draft,"file":"work.txt"})).await;
+            assert_eq!(missing["code"], "worktree_closed", "{missing}");
         }
     }
     assert_eq!(

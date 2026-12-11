@@ -2256,6 +2256,9 @@ impl Runtime {
                 }
             }
             if let Some(tasks) = facts["product"]["tasks"].as_object_mut() {
+                for task in tasks.values_mut() {
+                    crate::machine::task_merge::cover_accepted(task);
+                }
                 for (draft, task) in tasks
                     .iter_mut()
                     .filter(|(_, task)| task["result"].is_object())

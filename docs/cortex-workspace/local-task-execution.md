@@ -1764,7 +1764,7 @@ of columns, for a large file **This file is too large to preview here. Cortex
 resolves it; or open it in your editor.**, with **Open in the editor**.
 
 **Delete worktree folder** is also available when the worktree's only local work is
-the uncommitted accepted result (same content witness, no ignored files, no Git
+the uncommitted accepted result (same content witness, no Git
 operation in progress). The folder is removed only after the commit and the squash
 succeed; a refused or failed squash deletes nothing. A task merged with its
 worktree folder deleted is closed for good: rework is refused with
@@ -1947,7 +1947,7 @@ with a reason when unsafe. The merge is recorded before cleanup; if the folder
 cannot be safely removed, it is retained without undoing the merge. Archive purge
 includes the clean Cortex-created worktree, recognizes an already removed folder,
 and never removes the main project. All three cleanup paths verify ownership and
-cleanliness, use Git without force and keep the branch. Removing a merged checkout can make its old verification evidence unavailable; the scheduler preserves Done and the recorded integration instead of reopening the task. Only [Return for rework](#return-for-rework) clears the current closure and integration disposition. The previous integration stays in history.
+cleanliness, use Git without force and keep the branch. After a confirmed Finish merge, gitignored files (build output, dependencies) do not block the folder: the fact lists up to eight ignored top-level paths with a count, and the dialog says "Also removes ignored local files". Tracked changes and untracked files still block, and the reason names them. Close and purge keep treating ignored files as local work. Removing a merged checkout can make its old verification evidence unavailable; the scheduler preserves Done and the recorded integration instead of reopening the task. Only [Return for rework](#return-for-rework) clears the current closure and integration disposition. The previous integration stays in history.
 
 Acceptance binds the runtime-evidence event version, not the execution display version: late transcript/progress writes cannot stale an unchanged result. New runtime evidence and changed source still invalidate old decisions. The UI uses current service review actions and source-drift warnings rather than inferring availability from check counts. An unsuccessful or unconfirmed Accept keeps its reason and **Refresh result** action beside the result after the transient toast closes. Refresh result asks the task's project for current review and acceptance state without reloading unrelated projects. While facts are pending or an older reply is discarded, the sidebar keeps its last confirmed archive and sprint information. Refreshing does not accept the result. A paused queue identifies the blocking task and its review reason; review it, then use Continue queue.
 

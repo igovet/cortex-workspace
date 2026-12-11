@@ -141,10 +141,14 @@ function Merge(props: { d: Of<"merge">; onClose: () => void }) {
   const [message, setMessage] = createSignal(initialMessage);
   const [drop, setDrop] = createSignal<boolean>();
   const cleanup = () => t().integrationFacts?.deleteWorktree;
+  const ignoredHint = (f: { ignored?: string[]; ignoredCount?: number } | undefined) => {
+    const n = f?.ignoredCount ?? f?.ignored?.length ?? 0;
+    return f?.ignored?.length ? ` Also removes ignored local files: ${f.ignored.join(", ")}${n > f.ignored.length ? ", …" : ""} (${n}).` : "";
+  };
   // Uncommitted files that are exactly the accepted result do not block deletion: the confirmation commits
   // them first, and the folder is removed only after that commit and the squash succeed.
   const cleanupOff = () => ws.demo ? undefined : cleanup()?.available === true && !!checkout() ? undefined
-    : cleanup()?.reason === "worktree_dirty" ? "The worktree has uncommitted or untracked files."
+    : cleanup()?.reason === "worktree_dirty" ? cleanup()?.detail ?? "The worktree has uncommitted or untracked files."
     : cleanup()?.reason === "active_execution" ? "Wait for the task and its workers to stop."
     : cleanup()?.reason ? `Safe removal could not be confirmed (${cleanup()!.reason}).` : "Waiting for confirmation that the worktree can be removed safely.";
   const removeFolder = () => !cleanupOff() && (drop() ?? cleanup()?.default ?? true);
@@ -335,7 +339,7 @@ function Merge(props: { d: Of<"merge">; onClose: () => void }) {
       </div>}>
         <div class="ws-fields">
           <label class="fld"><span class="lab">Commit message</span><textarea class="inp" rows="3" ref={el => autoGrow(el, message)} value={message()} onInput={e => { edited.add("message"); setMessage(e.currentTarget.value); }} /></label>
-          <Show when={isWorktree() && !same()}><label class="ck"><input type="checkbox" checked={removeFolder()} disabled={!!cleanupOff()} aria-labelledby={`${cleanupReasonId}-label`} aria-describedby={cleanupReasonId} onChange={e => setDrop(e.currentTarget.checked)} /><span><span id={`${cleanupReasonId}-label`}>{ws.t("deleteWorktreeFolder")}</span><span id={cleanupReasonId} class="hint ws-block">{cleanupOff() ?? (cleanup()?.afterCommit ? "Removed after the accepted result is committed and merged. Its branch is kept." : "Removes the clean folder and keeps its branch.")}</span></span></label></Show>
+          <Show when={isWorktree() && !same()}><label class="ck"><input type="checkbox" checked={removeFolder()} disabled={!!cleanupOff()} aria-labelledby={`${cleanupReasonId}-label`} aria-describedby={cleanupReasonId} onChange={e => setDrop(e.currentTarget.checked)} /><span><span id={`${cleanupReasonId}-label`}>{ws.t("deleteWorktreeFolder")}</span><span id={cleanupReasonId} class="hint ws-block">{cleanupOff() ?? `${cleanup()?.afterCommit ? "Removed after the accepted result is committed and merged. Its branch is kept." : "Removes the clean folder and keeps its branch."}${ignoredHint(cleanup())}`}</span></span></label></Show>
         </div>
       </Show>
       </Show>

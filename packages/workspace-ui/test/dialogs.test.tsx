@@ -172,6 +172,22 @@ it("offers deleting the worktree folder when its only local work is the accepted
   expect(h.script.commands.at(-1)?.payload).toMatchObject({ type: "integrate", deleteWorktree: true });
 });
 
+it("lists the ignored local files that deleting the worktree folder also removes", () => {
+  const h = mount(true, "", [], undefined, false, { available: true, default: true, ignored: ["node_modules", "dist", ".next"], ignoredCount: 10 });
+  h.open({ kind: "merge", taskId: "t", how: "squash" });
+  const input = active()!.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+  expect(input.disabled).toBe(false);
+  expect(document.getElementById(input.getAttribute("aria-describedby")!)?.textContent).toContain("Also removes ignored local files: node_modules, dist, .next, … (10)");
+});
+
+it("names the files that block deleting the worktree folder", () => {
+  const h = mount(true, "", [], undefined, false, { available: false, default: true, reason: "worktree_dirty", detail: "Has 3 untracked files: a, b, c" });
+  h.open({ kind: "merge", taskId: "t", how: "squash" });
+  const input = active()!.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+  expect(input.disabled).toBe(true);
+  expect(document.getElementById(input.getAttribute("aria-describedby")!)?.textContent).toBe("Has 3 untracked files: a, b, c");
+});
+
 it("compares with a moved target and confirms in one click, then says Cortex is updating the task", async () => {
   const h = mount(true, "", [], undefined, false, { available: true, default: true, afterCommit: true });
   const updated = structuredClone(h.state);

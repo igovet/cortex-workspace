@@ -299,6 +299,20 @@ pub(super) fn fresh_needed(
     Ok(actual.is_none_or(|current| current <= revision))
 }
 
+/// A result accepted after the merge finished already passed `fresh_needed` (acceptance is cleared
+/// when the merge finishes, and accepting needs a later plan), so its checks cover the merge:
+/// the fresh-checks request is no longer pending. Returns whether the record changed.
+pub(crate) fn cover_accepted(record: &mut Value) -> bool {
+    if record["merge"]["finished"] != true
+        || record["merge"]["freshChecks"]["state"] != "not_requested"
+        || !record["acceptance"].is_object()
+    {
+        return false;
+    }
+    record["merge"]["freshChecks"]["state"] = json!("covered");
+    true
+}
+
 pub(super) fn finished(record: &mut Value, revision: String, by: &str, after: Value) {
     record["changesBaseRevision"] = record["merge"]["targetRevision"].clone();
     record["conflict"] = json!("none");
@@ -466,4 +480,24 @@ pub async fn run(
     intent.finish(state, &reply).map_err(|_| unknown())?;
     drop(claim);
     super::task_resolution::replay(reply)
+}
+
+#[cfg(test)]
+mod cover_tests {
+    use super::*;
+
+    #[test]
+    fn a_result_accepted_after_the_merge_covers_its_fresh_checks() {
+        let finished = json!({"merge":{"finished":true,"freshChecks":{"state":"not_requested"}}});
+        let mut before = finished.clone();
+        assert!(!cover_accepted(&mut before), "nothing accepted yet");
+        assert_eq!(before["merge"]["freshChecks"]["state"], "not_requested");
+        let mut accepted = finished;
+        accepted["acceptance"] = json!({"version":"3"});
+        assert!(cover_accepted(&mut accepted));
+        assert_eq!(accepted["merge"]["freshChecks"]["state"], "covered");
+        assert!(!cover_accepted(&mut accepted), "covered once");
+        let mut open = json!({"acceptance":{"version":"3"},"merge":{"finished":false,"freshChecks":{"state":"not_requested"}}});
+        assert!(!cover_accepted(&mut open), "an unfinished merge is not covered");
+    }
 }

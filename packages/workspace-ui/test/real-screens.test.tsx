@@ -647,6 +647,20 @@ describe("task merge recovery on real-port data", () => {
     expect(button("Request fresh checks")).toBeUndefined();
     expect(prompts(s)).toEqual([]);
   });
+
+  it("shows no merge card once a later accepted result covers the merge's fresh checks", async () => {
+    const s = machine([wireTask({executionId:"e",phase:"result",runtimeState:"COMPLETED",executionState:"result"})]);
+    const merge = {...stoppedMerge(), finished:true, gitState:"completed", freshChecks:{state:"covered",revision:"resolved"}};
+    const answer = s.answers["machine.call"]!;
+    s.answers["machine.call"] = message => {
+      const call = message as {op:string};
+      if (call.op === "product.read") return {ok:true,result:{tasks:{"task-1":{merge,conflict:"none",resolvedBy:"cortex"}},sprints:[]}};
+      return answer(message);
+    };
+    await open(s, TASK + "/changes/diff");
+    expect(document.body.textContent).not.toContain("Merge resolved by the app");
+    expect(button("Request fresh checks")).toBeUndefined();
+  });
 });
 
 describe("a merge Cortex hands to the task's coordinator", () => {

@@ -87,7 +87,7 @@ function ManualMergeStatus(props: { task: Task; route: TaskRoute; summary?: bool
   };
   const button = (type: Parameters<typeof run>[0], label: string, primary = false) =>
     <button class={`btn ${primary ? "btn-primary" : "btn-line"} btn-sm`} disabled={busy()} {...ws.needs(type)} onClick={() => void run(type)}>{label}</button>;
-  return <Show when={m()}>{merge => <div class="rcard">
+  return <Show when={m()?.freshChecks?.state === "covered" ? undefined : m()}>{merge => <div class="rcard">
     <div class="rcard-h" role="status"><span class="cf-cortex-t">{merge().finished
       ? (t().resolvedBy === "cortex" ? "Merge resolved by the app" : "Merge finished")
       : a().legacy ? "Saved merge from an earlier version" : a().uncertain ? "Merge outcome unconfirmed" : a().active ? "App handoff recorded" : "Task merge needs attention"}</span></div>

@@ -611,15 +611,23 @@ pub async fn read(root: &Path, record: &Value, task: &str, git: &mut Git) -> Res
             if let Err(error) = worktrees::cleanup_preflight(&store, project, task) {
                 // The only local work is the accepted result that the confirmation commits
                 // first: the folder can go once that commit and the squash succeed.
+                let local = local_files(record, git).await;
                 facts["deleteWorktree"] = if error.code() == "worktree_dirty"
                     && accepted_result_is_all_local_work(record, git).await
                 {
-                    json!({"available":true,"default":true,"afterCommit":true})
+                    let mut fact = json!({"available":true,"default":true,"afterCommit":true});
+                    add_ignored(&mut fact, &local);
+                    fact
+                } else if error.code() == "worktree_dirty" && !local.blocking.is_empty() {
+                    json!({"available":false,"default":true,"reason":error.code(),"detail":local.describe()})
                 } else {
                     json!({"available":false,"default":true,"reason":error.code()})
                 };
             } else {
-                facts["deleteWorktree"] = json!({"available":true,"default":true});
+                let local = local_files(record, git).await;
+                let mut fact = json!({"available":true,"default":true});
+                add_ignored(&mut fact, &local);
+                facts["deleteWorktree"] = fact;
             }
         }
     }
@@ -632,7 +640,7 @@ pub async fn read(root: &Path, record: &Value, task: &str, git: &mut Git) -> Res
 
 /// Whether everything uncommitted in a task's own worktree is exactly its accepted result,
 /// still uncommitted, which Finish commits on the task branch before the squash
-/// (`commit_accepted`): no other operation, no ignored files and the accepted content.
+/// (`commit_accepted`): no other operation and the accepted content.
 pub(super) async fn accepted_result_is_all_local_work(record: &Value, git: &mut Git) -> bool {
     let Some(path) = record["checkout"]["path"]
         .as_str()
@@ -648,30 +656,6 @@ pub(super) async fn accepted_result_is_all_local_work(record: &Value, git: &mut 
         || record["acceptance"]["committedDigest"].is_string()
         || record["acceptance"]["branchCommit"]["state"] == "refused"
         || !git.operation(&path).await.is_ok_and(|op| op.is_null())
-    {
-        return false;
-    }
-    // Ignored files are local work too, and a commit never takes them. The runtime's
-    // empty scratch root (`.tmp`) is not.
-    let Ok(ignored) = git
-        .out(
-            &path,
-            &[
-                "status",
-                "--porcelain=v1",
-                "-z",
-                "--ignored=matching",
-                "--untracked-files=all",
-            ],
-        )
-        .await
-    else {
-        return false;
-    };
-    let scratch_empty = std::fs::read_dir(path.join(".tmp")).is_ok_and(|mut d| d.next().is_none());
-    if ignored
-        .split('\0')
-        .any(|row| row.starts_with("!! ") && !(scratch_empty && row == "!! .tmp/"))
     {
         return false;
     }
@@ -1487,4 +1471,80 @@ mod reviewed_content_tests {
         reviewed_content(&db, "t", &written, &mut fresh).unwrap();
         assert_eq!(fresh["merged.rs"].0.as_deref(), Some(a.as_str()));
     }
+}
+
+/// A task worktree's local content: what blocks removal and what only goes along with it.
+#[derive(Default)]
+pub(super) struct LocalFiles {
+    tracked: Vec<String>,
+    untracked: Vec<String>,
+    pub(super) ignored: Vec<String>,
+    pub(super) blocking: Vec<String>,
+}
+
+const LISTED_LOCAL_FILES: usize = 8;
+
+impl LocalFiles {
+    fn describe(&self) -> String {
+        let part = |label: &str, items: &[String]| -> Option<String> {
+            (!items.is_empty()).then(|| {
+                let shown: Vec<&str> = items.iter().take(3).map(String::as_str).collect();
+                let more = items.len().saturating_sub(3);
+                let tail = if more > 0 { format!(", and {more} more") } else { String::new() };
+                format!(
+                    "Has {} {label} file{}: {}{tail}",
+                    items.len(),
+                    if items.len() == 1 { "" } else { "s" },
+                    shown.join(", ")
+                )
+            })
+        };
+        [part("changed", &self.tracked), part("untracked", &self.untracked)]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+}
+
+/// Reads a task worktree's status: tracked changes, untracked files and the top-level
+/// gitignored paths (the runtime's empty `.tmp` scratch root is not local content).
+pub(super) async fn local_files(record: &Value, git: &mut Git) -> LocalFiles {
+    let mut found = LocalFiles::default();
+    let Some(path) = record["checkout"]["path"].as_str().map(std::path::PathBuf::from) else {
+        return found;
+    };
+    let Ok(out) = git
+        .out(&path, &["status", "--porcelain=v1", "-z", "--ignored=matching", "--untracked-files=normal"])
+        .await
+    else {
+        return found;
+    };
+    let scratch_empty = std::fs::read_dir(path.join(".tmp")).is_ok_and(|mut d| d.next().is_none());
+    let mut rows = out.split('\0').filter(|row| row.len() > 3);
+    while let Some(row) = rows.next() {
+        let name = row[3..].trim_end_matches('/').to_owned();
+        if let Some(ignored) = row.strip_prefix("!! ") {
+            if !(scratch_empty && ignored == ".tmp/") {
+                found.ignored.push(name);
+            }
+        } else if row.starts_with("?? ") {
+            found.untracked.push(name);
+        } else {
+            if row.starts_with(['R', 'C']) {
+                rows.next();
+            }
+            found.tracked.push(name);
+        }
+    }
+    found.blocking = found.tracked.iter().chain(&found.untracked).cloned().collect();
+    found
+}
+
+fn add_ignored(fact: &mut Value, local: &LocalFiles) {
+    if local.ignored.is_empty() {
+        return;
+    }
+    fact["ignored"] = json!(local.ignored.iter().take(LISTED_LOCAL_FILES).collect::<Vec<_>>());
+    fact["ignoredCount"] = json!(local.ignored.len());
 }

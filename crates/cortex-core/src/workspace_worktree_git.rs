@@ -954,6 +954,17 @@ impl Worktree {
     }
 
     pub(super) fn check_remove(&self, logical: &Path, witness: &Witness) -> CoreResult<()> {
+        self.check_remove_with(logical, witness, false)
+    }
+
+    /// `ignored_ok` lets gitignored files (build output, dependencies) go with the folder;
+    /// tracked changes and untracked files still refuse.
+    pub(super) fn check_remove_with(
+        &self,
+        logical: &Path,
+        witness: &Witness,
+        ignored_ok: bool,
+    ) -> CoreResult<()> {
         if absent(&self.path) {
             return refuse("worktree_missing");
         }
@@ -986,7 +997,7 @@ impl Worktree {
             "status",
             "--porcelain=v1",
             "-z",
-            "--ignored=matching",
+            if ignored_ok { "--ignored=no" } else { "--ignored=matching" },
             "--untracked-files=all",
             "--ignore-submodules=none",
         ]))?;
@@ -1026,7 +1037,7 @@ impl Worktree {
     }
 
     pub(super) fn remove(&self, logical: &Path, witness: &Witness) -> CoreResult<()> {
-        self.remove_with_head(logical, witness, false).map(|_| ())
+        self.remove_with_head(logical, witness, false, false).map(|_| ())
     }
 
     /// The caller verified all entries against the retained review snapshot and
@@ -1086,8 +1097,9 @@ impl Worktree {
         logical: &Path,
         witness: &Witness,
         keep_head: bool,
+        ignored_ok: bool,
     ) -> CoreResult<Option<String>> {
-        self.check_remove(logical, witness)?;
+        self.check_remove_with(logical, witness, ignored_ok)?;
         let head = if keep_head {
             Some(self.branch_head(logical, witness)?)
         } else {

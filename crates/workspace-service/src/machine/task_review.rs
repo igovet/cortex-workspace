@@ -833,6 +833,7 @@ async fn accept_inner(
         record["status"] = json!("ready_to_merge");
         record["acceptance"] = json!({"version":p["version"],"digest":p["digest"],"at":now_ms(),
             "open":{"failed":counts[0],"not_run":counts[1],"unverified":counts[2]}});
+        super::task_merge::cover_accepted(record);
         if let Some(source) = source.filter(|s| p["digest"] == s.digest) {
             record["acceptance"]["version"] = actions["version"].clone();
             record["acceptance"]["commitSource"] =

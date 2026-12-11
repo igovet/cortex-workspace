@@ -637,7 +637,7 @@ pub fn cleanup_preflight(store: &Store, project: &str, draft: &str) -> CoreResul
         if shared_in_use(db, project, draft, &plan.path)? {
             return refuse("worktree_shared");
         }
-        plan.check_remove(store.key().checkout_root(), &witness)
+        plan.check_remove_with(store.key().checkout_root(), &witness, true)
     })
 }
 
@@ -833,6 +833,7 @@ pub fn finish_cleanup(
                 store.key().checkout_root(),
                 &witness,
                 matches!(kind, Cleanup::Close),
+                saved["afterMerge"] == true,
             )
         }
     } else {

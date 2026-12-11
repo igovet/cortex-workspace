@@ -77,7 +77,7 @@ pub(crate) mod merge_control;
 mod paste_file;
 pub(crate) mod pull_handoff;
 pub(crate) mod task_lifecycle;
-mod task_merge;
+pub(crate) mod task_merge;
 mod task_resolution;
 pub(crate) mod task_review;
 mod worker_history;
