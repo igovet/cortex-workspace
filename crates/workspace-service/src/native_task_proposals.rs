@@ -1,5 +1,8 @@
-//! Workspace task proposals. A model can ask; only the exact, current owner
-//! decision can cause a saved-draft write. No new command or Start authority.
+//! Workspace task proposals. A proposal that starts no work (a saved draft outside a
+//! sprint, an edit of a never-started draft, a title rename of a kept started task) is
+//! decided by the runtime and recorded as [`APPLIED_BY_RUNTIME`] with a conversation
+//! line. Adding a task to a sprint, whose queue may start it, waits for the exact,
+//! current owner decision. No new command or Start authority.
 use crate::{
     machine::{native, settings, sprint_live, sprint_materialize},
     native_owner_decisions::{self, Owner},
@@ -26,6 +29,8 @@ const UNAVAILABLE: CoreError = CoreError::Refused("task_proposal_target_unavaila
 const STALE: CoreError = CoreError::Refused("task_proposal_stale");
 const INVALID: CoreError = CoreError::Refused("invalid_arguments");
 const NOT_APPROVED: CoreError = CoreError::Refused("task_proposal_not_approved");
+/// The runtime applied a proposal that starts no work, without an owner question.
+pub(crate) const APPLIED_BY_RUNTIME: &str = "TASK_PROPOSAL_APPLIED_BY_RUNTIME";
 
 pub(super) fn supports(name: &str) -> bool {
     matches!(name, CREATE | EDIT)
@@ -457,6 +462,12 @@ fn select(
     })
 }
 
+/// Only a new task in a sprint needs the owner: the sprint's existing queue may start it
+/// and spend engine time. Every other proposal starts no work and is the runtime's.
+fn needs_owner(edit: bool, selected: &Selection) -> bool {
+    !edit && selected.sprint.is_some()
+}
+
 fn open(key: &ProjectKey) -> CoreResult<Store> {
     Store::open(key.clone(), OpenMode::RuntimeValidate)
 }
@@ -544,23 +555,34 @@ impl Request {
             let project = &selected.source.project;
             let actor = crate::actor();
             let task = &selected.task;
-            let prefix = format!("{}{}:{}:", pd::DEDUP_PREFIX, self.credential.channel_id, self.token);
-            let decision: Option<String> = db.query_row(
-                "SELECT id FROM pending_questions WHERE task_id=? AND assignment_ref IS ?
-                   AND substr(dedup_key,1,length(?))=? AND status='answered'
-                   AND answer_text=? AND answer_source='owner_permission'",
-                (&self.identity.task, &self.identity.assignment, &prefix, &prefix, pd::ALLOWED), |row| row.get(0),
-            ).optional()?;
-            let decision = decision.ok_or(NOT_APPROVED)?;
-            let (details, _) = pd::details_tx(db, &self.identity.task, &decision)?;
-            if details["proposal_digest"] != approved.fingerprint || details["channel_id"] != self.credential.channel_id {
-                return Err(NOT_APPROVED);
+            // The class is decided again from the live selection, never from the caller.
+            let owner = needs_owner(self.proposal.edit, &selected);
+            if owner != needs_owner(self.proposal.edit, approved) {
+                return Err(STALE);
             }
+            let decision = if owner {
+                let prefix = format!("{}{}:{}:", pd::DEDUP_PREFIX, self.credential.channel_id, self.token);
+                let decision: Option<String> = db.query_row(
+                    "SELECT id FROM pending_questions WHERE task_id=? AND assignment_ref IS ?
+                       AND substr(dedup_key,1,length(?))=? AND status='answered'
+                       AND answer_text=? AND answer_source='owner_permission'",
+                    (&self.identity.task, &self.identity.assignment, &prefix, &prefix, pd::ALLOWED), |row| row.get(0),
+                ).optional()?;
+                let decision = decision.ok_or(NOT_APPROVED)?;
+                let (details, _) = pd::details_tx(db, &self.identity.task, &decision)?;
+                if details["proposal_digest"] != approved.fingerprint || details["channel_id"] != self.credential.channel_id {
+                    return Err(NOT_APPROVED);
+                }
+                Some(decision)
+            } else {
+                None
+            };
             // Consume only once, in the transaction that applies the approved effect.
             let count = db.execute(
                 "UPDATE workspace_requests SET receipt_json=? WHERE project_id=? AND actor_id=? AND request_id=?
                  AND operation=? AND digest=? AND receipt_json='{}'",
-                (json!({"task_id":task,"decision_id":decision}).to_string(), project, &actor, &self.token, REQUEST, &approved.fingerprint),
+                (json!({"task_id":task,"decision_id":decision,"decided_by":if owner {"owner"} else {"runtime"}}).to_string(),
+                    project, &actor, &self.token, REQUEST, &approved.fingerprint),
             )?;
             if count != 1 {
                 return Err(CoreError::Refused("task_proposal_request_used"));
@@ -610,7 +632,7 @@ impl Request {
                 if count != 1 {
                     return Err(CoreError::Refused("payload_conflict"));
                 }
-                if let Some((index, sprint)) = selected.sprint {
+                if let Some((index, sprint)) = selected.sprint.clone() {
                     product["sprints"][index]["taskIds"].as_array_mut().ok_or(UNAVAILABLE)?.push(json!(task));
                     if sprint["queueState"] == "complete" {
                         product["sprints"][index]["queueState"] = json!("paused");
@@ -632,6 +654,9 @@ impl Request {
                 }
                 "1".to_owned()
             };
+            if !owner {
+                self.record_runtime_decision(db, &selected, &version)?;
+            }
             Ok(json!({"outcome":"recorded","project_id":project,"task_id":task,"version":version}))
         });
         if staged {
@@ -655,6 +680,42 @@ impl Request {
             .map_err(machine_error)?;
         }
         result
+    }
+
+    /// The runtime's decision record ([`APPLIED_BY_RUNTIME`]) and its conversation line,
+    /// in the transaction that applied the effect.
+    fn record_runtime_decision(&self, db: &Connection, selected: &Selection, version: &str) -> CoreResult<()> {
+        let title: Option<String> = db
+            .query_row(
+                "SELECT json_extract(options_json,'$.draftTitle') FROM workspace_task_options WHERE task_id=?",
+                [&selected.task],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        let title = title
+            .or_else(|| self.proposal.patch["title"].as_str().map(str::to_owned))
+            .unwrap_or_else(|| selected.task.clone());
+        let place = &selected.source.name;
+        let message = if selected.started {
+            let before = selected.preview["before"]["title"].as_str().unwrap_or("");
+            format!("Renamed task «{before}» to «{title}» in {place}.")
+        } else if self.proposal.edit {
+            format!("Updated saved draft «{title}» in {place}.")
+        } else {
+            format!("Saved draft «{title}» in {place}.")
+        };
+        let event = cortex_core::lifecycle::event_tx(
+            db,
+            &self.identity.task,
+            APPLIED_BY_RUNTIME,
+            json!({"channel_id":self.credential.channel_id,"request_id":self.token,
+                "operation":if self.proposal.edit {EDIT} else {CREATE},
+                "action":selected.preview["action"],"project_id":selected.source.project,
+                "task_id":selected.task,"version":version,"proposal_digest":selected.fingerprint,
+                "decided_by":"runtime","rule":"no_work_started","message":message}),
+        )?;
+        workspace::record_runtime_notice_tx(db, &self.identity.task, event, &message)
     }
 }
 
@@ -686,19 +747,15 @@ pub(super) async fn execute(
     let selected = tokio::task::spawn_blocking(move || prepare.reserve())
         .await
         .map_err(|_| CoreError::Refused("native_host_closed"))??;
-    let title = if request.proposal.edit && selected.started {
-        "Rename this Workspace task?"
-    } else if request.proposal.edit {
-        "Edit this saved Workspace draft?"
-    } else {
-        "Create this Workspace draft?"
-    };
-    let card = json!({"toolCall":{"title":title}});
-    let allowed = native_owner_decisions::ask(executor, &request.credential, None, None, &request.token, &card,
-        json!({"role":request.identity.role,"operation":name,"paths":[],"reason":"explicit_owner_approval",
-            "why":readable(&selected.preview),"proposal_digest":selected.fingerprint})).await?;
-    if allowed != Owner::Allowed {
-        return Err(NOT_APPROVED);
+    if needs_owner(request.proposal.edit, &selected) {
+        let sprint = selected.sprint.as_ref().and_then(|(_, s)| s["title"].as_str()).unwrap_or("");
+        let card = json!({"toolCall":{"title":format!("Add a task to sprint «{sprint}»?")}});
+        let allowed = native_owner_decisions::ask(executor, &request.credential, None, None, &request.token, &card,
+            json!({"role":request.identity.role,"operation":name,"paths":[],"reason":"explicit_owner_approval",
+                "why":readable(&selected.preview),"proposal_digest":selected.fingerprint})).await?;
+        if allowed != Owner::Allowed {
+            return Err(NOT_APPROVED);
+        }
     }
     tokio::task::spawn_blocking(move || request.apply(&selected))
         .await

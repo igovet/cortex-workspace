@@ -151,6 +151,18 @@ pub(crate) fn record_worker_conversation_outcome_tx(
     record_conversation_update_tx(db, task, &update, &crate::now())
 }
 
+/// One plain runtime line in the native Workspace conversation of `task`
+/// (`workspace_runtime_notice`), bound to the event that records the runtime's decision.
+pub fn record_runtime_notice_tx(
+    db: &rusqlite::Connection,
+    task: &str,
+    event: i64,
+    text: &str,
+) -> CoreResult<()> {
+    let update = json!({"sessionUpdate":"workspace_runtime_notice","noticeEventId":event.to_string(),"text":text});
+    record_conversation_update_tx(db, task, &update, &crate::now())
+}
+
 pub(crate) fn record_verification_conversation_start_tx(
     db: &rusqlite::Connection,
     task: &str,

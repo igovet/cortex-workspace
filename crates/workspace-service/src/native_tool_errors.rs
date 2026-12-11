@@ -212,7 +212,7 @@ fn hint(code: &str) -> &'static str {
         "related_project_id_required" => "Supply the exact project_id to narrow this lookup.",
         "related_registry_changed" => "The project registrations changed during this read. Retry with the current exact ID.",
         "related_workspace_registry_unavailable" => "Related reads need the Workspace service's registered project catalogue.",
-        "task_proposal_target_unavailable" => "Use the current Workspace project and an exact saved draft or open, created sprint ID. A kept started task accepts only an owner-approved title rename; archived or unavailable items cannot be edited.",
+        "task_proposal_target_unavailable" => "Use the current Workspace project and an exact saved draft or open, created sprint ID. A kept started task accepts only a title rename; archived or unavailable items cannot be edited.",
         "task_proposal_stale" => "The saved selection changed. Read the current target before proposing different work; the previous approval cannot be reused.",
         "task_proposal_request_used" => "This request key was already used by this task. No effect was repeated. Check the Workspace before proposing new work.",
         "task_proposal_not_approved" => "No change was applied. Do not retry a declined or withdrawn proposal.",

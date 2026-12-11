@@ -972,9 +972,9 @@ fn workspace_task_proposals() -> [Value; 2] {
             "title":if edit {"Propose editing a Workspace draft"} else {"Propose creating a Workspace draft"},
             "annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false},
             "description":if edit {
-                "Ask the Workspace owner to approve exact changes to a saved draft at its current version, inside or outside a sprint, or an owner-visible title rename on a kept started task. No effect without Allow once, including in Auto mode. An attachments field replaces the complete saved attachment list; omitted fields stay unchanged. Keeps sprint membership. Started tasks accept title only; this never starts work, changes settings, or changes the sprint graph."
+                "Apply exact changes to a saved draft at its current version, inside or outside a sprint, or an owner-visible title rename on a kept started task. These start no work, so the runtime applies them without an owner question and shows the change in the task conversation. An attachments field replaces the complete saved attachment list; omitted fields stay unchanged. Keeps sprint membership. Started tasks accept title only; this never starts work, changes settings, or changes the sprint graph."
             } else {
-                "Ask the Workspace owner to approve one exact new draft in this project, inside or outside a sprint. No effect without Allow once, including in Auto mode. Does not itself start the task; a sprint's existing queue may start an eligible new member."
+                "Create one exact new draft in this project, inside or outside a sprint. A draft outside a sprint starts no work, so the runtime saves it without an owner question and shows it in the task conversation. A sprint's existing queue may start a new member, so adding to a sprint has no effect without the owner's Allow once, including in Auto mode."
             },
             "inputSchema":input
         })

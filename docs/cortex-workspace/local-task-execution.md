@@ -1451,14 +1451,25 @@ A failed or not-run mandatory check is never waived. A repair plan that drops a 
 A coordinator or execution worker in Workspace can propose a new draft or
 changes to a saved draft in the current registered project. A kept, started task also accepts a proposal to change its title.
 The task can be standalone or belong to an open sprint with created tasks.
-The permission card in the requesting conversation shows the project, task,
-version, optional sprint, and exact values to be saved. **Allow once** applies
-only that proposal, even in Auto mode; **Deny** leaves the target unchanged.
-If the target or its approval context changes while the card is open, the
-previous approval cannot be applied. After a restart, a pending request must
-be proposed and approved again; an old proposal cannot run twice.
 
-A draft edit keeps unmentioned values and sprint dependencies. An explicit attachment list replaces the saved list, and an empty list clears it. The approval card shows each file’s name, type, encoded size and digest. The approval binds the exact submitted data.
+A proposal that starts no work is decided by the runtime without a question:
+a new draft outside a sprint, an edit of a draft that has never started, and a
+title rename of a kept started task. The requesting conversation shows one
+line about it, for example `Saved draft «Topics» in Case Unsealed.`, and the
+task records it as `TASK_PROPOSAL_APPLIED_BY_RUNTIME`.
+
+Adding a new draft to a sprint still asks the owner, because the sprint's
+queue may start it. The permission card in the requesting conversation
+describes, in words, the project, sprint, queue effect and each value to be
+saved. **Allow once** applies only that proposal, even in Auto mode; **Deny**
+leaves the sprint unchanged.
+
+In both cases the service checks the target again when it applies the
+proposal. If the target or its context changed in the meantime, the proposal
+is refused as stale. After a restart, a pending request must be proposed again;
+an old proposal cannot run twice.
+
+A draft edit keeps unmentioned values and sprint dependencies. An explicit attachment list replaces the saved list, and an empty list clears it. A sprint addition card shows each file’s name, type, encoded size and digest. The decision binds the exact submitted data.
 An approved sprint addition uses the sprint checkout when set, goes to the end
 of its roster without dependencies, and may then be picked up by an already
 running queue. Adding to a completed queue leaves it paused. The proposal does

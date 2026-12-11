@@ -35,10 +35,17 @@ index coverage is unavailable.
 ## Workspace draft proposals
 
 [Agent proposals for saved tasks](../../cortex-workspace/local-task-execution.md#agent-proposals-for-saved-tasks)
-use a separate **Allow once** decision for each exact create or edit. Auto mode
-does not approve them. The Workspace service checks the executing channel, the
-current registered project and saved revisions again when it consumes the
-decision. Draft attachment replacements and title changes on started tasks require their own approval. A repeated request key cannot reapply a mutation.
+that start no work are decided by the runtime without an owner question: a
+new draft outside a sprint, an edit of a never-started draft (attachment
+replacements included) and a title rename of a kept started task. Each is
+recorded as `TASK_PROPOSAL_APPLIED_BY_RUNTIME` (decider `runtime`, rule
+`no_work_started`) with a line in the task conversation. Adding a new draft to
+a sprint, whose queue may start it, needs a separate **Allow once** owner
+decision for that exact proposal; Auto mode does not approve it. In both cases
+the Workspace service checks the executing channel, attempt, owner epoch, the
+current registered project and the draft or sprint version again in the
+transaction that applies the proposal. A repeated request key cannot reapply a
+mutation.
 
 ## Discovery and bounded read batches
 

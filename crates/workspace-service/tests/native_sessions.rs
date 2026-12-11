@@ -349,7 +349,7 @@ async fn close(host: NativeHost) {
         .unwrap();
 }
 async fn approved_workspace_drafts_through_engine_and_relay() {
-    use cortex_core::workspace::{self, control, edits::Change};
+    use cortex_core::workspace::control;
     use std::{io::Write, os::unix::fs::OpenOptionsExt};
     use workspace_service::{Config, LaunchSpec, Service};
 
@@ -455,8 +455,28 @@ async fn approved_workspace_drafts_through_engine_and_relay() {
                 "decisionId":d["decisionId"],"questionId":d["questionId"],"expectedVersion":d["version"],
                 "optionId":option["optionId"],"text":null}]}})).unwrap()
     };
-    let preview = |d: &Value| -> Value {
-        serde_json::from_str(d["permission"]["why"].as_str().unwrap()).unwrap()
+    // The runtime's own decision for a proposal that starts no work: its event, keyed by
+    // the request token, and its line in the source task's conversation.
+    let applied = |key: &str| -> Option<Value> {
+        use rusqlite::OptionalExtension;
+        use sha2::Digest;
+        let token = format!("task-proposal-{:x}", sha2::Sha256::digest(json!(["t", key]).to_string().as_bytes()));
+        s.read(|db| {
+            Ok(db.query_row("SELECT payload_json FROM runtime_events WHERE task_id='t'
+                AND type='TASK_PROPOSAL_APPLIED_BY_RUNTIME' AND json_extract(payload_json,'$.request_id')=?",
+                [token], |r| r.get::<_, String>(0)).optional()?)
+        }).unwrap().map(|raw| serde_json::from_str(&raw).unwrap())
+    };
+    let questions = || -> i64 {
+        s.read(|db| Ok(db.query_row("SELECT count(*) FROM pending_questions WHERE dedup_key LIKE 'native_permission:%'", [], |r| r.get(0))?)).unwrap()
+    };
+    let notices = || -> Vec<String> {
+        s.read(|db| {
+            let mut q = db.prepare("SELECT json_extract(update_json,'$.text') FROM host_updates WHERE session_id='host'
+                AND json_extract(update_json,'$.sessionUpdate')='workspace_runtime_notice' ORDER BY seq")?;
+            let rows = q.query_map([], |r| r.get(0))?.collect::<Result<Vec<String>, _>>()?;
+            Ok(rows)
+        }).unwrap()
     };
     async fn check(
         d: &workspace_service::native_sessions::SessionDriver,
@@ -501,57 +521,26 @@ async fn approved_workspace_drafts_through_engine_and_relay() {
     check(&d, create, json!({"project_id":foreign["projectId"],"request_key":"foreign","title":"Foreign","description":"No effect"}), no_target()).await;
 
     eprintln!("proposal fixture: coordinator discovery and foreign target checked");
+    // A draft outside a sprint starts no work: the runtime saves it without an owner card.
     let initial = json!({"request_key":"standalone","title":"Local draft","description":"Full request\nSecond line"});
-    let (_, first) = tokio::join!(
-        check(&d, create, initial.clone(), recorded.clone()),
-        async {
-            let card = pending().await;
-            assert_eq!(card["permission"]["operation"], create);
-            let snapshot = preview(&card);
-            assert_eq!(snapshot["proposed"]["description"], initial["description"]);
-            assert_eq!(snapshot["project"]["id"], project);
-            assert_eq!(snapshot["version"], "1");
-            assert!(snapshot["sprint"].is_null());
-            assert!(drafts().is_empty());
-            assert_eq!(
-                answer(&card, "Allow once", "answer-create")["outcome"],
-                "recorded"
-            );
-            card
-        }
-    );
-    let local = &drafts()[0].0.clone();
-    assert_eq!(preview(&first)["task_id"], *local);
+    check(&d, create, initial.clone(), recorded.clone()).await;
     assert_eq!(drafts().len(), 1);
+    let local = &drafts()[0].0.clone();
+    assert_eq!(questions(), 0);
+    let event = applied("standalone").expect("runtime decision event");
     assert_eq!(
-        answer(&first, "Allow once", "answer-create")["outcome"],
-        "recorded"
+        (event["decided_by"].as_str(), event["task_id"].as_str(), event["operation"].as_str(), event["rule"].as_str()),
+        (Some("runtime"), Some(local.as_str()), Some(create), Some("no_work_started"))
     );
+    assert_eq!(event["message"], "Saved draft «Local draft» in Proposal fixture.");
+    assert_eq!(notices(), ["Saved draft «Local draft» in Proposal fixture."]);
     check(&d, create, initial.clone(), used()).await;
     assert_eq!(drafts().len(), 1);
+    assert_eq!(notices().len(), 1);
 
-    eprintln!("proposal fixture: approved standalone creation and replay checked");
-    // No permission grant is inherited from an earlier approval or Auto mode.
-    let reject = json!({"request_key":"deny","task_id":local,"expected_version":"1","description":"Denied change"});
-    tokio::join!(check(&d, edit, reject.clone(), denied.clone()), async {
-        let card = pending().await;
-        assert_eq!(preview(&card)["proposed"]["description"], "Denied change");
-        assert_eq!(answer(&card, "Deny", "answer-deny")["outcome"], "recorded");
-    });
-    check(&d, edit, reject, used()).await;
-    assert_eq!(drafts()[0].1, initial["description"]);
-
+    eprintln!("proposal fixture: runtime-decided standalone creation and replay checked");
     let standalone_edit = json!({"request_key":"rename","task_id":local,"expected_version":"1","title":"Renamed draft"});
-    tokio::join!(check(&d, edit, standalone_edit, recorded.clone()), async {
-        let card = pending().await;
-        let shown = preview(&card);
-        assert_eq!(shown["before"]["title"], "Local draft");
-        assert_eq!(shown["proposed"], json!({"title":"Renamed draft"}));
-        assert_eq!(
-            answer(&card, "Allow once", "answer-rename")["outcome"],
-            "recorded"
-        );
-    });
+    check(&d, edit, standalone_edit, recorded.clone()).await;
     assert_eq!(
         drafts()[0],
         (
@@ -560,20 +549,17 @@ async fn approved_workspace_drafts_through_engine_and_relay() {
             2
         )
     );
+    assert_eq!(applied("rename").unwrap()["message"], "Updated saved draft «Renamed draft» in Proposal fixture.");
 
-    let conflict = json!({"request_key":"race","task_id":local,"expected_version":"2","description":"Proposed before the competing edit"});
-    tokio::join!(check(&d, edit, conflict, stale()), async {
-        let card = pending().await;
-        workspace::edits::change(&s, project, local, Change::Rename("Owner edit")).unwrap();
-        assert_eq!(
-            answer(&card, "Allow once", "answer-stale")["outcome"],
-            "recorded"
-        );
-    });
-    assert_eq!(drafts()[0].2, 3);
+    // A stale version is still refused and changes nothing.
+    let conflict = json!({"request_key":"race","task_id":local,"expected_version":"1","description":"Proposed against an old version"});
+    check(&d, edit, conflict, stale()).await;
+    assert!(applied("race").is_none());
+    assert_eq!(drafts()[0].2, 2);
     assert_eq!(drafts()[0].1, initial["description"]);
+    assert_eq!(questions(), 0);
     d.shutdown().await.unwrap();
-    eprintln!("proposal fixture: denial, standalone edit and stale edit checked");
+    eprintln!("proposal fixture: runtime-decided edit and stale edit checked");
     // Enable a worker and seed a single already-created, idle sprint.
     let saved = state.join("product").join(format!("{project}.json"));
     std::fs::create_dir_all(saved.parent().unwrap()).unwrap();
@@ -607,33 +593,43 @@ async fn approved_workspace_drafts_through_engine_and_relay() {
         )
         .await
         .unwrap();
+    let product = || serde_json::from_slice::<Value>(&std::fs::read(&saved).unwrap()).unwrap();
+    // A sprint's queue may start a new member, so adding one still asks the owner.
+    let declined = json!({"request_key":"sprint-deny","sprint_id":"sp_fixture","title":"Declined","description":"Not added"});
+    tokio::join!(check(&w, create, declined, denied.clone()), async {
+        let card = pending().await;
+        assert_eq!(card["permission"]["operation"], create);
+        let why = card["permission"]["why"].as_str().unwrap();
+        assert!(why.starts_with("Create saved draft in Proposal fixture. Sprint: Sprint.") && why.contains("may start it"), "{why}");
+        assert!(!why.contains('{'), "{why}");
+        assert_eq!(answer(&card, "Deny", "answer-sprint-deny")["outcome"], "recorded");
+    });
+    assert_eq!(drafts().len(), 1);
+    assert_eq!(product()["sprints"][0]["taskIds"], json!([]));
+    assert!(applied("sprint-deny").is_none());
     let sprint_create = json!({"request_key":"sprint","sprint_id":"sp_fixture","title":"Sprint draft","description":"Sprint draft v1"});
     tokio::join!(check(&w, create, sprint_create, recorded.clone()), async {
         let card = pending().await;
-        let shown = preview(&card);
-        assert_eq!(shown["sprint"]["id"], "sp_fixture");
-        assert_eq!(shown["proposed"]["checkout"]["kind"], "main");
+        let why = card["permission"]["why"].as_str().unwrap();
+        assert!(why.contains("Sprint: Sprint.") && why.contains("Works in: the project folder"), "{why}");
         assert_eq!(drafts().len(), 1);
         assert_eq!(
             answer(&card, "Allow once", "answer-sprint")["outcome"],
             "recorded"
         );
     });
+    assert!(applied("sprint").is_none());
     let sprint_task = drafts()[1].0.clone();
-    let product = || serde_json::from_slice::<Value>(&std::fs::read(&saved).unwrap()).unwrap();
     assert_eq!(product()["sprints"][0]["taskIds"], json!([sprint_task]));
     assert_eq!(product()["sprints"][0]["queueState"], "paused");
     assert_eq!(product()["tasks"][&sprint_task]["dependencies"], json!([]));
 
+    // Editing a never-started draft in the sprint starts no work: the runtime's.
+    let asked = questions();
     let update = json!({"request_key":"sprint-edit","task_id":sprint_task,"expected_version":"1","description":"Sprint draft v2"});
-    tokio::join!(check(&w, edit, update, recorded.clone()), async {
-        let card = pending().await;
-        assert_eq!(preview(&card)["sprint"]["id"], "sp_fixture");
-        assert_eq!(
-            answer(&card, "Allow once", "answer-sprint-edit")["outcome"],
-            "recorded"
-        );
-    });
+    check(&w, edit, update, recorded.clone()).await;
+    assert_eq!(questions(), asked);
+    assert_eq!(applied("sprint-edit").unwrap()["decided_by"], "runtime");
     assert_eq!(
         drafts()[1],
         (sprint_task.clone(), "Sprint draft v2".into(), 2)
@@ -687,8 +683,9 @@ async fn approved_workspace_drafts_through_engine_and_relay() {
     service.stop().await.unwrap();
 }
 
-/// Focused owner-card coverage for task draft attachments. This deliberately
-/// uses a standalone draft so sprint scheduling cannot mask attachment state.
+/// Focused coverage for task draft attachments, decided by the runtime because a
+/// standalone draft starts no work. It deliberately uses a standalone draft so sprint
+/// scheduling cannot mask attachment state.
 async fn approved_task_proposal_attachments() {
     use cortex_core::workspace::control;
     use rusqlite::OptionalExtension;
@@ -755,39 +752,19 @@ async fn approved_task_proposal_attachments() {
     let saved_attachments = |task: &str| {
         cortex_core::workspace::draft_attachments(&store, &project, &actor, task).unwrap()
     };
-    let pending = || async {
-        tokio::time::timeout(Duration::from_secs(6), async {
-            loop {
-                let page = control::decisions(
-                    &store,
-                    &project,
-                    &actor,
-                    &json!({"operation":"decisions.list","target":"we","limit":100}),
-                )
-                .unwrap();
-                if let Some(row) = page["items"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .find(|d| d["kind"] == "permission" && d["status"] == "pending")
-                {
-                    return row.clone();
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("attachment owner card did not open")
-    };
-    let answer = |card: &Value, label: &str, request: &str| {
-        let option = card["options"]
+    let pending_none = || {
+        let page = control::decisions(
+            &store,
+            &project,
+            &actor,
+            &json!({"operation":"decisions.list","target":"we","limit":100}),
+        )
+        .unwrap();
+        !page["items"]
             .as_array()
             .unwrap()
             .iter()
-            .find(|o| o["label"] == label)
-            .unwrap()["optionId"]
-            .clone();
-        control::answer(&store, &project, &actor, &json!({"protocol":{"major":1,"minor":12},"projectId":project,"actorId":actor,"requestId":request,"operation":"decisions.answer","target":card["decisionId"],"expectedVersion":card["version"],"ownerEpoch":card["ownerEpoch"],"payload":{"executionId":"we","acpSessionId":"host","batchId":null,"answers":[{"decisionId":card["decisionId"],"questionId":card["questionId"],"expectedVersion":card["version"],"optionId":option,"text":null}]}})).unwrap()
+            .any(|d| d["kind"] == "permission")
     };
     let product_path = state.join("product").join(format!("{project}.json"));
     std::fs::create_dir_all(product_path.parent().unwrap()).unwrap();
@@ -832,18 +809,19 @@ async fn approved_task_proposal_attachments() {
         "call:{}",
         json!({"name":"workspace_task_edit_propose","arguments":{"request_key":"rename-live","task_id":"wt_source","expected_version":version.to_string(),"title":"Owner-approved title"},"__fixture_expect":{"/result/isError":false,"/result/structuredContent/outcome":"recorded"}})
     );
-    let (reply, ()) = tokio::join!(driver.prompt(&rename), async {
-        let card = pending().await;
-        let preview: Value =
-            serde_json::from_str(card["permission"]["why"].as_str().unwrap()).unwrap();
-        assert_eq!(preview["before"]["title"], "Source");
-        assert_eq!(preview["action"], "Rename started Workspace task");
-        assert_eq!(
-            answer(&card, "Allow once", "allow-rename")["outcome"],
-            "recorded"
-        );
-    });
-    assert_eq!(reply.unwrap().stop_reason, "end_turn");
+    // A title rename of a kept started task starts no work: the runtime applies it.
+    assert_eq!(driver.prompt(&rename).await.unwrap().stop_reason, "end_turn");
+    let renamed: String = store
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT json_extract(payload_json,'$.message') FROM runtime_events
+                 WHERE task_id='t' AND type='TASK_PROPOSAL_APPLIED_BY_RUNTIME'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(renamed, "Renamed task «Source» to «Owner-approved title» in Attachment fixture.");
     let readback: Value = serde_json::from_slice(&std::fs::read(&product_path).unwrap()).unwrap();
     assert_eq!(
         readback["tasks"]["wt_source"]["title"],
@@ -865,26 +843,9 @@ async fn approved_task_proposal_attachments() {
             sha2::Sha256::digest(json!(["t", "with-file"]).to_string().as_bytes())
         )[..32]
     );
-    let (_, _card) = tokio::join!(driver.prompt(&create), async {
-        let card = pending().await;
-        assert!(
-            draft(&task).is_none(),
-            "draft became visible before approval"
-        );
-        assert_eq!(
-            card["permission"]["operation"],
-            "workspace_task_create_propose"
-        );
-        let why = card["permission"]["why"].as_str().unwrap();
-        assert!(why.contains("brief.txt"));
-        assert!(!why.contains("aGk="));
-        assert_eq!(
-            answer(&card, "Allow once", "allow-create")["outcome"],
-            "recorded"
-        );
-        card
-    });
-    let (_, version) = draft(&task).expect("approved draft missing");
+    assert!(draft(&task).is_none());
+    assert_eq!(driver.prompt(&create).await.unwrap().stop_reason, "end_turn");
+    let (_, version) = draft(&task).expect("runtime-saved draft missing");
     assert_eq!(version, 1);
     assert_eq!(saved_attachments(&task), json!([file.clone()]));
 
@@ -898,36 +859,24 @@ async fn approved_task_proposal_attachments() {
         "workspace_task_edit_propose",
         json!({"request_key":"omit","task_id":task,"expected_version":"1","description":"Updated"}),
     );
-    let (_, _card) = tokio::join!(driver.prompt(&omitted), async {
-        let card = pending().await;
-        assert_eq!(
-            answer(&card, "Allow once", "allow-omit")["outcome"],
-            "recorded"
-        );
-        card
-    });
+    assert_eq!(driver.prompt(&omitted).await.unwrap().stop_reason, "end_turn");
     assert_eq!(saved_attachments(&task), json!([file.clone()]));
     let clear = edit("clear", "2", json!([]));
-    let (_, _card) = tokio::join!(driver.prompt(&clear), async {
-        let card = pending().await;
-        assert_eq!(
-            answer(&card, "Allow once", "allow-clear")["outcome"],
-            "recorded"
-        );
-        card
-    });
+    assert_eq!(driver.prompt(&clear).await.unwrap().stop_reason, "end_turn");
     assert_eq!(saved_attachments(&task), json!([]));
-    let denied = edit("denied", "3", json!([file]));
-    let (_, _card) = tokio::join!(driver.prompt(&denied), async {
-        let card = pending().await;
-        assert_eq!(answer(&card, "Deny", "deny-file")["outcome"], "recorded");
-        card
-    });
+    // An edit against an older version is refused and keeps the saved list.
+    let stale = format!(
+        "call:{}",
+        json!({"name":"workspace_task_edit_propose","arguments":{"request_key":"stale-file","task_id":task,"expected_version":"2","attachments":[file]},
+            "__fixture_expect":{"/result/isError":true,"/result/structuredContent/code":"task_proposal_stale"}})
+    );
+    assert_eq!(driver.prompt(&stale).await.unwrap().stop_reason, "end_turn");
     assert_eq!(saved_attachments(&task), json!([]));
+    assert!(pending_none(), "no owner card for a proposal that starts no work");
     driver.shutdown().await.unwrap();
     close(host).await;
     service.stop().await.unwrap();
-    println!("approved task proposal attachments: held-before-approval, create, omitted edit, clear, and deny passed");
+    println!("task proposal attachments: runtime-decided rename, create, omitted edit, clear, and stale edit passed");
 }
 
 async fn related_reports_through_engine_and_relay() {
