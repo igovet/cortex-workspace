@@ -257,6 +257,14 @@ function Merge(props: { d: Of<"merge">; onClose: () => void }) {
   const a = () => t().acceptance;
   const hasOpen = () => Object.values(a()?.open ?? {}).some(n => n > 0);
   const files = () => checkout()?.files.length ?? null;
+  // A task's own worktree commits its accepted result on the task branch at acceptance, or
+  // on confirmation for an older acceptance; a recorded refusal says why it was not.
+  const checkoutNote = () => {
+    const committed = a()?.branchCommit;
+    if (!files()) return isWorktree() && committed?.sha ? "Accepted result is committed on the task branch" : "No uncommitted files";
+    if (ws.store.mode === "demo") return "Not part of this merge";
+    return committed?.state === "refused" && committed.reason ? committed.reason : "Will be committed after confirmation";
+  };
   return <>
     <Head title={<>Finish “{t().title}”</>} close="Cancel" onClose={props.onClose} />
     <div class="dlg-b">
@@ -298,7 +306,7 @@ function Merge(props: { d: Of<"merge">; onClose: () => void }) {
             <Show when={behind() && isWorktree() && ws.can(capabilityOf("update_from_target"))}><span class="src"><button class="btn btn-line btn-sm ws-pre-btn" onClick={update}>Update from {target()}…</button></span></Show></div>
         </Show>
         <Show when={files() !== null} fallback={<div class="chk"><I n="help" s={14} class="faint" /><span>{ws.t("noCheckoutState")}</span></div>}>
-          <div class="chk"><I n={files() ? "alert" : "check-circle"} s={14} class={files() ? "st-warn" : "st-ok"} /><span>{isWorktree() ? "Worktree" : "Project folder"} {files() ? `has ${files()} uncommitted file${files() === 1 ? "" : "s"}` : "is clean"}</span><span class="src">{files() ? (ws.store.mode === "demo" ? "Not part of this merge" : isBound() ? "Commit the worktree changes before merging" : "Will be committed after confirmation") : "No uncommitted files"}</span></div>
+          <div class="chk"><I n={files() ? "alert" : "check-circle"} s={14} class={files() ? "st-warn" : "st-ok"} /><span>{isWorktree() ? "Worktree" : "Project folder"} {files() ? `has ${files()} uncommitted file${files() === 1 ? "" : "s"}` : "is clean"}</span><span class="src">{checkoutNote()}</span></div>
         </Show>
         </Show>
         <div class="chk"><I n={openCheck().icon} s={14} class={openCheck().tone} /><span>{needsReview() ? `Recorded checks for v${t().result?.version}` : "Checks"}: {checksLine(t().result?.checks ?? [], { includeManualSkips: true })}</span><span class="src"><button class="lnk" onClick={seeChecks}>See checks</button></span></div>

@@ -790,7 +790,31 @@ async fn accept_inner(
             )?);
         }
     }
-    accepted
+    let mut reply = accepted?;
+    // A task's own worktree keeps the accepted result as a commit on the task branch,
+    // so finishing it later merges real history. Only the exact accepted content is
+    // committed; any refusal is recorded on the acceptance, which itself stands, and
+    // Finish commits the unchanged accepted content or refuses with the same reason.
+    if let Some(w) = checkout
+        .as_ref()
+        .filter(|_| release_task.is_none() && ci_policy.is_none())
+    {
+        if !context::shared_member(root, project, task)? {
+            let record = &mut product["tasks"][task];
+            match super::integration::commit_accepted(&w.path, record, git).await {
+                Ok(Some(_)) => reply["branchCommit"] = record["acceptance"]["branchCommit"].clone(),
+                Ok(None) => {}
+                Err(refused) => {
+                    let outcome = json!({"state":"refused","code":refused.code,
+                        "reason":refused.message,"at":now_ms()});
+                    record["acceptance"]["branchCommit"] = outcome.clone();
+                    reply["branchCommit"] = outcome;
+                }
+            }
+            settings::write_json(&product_path(state, project)?, product)?;
+        }
+    }
+    Ok(reply)
 }
 /// The owner's explicit consent to delete an archived task's unmerged work when it is
 /// deleted. Nothing is deleted here and the task stays archived; archiving itself never asks.
@@ -1042,6 +1066,14 @@ mod native_acceptance_tests {
                 "--allow-empty",
             ],
         );
+        for (key, value) in [
+            ("user.name", "Fixture"),
+            ("user.email", "test@example.invalid"),
+            ("commit.gpgsign", "false"),
+            ("core.hooksPath", "/dev/null"),
+        ] {
+            git_fixture(&main, &["config", "--local", key, value]);
+        }
         git_fixture(
             &main,
             &["worktree", "add", "-qb", "linked", linked.to_str().unwrap()],
@@ -1143,7 +1175,11 @@ mod native_acceptance_tests {
             "unauthorized"
         );
 
-        for (kind, key) in [("main", "direct"), ("worktree", "managed")] {
+        for (kind, key) in [
+            ("main", "direct"),
+            ("worktree", "managed"),
+            ("worktree", "auto"),
+        ] {
             let create = command(
                 project,
                 &format!("create-{key}"),
@@ -1246,14 +1282,41 @@ mod native_acceptance_tests {
             assert_eq!(facts["ok"], true, "{facts}");
             let card = &facts["result"]["product"]["tasks"][draft];
             assert_eq!(card["reviewActions"]["accept"], true, "{card}");
-            let reply = machine(
-                "product.task",
-                json!({"action":"accept","taskId":draft,
-                "version":card["result"]["sourceVersion"], "digest":card["result"]["digest"]}),
-            )
-            .await
-            .unwrap();
-            assert_eq!(reply["ok"], true, "{reply}");
+            if key == "auto" {
+                // The automatic acceptance write, exactly as a queue-driven settle makes
+                // it once the runtime verified the result (`settle`).
+                let mut product = super::super::native::product(&state, project).unwrap();
+                let p = json!({"version":card["result"]["sourceVersion"],
+                    "digest":card["result"]["digest"]});
+                let reply = accept_inner(
+                    &linked,
+                    project,
+                    draft,
+                    &state,
+                    &mut product,
+                    &p,
+                    &mut Git::new(),
+                    true,
+                )
+                .await
+                .unwrap();
+                assert!(reply["branchCommit"]["sha"].is_string(), "{reply}");
+            } else {
+                let reply = machine(
+                    "product.task",
+                    json!({"action":"accept","taskId":draft,
+                    "version":card["result"]["sourceVersion"], "digest":card["result"]["digest"]}),
+                )
+                .await
+                .unwrap();
+                assert_eq!(reply["ok"], true, "{reply}");
+                if kind == "worktree" {
+                    assert!(
+                        reply["result"]["branchCommit"]["sha"].is_string(),
+                        "{reply}"
+                    );
+                }
+            }
             let product = super::super::native::product(&state, project).unwrap();
             let accepted = &product["tasks"][draft];
             assert_eq!(accepted["status"], "ready_to_merge", "{accepted}");
@@ -1267,6 +1330,38 @@ mod native_acceptance_tests {
                 super::super::legacy_source::capture_for_acceptance(&main).unwrap()
             );
             assert!(fs::read_to_string(main.join("main-only")).is_ok());
+            if kind == "main" {
+                // A project-folder task keeps its changes uncommitted until Finish.
+                assert!(
+                    accepted["acceptance"]["branchCommit"].is_null(),
+                    "{accepted}"
+                );
+                continue;
+            }
+            // Accept committed exactly the accepted content on the task branch.
+            assert_eq!(
+                git_fixture(&checkout, &["status", "--porcelain"]),
+                "",
+                "{accepted}"
+            );
+            let head = git_fixture(&checkout, &["rev-parse", "HEAD"]);
+            let branch = git_fixture(&checkout, &["branch", "--show-current"]);
+            assert_eq!(
+                accepted["acceptance"]["branchCommit"]["sha"], head,
+                "{accepted}"
+            );
+            assert_eq!(accepted["acceptance"]["branchCommit"]["branch"], branch);
+            if key == "auto" {
+                assert_eq!(accepted["acceptance"]["automatic"], true, "{accepted}");
+            }
+            assert_eq!(
+                git_fixture(&checkout, &["show", "--name-only", "--format=%s", "HEAD"]),
+                "Update 1 file\n\nmanaged-only"
+            );
+            assert_eq!(
+                git_fixture(&checkout, &["rev-list", "--count", "linked..HEAD"]),
+                "1"
+            );
         }
         service.stop().await.unwrap();
         drop(runtime);

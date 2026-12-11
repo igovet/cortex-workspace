@@ -1016,6 +1016,27 @@ fn integration_text(method: &str, changes: &Changes) -> Value {
     }
 }
 
+/// The commit message of an accepted result committed on its task branch: the same
+/// template the Finish dialog starts from (`integration_text`), plus the result version.
+/// Changes that cannot be read still yield a usable message.
+pub(super) async fn accepted_commit_message(path: &Path, version: &Value, git: &mut Git) -> String {
+    let text = match changes(path, "checkout_commit", "", &[], git).await {
+        Ok(changes) => integration_text("commit", &changes)["message"]
+            .as_str()
+            .unwrap_or("Apply task changes")
+            .to_owned(),
+        Err(_) => "Apply task changes".to_owned(),
+    };
+    match version
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| version.as_u64().map(|v| v.to_string()))
+    {
+        Some(version) if !version.is_empty() => format!("{text}\n\nAccepted result v{version}."),
+        _ => text,
+    }
+}
+
 fn clip_utf8(text: &str, max: usize) -> &str {
     let mut end = text.len().min(max);
     while !text.is_char_boundary(end) {

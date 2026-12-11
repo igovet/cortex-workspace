@@ -45,6 +45,10 @@ pub(super) struct IndexSnapshot {
     head: String,
 }
 impl IndexSnapshot {
+    /// The checkout's `HEAD` when the snapshot was taken.
+    pub(super) fn head(&self) -> &str {
+        &self.head
+    }
     pub(super) async fn capture(root: &Path, git: &mut Git) -> Result<Self> {
         let path = PathBuf::from(
             git.out(

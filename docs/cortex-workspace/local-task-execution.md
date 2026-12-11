@@ -1643,6 +1643,38 @@ Activation adds the exact Workspace helper paths to local Git excludes, without
 editing tracked ignore rules. File projections and app staging exclude them too;
 a commit refuses helper data already staged by another client. Separate-branch integration enumerates changed/untracked user paths and stages them literally, without adding or pathspec-matching ignored helper folders. Failed staging or commit restores the prior index selection; user file contents remain. Git identity/hook problems show recovery guidance instead of raw Git advice. Project-folder tasks still share their visible user changes; this is not authorship attribution.
 
+### Accepted results in a separate worktree
+
+When a result of a task that works in its own worktree is accepted, by the owner
+or automatically in a queue-driven sprint, the service commits the worktree's
+changes on the task branch. The commit holds exactly the accepted content: the
+service first compares the worktree with the content witness taken at acceptance
+(`acceptedRevision`) and commits nothing when it differs. It stages changed,
+deleted and untracked files literally; ignored files and Workspace helper data
+are never staged. A new file that looks like credentials (`.env`, private keys,
+`.netrc`, `.npmrc`, `credentials.json`, Terraform state and similar) refuses the
+commit. The message comes from the same template the Finish dialog starts from
+(`Update N files` with the changed-file list) and ends with the accepted result
+number. The acceptance records the commit as `branchCommit` (`sha`, `branch`,
+`subject`, `at`). When the commit holds exactly the accepted content on the
+accepted head, the result keeps its identity as after a Workspace Commit
+(`committedDigest`), so it is not shown as stale. A refusal or Git failure leaves
+the acceptance in place and records `branchCommit` with `state: refused`, its
+`code` and its readable `reason`. Project-folder and shared sprint worktree tasks
+are unchanged: their changes are committed by Finish or Commit. Release and
+CI-policy qualified tasks are not committed at acceptance.
+
+Finish then squashes the task branch into the target as usual, and its dialog
+shows the worktree as clean with the accepted result committed on the task branch.
+For an acceptance that was never committed (an older acceptance, or a refused
+commit), the dialog says the changes **Will be committed after confirmation**,
+or shows the recorded refusal reason. On confirmation, the service commits them
+with the same checks before the squash merge. A worktree that changed after
+acceptance is refused with `workspace_drift` and nothing is committed or merged;
+rerun checks and accept the new result. For a pull request, the confirmation
+commits the accepted changes and then answers `push_required`, because this action
+never pushes: push the branch from Git and create the pull request again.
+
 ### A branch held by a separate worktree
 
 Git refuses to check out a branch that a separate worktree has checked out. When Cortex created that worktree, the

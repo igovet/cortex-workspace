@@ -1242,6 +1242,7 @@ async fn pull_request_fixture(scenario: &str) {
         external_commit: None,
         external_checkout_id: None,
         owned_worktree: true,
+        commit_accepted: false,
     };
     assert_eq!(
         effects::apply(&plan, &mut unresolved, &mut g)
@@ -2139,4 +2140,190 @@ async fn a_member_of_a_shared_worktree_commits_only_its_own_files_onto_the_sprin
         "the target branch is not touched until the sprint merge"
     );
     assert!(wt.exists());
+}
+
+/// The task's own worktree, on branch `task`, with the accepted result uncommitted.
+fn accepted_worktree(env: &Env) -> (PathBuf, Value) {
+    git(&env.root, &["checkout", "-q", "main"]);
+    let wt = env.base.join("own-wt");
+    git(
+        &env.root,
+        &["worktree", "add", wt.to_str().unwrap(), "task"],
+    );
+    fs::write(wt.join("a.txt"), "accepted change\n").unwrap();
+    fs::write(wt.join("new.txt"), "accepted new file\n").unwrap();
+    fs::write(
+        wt.join(".gitignore"),
+        ".cortex/\n.cortex-dev/\nignored.log\n",
+    )
+    .unwrap();
+    fs::write(wt.join("ignored.log"), "never committed\n").unwrap();
+    let accepted = crate::machine::legacy_source::capture_for_acceptance(&wt).unwrap();
+    let record = json!({"status":"ready_to_merge","acceptedRevision":accepted,
+        "acceptance":{"version":"2","digest":"d"},"checkout":{"kind":"worktree",
+        "path":wt.to_str().unwrap(),"branch":"task"},"targetBranch":"main"});
+    (wt, record)
+}
+
+#[tokio::test]
+async fn an_accepted_worktree_result_is_committed_exactly_on_the_task_branch() {
+    let env = Env::new("accepted-commit");
+    let (wt, mut record) = accepted_worktree(&env);
+    let before = git(&wt, &["rev-parse", "HEAD"]);
+    let source = crate::native_effects::observe_commit(wt.clone())
+        .await
+        .unwrap();
+    record["acceptance"]["commitSource"] =
+        json!({"head":source.head,"branch":source.branch,"content":source.content});
+    let sha = effects::commit_accepted(&wt, &mut record, &mut Git::new())
+        .await
+        .unwrap()
+        .expect("a commit");
+    assert_eq!(git(&wt, &["rev-parse", "HEAD"]), sha);
+    assert_eq!(git(&wt, &["rev-parse", "HEAD~1"]), before);
+    // Ignored files stay uncommitted and untouched; nothing else is left over.
+    assert_eq!(
+        git(&wt, &["status", "--porcelain", "--ignored"]),
+        "!! ignored.log"
+    );
+    assert_eq!(
+        git(&wt, &["show", "--name-only", "--format=", "HEAD"]),
+        ".gitignore\na.txt\nnew.txt"
+    );
+    let message = git(&wt, &["log", "-1", "--format=%B"]);
+    assert!(
+        message.starts_with("Update 3 files\n\nChanged files:\n"),
+        "{message}"
+    );
+    assert!(message.ends_with("Accepted result v2."), "{message}");
+    assert_eq!(record["acceptance"]["branchCommit"]["sha"], sha);
+    assert_eq!(record["acceptance"]["branchCommit"]["branch"], "task");
+    assert_eq!(
+        record["acceptance"]["branchCommit"]["subject"],
+        "Update 3 files"
+    );
+    // The commit holds exactly the accepted content on the accepted head: the result
+    // keeps its identity, as after a Workspace Commit.
+    assert_eq!(
+        record["acceptance"]["committedDigest"].as_str(),
+        super::super::task_facts::native_observation(&wt)
+            .await
+            .as_deref()
+    );
+    assert!(record["acceptance"]["committedDigest"].is_string());
+    // Nothing left to commit: a repeat is a no-op.
+    assert_eq!(
+        effects::commit_accepted(&wt, &mut record, &mut Git::new())
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(git(&wt, &["rev-parse", "HEAD"]), sha);
+}
+
+#[tokio::test]
+async fn a_worktree_changed_after_acceptance_or_adding_credentials_is_not_committed() {
+    let env = Env::new("accepted-drift");
+    let (wt, mut record) = accepted_worktree(&env);
+    let head = git(&wt, &["rev-parse", "HEAD"]);
+    let status = git(&wt, &["status", "--porcelain"]);
+    fs::write(wt.join("a.txt"), "edited after acceptance\n").unwrap();
+    let refused = effects::commit_accepted(&wt, &mut record, &mut Git::new())
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, "workspace_drift", "{}", refused.message);
+    assert_eq!(refused.message, ACCEPTED_DRIFT);
+    assert_eq!(git(&wt, &["rev-parse", "HEAD"]), head);
+    assert_eq!(git(&wt, &["status", "--porcelain"]), status);
+    assert!(record["acceptance"]["branchCommit"].is_null());
+
+    // A new credentials file is never committed, even when it was accepted.
+    fs::write(wt.join("a.txt"), "accepted change\n").unwrap();
+    fs::write(wt.join(".env"), "API_KEY=fixture\n").unwrap();
+    record["acceptedRevision"] =
+        json!(crate::machine::legacy_source::capture_for_acceptance(&wt).unwrap());
+    let refused = effects::commit_accepted(&wt, &mut record, &mut Git::new())
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, "credential_files", "{}", refused.message);
+    assert!(refused.message.contains(".env"), "{}", refused.message);
+    assert_eq!(git(&wt, &["rev-parse", "HEAD"]), head);
+}
+
+/// Finish squashes the accepted result committed on the task branch at acceptance; an
+/// older acceptance that was never committed is committed on confirmation first. Either
+/// way the target gets one squash commit with the owner's message.
+#[tokio::test]
+async fn finish_squashes_the_accepted_worktree_commit_or_commits_an_older_acceptance_first() {
+    for at_acceptance in [true, false] {
+        finish_accepted_worktree(at_acceptance).await;
+    }
+}
+async fn finish_accepted_worktree(at_acceptance: bool) {
+    let env = Env::new("accepted-finish");
+    let (wt, mut record) = accepted_worktree(&env);
+    if at_acceptance {
+        effects::commit_accepted(&wt, &mut record, &mut Git::new())
+            .await
+            .unwrap()
+            .expect("a commit at acceptance");
+        assert_clean(&wt);
+    }
+    let mut product =
+        json!({"tasks":{"t1":record},"sprints":[],"drafts":{},"messages":[],"comments":{}});
+    settings::write_json(&product_path(&env.state, "p1").unwrap(), &product).unwrap();
+    let target = git(&env.root, &["rev-parse", "main"]);
+    let params = json!({"confirmed":true,"taskId":"t1","digest":"d","method":"squash",
+        "message":"Owner squash","deleteWorktree":false});
+    let verified = json!({"resultId":"r1","version":2});
+    let plan = effects::Plan {
+        root: &env.root,
+        project: "p1",
+        state: &env.state,
+        task: "t1",
+        path: &wt,
+        source: "task",
+        target: "main",
+        method: "squash",
+        message: "Owner squash",
+        params: &params,
+        verified: &verified,
+        pending_paths: vec![],
+        target_tree: Some(env.root.clone()),
+        automatic: false,
+        already_landed: false,
+        verified_no_effect: false,
+        external_commit: None,
+        external_checkout_id: None,
+        owned_worktree: true,
+        commit_accepted: !at_acceptance,
+    };
+    assert_eq!(
+        effects::apply(&plan, &mut product, &mut Git::new())
+            .await
+            .unwrap(),
+        json!({"done":true})
+    );
+    assert_eq!(git(&env.root, &["rev-parse", "main~1"]), target);
+    assert_eq!(
+        git(&env.root, &["log", "-1", "--format=%s", "main"]),
+        "Owner squash"
+    );
+    assert_eq!(git(&env.root, &["show", "main:a.txt"]), "accepted change");
+    assert_eq!(
+        git(&env.root, &["show", "main:new.txt"]),
+        "accepted new file"
+    );
+    assert_eq!(git(&env.root, &["show", "main:b.txt"]), "task file");
+    assert_eq!(
+        git(&wt, &["log", "-1", "--format=%s"]),
+        "Update 3 files",
+        "the task branch keeps the accepted commit"
+    );
+    let saved = env.overlay();
+    assert_eq!(saved["status"], "done");
+    assert_eq!(
+        saved["acceptance"]["branchCommit"]["sha"],
+        git(&wt, &["rev-parse", "HEAD"])
+    );
 }

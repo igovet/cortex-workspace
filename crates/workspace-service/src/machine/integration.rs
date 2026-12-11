@@ -14,6 +14,7 @@ use super::{
     workers::truthy as truth,
 };
 pub(super) use effects::GitHubRepository;
+pub(super) use effects::{commit_accepted, ACCEPTED_DRIFT};
 /// Another owner action on a task whose integration is running.
 pub(super) const IN_PROGRESS: &str =
     "This task is being merged or its pull request is being created. Wait for it to finish.";
@@ -926,7 +927,27 @@ async fn integrate(
             "Choose squash merge or pull request.",
         ));
     }
-    if method == "pr" && (!git.clean(&path).await? || !git.operation(&path).await?.is_null()) {
+    // A task's own worktree whose accepted result was never committed (an older
+    // acceptance, or one whose commit at acceptance did not happen) is committed here,
+    // on confirmation, exactly as accepted; a worktree that changed since is refused.
+    let own_worktree = binding.is_some() && !context::shared_member(root, project, task)?;
+    let commit_accepted = own_worktree
+        && (method == "squash" || method == "pr")
+        && git.operation(&path).await?.is_null()
+        && !git.clean(&path).await?;
+    if commit_accepted {
+        let current = super::legacy_source::capture_for_acceptance(&path).ok();
+        if record["acceptance"]["committedDigest"].is_string()
+            || !record["acceptedRevision"].is_string()
+            || current.as_deref() != record["acceptedRevision"].as_str()
+        {
+            return Err(refuse("workspace_drift", ACCEPTED_DRIFT));
+        }
+    }
+    if method == "pr"
+        && !commit_accepted
+        && (!git.clean(&path).await? || !git.operation(&path).await?.is_null())
+    {
         return Err(refuse("dirty_checkout", "Commit the accepted changes and push the task branch before creating its pull request."));
     }
     if method == "pr" && !super::settings::available("gh") {
@@ -942,7 +963,8 @@ async fn integrate(
         {
             return Err(malformed());
         }
-        if !git.clean(&path).await? || !git.operation(&path).await?.is_null() {
+        if !commit_accepted && (!git.clean(&path).await? || !git.operation(&path).await?.is_null())
+        {
             return Err(refuse(
                 "dirty_checkout",
                 "Commit the task work first. Squash only changes the target checkout.",
@@ -1079,6 +1101,7 @@ async fn integrate(
         external_commit: external_commit.as_ref(),
         external_checkout_id,
         owned_worktree: binding.is_some(),
+        commit_accepted,
     };
     let outcome = effects::apply(&plan, &mut product, git).await;
     // An overlay failure after Git is ambiguous, not safe to rerun.

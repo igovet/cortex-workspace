@@ -3026,7 +3026,7 @@ impl Git {
     /// A normal, clean single-parent commit. Compare its entire Git tree with the
     /// bounded raw-byte witness: status alone can hide filters, staged variants or
     /// index visibility flags.
-    async fn prove_accepted_commit(
+    pub(super) async fn prove_accepted_commit(
         &mut self,
         path: &Path,
     ) -> Option<(String, crate::native_effects::CommitObservation)> {

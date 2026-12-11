@@ -36,6 +36,9 @@ pub(super) struct Plan<'a> {
     pub external_commit: Option<&'a crate::native_effects::CommitObservation>,
     pub external_checkout_id: Option<&'a str>,
     pub owned_worktree: bool,
+    /// The task's own worktree still holds its accepted result uncommitted: commit it
+    /// on the task branch before the squash or pull request.
+    pub commit_accepted: bool,
 }
 
 fn helper(name: &str) -> bool {
@@ -77,6 +80,164 @@ async fn stage_work(path: &Path, git: &mut Git) -> Result<()> {
         git.out(path, &argv).await?;
     }
     Ok(())
+}
+/// A new file whose name marks it as credentials or key material. Such a file is
+/// never committed on the owner's behalf, even when it is part of an accepted change.
+fn credential_file(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let name = lower.rsplit('/').next().unwrap_or(&lower);
+    (name.starts_with(".env")
+        && ![".example", ".sample", ".template", ".dist"]
+            .iter()
+            .any(|s| name.ends_with(s)))
+        || ["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "kubeconfig"]
+            .iter()
+            .any(|p| name.starts_with(p) && !name.ends_with(".pub"))
+        || [
+            ".netrc",
+            ".npmrc",
+            ".pypirc",
+            ".htpasswd",
+            "credentials",
+            "credentials.json",
+        ]
+        .contains(&name)
+        || [
+            ".pem",
+            ".key",
+            ".p12",
+            ".pfx",
+            ".keystore",
+            ".jks",
+            ".kdbx",
+            ".tfstate",
+            ".tfvars",
+        ]
+        .iter()
+        .any(|s| name.ends_with(s))
+        || lower == ".kube/config"
+        || lower.ends_with("/.kube/config")
+}
+pub(in crate::machine) const ACCEPTED_DRIFT: &str = "The worktree changed after this result was accepted, so nothing was committed. Review the current changes, rerun checks and accept the new result.";
+/// Commit an accepted result that is still uncommitted in its task's own worktree onto
+/// the task branch. Only the exact accepted content is committed: a worktree whose
+/// content differs from the accepted witness (`acceptedRevision`) is refused without
+/// any Git effect. Ignored files and Workspace helper data are never staged, and a new
+/// file that looks like credentials refuses the commit. The commit is recorded on the
+/// acceptance (`branchCommit`); when it lands exactly the accepted content on the
+/// accepted head, the result keeps its identity as after a Workspace Commit
+/// (`committedDigest`). `None` when there was nothing to commit.
+pub(in crate::machine) async fn commit_accepted(
+    path: &Path,
+    record: &mut Value,
+    git: &mut Git,
+) -> Result<Option<String>> {
+    if !git.operation(path).await?.is_null() {
+        return Err(refuse(
+            "operation_in_progress",
+            "A Git operation is in progress in the task's worktree. Finish or abort it first.",
+        ));
+    }
+    if git.clean(path).await? {
+        return Ok(None);
+    }
+    let branch = git
+        .out(path, &["branch", "--show-current"])
+        .await?
+        .trim()
+        .to_owned();
+    if branch.is_empty() {
+        return Err(refuse(
+            "detached_checkout",
+            "The task's worktree is not on a branch, so the accepted changes were not committed.",
+        ));
+    }
+    let Some(accepted) = record["acceptedRevision"].as_str().map(str::to_owned) else {
+        return Err(refuse("workspace_drift", ACCEPTED_DRIFT));
+    };
+    if record["acceptance"]["committedDigest"].is_string() {
+        // The accepted content was already committed; anything uncommitted is newer.
+        return Err(refuse("workspace_drift", ACCEPTED_DRIFT));
+    }
+    let probe = path.to_owned();
+    let current = tokio::task::spawn_blocking(move || {
+        crate::machine::legacy_source::capture_for_acceptance(&probe).ok()
+    })
+    .await
+    .ok()
+    .flatten();
+    if current.as_deref() != Some(accepted.as_str()) {
+        return Err(refuse("workspace_drift", ACCEPTED_DRIFT));
+    }
+    let new_files = git
+        .out(path, &["ls-files", "--others", "--exclude-standard", "-z"])
+        .await?;
+    let credentials: Vec<&str> = new_files
+        .split('\0')
+        .filter(|name| !name.is_empty() && !helper(name) && credential_file(name))
+        .collect();
+    if !credentials.is_empty() {
+        let shown: Vec<&str> = credentials.iter().take(5).copied().collect();
+        return Err(refuse(
+            "credential_files",
+            format!(
+                "The accepted changes add files that look like credentials ({}{}), so nothing was committed. Remove them or add them to .gitignore, then rerun checks and accept again, or commit the changes yourself.",
+                shown.join(", "),
+                if credentials.len() > shown.len() { ", …" } else { "" }
+            ),
+        ));
+    }
+    let message = crate::machine::short_text::accepted_commit_message(
+        path,
+        &record["acceptance"]["version"],
+        git,
+    )
+    .await;
+    private_index(path, git).await?;
+    let snapshot = IndexSnapshot::capture(path, git).await?;
+    let work: Result<()> = async {
+        stage_work(path, git).await?;
+        if !git.success(path, &["diff", "--cached", "--quiet"]).await? {
+            git.out(path, &["commit", "-m", &message]).await?;
+        }
+        Ok(())
+    }
+    .await;
+    match work {
+        Ok(()) => {}
+        Err(e) if e.code != "git_failed" => return Err(e),
+        Err(_) => {
+            integration_squash::unchanged_head(path, &snapshot, git).await?;
+            snapshot.restore()?;
+            return Err(refuse(
+                "commit_failed",
+                "Git could not commit the accepted changes on the task branch. The previous staging selection was restored and your files are unchanged. Check the Git identity and commit hooks of this checkout, then finish the task again.",
+            ));
+        }
+    }
+    let head = git
+        .out(path, &["rev-parse", "HEAD"])
+        .await?
+        .trim()
+        .to_owned();
+    if head == snapshot.head() {
+        return Ok(None);
+    }
+    // The same result identity mapping as a Workspace Commit of the accepted content.
+    if let Some((parent, observed)) = git.prove_accepted_commit(path).await {
+        let source = &record["acceptance"]["commitSource"];
+        if source["head"] == parent.as_str()
+            && source["branch"] == observed.branch.as_str()
+            && source["content"] == observed.content.as_str()
+        {
+            record["acceptance"]["committedDigest"] = json!(observed.digest);
+        }
+    }
+    record["acceptance"]["branchCommit"] = json!({
+        "sha": head, "branch": branch, "at": now_ms(),
+        "subject": message.lines().next().unwrap_or(""),
+    });
+    Ok(Some(head))
 }
 fn unknown_record() -> Refused {
     refuse("integration_unknown", "Git finished but the integration record could not be saved. Inspect the target history and refresh; do not repeat Merge blindly.")
@@ -249,6 +410,17 @@ pub(super) async fn apply(plan: &Plan<'_>, product: &mut Value, git: &mut Git) -
             return Err(refuse(
                 "workspace_drift",
                 "The accepted Git tree changed before automatic finish. No commit was attempted.",
+            ));
+        }
+    }
+    if plan.commit_accepted {
+        let committed = commit_accepted(path, &mut product["tasks"][plan.task], git).await?;
+        save(plan, product)?;
+        if committed.is_some() && plan.method == "pr" {
+            // This action never pushes: the new commit cannot have a push witness yet.
+            return Err(refuse(
+                "push_required",
+                format!("The accepted changes were committed on {}. Push this branch from Git, then create the pull request.", plan.source),
             ));
         }
     }

@@ -144,6 +144,23 @@ it.each([true, false])("shows the default cleanup choice only when safe (safe: %
   expect(h.script.commands.at(-1)?.payload).toMatchObject({ type: "integrate", deleteWorktree: available });
 });
 
+it.each([
+  { name: "an uncommitted accepted result", files: 3, branchCommit: null, note: "Will be committed after confirmation", row: "Worktree has 3 uncommitted files" },
+  { name: "a result committed at acceptance", files: 0, branchCommit: { sha: "abc", branch: "cw/task" }, note: "Accepted result is committed on the task branch", row: "Worktree is clean" },
+  { name: "a refused commit", files: 1, branchCommit: { state: "refused" as const, code: "workspace_drift", reason: "The worktree changed after this result was accepted, so nothing was committed." }, note: "The worktree changed after this result was accepted, so nothing was committed.", row: "Worktree has 1 uncommitted file" },
+])("says what Finish does with a bound task worktree holding $name", async c => {
+  const h = mount(true, "", [], undefined, false, { available: c.files === 0, default: true, ...(c.files ? { reason: "worktree_dirty" } : {}) });
+  const updated = structuredClone(h.state);
+  updated.tasks[0].acceptance = { version: 1, digest: "digest", branchCommit: c.branchCommit };
+  updated.repos[0].checkouts[1].files = Array.from({ length: c.files }, (_, i) => ({ path: `f${i}.txt`, status: "M" as const, stage: "unstaged" as const, add: 1, del: 0, hunks: [] }));
+  h.script.emit(projection("2", updated));
+  await settle();
+  h.open({ kind: "merge", taskId: "t", how: "squash" });
+  const row = [...active()!.querySelectorAll(".chk")].find(r => r.textContent?.startsWith(c.row));
+  expect(row?.querySelector(".src")?.textContent).toBe(c.note);
+  expect(active()!.textContent).not.toContain("Commit the worktree changes before merging");
+});
+
 it("words the worktree actions in English whatever the locale", () => {
   expect(workspaceCopy("deleteWorktreeFolder", "ru-RU")).toBe("Delete worktree folder");
   expect(workspaceCopy("closeDeleteWorktreeFolder", "ru")).toBe("Close and delete worktree folder");

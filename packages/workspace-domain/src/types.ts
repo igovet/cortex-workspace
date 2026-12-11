@@ -139,7 +139,9 @@ export type Result = { confirmedHandoffs?: ResultHandoff[]; criteriaPartial?: bo
 /** `failed` and `cancelled` are runtime ends. Neither is Done: Done is an owner decision. */
 export type TaskStatus = "draft" | "working" | "needs_you" | "stopping" | "paused" | "review" | "ready_to_merge" | "done" | "closed_unverified" | "failed" | "cancelled";
 /** Exactly what the owner accepted. `open` keeps the checks that had not passed, so an override can never read as a clean pass. */
-export type Acceptance = { automatic?: boolean; version: string | number; displayVersion?: number; digest: string; at?: number | null; open?: { failed: number; not_run: number; unverified: number } | null };
+/** The accepted result's commit on its task branch (a task's own worktree), or why it was not made. */
+export type BranchCommit = { sha?: string; branch?: string; subject?: string; at?: number; state?: "refused"; code?: string; reason?: string };
+export type Acceptance = { automatic?: boolean; version: string | number; displayVersion?: number; digest: string; at?: number | null; open?: { failed: number; not_run: number; unverified: number } | null; branchCommit?: BranchCommit | null };
 /** `url`: the address GitHub CLI reported for a pull request, recorded only when it is https on the repository's remote host. */
 export type Integration = { worktreeCleanup?: string; method: "squash" | "pr" | "commit"; targetBranch: string; digest: string; automatic?: boolean; committed?: boolean; mock?: true; message?: string; title?: string; draft?: boolean; url?: string };
 /** One side of a conflict block as the three-way view shows it. `hit` lists the lines that differ. */

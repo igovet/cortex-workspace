@@ -341,7 +341,7 @@ See [Code editing and write leases](../../cortex-workspace/ide-and-git.md#code-e
 
 ## Integration
 
-Workspace owner actions operate on the registered checkout or the verified task worktree. The service implements merge, squash and pull-request actions with retained admission and outcome evidence. See [separate worktrees](../../cortex-workspace/local-task-execution.md#separate-worktrees), [IDE and Git](../../cortex-workspace/ide-and-git.md) and [service integration handlers](../../../crates/workspace-service/src/machine/integration.rs).
+Workspace owner actions operate on the registered checkout or the verified task worktree. The service implements merge, squash and pull-request actions with retained admission and outcome evidence. Acceptance of a task in its own worktree commits exactly the accepted content on the task branch; see [accepted results in a separate worktree](../../cortex-workspace/local-task-execution.md#accepted-results-in-a-separate-worktree). See [separate worktrees](../../cortex-workspace/local-task-execution.md#separate-worktrees), [IDE and Git](../../cortex-workspace/ide-and-git.md) and [service integration handlers](../../../crates/workspace-service/src/machine/integration.rs).
 
 ### Assignment-level worktree custody
 
