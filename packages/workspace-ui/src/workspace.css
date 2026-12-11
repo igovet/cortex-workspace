@@ -94,7 +94,7 @@ html:not([data-keyboard]) [data-placed-focus] { --focus-line: 1px solid var(--fg
  */
 [data-busy], .btn[aria-busy="true"] { position: relative; }
 [data-busy]::after, .btn[aria-busy="true"]::after { content: ""; position: absolute; left: 6px; right: 6px; bottom: 3px; height: 2px; border-radius: 1px; pointer-events: none; opacity: 0;
-  background: currentColor; transform: scaleX(.3); will-change: transform; animation: ws-busy-in 1ms linear 150ms forwards, ws-busy-run 1.2s ease-in-out 150ms infinite alternate; }
+  background: currentColor; transform: scaleX(.3); will-change: transform; animation: ws-busy-in 1ms linear 150ms forwards, ws-busy-run .9s ease-in-out 150ms infinite alternate; }
 @keyframes ws-busy-in { to { opacity: .7; } }
 @keyframes ws-busy-run { from { transform: translateX(-35%) scaleX(.3); } to { transform: translateX(35%) scaleX(.3); } }
 @keyframes ws-pulse { from { opacity: 1; } to { opacity: .4; } }
@@ -1064,15 +1064,14 @@ body[data-tab="conversation"] .task-body { grid-template-columns: minmax(0, 1fr)
   body[data-tab="workers"] .tb-main { overflow-x: auto; }
   body[data-tab="workers"] .crumbs { flex: 1 0 100px; }
 }
-/* A loader icon is a small dot that breathes in place (opacity only, no turn, no layout change). `loader-clock.ts` lets one
-   dot per view breathe, in the shared phase, and marks the others `data-still`: they stay at full strength without a frame
-   of their own. A wait for a reply (`ws-wait`, and the words of a loading list or page) breathes a little faster than a
-   working status, which can last for hours. */
-.spin { animation: ws-pulse 1.6s ease-in-out infinite alternate; will-change: opacity; }
-.ws-loading .spin, .spin.ws-wait { animation-duration: 1.2s; }
-:is(.spin, .mc-status-dot)[data-still] { animation: none !important; will-change: auto; }
+/* A loader icon is a small dot that breathes in place (opacity only, no turn, no layout change). Every one on screen shares a
+   phase: `loader-clock.ts` gives each the animation delay for the current time. A wait for a reply (`ws-wait`, and the words
+   of a loading list or page) breathes a little faster than a working status, which can last for hours. */
+.spin { animation: ws-pulse 1.3s ease-in-out infinite alternate; will-change: opacity; }
+.ws-loading .spin, .spin.ws-wait { animation-duration: .9s; }
 .i.ws-loader { background: none; -webkit-mask: none; mask: none; overflow: visible; }
-.shimmer { will-change: opacity; animation: ws-pulse 1.6s ease-in-out infinite alternate; }
+.typing .tick { animation: none; }
+.shimmer { background: none; -webkit-text-fill-color: currentColor; will-change: opacity; animation: ws-pulse 1.2s ease-in-out infinite alternate; }
 html[data-hidden] *, html[data-hidden] *::after { animation-play-state: paused !important; }
 @media (prefers-reduced-motion: reduce) {
   .spin, .ws-loading .spin, .spin.ws-wait { animation: none !important; will-change: auto; opacity: .85; }
@@ -1936,11 +1935,8 @@ section:first-child > .ws-keys-h { margin-top: 0; }
 /* A path that does not fit ends in an ellipsis; the whole path is in the tooltip. */
 .set-wrap .ws-path { width: 100%; max-width: 420px; flex: 1 1 220px; min-width: 0; text-overflow: ellipsis; }
 
-/* In the desktop window every animation frame costs a repaint of the whole surface (WebKit's damage tracking is off, see
-   webkit_damage.rs; on the CPU path it costs a core). On desktop every endless loader therefore steps four times per pulse
-   (2.5 to 3.3 frames a second), and all of them rest while the window has no focus. The phone keeps its smooth curves. */
-html:not([data-shell="phone"]) :is(.spin, .shimmer, .mc-status-dot[data-tone="working"]) { animation-timing-function: steps(4, end) !important; }
-html:not([data-shell="phone"]) :is([data-busy], .btn[aria-busy="true"])::after { animation-timing-function: linear, steps(4, end) !important; }
+/* The desktop webview paints on the GPU (DMA-BUF), so loaders keep their smooth curves; all of them rest while the
+   window has no focus. */
 html[data-blurred] *, html[data-blurred] *::after, html[data-blurred] *::before { animation-play-state: paused !important; }
 /* repaint-nudge.ts: in the Linux desktop shell a changed element is repainted once more by flipping this outline between two
    fully transparent colours. Both are drawn as nothing; the flip only makes WebKit repaint the element's box. A focused

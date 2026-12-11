@@ -1,6 +1,5 @@
 import { createEffect, createSignal, createUniqueId, on, onCleanup, Show, untrack, type JSX } from "solid-js";
 import { I, Pop } from "./kit";
-import { turnLoader } from "./loader-clock";
 import "./composer-status.css";
 
 /** What the capsule's dot says: a working run pulses; waiting, answered and paused are still; an error is red. */
@@ -45,13 +44,6 @@ export type ComposerStatusProps = {
   class?: string;
 };
 
-/** The capsule's dot. While it says working it is its view's one pulsing indicator (`loader-clock.ts`), ahead of loaders. */
-function StatusDot(props: { tone: StatusTone }) {
-  let el!: HTMLSpanElement;
-  createEffect(() => { if (props.tone === "working") onCleanup(turnLoader(el, true)); });
-  return <span ref={el} class="mc-status-dot" data-tone={props.tone} aria-hidden="true" />;
-}
-
 /**
  * The one status line above every chat input: a detached capsule with a dot, who, what and how long, and the plan and
  * team counters on the right. The dot pulses only while something works. A run that flips between working and waiting
@@ -72,7 +64,7 @@ export function ComposerStatus(props: ComposerStatusProps) {
   onCleanup(() => clearTimeout(hold));
   const objective = () => props.objective ? sentenceCase(props.objective) : undefined;
   const lead = () => <>
-    <Show when={shown().tone === "paused"} fallback={<StatusDot tone={shown().tone} />}><I n="pause" s={14} class="mc-status-pause" /></Show>
+    <Show when={shown().tone === "paused"} fallback={<span class="mc-status-dot" data-tone={shown().tone} aria-hidden="true" />}><I n="pause" s={14} class="mc-status-pause" /></Show>
     <span class="mc-status-words" data-tooltip-cut="">
       <span class="mc-status-who">{shown().who}</span><span class="mc-status-sep" aria-hidden="true"> · </span><span class="mc-status-what">{shown().what}</span>
     </span>
