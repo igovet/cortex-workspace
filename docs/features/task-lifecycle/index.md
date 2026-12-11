@@ -439,7 +439,13 @@ Every structural gate passed; none compared the result with the goal.
   `after_verification: true` when it has a reason and the plan declares
   verification commands. A new plan with such a deferral lists the outcome IDs
   its verification commands require in `verification_requires_outcomes`. Tool
-  preflights that need no outcomes use an empty list. A check that needs the
+  preflights that need no outcomes use an empty list. The plan must also list at
+  least one outcome in a task's `delivers`, since its checks verify the current
+  phase's work. A violation is refused with `plan_outcome_verification_order`,
+  and the reply names the failing `reason` (`after_verification_not_true`,
+  `after_verification_not_deferred`, `after_verification_without_verification`,
+  `deferred_outcome_required_by_verification` or `no_current_delivery`), the
+  plan `field` to change, the `outcome_ids` involved and the correction. A check that needs the
   finished audio belongs in the phase that produces it. Admission rejects a
   required input that is scheduled after the check. Publication can be deferred
   until the local work passes its checks and still requires its usual authorization.

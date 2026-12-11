@@ -275,7 +275,7 @@ fn hint(code: &str) -> &'static str {
         "plan_carry_forward_not_amendable" => "An amendment may keep or remove carried outcomes but never add one; remove the new entry, or submit a new plan with plan_submit.",
         "invalid_plan_carry_forward" => "Each plan.carried_outcomes entry has an outcome id of this plan and optionally the report_ref of the approving review (r_ and 12 lowercase hex characters; the runtime fills it); every id appears once.",
         "plan_outcome_deferral_reason_required" => "A deferred outcome needs a concrete reason.",
-        "plan_outcome_verification_order" => "Check preparation before running work that depends on its verification. Move checks that require a deferred result to the phase that produces it.",
+        "plan_outcome_verification_order" => "An outcome with after_verification=true must be deferred, the plan needs verification commands, verification_requires_outcomes must not list that outcome, and at least one outcome must be listed in tasks[].delivers so the checks verify current work. Move checks that require a deferred result to the phase that produces it.",
         "invalid_verification_outcomes" | "verification_outcomes_required" => "List each distinct outcome ID required as input to this phase's verification. Use an empty list for checks that need none of the outcomes.",
         "active_plan_verification_outcomes_locked" => "Keep the accepted verification prerequisites when amending pending work on this revision.",
         "plan_outcome_verification_pending" => "Keep this outcome deferred with after_verification=true until the current preparation phase passes independent review and verification.",
