@@ -622,10 +622,18 @@ reads made before an owner wait. Direct or inline batched `project_read`
 observations qualify when they came from the coordinator or from an exactly
 bound completed read-only execution specialist. Stable file identities avoid
 rereading the contents. Older path-bearing records and replaced files can be
-rehashed within a bounded budget. Changed or unobservable paths refuse the
+rehashed within a bounded budget. A directory observation is bound to the
+normalized listing page the reader received: its offset, entry count, the
+directory's total and a digest of those entries, with `complete: false` for a
+partial page. When the directory's metadata changed but that page and the total
+are unchanged (for example a scratch directory where an entry was created and
+removed again), the observation stays valid. Changed or unobservable paths refuse the
 proposal with `plan_inputs_changed` so the coordinator can read them again.
 The refusal lists the paths with ready `read_batch` arguments (at most eight
-reads per call). The runtime retains the owed paths with the task, so a
+reads per call). A stale directory is also listed in `directories` with its
+reason: `directory_listing_changed` (entries added, removed or renamed),
+`directory_listing_unbound` (a read recorded before listing binding),
+`not_a_directory` or `directory_unobservable`. The runtime retains the owed paths with the task, so a
 replacement coordinator's capsule carries `plan_inputs_owed`: the paths not yet
 read again since the refusal, the ones that were, and the same read arguments.
 The record is cleared when a proposal passes the freshness check.

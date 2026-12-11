@@ -8487,6 +8487,61 @@ mod verification_refusal_tests {
             serde_json::from_str(reply["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(text, reply["structuredContent"]);
     }
+
+    /// Each `plan_outcome_verification_order` branch names its own field, outcome
+    /// ids and correction in the coordinator-facing reply.
+    #[test]
+    fn verification_order_refusal_names_the_failing_condition() {
+        let refused = |plan: &Value| {
+            let error = lifecycle::plan::validate(plan).unwrap_err();
+            assert_eq!(error.code(), "plan_outcome_verification_order");
+            let reply = content_refusal("plan", error, Some(plan));
+            let text: Value =
+                serde_json::from_str(reply["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(text, reply["structuredContent"]);
+            assert_eq!(reply["structuredContent"]["recorded"], false);
+            reply["structuredContent"].clone()
+        };
+        let mut plan = json!({
+            "verification":[["cargo","test","-p","x"]],
+            "verification_requires_outcomes":[],
+            "outcomes":[
+                {"id":"prepare","statement":"The changes are prepared","deferred":"A later plan prepares them"},
+                {"id":"publish","statement":"The artifact is published",
+                    "deferred":"Requires a verified artifact","after_verification":true}
+            ],
+            "tasks":[{"id":"n","role":"general","objective":"Inspect the artifact",
+                "dependencies":[],"scope":["src"],"competencies":["operations"]}]
+        });
+        // Zero current deliveries while an outcome waits for verification.
+        let body = refused(&plan);
+        assert_eq!(body["reason"], "no_current_delivery");
+        assert_eq!(body["field"], "plan.tasks[].delivers");
+        assert_eq!(body["outcome_ids"], json!(["publish"]));
+        let message = body["message"].as_str().unwrap();
+        assert!(message.contains("no_current_delivery"), "{message}");
+        assert!(message.contains("delivers"), "{message}");
+        // A deferred outcome that is also a verification prerequisite.
+        plan["outcomes"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("deferred");
+        plan["tasks"][0]["delivers"] = json!(["prepare"]);
+        plan["verification_requires_outcomes"] = json!(["prepare", "publish"]);
+        let body = refused(&plan);
+        assert_eq!(body["reason"], "deferred_outcome_required_by_verification");
+        assert_eq!(body["field"], "plan.verification_requires_outcomes");
+        assert_eq!(body["outcome_ids"], json!(["publish"]));
+        assert_eq!(
+            body["conflicting_fields"],
+            json!([
+                "plan.outcomes[].after_verification",
+                "plan.verification_requires_outcomes"
+            ])
+        );
+        plan["verification_requires_outcomes"] = json!(["prepare"]);
+        assert!(lifecycle::plan::validate(&plan).is_ok());
+    }
 }
 
 /// A plan or verification the runtime refuses before recording anything is a correctable
@@ -8560,6 +8615,19 @@ fn content_refusal(what: &str, error: CoreError, plan: Option<&Value>) -> Value 
     }
     if code == "plan_scope_missing_parent" {
         value["field"] = json!("plan.tasks.scope");
+    }
+    // The verification-order condition that failed, its field and outcome ids.
+    if let (Some(plan), "plan_outcome_verification_order") = (plan, code) {
+        let diagnosis = lifecycle::plan::verification_order_diagnosis(plan);
+        if let Some(correction) = diagnosis["correction"].as_str() {
+            value["message"] = json!(format!(
+                "No {what} was recorded ({code}: {}). {correction} Correct the proposal and submit it again.",
+                diagnosis["reason"].as_str().unwrap_or_default()
+            ));
+        }
+        if let (Some(extra), Some(fields)) = (diagnosis.as_object(), value.as_object_mut()) {
+            fields.extend(extra.clone());
+        }
     }
     json!({"content":[{"type":"text","text":value.to_string()}],"structuredContent":value,"isError":true})
 }

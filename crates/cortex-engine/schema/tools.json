@@ -13,7 +13,7 @@
       "f69652a57533d608b2cbbde82c95d9388173a2c5a7f77551c4a852583db35da0",
       "e7f094132fba76ee51489e4f9e1e5a4a1c4e13b0b582058374bf906bf962b330",
       "04f414eab679905313d3fead9440ab0fb196d08f750da751d9249714cd697a2d",
-      "06dbc7ceb547f3f40d5fd84bdb425d8875e94029315d41b321f583902bea7643",
+      "fc341ba9c55197b35a10d70d4d2cc58bc5f55024e28fab483b4bd0d65ff2d272",
       "f7a2b8c1eb663e3eb375e12600ba8e15c42de9328b35382dc151bcd0e4d8350f",
       "784032dc91cd9ee8f69eceb06cc4b954b419b65362425eeae19810597b2bfe90",
       "4c45173e6942ca904025ce2c6b3014321182b8f289846f4e21ce71fc767ed454",
@@ -3149,7 +3149,7 @@
       "name": "read_skill",
       "title": "Read skill"
     },
-    "06dbc7ceb547f3f40d5fd84bdb425d8875e94029315d41b321f583902bea7643": {
+    "fc341ba9c55197b35a10d70d4d2cc58bc5f55024e28fab483b4bd0d65ff2d272": {
       "_meta": {
         "anthropic/alwaysLoad": true
       },
@@ -3172,7 +3172,7 @@
                   "additionalProperties": false,
                   "properties": {
                     "after_verification": {
-                      "description": "Set true only with deferred when an outcome needs an independently approved and verified preparation stage before delivery, such as publishing a checked change. The runtime verifies the prepared stage before opening a continuation for the pending outcome. The continuation must retain owner authorization for side effects and verify the actual delivered result.",
+                      "description": "Set true only with deferred when an outcome needs an independently approved and verified preparation stage before delivery, such as publishing a checked change. The plan needs verification commands and at least one outcome listed in a task's delivers (the preparation the checks verify; carried_outcomes do not count), and the outcome must not appear in verification_requires_outcomes; otherwise plan_outcome_verification_order names the failing reason, field and outcome ids. The runtime verifies the prepared stage before opening a continuation for the pending outcome. The continuation must retain owner authorization for side effects and verify the actual delivered result.",
                       "const": true,
                       "type": "boolean"
                     },

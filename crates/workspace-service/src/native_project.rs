@@ -800,6 +800,7 @@ pub(super) fn review_read_progress(
 
 /// Coordinator file reads are planning evidence. Check the most recent retained
 /// read of each file from this checkout before committing a new proposal.
+#[cfg(test)]
 pub(super) fn changed_plan_inputs(
     db: &rusqlite::Connection,
     root: &Path,
@@ -807,6 +808,21 @@ pub(super) fn changed_plan_inputs(
     actor: &str,
     binding: Option<&Value>,
 ) -> CoreResult<Vec<String>> {
+    Ok(stale_plan_inputs(db, root, task, actor, binding)?
+        .into_iter()
+        .map(|(path, _)| path)
+        .collect())
+}
+
+/// [`changed_plan_inputs`] with the reason of each stale input (`changed` for a file,
+/// the directory reason of [`plan_input_change`] for a directory).
+fn stale_plan_inputs(
+    db: &rusqlite::Connection,
+    root: &Path,
+    task: &str,
+    actor: &str,
+    binding: Option<&Value>,
+) -> CoreResult<Vec<(String, &'static str)>> {
     const REHASH_BYTES: u64 = 512 * 1024 * 1024;
     let mut query = db.prepare(
             "SELECT r.request_key,r.digest,r.result_json FROM trusted_channels c
@@ -843,22 +859,25 @@ pub(super) fn changed_plan_inputs(
         let Some(path) = receipt["path"].as_str() else {
             continue;
         };
-        if coverage_key(path) == key
-            && !plan_input_matches(
-                root,
-                path,
-                &hash,
-                &receipt["file_identity"],
-                &mut remaining_bytes,
-            )
-        {
-            changed.push(path.to_owned());
+        if coverage_key(path) != key {
+            continue;
+        }
+        if let Some(reason) = plan_input_change(
+            root,
+            path,
+            &hash,
+            &receipt["file_identity"],
+            &receipt["listing"],
+            &mut remaining_bytes,
+        ) {
+            changed.push((path.to_owned(), reason));
         }
     }
     changed.sort();
     Ok(changed)
 }
 
+#[cfg(test)]
 fn plan_input_matches(
     root: &Path,
     path: &str,
@@ -866,14 +885,34 @@ fn plan_input_matches(
     identity: &Value,
     remaining_bytes: &mut u64,
 ) -> bool {
+    plan_input_change(root, path, hash, identity, &Value::Null, remaining_bytes).is_none()
+}
+
+/// None while a retained planning observation still holds; otherwise why not. A file
+/// is `changed`; a directory names its reason (`directory_listing_changed`,
+/// `directory_listing_unbound`, `not_a_directory` or `directory_unobservable`).
+fn plan_input_change(
+    root: &Path,
+    path: &str,
+    hash: &str,
+    identity: &Value,
+    listing: &Value,
+    remaining_bytes: &mut u64,
+) -> Option<&'static str> {
     const FILE_REHASH_BYTES: u64 = 64 * 1024 * 1024;
+    if hash == "directory" {
+        return match directory_input_change(root, path, identity, listing) {
+            Ok(change) => change,
+            Err(CoreError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                Some("not_a_directory")
+            }
+            Err(_) => Some("directory_unobservable"),
+        };
+    }
     let mut read = || -> CoreResult<bool> {
         let current = plan_entry_metadata(root, path)?;
         let current_identity = file_identity(&current);
         let retained = serde_json::from_value::<[u64; 8]>(identity.clone()).ok();
-        if hash == "directory" {
-            return Ok(current.is_dir() && retained.is_none_or(|old| old == current_identity));
-        }
         if hash == "absent" || !current.is_file() {
             return Ok(false);
         }
@@ -899,13 +938,79 @@ fn plan_input_matches(
             && current_identity == file_identity(&file.metadata()?)
             && format!("{:x}", observed.finalize()) == hash)
     };
-    match read() {
+    let matches = match read() {
         Ok(matches) => matches,
         Err(CoreError::Io(error)) => {
             hash == "absent" && error.kind() == std::io::ErrorKind::NotFound
         }
         Err(_) => false,
+    };
+    (!matches).then_some("changed")
+}
+
+/// The visible entries of an open directory, normalized: only names a project path
+/// may carry, sorted.
+fn directory_listing(held: &File) -> CoreResult<Vec<String>> {
+    let mut entries = fs::read_dir(format!("/proc/self/fd/{}", held.as_raw_fd()))?
+        .map(|e| e.map(|e| e.file_name().to_string_lossy().into_owned()))
+        .collect::<Result<Vec<_>, _>>()?;
+    entries.retain(|s| safe(s).is_ok());
+    entries.sort();
+    Ok(entries)
+}
+
+/// The identity of one received directory page: its 1-based start, its entry count,
+/// the directory's total and the digest of the exact entries. A page that is not the
+/// whole listing says so with `complete: false`.
+fn listing_identity(offset: usize, page: &[String], total: usize) -> CoreResult<Value> {
+    Ok(json!({"offset":offset,"count":page.len(),"total":total,
+        "complete":offset == 1 && page.len() == total,
+        "sha256":digest(&serde_json::to_vec(page)?)}))
+}
+
+/// Why a retained directory observation no longer holds, or None while the listing
+/// the reader received is still the directory's listing. Changed metadata alone
+/// (modification time, change time, size) never invalidates it.
+fn directory_input_change(
+    root: &Path,
+    path: &str,
+    identity: &Value,
+    listing: &Value,
+) -> CoreResult<Option<&'static str>> {
+    let current = plan_entry_metadata(root, path)?;
+    if !current.is_dir() {
+        return Ok(Some("not_a_directory"));
     }
+    let retained = serde_json::from_value::<[u64; 8]>(identity.clone()).ok();
+    if retained.is_none_or(|old| old == file_identity(&current)) {
+        return Ok(None);
+    }
+    let (Some(offset), Some(count), Some(total), Some(hash)) = (
+        listing["offset"].as_u64(),
+        listing["count"].as_u64(),
+        listing["total"].as_u64(),
+        listing["sha256"].as_str(),
+    ) else {
+        // An observation retained before directory reads bound their listing.
+        return Ok(Some("directory_listing_unbound"));
+    };
+    let held = if path == "." {
+        File::open(root)?
+    } else {
+        let (folder, name) = parent(root, path)?;
+        openat(&folder, &name, libc::O_RDONLY | libc::O_DIRECTORY)?
+    };
+    let entries = directory_listing(&held)?;
+    let start = usize::try_from(offset.max(1) - 1).unwrap_or(usize::MAX);
+    let page: Vec<&String> = entries
+        .iter()
+        .skip(start)
+        .take(usize::try_from(count).unwrap_or(usize::MAX))
+        .collect();
+    Ok((entries.len() as u64 != total
+        || page.len() as u64 != count
+        || digest(&serde_json::to_vec(&page)?) != hash)
+        .then_some("directory_listing_changed"))
 }
 
 fn plan_entry_metadata(root: &Path, path: &str) -> CoreResult<fs::Metadata> {
@@ -925,7 +1030,7 @@ pub(super) fn plan_inputs_refusal(
     actor: &str,
     binding: Option<&Value>,
 ) -> CoreResult<Option<Value>> {
-    let changed = changed_plan_inputs(db, root, task, actor, binding)?;
+    let changed = stale_plan_inputs(db, root, task, actor, binding)?;
     if changed.is_empty() {
         cortex_core::recovery_context::clear_owed_plan_inputs(db, task)?;
         return Ok(None);
@@ -934,18 +1039,35 @@ pub(super) fn plan_inputs_refusal(
         return Ok(None);
     }
     let total = changed.len();
-    let listed: Vec<String> = changed.iter().take(16).cloned().collect();
+    let listed: Vec<String> = changed.iter().take(16).map(|(p, _)| p.clone()).collect();
     cortex_core::recovery_context::record_owed_plan_inputs(db, task, &listed, total)?;
-    Ok(Some(changed_plan_inputs_reply(changed)))
+    Ok(Some(stale_plan_inputs_reply(changed)))
 }
 
-pub(super) fn changed_plan_inputs_reply(mut paths: Vec<String>) -> Value {
-    let total = paths.len();
-    paths.truncate(16);
+#[cfg(test)]
+pub(super) fn changed_plan_inputs_reply(paths: Vec<String>) -> Value {
+    stale_plan_inputs_reply(paths.into_iter().map(|p| (p, "changed")).collect())
+}
+
+/// The `plan_inputs_changed` refusal. A stale directory is also named in
+/// `directories` with why its listing observation no longer holds.
+fn stale_plan_inputs_reply(mut stale: Vec<(String, &'static str)>) -> Value {
+    let total = stale.len();
+    stale.truncate(16);
+    let paths: Vec<String> = stale.iter().map(|(p, _)| p.clone()).collect();
+    let directories: Vec<Value> = stale
+        .iter()
+        .filter(|(_, reason)| *reason != "changed")
+        .map(|(path, reason)| json!({"path":path,"reason":reason}))
+        .collect();
     let batches = cortex_core::recovery_context::plan_input_read_batches(&paths);
-    let value = json!({"code":"plan_inputs_changed","recorded":false,"paths":paths,"total":total,
+    let mut value = json!({"code":"plan_inputs_changed","recorded":false,"paths":paths,"total":total,
         "read_batches":batches,
         "message":"The proposal's previously read files have changed or cannot be observed. Read every listed path (send each read_batches entry as the arguments of read_batch, or call project_read per path) and revise the proposal before submitting it again; a submission without those reads is refused again."});
+    if !directories.is_empty() {
+        value["directories"] = json!(directories);
+        value["directory_message"] = json!("Each entry of directories is a directory whose planning observation no longer holds. directory_listing_changed: its visible entries now differ from the listing you read (an entry was added, removed or renamed), so read it again and revise the plan for those entries. directory_listing_unbound: your read predates listing-bound observations and the directory's metadata changed; one fresh read binds its listing. not_a_directory or directory_unobservable: the path is gone, is no longer a directory or cannot be read. A metadata-only change (modification time) with the same visible entries never makes a directory stale.");
+    }
     json!({"content":[{"type":"text","text":value.to_string()}],"structuredContent":value,"isError":true})
 }
 fn coverage(
@@ -1567,11 +1689,7 @@ fn read_at(
         let identity = planning_observation(i)
             .then(|| held.metadata().map(|m| file_identity(&m)))
             .transpose()?;
-        let mut entries = fs::read_dir(format!("/proc/self/fd/{}", held.as_raw_fd()))?
-            .map(|e| e.map(|e| e.file_name().to_string_lossy().into_owned()))
-            .collect::<Result<Vec<_>, _>>()?;
-        entries.retain(|s| safe(s).is_ok());
-        entries.sort();
+        let entries = directory_listing(&held)?;
         let total = entries.len();
         let mut selected = Vec::new();
         for entry in entries.into_iter().skip(start - 1).take(limit) {
@@ -1593,12 +1711,15 @@ fn read_at(
                     "project_unobservable_changed_while_reading",
                 ));
             }
+            // The planning observation is the listing the reader received, so a later
+            // metadata-only change (an entry created and removed again) keeps it valid.
+            let listing = listing_identity(start, &selected, total)?;
             save_read_coverage(
                 store,
                 i,
                 c,
                 path,
-                &json!({"sha256":"directory","file_identity":identity}),
+                &json!({"sha256":"directory","file_identity":identity,"listing":listing}),
                 binding,
             )?;
         }
@@ -2901,6 +3022,105 @@ mod long_line_tests {
         assert!(changed().is_empty());
         assert!(refuse(&new).is_none());
         assert!(owed().is_null());
+    }
+    /// A directory planning observation is the listing the coordinator received: an
+    /// incidental metadata change (an entry created and removed again, as a busy
+    /// scratch directory does) keeps it valid, a changed listing is named as such.
+    #[test]
+    fn directory_plan_input_binds_the_received_listing_not_its_metadata() {
+        let (f, store, _, _) = reviewer();
+        let coordinator = store
+            .write(|db| {
+                db.execute(
+                    "UPDATE runtime_tasks SET state='PLANNING' WHERE task_id='t'",
+                    [],
+                )?;
+                let owner = cortex_core::ownership::OwnerEpoch {
+                    owner: "owner".into(),
+                    epoch: 1,
+                };
+                let c = channels::issue_tx(db, "t", &owner, channels::Principal::Coordinator)?;
+                channels::bind_session_tx(db, &c, "planner")?;
+                Ok(c)
+            })
+            .unwrap();
+        let identity = store
+            .read(|db| {
+                channels::authenticate(db, &coordinator.channel_id, coordinator.secret(), true)
+            })
+            .unwrap();
+        let dir = f.0.join("scratch");
+        fs::create_dir(&dir).unwrap();
+        for name in ["a", "b", "c"] {
+            fs::write(dir.join(name), name).unwrap();
+        }
+        let listed = page(&store, &identity, &coordinator, json!({"path":"scratch"}));
+        assert_eq!(listed["entries"], json!(["a", "b", "c"]));
+        let receipt = read_state(&store, &identity, &coordinator, "scratch", None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(receipt["listing"]["complete"], true);
+        assert_eq!(receipt["listing"]["total"], 3);
+        let refuse = || {
+            store
+                .write(|db| plan_inputs_refusal(db, &f.0, "t", &coordinator.channel_id, None))
+                .unwrap()
+        };
+        assert!(refuse().is_none());
+
+        // Metadata changes, the visible entries do not.
+        let before = file_identity(&dir.metadata().unwrap());
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(dir.join("transient"), "x").unwrap();
+        fs::remove_file(dir.join("transient")).unwrap();
+        assert_ne!(before, file_identity(&dir.metadata().unwrap()));
+        assert!(refuse().is_none());
+
+        // A genuinely changed listing is refused with a directory-specific reason.
+        fs::write(dir.join("d"), "d").unwrap();
+        let refusal = refuse().unwrap();
+        let body = &refusal["structuredContent"];
+        assert_eq!(body["code"], "plan_inputs_changed");
+        assert_eq!(body["paths"], json!(["scratch"]));
+        assert_eq!(
+            body["directories"],
+            json!([{"path":"scratch","reason":"directory_listing_changed"}])
+        );
+        assert!(body["directory_message"]
+            .as_str()
+            .unwrap()
+            .contains("directory_listing_changed"));
+        // Re-reading binds the new listing and settles the input.
+        page(&store, &identity, &coordinator, json!({"path":"scratch"}));
+        assert!(refuse().is_none());
+
+        // An incomplete page binds only what it received, with its explicit offset.
+        page(
+            &store,
+            &identity,
+            &coordinator,
+            json!({"path":"scratch","offset":1,"limit":2}),
+        );
+        let receipt = read_state(&store, &identity, &coordinator, "scratch", None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(receipt["listing"]["complete"], false);
+        assert_eq!(receipt["listing"]["count"], 2);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(dir.join("transient"), "x").unwrap();
+        fs::remove_file(dir.join("transient")).unwrap();
+        assert!(refuse().is_none());
+        fs::remove_file(dir.join("a")).unwrap();
+        assert_eq!(
+            refuse().unwrap()["structuredContent"]["directories"][0]["reason"],
+            "directory_listing_changed"
+        );
+        // A directory that is gone says so.
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(
+            refuse().unwrap()["structuredContent"]["directories"][0]["reason"],
+            "not_a_directory"
+        );
     }
     #[test]
     fn plan_input_rehash_respects_its_budget_and_refuses_special_entries() {

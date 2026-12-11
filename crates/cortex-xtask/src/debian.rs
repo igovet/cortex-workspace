@@ -326,7 +326,7 @@ fn normalize_modes(dir: &Path) -> Res<()> {
 }
 
 /// Maintainer scripts shipped in `DEBIAN/` (templates in `packaging/debian`).
-pub const MAINTAINER_SCRIPTS: [&str; 3] = ["preinst", "postinst", "prerm"];
+pub const MAINTAINER_SCRIPTS: [&str; 4] = ["preinst", "postinst", "prerm", "postrm"];
 
 fn render_maintainer_script(template: &str, package_name: &str, unit: &str) -> String {
     template
@@ -339,7 +339,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn upgrade_scripts_quiesce_mark_and_restart_per_channel() {
+    fn upgrade_scripts_hold_quiesce_and_restart_per_channel() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         for (package, unit) in [
             ("cortex-workspace", "cortex-workspace.service"),
@@ -365,13 +365,22 @@ mod tests {
                 rendered.insert(script, body);
             }
             let marks = format!("/run/{package}/upgrade-active");
+            let held = format!("$marks/$uid.{unit}.held");
             for script in ["preinst", "prerm"] {
                 let body = &rendered[script];
                 assert!(body.contains(&format!("marks={marks}")));
-                assert!(body.contains(&format!("is-active --quiet {unit}")));
-                assert!(body.contains(&format!("userctl stop {unit}")));
+                // The hold comes before the stop, so no start request runs half-replaced files.
+                let hold = body
+                    .find(&format!("userctl mask --runtime {unit}"))
+                    .unwrap();
+                let check = body.find(&format!("userctl is-active {unit}")).unwrap();
+                let stop = body.find(&format!("userctl stop {unit}")).unwrap();
+                assert!(hold < check && check < stop, "{script} holds, then stops");
+                assert!(body.contains(&format!(": > \"{held}\"")));
+                assert!(body.contains("masked|masked-runtime) ;;"));
+                assert!(body.contains("active|activating|reloading|refreshing)"));
                 assert!(body.contains("/usr/bin/timeout 45"));
-                assert!(body.contains(r#"$marks/$uid.{unit}"#.replace("{unit}", unit).as_str()));
+                assert!(body.contains(r#"$marks/$uid.{unit}""#.replace("{unit}", unit).as_str()));
             }
             assert!(rendered["preinst"].contains("upgrade) ;;"));
             assert!(rendered["prerm"].contains("upgrade|failed-upgrade)"));
@@ -379,9 +388,21 @@ mod tests {
             let post = &rendered["postinst"];
             assert!(post.contains("configure|abort-upgrade"));
             assert!(post.contains(&format!("marks={marks}")));
+            let lift = post
+                .find(&format!("userctl unmask --runtime {unit}"))
+                .unwrap();
+            let start = post.find(&format!("userctl start {unit}")).unwrap();
+            assert!(lift < start, "postinst lifts the hold, then starts");
+            assert!(post.contains(&format!("[ -e \"{held}\" ]")));
             assert!(post.contains(&format!("userctl restart {unit}")));
             assert!(post.contains(&format!("userctl try-restart {unit}")));
             assert!(post.contains(r#"rm -rf "$marks""#));
+            let abort = &rendered["postrm"];
+            assert!(abort.contains("abort-upgrade) ;;"));
+            assert!(abort.contains(&format!("marks={marks}")));
+            assert!(abort.contains(&format!("unmask --runtime {unit}")));
+            assert!(abort.contains(&format!("rm -f \"{held}\"")));
+            assert!(!abort.contains("rm -rf"), "postrm keeps the stop markers");
         }
     }
 

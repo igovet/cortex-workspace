@@ -426,13 +426,119 @@ pub fn inside() -> Res<()> {
     }
     stage1?;
 
+    // Every start of the unit records the package state it began in. A desktop-style start
+    // request (reload, then start --no-block) repeats throughout the replacement; the upgrade
+    // hold must refuse it, and exactly one invocation must begin, after unpack.
+    let starts = home.join("unit-starts");
+    let probe = Path::new("/usr/local/lib/cortex-gate-start-probe");
+    write(
+        probe,
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$(/usr/bin/dpkg-query --show --showformat='${{Status}}' {PACKAGE} 2>&1)\" >> \"$1\"\n"
+        ),
+    )?;
+    chmod(probe, 0o755)?;
+    let dropin = Path::new("/etc/systemd/user").join(format!("{UNIT}.d"));
+    std::fs::create_dir_all(&dropin).map_err(|e| e.to_string())?;
+    write(
+        &dropin.join("gate-start-probe.conf"),
+        &format!(
+            "[Service]\nExecStartPre={} %h/unit-starts\n",
+            probe.display()
+        ),
+    )?;
+    require(ctl(&["daemon-reload"])?.code == 0, "daemon-reload failed")?;
+    let _ = std::fs::remove_file(&starts);
     let before = pid()?;
-    install(&archive_text, false, true)?;
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let (requests, refused) = std::thread::scope(|scope| -> Res<(u32, u32)> {
+        let requester = scope.spawn(|| {
+            let (mut requests, mut refused) = (0u32, 0u32);
+            while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                let _ = ctl(&["daemon-reload"]);
+                if let Ok(c) = ctl(&["start", "--no-block", UNIT]) {
+                    requests += 1;
+                    if c.code != 0 {
+                        refused += 1;
+                    }
+                }
+                sleep_ms(100);
+            }
+            (requests, refused)
+        });
+        let installed = install(&archive_text, false, true);
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        let counts = requester.join().map_err(|_| "start requester panicked")?;
+        installed.map(|_| counts)
+    })?;
     wait_for(
         "upgrade_did_not_restart_running_unit",
         Box::new(|| active() && pid().unwrap_or(before) != before),
     )?;
     outcome("active_manager_upgrade_restart", vec![]);
+    // A late duplicate would appear within the unit's start time; give it the chance.
+    sleep_ms(3000);
+    let began: Vec<String> = read_to_string(&starts)?
+        .lines()
+        .map(str::to_string)
+        .collect();
+    require(refused > 0, "upgrade_hold_never_refused_a_start_request")?;
+    require(
+        began.len() == 1,
+        &format!("upgrade_started_unit_{}_times: {began:?}", began.len()),
+    )?;
+    require(
+        began
+            .iter()
+            .all(|state| state.ends_with(" half-configured") || state.ends_with(" installed")),
+        &format!("unit_started_before_configuration: {began:?}"),
+    )?;
+    require(
+        !runtime.join("systemd/user").join(UNIT).exists()
+            && !Path::new("/run")
+                .join(PACKAGE)
+                .join("upgrade-active")
+                .exists(),
+        "upgrade_hold_not_lifted",
+    )?;
+    outcome(
+        "upgrade_holds_start_requests_until_configure",
+        vec![
+            ("start_requests", n(requests as i64)),
+            ("refused_during_replacement", n(refused as i64)),
+            ("invocations", n(began.len() as i64)),
+        ],
+    );
+    // Abort path: the hold placed for an upgrade is lifted by postrm abort-upgrade and the
+    // previous package's postinst abort-upgrade starts the stopped instance again.
+    let script = |name: &str| format!("/var/lib/dpkg/info/{PACKAGE}.{name}");
+    let _ = std::fs::remove_file(&starts);
+    run_ok(&[script("prerm").as_str(), "upgrade", "9.9.9"])?;
+    require(!active(), "abort_prerm_did_not_stop_unit")?;
+    require(
+        ctl(&["start", "--no-block", UNIT])?.code != 0,
+        "abort_hold_did_not_refuse_start",
+    )?;
+    run_ok(&[script("postrm").as_str(), "abort-upgrade", "9.9.9"])?;
+    require(
+        !runtime.join("systemd/user").join(UNIT).exists() && !active(),
+        "abort_postrm_did_not_lift_hold_only",
+    )?;
+    run_ok(&[script("postinst").as_str(), "abort-upgrade", "9.9.9"])?;
+    wait_for("abort_postinst_did_not_start_unit", Box::new(|| active()))?;
+    require(
+        read_to_string(&starts)?.lines().count() == 1,
+        "abort_started_unit_more_than_once",
+    )?;
+    outcome("aborted_upgrade_lifts_hold_and_resumes", vec![]);
+    std::fs::remove_dir_all(&dropin).map_err(|e| e.to_string())?;
+    std::fs::remove_file(probe).map_err(|e| e.to_string())?;
+    require(ctl(&["daemon-reload"])?.code == 0, "daemon-reload failed")?;
+    // The unit's crash-loop guard allows five starts a minute; later steps start it again.
+    require(
+        ctl(&["reset-failed", UNIT])?.code == 0,
+        "reset-failed failed",
+    )?;
     let sentinel = home.join("preserved-data");
     write(&sentinel, "preserve")?;
     remove()?;
@@ -458,7 +564,7 @@ pub fn inside() -> Res<()> {
             .join(UNIT),
     )
     .map_err(|e| e.to_string())?;
-    for script in ["preinst", "postinst", "prerm"] {
+    for script in crate::debian::MAINTAINER_SCRIPTS {
         std::fs::remove_file(stage.join("DEBIAN").join(script)).map_err(|e| e.to_string())?;
     }
     let control = stage.join("DEBIAN/control");

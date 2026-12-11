@@ -703,6 +703,73 @@ pub fn outcome_diagnosis(plan: &Value) -> Value {
         "defined_outcome_ids":ids,
     })
 }
+/// Which `plan_outcome_verification_order` condition a plan violates, in the order
+/// [`validate_outcomes`] checks them: `reason`, the plan `field` to change, the
+/// outcome ids involved and how to correct it. Only the plan's own ids are echoed.
+pub fn verification_order_diagnosis(plan: &Value) -> Value {
+    let outcomes: Vec<&Value> = plan["outcomes"].as_array().into_iter().flatten().collect();
+    let id = |o: &Value| o["id"].as_str().map(str::to_owned);
+    let deferred = |o: &Value| o.get("deferred").is_some_and(|d| !d.is_null());
+    let has_verification = plan["verification"]
+        .as_array()
+        .is_some_and(|v| !v.is_empty());
+    let marked: Vec<&&Value> = outcomes
+        .iter()
+        .filter(|o| o.get("after_verification").is_some())
+        .collect();
+    let ids = |list: &[&&Value]| list.iter().filter_map(|o| id(o)).collect::<Vec<_>>();
+    let not_true: Vec<&&Value> = marked
+        .iter()
+        .copied()
+        .filter(|o| o["after_verification"] != true)
+        .collect();
+    if !not_true.is_empty() {
+        return json!({"reason":"after_verification_not_true","field":"plan.outcomes[].after_verification",
+            "outcome_ids":ids(&not_true),
+            "correction":"after_verification is either true or omitted. Remove it from these outcomes, or set it to true on a deferred outcome."});
+    }
+    let not_deferred: Vec<&&Value> = marked.iter().copied().filter(|o| !deferred(o)).collect();
+    if !not_deferred.is_empty() {
+        return json!({"reason":"after_verification_not_deferred","field":"plan.outcomes[].deferred",
+            "outcome_ids":ids(&not_deferred),
+            "correction":"Only a deferred outcome waits for verification. Give these outcomes a deferred reason, or remove after_verification and deliver them in tasks[].delivers."});
+    }
+    if !marked.is_empty() && !has_verification {
+        return json!({"reason":"after_verification_without_verification","field":"plan.verification",
+            "outcome_ids":ids(&marked),
+            "correction":"An outcome deferred until after verification needs this plan's verification commands. Add the checks of the current phase to plan.verification, or remove after_verification."});
+    }
+    let required: BTreeSet<&str> = plan["verification_requires_outcomes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let conflicting: Vec<&&Value> = marked
+        .iter()
+        .copied()
+        .filter(|o| o["id"].as_str().is_some_and(|id| required.contains(id)))
+        .collect();
+    if !conflicting.is_empty() {
+        return json!({"reason":"deferred_outcome_required_by_verification",
+            "field":"plan.verification_requires_outcomes","outcome_ids":ids(&conflicting),
+            "conflicting_fields":["plan.outcomes[].after_verification","plan.verification_requires_outcomes"],
+            "correction":"These outcomes are deferred until after verification and also listed as inputs of that verification. Remove their ids from verification_requires_outcomes, or deliver them in this plan (tasks[].delivers) without after_verification."});
+    }
+    let delivered = plan["tasks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|t| t["delivers"].as_array().into_iter().flatten())
+        .filter_map(Value::as_str)
+        .any(|d| outcomes.iter().any(|o| o["id"] == d));
+    if !marked.is_empty() && !delivered {
+        return json!({"reason":"no_current_delivery","field":"plan.tasks[].delivers",
+            "outcome_ids":ids(&marked),"delivered_outcome_count":0,
+            "correction":"A plan that defers outcomes until after verification must deliver at least one outcome now: the verification checks the current phase's work. List at least one outcome id in a task's delivers (carried_outcomes do not count), or remove after_verification and defer the outcomes to a later plan."});
+    }
+    json!({"reason":"unclassified","field":"plan.outcomes"})
+}
 /// The goal outcomes of a stored plan, or None for a plan accepted before plans
 /// named them (legacy) or no plan at all.
 pub fn stored_outcomes(plan: &Value) -> Option<Vec<Value>> {

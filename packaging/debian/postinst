@@ -1,8 +1,8 @@
 #!/bin/sh
 # Best effort for active user managers only. Never enable linger or change user data.
-# Instances that preinst/prerm stopped for an upgrade are started again (also after an aborted
-# upgrade) by a restart, so one a desktop window started again during unpack also moves onto the new files;
-# still-active instances are restarted onto the new files. Markers are then cleared.
+# Lifts the upgrade hold that preinst/prerm placed and starts exactly the instances they stopped
+# (also after an aborted upgrade); active instances of managers that were not held are restarted
+# onto the new files. Markers are then cleared.
 case "$1" in configure|abort-upgrade) ;; *) exit 0;; esac
 marks=/run/@PACKAGE@/upgrade-active
 for directory in /run/user/[0-9]*; do
@@ -17,9 +17,16 @@ for directory in /run/user/[0-9]*; do
             /usr/bin/systemctl --user "$@" >/dev/null 2>&1 || :
     }
     userctl daemon-reload
-    # restart, not start: an open desktop window can start the service again while dpkg unpacks, so
-    # an instance may already be running the replaced binary; restart moves it onto the new files.
-    if [ -e "$marks/$uid.@UNIT@" ]; then
+    if [ -e "$marks/$uid.@UNIT@.held" ]; then
+        # start, not restart: while the hold stood nothing could start the unit, so an instance a
+        # desktop window started after the hold was lifted already runs these files.
+        userctl unmask --runtime @UNIT@
+        if [ -e "$marks/$uid.@UNIT@" ]; then
+            userctl start @UNIT@
+        fi
+    elif [ -e "$marks/$uid.@UNIT@" ]; then
+        # Stopped without a hold (the prerm of an earlier version): a desktop window may have
+        # started it again from the replaced files, so restart moves it onto the new files.
         userctl restart @UNIT@
     else
         userctl try-restart @UNIT@

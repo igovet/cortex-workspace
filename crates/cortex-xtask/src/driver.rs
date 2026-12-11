@@ -395,6 +395,7 @@ pub fn snapshot(root: &Path, destination: &Path) -> Res<()> {
         "packaging/debian/preinst",
         "packaging/debian/postinst",
         "packaging/debian/prerm",
+        "packaging/debian/postrm",
         "package-identity.json",
         "packaging/systemd/user/cortex-workspace.service",
         "packaging/systemd/user/cortex-workspace-dev.service",
