@@ -724,6 +724,8 @@ export type WorkspaceCommand =
   | { type: "abort_merge"; taskId: string; now?: number; discardLegacy?: true }
   /** Merges the task's target branch into its own branch, once the owner confirmed it for the result they reviewed (`digest`). */
   | { type: "update_from_target"; taskId: string; confirmed: boolean; digest: string; now?: number }
+  /** Withdraws the owner's queued merge; the task is back in Ready to merge. */
+  | { type: "cancel_queued_merge"; taskId: string; now?: number }
   | { type: "retry_delivery"; messageId: string }
   | { type: "inspect_merge" | "request_merge_checks"; taskId: string; conflictId: string | null }
   | { type: "resolve_with_cortex"; taskId: string; conflictId?: string; guidance?: string; attachments?: AttachmentInput[]; now?: number }

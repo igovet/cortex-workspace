@@ -3424,6 +3424,8 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
         return ok();
       // Bound to the result the owner reviewed; the machine merges the target into the task branch, never the other way.
       case "update_from_target": await machine("product.integrate", task(command.taskId), { requestId, taskId: command.taskId, method: "update", confirmed: command.confirmed, digest: command.digest }); return ok();
+      // The owner withdraws the merge Cortex was to run by itself once another task released the files.
+      case "cancel_queued_merge": await machine("product.integrate", task(command.taskId), { requestId, taskId: command.taskId, method: "release_queued" }); return ok();
       case "abort_merge":
         await taskCall(task(command.taskId), {action:"abort_merge",taskId:command.taskId,
           ...(command.discardLegacy === true ? {discardLegacy:true,requestId} : {})});

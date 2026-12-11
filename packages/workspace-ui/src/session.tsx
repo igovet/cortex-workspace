@@ -21,7 +21,7 @@ import { ActionBar, Page, StatusLane, Whole, type StripItem } from "./layout";
 import { TaskActions, TaskWorkDetails, taskWhyId, titleBlock } from "./task-chrome";
 import { inConflict, mergeControls, repoOf, sentence, stale, taskCheckout } from "./review-model";
 import type { Route } from "./router";
-import { ANSWERED_TEXT, age, attemptsSpentOn, automaticFinishTarget, clock, finishHandoff, humanStatus, ownerHold, replanStopping, reviewDeadEnd, sprintRoute, stopReason, type OwnerHold } from "./selectors";
+import { ANSWERED_TEXT, age, attemptsSpentOn, automaticFinishTarget, clock, finishHandoff, humanStatus, ownerHold, queuedSquash, queuedSquashLine, releasedSquash, replanStopping, reviewDeadEnd, sprintRoute, stopReason, type OwnerHold } from "./selectors";
 import { inTask, plainReason } from "./status-text";
 import { dispatchFace, dispatchReason, runtimeMergeNotice, attemptsByNode, closeBlocked, contextOf, coordinatorLine, duration, elapsedOf, isFinished, messageDelivery, reviewLine, workersOutcome, phases, resumeState, sessionModel, taskSettings, tokens, unconfirmedState, verificationFace, workerLabel, workerState, workingNow, actorWorking, actorLine, type SessionModel } from "./session-model";
 import { externalWaiters, stateChip } from "./session-model";
@@ -1887,6 +1887,11 @@ export function TaskPage(props: { id: string }) {
   const evidence: StripItem = { id: "evidence", tone: "warn", icon: <I n="hourglass" s={14} class="st-warn" />, get text() { return `${run()?.text ?? ""}. ${run()?.why ?? ""}`; } };
   // A cancelled or failed run is final: say it is not resumed, instead of leaving the owner to look for Resume.
   const final: StripItem = { id: "final", tone: "info", icon: <I n="x-circle" s={14} class="faint" />, get text() { return run()?.why ?? ""; } };
+  // The owner's confirmed merge waits for files another task still writes: it runs by itself, and the owner may withdraw it.
+  const queuedMerge: StripItem = { id: "queued-merge", tone: "info", role: "status", icon: <I n="hourglass" s={14} class="st-run" />,
+    get text() { const q = queuedSquash(m().view.task); return q ? queuedSquashLine(q) : ""; },
+    action: <button class="btn btn-line btn-sm" data-cancel-queued-merge {...ws.needs("cancel_queued_merge")} onClick={() => void ws.busy(ws.run({ type: "cancel_queued_merge", taskId: props.id, now: ws.store.clock() }))}>Cancel queued merge</button> };
+  const releasedMerge: StripItem = { id: "released-merge", tone: "warn", role: "status", icon: <I n="alert" s={14} class="st-warn" />, get text() { return releasedSquash(m().view.task) ?? ""; } };
   const unverified: StripItem = { id: "unverified", tone: "warn", icon: <I n="alert" s={14} class="st-warn" />, text: "Not verified. This task was closed as is, and the warning stays with its result." };
   // Authentication loss is an owner action, even when another engine is still
   // servicing the workspace. Keep it on the task status lane so it cannot be
@@ -1961,6 +1966,7 @@ export function TaskPage(props: { id: string }) {
     ...(run()?.kind === "automatic" && m().view.task.observedPhase === "recovery" && m().view.task.status === "working" ? [recovering] : []),
     ...(run()?.kind === "evidence" && (m().mode === "paused" || m().mode === "live") ? [evidence] : []),
     ...(run()?.kind === "final" && (m().mode === "ended" || (m().mode === "review" && m().view.task.status === "failed")) ? [final] : []),
+    ...(queuedSquash(m().view.task) ? [queuedMerge] : releasedSquash(m().view.task) ? [releasedMerge] : []),
     ...(m().view.task.notVerifiedByCortex && m().view.task.closedAs === "as_is" ? [unverified] : []),
     ...(authIncident() && authEngine() && !authResolved() ? [engineAuth] : []),
     ...(m().view.task.closedAs === "unconfirmed" ? [{

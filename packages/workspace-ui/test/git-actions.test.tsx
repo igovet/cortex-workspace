@@ -7,8 +7,8 @@ import { capabilityOf, emptySession, emptyWorkspace, MACHINE_COMMANDS, type Comm
 import { Workspace } from "../src";
 import { DETACHED, DIRTY, DIVERGED, gitItems, gitPrimary, PR_UNKNOWN, RUNNING, STOPPED, type GitFacts } from "../src/git-actions-model";
 import { openTargets } from "../src/git-actions";
-import { buildIndex } from "../src/selectors";
-import { draftTask, flush, projection } from "./support";
+import { buildIndex, readyLabel } from "../src/selectors";
+import { draftTask, flush, projection, stoppedMerge } from "./support";
 
 const checkout = (patch: Partial<RepoCheckout> = {}): RepoCheckout => ({ id: "p:main", projectId: "p", kind: "main", branch: "main", path: "/p", taskId: null, label: null, base: "origin/main", upstream: "origin/main", ahead: 0, behind: 0, behindOf: {}, files: [], draft: "", sources: {}, updateConflict: null, ...patch });
 const file = (path: string, stage: "staged" | "unstaged" | "untracked" = "unstaged") => ({ path, status: "M" as const, add: 1, del: 0, hunks: [], stage });
@@ -586,6 +586,48 @@ describe("the band on screen", () => {
     expect(p.commands.map(c => c.payload)).toEqual([
       { type: "update_from_target", taskId: "t", confirmed: true, digest: "d", now: expect.any(Number) },
     ]);
+  });
+});
+
+describe("a merge the owner confirmed that waits for another task's files", () => {
+  const queued = (state: "waiting" | "released", reason?: string) => ({ ...ready, merge: { ...stoppedMerge(), gitState: "completed", finished: true,
+    queuedSquash: { ref: "qs-1", state, holder: "h", holderTitle: "Other task", files: 3, targetBranch: "main", text: "", ...(reason ? { reason } : {}) } } }) as typeof ready;
+  const wt = () => checkout({ id: "p:wt", kind: "worktree", branch: "task/fix", taskId: "t", path: "/w" });
+
+  it("offers no merge, pull request or Merge… entry while it waits, and brings them back when it is released", async () => {
+    expect(gitItems(facts(world(wt(), ready))).map(i => i.id)).toEqual(expect.arrayContaining(["merge", "pr"]));
+    expect(gitPrimary(facts(world(wt(), ready)))).toMatchObject({ id: "merge" });
+    const waiting = world(wt(), queued("waiting"));
+    expect(gitItems(facts(waiting)).map(i => i.id)).not.toContain("merge");
+    expect(gitItems(facts(waiting)).map(i => i.id)).not.toContain("pr");
+    expect(gitPrimary(facts(waiting)).id).not.toBe("merge");
+    const { root } = await open(waiting, "/m/local/t/t");
+    expect(menuLabels(root)).not.toContain("Merge locally…");
+    expect([...root.querySelectorAll("button")].filter(b => /^(Merge|Create PR|Review and merge)…/.test(b.textContent ?? ""))).toEqual([]);
+    const back = world(wt(), queued("released", "The other task wrote the same files again"));
+    expect(gitItems(facts(back)).map(i => i.id)).toEqual(expect.arrayContaining(["merge", "pr"]));
+    expect(gitPrimary(facts(back))).toMatchObject({ id: "merge" });
+  });
+
+  it("shows the persistent block with the holder and the file count, and Cancel queued merge sends the release", async () => {
+    const p = port(() => ({}), undefined, MACHINE_COMMANDS.map(capabilityOf));
+    const { root } = await open(world(wt(), queued("waiting")), "/m/local/t/t", p);
+    const text = root.textContent ?? "";
+    expect(text).toContain("Merge into main is queued. Cortex merges it as soon as «Other task» finishes writing 3 files. Nothing else is needed from you.");
+    expect(text).not.toContain("Open Ready to merge");
+    const view = buildIndex(world(wt(), queued("waiting")), 1).views[0];
+    expect(view.fact.text).toBe("Merge queued");
+    expect(readyLabel(view.task, "main")).toBe("Merge queued");
+    root.querySelector<HTMLButtonElement>("[data-cancel-queued-merge]")!.click(); await settle();
+    expect(p.commands.map(c => c.payload)).toEqual([{ type: "cancel_queued_merge", taskId: "t", now: expect.any(Number) }]);
+  });
+
+  it("says why it was released in plain words and shows no queued block", async () => {
+    const { root } = await open(world(wt(), queued("released", "The other task wrote the same files again")), "/m/local/t/t");
+    const text = root.textContent ?? "";
+    expect(text).toContain("The queued merge into main did not run. The other task wrote the same files again. You can merge it again.");
+    expect(text).not.toContain("is queued");
+    expect(root.querySelector("[data-cancel-queued-merge]")).toBeNull();
   });
 });
 

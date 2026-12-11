@@ -1753,6 +1753,13 @@ and the same squash runs by itself on the first pass after those files are relea
 (every runtime task event of the project wakes that pass). A queued squash that can
 no longer run is released with its reason; `WORKSPACE_FINISH_CONFIRMATION` records
 queueing and release.
+While it waits, the task reads **Merge queued**, every Merge, Finish and Create PR
+entry point of that task is hidden, and the conversation keeps a status block with
+the holder and the file count and a **Cancel queued merge** action
+(`product.integrate` with `method: release_queued`, which releases the squash
+with the reason "You cancelled the queued merge"). A released squash shows its
+reason in plain words and the Merge entry points return; a completed one becomes
+the normal **Merged into <target>** result.
 
 The owner's **Update from <target>** takes the same route when it stops at
 conflicts: the service marks the merge `merge.finishUpdate` with `origin: update`

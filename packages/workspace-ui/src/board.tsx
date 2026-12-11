@@ -11,7 +11,7 @@ import { A, Count, FactLine, I, Keyed, MenuItem, navigateMenu, Pop, RowList } fr
 import { Page, StatusLane, Strip, Toolbar, type StripItem } from "./layout";
 import { defaultCheckout, repoOf, taskCheckout, unavailableCheckout } from "./review-model";
 import type { ProjectView, Route, Scope } from "./router";
-import { age, automaticAcceptanceHold, awaitsOwner, bySprint, cardFact, clock, columnsOf, COLUMNS, decisionRoute, inScope, nothingToCommit, planningNeedsOwner, projectsOn, rowIcon, sameBranch, sprintRoute, sprintTitle, sprintView, type ColumnId, type GroupedRow, type ProjectSummary, type TaskView } from "./selectors";
+import { age, automaticAcceptanceHold, awaitsOwner, bySprint, cardFact, clock, columnsOf, COLUMNS, decisionRoute, inScope, nothingToCommit, planningNeedsOwner, queuedSquash, projectsOn, rowIcon, sameBranch, sprintRoute, sprintTitle, sprintView, type ColumnId, type GroupedRow, type ProjectSummary, type TaskView } from "./selectors";
 import { taskActionsFor, taskRoute, type TaskAction } from "./task-actions-model";
 import { taskContextMenu, TaskMenuButton } from "./task-menu-trigger";
 import { resumeState } from "./session-model";
@@ -48,7 +48,7 @@ function primaryAction(v: TaskView, actions: TaskAction[]): { label: string; kin
     case "todo": return get("start");
     case "work": return run?.action === "continue_task" ? get("resume") : v.task.status === "working" ? { label: "Open", kind: "go", line: true } : null;
     case "review": return { label: "Review", kind: "go" };
-    case "merge": return { label: v.project.hasGit === false || v.task.integrationFacts?.alreadyInTarget || nothingToCommit(v.task) ? "Close task…" : sameBranch(v.task, v.target) ? v.task.integrationFacts?.commitAvailable ? `Commit to ${v.target}…` : "Review task" : "Merge…", kind: "go" };
+    case "merge": return queuedSquash(v.task) ? null : { label: v.project.hasGit === false || v.task.integrationFacts?.alreadyInTarget || nothingToCommit(v.task) ? "Close task…" : sameBranch(v.task, v.target) ? v.task.integrationFacts?.commitAvailable ? `Commit to ${v.target}…` : "Review task" : "Merge…", kind: "go" };
     default: return null;
   }
 }

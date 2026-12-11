@@ -9,7 +9,7 @@ import { Lazy, Windowed } from "./windowed";
 import { A, I, Keyed, LazyDetails, MenuItem, Pop } from "./kit";
 import { ActionBar, Page, Region, Row, SectionHead, Strip, Toolbar, revealWhenCut } from "./layout";
 import type { Route } from "./router";
-import { automaticAcceptanceHold, automaticFinishOffer, automaticStaleResultHold, checkCounts, clock, finishHandoff, humanStatus, ownerHold, readyStep, sameBranch } from "./selectors";
+import { automaticAcceptanceHold, automaticFinishOffer, automaticStaleResultHold, checkCounts, clock, finishHandoff, humanStatus, ownerHold, queuedSquash, readyStep, sameBranch } from "./selectors";
 import { acceptBlocked, acceptOffered, changesOffered, checksLine, firstChanged, mergeBlocked, openChecks, reviewFor, sentence, stale, taskCheckout } from "./review-model";
 import { checkWhy, closeBlocked, type SessionModel } from "./session-model";
 import { CHECK_ICON } from "./worker";
@@ -264,7 +264,7 @@ export function ReviewBar(props: { requestChanges?: () => void; m: SessionModel 
       <Show when={contained() && t().status === "ready_to_merge"}><A class="btn btn-primary" to={ready()}>Review closure</A></Show>
       <Show when={!contained() && reviewActionsShown(props.m) && !stale(t())}>
         <Show when={reviewing() && t().reviewActions?.pending !== true}><button class="btn btn-line" {...ws.needs("request_changes")} onClick={() => props.requestChanges?.()}>Request changes…</button></Show>
-        <Show when={t().status === "ready_to_merge"} fallback={<Show when={acceptOffered(t())}><AcceptButton m={props.m} describedBy={describedBy()} /></Show>}><Show when={!t().acceptance}><AcceptButton m={props.m} line describedBy={describedBy()} /></Show><Show when={props.m.view.project.hasGit !== false} fallback={<button class="btn btn-primary" {...ws.needs("close_task")} aria-disabled={closeBlocked(props.m) ? "true" : undefined} data-why={closeBlocked(props.m) ?? undefined} onClick={() => { if (!closeBlocked(props.m)) ws.closeTask(t().id); }}>Close task…</button>}><A class="btn btn-primary" to={ready()}>{sameBranch(t(), props.m.view.target) ? "Finish task" : "Open Ready to merge"}</A></Show></Show>
+        <Show when={t().status === "ready_to_merge"} fallback={<Show when={acceptOffered(t())}><AcceptButton m={props.m} describedBy={describedBy()} /></Show>}><Show when={!t().acceptance}><AcceptButton m={props.m} line describedBy={describedBy()} /></Show><Show when={props.m.view.project.hasGit !== false} fallback={<button class="btn btn-primary" {...ws.needs("close_task")} aria-disabled={closeBlocked(props.m) ? "true" : undefined} data-why={closeBlocked(props.m) ?? undefined} onClick={() => { if (!closeBlocked(props.m)) ws.closeTask(t().id); }}>Close task…</button>}><Show when={!queuedSquash(t())}><A class="btn btn-primary" to={ready()}>{sameBranch(t(), props.m.view.target) ? "Finish task" : "Open Ready to merge"}</A></Show></Show></Show>
       </Show>
     </ActionBar>
     <Show when={!contained()}><AcceptBlocker m={props.m} id={why} /></Show>
@@ -340,7 +340,7 @@ export function ResultCard(props: { m: SessionModel; reviewInDock?: boolean; act
   const actions = () => <ActionBar place="card" class="rv-card-f" label="Result actions" start={<><Show when={props.m.view.project.hasGit !== false}><A class="btn btn-primary rv-review-link" to={changes()}>Review changes</A></Show><Show when={props.askAboutResult && !stale(t())}><button type="button" class="lnk" onClick={props.askAboutResult}>{ws.t("askAboutResult")}…</button></Show></>}>
       <Show when={reviewHere() && reviewActionsShown(props.m) && !stale(t())}>
         <Show when={changesOffered(t()) && t().reviewActions?.pending !== true}><button class="btn btn-sm" {...ws.needs("request_changes")} onClick={() => props.requestChanges?.()}>{ws.t("resultRequestChanges")}…</button></Show>
-        <Show when={!automaticAcceptanceHold(props.m.view)}><Show when={t().status === "ready_to_merge"} fallback={<Show when={acceptOffered(t())}><AcceptButton m={props.m} small describedBy={describedBy()} /></Show>}><Show when={!t().acceptance}><AcceptButton m={props.m} small line describedBy={describedBy()} /></Show><Show when={props.m.view.project.hasGit !== false} fallback={<button class="btn btn-primary btn-sm" {...ws.needs("close_task")} aria-disabled={!!closeBlocked(props.m)} onClick={() => { if (!closeBlocked(props.m)) ws.closeTask(t().id); }}>Close task…</button>}><A class="btn btn-primary btn-sm" to={ready()}>{sameBranch(t(), props.m.view.target) ? "Finish task" : "Open Ready to merge"}</A></Show></Show></Show>
+        <Show when={!automaticAcceptanceHold(props.m.view)}><Show when={t().status === "ready_to_merge"} fallback={<Show when={acceptOffered(t())}><AcceptButton m={props.m} small describedBy={describedBy()} /></Show>}><Show when={!t().acceptance}><AcceptButton m={props.m} small line describedBy={describedBy()} /></Show><Show when={props.m.view.project.hasGit !== false} fallback={<button class="btn btn-primary btn-sm" {...ws.needs("close_task")} aria-disabled={!!closeBlocked(props.m)} onClick={() => { if (!closeBlocked(props.m)) ws.closeTask(t().id); }}>Close task…</button>}><Show when={!queuedSquash(t())}><A class="btn btn-primary btn-sm" to={ready()}>{sameBranch(t(), props.m.view.target) ? "Finish task" : "Open Ready to merge"}</A></Show></Show></Show></Show>
       </Show>
     </ActionBar>;
   return <div class="rcard">
@@ -507,7 +507,7 @@ export function ChangesPanel(props: { requestChanges?: () => void; m: SessionMod
       </>}>
         {/* A closed task has nothing left to commit from its review. */}
         <Show when={t().status !== "done" && t().status !== "closed_unverified"}><Show when={checkout()} fallback={<button class="btn btn-line" aria-disabled="true" data-why={ws.t("noCheckoutRecord")}>Commit…</button>}><A class="btn btn-line" to={commitTo()}>Commit…</A></Show></Show>
-        <Show when={!sameBranch(t(), props.m.view.target)}><span class="vr"></span><button class="btn btn-line" aria-disabled={blockedMerge() ? "true" : undefined} data-why={blockedMerge()} {...ws.needs("integrate")} onClick={() => { if (!blockedMerge()) ws.open({ kind: "merge", taskId: t().id, how: "squash" }); }}>Merge…</button></Show>
+        <Show when={!sameBranch(t(), props.m.view.target) && !queuedSquash(t())}><span class="vr"></span><button class="btn btn-line" aria-disabled={blockedMerge() ? "true" : undefined} data-why={blockedMerge()} {...ws.needs("integrate")} onClick={() => { if (!blockedMerge()) ws.open({ kind: "merge", taskId: t().id, how: "squash" }); }}>Merge…</button></Show>
       </ActionBar></Show>}>
       <Show when={bounded()} fallback={<>
         {top()}

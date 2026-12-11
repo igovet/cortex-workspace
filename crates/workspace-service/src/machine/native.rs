@@ -625,6 +625,9 @@ pub async fn run(
                 "product.integrate" if params["method"] == "sprint_merge" => {
                     super::integration::sprint_merge(root, project, state, params, &mut git).await
                 }
+                "product.integrate" if params["method"] == "release_queued" => {
+                    super::integration::beside::cancel(root, project, state, params)
+                }
                 "product.integrate" => {
                     super::integration::run(root, project, state, params, &mut git).await
                 }

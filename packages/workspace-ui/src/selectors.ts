@@ -132,7 +132,7 @@ export const closedAsIs = (task: Task) => task.notVerifiedByCortex || (!task.acc
   : task.acceptance ? `Closed as is, accepted${acceptedVersionSuffix(task.acceptance)}` : "Closed as is, verified";
 /** An answer that changed no files has nothing to commit; it is closed, never reviewed again or committed. */
 export const nothingToCommit = (task: Task) => task.integrationFacts?.noChanges === true && !task.integrationFacts.commitAvailable;
-export const readyLabel = (task: Task, target: string) => task.integrationFacts?.alreadyInTarget && task.integrationFacts.targetBranch === target ? `Already in ${target}` : nothingToCommit(task) ? "Nothing to commit" : sameBranch(task, target) ? task.integrationFacts?.commitAvailable ? `Commit to ${target}` : "Review task" : targetUnknown(task, target) ? "Ready to finish" : "Ready to merge";
+export const readyLabel = (task: Task, target: string) => queuedSquash(task) ? "Merge queued" : task.integrationFacts?.alreadyInTarget && task.integrationFacts.targetBranch === target ? `Already in ${target}` : nothingToCommit(task) ? "Nothing to commit" : sameBranch(task, target) ? task.integrationFacts?.commitAvailable ? `Commit to ${target}` : "Review task" : targetUnknown(task, target) ? "Ready to finish" : "Ready to merge";
 
 /** Recovery and stop reasons the runtime records as a code, in words. A stop that is not a lost turn or an unknown outcome
  *  (a result whose completion could not be confirmed, a step that could not continue) is a stop, not an interruption. */
@@ -411,10 +411,19 @@ export function finishUpdateState(task: Task): { kind: "question" | "updating"; 
 }
 
 /** A confirmed squash that waits for files another task still writes; Cortex merges by itself once they are released. */
-export function queuedSquash(task: Task): { text: string; holder: string; files: number } | null {
+export function queuedSquash(task: Task): { text: string; holder: string; holderTitle: string; files: number; target: string } | null {
   const q = task.merge?.queuedSquash;
   if (!q || q.state !== "waiting" || task.status === "done" || task.status === "closed_unverified") return null;
-  return { text: q.text || `Cortex will merge into ${q.targetBranch} as soon as «${q.holderTitle}» finishes writing ${q.files} file${q.files === 1 ? "" : "s"}`, holder: q.holder, files: q.files };
+  return { text: q.text || `Cortex will merge into ${q.targetBranch} as soon as «${q.holderTitle}» finishes writing ${q.files} file${q.files === 1 ? "" : "s"}`, holder: q.holder, holderTitle: q.holderTitle, files: q.files, target: q.targetBranch };
+}
+/** The words under the queued merge block: what it waits for and that nothing else is needed. */
+export const queuedSquashLine = (q: NonNullable<ReturnType<typeof queuedSquash>>) =>
+  `Merge into ${q.target} is queued. Cortex merges it as soon as «${q.holderTitle}» finishes writing ${q.files} file${q.files === 1 ? "" : "s"}. Nothing else is needed from you.`;
+/** A queued merge the runtime released (or the owner cancelled) without merging: why, in plain words. The merge entry points are back. */
+export function releasedSquash(task: Task): string | null {
+  const q = task.merge?.queuedSquash;
+  if (!q || q.state !== "released" || !q.reason || task.status === "done" || task.status === "closed_unverified") return null;
+  return `The queued merge into ${q.targetBranch} did not run. ${q.reason.replace(/[.\s]+$/, "")}. You can merge it again.`;
 }
 
 /** Observed phases of a working task that are not running work. */
@@ -422,7 +431,7 @@ const QUIET_PHASES = new Set(["waiting", "recovery", "unknown"]);
 function statusFact(task: Task, filesWait: TaskView["filesWait"], ctx: { target: string; running: number; title: (id: string) => string; sprint: Sprint | null; ready: (id: string) => boolean; pending?: SprintOrderPending | null; held?: boolean }): Fact {
   if (task.status === "closed_unverified") return { text: "Closed by you · Not verified", tone: "st-idle", icon: "alert" };
   const queued = queuedSquash(task);
-  if (queued) return { text: queued.text, tone: "st-run", icon: "hourglass" };
+  if (queued) return { text: "Merge queued", tone: "st-run", icon: "hourglass" };
   const updating = finishUpdateState(task);
   if (updating) return updating.kind === "question" ? { text: updating.text, tone: "st-warn", icon: "question" } : { text: updating.text, tone: "st-run", icon: "loader", spin: true };
   const handoff = task.merge?.handoff?.state;

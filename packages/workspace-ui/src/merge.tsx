@@ -10,7 +10,7 @@ import { AcceptBlocker, AcceptButton, OpenChecks, Outcomes, ResultScope, resultC
 import { ResultText } from "./result-text";
 import { acceptBlocked, behindTarget, conflictFacts, mergeControls, repoOf, cxOf, blockWord, fileName, fileResolved, finishBlocked, noCommitReason, RESOLVE_STEPS, taskCheckout, type Cx } from "./review-model";
 import type { Route } from "./router";
-import { clock, finishHandoff, nothingToCommit, readyLabel, sameBranch } from "./selectors";
+import { clock, finishHandoff, nothingToCommit, queuedSquash, readyLabel, sameBranch } from "./selectors";
 import { closeBlocked, duration, type SessionModel } from "./session-model";
 import { Capped } from "./windowed";
 
@@ -236,7 +236,7 @@ export function ReadyPanel(props: { m: SessionModel; route: TaskRoute }) {
           <Show when={merge() && (ws.store.mode !== "real" || mergeControls(t()).abort)}><button class="btn btn-line btn-sm" {...ws.needs("abort_merge")} onClick={abort}>Abort merge</button></Show>
           <Show when={noGit()} fallback={<>
             <AcceptButton m={props.m} small line describedBy={acceptWhy()} />
-            <button class="btn btn-primary btn-sm" aria-disabled={finish() ? "true" : undefined} data-why={finish()} {...ws.needs("integrate")} onClick={() => { if (!finish()) ws.open({ kind: "merge", taskId: t().id, how: "squash" }); }}>Review and merge…</button>
+            <Show when={!queuedSquash(t())}><button class="btn btn-primary btn-sm" aria-disabled={finish() ? "true" : undefined} data-why={finish()} {...ws.needs("integrate")} onClick={() => { if (!finish()) ws.open({ kind: "merge", taskId: t().id, how: "squash" }); }}>Review and merge…</button></Show>
           </>}>
             <SetUpGit /><AcceptButton m={props.m} small line describedBy={acceptWhy()} /><CloseAsIs />
           </Show></ActionBar>
@@ -250,8 +250,8 @@ export function ReadyPanel(props: { m: SessionModel; route: TaskRoute }) {
       <Show when={t().integration?.method === "pr"}><CreatedPrRow task={t()} /></Show>
       <Show when={!noGit()} fallback={<ActionBar place="card" class="rv-card-f"><SetUpGit /><CloseAsIs /></ActionBar>}>
       <ActionBar place="card" class="rv-card-f" start={<Flow from={t().checkout.branch} to={view().target} behind={behind()} />}>
-        <Show when={remote()}><PrButton m={props.m} /></Show>
-        <button class="btn btn-primary btn-sm" aria-disabled={finish() ? "true" : undefined} data-why={finish() ?? undefined} {...ws.needs("integrate")} onClick={() => { if (!finish()) ws.open({ kind: "merge", taskId: t().id, how: "squash" }); }}>Merge…</button></ActionBar>
+        <Show when={!queuedSquash(t())}><Show when={remote()}><PrButton m={props.m} /></Show>
+        <button class="btn btn-primary btn-sm" aria-disabled={finish() ? "true" : undefined} data-why={finish() ?? undefined} {...ws.needs("integrate")} onClick={() => { if (!finish()) ws.open({ kind: "merge", taskId: t().id, how: "squash" }); }}>Merge…</button></Show></ActionBar>
       </Show>
     </div>}</Show>
     <Show when={remote() && t().integrationFacts?.pushStatus}>{status => <div class="cap faint">{status() === "pushed" ? "Target branch is pushed (last fetched state)." : status() === "not_pushed" ? "Target branch has unpushed commits (last fetched state)." : "Push status unknown; set a tracking upstream and fetch to check."} This never blocks closing.</div>}</Show>

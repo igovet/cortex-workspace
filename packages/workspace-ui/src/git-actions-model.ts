@@ -1,6 +1,6 @@
 import type { CheckoutOperation, ProjectRepo, RepoCheckout, Task, WorkspaceCommand } from "@cortex/workspace-domain";
 import { behindTarget, finishBlocked, inConflict } from "./review-model";
-import { sameBranch, type TaskView } from "./selectors";
+import { queuedSquash, sameBranch, type TaskView } from "./selectors";
 
 /** Every action the title band's Git button knows, in the fixed order of its menu. */
 export type GitItemId = "commit" | "fetch" | "pull" | "push" | "pull_push" | "resolve" | "continue" | "abort_pull" | "update" | "merge" | "pr" | "view_pr" | "archive";
@@ -78,7 +78,7 @@ export const operationWord = (op: CheckoutOperation) => op.kind === "rebase" ? "
 const integrationOpen = (f: GitFacts) => {
   const v = f.task, t = v?.task;
   if (!v || !t || v.project.hasGit === false) return false;
-  if (t.status !== "ready_to_merge" || f.mode !== "review" || t.integrationFacts?.alreadyInTarget) return false;
+  if (t.status !== "ready_to_merge" || f.mode !== "review" || t.integrationFacts?.alreadyInTarget || queuedSquash(t)) return false;
   return !sameBranch(t, v.target) || !!t.integrationFacts?.commitAvailable;
 };
 const mergeLabel = (v: TaskView) => sameBranch(v.task, v.target) ? `Commit to ${v.target}…` : v.task.acceptance ? "Merge…" : "Review and merge…";
@@ -149,7 +149,8 @@ export function gitItems(f: GitFacts): GitItem[] {
   if (!same && t.checkout.kind === "worktree" && f.offered("update_from_target")) {
     items.push({ id: "update", label: `Update from ${v.target}…`, icon: "compare", why: busy ?? updateBlocked(c, v) ?? f.gate("update_from_target") });
   }
-  if (v.project.hasGit !== false && !t.integrationFacts?.alreadyInTarget) {
+  // A confirmed merge waits for its files: no merge, pull request or finish entry is offered until it is released.
+  if (v.project.hasGit !== false && !t.integrationFacts?.alreadyInTarget && !queuedSquash(t)) {
     items.push({ id: "merge", label: same ? `Commit to ${v.target}…` : "Merge locally…", icon: "merge", why: busy ?? (boundMissing ? unknown : undefined) ?? notReady(v, f.mode) ?? (same && !t.integrationFacts?.commitAvailable ? t.integrationFacts?.reason ?? "Nothing of this task to commit" : finishBlocked(t) ?? f.gate("integrate")) });
     if (!same && remote) {
       const pr = t.integration?.method === "pr";
@@ -167,7 +168,7 @@ export function gitPrimary(f: GitFacts, items = gitItems(f)): GitPrimary {
   const of = (id: GitItemId) => items.find(i => i.id === id)!;
   if (f.running) {
     const i = of(f.running);
-    return { id: f.running, label: f.progress ?? PROGRESS[f.running] ?? i.label, icon: "loader", why: RUNNING };
+    return { id: f.running, label: f.progress ?? PROGRESS[f.running] ?? i?.label ?? "Working…", icon: "loader", why: RUNNING };
   }
   const c = f.checkout, v = f.task;
   if (c?.unavailable) return { id: null, label: "Worktree unavailable", icon: "alert", why: WORKTREE_UNAVAILABLE };

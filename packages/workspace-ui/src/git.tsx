@@ -10,7 +10,7 @@ import { A, Count, I, Keyed, MenuItem, Modal, showAt, Pop, useWantOverview } fro
 import { ActionBar, revealCutIn, SectionHead, Toolbar } from "./layout";
 import { conflictFacts, conflictReason, dirName, fileName, fileResolved, inConflict, mergeControls, worktreeRows, worktreeState, type WorktreeRow } from "./review-model";
 import type { Route } from "./router";
-import { finishHandoff, sameBranch, type ProjectSummary } from "./selectors";
+import { finishHandoff, queuedSquash, sameBranch, type ProjectSummary } from "./selectors";
 import { Windowed } from "./windowed";
 
 const COLS = "minmax(0,1.5fr) minmax(0,1fr) 100px 110px 28px";
@@ -212,7 +212,7 @@ function Worktrees(props: { repo: ProjectRepo | null; summary: ProjectSummary; p
           <div class="mi-sep"></div>
           <Show when={v().task.checkout.kind === "worktree" && !sameBranch(v().task, v().target)}>
             <MenuItem icon="refresh" label={`Update from ${v().target}…`} disabled={finished() ?? updateBlocked(c(), v())} needs="update_from_target" onSelect={() => ws.open({ kind: "update", taskId: v().id })} /></Show>
-          <Show when={!sameBranch(v().task, v().target)}>
+          <Show when={!sameBranch(v().task, v().target) && !queuedSquash(v().task)}>
           <MenuItem icon="merge" label="Merge…" disabled={mergeable()} needs="integrate" onSelect={() => ws.open({ kind: "merge", taskId: v().id, how: "squash" })} />
           <Show when={props.repo?.remote.trim()}><PrItem taskId={v().id} blocked={mergeable()} /></Show>
           </Show>

@@ -170,3 +170,31 @@ pub(crate) fn release(
     }
     Ok(released)
 }
+
+/// The owner withdraws the queued squash of a task: nothing merges by itself afterwards and the task is
+/// back in Ready to merge with its merge entry points.
+pub(in crate::machine) fn cancel(
+    root: &Path,
+    project: &str,
+    state: &Path,
+    params: &Value,
+) -> Result<Value> {
+    let task = params["taskId"].as_str().unwrap_or_default();
+    let reference = {
+        let product = crate::machine::native::product(state, project)?;
+        waiting(&product["tasks"][task])
+            .and_then(|q| q["ref"].as_str().map(str::to_owned))
+    };
+    let released = match reference {
+        Some(reference) => release(
+            root,
+            state,
+            project,
+            task,
+            &reference,
+            "You cancelled the queued merge",
+        )?,
+        None => false,
+    };
+    Ok(json!({"done":released,"released":released}))
+}
