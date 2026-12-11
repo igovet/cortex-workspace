@@ -1042,13 +1042,50 @@ fn a_repair_plan_carries_forward_only_outcomes_an_approved_review_delivered() {
     assert_eq!(carried["plan_revision"], 1);
     assert_eq!(stored["tasks"][0]["delivers"], json!(["b"]));
     assert_eq!(stored["outcomes"][0]["statement"], "A is done");
-    // The new revision has no review of its own yet: the old receipt is not replayed.
+    // The new revision has no review of its own yet: the outcome it carried stays
+    // carryable, bound to the original approving review (owner store 2026-12-11: ten
+    // `plan_carry_forward_unbound` refusals after a replan of an unreviewed plan).
+    planning(&s);
+    let inherited = s
+        .read(|db| plan::carry_forward_candidates(db, "t"))
+        .unwrap();
+    assert_eq!(inherited.len(), 1, "{inherited:?}");
+    assert_eq!(inherited[0]["id"], "a");
+    assert_eq!(inherited[0]["review_node"], "_review_2");
+    assert_eq!(inherited[0]["plan_revision"], 1);
+    // Only the inherited outcome: b still needs a delivering task.
+    assert_eq!(
+        code(&repair(json!([entry("b", "r_aaaaaaaaaaaa")]), json!(["a"])), "k9"),
+        "plan_carry_forward_unbound"
+    );
+    assert_eq!(code(&carry_a, "k10"), "accepted");
+    let stored: Value = s
+        .read(|db| {
+            let raw: String = db.query_row(
+                "SELECT plan_json FROM runtime_tasks WHERE task_id='t'",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok(serde_json::from_str(&raw)?)
+        })
+        .unwrap();
+    assert_eq!(stored["carried_outcomes"][0]["review_node"], "_review_2");
+    assert_eq!(stored["carried_outcomes"][0]["plan_revision"], 1);
+    // A review of the plan in force that judges the carried outcome not delivered ends
+    // its carry: it needs a delivering task again.
+    approved_review(
+        &s,
+        "_review_3",
+        3,
+        "REQUEST_CHANGES",
+        json!([{"id":"a","delivered":false},{"id":"b","delivered":false}]),
+    );
     planning(&s);
     assert!(s
         .read(|db| plan::carry_forward_candidates(db, "t"))
         .unwrap()
         .is_empty());
-    assert_eq!(code(&carry_a, "k9"), "plan_carry_forward_unbound");
+    assert_eq!(code(&carry_a, "k11"), "plan_carry_forward_unbound");
 }
 
 /// A carried outcome that names the exact approved outcome id but a stale, foreign or
@@ -1508,4 +1545,111 @@ fn an_accepted_plan_that_already_carries_a_retired_check_drops_it_before_verific
         Ok(())
     })
     .unwrap();
+}
+
+fn chained(scopes: [&str; 2]) -> Value {
+    let mut plan = proposal();
+    let mut first = plan["tasks"][0].clone();
+    first["id"] = json!("first");
+    first["scope"] = json!([scopes[0]]);
+    let mut second = first.clone();
+    second["id"] = json!("second");
+    second["scope"] = json!([scopes[1]]);
+    second["dependencies"] = json!(["first"]);
+    plan["tasks"] = json!([first, second]);
+    plan
+}
+
+/// Measured 2026-12-11: plans were chains (depth == node count) even when their steps
+/// declared disjoint file scopes, so execution ran one worker at a time. A chain is a
+/// candidate for parallel work only when the prerequisite writes, the scopes are
+/// disjoint and the dependent does not read the prerequisite's report.
+#[test]
+fn parallelism_diagnosis_names_only_chains_without_a_data_dependency() {
+    let none = std::collections::BTreeSet::new();
+    let disjoint = chained(["crates/a", "docs/b.md"]);
+    let edges = plan::parallelism_diagnosis(&disjoint, &none);
+    assert_eq!(edges.len(), 1);
+    assert_eq!(edges[0]["task"], "second");
+    assert_eq!(edges[0]["dependency"], "first");
+    assert_eq!(edges[0]["task_scope"], json!(["docs/b.md"]));
+    // Overlapping scopes are a real ordering (the same files), the whole project too.
+    for scopes in [["crates/a", "crates/a/src/x.rs"], ["crates/**", "crates/b"], [".", "docs"]] {
+        assert!(plan::parallelism_diagnosis(&chained(scopes), &none).is_empty(), "{scopes:?}");
+    }
+    // A stated data dependency: the dependent reads the prerequisite's report.
+    let mut reads = disjoint.clone();
+    reads["tasks"][1]["required_reports"] = json!([{"from_node":"first"}]);
+    assert!(plan::parallelism_diagnosis(&reads, &none).is_empty());
+    // A read-only prerequisite's report is its product.
+    let mut explorer = disjoint.clone();
+    explorer["tasks"][0]["read_only"] = json!(true);
+    assert!(plan::parallelism_diagnosis(&explorer, &none).is_empty());
+    // A prerequisite already completed and kept delays nothing.
+    let settled = std::collections::BTreeSet::from(["first".to_owned()]);
+    assert!(plan::parallelism_diagnosis(&disjoint, &settled).is_empty());
+}
+
+/// The runtime pushes back once per planning round with the exact pairs; the
+/// resubmitted plan is the coordinator's decision and is not refused again. A new
+/// round (after an accepted plan) gets its own hint.
+#[test]
+fn a_chained_plan_with_disjoint_scopes_gets_one_parallelism_hint_per_round() {
+    let p = Project::new();
+    let s = p.open();
+    TaskMachine::new(&s).create("t", "goal", "owner").unwrap();
+    planning(&s);
+    let plan = chained(["crates/a", "docs/b.md"]);
+    let hint = s
+        .write(|db| plan::parallelism_pushback_tx(db, "t", &plan))
+        .unwrap()
+        .expect("hint");
+    assert_eq!(hint["code"], "plan_parallelism_available");
+    assert_eq!(hint["recorded"], false);
+    assert_eq!(
+        hint["could_run_in_parallel"],
+        json!([{"task":"second","dependency":"first"}])
+    );
+    // Nothing of the plan was recorded, only the hint.
+    let (revision, hints): (i64, i64) = s
+        .read(|db| {
+            Ok((
+                db.query_row("SELECT revision FROM runtime_tasks WHERE task_id='t'", [], |r| r.get(0))?,
+                db.query_row(
+                    "SELECT count(*) FROM runtime_events WHERE type=?",
+                    [plan::PARALLELISM_HINTED],
+                    |r| r.get(0),
+                )?,
+            ))
+        })
+        .unwrap();
+    assert_eq!((revision, hints), (0, 1));
+    // The same chain again: accepted as the coordinator's decision.
+    assert!(s
+        .write(|db| plan::parallelism_pushback_tx(db, "t", &plan))
+        .unwrap()
+        .is_none());
+    s.write(|db| plan::accept_tx(db, "t", "c", "k1", &plan)).unwrap();
+    // A parallel plan never gets a hint; a later round's chain gets its own.
+    planning(&s);
+    let mut parallel = plan.clone();
+    parallel["tasks"][1]["dependencies"] = json!([]);
+    assert!(s
+        .write(|db| plan::parallelism_pushback_tx(db, "t", &parallel))
+        .unwrap()
+        .is_none());
+    // An answer plan is never refused for its order.
+    let mut answer = plan.clone();
+    answer["deliverable"] = json!("answer");
+    assert!(s
+        .write(|db| plan::parallelism_pushback_tx(db, "t", &answer))
+        .unwrap()
+        .is_none());
+    let mut renamed = plan.clone();
+    renamed["tasks"][0]["id"] = json!("base");
+    renamed["tasks"][1]["dependencies"] = json!(["base"]);
+    assert!(s
+        .write(|db| plan::parallelism_pushback_tx(db, "t", &renamed))
+        .unwrap()
+        .is_some());
 }

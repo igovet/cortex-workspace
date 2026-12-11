@@ -559,8 +559,9 @@ fn carried_ids(plan: &Value, ids: &BTreeSet<String>) -> CoreResult<BTreeSet<Stri
 /// The outcomes of the plan in force that a replacement plan may carry forward, each
 /// `{id, report_ref, report_digest, review_node, plan_revision}`: the outcomes the
 /// latest independent review of the plan in force approved as delivered, bound to that
-/// review's exact published report. Empty when the plan in force has no approved review
-/// (never inferred from an absent or unpublished one).
+/// review's exact published report, plus the outcomes the plan in force itself carried
+/// forward from an earlier approving review ([`inherited_carried`]). Empty when neither
+/// exists (never inferred from an absent or unpublished review).
 pub fn carry_forward_candidates(db: &Connection, task: &str) -> CoreResult<Vec<Value>> {
     let revision: i64 = db.query_row(
         "SELECT revision FROM runtime_tasks WHERE task_id=?",
@@ -576,30 +577,52 @@ pub fn carry_forward_candidates(db: &Connection, task: &str) -> CoreResult<Vec<V
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    let Some((node, raw)) = row else {
-        return Ok(Vec::new());
+    let latest = row
+        .filter(|(node, _)| {
+            !super::sprint_planning::is_plan_review(node)
+                && !super::sprint_impact::is_revision_review(node)
+        })
+        .map(|(node, raw)| Ok::<_, CoreError>((node, serde_json::from_str::<Value>(&raw)?)))
+        .transpose()?;
+    let mut candidates = match &latest {
+        Some((node, result)) => approved_deliveries(db, task, revision, node, result)?,
+        None => Vec::new(),
     };
-    if super::sprint_planning::is_plan_review(&node)
-        || super::sprint_impact::is_revision_review(&node)
-    {
-        return Ok(Vec::new());
+    for entry in inherited_carried(db, task, latest.as_ref().map(|(_, r)| r))? {
+        if !candidates.iter().any(|c| c["id"] == entry["id"]) {
+            candidates.push(entry);
+        }
     }
-    let result: Value = serde_json::from_str(&raw)?;
+    Ok(candidates)
+}
+
+/// The latest edition digest of one of the task's published reports.
+fn report_digest(db: &Connection, task: &str, report: &str) -> CoreResult<Option<String>> {
+    Ok(db
+        .query_row(
+            "SELECT e.digest FROM reports r JOIN editions e ON e.report_id=r.id
+             WHERE r.task_id=? AND r.id=? AND r.kind='report' ORDER BY e.sequence DESC LIMIT 1",
+            (task, report),
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+/// The outcomes one approving review delivered, bound to its retained report.
+fn approved_deliveries(
+    db: &Connection,
+    task: &str,
+    revision: i64,
+    node: &str,
+    result: &Value,
+) -> CoreResult<Vec<Value>> {
     let Some(report) = report_id(&result["report_ref"]).map(str::to_owned) else {
         return Ok(Vec::new());
     };
     if result["verdict"] != "APPROVE" {
         return Ok(Vec::new());
     }
-    let digest: Option<String> = db
-        .query_row(
-            "SELECT e.digest FROM reports r JOIN editions e ON e.report_id=r.id
-             WHERE r.task_id=? AND r.id=? AND r.kind='report' ORDER BY e.sequence DESC LIMIT 1",
-            (task, &report),
-            |r| r.get(0),
-        )
-        .optional()?;
-    let Some(digest) = digest else {
+    let Some(digest) = report_digest(db, task, &report)? else {
         return Ok(Vec::new());
     };
     if result["report_digest"]
@@ -626,6 +649,52 @@ pub fn carry_forward_candidates(db: &Connection, task: &str) -> CoreResult<Vec<V
                 "review_node":node,"plan_revision":revision})
         })
         .collect())
+}
+
+/// The carried outcomes of the plan in force, still bound to the approving review
+/// they were carried from. A plan replaced before its own review finished keeps them
+/// carryable (owner store 2026-12-11: a replan after an unreviewed carry-forward plan
+/// was refused `plan_carry_forward_unbound` ten times and re-delivered approved work).
+/// An entry is dropped when its report changed since, when its outcome no longer
+/// exists, or when a review of the plan in force judged it not delivered (`latest`).
+fn inherited_carried(
+    db: &Connection,
+    task: &str,
+    latest: Option<&Value>,
+) -> CoreResult<Vec<Value>> {
+    let Some(plan) = plan_in_force(db, task)? else {
+        return Ok(Vec::new());
+    };
+    let outcomes = task_outcomes(db, task)?.unwrap_or_default();
+    let mut kept = Vec::new();
+    for entry in plan[CARRIED].as_array().into_iter().flatten() {
+        let (Some(report), Some(recorded)) = (
+            report_id(&entry["report_ref"]),
+            entry["report_digest"].as_str(),
+        ) else {
+            continue;
+        };
+        if !outcomes
+            .iter()
+            .any(|o| o["id"] == entry["id"] && o["after_verification"] != true)
+        {
+            continue;
+        }
+        let judged_undelivered = latest.is_some_and(|result| {
+            result["goal_coverage"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|c| c["id"] == entry["id"] && c["delivered"] != true)
+        });
+        if judged_undelivered
+            || report_digest(db, task, report)?.as_deref() != Some(recorded)
+        {
+            continue;
+        }
+        kept.push(entry.clone());
+    }
+    Ok(kept)
 }
 
 /// Replace each submitted carry-forward entry by the runtime's own record of it. The
@@ -2717,4 +2786,122 @@ pub fn accept_routed_tx(
         }
         Ok(reply)
     })
+}
+
+/// Recorded when the runtime pointed the coordinator at chained plan steps that
+/// could run in parallel (`plan_parallelism_available`). One hint per planning
+/// round: a resubmission that keeps the chain is accepted as the coordinator's
+/// decision.
+pub const PARALLELISM_HINTED: &str = "PLAN_PARALLELISM_HINTED";
+
+/// The dependency edges of a plan that serialize steps without a stated data
+/// dependency: the dependent and its writing prerequisite declare disjoint scopes
+/// (no path of one overlaps a path of the other) and the dependent does not read
+/// the prerequisite's report (`required_reports[].from_node`). A read-only
+/// prerequisite's report is its product, so an edge to it is always a data
+/// dependency. Edges to a step in `settled` (already completed and kept) delay
+/// nothing. Each entry is `{task, dependency, task_scope, dependency_scope}`.
+pub fn parallelism_diagnosis(plan: &Value, settled: &BTreeSet<String>) -> Vec<Value> {
+    let nodes: Vec<&Value> = plan["tasks"].as_array().into_iter().flatten().collect();
+    let scope = |node: &Value| -> Vec<String> {
+        node["scope"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(policy::canonical)
+            .collect()
+    };
+    let mut edges = Vec::new();
+    for node in &nodes {
+        let Some(id) = node["id"].as_str() else {
+            continue;
+        };
+        let reads: BTreeSet<&str> = node["required_reports"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| entry["from_node"].as_str())
+            .collect();
+        for dependency in node["dependencies"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            if settled.contains(dependency) || reads.contains(dependency) {
+                continue;
+            }
+            let Some(before) = nodes.iter().find(|n| n["id"] == dependency) else {
+                continue;
+            };
+            if policy::plan_node_read_only(before) {
+                continue;
+            }
+            let (theirs, ours) = (scope(before), scope(node));
+            if theirs.is_empty()
+                || ours.is_empty()
+                || theirs
+                    .iter()
+                    .any(|a| ours.iter().any(|b| policy::overlaps(a, b)))
+            {
+                continue;
+            }
+            edges.push(json!({"task":id,"dependency":dependency,
+                "task_scope":ours,"dependency_scope":theirs}));
+        }
+    }
+    edges
+}
+
+/// Push back once per planning round on a submitted plan that chains steps the
+/// runtime could run at the same time ([`parallelism_diagnosis`]). Returns the
+/// correctable refusal (nothing of the plan is recorded) after recording
+/// [`PARALLELISM_HINTED`]; `None` when the plan has no such edge, the round already
+/// had its hint, the task is not planning, or the plan is an answer plan.
+pub fn parallelism_pushback_tx(
+    db: &Transaction<'_>,
+    task: &str,
+    plan: &Value,
+) -> CoreResult<Option<Value>> {
+    let (state, revision) = domain::task_tx(db, task)?;
+    if state != TaskState::Planning || plan["deliverable"] == ANSWER {
+        return Ok(None);
+    }
+    let hinted: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=?1 AND type=?2
+           AND id>coalesce((SELECT max(id) FROM runtime_events
+               WHERE task_id=?1 AND type='PLAN_ACCEPTED'),0))",
+        (task, PARALLELISM_HINTED),
+        |r| r.get(0),
+    )?;
+    if hinted {
+        return Ok(None);
+    }
+    let settled: BTreeSet<String> = db
+        .prepare(
+            "SELECT node_id FROM runtime_nodes WHERE task_id=? AND revision=?
+               AND stage='execution' AND status='completed'",
+        )?
+        .query_map((task, revision), |r| r.get::<_, String>(0))?
+        .collect::<Result<_, _>>()?;
+    let edges = parallelism_diagnosis(plan, &settled);
+    if edges.is_empty() {
+        return Ok(None);
+    }
+    let pairs: Vec<Value> = edges
+        .iter()
+        .map(|e| json!({"task":e["task"],"dependency":e["dependency"]}))
+        .collect();
+    event_tx(
+        db,
+        task,
+        PARALLELISM_HINTED,
+        json!({"revision":revision,"edges":pairs}),
+    )?;
+    Ok(Some(json!({
+        "code":"plan_parallelism_available","recorded":false,"field":"plan.tasks.dependencies",
+        "could_run_in_parallel":pairs,"unexplained_dependencies":edges,
+        "message":"Nothing was recorded. Each listed task waits for a dependency that writes only paths outside the task's own scope, and the task does not read that dependency's report, so the two could run at the same time. Remove each dependency that is only an ordering preference so the steps run in parallel; keep a real input by naming the dependency's report in that task's required_reports (from_node), or keep the chain as it is. Submit the plan again now: this hint is given once, and the resubmitted plan is accepted with whatever dependencies it keeps."
+    })))
 }

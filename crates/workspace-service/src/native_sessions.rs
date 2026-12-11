@@ -2601,17 +2601,21 @@ pub(super) struct LaunchInterrupts {
 pub(super) const TURN_START_TIMEOUT: &str = "turn_start_timeout";
 impl LaunchInterrupts {
     fn interruption(&self) -> Option<CoreError> {
+        self.stopped().or_else(|| {
+            self.technical_start
+                .is_some_and(|at| tokio::time::Instant::now() >= at)
+                .then_some(CoreError::Refused(self.start_timeout))
+        })
+    }
+
+    /// A stop of the service, the batch or the worker; the start deadline is not one.
+    fn stopped(&self) -> Option<CoreError> {
         let code = if *self.service.borrow() || self.service.has_changed().is_err() {
             "native_service_stopped"
         } else if *self.batch.borrow() || self.batch.has_changed().is_err() {
             "native_task_interrupted"
         } else if *self.worker.borrow() || self.worker.has_changed().is_err() {
             "native_worker_stopped_before_launch"
-        } else if self
-            .technical_start
-            .is_some_and(|at| tokio::time::Instant::now() >= at)
-        {
-            self.start_timeout
         } else {
             return None;
         };
@@ -2750,6 +2754,8 @@ pub(crate) enum SessionWait {
     Open(Option<Duration>),
     Command(tokio::sync::watch::Receiver<bool>),
     ExternalJob(Duration),
+    /// An open external-job watch: the turn ends and the runtime parks the node.
+    ExternalJobWatch,
     DependencyCheckpoint,
     DependencyPending(Value),
     Ready,
@@ -4704,6 +4710,9 @@ impl SessionDriver {
                 return Ok((SessionWait::DependencyCheckpoint, None));
             }
             if wait["kind"] == "external_job" && wait["status"] == "open" {
+                if wait["watch"] == true {
+                    return Ok((SessionWait::ExternalJobWatch, None));
+                }
                 return Ok((SessionWait::None, Some(wait)));
             }
             waits::refresh_command_tx(db, &mut wait, false)?;
@@ -5538,6 +5547,7 @@ async fn settle(
         if let Some((task, attempt)) = worker {
             if observation == ProcessObservation::ConfirmedExited {
                 waits::dependency::park_settled(db, &task, Some(&c.channel_id))?;
+                waits::external_job_watch::park_settled(db, &task, Some(&c.channel_id))?;
             }
             for item in lifecycle::steering::pending_guidance(db, &task, &attempt)? {
                 lifecycle::event_tx(db, &task, "NATIVE_COORDINATOR_GUIDANCE_SETTLED",
@@ -7502,6 +7512,26 @@ impl CorePolicy {
                                 .session
                                 .as_deref()
                                 .ok_or(CoreError::Refused("stale_worker_authority"))?;
+                            if arguments["watch"].as_bool() == Some(true) {
+                                if arguments.get("timeout_seconds").is_some() {
+                                    return Err(CoreError::Refused("invalid_external_job_wait"));
+                                }
+                                return waits::request_external_job_watch_tx(
+                                    db,
+                                    &i,
+                                    &c.channel_id,
+                                    session,
+                                    arguments["path"]
+                                        .as_str()
+                                        .ok_or(CoreError::Refused("external_job_path_refused"))?,
+                                    waits_ref(&arguments, "run_id")?,
+                                    waits_ref(&arguments, "request_key")?,
+                                    arguments["overall_timeout_seconds"]
+                                        .as_u64()
+                                        .unwrap_or(waits::EXTERNAL_JOB_WATCH_DEFAULT_SECONDS),
+                                    &root.to_string_lossy(),
+                                );
+                            }
                             let window = arguments["timeout_seconds"].as_u64().unwrap_or(600);
                             waits::request_external_job_renewing_tx(
                                 db,
@@ -8188,6 +8218,7 @@ impl CorePolicy {
                     return Err(Error::Refused("channel_identity_changed"));
                 }
                 let task = i.task;
+                let hint_task = task.clone();
                 let actor = c.channel_id.clone();
                 let key = arguments["request_key"]
                     .as_str()
@@ -8205,6 +8236,25 @@ impl CorePolicy {
                     .await
                     {
                         return Ok(content_refusal("plan", error, Some(&arguments["plan"])));
+                    }
+                    // Chained steps that could run at the same time get one precise hint
+                    // per planning round; nothing of the plan is recorded with it.
+                    if channel.role == "coordinator" {
+                        let plan = arguments["plan"].clone();
+                        let hint = receive(
+                            self.executor
+                                .write(move |db| {
+                                    lifecycle::plan::parallelism_pushback_tx(db, &hint_task, &plan)
+                                })
+                                .map_err(tool_error)?,
+                        )
+                        .await
+                        .map_err(tool_error)?;
+                        if let Some(mut value) = hint {
+                            value["next"] = json!(crate::native_tool_errors::SILENT_RETRY);
+                            return Ok(json!({"content":[{"type":"text","text":value.to_string()}],
+                                "structuredContent":value,"isError":true}));
+                        }
                     }
                 }
             }

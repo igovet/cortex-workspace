@@ -700,7 +700,19 @@ verification commands. Verification commands run as literal argv without a shell
 The native host drives planning, execution, independent review,
 verification and synthesis. Only dependency-ready nodes are reserved for execution.
 Reservations commit before provisioning. The scheduler claims dependency-ready
-nodes within any configured per-task ceiling. Ready workers queue for memory
+nodes within any configured per-task ceiling (none by default), all in one pass:
+ready writers with disjoint scopes run at the same time, and only overlapping write
+scopes, a real dependency or a held owner lease make a node wait.
+
+A coordinator `plan_submit` whose steps form a chain without a data dependency gets
+one correctable pushback per planning round (`plan_parallelism_available`, recorded
+as `PLAN_PARALLELISM_HINTED`; nothing of the plan is recorded with it). An edge
+qualifies when the prerequisite writes, the two steps declare disjoint scopes and
+the dependent does not read the prerequisite's report (`required_reports[].from_node`);
+an edge to a read-only step or to a completed step that is kept never does. The
+reply names each pair in `could_run_in_parallel`; the coordinator removes the
+ordering-only dependencies or resubmits the chain unchanged, which is then accepted.
+Answer plans are never pushed back. Ready workers queue for memory
 headroom and the selected connection's available capacity. See
 [worker scheduling](../task-lifecycle/index.md#worker-scheduling) for the host
 setting and ranking from retained duration measurements. A connection's
@@ -925,6 +937,16 @@ and reviews again, without a rung of the strategy ladder and without a review cy
 A task-file binding re-binds only when one of the task's own files changed, which the
 reviewer must re-read, so it never counts as external.
 
+Once external drift has exhausted the rebind budget (an unstable refusal with
+`drift: "external"`, or an approved whole-checkout binding invalidated before
+verification, since the task was last reopened), the next review is not bound to
+the live checkout again. It is admitted in the private read-only snapshot even when
+no other task's writer runs at that moment. While another task's writer runs in
+the same checkout and no snapshot can be taken, the review waits for a quiet
+checkout (`NATIVE_WRITE_CONFLICT_WAITING` with `reason:
+"external_drift_quiet_checkout"`). The drift guard and the instability handoff stay
+as described above.
+
 Completion compares the retained verification fingerprint and a fresh observation
 against the binding that authorized verification. Another task or an independent
 process can change that observation without a write recorded for this task.
@@ -937,16 +959,6 @@ sealed source no longer matches the checkout, the record identifies that check
 and the sealed-source comparison, even if the task-file binding still matches.
 
 The existing stop policy still applies. The coordinator's recovery context
-Once external drift has exhausted the rebind budget (an unstable refusal with
-`drift: "external"`, or an approved whole-checkout binding invalidated before
-verification, since the task was last reopened), the next review is not bound to
-the live checkout again. It is admitted in the private read-only snapshot even when
-no other task's writer runs at that moment. While another task's writer runs in
-the same checkout and no snapshot can be taken, the review waits for a quiet
-checkout (`NATIVE_WRITE_CONFLICT_WAITING` with `reason:
-"external_drift_quiet_checkout"`). The drift guard and the instability handoff stay
-as described above.
-
 carries the comparison so it can refresh the affected review or checks when
 their inputs are known, without treating stale evidence as valid or claiming
 that unrelated work caused the drift.
@@ -1006,7 +1018,17 @@ not excuse its files). Slices continue while each leaves fewer required files
 uncovered, up to the number of 200-file packets the first gap needs plus two and at
 most 16 per revision; they record `REVIEW_CYCLE_RESET` (`reason: coverage_chunk`)
 so they never use the revision's review-cycle budget. Completion still requires every
-required file reviewed. A slice that covers nothing new ends the slices: the gap
+required file reviewed. A gap of several packets is covered by up to three
+parallel slices at once, each a separate independent reviewer (`REVIEW_RERUN` with
+`slice_group`, `group_index`, `group_size`). Each slice's packet lists only its own
+share of the required files no earlier completed review read, fixed by a stable hash
+of the path, so the shares are disjoint whichever slice finishes first
+(`changed_files.parallel_slice`). The group settles only when every slice finished
+(`REVIEW_SLICES_MERGED`): it approves only when every slice approved its share; a
+change request or block of any slice wins and carries the findings of every slice;
+files a slice left uncovered, or the share of a slice that failed, add up to the next
+gap. A merged result other than a plain approval is recorded on the representative
+slice with `merged_slices`. A slice that covers nothing new ends the slices: the gap
 stays a `tool_unavailable` dead end (`REVIEW_DEAD_END_ROUTED`) and takes the
 technical continuation ladder, never an owner decision. The same holds for
 required changed files beyond the packet's individual list (200 files) once the
@@ -1049,8 +1071,8 @@ for three generated files split into one item per file). It becomes a disclosed
 limit (`Review did not read …`, with `LOOP_BROKEN` naming the earlier answer), not
 another question (owner store 2026-11-21: ten identical questions after the owner
 chose to close as is, the last ones after the decided item had been split per file); or
-any review dead end after the owner answered the runtime's loop question with
-`accept_unverified`. Only such a review binds verification and completion like an
+any review dead end after the owner answered a loop question an earlier version
+left open with `accept_unverified`. Only such a review binds verification and completion like an
 approval; one the runtime disclosed without the owner (a store from an earlier build)
 does not. Otherwise the task continues with `review_incomplete`
 on the next rung of the strategy ladder, in every run mode, and a dead end that
@@ -1615,8 +1637,9 @@ a pass and never waives independent review, permissions or final verification.
 An outcome caused by the verifier's environment (an incomplete run, exit 126 or 127,
 a full disk, or a failure of a command a worker passed identically on the same
 checkout) can be transient. The runtime retries a transient outcome once,
-rechecks it after 1, 2, 5 and 10 minutes, then asks the owner one
-question (see the verifier environment in
+rechecks it after 1, 2, 5 and 10 minutes, then runs the bounded technical recovery
+consultation and pauses the task itself with a report, never an owner question
+(see the verifier environment in
 [task lifecycle](../task-lifecycle/index.md#no-stop-policy-and-the-strategy-ladder)).
 If an earlier command in the same run has already produced a genuine failure,
 that receipt goes to repair together with the environmental diagnostic.
@@ -1628,18 +1651,47 @@ its `failure_key` for the strategy ladder.
 Before any replan the runtime classifies each failed verification command from its
 retained receipt (`crates/cortex-core/src/lifecycle/verification_repair.rs`):
 
-- **Infrastructure-like** (`infrastructure_failure`): exit 124 (`time_limit`) or 137
-  (`killed`), the verifier's own deadline (`command_timeout`), a `test-fast` stage that
-  exited 124 or 137 with no failing test named (`stage_time_limit`), or every failing
+- **Timeout** (`timeout`): exit 124, the verifier's own deadline (`command_timeout`), a
+  `test-fast` stage that exited 124 or 137 with no failing test named, or every failing
   test failed on a timing deadline: `Elapsed(())`, `deadline has elapsed`,
-  `exceeded 60s` (`test_deadline`). A failing assertion next to a deadline is a product
-  failure. In a run with no other failure yet, the service reruns only that command
-  once (`VERIFICATION_RERUN` with that reason). The rerun goes through the same resource
-  gate as every verification command, so it waits while the host is under memory
-  pressure. A pass of the rerun counts and the run continues; only a repeat failure is
-  recorded.
-- **Product**: a failed assertion, a compile error, a lint, any other failure with
-  complete output, and an infrastructure-like failure that failed again on its rerun.
+  `exceeded 60s`. A failing assertion next to a deadline is not a timeout.
+- **Memory pressure** (`memory_pressure`): out-of-memory markers in the output
+  (`out of memory`, `memory allocation of`, `cannot allocate memory`, `oom-kill`,
+  `signal: 9, SIGKILL`), or a kill (exit 137 or SIGKILL) that is not a time limit.
+- **Test failure** (`test_failure`): complete output whose failures are identified
+  failing tests (`test x ... FAILED`, TAP `not ok`, a test-level `FAIL file > test`) with
+  no compile error, lint or suite-level error.
+- **Product** (`product`): a compile error, a lint, a suite-level error, and any other
+  failure with complete output.
+
+In a run with no other failure yet, a `timeout`, `memory_pressure` or `test_failure` is
+rerun once, only that command (`VERIFICATION_RERUN {argv, reason, class, exclusive,
+first_receipt}`), and the rerun runs alone: it is admitted through the resource gate
+only while no other heavy command holds a heavy slot and the host is not under memory
+pressure (it waits, with the usual recorded resource wait, until then). A rerun that
+passes counts and the run continues; a failing test that passed on its rerun is also
+recorded as flaky (`VERIFICATION_FLAKY_TEST {argv, first_receipt, rerun_receipt,
+scenarios}`) and opens no repair cycle. Only a repeat failure is recorded and counts as
+a product failure. `VERIFICATION_FAILED` carries `failure_classes` (and each diagnostic its
+`class`).
+
+**Broken verifier.** The first time a plan-supplied command fails as a `product` or
+`test_failure` in a task (after its rerun), the runtime runs that same command once
+against the task's base revision before recording the failure: an exported copy of the
+recorded base commit (`base_sha` of the task's worktree checkout) in a private scratch
+directory of the project, admitted through the same resource gate and removed afterwards.
+It records `VERIFIER_BASE_CHECKED {argv, base, verdict, reason, fingerprint}`, once per
+command and task. A verdict `identical` (the same normalized failure scenarios or error
+lines and the same exit code) also records `VERIFIER_BROKEN {argv, base, fingerprint,
+scenarios, instruction}`. Later failures of that command with the same failure go to the
+coordinator, never to a branch repair: `VERIFICATION_REPAIR_UNROUTED` with reason
+`verifier_broken`, and the coordinator's failure history carries the instruction that
+the verifier itself is broken and must be fixed, not the product. A command that
+passes on the base (`base_passes`), fails differently (`differs`) or cannot be judged
+(`inconclusive`) takes the normal route. When an exact base run is not possible (a task
+without a worktree checkout has no recorded base, a command bound to an immutable
+snapshot, a base that cannot be exported or started) the verdict is `not_checked` with
+the reason and the normal route applies; nothing is inferred.
 
 A product failure goes back as a targeted repair of the same revision when every
 failing file it reports belongs to a current plan branch. The failing files are the
@@ -1721,8 +1773,8 @@ A verification command the kernel stopped inside its own memory budget (see
 [host memory and heavy commands](../task-lifecycle/index.md#host-memory-and-heavy-commands))
 is recorded as `failure: command_out_of_memory` with `complete: false`. The runtime
 classifies it as the environmental reason `out_of_memory` (the host ran out, not the
-reviewed work): one identical rerun, then the environment wait and the owner question,
-never a replan of the work.
+reviewed work): one identical rerun, then the environment wait and the runtime's own
+pause, never a replan of the work.
 
 A command's **identity** is its operation, exact `argv` and effective `cwd`;
 `command_run` also includes its profile: `restricted` (a Guarded writing worker), `development`
@@ -2495,8 +2547,8 @@ session is started again once its process has settled. Each decision turn has a
 `limits` section, which also marks the repair turn as `last_decision_turn`. After
 two turns on one snapshot end without a decision, the runtime returns the task to
 its coordinator for a replan with the checkpoint (`dependency_no_progress`, see
-[dead ends](../task-lifecycle/index.md#dead-ends-always-reach-the-owner)); the owner
-is asked only when that replan was already used for the node. A new owner message or a changed
+[dead ends](../task-lifecycle/index.md#dead-ends-never-loop)); the runtime pauses
+the task with its report only when that replan was already used for the node. A new owner message or a changed
 graph lets the runtime reconsider the dependency. Earlier parked checkpoints
 with a recorded unresolved decision are eligible for the same repair.
 A failed producer follows the existing recovery path.

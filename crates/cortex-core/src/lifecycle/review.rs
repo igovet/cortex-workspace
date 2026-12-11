@@ -2542,15 +2542,224 @@ fn coverage_chunk_tx(
     if rows.last().is_some_and(|previous| gap >= *previous) || rows.len() as i64 >= limit {
         return Ok(false);
     }
-    narrow_review_tx(
+    // A gap of several packets is covered by parallel slices, each over its own
+    // disjoint share of the files (`reconciliation::review_packet_tx`); their
+    // verdicts are merged when all of them finished (`merge_slices_tx`).
+    let size = ((gap.max(1) as usize).div_ceil(super::reconciliation::REVIEW_PACKET_FILES)
+        as i64)
+        .min(MAX_PARALLEL_SLICES)
+        .min(limit - rows.len() as i64)
+        .max(1);
+    for index in 0..size {
+        let group = (size > 1).then(|| SliceGroup {
+            id: format!("{review}@{revision}"),
+            index,
+            size,
+        });
+        if !narrow_review_tx(
+            db,
+            task,
+            revision,
+            review,
+            result,
+            gaps,
+            Some((gap, rows.len() as i64 + 1 + index, group)),
+        )? {
+            return Ok(index > 0);
+        }
+    }
+    Ok(true)
+}
+/// The most coverage slices of one review that run at the same time.
+pub const MAX_PARALLEL_SLICES: i64 = 3;
+/// One review slice's place in a group of parallel slices: the group id (the review
+/// whose coverage gap the group covers, at its revision), its index and the size.
+struct SliceGroup {
+    id: String,
+    index: i64,
+    size: i64,
+}
+/// The parallel slice group of review `node` at `revision`: `(group, index, size)`
+/// from its `REVIEW_RERUN` (`coverage_chunk_tx`). None for any other review.
+pub(crate) fn slice_group(
+    db: &rusqlite::Connection,
+    task: &str,
+    revision: i64,
+    node: &str,
+) -> CoreResult<Option<(String, i64, i64)>> {
+    Ok(db
+        .query_row(
+            "SELECT json_extract(payload_json,'$.slice_group'),json_extract(payload_json,'$.group_index'),
+                    json_extract(payload_json,'$.group_size')
+             FROM runtime_events WHERE task_id=? AND type='REVIEW_RERUN'
+               AND json_extract(payload_json,'$.revision')=? AND json_extract(payload_json,'$.rerun')=?
+               AND json_type(payload_json,'$.slice_group')='text' ORDER BY id DESC LIMIT 1",
+            (task, revision, node),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?)
+}
+/// Whether a review result is only a required-file coverage gap: no findings, and
+/// every uncovered part is a coverage item.
+fn coverage_only(result: &Value) -> bool {
+    let gaps = uncovered(result);
+    result["verdict"] == "INCOMPLETE"
+        && result["findings"].as_array().is_none_or(Vec::is_empty)
+        && !gaps.is_empty()
+        && gaps.iter().all(coverage_item)
+}
+fn severity(result: &Value) -> u8 {
+    match result["verdict"].as_str() {
+        Some("BLOCK") => 3,
+        Some("REQUEST_CHANGES") => 2,
+        Some("INCOMPLETE") => 1,
+        _ => 0,
+    }
+}
+/// The merged verdict of a group of parallel review slices (`coverage_chunk_tx`),
+/// once every slice finished. `None` when `review` is not a slice of a group;
+/// `Some(None)` while a slice is still pending or running. The merge keeps the
+/// independent-review obligation whole: the group approves only when every slice
+/// approved its share; any change request or block wins, with the findings of every
+/// slice; required files a slice left uncovered (or the share of a failed slice) stay
+/// a coverage gap for further slices. A merged result other than a plain approval is
+/// recorded on the representative slice (`merged_slices`, `REVIEW_SLICES_MERGED`).
+fn merge_slices_tx(
+    db: &Transaction<'_>,
+    task: &str,
+    revision: i64,
+    review: &str,
+) -> CoreResult<Option<Option<(String, Value)>>> {
+    let Some((group, _, size)) = slice_group(db, task, revision, review)? else {
+        return Ok(None);
+    };
+    let members = db
+        .prepare(
+            "SELECT n.node_id,n.status,n.result_json,json_extract(e.payload_json,'$.required_gap')
+             FROM runtime_events e JOIN runtime_nodes n ON n.task_id=e.task_id
+               AND n.revision=json_extract(e.payload_json,'$.revision')
+               AND n.node_id=json_extract(e.payload_json,'$.rerun')
+             WHERE e.task_id=? AND e.type='REVIEW_RERUN' AND json_extract(e.payload_json,'$.revision')=?
+               AND json_extract(e.payload_json,'$.slice_group')=? ORDER BY e.id",
+        )?
+        .query_map((task, revision, &group), |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<i64>>(3)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    if members
+        .iter()
+        .any(|(_, status, _, _)| matches!(status.as_str(), "pending" | "running"))
+    {
+        return Ok(Some(None));
+    }
+    let mut completed = Vec::new();
+    let mut gap = 0i64;
+    for (node, status, raw, group_gap) in &members {
+        let result = match (status.as_str(), raw) {
+            ("completed", Some(raw)) => serde_json::from_str::<Value>(raw)?,
+            _ => {
+                // A slice that did not finish leaves its share uncovered.
+                let (share, size) = (group_gap.unwrap_or(0).max(1), size.max(1));
+                gap += (share + size - 1) / size;
+                continue;
+            }
+        };
+        if result.get("merged_slices").is_some() {
+            return Ok(Some(Some((node.clone(), result))));
+        }
+        let mut result = result;
+        if result["verdict"] == "REQUEST_CHANGES" {
+            rereview::settle_tx(db, task, revision, node, &mut result)?;
+        }
+        completed.push((node.clone(), result));
+    }
+    let Some((last, last_result)) = completed.last().cloned() else {
+        return Ok(None);
+    };
+    let mut substantive: Vec<&(String, Value)> = Vec::new();
+    for member in &completed {
+        if member.1["verdict"] == "APPROVE" {
+            continue;
+        }
+        if coverage_only(&member.1) {
+            gap += uncovered(&member.1)
+                .iter()
+                .filter_map(|g| g["required_files"].as_i64())
+                .sum::<i64>();
+        } else {
+            substantive.push(member);
+        }
+    }
+    let slices: Vec<Value> = completed
+        .iter()
+        .map(|(node, r)| json!({"node":node,"verdict":r["verdict"],"report_ref":r["report_ref"]}))
+        .collect();
+    let gap_item = json!({"item":"Required changed files beyond the review list","blocker":"tool_unavailable",
+        "reason":format!("{gap} required changed files were not reviewed by the parallel review slices"),
+        "required_files":gap});
+    let (node, merged) = if let Some(first) = substantive.iter().max_by_key(|(_, r)| severity(r)) {
+        let (node, mut merged) = (first.0.clone(), first.1.clone());
+        let mut findings = Vec::new();
+        let mut keys = BTreeSet::new();
+        let mut not_covered = Vec::new();
+        for (_, r) in std::iter::once(*first).chain(substantive.iter().copied()) {
+            for finding in r["findings"].as_array().into_iter().flatten() {
+                if keys.insert(finding_key(finding)) {
+                    findings.push(finding.clone());
+                }
+            }
+            for item in uncovered(r) {
+                if !not_covered.contains(&item) {
+                    not_covered.push(item);
+                }
+            }
+        }
+        if gap > 0 {
+            not_covered.push(gap_item.clone());
+        }
+        merged["findings"] = json!(findings);
+        if !not_covered.is_empty() {
+            merged["not_covered"] = json!(not_covered);
+        }
+        (node, merged)
+    } else if gap > 0 {
+        let mut merged = last_result.clone();
+        if merged["verdict"] == "APPROVE" {
+            merged["reviewer_verdict"] = json!("APPROVE");
+        }
+        merged["verdict"] = json!("INCOMPLETE");
+        merged["review_partial_coverage"] = json!(true);
+        merged["not_covered"] = json!([gap_item]);
+        (last, merged)
+    } else {
+        event_tx(
+            db,
+            task,
+            "REVIEW_SLICES_MERGED",
+            json!({"group":group,"revision":revision,"review":last,"verdict":"APPROVE","slices":slices}),
+        )?;
+        return Ok(Some(Some((last, last_result))));
+    };
+    let mut merged = merged;
+    merged["merged_slices"] = json!(slices);
+    db.execute(
+        "UPDATE runtime_nodes SET result_json=? WHERE task_id=? AND revision=? AND node_id=?",
+        (merged.to_string(), task, revision, &node),
+    )?;
+    event_tx(
         db,
         task,
-        revision,
-        review,
-        result,
-        gaps,
-        Some((gap, rows.len() as i64 + 1)),
-    )
+        "REVIEW_SLICES_MERGED",
+        json!({"group":group,"revision":revision,"review":node,"verdict":merged["verdict"],
+            "slices":slices,"required_gap":gap,
+            "findings":merged["findings"].as_array().map_or(0, Vec::len)}),
+    )?;
+    Ok(Some(Some((node, merged))))
 }
 /// One follow-up review of the same revision, narrowed to the parts the previous
 /// review's tools could not reach, on another route and with another approach
@@ -2563,7 +2772,7 @@ fn narrow_review_tx(
     review: &str,
     result: &Value,
     blocked: &[Value],
-    chunk: Option<(i64, i64)>,
+    chunk: Option<(i64, i64, Option<SliceGroup>)>,
 ) -> CoreResult<bool> {
     let mut cycle: i64 = db.query_row(
         "SELECT review_cycle+1 FROM runtime_tasks WHERE task_id=?",
@@ -2610,8 +2819,10 @@ fn narrow_review_tx(
                 .collect::<String>()
         ));
     }
-    if let Some((_, slice)) = chunk {
-        objective.push_str(&format!("This is coverage slice {slice}: your review packet lists the required changed files not yet reviewed first. Read every listed required file.\n"));
+    match &chunk {
+        Some((_, slice, Some(group))) => objective.push_str(&format!("This is coverage slice {slice}, part {} of {} reviewed at the same time by separate reviewers: your review packet lists only your share of the required changed files not yet reviewed (the other parts are reviewed by the other slices). Read every listed required file.\n", group.index + 1, group.size)),
+        Some((_, slice, None)) => objective.push_str(&format!("This is coverage slice {slice}: your review packet lists the required changed files not yet reviewed first. Read every listed required file.\n")),
+        None => {}
     }
     objective.push_str("Cover these parts first using a different approach. Start with read_capsule review coverage and follow its next_cursor for exact paths and current versions. Read each needed file with bounded project_read pages. Keep same-byte prior coverage marked reviewed_before and distinguish historical paths without a current version. Then judge the whole work independently against the original goal in the review packet.");
     let objective: String = objective.chars().take(8000).collect();
@@ -2634,12 +2845,18 @@ fn narrow_review_tx(
     let mut rerun = json!({"review":review,"rerun":node,"revision":revision,
         "reason":"The previous review's tools could not reach some parts of the change; a follow-up review covers them with another approach.",
         "items":blocked.iter().map(|b| b["item"].clone()).collect::<Vec<_>>()});
-    if let Some((gap, slice)) = chunk {
+    if let Some((gap, slice, group)) = &chunk {
         rerun["coverage_chunk"] = json!(true);
         rerun["required_gap"] = json!(gap);
         rerun["slice"] = json!(slice);
         rerun["reason"] =
             json!("The review left required changed files uncovered; another review slice covers them.");
+        if let Some(group) = group {
+            rerun["slice_group"] = json!(group.id);
+            rerun["group_index"] = json!(group.index);
+            rerun["group_size"] = json!(group.size);
+            rerun["reason"] = json!("The review left more required changed files uncovered than one review packet lists; parallel review slices cover disjoint shares of them.");
+        }
     }
     event_tx(db, task, "REVIEW_RERUN", rerun)?;
     if chunk.is_some() {
@@ -2834,6 +3051,12 @@ pub fn advance_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
         )
         .optional()?;
     let (review, status, result) = row.ok_or(CoreError::Refused("review_not_expected"))?;
+    // Parallel coverage slices settle together, once each of them finished.
+    let (review, status, result, grouped) = match merge_slices_tx(db, task, revision, &review)? {
+        Some(None) => return Ok(()),
+        Some(Some((node, merged))) => (node, "completed".to_owned(), Some(merged.to_string()), true),
+        None => (review, status, result, false),
+    };
     if status != "completed" {
         return refuse("review_incomplete");
     }
@@ -2856,7 +3079,8 @@ pub fn advance_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
     // bytes) do not block: they become follow-up notes for the coordinator, and a
     // re-review with nothing else is an approval (`rereview::settle_tx`).
     let mut result = result;
-    if !plan_review && result["verdict"] == "REQUEST_CHANGES" {
+    // Each slice of a merged group was settled against its own packet already.
+    if !plan_review && !grouped && result["verdict"] == "REQUEST_CHANGES" {
         rereview::settle_tx(db, task, revision, &review, &mut result)?;
     }
     let result = result;

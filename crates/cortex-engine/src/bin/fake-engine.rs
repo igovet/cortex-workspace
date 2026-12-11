@@ -4879,7 +4879,21 @@ pub async fn main() {
                     )
                     .await
                     .unwrap();
-                    let reply = wire::read_frame(&mut stdout).await.unwrap().unwrap();
+                    let mut reply = wire::read_frame(&mut stdout).await.unwrap().unwrap();
+                    // A fixture coordinator keeps its plan order: the runtime's one
+                    // parallelism hint per planning round is answered by resubmitting.
+                    if params["name"] == "plan_submit"
+                        && reply.pointer("/result/structuredContent/code")
+                            == Some(&json!("plan_parallelism_available"))
+                    {
+                        wire::write_frame(
+                            &mut stdin,
+                            &json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":params}),
+                        )
+                        .await
+                        .unwrap();
+                        reply = wire::read_frame(&mut stdout).await.unwrap().unwrap();
+                    }
                     if capture_reply {
                         assert_eq!(mode, "native-host");
                         std::fs::write(

@@ -1281,6 +1281,24 @@ const REPORT_PAGE_CHARS: i64 = crate::store::documents::REPORT_PAGE_CHARS as i64
 /// (`task_files`, their paths) or the whole checkout when attribution is uncertain
 /// or there are too many paths. The host keeps it with the recorded packet, not in the
 /// reviewer's brief.
+/// The parallel slice a review node covers: `(index, size)` of its group at the
+/// task's current revision (`review::slice_group`).
+fn review_slice(db: &Connection, task: &str, node: &str) -> CoreResult<Option<(i64, i64)>> {
+    let revision: i64 = db.query_row(
+        "SELECT revision FROM runtime_tasks WHERE task_id=?",
+        [task],
+        |r| r.get(0),
+    )?;
+    Ok(super::review::slice_group(db, task, revision, node)?
+        .map(|(_, index, size)| (index, size))
+        .filter(|(index, size)| *size > 1 && (0..*size).contains(index)))
+}
+/// The parallel slice (of `size`) whose share a changed file is: a stable hash of
+/// its path, independent of which slices already finished.
+pub(crate) fn slice_share(path: &str, size: i64) -> i64 {
+    let digest = crate::digest(path.as_bytes());
+    i64::from_str_radix(&digest[..8], 16).unwrap_or(0) % size.max(1)
+}
 pub fn review_packet_tx(
     db: &Connection,
     task: &str,
@@ -1359,7 +1377,11 @@ pub fn review_packet_tx(
     // review lists the files not yet read first, so what an earlier slice could not
     // list is no longer beyond the list.
     let mut done: BTreeSet<&str> = BTreeSet::new();
-    if total > REVIEW_PACKET_FILES {
+    // A parallel coverage slice (`review::coverage_chunk_tx`) lists only its own
+    // share of the required files not yet reviewed: the share is fixed by a stable
+    // hash of the path, so the slices' lists are disjoint whichever finishes first.
+    let slice = review_slice(db, task, review_node)?;
+    if total > REVIEW_PACKET_FILES || slice.is_some() {
         for path in files.keys() {
             if let Some(sha) = content_hashes.get(path) {
                 if super::completion::reviewed_before(db, task, "", path, sha, None)? {
@@ -1375,6 +1397,14 @@ pub fn review_packet_tx(
                 !last_writes.contains_key(*path),
             )
         });
+    }
+    let mut foreign = 0;
+    if let Some((index, size)) = slice {
+        let before = ordered.len();
+        ordered.retain(|(path, _)| {
+            !required(path) || done.contains(path.as_str()) || slice_share(path, size) == index
+        });
+        foreign = before - ordered.len();
     }
     let listed: Vec<Value> = ordered
         .iter()
@@ -1424,13 +1454,17 @@ pub fn review_packet_tx(
         }
         _ => {}
     }
-    if total > listed.len() {
+    if let Some((index, size)) = slice {
+        changed["parallel_slice"] = json!({"slice":index + 1,"of":size,"other_slices_files":foreign,
+            "note":"This review is one of several parallel slices; the required files not yet reviewed are shared out between them, and the other slices review the files not listed here. Review only the files listed here, then judge the work as a whole."});
+    }
+    if total > listed.len() + foreign {
         let unlisted_required = ordered
             .iter()
             .skip(REVIEW_PACKET_FILES)
             .filter(|(p, _)| required(p) && !done.contains(p.as_str()))
             .count();
-        changed["more"] = json!({"count":total - listed.len(),"required":unlisted_required,
+        changed["more"] = json!({"count":total - listed.len() - foreign,"required":unlisted_required,
             "by_folder":folders.iter().map(|(f, n)| json!({"folder":f,"files":n})).collect::<Vec<_>>(),
             "how":"read these folders with project_read to see the rest"});
     }

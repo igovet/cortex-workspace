@@ -532,8 +532,10 @@ Every structural gate passed; none compared the result with the goal.
   its digest, because the id is unique among the approved deliveries. The review must
   be the latest completed review of the plan in force with verdict `APPROVE`; an id
   that review did not deliver is refused (`plan_carry_forward_unbound`), so nothing
-  is carried on an absent or unpublished review and an old receipt cannot be replayed
-  once a newer revision exists. An
+  is carried on an absent or unpublished review. Outcomes the plan in force itself
+  carried stay carryable, bound to their original approving review, until a review
+  of the plan in force reports them not delivered or that review's report changes:
+  a plan replaced before its own review finished no longer loses them. An
   outcome is carried, delivered by a task or deferred, never two of them
   (`plan_carry_forward_conflict`; a malformed entry is `invalid_plan_carry_forward`).
   The stored plan keeps the runtime's own record of each entry (`report_digest`,
@@ -815,10 +817,12 @@ normally become an `AUTOMATIC_CONTINUATION` with recorded evidence and the next
 rung of the **strategy ladder**, enter RECOVERING
 (`automatic_continuation_pending`), and resume with a fresh plan
 (`AUTOMATIC_RESUMED`) once the host has settled the processes. Infrastructure
-interruptions use the same rung and the waits described below. The runtime
-asks the owner when it cannot disclose a work failure that exhausted every
-strategy, or when a coordinator interruption reaches the sixth series without
-progress. A driver that ends starts a follower for any owed continuation with
+interruptions use the same rung and the waits described below. When the runtime
+cannot disclose a work failure that exhausted every strategy, or a coordinator
+interruption reaches the sixth series without progress, it runs the bounded
+technical recovery consultation and then
+[pauses the task itself](../failures-and-cancellation/index.md#the-runtimes-own-pause)
+with a recorded report; it never asks the owner about a process matter. A driver that ends starts a follower for any owed continuation with
 backoff (0.2 s doubling to 30 s), without the Workspace scheduler tick; the scheduler's safety tick also follows owed
 continuations.
 
@@ -1342,10 +1346,12 @@ its continuation. Each decision records `TASK_INTERRUPTION_CONTINUED` (action `c
 or `escalate`, reason, repeat count). Only an explicit owner Stop or Pause, a real owner
 question or an owner action leaves the task waiting.
 
-### Dead ends always reach the owner
+### Dead ends never loop
 
 The runtime never repeats an identical turn forever and never waits without someone who
-acts next.
+acts next. When its bounded strategies are used up it
+[pauses the task itself](../failures-and-cancellation/index.md#the-runtimes-own-pause)
+with a report; it never asks the owner about a process matter.
 
 - **Empty dependency decisions.** Each dependency decision turn has a 10-minute budget of
   its own, counted from prompt delivery and shown to the coordinator in the turn's `limits`
@@ -1359,21 +1365,22 @@ acts next.
   (blocker, needed result, completed work) in `dependency`. The revision's waits and nodes
   are cancelled as for any return, and the planning coordinator adds the step the
   checkpoint needs, for example a repair outside the parked worker's scope, keeping
-  retained independent results. The owner is asked only as a last resort: when the runtime
-  already replanned a dependency dead end of the same node since the owner's last answer
-  or message, or the coordinator return budget is spent. That question has fixed options:
-  Retry now (allow the step to try again), Replan the step, Pause the task and Close as is.
-  Retry now and Replan are new input and allow a fresh decision (Replan also hands the work
-  to the coordinator through the ordinary technical stop `owner_requested_replan` and
-  records `OWNER_REPLAN_REQUESTED`). Pausing and resuming the task never restarts the same
-  loop: the resume replans or asks at once when the decision had already ended without
-  progress.
+  retained independent results. When the runtime already replanned a dependency dead end
+  of the same node since the owner's last answer, message or Resume of a runtime pause, or
+  the coordinator return budget is spent, it pauses the task with its report
+  (`situation: dependency_no_progress`). The owner's Resume or message is new input and
+  allows a fresh replan. Pausing and resuming the task never restarts the same loop: the
+  resume replans, or pauses again at once when the decision had already ended without
+  progress and no new input arrived.
 - **Stall watchdog.** A task in `PLANNING`, `EXECUTING` or `RECOVERING` whose process holds
   no driver, that records nothing for 10 minutes (`CORTEX_STALL_SECS` overrides), shows no
-  open question and has no recorded wait records `STALL_DETECTED` and opens the same
-  fixed-option question. The liveness pass checks it with the liveness recovery; the open
-  question is itself the wait, so nothing repeats until the owner answered and the stall
-  recurred.
+  open question and has no recorded wait records `STALL_DETECTED`. The first stall since
+  the owner's last input takes the runtime's next strategy, the ordinary technical stop
+  `task_stalled` (`action: technical_stop`), which hands the task to its coordinator on the
+  strategy ladder. A stall that recurs after that pauses the task with the runtime's report
+  (`action: runtime_pause`, `situation: stall`). The liveness pass checks it with the
+  liveness recovery; a paused task is not stalled, so nothing repeats until the owner
+  resumes it.
 - **Host commands and a shared file.** A task whose assignment holds only a proposal scope
   for a shared file may still run host commands (a build beside a shared ledger). Only a
   write to the shared file itself is proposal-only: the runtime captures the file before the

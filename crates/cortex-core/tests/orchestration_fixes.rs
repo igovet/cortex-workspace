@@ -2334,3 +2334,254 @@ fn a_first_review_has_no_rereview_scope() {
     let (blocking, late) = review::rereview::partition(&packet, &findings);
     assert_eq!((blocking.len(), late.len()), (1, 0));
 }
+
+/// A review whose required-file gap spans `gap` files beyond its list, advanced once:
+/// the runtime schedules its coverage slices.
+fn coverage_gap_review(gap: i64) -> (Project, Store, OwnerEpoch) {
+    let hash = "c".repeat(64);
+    let changed = json!({"files":[{"path":"src/a.rs","change":"modified","by":["n"],"required":true,
+        "current_sha256":hash}],"total":gap + 1,"complete":true,"attribution_complete":true,"required":gap + 1,
+        "more":{"count":gap,"required":gap,"by_folder":[{"folder":"gen","files":gap}]}});
+    let (p, s, mut e, owner) = executed();
+    e.artifacts.insert("review".into(), "e".repeat(64));
+    s.write(|db| {
+        bind(db, "_review_1", "ar", "xr", "cr")?;
+        db.execute("UPDATE trusted_channels SET assignment_id='ar' WHERE channel_id='cr'", [])?;
+        start_review_tx(db, "t", "ar", &e)?;
+        publish(db, "ar", "review")?;
+        event_tx(db, "t", "REVIEW_PACKET", json!({"assignment_ref":"ar","node":"_review_1",
+            "packet":{"changed_files":changed,"read_scope":["**"],"read_scope_covers_change":true,"outside_read_scope":[]}}))?;
+        Ok(())
+    })
+    .unwrap();
+    read_completely(&s, "src/a.rs", &hash);
+    approve(&s, &e).unwrap();
+    s.write(|db| {
+        release_worker(db, "ar")?;
+        review::advance_tx(db, "t")
+    })
+    .unwrap();
+    (p, s, owner)
+}
+fn reruns(s: &Store) -> Vec<Value> {
+    s.read(|db| {
+        let mut statement = db.prepare(
+            "SELECT payload_json FROM runtime_events WHERE type='REVIEW_RERUN' ORDER BY id",
+        )?;
+        let rows = statement
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows.iter().map(|raw| serde_json::from_str(raw).unwrap()).collect())
+    })
+    .unwrap()
+}
+fn finish_slice(s: &Store, node: &str, result: Value) {
+    s.write(|db| {
+        db.execute(
+            "UPDATE runtime_nodes SET status='completed',result_json=? WHERE task_id='t' AND node_id=?",
+            (result.to_string(), node),
+        )?;
+        review::advance_tx(db, "t")
+    })
+    .unwrap();
+}
+fn coverage_result(node: &str, gap: i64) -> Value {
+    json!({"verdict":"INCOMPLETE","reviewer_verdict":"APPROVE","review_partial_coverage":true,
+        "report_ref":format!("report-{node}"),
+        "not_covered":[{"item":"Required changed files beyond the review list",
+            "blocker":"tool_unavailable","required_files":gap,"reason":format!("{gap} required changed files were not listed")}]})
+}
+
+/// Measured 2026-12-11: coverage slices of one review ran one at a time. A gap of
+/// several 200-file packets is now covered by up to three parallel slices, each a
+/// separate independent reviewer; the scheduler admits them together, and the
+/// review settles only when every slice finished.
+#[test]
+fn a_multi_packet_coverage_gap_is_reviewed_by_parallel_slices() {
+    let (_p, s, owner) = coverage_gap_review(450);
+    let group = reruns(&s);
+    assert_eq!(group.len(), 3, "{group:?}");
+    for (index, slice) in group.iter().enumerate() {
+        assert_eq!(slice["coverage_chunk"], true);
+        assert_eq!(slice["slice_group"], "_review_1@1");
+        assert_eq!(slice["group_index"], index as i64);
+        assert_eq!(slice["group_size"], 3);
+        assert_eq!(slice["required_gap"], 450);
+        assert_eq!(slice["slice"], index as i64 + 1);
+    }
+    assert_eq!(state(&s), TaskState::Reviewing.as_str());
+    // The three slices are admitted at once: no review slot serializes them.
+    let claimed = scheduler::claim_ready(&s, "t", &owner, "fixture", &AllowClaims).unwrap();
+    assert_eq!(claimed.len(), 3, "{claimed:?}");
+    let nodes: Vec<String> = group
+        .iter()
+        .map(|g| g["rerun"].as_str().unwrap().to_owned())
+        .collect();
+    // One finished slice settles nothing while the others still run.
+    finish_slice(&s, &nodes[0], coverage_result(&nodes[0], 10));
+    assert_eq!(reruns(&s).len(), 3);
+    assert_eq!(state(&s), TaskState::Reviewing.as_str());
+    finish_slice(&s, &nodes[1], json!({"verdict":"APPROVE","report_ref":"report-b","checks":[]}));
+    assert_eq!(reruns(&s).len(), 3);
+    // The last slice completes the group: the uncovered shares add up to the next gap.
+    finish_slice(&s, &nodes[2], coverage_result(&nodes[2], 5));
+    let after = reruns(&s);
+    assert_eq!(after.len(), 4, "{after:?}");
+    assert_eq!(after[3]["required_gap"], 15);
+    assert!(after[3].get("slice_group").is_none(), "one packet: one slice");
+    let merged: Value = s
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT payload_json FROM runtime_events WHERE type='REVIEW_SLICES_MERGED'",
+                [],
+                |r| r.get::<_, String>(0),
+            )?)
+        })
+        .map(|raw| serde_json::from_str(&raw).unwrap())
+        .unwrap();
+    assert_eq!(merged["verdict"], "INCOMPLETE");
+    assert_eq!(merged["required_gap"], 15);
+    assert_eq!(merged["slices"].as_array().unwrap().len(), 3);
+    assert_eq!(state(&s), TaskState::Reviewing.as_str());
+}
+
+/// Every slice must approve its share before the group approves; a change request
+/// of any slice wins and carries the findings of every slice.
+#[test]
+fn parallel_slices_merge_their_verdicts_and_findings() {
+    let (_p, s, _owner) = coverage_gap_review(450);
+    let nodes: Vec<String> = reruns(&s)
+        .iter()
+        .map(|g| g["rerun"].as_str().unwrap().to_owned())
+        .collect();
+    let approve_all = |s: &Store| {
+        for node in &nodes {
+            finish_slice(s, node, json!({"verdict":"APPROVE","report_ref":format!("report-{node}"),"checks":[]}));
+        }
+    };
+    approve_all(&s);
+    assert_eq!(state(&s), TaskState::Verifying.as_str());
+
+    let (_p, s, _owner) = coverage_gap_review(450);
+    let changes = |node: &str, file: &str| {
+        json!({"verdict":"REQUEST_CHANGES","report_ref":format!("report-{node}"),
+            "findings":[{"node":"n","files":[file],"fix":format!("Fix {file}")}]})
+    };
+    finish_slice(&s, &nodes[0], changes(&nodes[0], "src/a.rs"));
+    finish_slice(&s, &nodes[1], json!({"verdict":"APPROVE","report_ref":"report-b","checks":[]}));
+    finish_slice(&s, &nodes[2], changes(&nodes[2], "src/b.rs"));
+    assert_ne!(state(&s), TaskState::Verifying.as_str());
+    assert_ne!(state(&s), TaskState::Reviewing.as_str());
+    let recorded: Value = s
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT result_json FROM runtime_nodes WHERE json_extract(result_json,'$.merged_slices') IS NOT NULL",
+                [],
+                |r| r.get::<_, String>(0),
+            )?)
+        })
+        .map(|raw| serde_json::from_str(&raw).unwrap())
+        .unwrap();
+    assert_eq!(recorded["verdict"], "REQUEST_CHANGES");
+    let mut files: Vec<&str> = recorded["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["files"][0].as_str().unwrap())
+        .collect();
+    files.sort();
+    assert_eq!(files, ["src/a.rs", "src/b.rs"]);
+    assert_eq!(recorded["merged_slices"].as_array().unwrap().len(), 3);
+}
+
+/// The packets of parallel slices list disjoint shares of the required files not yet
+/// reviewed, and together they list every one of them.
+#[test]
+fn parallel_slice_packets_list_disjoint_shares() {
+    let (_p, s, _owner) = coverage_gap_review(450);
+    let nodes: Vec<String> = reruns(&s)
+        .iter()
+        .map(|g| g["rerun"].as_str().unwrap().to_owned())
+        .collect();
+    let mut hashes = std::collections::BTreeMap::new();
+    s.write(|db| {
+        for n in 0..450 {
+            let path = format!("gen/{n}.rs");
+            let sha = format!("{:064x}", n + 1);
+            event_tx(db, "t", "NATIVE_PROJECT_WRITTEN", json!({"channel_id":"c","path":path,"sha256":sha}))?;
+            hashes.insert(path, sha);
+        }
+        Ok(())
+    })
+    .unwrap();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut listed_total = 0;
+    for node in &nodes {
+        let packet = s
+            .write(|db| reconciliation::review_packet_tx(db, "t", node, None, None, &hashes))
+            .unwrap();
+        let changed = &packet["changed_files"];
+        assert_eq!(changed["parallel_slice"]["of"], 3, "{changed}");
+        let listed: Vec<String> = changed["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| f["required"] == true)
+            .map(|f| f["path"].as_str().unwrap().to_owned())
+            .filter(|p| p.starts_with("gen/"))
+            .collect();
+        listed_total += listed.len();
+        for path in listed {
+            assert!(seen.insert(path.clone()), "{path} listed by two slices");
+        }
+        let unlisted = changed["more"]["required"].as_i64().unwrap_or(0);
+        listed_total += unlisted as usize;
+    }
+    assert_eq!(listed_total, 450);
+    assert!(seen.len() > 300, "each slice lists its own share: {}", seen.len());
+}
+
+/// Ready execution steps with disjoint scopes are claimed together: no worker limit,
+/// write lease or writer reservation serializes them; only a real dependency waits.
+#[test]
+fn ready_steps_with_disjoint_scopes_are_claimed_at_once() {
+    let p = Project::new();
+    let s = p.open();
+    let owner = TaskMachine::new(&s).create("t", "goal", "owner").unwrap();
+    let plan = json!({"tasks":[],"verification":[["cargo","test"]]});
+    s.write(|db| {
+        db.execute("UPDATE runtime_tasks SET state='PLAN_READY',revision=1,plan_json=? WHERE task_id='t'", [plan.to_string()])?;
+        execution_baseline_tx(db, "t", &EvidenceSnapshot { project_digest: Some("a".repeat(64)), ignored_digest: Some("i".repeat(64)), ..Default::default() })?;
+        db.execute("UPDATE runtime_tasks SET state='EXECUTING' WHERE task_id='t'", [])?;
+        for (id, scope, deps) in [
+            ("api", "crates/api", "[]"),
+            ("ui", "packages/ui", "[]"),
+            ("docs", "docs", "[]"),
+            ("same", "crates/api/src", "[]"),
+            ("after", "scripts", "[\"api\"]"),
+        ] {
+            db.execute("INSERT INTO runtime_nodes VALUES ('t',1,?,'worker-backend-dev','Work',?,?,'execution','pending',NULL,NULL)",
+                (id, deps, json!([scope]).to_string()))?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let claimed = scheduler::claim_ready(&s, "t", &owner, "fixture", &AllowClaims).unwrap();
+    let running: Vec<String> = s
+        .read(|db| {
+            let mut statement = db.prepare(
+                "SELECT node_id FROM runtime_nodes WHERE task_id='t' AND status='running' ORDER BY node_id",
+            )?;
+            let rows = statement.query_map([], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .unwrap();
+    // The overlapping step waits for the holder of its files, the dependent for its input.
+    assert_eq!(claimed.len(), 3, "{running:?}");
+    assert!(running.contains(&"ui".to_owned()) && running.contains(&"docs".to_owned()));
+    assert!(!running.contains(&"after".to_owned()));
+    assert_eq!(
+        running.iter().filter(|n| *n == "api" || *n == "same").count(),
+        1
+    );
+}
