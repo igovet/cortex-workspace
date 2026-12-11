@@ -468,7 +468,8 @@ work is what the check ran against: files outside the set, including other tasks
 concurrent changes the check may depend on, and changes the worker's own commands
 made outside its scope, are not bound. Independent review and final runtime
 verification bind the task's own changes (see "Review of the task's own changes"
-below), or the exact whole checkout when attribution is incomplete.
+below), with the files under the task's declared scopes when attribution is
+incomplete, or the exact whole checkout when no narrower set exists.
 The runtime derives evidence strength; duplicate, unknown, read/search/no-op and
 unproved inline-shell passed claims are retained unverified, not certified. An
 inline `sh`/`bash`/`dash -c` script is proved only as `umask`/`export`/`cd`/`set`
@@ -527,8 +528,15 @@ the verdict or invalidates the approval, and an edit elsewhere does not. When an
 command or counted turn since the baseline lacks a complete change record (an
 earlier build, a failed or oversized listing, a nested checkout, an unknown
 outcome, a run still unsettled), the packet says so (`attribution_complete: false`
-with its reason), every listed file is required and the review binds the whole
-checkout, exactly as before. Limits: approval and verification certify the task's
+with its reason), only the task's recorded changes are required, and the review
+binds them together with every file under the task's declared execution scopes
+(`scope: "declared_scopes"`), so an edit under those scopes still refuses the
+verdict and an unrelated edit elsewhere does not. Only when no narrower set exists
+(no manifest, a node scope of the whole project, or more than 20,000 files) does
+the review bind the whole checkout. When another task holds a running writer in
+the same checkout at review claim, the reviewer reads a private frozen Git snapshot
+of the reviewed state instead of the live folder; the binding is still compared
+with the live checkout. Limits: approval and verification certify the task's
 files and that the plan's commands passed on the real checkout as it was when they
 ran, not other actors' concurrent changes, which no review saw. A change restored
 to the same status record and metadata within one run, changes inside a nested

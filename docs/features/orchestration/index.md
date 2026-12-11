@@ -360,7 +360,7 @@ inputs. Worker check receipts, typed outputs and authorized outcome actions
 follow their own evidence paths. Runtime verification still runs on the
 current plan.
 
-The review packet lists paths changed against the current execution baseline and paths recorded by this task across its plans. For each listed task write, the packet identifies its latest event, node and plan revision. A matching SHA-256 confirms the currently observed bytes. A mismatch calls for a fresh read. A missing comparison or incomplete baseline remains explicit. The reviewer examines the objective and material changes. Each listed file is marked `required` when this task changed it (see [review of the task's own changes](#review-of-the-tasks-own-changes)); approval and verification bind those files' bytes (the whole checkout only when the task changed more than 20,000 files).
+The review packet lists paths changed against the current execution baseline and paths recorded by this task across its plans. For each listed task write, the packet identifies its latest event, node and plan revision. A matching SHA-256 confirms the currently observed bytes. A mismatch calls for a fresh read. A missing comparison or incomplete baseline remains explicit. The reviewer examines the objective and material changes. Each listed file is marked `required` when this task changed it (see [review of the task's own changes](#review-of-the-tasks-own-changes)); approval and verification bind those files' bytes (with the files under the task's declared scopes when attribution is incomplete, and the whole checkout only when no narrower set exists).
 
 ## Review of the task's own changes
 
@@ -432,8 +432,23 @@ before, for required files.
   any other file neither refuses nor re-binds a review and does not invalidate an
   approval or a verification. A bound file whose state the host did not supply
   makes the binding unavailable (`review_revision_unavailable`), never satisfied.
+- `{"kind": "task_files", "scope": "declared_scopes", "scopes": [...], "paths":
+  [...], "reason": ...}`: when attribution is incomplete (reasons below), the
+  task's attributed files plus every file under a write scope its execution nodes
+  declared, as present at packet time or at the execution baseline. The digest,
+  re-binding and verification rules are those of the task-file binding above: a
+  change of any of these files refuses the verdict with
+  `review_project_revision_changed` and re-binds, while another task's edits
+  outside the declared scopes no longer do (owner store 2026-12-10: 14 such
+  refusals in two days, one discarding a clean review of an Android task because
+  another task edited other files of the same project). Such a refusal without a
+  writer of this task since the review bound is charged to the runtime
+  (`drift: "external"`), as for the whole-checkout binding.
 - `{"kind": "checkout", "reason": ...}`: the whole checkout, exactly as before.
-  This is the conservative fallback whenever attribution is incomplete: a command
+  This is the conservative fallback when attribution is incomplete and no narrower
+  declared set exists: no current manifest, a node that declared no scope or the
+  whole project (`.`), or more than 20,000 files under the scopes. Attribution is
+  incomplete for a command
   or counted turn since the baseline without a complete change record (a receipt
   or turn from an earlier build, `command_without_change_record`,
   `turn_without_change_record`; a listing that failed, `listing_failed`, or
@@ -444,14 +459,16 @@ before, for required files.
   `turn_outcome_unknown`; a command or turn started and never settled,
   `command_unsettled`, `turn_unsettled`). The packet then sets
   `changed_files.attribution_complete: false` with `attribution.reason`. The
-  required set stays the task's recorded changes and the review binds only those
-  files; unattributed files stay context, and `attribution.note` tells the
+  required set stays the task's recorded changes; unattributed files stay context, and `attribution.note` tells the
   reviewer so (owner store 2026-11-21: one
   writer turn with an unknown outcome had made all 197 changed files of a dirty
   checkout required, 92 of them other actors' work). A task-file
   set past 20,000 paths also binds the whole checkout (`too_many_task_files`) while
   requiring only the task's files. A packet recorded by an earlier build has no
   binding and binds the whole checkout.
+
+`REVIEW_STARTED` and each re-binding record what the digest covers as
+`binding_scope`: `task_files`, `declared_scopes` or `checkout`.
 
 Verification compares the same binding: `VERIFICATION_PASSED.revision_digest` and
 each runtime check's `revision_digest` are the approving review's binding, and
@@ -484,7 +501,9 @@ observation of the whole checkout keeps its own bounds.
 the scheduler leases the literal checkout-relative paths in a complete,
 authoritative review-file binding. Tasks with disjoint review inputs can proceed
 in parallel. When attribution is incomplete, or a legacy review has no
-file-level binding, the lease conservatively covers the checkout root. Runtime
+file-level binding, the lease conservatively covers the checkout root until the
+recorded packet binds the files under the task's declared scopes; from then on the
+lease covers those files. Runtime
 verification and reconciliation keep their full-checkout hold because their
 commands and evidence can depend on the whole project. A plan using only the
 explicit offline container route can verify a sealed snapshot while a live writer
@@ -501,8 +520,12 @@ size do not gate scheduling. The writer retains its declared scope. The
 destination lease is checked again before integration, so starting the writer
 leaves the files under review or verification intact. When a canonical writer
 starts first, Workspace can admit an eligible independent reviewer in a
-read-only Git snapshot. The final review binding must still match the intended
-checkout before verification or acceptance can rely on it.
+read-only Git snapshot. The same applies when another task holds a running writer
+in the shared checkout even though its scope does not overlap the reviewed files:
+the reviewer then reads the reviewed state frozen at review start, and its file
+reads, searches and Git diffs never see the other task's later edits. The final
+review binding must still match the intended checkout before verification or
+acceptance can rely on it.
 
 The snapshot is a private copy of the project's Git-visible files and its index,
 recorded with a digest of every copied file (`REVIEW_WORKTREE_BOUND`). A review
@@ -515,8 +538,12 @@ part of what is reviewed, so the snapshot stays valid. A change under the task's
 declared scope, or to the Git head, refuses the snapshot
 (`review_worktree_source_changed`). At the start of the review the destination
 must still equal the snapshot at every file the review binds: the task's own
-files, or the whole checkout when the review binds the whole checkout, which
-therefore stays sensitive to any concurrent writer. If the destination cannot be
+files (with the files under its declared scopes when attribution is incomplete),
+or the whole checkout when the review binds the whole checkout, which therefore
+stays sensitive to any concurrent writer. Whether to use a snapshot is decided when
+the review is claimed: a writer of another task that starts later in the shared
+checkout does not move a running review into a snapshot; the binding then still
+protects the reviewed files. If the destination cannot be
 observed because it changed while it was read, the runtime observes it again
 instead of abandoning the snapshot. Drift of a bound file still invalidates the
 review as described under [review of the task's own changes](#review-of-the-tasks-own-changes).
@@ -846,7 +873,8 @@ Retried nodes and fix nodes are covered because the decision
 compares the whole project, not individual worker claims. No model argument or
 hint can waive review; `EXECUTING → VERIFYING` is refused without the runtime's own
 record. A review result binds to the digest recorded in `REVIEW_STARTED`: the
-task's own files' states, or the whole checkout when the task changed too many files
+task's own files' states (with the files under its declared scopes when
+attribution is incomplete), or the whole checkout when no narrower set exists
 ([review of the task's own changes](#review-of-the-tasks-own-changes)).
 If what the review binds changed while it ran, for example because another writer
 edited one of the task's files, `result_submit` refuses the verdict with

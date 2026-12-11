@@ -990,8 +990,27 @@ fn attributed_review_with(
     record: Value,
     events: &[(&str, Value)],
 ) -> (Project, Store, EvidenceSnapshot, OwnerEpoch, Value) {
+    attributed_review_scoped(record, events, None)
+}
+/// `attributed_review_with` where the worker's node declared `scope` (JSON) instead
+/// of `["src"]`.
+fn attributed_review_scoped(
+    record: Value,
+    events: &[(&str, Value)],
+    scope: Option<&str>,
+) -> (Project, Store, EvidenceSnapshot, OwnerEpoch, Value) {
     use std::collections::BTreeMap;
     let (p, s, mut e, owner) = executed();
+    if let Some(scope) = scope {
+        s.write(|db| {
+            db.execute(
+                "UPDATE runtime_nodes SET scope_json=? WHERE task_id='t' AND node_id='n'",
+                [scope],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    }
     let before: BTreeMap<String, String> = [("src/lib.rs", "h0"), ("README.md", "r0")]
         .iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -1284,8 +1303,12 @@ fn a_task_file_binding_without_the_files_states_is_unavailable() {
     assert_eq!(bindings(&s).len(), 1);
 }
 
-/// Incomplete attribution preserves the known coverage requirements and uses a
-/// checkout fingerprint to protect changes whose exact paths are unknown.
+/// Incomplete attribution preserves the known coverage requirements and binds the
+/// files under the task's declared scopes to protect changes whose exact paths are
+/// unknown. Owner store 2026-12-10: a clean review was discarded again and again
+/// because another task edited unrelated files of the same checkout; a change
+/// outside the declared scopes no longer re-binds the review, a change of a bound
+/// file still does.
 #[test]
 fn incomplete_command_attribution_still_requires_only_the_tasks_own_changes() {
     for (record, reason) in [
@@ -1310,18 +1333,48 @@ fn incomplete_command_attribution_still_requires_only_the_tasks_own_changes() {
         assert_eq!(readme["required"], false, "{reason}");
         assert_eq!(
             packet["review_binding"],
-            json!({"kind":"checkout","reason":reason})
+            json!({"kind":"task_files","paths":["src/generated.rs","src/lib.rs"],
+                "scope":"declared_scopes","scopes":["src"],"reason":reason})
         );
-        assert_eq!(bindings(&s)[0]["binding"], "checkout");
+        assert_eq!(bindings(&s)[0]["binding"], "task_files");
+        assert_eq!(bindings(&s)[0]["binding_scope"], "declared_scopes");
         read_task_files(&s);
         assert!(missing_paths(&s).is_empty(), "{reason}");
+        // Another task changes README.md and other/*: the review stays bound.
         e.project_digest = Some("c".repeat(64));
+        assert_eq!(preflight(&s, "k0", &e), None, "{reason}");
+        assert_eq!(bindings(&s).len(), 1, "{reason}");
+        // A file under the declared scope changes: the review re-binds, charged to
+        // the runtime because no writer of this task changed it.
+        e.task_files
+            .insert("src/generated.rs".into(), "file:644:changed".into());
         assert_eq!(
-            preflight(&s, "k0", &e).as_deref(),
+            preflight(&s, "k1", &e).as_deref(),
             Some("review_project_revision_changed"),
             "{reason}"
         );
+        let bound = bindings(&s);
+        assert_eq!(bound[1]["binding_scope"], "declared_scopes", "{reason}");
+        assert_eq!(bound[1]["drift"], "external", "{reason}");
     }
+}
+
+/// A node that declared the whole project leaves no narrower set: incomplete
+/// attribution then still binds the whole checkout.
+#[test]
+fn incomplete_attribution_with_a_whole_project_scope_binds_the_checkout() {
+    let record = json!({"changed_paths_complete":false,"changed_paths_reason":"too_many_paths"});
+    let (_p, s, mut e, _o, packet) = attributed_review_scoped(record, &[], Some("[\".\"]"));
+    assert_eq!(
+        packet["review_binding"],
+        json!({"kind":"checkout","reason":"too_many_paths"})
+    );
+    assert_eq!(bindings(&s)[0]["binding_scope"], "checkout");
+    e.project_digest = Some("c".repeat(64));
+    assert_eq!(
+        preflight(&s, "k0", &e).as_deref(),
+        Some("review_project_revision_changed")
+    );
 }
 
 /// A writing worker's turn whose engine could change files without a receipt
@@ -1404,7 +1457,8 @@ fn a_writing_turns_changes_are_the_tasks_and_an_unrecorded_turn_falls_back() {
         assert_eq!(packet["changed_files"]["required"], 2, "{reason}");
         assert_eq!(
             packet["review_binding"],
-            json!({"kind":"checkout","reason":reason})
+            json!({"kind":"task_files","paths":["src/generated.rs","src/lib.rs"],
+                "scope":"declared_scopes","scopes":["src"],"reason":reason})
         );
     }
 }

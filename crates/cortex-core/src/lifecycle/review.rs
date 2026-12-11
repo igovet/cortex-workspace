@@ -357,18 +357,18 @@ pub fn preflight_result_tx(
     {
         return Ok(None);
     }
-    // A change by another actor outside the task's own files (a whole-checkout
-    // binding, no writer of this task since the review first bound) is marked on the
-    // refusal's record: it is charged to the runtime, never to the reviewer
-    // (`checkout_drift_tx`).
+    // A change by another actor outside the task's own attributed files (a
+    // whole-checkout or declared-scope binding, no writer of this task since the
+    // review first bound) is marked on the refusal's record: it is charged to the
+    // runtime, never to the reviewer (`checkout_drift_tx`).
     let first: i64 = db.query_row(
         "SELECT coalesce(min(id),0) FROM runtime_events WHERE task_id=? AND type='REVIEW_STARTED'
          AND json_extract(payload_json,'$.assignment_ref')=?",
         (task, assignment),
         |r| r.get(0),
     )?;
-    let external = super::completion::review_bound_files(db, task, assignment)?.is_none()
-        && !task_wrote_since(db, task, first)?;
+    let scope = super::completion::review_binding_scope(db, task, assignment)?;
+    let external = scope != "task_files" && !task_wrote_since(db, task, first)?;
     let tag = |mut v: Value| {
         if external {
             v["drift"] = json!("external");
@@ -412,7 +412,7 @@ pub fn preflight_result_tx(
         task,
         "REVIEW_STARTED",
         tag(super::completion::tag_checkout(
-            json!({"assignment_ref":assignment,"revision_digest":d,
+            json!({"assignment_ref":assignment,"revision_digest":d,"binding_scope":scope,
         "rebound_from":bindings.last().unwrap()["revision_digest"],"rebind":bindings.len(),"refused_request_key":key,
         "after_unstable":bindings.len() > MAX_REVIEW_REBINDS}),
             e,
@@ -1877,11 +1877,12 @@ fn task_wrote_since(db: &rusqlite::Connection, task: &str, after: i64) -> CoreRe
 }
 /// The decision for review refusals caused by another actor changing the checkout
 /// outside the task's own files (infrastructure, not the reviewer's failure). It
-/// applies when the review binds the whole checkout (attribution was incomplete, see
-/// `completion::review_bound_files`), no writer of this task changed a file since the
-/// review first bound its revision, and the reviewer's assignment was refused for a
-/// changed or unstable revision. A task-file binding only re-binds when one of the
-/// task's own files changed, which the reviewer must re-read, so it never qualifies.
+/// applies when attribution was incomplete, so the review binds the files under the
+/// task's declared scopes or the whole checkout (`completion::review_binding_scope`),
+/// no writer of this task changed a file since the review first bound its revision,
+/// and the reviewer's assignment was refused for a changed or unstable revision. A
+/// binding of the task's own attributed files only re-binds when one of them
+/// changed, which the reviewer must re-read, so it never qualifies.
 /// `Some` carries the evidence: such refusals, and a review that ends because of
 /// them, are retried on the runtime's budget, never the reviewer's (no review cycle,
 /// no rung of the strategy ladder).
@@ -1890,7 +1891,8 @@ pub fn checkout_drift_tx(
     task: &str,
     assignment: &str,
 ) -> CoreResult<Option<Value>> {
-    if super::completion::review_bound_files(db, task, assignment)?.is_some() {
+    let scope = super::completion::review_binding_scope(db, task, assignment)?;
+    if scope == "task_files" {
         return Ok(None);
     }
     let first: Option<i64> = db.query_row(
@@ -1921,7 +1923,7 @@ pub fn checkout_drift_tx(
         |r| r.get(0),
     )?;
     Ok(Some(
-        json!({"cause":"external_drift","charged":"runtime","binding":"checkout",
+        json!({"cause":"external_drift","charged":"runtime","binding":scope,
         "drift_refusals":drift,"rebinds":rebinds,
         "last_refusal":refusals.last().cloned().flatten()}),
     ))

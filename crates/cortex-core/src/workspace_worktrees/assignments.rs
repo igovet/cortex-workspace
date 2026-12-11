@@ -3417,6 +3417,32 @@ mod tests {
         }).unwrap();
     }
 
+    /// Owner store 2026-12-10: another task kept editing unrelated files of the
+    /// same checkout during a review. A review whose checkout holds another task's
+    /// running writer reads a frozen private copy even when that writer's scope does
+    /// not overlap the reviewed files; without such a writer it reads the checkout.
+    #[test]
+    fn a_review_in_a_checkout_shared_with_a_running_writer_reads_a_private_copy() {
+        let fixture = Fixture::new();
+        let (store, _trees, _owner) = setup(&fixture);
+        select_private_review(&store);
+        TaskMachine::new(&store)
+            .create("peer", "Independent writer", "owner")
+            .unwrap();
+        store.write(|db| {
+            db.execute("UPDATE runtime_tasks SET state='EXECUTING',revision=1 WHERE task_id='peer'", [])?;
+            assert!(!policy::review_snapshot_candidate(db, "fixture")?);
+            db.execute("INSERT INTO runtime_nodes VALUES
+                ('peer',1,'edit','worker-backend-dev','Edit','[]',?,'execution','running','peer-a',NULL)",
+                [json!(["gamma.txt"]).to_string()])?;
+            assert!(policy::review_writer_tx(db, "fixture")?.is_none());
+            assert!(policy::review_snapshot_candidate(db, "fixture")?);
+            db.execute("UPDATE runtime_nodes SET status='completed' WHERE task_id='peer'", [])?;
+            assert!(!policy::review_snapshot_candidate(db, "fixture")?);
+            Ok(())
+        }).unwrap();
+    }
+
     #[test]
     fn private_review_keeps_the_canonical_snapshot_across_restart() {
         let fixture = Fixture::new();

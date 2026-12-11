@@ -95,6 +95,22 @@ pub fn review_bound_files(
     task: &str,
     assignment: &str,
 ) -> CoreResult<Option<Vec<String>>> {
+    let Some(binding) = packet_binding(db, task, assignment)? else {
+        return Ok(None);
+    };
+    if binding["kind"] != "task_files" {
+        return Ok(None);
+    }
+    Ok(Some(
+        serde_json::from_value(binding["paths"].clone())
+            .map_err(|_| CoreError::Refused("review_revision_unavailable"))?,
+    ))
+}
+fn packet_binding(
+    db: &rusqlite::Connection,
+    task: &str,
+    assignment: &str,
+) -> CoreResult<Option<Value>> {
     let raw: Option<String> = db
         .query_row(
             "SELECT json_extract(payload_json,'$.binding') FROM runtime_events WHERE task_id=? AND type='REVIEW_PACKET'
@@ -104,15 +120,27 @@ pub fn review_bound_files(
         )
         .optional()?
         .flatten();
-    let Some(raw) = raw else { return Ok(None) };
-    let binding: Value = serde_json::from_str(&raw)?;
-    if binding["kind"] != "task_files" {
-        return Ok(None);
-    }
-    Ok(Some(
-        serde_json::from_value(binding["paths"].clone())
-            .map_err(|_| CoreError::Refused("review_revision_unavailable"))?,
-    ))
+    Ok(raw.map(|raw| serde_json::from_str(&raw)).transpose()?)
+}
+/// What one review's revision digest covers: `task_files` (the task's own
+/// attributed files), `declared_scopes` (the attributed files and every file under
+/// the task's declared execution scopes, used when attribution is incomplete) or
+/// `checkout` (the whole checkout).
+pub fn review_binding_scope(
+    db: &rusqlite::Connection,
+    task: &str,
+    assignment: &str,
+) -> CoreResult<&'static str> {
+    Ok(match packet_binding(db, task, assignment)? {
+        Some(binding) if binding["kind"] == "task_files" => {
+            if binding["scope"] == super::reconciliation::DECLARED_SCOPES {
+                super::reconciliation::DECLARED_SCOPES
+            } else {
+                "task_files"
+            }
+        }
+        _ => "checkout",
+    })
 }
 /// The digest of the bound task files' current states. Domain-separated from the
 /// checkout digest, so the two never compare equal.
@@ -1797,6 +1825,9 @@ pub fn start_review_tx(
     ).optional()?.flatten();
     let mut payload =
         json!({"assignment_ref":assignment,"revision_digest":revision_digest,"binding":binding});
+    if !super::outcome_review::scoped_assignment(db, task, assignment)? {
+        payload["binding_scope"] = json!(review_binding_scope(db, task, assignment)?);
+    }
     // A re-review records what it covers: the earlier reviews, the prior finding ids
     // and the digest of the repair delta it was given.
     if let Some(covered) = review_packet_of(db, task, assignment)?

@@ -1043,7 +1043,23 @@ pub fn review_snapshot_candidate(db: &Connection, task: &str) -> CoreResult<bool
     if !Path::new(&root).join(".git").exists() {
         return Ok(false);
     }
-    Ok(review_writer_tx(db, task)?.is_some_and(|blocker| blocker["holder_assignment"].is_string()))
+    // A canonical writer of the reviewed paths: the review works in a frozen copy
+    // instead of waiting. Another blocker (an owner lease, a sprint settlement)
+    // keeps its normal admission.
+    if let Some(blocker) = review_writer_tx(db, task)? {
+        return Ok(blocker["holder_assignment"].is_string());
+    }
+    shared_checkout_active_tx(db, task, &root)
+}
+
+/// Whether another task holds a running writer in this same checkout and may
+/// change files while this task is reviewed. The reviewer then reads a frozen
+/// private copy of the reviewed state, so the other task's edits never change what
+/// it reads. A writer in its own isolated checkout holds another root.
+fn shared_checkout_active_tx(db: &Connection, task: &str, root: &str) -> CoreResult<bool> {
+    Ok(holdings_tx(db)?
+        .iter()
+        .any(|h| h.task != task && h.root.as_deref() == Some(root)))
 }
 /// Explain contention at intake. Reservations are still granted by the
 /// transactional claim path because a current holder can change at any time.

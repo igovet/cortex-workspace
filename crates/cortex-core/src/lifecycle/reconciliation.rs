@@ -1159,6 +1159,91 @@ pub(crate) fn review_lease_files(
     Ok(review_binding(paths.into_iter().chain(commanded.into_keys()), &attribution).ok())
 }
 
+/// The stored per-file manifest of the task's execution baseline, empty when none.
+fn baseline_manifest(db: &Connection, task: &str) -> CoreResult<BTreeMap<String, String>> {
+    let stored: Option<String> = db
+        .query_row(
+            "SELECT manifest_json FROM attempt_revisions WHERE attempt_id=? AND phase=? ORDER BY rowid DESC LIMIT 1",
+            (baseline_attempt(task), BASELINE_PHASE),
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(stored
+        .map(|s| serde_json::from_str(&s))
+        .transpose()?
+        .unwrap_or_default())
+}
+
+/// The `scope` of a task-file review binding derived from the task's declared
+/// execution scopes (`declared_scope_binding`). A binding without `scope` binds
+/// exactly the task's attributed files.
+pub const DECLARED_SCOPES: &str = "declared_scopes";
+
+/// What a review binds when the task's own changes cannot be fully attributed (a
+/// command or turn without a complete change record): the attributed files plus
+/// every file under a write scope its execution nodes declared, as present now or
+/// at the execution baseline. Files of other actors outside those scopes are not
+/// what the verdict depends on, so a change to them no longer invalidates the
+/// review; a change to any bound file still does. `None` (the whole checkout stays
+/// bound) when there is no current manifest, when a node declared no scope or the
+/// whole project, or when the set exceeds `REVIEW_BINDING_FILES`.
+fn declared_scope_binding<'a>(
+    db: &Connection,
+    task: &str,
+    attributed: impl Iterator<Item = &'a String>,
+    current: Option<&BTreeMap<String, String>>,
+) -> CoreResult<Option<(BTreeSet<String>, Vec<String>)>> {
+    let Some(current) = current else {
+        return Ok(None);
+    };
+    let mut scopes = BTreeSet::new();
+    let rows = db
+        .prepare("SELECT scope_json FROM runtime_nodes WHERE task_id=? AND stage='execution'")?
+        .query_map([task], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    for raw in rows {
+        let declared: Vec<String> = serde_json::from_str(&raw)?;
+        if declared.is_empty() {
+            return Ok(None);
+        }
+        for scope in declared {
+            let scope = crate::scheduler::policy::canonical(&scope);
+            if scope == "." || scope.starts_with('/') || scope.split('/').any(|part| part == "..") {
+                return Ok(None);
+            }
+            scopes.insert(scope);
+        }
+    }
+    if scopes.is_empty() {
+        return Ok(None);
+    }
+    let before = baseline_manifest(db, task)?;
+    let mut bound = BTreeSet::new();
+    for path in attributed.cloned().chain(
+        current
+            .keys()
+            .chain(before.keys())
+            .filter(|path| {
+                scopes
+                    .iter()
+                    .any(|scope| crate::scheduler::policy::scope_covers(scope, path))
+            })
+            .cloned(),
+    ) {
+        if crate::store::owner_file_leases::RelativePath::new(&path).is_err() {
+            return Ok(None);
+        }
+        bound.insert(path);
+        if bound.len() > REVIEW_BINDING_FILES {
+            return Ok(None);
+        }
+    }
+    if bound.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some((bound, scopes.into_iter().collect())))
+}
+
 /// `read_report` characters per page.
 const REPORT_PAGE_CHARS: i64 = crate::store::documents::REPORT_PAGE_CHARS as i64;
 /// What a reviewer is handed besides its objective: the files the work under review
@@ -1197,17 +1282,7 @@ pub fn review_packet_tx(
     let mut last_writes = BTreeMap::new();
     let manifest = changed_files(db, task, current, current_ignored)?;
     if let (Some(ChangeSet { files: changed, .. }), Some(current)) = (&manifest, current) {
-        let stored: Option<String> = db
-            .query_row(
-                "SELECT manifest_json FROM attempt_revisions WHERE attempt_id=? AND phase=? ORDER BY rowid DESC LIMIT 1",
-                (baseline_attempt(task), BASELINE_PHASE),
-                |r| r.get(0),
-            )
-            .optional()?;
-        let before: BTreeMap<String, String> = stored
-            .map(|s| serde_json::from_str(&s))
-            .transpose()?
-            .unwrap_or_default();
+        let before = baseline_manifest(db, task)?;
         for path in changed {
             let kind = match (before.contains_key(path), current.contains_key(path)) {
                 (false, true) => "added",
@@ -1356,7 +1431,24 @@ pub fn review_packet_tx(
         &attribution,
     ) {
         Ok(paths) => json!({"kind":"task_files","paths":paths}),
-        Err(reason) => json!({"kind":"checkout","reason":reason}),
+        Err(reason) => match attribution
+            .as_ref()
+            .err()
+            .map(|_| {
+                declared_scope_binding(
+                    db,
+                    task,
+                    last_writes.keys().chain(commanded.keys()),
+                    current,
+                )
+            })
+            .transpose()?
+            .flatten()
+        {
+            Some((paths, scopes)) => json!({"kind":"task_files","paths":paths,
+                "scope":DECLARED_SCOPES,"scopes":scopes,"reason":reason}),
+            None => json!({"kind":"checkout","reason":reason}),
+        },
     };
     let reports = db
         .prepare(
