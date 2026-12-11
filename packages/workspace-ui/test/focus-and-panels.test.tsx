@@ -290,7 +290,8 @@ describe("focus and panel styles", () => {
     expect(all.filter(r => /:active\b/.test(r.selector)).map(r => r.selector)).toEqual([]);
   });
   it("changes no surface for focus: only one quiet line, or revealing a control", () => {
-    const focused = all.filter(r => /:focus|:focus-within|:focus-visible/.test(r.selector));
+    // A selector that only excludes focus (`:not(:focus, …)`) styles unfocused elements, not focus.
+    const focused = all.filter(r => /:focus|:focus-within|:focus-visible/.test(r.selector.replace(/:not\([^)]*\)/g, "")));
     expect(focused.length).toBeGreaterThan(3);
     for (const rule of focused) expect(`${rule.selector} { ${rule.body} }`).not.toMatch(/box-shadow|background|border|color:/);
     for (const rule of focused.filter(r => /outline:/.test(r.body))) expect(rule.body).toMatch(/outline: (none|var\(--focus-line\))/);
