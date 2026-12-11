@@ -2,9 +2,21 @@
 //! file for a long job. After the worker's turn ends, the node parks with no live engine
 //! session (wait status `watching`, node back to pending with no assignment, held by the
 //! scheduler like a parked dependency checkpoint). The runtime's own prober records
-//! observations; only a terminal record, a changed status or the safety deadline wakes
-//! the wait (`woken`), and the next claim of the node starts a fresh attempt whose brief
-//! carries the retained observation (`continued`).
+//! observations; only a terminal record, a changed status, a stale status source or the
+//! safety deadline wakes the wait (`woken`), and the next claim of the node starts a fresh
+//! attempt whose brief carries the retained observation (`continued`).
+//!
+//! A status source is stale when it still reads non-terminal but its newest record (by
+//! the record's own timestamp, or the file's modification time) is older than the
+//! watch's staleness limit (`stale_after_ms`, 10 minutes by default), counted from no
+//! earlier than the moment the node parked. The usual cause is a status monitor that
+//! died with the command or session that started it. The watch then wakes with
+//! `status_stale` and records [`STALE_EVENT`], so a fresh attempt can check the job
+//! directly or restart its producer. Repeated stale wakes of the same node back off (the
+//! limit doubles per consecutive stale wake); after [`STALE_WAKE_LIMIT`] consecutive
+//! stale wakes the runtime pauses the task with a report
+//! ([`crate::lifecycle::runtime_pause`]) instead of waking it again. A Resume of that
+//! pause, or a non-stale wake of the node, starts the count afresh.
 use super::external_job::{record_tx, sanitize_reason};
 use super::{change_tx, domain, event_tx, field, projection_tx};
 use crate::{CoreError, CoreResult, TaskState};
@@ -17,6 +29,18 @@ pub const PROBE_INTERVAL_MS: i64 = 60_000;
 pub const DEFAULT_SECONDS: u64 = 604_800;
 /// The longest safety deadline of one watch (14 days).
 pub const MAX_SECONDS: u64 = 1_209_600;
+/// The staleness limit applied when the worker names none (10 minutes).
+pub const DEFAULT_STALE_AFTER_SECONDS: u64 = 600;
+/// The shortest staleness limit of one watch.
+pub const MIN_STALE_AFTER_SECONDS: u64 = 120;
+/// The longest staleness limit of one watch (1 day).
+pub const MAX_STALE_AFTER_SECONDS: u64 = 86_400;
+/// Consecutive stale wakes of one node before the runtime pauses the task instead.
+pub const STALE_WAKE_LIMIT: i64 = 3;
+/// The event of one stale wake.
+pub const STALE_EVENT: &str = "EXTERNAL_JOB_WATCH_STALE";
+/// The wake reason of a stale status source.
+pub const STALE_REASON: &str = "status_stale";
 
 fn watches(db: &Connection, task: &str, revision: i64) -> CoreResult<Vec<Value>> {
     Ok(projection_tx(db, task)?
@@ -53,25 +77,92 @@ pub(super) fn valid_tx(db: &Connection, wait: &Value) -> CoreResult<bool> {
     )?)
 }
 
+/// The time of one status record in epoch milliseconds: an RFC 3339 string, or epoch
+/// seconds (below 10^10) or milliseconds.
+pub fn record_time_ms(value: &Value) -> Option<i64> {
+    match value {
+        Value::String(text) => chrono::DateTime::parse_from_rfc3339(text)
+            .ok()
+            .map(|t| t.timestamp_millis()),
+        Value::Number(n) => n
+            .as_f64()
+            .filter(|n| n.is_finite() && *n > 0.0)
+            .map(|n| if n < 1e10 { (n * 1_000.0) as i64 } else { n as i64 }),
+        _ => None,
+    }
+}
+
+/// Consecutive stale wakes of the watch's node in its revision: those after the newest
+/// non-stale wake of the node and after the newest Resume of a runtime pause.
+fn stale_wakes(db: &Connection, wait: &Value) -> CoreResult<i64> {
+    let task = field(wait, "task_id")?;
+    let node = field(wait, "node_id")?;
+    let revision = wait["revision"]
+        .as_i64()
+        .ok_or(CoreError::Refused("invalid_worker_wait"))?;
+    let since = crate::lifecycle::runtime_pause::last_resume(db, task)?;
+    Ok(db.query_row(
+        "SELECT count(*) FROM runtime_events e WHERE e.task_id=?1 AND e.type=?2 AND e.id>?3
+           AND json_extract(e.payload_json,'$.node')=?4 AND json_extract(e.payload_json,'$.revision')=?5
+           AND e.id>coalesce((SELECT max(w.id) FROM runtime_events w WHERE w.task_id=?1
+               AND w.type='EXTERNAL_JOB_WATCH_WOKEN' AND json_extract(w.payload_json,'$.node')=?4
+               AND json_extract(w.payload_json,'$.revision')=?5
+               AND json_extract(w.payload_json,'$.outcome')!='stale'),0)",
+        rusqlite::params![task, STALE_EVENT, since, node, revision],
+        |r| r.get(0),
+    )?)
+}
+
+/// The staleness verdict of a non-terminal read: `Some((consecutive stale wakes so far,
+/// limit applied))` when the source's newest record is older than the backed-off limit.
+fn stale_source(
+    db: &Connection,
+    wait: &Value,
+    source_ms: Option<i64>,
+    now: i64,
+) -> CoreResult<Option<(i64, i64)>> {
+    let Some(source) = source_ms else {
+        return Ok(None);
+    };
+    let base = wait["stale_after_ms"]
+        .as_i64()
+        .filter(|limit| *limit > 0)
+        .unwrap_or(DEFAULT_STALE_AFTER_SECONDS as i64 * 1_000);
+    let prior = stale_wakes(db, wait)?;
+    let limit = base.saturating_mul(1 << prior.clamp(0, STALE_WAKE_LIMIT));
+    // Backoff counts from the parking of this watch, so a renewed watch on an already old
+    // source still waits out its whole (doubled) limit before it wakes again.
+    let since = source.max(wait["parked_at_ms"].as_i64().unwrap_or(i64::MIN));
+    Ok((now.saturating_sub(since) >= limit).then_some((prior, limit)))
+}
+
 /// Records one observation of a watch (the checks of the caller already hold). Pending and
 /// running probes keep waiting; the first confirmed `running` is the baseline, a later
-/// unconfirmed (pending) read is a changed status; a terminal record or the safety
-/// deadline ends the wait.
+/// unconfirmed (pending) read is a changed status; a terminal record, a stale status
+/// source (`source_ms`, see the module notes) or the safety deadline ends the wait.
 pub(super) fn observe_tx(
     db: &Transaction<'_>,
     mut wait: Value,
     expected_probe: (i64, i64),
     state: &str,
     reason: Option<&str>,
+    source_ms: Option<i64>,
     now: i64,
 ) -> CoreResult<Option<Value>> {
     let deadline = wait["deadline_ms"]
         .as_i64()
         .ok_or(CoreError::Refused("invalid_worker_wait"))?;
+    let stale = if now < deadline && matches!(state, "pending" | "running") {
+        stale_source(db, &wait, source_ms, now)?
+    } else {
+        None
+    };
     let (state, reason) = if now >= deadline {
         ("deadline", Some("external_job_deadline".to_owned()))
     } else if state == "deadline" {
         return Ok(None);
+    } else if stale.is_some() {
+        ("stale", Some(STALE_REASON.to_owned()))
     } else {
         (state, sanitize_reason(reason))
     };
@@ -79,6 +170,29 @@ pub(super) fn observe_tx(
     if let Some(reason) = &reason {
         observation["reason"] = json!(reason);
     }
+    if let Some(source) = source_ms {
+        observation["source_ms"] = json!(source);
+    }
+    if let Some((prior, limit)) = stale {
+        if prior >= STALE_WAKE_LIMIT {
+            return pause_stale_tx(db, wait, observation, prior, limit, now);
+        }
+        observation["stale_wakes"] = json!(prior + 1);
+        observation["stale_after_ms"] = json!(limit);
+        event_tx(
+            db,
+            field(&wait, "task_id")?,
+            STALE_EVENT,
+            json!({"wait_id":wait["wait_id"],"node":wait["node_id"],"revision":wait["revision"],
+                "job":wait["job"],"reason":STALE_REASON,"source_ms":source_ms,
+                "stale_after_ms":limit,"stale_wakes":prior + 1,"observed_at_ms":now}),
+        )?;
+    }
+    // The observation stored in `last_observation` stays comparable across probes (an
+    // unchanged running read adds no event); the source time is kept on the outcome only.
+    let source = observation
+        .as_object_mut()
+        .and_then(|o| o.remove("source_ms"));
     let confirmed = wait["watch_confirmed"] == true;
     let changed = confirmed && state == "pending";
     if !changed && matches!(state, "pending" | "running") {
@@ -110,6 +224,9 @@ pub(super) fn observe_tx(
         return Ok(Some(wait));
     }
     let mut outcome = observation.clone();
+    if let Some(source) = source {
+        outcome["source_ms"] = source;
+    }
     if changed {
         outcome["state"] = json!("changed");
         outcome["previous"] = json!("running");
@@ -131,6 +248,48 @@ pub(super) fn observe_tx(
                 "revision":wait["revision"],"outcome":wait["external_job_outcome"]["state"]}),
         )?;
     }
+    Ok(Some(wait))
+}
+
+/// The source stayed stale through [`STALE_WAKE_LIMIT`] consecutive wakes: keep the watch
+/// parked with the observation and pause the task with the runtime's report. Its Resume
+/// starts the count afresh, so the next probe wakes a fresh attempt.
+fn pause_stale_tx(
+    db: &Transaction<'_>,
+    mut wait: Value,
+    observation: Value,
+    prior: i64,
+    limit: i64,
+    now: i64,
+) -> CoreResult<Option<Value>> {
+    let task = field(&wait, "task_id")?.to_owned();
+    let path = wait["job"]["path"].as_str().unwrap_or_default().to_owned();
+    let source = observation["source_ms"].clone();
+    let mut kept = observation;
+    if let Some(kept) = kept.as_object_mut() {
+        kept.remove("source_ms");
+    }
+    wait["last_observation"] = kept;
+    wait["next_probe_ms"] = json!(now.saturating_add(PROBE_INTERVAL_MS));
+    record_tx(db, &mut wait)?;
+    crate::lifecycle::runtime_pause::pause_tx(
+        db,
+        &task,
+        crate::lifecycle::runtime_pause::Report {
+            situation: "external_job_status_stale".into(),
+            reason: STALE_REASON.into(),
+            node: wait["node_id"].as_str().unwrap_or_default().to_owned(),
+            tried: vec![format!(
+                "woke a fresh attempt {prior} times to check the job directly or restart the producer of its status file"
+            )],
+            blocked: format!(
+                "the status file {path} still reads unfinished but has not been updated for longer than {} minutes, so Cortex cannot tell whether the job is still running",
+                limit / 60_000
+            ),
+            evidence: json!({"wait_id":wait["wait_id"],"job":wait["job"],"source_ms":source,
+                "stale_after_ms":limit,"stale_wakes":prior,"observed_at_ms":now}),
+        },
+    )?;
     Ok(Some(wait))
 }
 
@@ -363,7 +522,7 @@ pub fn continuation(
         .map(|w| json!({"wait_id":w["wait_id"],"job":w["job"],
             "outcome":w["external_job_outcome"],"last_observation":w["last_observation"],
             "command_receipts":w["command_receipts"],
-            "instruction":"Cortex watched this external job while the node had no live session and started this attempt because of the retained outcome. Read it as the producer's stated status, verify with your own evidence, and continue the assignment. Request another watch only if the job is still running and you have nothing else to do.",
+            "instruction":"Cortex watched this external job while the node had no live session and started this attempt because of the retained outcome. Read it as the producer's stated status, verify with your own evidence, and continue the assignment. An outcome of state stale (reason status_stale) means the status file still read unfinished but stopped being updated, usually because the process writing it ended: check the job directly, and before another watch make sure the status file is written by the job itself or by a producer that outlives your attempt. Request another watch only if the job is still running and you have nothing else to do.",
             "command_receipts_eligibility":crate::lifecycle::worker_checks::EARLIER_ATTEMPT_RECEIPT_RULE,
         })))
 }

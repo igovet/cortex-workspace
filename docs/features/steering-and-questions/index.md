@@ -298,6 +298,13 @@ The pinned adapter can also ask for a standalone Cortex approval before naming
 any tool. Workspace admits only a matching, session-bound one-time approval for
 the session's own `cortex` server, for the steering coordinator as for every other
 role (see [Codex MCP approvals](../permissions-and-containment/index.md#native-engines)).
+The same steering turn serves an owner message while execution runs no worker turn at
+all: every node is parked on an external-job watch, held for a dependency decision, an
+outage or a preserved wait, queued behind a retry, a peer task, a checkout or another
+task's write holding. Such a task has no worker boundary to wait for, so the driver (or
+the one the message starts when none runs) hands the message to the steering turn within
+seconds. The scheduling watchdog also treats an execution-time owner message that has
+reached no coordinator turn as owed work, not as a wait, whatever else the task waits on.
 The gateway still checks the exact call. Later owner messages can amend the same running plan without restarting
 unaffected workers or discarding completed results. Prefer a
 targeted amendment: the runtime carries unmentioned steps, prior outcomes and

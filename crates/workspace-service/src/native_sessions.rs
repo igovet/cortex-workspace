@@ -7570,26 +7570,6 @@ impl CorePolicy {
                             )
                             .map_err(engine_error_to_core)?;
                             if !offered.iter().any(|tool| tool["name"] == "project_read") {
-                            if arguments["watch"].as_bool() == Some(true) {
-                                if arguments.get("timeout_seconds").is_some() {
-                                    return Err(CoreError::Refused("invalid_external_job_wait"));
-                                }
-                                return waits::request_external_job_watch_tx(
-                                    db,
-                                    &i,
-                                    &c.channel_id,
-                                    session,
-                                    arguments["path"]
-                                        .as_str()
-                                        .ok_or(CoreError::Refused("external_job_path_refused"))?,
-                                    waits_ref(&arguments, "run_id")?,
-                                    waits_ref(&arguments, "request_key")?,
-                                    arguments["overall_timeout_seconds"]
-                                        .as_u64()
-                                        .unwrap_or(waits::EXTERNAL_JOB_WATCH_DEFAULT_SECONDS),
-                                    &root.to_string_lossy(),
-                                );
-                            }
                                 return Err(CoreError::Refused("tool_not_offered"));
                             }
                             let session = i
@@ -7613,8 +7593,14 @@ impl CorePolicy {
                                     arguments["overall_timeout_seconds"]
                                         .as_u64()
                                         .unwrap_or(waits::EXTERNAL_JOB_WATCH_DEFAULT_SECONDS),
+                                    arguments["stale_after_seconds"].as_u64().unwrap_or(
+                                        waits::external_job_watch::DEFAULT_STALE_AFTER_SECONDS,
+                                    ),
                                     &root.to_string_lossy(),
                                 );
+                            }
+                            if arguments.get("stale_after_seconds").is_some() {
+                                return Err(CoreError::Refused("invalid_external_job_wait"));
                             }
                             let window = arguments["timeout_seconds"].as_u64().unwrap_or(600);
                             waits::request_external_job_renewing_tx(

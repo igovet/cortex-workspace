@@ -64,7 +64,7 @@
       "b4385b6019108b1f7a6f7dc6f371811c1a9da767ab77c1b9c6e421b71e6c290b",
       "ac2427df21d3fdcd2160a6de349aa31bcda98924cf198578496a8d239ba287e2",
       "3479d2a17bcbced3213a3a84788a67b978b4955b926c5c9afb2b51dbea406387",
-      "efe8a3cba35fbaff8b07bf0dd079b79d719e0aea9b3522db5b66f6bae90c8ef7"
+      "69fed438db492dbc194fb41a84cfbd915ad64879a12f9e119acb00fcd603f396"
     ],
     "worker|worker-accessibility-auditor|review": [
       "683f5d4b358f9dc15eb476df2109cfd26e8cfc0002f1d165f6afb85b82ca2e3b",
@@ -94,7 +94,7 @@
       "b4385b6019108b1f7a6f7dc6f371811c1a9da767ab77c1b9c6e421b71e6c290b",
       "ac2427df21d3fdcd2160a6de349aa31bcda98924cf198578496a8d239ba287e2",
       "3479d2a17bcbced3213a3a84788a67b978b4955b926c5c9afb2b51dbea406387",
-      "efe8a3cba35fbaff8b07bf0dd079b79d719e0aea9b3522db5b66f6bae90c8ef7"
+      "69fed438db492dbc194fb41a84cfbd915ad64879a12f9e119acb00fcd603f396"
     ],
     "worker|worker-accessibility-fixer|execution": [
       "683f5d4b358f9dc15eb476df2109cfd26e8cfc0002f1d165f6afb85b82ca2e3b",
@@ -131,7 +131,7 @@
       "37944b404c40562721f2592b682585cc70dd2d861c843bb387a79fc2f5d87f4f",
       "b4385b6019108b1f7a6f7dc6f371811c1a9da767ab77c1b9c6e421b71e6c290b",
       "ac2427df21d3fdcd2160a6de349aa31bcda98924cf198578496a8d239ba287e2",
-      "efe8a3cba35fbaff8b07bf0dd079b79d719e0aea9b3522db5b66f6bae90c8ef7"
+      "69fed438db492dbc194fb41a84cfbd915ad64879a12f9e119acb00fcd603f396"
     ],
     "worker|worker-accessibility-fixer|review": [
       "683f5d4b358f9dc15eb476df2109cfd26e8cfc0002f1d165f6afb85b82ca2e3b",
@@ -161,7 +161,7 @@
       "b4385b6019108b1f7a6f7dc6f371811c1a9da767ab77c1b9c6e421b71e6c290b",
       "ac2427df21d3fdcd2160a6de349aa31bcda98924cf198578496a8d239ba287e2",
       "3479d2a17bcbced3213a3a84788a67b978b4955b926c5c9afb2b51dbea406387",
-      "efe8a3cba35fbaff8b07bf0dd079b79d719e0aea9b3522db5b66f6bae90c8ef7"
+      "69fed438db492dbc194fb41a84cfbd915ad64879a12f9e119acb00fcd603f396"
     ],
     "worker|worker-architect|execution": [
       "683f5d4b358f9dc15eb476df2109cfd26e8cfc0002f1d165f6afb85b82ca2e3b",
@@ -191,7 +191,7 @@
       "b4385b6019108b1f7a6f7dc6f371811c1a9da767ab77c1b9c6e421b71e6c290b",
       "ac2427df21d3fdcd2160a6de349aa31bcda98924cf198578496a8d239ba287e2",
       "3479d2a17bcbced3213a3a84788a67b978b4955b926c5c9afb2b51dbea406387",
-      "efe8a3cba35fbaff8b07bf0dd079b79d719e0aea9b3522db5b66f6bae90c8ef7"
+      "69fed438db492dbc194fb41a84cfbd915ad64879a12f9e119acb00fcd603f396"
     ],
     "worker|worker-architect|review": [
       "683f5d4b358f9dc15eb476df2109cfd26e8cfc0002f1d165f6afb85b82ca2e3b",
@@ -221,7 +221,7 @@
       "b4385b6019108b1f7a6f7dc6f371811c1a9da767ab77c1b9c6e421b71e6c290b",
       "ac2427df21d3fdcd2160a6de349aa31bcda98924cf198578496a8d239ba287e2",
       "3479d2a17bcbced3213a3a84788a67b978b4955b926c5c9afb2b51dbea406387",
-      "efe8a3cba35fbaff8b07bf0dd079b79d719e0aea9b3522db5b66f6bae90c8ef7"
+      "69fed438db492dbc194fb41a84cfbd915ad64879a12f9e119acb00fcd603f396"
     ],
     "worker|worker-backend-dev|execution": [
       "683f5d4b358f9dc15eb476df2109cfd26e8cfc0002f1d165f6afb85b82ca2e3b",
@@ -258,7 +258,7 @@
       "37944b404c40562721f2592b682585cc70dd2d861c843bb387a79fc2f5d87f4f",
       "b4385b6019108b1f7a6f7dc6f371811c1a9da767ab77c1b9c6e421b71e6c290b",
       "ac2427df21d3fdcd2160a6de349aa31bcda98924cf198578496a8d239ba287e2",
-      "efe8a3cba35fbaff8b07bf0dd079b79d719e0aea9b3522db5b66f6bae90c8ef7"
+      "69fed438db492dbc194fb41a84cfbd915ad64879a12f9e119acb00fcd603f396"
     ],
     "worker|worker-backend-dev|review": [
       "683f5d4b358f9dc15eb476df2109cfd26e8cfc0002f1d165f6afb85b82ca2e3b",
@@ -288,7 +288,7 @@
       "b4385b6019108b1f7a6f7dc6f371811c1a9da767ab77c1b9c6e421b71e6c290b",
       "ac2427df21d3fdcd2160a6de349aa31bcda98924cf198578496a8d239ba287e2",
       "3479d2a17bcbced3213a3a84788a67b978b4955b926c5c9afb2b51dbea406387",
-      "efe8a3cba35fbaff8b07bf0dd079b79d719e0aea9b3522db5b66f6bae90c8ef7"
+      "69fed438db492dbc194fb41a84cfbd915ad64879a12f9e119acb00fcd603f396"
     ],
     "worker|worker-build-verification|execution": [
       "683f5d4b358f9dc15eb476df2109cfd26e8cfc0002f1d165f6afb85b82ca2e3b",
@@ -318,7 +318,7 @@
       "b4385b6019108b1f7a6f7dc6f371811c1a9da767ab77c1b9c6e421b71e6c290b",
       "ac2427df21d3fdcd2160a6de349aa31bcda98924cf198578496a8d239ba287e2",
       "3479d2a17bcbced3213a3a84788a67b978b4955b926c5c9afb2b51dbea406387",
-      "efe8a3cba35fbaff8b07bf0dd079b79d719e0aea9b3522db5b66f6bae90c8ef7"
+      "69fed438db492dbc194fb41a84cfbd915ad64879a12f9e119acb00fcd603f396"
     ],
     "worker|worker-build-verification|review": [
       "683f5d4b358f9dc15eb476df2109cfd26e8cfc0002f1d165f6afb85b82ca2e3b",
@@ -348,7 +348,7 @@
       "b4385b6019108b1f7a6f7dc6f371811c1a9da767ab77c1b9c6e421b71e6c290b",
       "ac2427df21d3fdcd2160a6de349aa31bcda98924cf198578496a8d239ba287e2",
       "3479d2a17bcbced3213a3a84788a67b978b4955b926c5c9afb2b51dbea406387",
-      "efe8a3cba35fbaff8b07bf0dd079b79d719e0aea9b3522db5b66f6bae90c8ef7"
+      "69fed438db492dbc194fb41a84cfbd915ad64879a12f9e119acb00fcd603f396"
     ],
     "worker|worker-code-reviewer|execution": [
       "683f5d4b358f9dc15eb476df2109cfd26e8cfc0002f1d165f6afb85b82ca2e3b",
@@ -378,7 +378,7 @@
       "b4385b6019108b1f7a6f7dc6f371811c1a9da767ab77c1b9c6e421b71e6c290b",
       "ac2427df21d3fdcd2160a6de349aa31bcda98924cf198578496a8d239ba287e2",
       "3479d2a17bcbced3213a3a84788a67b978b4955b926c5c9afb2b51dbea406387",
-      "efe8a3cba35fbaff8b07bf0dd079b79d719e0aea9b3522db5b66f6bae90c8ef7"
+      "69fed438db492dbc194fb41a84cfbd915ad64879a12f9e119acb00fcd603f396"
     ],
     "worker|worker-code-reviewer|review": [
       "683f5d4b358f9dc15eb476df2109cfd26e8cfc0002f1d165f6afb85b82ca2e3b",
@@ -408,7 +408,7 @@
       "b4385b6019108b1f7a6f7dc6f371811c1a9da767ab77c1b9c6e421b71e6c290b",
       "ac2427df21d3fdcd2160a6de349aa31bcda98924cf198578496a8d239ba287e2",
       "3479d2a17bcbced3213a3a84788a67b978b4955b926c5c9afb2b51dbea406387",
-      "efe8a3cba35fbaff8b07bf0dd079b79d719e0aea9b3522db5b66f6bae90c8ef7"
+      "69fed438db492dbc194fb41a84cfbd915ad64879a12f9e119acb00fcd603f396"
     ],
     "worker|worker-data-engineer|execution": [
       "683f5d4b358f9dc15eb476df2109cfd26e8cfc0002f1d165f6afb85b82ca2e3b",
@@ -445,7 +445,7 @@
       "37944b404c40562721f2592b682585cc70dd2d861c843bb387a79fc2f5d87f4f",
       "b4385b6019108b1f7a6f7dc6f371811c1a9da767ab77c1b9c6e421b71e6c290b",
       "ac2427df21d3fdcd2160a6de349aa31bcda98924cf198578496a8d239ba287e2",
-      "efe8a3cba35fbaff8b07bf0dd079b79d719e0aea9b3522db5b66f6bae90c8ef7"
+      "69fed438db492dbc194fb41a84cfbd915ad64879a12f9e119acb00fcd603f396"
     ],
     "worker|worker-data-engineer|review": [
       "683f5d4b358f9dc15eb476df2109cfd26e8cfc0002f1d165f6afb85b82ca2e3b",
@@ -475,7 +475,7 @@
       "b4385b6019108b1f7a6f7dc6f371811c1a9da767ab77c1b9c6e421b71e6c290b",
       "ac2427df21d3fdcd2160a6de349aa31bcda98924cf198578496a8d239ba287e2",
       "3479d2a17bcbced3213a3a84788a67b978b4955b926c5c9afb2b51dbea406387",
-      "efe8a3cba35fbaff8b07bf0dd079b79d719e0aea9b3522db5b66f6bae90c8ef7"
+      "69fed438db492dbc194fb41a84cfbd915ad64879a12f9e119acb00fcd603f396"
     ],
     "worker|worker-database-architect|execution": [
       "683f5d4b358f9dc15eb476df2109cfd26e8cfc0002f1d165f6afb85b82ca2e3b",
@@ -505,7 +505,7 @@
       "b4385b6019108b1f7a6f7dc6f371811c1a9da767ab77c1b9c6e421b71e6c290b",
       "ac2427df21d3fdcd2160a6de349aa31bcda98924cf198578496a8d239ba287e2",
       "3479d2a17bcbced3213a3a84788a67b978b4955b926c5c9afb2b51dbea406387",
-      "efe8a3cba35fbaff8b07bf0dd079b79d719e0aea9b3522db5b66f6bae90c8ef7"
+      "69fed438db492dbc194fb41a84cfbd915ad64879a12f9e119acb00fcd603f396"
     ],
     "worker|worker-database-architect|review": [
       "683f5d4b358f9dc15eb476df2109cfd26e8cfc0002f1d165f6afb85b82ca2e3b",
@@ -535,7 +535,7 @@
       "b4385b6019108b1f7a6f7dc6f371811c1a9da767ab77c1b9c6e421b71e6c290b",
       "ac2427df21d3fdcd2160a6de349aa31bcda98924cf198578496a8d239ba287e2",
       "3479d2a17bcbced3213a3a84788a67b978b4955b926c5c9afb2b51dbea406387",
-      "efe8a3cba35fbaff8b07bf0dd079b79d719e0aea9b3522db5b66f6bae90c8ef7"
+      "69fed438db492dbc194fb41a84cfbd915ad64879a12f9e119acb00fcd603f396"
     ],
     "worker|worker-debugger|execution": [
       "683f5d4b358f9dc15eb476df2109cfd26e8cfc0002f1d165f6afb85b82ca2e3b",
@@ -572,7 +572,7 @@
       "37944b404c40562721f2592b682585cc70dd2d861c843bb387a79fc2f5d87f4f",
       "b4385b6019108b1f7a6f7dc6f371811c1a9da767ab77c1b9c6e421b71e6c290b",
       "ac2427df21d3fdcd2160a6de349aa31bcda98924cf198578496a8d239ba287e2",
-      "efe8a3cba35fbaff8b07bf0dd079b79d719e0aea9b3522db5b66f6bae90c8ef7"
+      "69fed438db492dbc194fb41a84cfbd915ad64879a12f9e119acb00fcd603f396"
     ],
     "worker|worker-debugger|review": [
       "683f5d4b358f9dc15eb476df2109cfd26e8cfc0002f1d165f6afb85b82ca2e3b",
@@ -602,7 +602,7 @@
       "b4385b6019108b1f7a6f7dc6f371811c1a9da767ab77c1b9c6e421b71e6c290b",
       "ac2427df21d3fdcd2160a6de349aa31bcda98924cf198578496a8d239ba287e2",
       "3479d2a17bcbced3213a3a84788a67b978b4955b926c5c9afb2b51dbea406387",
-      "efe8a3cba35fbaff8b07bf0dd079b79d719e0aea9b3522db5b66f6bae90c8ef7"
+      "69fed438db492dbc194fb41a84cfbd915ad64879a12f9e119acb00fcd603f396"
     ],
     "worker|worker-devops-engineer|execution": [
       "683f5d4b358f9dc15eb476df2109cfd26e8cfc0002f1d165f6afb85b82ca2e3b",
@@ -639,7 +639,7 @@
       "37944b404c40562721f2592b682585cc70dd2d861c843bb387a79fc2f5d87f4f",
       "b4385b6019108b1f7a6f7dc6f371811c1a9da767ab77c1b9c6e421b71e6c290b",
       "ac2427df21d3fdcd2160a6de349aa31bcda98924cf198578496a8d239ba287e2",
-      "efe8a3cba35fbaff8b07bf0dd079b79d719e0aea9b3522db5b66f6bae90c8ef7"
+      "69fed438db492dbc194fb41a84cfbd915ad64879a12f9e119acb00fcd603f396"
     ],
     "worker|worker-devops-engineer|review": [
       "683f5d4b358f9dc15eb476df2109cfd26e8cfc0002f1d165f6afb85b82ca2e3b",
@@ -669,7 +669,7 @@
       "b4385b6019108b1f7a6f7dc6f371811c1a9da767ab77c1b9c6e421b71e6c290b",
       "ac2427df21d3fdcd2160a6de349aa31bcda98924cf198578496a8d239ba287e2",
       "3479d2a17bcbced3213a3a84788a67b978b4955b926c5c9afb2b51dbea406387",
-      "efe8a3cba35fbaff8b07bf0dd079b79d719e0aea9b3522db5b66f6bae90c8ef7"
+      "69fed438db492dbc194fb41a84cfbd915ad64879a12f9e119acb00fcd603f396"
     ],
     "worker|worker-explorer|execution": [
       "683f5d4b358f9dc15eb476df2109cfd26e8cfc0002f1d165f6afb85b82ca2e3b",
@@ -699,7 +699,7 @@
       "b4385b6019108b1f7a6f7dc6f371811c1a9da767ab77c1b9c6e421b71e6c290b",
       "ac2427df21d3fdcd2160a6de349aa31bcda98924cf198578496a8d239ba287e2",
       "3479d2a17bcbced3213a3a84788a67b978b4955b926c5c9afb2b51dbea406387",
-      "efe8a3cba35fbaff8b07bf0dd079b79d719e0aea9b3522db5b66f6bae90c8ef7"
+      "69fed438db492dbc194fb41a84cfbd915ad64879a12f9e119acb00fcd603f396"
     ],
     "worker|worker-explorer|review": [
       "683f5d4b358f9dc15eb476df2109cfd26e8cfc0002f1d165f6afb85b82ca2e3b",
@@ -729,7 +729,7 @@
       "b4385b6019108b1f7a6f7dc6f371811c1a9da767ab77c1b9c6e421b71e6c290b",
       "ac2427df21d3fdcd2160a6de349aa31bcda98924cf198578496a8d239ba287e2",
       "3479d2a17bcbced3213a3a84788a67b978b4955b926c5c9afb2b51dbea406387",
-      "efe8a3cba35fbaff8b07bf0dd079b79d719e0aea9b3522db5b66f6bae90c8ef7"
+      "69fed438db492dbc194fb41a84cfbd915ad64879a12f9e119acb00fcd603f396"
     ],
     "worker|worker-frontend-dev|execution": [
       "683f5d4b358f9dc15eb476df2109cfd26e8cfc0002f1d165f6afb85b82ca2e3b",
@@ -766,7 +766,7 @@
       "37944b404c40562721f2592b682585cc70dd2d861c843bb387a79fc2f5d87f4f",
       "b4385b6019108b1f7a6f7dc6f371811c1a9da767ab77c1b9c6e421b71e6c290b",
       "ac2427df21d3fdcd2160a6de349aa31bcda98924cf198578496a8d239ba287e2",
-      "efe8a3cba35fbaff8b07bf0dd079b79d719e0aea9b3522db5b66f6bae90c8ef7"
+      "69fed438db492dbc194fb41a84cfbd915ad64879a12f9e119acb00fcd603f396"
     ],
     "worker|worker-frontend-dev|review": [
       "683f5d4b358f9dc15eb476df2109cfd26e8cfc0002f1d165f6afb85b82ca2e3b",
@@ -796,7 +796,7 @@
       "b4385b6019108b1f7a6f7dc6f371811c1a9da767ab77c1b9c6e421b71e6c290b",
       "ac2427df21d3fdcd2160a6de349aa31bcda98924cf198578496a8d239ba287e2",
       "3479d2a17bcbced3213a3a84788a67b978b4955b926c5c9afb2b51dbea406387",
-      "efe8a3cba35fbaff8b07bf0dd079b79d719e0aea9b3522db5b66f6bae90c8ef7"
+      "69fed438db492dbc194fb41a84cfbd915ad64879a12f9e119acb00fcd603f396"
     ],
     "worker|worker-fullstack-dev|execution": [
       "683f5d4b358f9dc15eb476df2109cfd26e8cfc0002f1d165f6afb85b82ca2e3b",
@@ -833,7 +833,7 @@
       "37944b404c40562721f2592b682585cc70dd2d861c843bb387a79fc2f5d87f4f",
       "b4385b6019108b1f7a6f7dc6f371811c1a9da767ab77c1b9c6e421b71e6c290b",
       "ac2427df21d3fdcd2160a6de349aa31bcda98924cf198578496a8d239ba287e2",
-      "efe8a3cba35fbaff8b07bf0dd079b79d719e0aea9b3522db5b66f6bae90c8ef7"
+      "69fed438db492dbc194fb41a84cfbd915ad64879a12f9e119acb00fcd603f396"
     ],
     "worker|worker-fullstack-dev|review": [
       "683f5d4b358f9dc15eb476df2109cfd26e8cfc0002f1d165f6afb85b82ca2e3b",
@@ -863,7 +863,7 @@
       "b4385b6019108b1f7a6f7dc6f371811c1a9da767ab77c1b9c6e421b71e6c290b",
       "ac2427df21d3fdcd2160a6de349aa31bcda98924cf198578496a8d239ba287e2",
       "3479d2a17bcbced3213a3a84788a67b978b4955b926c5c9afb2b51dbea406387",
-      "efe8a3cba35fbaff8b07bf0dd079b79d719e0aea9b3522db5b66f6bae90c8ef7"
+      "69fed438db492dbc194fb41a84cfbd915ad64879a12f9e119acb00fcd603f396"
     ],
     "worker|worker-general|execution": [
       "683f5d4b358f9dc15eb476df2109cfd26e8cfc0002f1d165f6afb85b82ca2e3b",
@@ -900,7 +900,7 @@
       "37944b404c40562721f2592b682585cc70dd2d861c843bb387a79fc2f5d87f4f",
       "b4385b6019108b1f7a6f7dc6f371811c1a9da767ab77c1b9c6e421b71e6c290b",
       "ac2427df21d3fdcd2160a6de349aa31bcda98924cf198578496a8d239ba287e2",
-      "efe8a3cba35fbaff8b07bf0dd079b79d719e0aea9b3522db5b66f6bae90c8ef7"
+      "69fed438db492dbc194fb41a84cfbd915ad64879a12f9e119acb00fcd603f396"
     ],
     "worker|worker-general|review": [
       "683f5d4b358f9dc15eb476df2109cfd26e8cfc0002f1d165f6afb85b82ca2e3b",
@@ -930,7 +930,7 @@
       "b4385b6019108b1f7a6f7dc6f371811c1a9da767ab77c1b9c6e421b71e6c290b",
       "ac2427df21d3fdcd2160a6de349aa31bcda98924cf198578496a8d239ba287e2",
       "3479d2a17bcbced3213a3a84788a67b978b4955b926c5c9afb2b51dbea406387",
-      "efe8a3cba35fbaff8b07bf0dd079b79d719e0aea9b3522db5b66f6bae90c8ef7"
+      "69fed438db492dbc194fb41a84cfbd915ad64879a12f9e119acb00fcd603f396"
     ],
     "worker|worker-mobile-dev|execution": [
       "683f5d4b358f9dc15eb476df2109cfd26e8cfc0002f1d165f6afb85b82ca2e3b",
@@ -967,7 +967,7 @@
       "37944b404c40562721f2592b682585cc70dd2d861c843bb387a79fc2f5d87f4f",
       "b4385b6019108b1f7a6f7dc6f371811c1a9da767ab77c1b9c6e421b71e6c290b",
       "ac2427df21d3fdcd2160a6de349aa31bcda98924cf198578496a8d239ba287e2",
-      "efe8a3cba35fbaff8b07bf0dd079b79d719e0aea9b3522db5b66f6bae90c8ef7"
+      "69fed438db492dbc194fb41a84cfbd915ad64879a12f9e119acb00fcd603f396"
     ],
     "worker|worker-mobile-dev|review": [
       "683f5d4b358f9dc15eb476df2109cfd26e8cfc0002f1d165f6afb85b82ca2e3b",
@@ -997,7 +997,7 @@
       "b4385b6019108b1f7a6f7dc6f371811c1a9da767ab77c1b9c6e421b71e6c290b",
       "ac2427df21d3fdcd2160a6de349aa31bcda98924cf198578496a8d239ba287e2",
       "3479d2a17bcbced3213a3a84788a67b978b4955b926c5c9afb2b51dbea406387",
-      "efe8a3cba35fbaff8b07bf0dd079b79d719e0aea9b3522db5b66f6bae90c8ef7"
+      "69fed438db492dbc194fb41a84cfbd915ad64879a12f9e119acb00fcd603f396"
     ],
     "worker|worker-performance-engineer|execution": [
       "683f5d4b358f9dc15eb476df2109cfd26e8cfc0002f1d165f6afb85b82ca2e3b",
@@ -1027,7 +1027,7 @@
       "b4385b6019108b1f7a6f7dc6f371811c1a9da767ab77c1b9c6e421b71e6c290b",
       "ac2427df21d3fdcd2160a6de349aa31bcda98924cf198578496a8d239ba287e2",
       "3479d2a17bcbced3213a3a84788a67b978b4955b926c5c9afb2b51dbea406387",
-      "efe8a3cba35fbaff8b07bf0dd079b79d719e0aea9b3522db5b66f6bae90c8ef7"
+      "69fed438db492dbc194fb41a84cfbd915ad64879a12f9e119acb00fcd603f396"
     ],
     "worker|worker-performance-engineer|review": [
       "683f5d4b358f9dc15eb476df2109cfd26e8cfc0002f1d165f6afb85b82ca2e3b",
@@ -1057,7 +1057,7 @@
       "b4385b6019108b1f7a6f7dc6f371811c1a9da767ab77c1b9c6e421b71e6c290b",
       "ac2427df21d3fdcd2160a6de349aa31bcda98924cf198578496a8d239ba287e2",
       "3479d2a17bcbced3213a3a84788a67b978b4955b926c5c9afb2b51dbea406387",
-      "efe8a3cba35fbaff8b07bf0dd079b79d719e0aea9b3522db5b66f6bae90c8ef7"
+      "69fed438db492dbc194fb41a84cfbd915ad64879a12f9e119acb00fcd603f396"
     ],
     "worker|worker-planner|execution": [
       "683f5d4b358f9dc15eb476df2109cfd26e8cfc0002f1d165f6afb85b82ca2e3b",
@@ -1087,7 +1087,7 @@
       "b4385b6019108b1f7a6f7dc6f371811c1a9da767ab77c1b9c6e421b71e6c290b",
       "ac2427df21d3fdcd2160a6de349aa31bcda98924cf198578496a8d239ba287e2",
       "3479d2a17bcbced3213a3a84788a67b978b4955b926c5c9afb2b51dbea406387",
-      "efe8a3cba35fbaff8b07bf0dd079b79d719e0aea9b3522db5b66f6bae90c8ef7"
+      "69fed438db492dbc194fb41a84cfbd915ad64879a12f9e119acb00fcd603f396"
     ],
     "worker|worker-planner|review": [
       "683f5d4b358f9dc15eb476df2109cfd26e8cfc0002f1d165f6afb85b82ca2e3b",
@@ -1117,7 +1117,7 @@
       "b4385b6019108b1f7a6f7dc6f371811c1a9da767ab77c1b9c6e421b71e6c290b",
       "ac2427df21d3fdcd2160a6de349aa31bcda98924cf198578496a8d239ba287e2",
       "3479d2a17bcbced3213a3a84788a67b978b4955b926c5c9afb2b51dbea406387",
-      "efe8a3cba35fbaff8b07bf0dd079b79d719e0aea9b3522db5b66f6bae90c8ef7"
+      "69fed438db492dbc194fb41a84cfbd915ad64879a12f9e119acb00fcd603f396"
     ],
     "worker|worker-qa-engineer|execution": [
       "683f5d4b358f9dc15eb476df2109cfd26e8cfc0002f1d165f6afb85b82ca2e3b",
@@ -1154,7 +1154,7 @@
       "37944b404c40562721f2592b682585cc70dd2d861c843bb387a79fc2f5d87f4f",
       "b4385b6019108b1f7a6f7dc6f371811c1a9da767ab77c1b9c6e421b71e6c290b",
       "ac2427df21d3fdcd2160a6de349aa31bcda98924cf198578496a8d239ba287e2",
-      "efe8a3cba35fbaff8b07bf0dd079b79d719e0aea9b3522db5b66f6bae90c8ef7"
+      "69fed438db492dbc194fb41a84cfbd915ad64879a12f9e119acb00fcd603f396"
     ],
     "worker|worker-qa-engineer|review": [
       "683f5d4b358f9dc15eb476df2109cfd26e8cfc0002f1d165f6afb85b82ca2e3b",
@@ -1184,7 +1184,7 @@
       "b4385b6019108b1f7a6f7dc6f371811c1a9da767ab77c1b9c6e421b71e6c290b",
       "ac2427df21d3fdcd2160a6de349aa31bcda98924cf198578496a8d239ba287e2",
       "3479d2a17bcbced3213a3a84788a67b978b4955b926c5c9afb2b51dbea406387",
-      "efe8a3cba35fbaff8b07bf0dd079b79d719e0aea9b3522db5b66f6bae90c8ef7"
+      "69fed438db492dbc194fb41a84cfbd915ad64879a12f9e119acb00fcd603f396"
     ],
     "worker|worker-refactorer|execution": [
       "683f5d4b358f9dc15eb476df2109cfd26e8cfc0002f1d165f6afb85b82ca2e3b",
@@ -1221,7 +1221,7 @@
       "37944b404c40562721f2592b682585cc70dd2d861c843bb387a79fc2f5d87f4f",
       "b4385b6019108b1f7a6f7dc6f371811c1a9da767ab77c1b9c6e421b71e6c290b",
       "ac2427df21d3fdcd2160a6de349aa31bcda98924cf198578496a8d239ba287e2",
-      "efe8a3cba35fbaff8b07bf0dd079b79d719e0aea9b3522db5b66f6bae90c8ef7"
+      "69fed438db492dbc194fb41a84cfbd915ad64879a12f9e119acb00fcd603f396"
     ],
     "worker|worker-refactorer|review": [
       "683f5d4b358f9dc15eb476df2109cfd26e8cfc0002f1d165f6afb85b82ca2e3b",
@@ -1251,7 +1251,7 @@
       "b4385b6019108b1f7a6f7dc6f371811c1a9da767ab77c1b9c6e421b71e6c290b",
       "ac2427df21d3fdcd2160a6de349aa31bcda98924cf198578496a8d239ba287e2",
       "3479d2a17bcbced3213a3a84788a67b978b4955b926c5c9afb2b51dbea406387",
-      "efe8a3cba35fbaff8b07bf0dd079b79d719e0aea9b3522db5b66f6bae90c8ef7"
+      "69fed438db492dbc194fb41a84cfbd915ad64879a12f9e119acb00fcd603f396"
     ],
     "worker|worker-security-auditor|execution": [
       "683f5d4b358f9dc15eb476df2109cfd26e8cfc0002f1d165f6afb85b82ca2e3b",
@@ -1281,7 +1281,7 @@
       "b4385b6019108b1f7a6f7dc6f371811c1a9da767ab77c1b9c6e421b71e6c290b",
       "ac2427df21d3fdcd2160a6de349aa31bcda98924cf198578496a8d239ba287e2",
       "3479d2a17bcbced3213a3a84788a67b978b4955b926c5c9afb2b51dbea406387",
-      "efe8a3cba35fbaff8b07bf0dd079b79d719e0aea9b3522db5b66f6bae90c8ef7"
+      "69fed438db492dbc194fb41a84cfbd915ad64879a12f9e119acb00fcd603f396"
     ],
     "worker|worker-security-auditor|review": [
       "683f5d4b358f9dc15eb476df2109cfd26e8cfc0002f1d165f6afb85b82ca2e3b",
@@ -1311,7 +1311,7 @@
       "b4385b6019108b1f7a6f7dc6f371811c1a9da767ab77c1b9c6e421b71e6c290b",
       "ac2427df21d3fdcd2160a6de349aa31bcda98924cf198578496a8d239ba287e2",
       "3479d2a17bcbced3213a3a84788a67b978b4955b926c5c9afb2b51dbea406387",
-      "efe8a3cba35fbaff8b07bf0dd079b79d719e0aea9b3522db5b66f6bae90c8ef7"
+      "69fed438db492dbc194fb41a84cfbd915ad64879a12f9e119acb00fcd603f396"
     ],
     "worker|worker-senior-consultant|execution": [
       "683f5d4b358f9dc15eb476df2109cfd26e8cfc0002f1d165f6afb85b82ca2e3b",
@@ -1382,7 +1382,7 @@
       "37944b404c40562721f2592b682585cc70dd2d861c843bb387a79fc2f5d87f4f",
       "b4385b6019108b1f7a6f7dc6f371811c1a9da767ab77c1b9c6e421b71e6c290b",
       "ac2427df21d3fdcd2160a6de349aa31bcda98924cf198578496a8d239ba287e2",
-      "efe8a3cba35fbaff8b07bf0dd079b79d719e0aea9b3522db5b66f6bae90c8ef7"
+      "69fed438db492dbc194fb41a84cfbd915ad64879a12f9e119acb00fcd603f396"
     ],
     "worker|worker-technical-writer|review": [
       "683f5d4b358f9dc15eb476df2109cfd26e8cfc0002f1d165f6afb85b82ca2e3b",
@@ -1412,7 +1412,7 @@
       "b4385b6019108b1f7a6f7dc6f371811c1a9da767ab77c1b9c6e421b71e6c290b",
       "ac2427df21d3fdcd2160a6de349aa31bcda98924cf198578496a8d239ba287e2",
       "3479d2a17bcbced3213a3a84788a67b978b4955b926c5c9afb2b51dbea406387",
-      "efe8a3cba35fbaff8b07bf0dd079b79d719e0aea9b3522db5b66f6bae90c8ef7"
+      "69fed438db492dbc194fb41a84cfbd915ad64879a12f9e119acb00fcd603f396"
     ],
     "worker|worker-ux-designer|execution": [
       "683f5d4b358f9dc15eb476df2109cfd26e8cfc0002f1d165f6afb85b82ca2e3b",
@@ -1442,7 +1442,7 @@
       "b4385b6019108b1f7a6f7dc6f371811c1a9da767ab77c1b9c6e421b71e6c290b",
       "ac2427df21d3fdcd2160a6de349aa31bcda98924cf198578496a8d239ba287e2",
       "3479d2a17bcbced3213a3a84788a67b978b4955b926c5c9afb2b51dbea406387",
-      "efe8a3cba35fbaff8b07bf0dd079b79d719e0aea9b3522db5b66f6bae90c8ef7"
+      "69fed438db492dbc194fb41a84cfbd915ad64879a12f9e119acb00fcd603f396"
     ],
     "worker|worker-ux-designer|review": [
       "683f5d4b358f9dc15eb476df2109cfd26e8cfc0002f1d165f6afb85b82ca2e3b",
@@ -1472,7 +1472,7 @@
       "b4385b6019108b1f7a6f7dc6f371811c1a9da767ab77c1b9c6e421b71e6c290b",
       "ac2427df21d3fdcd2160a6de349aa31bcda98924cf198578496a8d239ba287e2",
       "3479d2a17bcbced3213a3a84788a67b978b4955b926c5c9afb2b51dbea406387",
-      "efe8a3cba35fbaff8b07bf0dd079b79d719e0aea9b3522db5b66f6bae90c8ef7"
+      "69fed438db492dbc194fb41a84cfbd915ad64879a12f9e119acb00fcd603f396"
     ]
   },
   "origin": "Python schema parity snapshot; no Python runtime dependency",
@@ -8822,10 +8822,10 @@
       "name": "sprint_revision_submit",
       "title": "Sprint revision submit"
     },
-    "efe8a3cba35fbaff8b07bf0dd079b79d719e0aea9b3522db5b66f6bae90c8ef7": {
+    "69fed438db492dbc194fb41a84cfbd915ad64879a12f9e119acb00fcd603f396": {
       "name": "external_job_wait",
       "title": "Wait for an external job",
-      "description": "Observe a status file for an existing external job. A waiting reply means end the turn now. While the producer’s status keeps reading running, Cortex renews each observation window itself without resuming you, until the overall deadline (overall_timeout_seconds, reported as overall_deadline_ms). Cortex resumes the assignment with a terminal observation, a failed or unconfirmed probe at a window’s end, or the overall deadline. With watch true (execution assignments only), Cortex instead ends your engine session and parks the assignment, watches the file itself, and starts a fresh attempt of the same assignment with the retained observation only when the job reaches a terminal status (success, failure or error), when a job it had confirmed running reads as unconfirmed or changed, or at the safety deadline; use watch for jobs that run for hours or days, never poll or sleep. Retry the identical wait to read an already retained terminal observation. After a deadline has been delivered, only a read-only observer can open a fresh window for the same job with a new request_key; a writing worker is refused and requests a read-only observation route instead. Do not poll a job with sleep commands: a command that only sleeps or sleeps longer than 60 seconds is refused. This tool reports the producer’s stated status. It cannot start, restart, or cancel the job or attest verification.",
+      "description": "Observe a status file for an existing external job. A waiting reply means end the turn now. While the producer’s status keeps reading running, Cortex renews each observation window itself without resuming you, until the overall deadline (overall_timeout_seconds, reported as overall_deadline_ms). Cortex resumes the assignment with a terminal observation, a failed or unconfirmed probe at a window’s end, or the overall deadline. With watch true (execution assignments only), Cortex instead ends your engine session and parks the assignment, watches the file itself, and starts a fresh attempt of the same assignment with the retained observation only when the job reaches a terminal status (success, failure or error), when a job it had confirmed running reads as unconfirmed or changed, when its status source stops updating (status_stale), or at the safety deadline; use watch for jobs that run for hours or days, never poll or sleep. The status file must be written by the job itself or by a producer that runs independently of your attempt (the job's own service, scheduler or CI). Cortex ends every process a command_run or outside_command started, setsid and nohup descendants included, when the command or the attempt ends, so a monitor loop you start yourself stops feeding the watch and is not a valid producer. Retry the identical wait to read an already retained terminal observation. After a deadline has been delivered, only a read-only observer can open a fresh window for the same job with a new request_key; a writing worker is refused and requests a read-only observation route instead. Do not poll a job with sleep commands: a command that only sleeps or sleeps longer than 60 seconds is refused. This tool reports the producer’s stated status. It cannot start, restart, or cancel the job or attest verification.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -8871,7 +8871,14 @@
           "watch": {
             "type": "boolean",
             "default": false,
-            "description": "True for a job that runs for hours or days: end your turn after the waiting reply; the runtime parks the assignment with no live session, probes the file about once a minute, and resumes you in a fresh attempt only on a terminal status, a changed status (a job it had confirmed running no longer reads running) or the safety deadline. Pending or running reads never wake you. Requires an execution assignment and omits timeout_seconds."
+            "description": "True for a job that runs for hours or days: end your turn after the waiting reply; the runtime parks the assignment with no live session, probes the file about once a minute, and resumes you in a fresh attempt only on a terminal status, a changed status (a job it had confirmed running no longer reads running), a stale status source or the safety deadline. Pending or running reads never wake you. Requires an execution assignment and omits timeout_seconds."
+          },
+          "stale_after_seconds": {
+            "type": "integer",
+            "minimum": 120,
+            "maximum": 86400,
+            "default": 600,
+            "description": "Only with watch. While the job reads unfinished, Cortex wakes you in a fresh attempt with reason status_stale when the newest matching record (its ts, timestamp, time, updated_at, observed_at, observed_utc or at field as RFC 3339 or epoch seconds/milliseconds, otherwise the file's modification time) is older than this many seconds. Then check the job directly; restart its status producer only as part of the job itself. Repeated stale wakes back off, and after 3 consecutive ones Cortex pauses the task with a report. Write a record at least this often while the job runs. Omit to use 600 seconds."
           }
         }
       }

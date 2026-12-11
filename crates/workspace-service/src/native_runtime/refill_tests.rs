@@ -3977,3 +3977,120 @@ async fn reviewed_outcomes_offer_a_parallel_coordinator_turn_and_resume_planning
     drop(runtime);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+/// An owner message to a task whose only node is parked on an external-job watch has no
+/// worker boundary to wait for: the driver serves it with the dedicated steering turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn owner_steering_reaches_a_task_parked_on_a_job_watch() {
+    let (runtime, owner, task, root) = fixture_with_routes(Arc::new(CapacityPeer)).await;
+    let far = chrono_free_now_ms() + 86_400_000;
+    runtime
+        .host
+        .executor
+        .write(move |db| {
+            let plan = json!({"tasks":[{"id":"next","role":"worker-devops-engineer",
+                "dependencies":[]}],"verification":[]});
+            db.execute(
+                "UPDATE runtime_tasks SET plan_json=? WHERE task_id='t'",
+                [plan.to_string()],
+            )?;
+            cortex_core::lifecycle::event_tx(
+                db,
+                "t",
+                "WORKER_WAIT_CHANGED",
+                json!({"kind":"external_job","wait_id":"ww_parked","task_id":"t",
+                    "assignment_ref":"old-work","attempt_id":"old-attempt","channel_id":"old-channel",
+                    "owner_epoch":1,"engine_session_ref":"old-session","revision":1,"node_id":"next",
+                    "status":"watching","watch":true,"probe_root":"/nonexistent",
+                    "job":{"path":"status.jsonl","run_id":"run-1"},"last_observation":null,
+                    "deadline_ms":far,"next_probe_ms":far,"overall_deadline_ms":far,
+                    "parked_at_ms":far - 86_400_000}),
+            )?;
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
+    let step = runtime
+        .host
+        .advance(task.clone(), owner.clone())
+        .await
+        .unwrap();
+    assert_eq!(step["jobWatchWait"], true, "{step}");
+    runtime
+        .host
+        .executor
+        .write(|db| {
+            cortex_core::lifecycle::event_tx(
+                db,
+                "t",
+                "USER_STEERING",
+                json!({"request":"parked-steer","text":"Check the job now","delivery":"boundary"}),
+            )?;
+            // Pending owner input is owed by the runtime, never a wait on the watch.
+            assert_eq!(
+                cortex_core::lifecycle::scheduling_watchdog::registered_wait(db, "t")?,
+                None
+            );
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
+    // The coordinator fixture offers the read-only mode a steering turn requires.
+    std::fs::write(root.join("observe-owner-language"), "").unwrap();
+    runtime.resume_task(task.clone(), owner.clone()).await.unwrap();
+    // Within seconds, not at a boundary that never comes.
+    let started = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !root.join("entered-orchestrator").exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    if started.is_err() {
+        let events: Vec<(String, String)> = runtime
+            .host
+            .executor
+            .read(|db| {
+                Ok(db
+                    .prepare("SELECT type,payload_json FROM runtime_events ORDER BY id DESC LIMIT 15")?
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<Result<Vec<_>, _>>()?)
+            })
+            .unwrap()
+            .await
+            .unwrap()
+            .unwrap();
+        panic!("no coordinator steering turn started for a task parked on a watch: {events:#?}");
+    }
+    let handed: i64 = runtime
+        .host
+        .executor
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT count(*) FROM runtime_events WHERE task_id='t' AND type='STEERING_HANDED'
+                 AND json_extract(payload_json,'$.request')='parked-steer'
+                 AND json_type(payload_json,'$.handoff')='integer'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(handed, 1);
+    assert_eq!(starts(&root), ["orchestrator"]);
+    runtime.shutdown().await;
+    drop(runtime);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+fn chrono_free_now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+}

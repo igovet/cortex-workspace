@@ -1520,7 +1520,27 @@ impl Runtime {
                     }
                     continue;
                 }
-                if step["dependencyDecisionWait"] == true {
+                // An idle execution step (every node parked on a watch, a dependency
+                // decision, an outage, a preserved wait, a retry, a peer task, a checkout
+                // or a write holding) runs no worker turn, so the boundary that would
+                // carry an owner message never comes. Serve the owner's pending messages
+                // with the dedicated steering turn first, on every idle kind alike.
+                let idle_wait = step["state"] == "EXECUTING"
+                    && step["assignments"].as_array().is_some_and(|a| a.is_empty())
+                    && (step["retryNotBefore"].is_number()
+                        || [
+                        "jobWatchWait",
+                        "dependencyDecisionWait",
+                        "preservedWait",
+                        "peerYieldHold",
+                        "obstacleWait",
+                        "peerTaskWait",
+                        "checkoutWait",
+                        "writeConflict",
+                    ]
+                    .iter()
+                    .any(|kind| step[*kind] == true));
+                if idle_wait {
                     if let Some(revision) = step["revision"].as_i64() {
                         let watermark = match self
                             .active_steering_watermark(task, revision, failed_through)
@@ -1547,7 +1567,7 @@ impl Runtime {
                                 Err(error) => {
                                     failed_through = through;
                                     eprintln!(
-                                        "workspace-service: active steering did not settle ({})",
+                                        "workspace-service: idle steering did not settle ({})",
                                         error.code()
                                     );
                                 }
@@ -1583,37 +1603,6 @@ impl Runtime {
                     tokio::time::Instant::now()
                         + Duration::from_secs_f64((deadline - now).clamp(0.0, 3600.0))
                 });
-                if (retry_at.is_some()
-                    || step["peerTaskWait"] == true
-                    || step["checkoutWait"] == true)
-                    && step["state"] == "EXECUTING"
-                {
-                    let revision = step["revision"]
-                        .as_i64()
-                        .ok_or(CoreError::Refused("native_revision_missing"))?;
-                    if let Some(through) = self
-                        .active_steering_watermark(task, revision, failed_through)
-                        .await?
-                    {
-                        match self
-                            .steer_running(task, owner, cancelled.clone(), failed_through, through)
-                            .await
-                        {
-                            Ok(TurnOutcome::SteeringConfirmed) => {}
-                            Ok(TurnOutcome::SteeringUnconfirmed | TurnOutcome::Ordinary) => {
-                                failed_through = through;
-                            }
-                            Err(error) => {
-                                failed_through = through;
-                                eprintln!(
-                                    "workspace-service: idle steering did not settle ({})",
-                                    error.code()
-                                );
-                            }
-                        }
-                        continue;
-                    }
-                }
                 if step["peerTaskWait"] == true {
                     let mut cancelled = cancelled.clone();
                     tokio::select! {

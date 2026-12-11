@@ -1,5 +1,6 @@
 //! Bounded observations of status artifacts produced outside Cortex.
 use crate::{native_engine_policy, native_project};
+use cortex_core::lifecycle::waits::external_job_watch;
 use cortex_core::CoreError;
 use cortex_engine::permission::PathClass;
 use serde::Deserialize;
@@ -66,7 +67,19 @@ fn same_file(a: &Metadata, b: &Metadata) -> bool {
         )
 }
 
-fn snapshot(root: &Path, path: &str, jsonl: bool) -> Result<(Vec<u8>, bool), Observation> {
+fn modified_ms(metadata: &Metadata) -> i64 {
+    metadata
+        .mtime()
+        .saturating_mul(1_000)
+        .saturating_add(metadata.mtime_nsec() / 1_000_000)
+}
+
+/// The bytes, whether the tail was clipped, and the file's modification time (ms).
+fn snapshot(
+    root: &Path,
+    path: &str,
+    jsonl: bool,
+) -> Result<(Vec<u8>, bool, i64), Observation> {
     let folder = native_project::open_project_root(root).map_err(entry_error)?;
     let folder_stat = folder.metadata().map_err(|e| entry_error(e.into()))?;
     // Inspect the inode before acquiring a readable descriptor. Never open an
@@ -114,16 +127,27 @@ fn snapshot(root: &Path, path: &str, jsonl: bool) -> Result<(Vec<u8>, bool), Obs
     {
         return Err(Pending("external_job_artifact_changed"));
     }
-    Ok((bytes, clipped))
+    Ok((bytes, clipped, modified_ms(&before)))
 }
 
 #[derive(Deserialize)]
 struct Event {
     run_id: String,
     status: Option<serde_json::Value>,
+    #[serde(flatten)]
+    rest: serde_json::Map<String, serde_json::Value>,
 }
 
-fn matched(event: Event, run_id: &str) -> Option<Observation> {
+/// The record's own time in epoch milliseconds, if it carries one: an RFC 3339 string
+/// or epoch seconds/milliseconds under a common timestamp field.
+fn record_ms(event: &Event) -> Option<i64> {
+    ["ts", "timestamp", "time", "updated_at", "observed_at", "observed_utc", "at"]
+        .iter()
+        .filter_map(|name| event.rest.get(*name))
+        .find_map(external_job_watch::record_time_ms)
+}
+
+fn matched(event: &Event, run_id: &str) -> Option<Observation> {
     if event.run_id != run_id {
         return None;
     }
@@ -144,29 +168,42 @@ fn first_token(bytes: &[u8]) -> Option<u8> {
         .find(|byte| !matches!(byte, b' ' | b'\t' | b'\r' | b'\n'))
 }
 
+#[cfg(test)]
 fn interpret(bytes: &[u8], jsonl: bool, clipped: bool, run_id: &str) -> Observation {
+    interpret_timed(bytes, jsonl, clipped, run_id).0
+}
+
+/// The observation and the matched record's own time, if any.
+fn interpret_timed(
+    bytes: &[u8],
+    jsonl: bool,
+    clipped: bool,
+    run_id: &str,
+) -> (Observation, Option<i64>) {
+    let untimed = |o: Observation| (o, None);
     if !jsonl {
         if first_token(bytes).is_some_and(|byte| byte != b'{') {
-            return Error("external_job_artifact_invalid");
+            return untimed(Error("external_job_artifact_invalid"));
         }
         return match serde_json::from_slice::<Event>(bytes) {
-            Ok(event) => {
-                matched(event, run_id).unwrap_or(Pending("external_job_artifact_run_not_observed"))
-            }
-            Err(error) if error.is_eof() => Pending("external_job_artifact_partial"),
-            Err(_) => Error("external_job_artifact_invalid"),
+            Ok(event) => match matched(&event, run_id) {
+                Some(outcome) => (outcome, record_ms(&event)),
+                None => untimed(Pending("external_job_artifact_run_not_observed")),
+            },
+            Err(error) if error.is_eof() => untimed(Pending("external_job_artifact_partial")),
+            Err(_) => untimed(Error("external_job_artifact_invalid")),
         };
     }
     // An unfinished newest record could belong to this run. Do not reuse an
     // earlier terminal record while that outcome is ambiguous.
     if !bytes.ends_with(b"\n") {
-        return Pending("external_job_artifact_partial");
+        return untimed(Pending("external_job_artifact_partial"));
     }
     let bytes = if clipped {
         // The additional byte lets us establish whether the retained tail
         // begins on a record boundary. Otherwise discard the cut record.
         let Some(index) = bytes.iter().position(|byte| *byte == b'\n') else {
-            return Pending("external_job_artifact_tail_incomplete");
+            return untimed(Pending("external_job_artifact_tail_incomplete"));
         };
         &bytes[index + 1..]
     } else {
@@ -176,34 +213,44 @@ fn interpret(bytes: &[u8], jsonl: bool, clipped: bool, run_id: &str) -> Observat
         match first_token(line) {
             None => continue,
             Some(b'{') => {}
-            Some(_) => return Error("external_job_artifact_invalid"),
+            Some(_) => return untimed(Error("external_job_artifact_invalid")),
         }
         match serde_json::from_slice::<Event>(line) {
             Ok(event) => {
-                if let Some(outcome) = matched(event, run_id) {
-                    return outcome;
+                if let Some(outcome) = matched(&event, run_id) {
+                    return (outcome, record_ms(&event));
                 }
             }
-            Err(_) => return Error("external_job_artifact_invalid"),
+            Err(_) => return untimed(Error("external_job_artifact_invalid")),
         }
     }
-    Pending(if clipped {
+    untimed(Pending(if clipped {
         "external_job_artifact_tail_incomplete"
     } else {
         "external_job_artifact_run_not_observed"
-    })
+    }))
 }
 
 pub(super) fn observe(root: &Path, path: &str, run_id: &str) -> Observation {
+    observe_timed(root, path, run_id).0
+}
+
+/// [`observe`] with the time of the status source's newest record in epoch
+/// milliseconds: the matched record's own timestamp when it carries one, otherwise
+/// the file's modification time. `None` when no file was read.
+pub(super) fn observe_timed(root: &Path, path: &str, run_id: &str) -> (Observation, Option<i64>) {
     if !valid_path(path)
         || native_engine_policy::path_class(root, &root.join(path)) != PathClass::Ordinary
     {
-        return Error("external_job_artifact_unsafe");
+        return (Error("external_job_artifact_unsafe"), None);
     }
     let jsonl = path.ends_with(".jsonl");
     match snapshot(root, path, jsonl) {
-        Ok((bytes, clipped)) => interpret(&bytes, jsonl, clipped, run_id),
-        Err(outcome) => outcome,
+        Ok((bytes, clipped, modified)) => {
+            let (outcome, recorded) = interpret_timed(&bytes, jsonl, clipped, run_id);
+            (outcome, Some(recorded.unwrap_or(modified)))
+        }
+        Err(outcome) => (outcome, None),
     }
 }
 

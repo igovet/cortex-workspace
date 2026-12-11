@@ -24,7 +24,7 @@ pub use external_job_watch::{
     MAX_SECONDS as EXTERNAL_JOB_WATCH_MAX_SECONDS,
 };
 pub use external_job::{
-    external_job_probe_version, external_job_wait_history, observe_external_job_tx,
+    external_job_probe_version, external_job_wait_history, observe_external_job_source_tx, observe_external_job_tx,
     request_external_job_renewing_tx, request_external_job_tx, request_external_job_watch_tx,
     restore_external_job_poll,
     DEFAULT_OVERALL_SECONDS as EXTERNAL_JOB_DEFAULT_OVERALL_SECONDS,

@@ -7,7 +7,8 @@
 //!
 //! When the stored facts show no registered wait (an open owner question, an owner action
 //! or decision, an active worker wait, an external wait, a write-conflict wait, a runtime
-//! hold or blocker) and the task recorded nothing for [`IDLE_SECS`], the runtime re-runs
+//! hold or blocker), or an owner message is still unhandled whatever else the task waits
+//! on, and the task recorded nothing for [`IDLE_SECS`], the runtime re-runs
 //! its existing scheduling decision for the task and records [`EVENT`]. Repeats without
 //! progress in between are spaced by a doubling gap up to [`MAX_GAP_SECS`].
 use super::{domain, event_tx, liveness, obstacles};
@@ -69,6 +70,12 @@ pub fn registered_wait(db: &Connection, task: &str) -> CoreResult<Option<&'stati
     }
     if super::automatic::held(db, task)? {
         return Ok(Some("runtime_hold"));
+    }
+    // During execution an unhandled owner message is input the runtime owes a steering
+    // turn for: no parked node, worker wait or owner question makes the task wait while
+    // it has reached no coordinator turn.
+    if domain::task_tx(db, task)?.0 == TaskState::Executing && super::steering::unhandled(db, task)? {
+        return Ok(None);
     }
     let open_question: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM pending_questions WHERE task_id=? AND status='open')",

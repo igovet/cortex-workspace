@@ -1,8 +1,9 @@
 //! The runtime-owned prober of parked external-job watches. A node that asked for a watch
 //! (`external_job_wait` with `watch`) holds no engine session; this pass reads its status
 //! file from the checkout the watch recorded, with the same artifact reader the
-//! session-bound prober uses, and records the observation. Only a terminal record, a
-//! changed status or the safety deadline wakes the node
+//! session-bound prober uses, and records the observation with the time of the source's
+//! newest record. Only a terminal record, a changed status, a stale status source or the
+//! safety deadline wakes the node
 //! (`cortex_core::lifecycle::waits::external_job_watch`). Its due times come from the
 //! store, so a restarted service finds the same schedule.
 use super::*;
@@ -19,29 +20,33 @@ fn clock_ms() -> i64 {
         .unwrap_or(i64::MAX)
 }
 
-/// One bounded read of the status file, mapped to the wait's observation states.
+/// One bounded read of the status file, mapped to the wait's observation states, with the
+/// time of the source's newest record (its own timestamp, or the file's modification time).
 pub(super) async fn read_status(
     root: String,
     path: String,
     run: String,
     deadline_ms: i64,
-) -> (&'static str, Option<&'static str>) {
+) -> (&'static str, Option<&'static str>, Option<i64>) {
     let budget = (deadline_ms - clock_ms()).clamp(1, 3_000) as u64;
     let observation = tokio::time::timeout(
         Duration::from_millis(budget),
         tokio::task::spawn_blocking(move || {
-            external_job_artifact::observe(std::path::Path::new(&root), &path, &run)
+            external_job_artifact::observe_timed(std::path::Path::new(&root), &path, &run)
         }),
     )
     .await;
-    match observation {
-        Ok(Ok(Observation::Pending(reason))) => ("pending", Some(reason)),
-        Ok(Ok(Observation::Running)) => ("running", None),
-        Ok(Ok(Observation::Success)) => ("success", None),
-        Ok(Ok(Observation::Failure)) => ("failure", None),
-        Ok(Ok(Observation::Error(reason))) => ("error", Some(reason)),
-        _ => ("error", Some("external_job_probe_unavailable")),
-    }
+    let Ok(Ok((observation, source))) = observation else {
+        return ("error", Some("external_job_probe_unavailable"), None);
+    };
+    let (state, reason) = match observation {
+        Observation::Pending(reason) => ("pending", Some(reason)),
+        Observation::Running => ("running", None),
+        Observation::Success => ("success", None),
+        Observation::Failure => ("failure", None),
+        Observation::Error(reason) => ("error", Some(reason)),
+    };
+    (state, reason, source)
 }
 
 impl Runtime {
@@ -90,8 +95,8 @@ impl Runtime {
                 continue;
             };
             let deadline = wait["deadline_ms"].as_i64().unwrap_or(i64::MAX);
-            let (state, reason) = if clock_ms() >= deadline {
-                ("deadline", Some("external_job_deadline"))
+            let (state, reason, source) = if clock_ms() >= deadline {
+                ("deadline", Some("external_job_deadline"), None)
             } else {
                 read_status(root, path, run, deadline).await
             };
@@ -102,7 +107,7 @@ impl Runtime {
                 .executor
                 .write(move |db| {
                     cortex_core::ownership::check_tx(db, &t, &o)?;
-                    waits::observe_external_job_tx(
+                    waits::observe_external_job_source_tx(
                         db,
                         &t,
                         &assignment,
@@ -110,6 +115,7 @@ impl Runtime {
                         probe,
                         state,
                         reason,
+                        source,
                     )
                 })?
                 .await
@@ -151,7 +157,7 @@ mod tests {
         let far = clock_ms() + 600_000;
         assert_eq!(
             read(far).await,
-            ("pending", Some("external_job_artifact_missing"))
+            ("pending", Some("external_job_artifact_missing"), None)
         );
         for (body, expected) in [
             (r#"{"run_id":"run-1","status":"running"}"#, "running"),
@@ -163,6 +169,17 @@ mod tests {
         }
         std::fs::write(root.join("status.json"), r#"{"run_id":"other","status":"running"}"#).unwrap();
         assert_eq!(read(far).await.0, "pending");
+        // The source time is the record's own timestamp when it has one, else the mtime.
+        std::fs::write(
+            root.join("status.json"),
+            r#"{"run_id":"run-1","status":"running","ts":"2026-12-11T14:48:18Z"}"#,
+        )
+        .unwrap();
+        let stamped = 1_797_000_498_000; // 2026-12-11T14:48:18Z
+        assert_eq!(read(far).await, ("running", None, Some(stamped)));
+        std::fs::write(root.join("status.json"), r#"{"run_id":"run-1","status":"running"}"#).unwrap();
+        let (_, _, modified) = read(far).await;
+        assert!((clock_ms() - modified.unwrap()).abs() < 60_000);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -153,7 +153,7 @@ fn reply(wait: &Value) -> Value {
     }
     if state == "waiting" {
         reply["message"] = json!(if wait["watch"] == true {
-            "End this turn. Cortex parks this assignment with no live session, watches the job itself, and starts a fresh attempt with the retained observation only on a terminal or changed status or at the safety deadline."
+            "End this turn. Cortex parks this assignment with no live session, watches the job itself, and starts a fresh attempt with the retained observation only on a terminal or changed status, when the status source stops updating, or at the safety deadline."
         } else {
             "End this turn. Cortex will resume the assignment with the retained external-job observation or deadline."
         });
@@ -217,10 +217,12 @@ pub fn request_external_job_renewing_tx(
 }
 
 /// The watch form: the runtime itself watches the status file until a terminal or
-/// changed status, or the safety deadline (`safety_seconds`, at most
-/// [`watch::MAX_SECONDS`]), with no per-window wake. After the worker's turn ends the
-/// node parks with no live session. `probe_root` is the checkout the status path
-/// resolves in, recorded by the runtime for its own prober.
+/// changed status, a stale status source (no newer record for `stale_after_seconds`,
+/// [`watch::MIN_STALE_AFTER_SECONDS`]..=[`watch::MAX_STALE_AFTER_SECONDS`]), or the
+/// safety deadline (`safety_seconds`, at most [`watch::MAX_SECONDS`]), with no
+/// per-window wake. After the worker's turn ends the node parks with no live session.
+/// `probe_root` is the checkout the status path resolves in, recorded by the runtime for
+/// its own prober.
 pub fn request_external_job_watch_tx(
     db: &Transaction<'_>,
     identity: &crate::channels::Identity,
@@ -230,11 +232,14 @@ pub fn request_external_job_watch_tx(
     run_id: &str,
     key: &str,
     safety_seconds: u64,
+    stale_after_seconds: u64,
     probe_root: &str,
 ) -> CoreResult<Value> {
     if identity.stage.as_deref() != Some("execution")
         || probe_root.is_empty()
         || !(1..=watch::MAX_SECONDS).contains(&safety_seconds)
+        || !(watch::MIN_STALE_AFTER_SECONDS..=watch::MAX_STALE_AFTER_SECONDS)
+            .contains(&stale_after_seconds)
     {
         return refuse("invalid_external_job_wait");
     }
@@ -248,7 +253,7 @@ pub fn request_external_job_watch_tx(
         key,
         safety_seconds,
         safety_seconds,
-        Some(probe_root),
+        Some((probe_root, stale_after_seconds)),
     )
 }
 
@@ -262,7 +267,7 @@ fn request_inner(
     key: &str,
     timeout_seconds: u64,
     overall_seconds: u64,
-    watch_root: Option<&str>,
+    watch_root: Option<(&str, u64)>,
 ) -> CoreResult<Value> {
     if identity.role != "worker"
         || !matches!(identity.stage.as_deref(), Some("execution" | "review"))
@@ -305,10 +310,11 @@ fn request_inner(
         "deadline_ms":now + timeout_seconds as i64 * 1_000,"next_probe_ms":now,
         "window_ms":timeout_seconds as i64 * 1_000,
         "overall_deadline_ms":now + overall_seconds as i64 * 1_000,"renewals":0});
-    if let Some(root) = watch_root {
+    if let Some((root, stale_after_seconds)) = watch_root {
         wait["watch"] = json!(true);
         wait["probe_root"] = json!(root);
         wait["probe_interval_ms"] = json!(watch::PROBE_INTERVAL_MS);
+        wait["stale_after_ms"] = json!(stale_after_seconds as i64 * 1_000);
     }
     if !valid_tx(db, &wait)? {
         return refuse("stale_worker_authority");
@@ -320,7 +326,8 @@ fn request_inner(
         key,
         "external_job_wait",
         &if watch_root.is_some() {
-            json!({"path":path,"run_id":run_id,"watch":true,"overall_timeout_seconds":overall_seconds})
+            json!({"path":path,"run_id":run_id,"watch":true,"overall_timeout_seconds":overall_seconds,
+                "stale_after_seconds":watch_root.map(|(_, stale)| stale)})
         } else {
             json!({"path":path,"run_id":run_id,"timeout_seconds":timeout_seconds,
                 "overall_timeout_seconds":overall_seconds})
@@ -376,7 +383,7 @@ pub fn observe_external_job_tx(
     state: &str,
     reason: Option<&str>,
 ) -> CoreResult<Option<Value>> {
-    observe_at_tx(
+    observe_external_job_source_tx(
         db,
         task,
         assignment,
@@ -384,10 +391,38 @@ pub fn observe_external_job_tx(
         expected_probe,
         state,
         reason,
+        None,
+    )
+}
+
+/// [`observe_external_job_tx`] with the time of the status source's newest record
+/// (its own timestamp, or the file's modification time) in epoch milliseconds. A
+/// watch whose non-terminal source has not been updated within its staleness limit
+/// wakes with `status_stale` (see [`watch::observe_tx`]).
+pub fn observe_external_job_source_tx(
+    db: &Transaction<'_>,
+    task: &str,
+    assignment: &str,
+    wait_id: &str,
+    expected_probe: (i64, i64),
+    state: &str,
+    reason: Option<&str>,
+    source_ms: Option<i64>,
+) -> CoreResult<Option<Value>> {
+    observe_source_at_tx(
+        db,
+        task,
+        assignment,
+        wait_id,
+        expected_probe,
+        state,
+        reason,
+        source_ms,
         chrono::Utc::now().timestamp_millis(),
     )
 }
 
+#[cfg(test)]
 fn observe_at_tx(
     db: &Transaction<'_>,
     task: &str,
@@ -396,6 +431,20 @@ fn observe_at_tx(
     expected_probe: (i64, i64),
     state: &str,
     reason: Option<&str>,
+    now: i64,
+) -> CoreResult<Option<Value>> {
+    observe_source_at_tx(db, task, assignment, wait_id, expected_probe, state, reason, None, now)
+}
+
+fn observe_source_at_tx(
+    db: &Transaction<'_>,
+    task: &str,
+    assignment: &str,
+    wait_id: &str,
+    expected_probe: (i64, i64),
+    state: &str,
+    reason: Option<&str>,
+    source_ms: Option<i64>,
     now: i64,
 ) -> CoreResult<Option<Value>> {
     if !matches!(
@@ -423,7 +472,7 @@ fn observe_at_tx(
         return Ok(None);
     }
     if wait["watch"] == true {
-        return watch::observe_tx(db, wait, expected_probe, state, reason, now);
+        return watch::observe_tx(db, wait, expected_probe, state, reason, source_ms, now);
     }
     let deadline = wait["deadline_ms"]
         .as_i64()
@@ -1067,6 +1116,7 @@ mod tests {
             "run-9",
             key,
             safety,
+            watch::DEFAULT_STALE_AFTER_SECONDS,
             "/project",
         )
     }
@@ -1110,7 +1160,7 @@ mod tests {
         };
         assert_eq!(
             request_external_job_watch_tx(
-                &db, &review, "channel", "session", "ci/status.json", "run-9", "k", 60, "/project",
+                &db, &review, "channel", "session", "ci/status.json", "run-9", "k", 60, 600, "/project",
             )
             .unwrap_err()
             .code(),
@@ -1118,12 +1168,23 @@ mod tests {
         );
         assert_eq!(
             request_external_job_watch_tx(
-                &db, &worker(false), "channel", "session", "ci/status.json", "run-9", "k", 60, "",
+                &db, &worker(false), "channel", "session", "ci/status.json", "run-9", "k", 60, 600, "",
             )
             .unwrap_err()
             .code(),
             "invalid_external_job_wait"
         );
+        for stale in [watch::MIN_STALE_AFTER_SECONDS - 1, watch::MAX_STALE_AFTER_SECONDS + 1] {
+            assert_eq!(
+                request_external_job_watch_tx(
+                    &db, &worker(false), "channel", "session", "ci/status.json", "run-9", "k", 60,
+                    stale, "/project",
+                )
+                .unwrap_err()
+                .code(),
+                "invalid_external_job_wait"
+            );
+        }
         // Defaults and the longest watch are accepted; there is no per-window renewal.
         assert_eq!(watch::DEFAULT_SECONDS, 7 * 86_400);
         assert_eq!(watch::MAX_SECONDS, 14 * 86_400);
@@ -1133,10 +1194,11 @@ mod tests {
         assert_eq!(wait["overall_deadline_ms"], deadline);
         assert_eq!(wait["window_ms"], 7 * 86_400_000);
         assert_eq!(wait["probe_interval_ms"], watch::PROBE_INTERVAL_MS);
+        assert_eq!(wait["stale_after_ms"], 600_000);
         assert_eq!(
             request_external_job_watch_tx(
                 &db, &worker(false), "channel", "session", "ci/status.json", "run-9", "watch",
-                7 * 86_400, "/project",
+                7 * 86_400, 600, "/project",
             )
             .unwrap()["wait_id"],
             id

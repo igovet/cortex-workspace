@@ -473,6 +473,21 @@ const ACTIVE_INPUT: &str = "FROM runtime_events e WHERE e.task_id=?1 AND e.type=
 
 const ACTIVE_PAGE_SIZE: usize = 16;
 
+/// Whether an owner message recorded for a boundary has not reached any coordinator
+/// turn yet: neither applied at a boundary, nor handed (live or ordinary), nor
+/// delivered. Such input is owed by the runtime, never a wait on anyone.
+pub fn unhandled(db: &Connection, task: &str) -> CoreResult<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runtime_events e WHERE e.task_id=?1 AND e.type='USER_STEERING'
+            AND json_extract(e.payload_json,'$.delivery')='boundary'
+            AND NOT EXISTS(SELECT 1 FROM runtime_events a WHERE a.task_id=e.task_id
+                AND a.type IN ('STEERING_APPLIED','STEERING_HANDED','STEERING_DELIVERED')
+                AND json_extract(a.payload_json,'$.request')=json_extract(e.payload_json,'$.request')))",
+        [task],
+        |r| r.get(0),
+    )?)
+}
+
 /// The upper bound of the next handoff page, not of the entire backlog. If a
 /// turn fails before handoff, the pump may skip this page for the live lane,
 /// but must still serve newer requests that were outside that page.

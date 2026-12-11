@@ -540,7 +540,7 @@ impl NativeHost {
                 );
             }
             if peer_hold {
-                return Ok(json!({"state":state,"assignments":[],"peerYieldHold":true}));
+                return Ok(json!({"state":state,"revision":revision,"assignments":[],"peerYieldHold":true}));
             }
             if waiting {
                 return Ok(json!({"state":state,"assignments":[],"writeConflict":true}));
@@ -655,7 +655,7 @@ impl NativeHost {
                             return Ok(json!({"state":state,"revision":revision,"assignments":[],"peerTaskWait":true}));
                         }
                         if state == TaskState::Executing && scheduler::policy::peer_yield::held(db, &t)? {
-                            return Ok(json!({"state":state,"assignments":[],"peerYieldHold":true}));
+                            return Ok(json!({"state":state,"revision":revision,"assignments":[],"peerYieldHold":true}));
                         }
                         cortex_core::deliverables::continue_tx(store, db, &t)?;
                         let preserved_wait = retry_stopped_workers(db, &t)?;
@@ -849,7 +849,7 @@ impl NativeHost {
                             return Ok(json!({"state":current,"revision":revision,"assignments":[],"dependencyDecisionWait":true}));
                         }
                         if assignments.is_empty() && preserved_wait {
-                            return Ok(json!({"state":current,"assignments":[],"preservedWait":true}));
+                            return Ok(json!({"state":current,"revision":revision,"assignments":[],"preservedWait":true}));
                         }
                         if assignments.is_empty() && (checkout_wait || checkout_decision) {
                             return Ok(json!({"state":current,"revision":revision,"assignments":[],

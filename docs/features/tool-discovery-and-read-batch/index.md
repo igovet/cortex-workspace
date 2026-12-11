@@ -317,7 +317,16 @@ wrappers or inside an `sh`/`bash` script) and points to `external_job_wait`.
 A job that runs for hours or days does not need a live engine session or an hourly model
 turn. An execution worker (not a review worker) passes `watch: true` and ends its turn
 after the waiting reply. `timeout_seconds` is not used; `overall_timeout_seconds` is the
-safety deadline (default 7 days, at most 14 days, counted from the request).
+safety deadline (default 7 days, at most 14 days, counted from the request), and
+`stale_after_seconds` is the staleness limit of the status source (default 600, 120 to
+86400).
+
+The status file must be written by the job itself or by a producer that runs
+independently of the worker's attempt (the job's own service, scheduler or CI). The
+runtime ends every process a `command_run` or `outside_command` started, `setsid` and
+`nohup` descendants included, when the command or the attempt ends, so a monitor loop the
+worker starts itself stops writing once its turn is over. There is no supported detached
+command; the stale wake below covers a producer that died.
 
 - **Parked, not live.** After the turn ends the runtime ends the engine session and parks
   the node: no session, no slot, no claim. The node returns to pending, the scheduler holds
@@ -334,9 +343,20 @@ safety deadline (default 7 days, at most 14 days, counted from the request).
 - **Wake.** A pending (unconfirmed) or running read never wakes the worker, at any
   duration. The wait ends on a terminal record (`success`, `failure` or `error`), a
   changed status (after the first confirmed `running`, a read that is no longer running,
-  outcome `changed` with the previous and observed states), or the safety deadline
-  (outcome `deadline`). A job that never reports before the deadline wakes with
-  `deadline`.
+  outcome `changed` with the previous and observed states), a stale status source, or the
+  safety deadline (outcome `deadline`). A job that never reports before the deadline wakes
+  with `deadline`.
+- **Stale source.** The prober also reads the time of the newest matching record: its own
+  `ts`, `timestamp`, `time`, `updated_at`, `observed_at`, `observed_utc` or `at` field
+  (RFC 3339 or epoch seconds or milliseconds), otherwise the file's modification time.
+  When a pending or running source is older than the staleness limit, counted from no
+  earlier than the parking, the watch wakes with outcome `stale` and reason
+  `status_stale` and records `EXTERNAL_JOB_WATCH_STALE`. The fresh attempt checks the job
+  directly. Consecutive stale wakes of the same node back off: the limit doubles each time.
+  After 3 consecutive stale wakes the runtime pauses the task itself
+  (`TASK_PAUSED_BY_RUNTIME`, situation `external_job_status_stale`) with what it tried and
+  which status file stopped updating; the watch stays parked. A Resume or a message starts
+  the count afresh, and so does a non-stale wake of the node.
 - **Resume.** The wake releases the node (`EXTERNAL_JOB_WATCH_WOKEN`); the scheduler starts
   a fresh attempt of the same node. Its brief carries `external_job_watch_continuation`
   with the retained outcome and last observation. The status is the producer's stated

@@ -98,6 +98,7 @@ fn open_watch(db: &Transaction<'_>, owner: &OwnerEpoch) -> CoreResult<(String, S
         "run-1",
         "watch",
         EXTERNAL_JOB_WATCH_DEFAULT_SECONDS,
+        external_job_watch::DEFAULT_STALE_AFTER_SECONDS,
         "/project",
     )?;
     assert_eq!(reply["state"], "waiting");
@@ -246,4 +247,146 @@ fn owner_stop_cancels_a_parked_watch() {
             Ok(())
         })
         .unwrap();
+}
+
+fn observe_source(db: &Transaction<'_>, state: &str, source_ms: Option<i64>) -> Option<Value> {
+    let current = wait(db);
+    observe_external_job_source_tx(
+        db,
+        "t",
+        current["assignment_ref"].as_str().unwrap(),
+        current["wait_id"].as_str().unwrap(),
+        external_job_probe_version(&current).unwrap(),
+        state,
+        None,
+        source_ms,
+    )
+    .unwrap()
+}
+
+/// Parks a fresh watch whose parking time lies `parked_ago_ms` in the past.
+fn park(db: &Transaction<'_>, owner: &OwnerEpoch, parked_ago_ms: i64) -> CoreResult<()> {
+    let (_, channel, reservation) = open_watch(db, owner)?;
+    channels::revoke_tx(db, &channel)?;
+    settle_tx(db, &reservation, ProcessObservation::ConfirmedExited)?;
+    db.execute(
+        "UPDATE delegation_provisioning SET status='terminated' WHERE channel_id=?",
+        [&channel],
+    )?;
+    external_job_watch::park_settled(db, "t", None)?;
+    let mut parked = wait(db);
+    assert_eq!(parked["status"], "watching");
+    parked["parked_at_ms"] = serde_json::json!(chrono::Utc::now().timestamp_millis() - parked_ago_ms);
+    db.execute(
+        "UPDATE runtime_events SET payload_json=? WHERE id=?",
+        (parked.to_string(), parked["event_id"].as_i64().unwrap()),
+    )?;
+    Ok(())
+}
+
+const MINUTE: i64 = 60_000;
+
+#[test]
+fn a_fresh_running_source_keeps_the_watch_parked() {
+    let (_project, store, owner) = setup();
+    store
+        .write(|db| {
+            park(db, &owner, 60 * MINUTE)?;
+            let now = chrono::Utc::now().timestamp_millis();
+            let held = observe_source(db, "running", Some(now - 2 * MINUTE)).unwrap();
+            assert_eq!(held["status"], "watching");
+            assert_eq!(count(db, external_job_watch::STALE_EVENT), 0);
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn a_stale_running_source_wakes_the_watch_with_status_stale_and_a_terminal_status_still_wakes() {
+    let (_project, store, owner) = setup();
+    store
+        .write(|db| {
+            // The monitor stopped writing 15 minutes ago while its last record said running.
+            park(db, &owner, 20 * MINUTE)?;
+            let now = chrono::Utc::now().timestamp_millis();
+            let woken = observe_source(db, "running", Some(now - 15 * MINUTE)).unwrap();
+            assert_eq!(woken["status"], "woken");
+            let outcome = &woken["external_job_outcome"];
+            assert_eq!(outcome["state"], "stale");
+            assert_eq!(outcome["reason"], "status_stale");
+            assert_eq!(outcome["stale_wakes"], 1);
+            assert_eq!(count(db, external_job_watch::STALE_EVENT), 1);
+            assert_eq!(count(db, "EXTERNAL_JOB_WATCH_WOKEN"), 1);
+            let resumed = claim_ready_tx(db, "t", &owner, "native-host", &Allow)?;
+            assert_eq!(resumed.len(), 1);
+            let brief =
+                external_job_watch::continuation(db, "t", 1, "job", &resumed[0])?.unwrap();
+            assert_eq!(brief["outcome"]["reason"], "status_stale");
+            Ok(())
+        })
+        .unwrap();
+    // A terminal record wakes as before, even from an old source.
+    let (_project, store, owner) = setup();
+    store
+        .write(|db| {
+            park(db, &owner, 20 * MINUTE)?;
+            let now = chrono::Utc::now().timestamp_millis();
+            let woken = observe_source(db, "success", Some(now - 15 * MINUTE)).unwrap();
+            assert_eq!(woken["status"], "woken");
+            assert_eq!(woken["external_job_outcome"]["state"], "success");
+            assert_eq!(count(db, external_job_watch::STALE_EVENT), 0);
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn repeated_stale_wakes_back_off_and_then_pause_the_task_with_a_report() {
+    let (_project, store, owner) = setup();
+    store
+        .write(|db| {
+            for wake in 1..=3_i64 {
+                // The limit doubles per consecutive stale wake and counts from the new
+                // parking, so a renewed watch on the same dead source does not wake at once.
+                let limit = (10 * MINUTE) << (wake - 1);
+                park(db, &owner, limit - 2 * MINUTE)?;
+                let source = Some(chrono::Utc::now().timestamp_millis() - 600 * MINUTE);
+                let held = observe_source(db, "running", source).unwrap();
+                assert_eq!(held["status"], "watching", "wake {wake}");
+                park_ago(db, limit + MINUTE)?;
+                let woken = observe_source(db, "running", source).unwrap();
+                assert_eq!(woken["status"], "woken", "wake {wake}");
+                assert_eq!(woken["external_job_outcome"]["stale_wakes"], wake);
+                assert_eq!(woken["external_job_outcome"]["stale_after_ms"], limit);
+            }
+            // The fourth stale detection pauses the task instead of waking it again.
+            park(db, &owner, 200 * MINUTE)?;
+            let now = chrono::Utc::now().timestamp_millis();
+            let held = observe_source(db, "running", Some(now - 600 * MINUTE)).unwrap();
+            assert_eq!(held["status"], "watching");
+            assert_eq!(count(db, "TASK_PAUSED_BY_RUNTIME"), 1);
+            let state: String =
+                db.query_row("SELECT state FROM runtime_tasks WHERE task_id='t'", [], |r| r.get(0))?;
+            assert_eq!(state, "PAUSED");
+            let report: String = db.query_row(
+                "SELECT payload_json FROM runtime_events WHERE type='TASK_PAUSED_BY_RUNTIME'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert!(report.contains("external_job_status_stale"));
+            assert_eq!(count(db, external_job_watch::STALE_EVENT), 3);
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// Moves the current watch's parking time `ago_ms` into the past.
+fn park_ago(db: &Transaction<'_>, ago_ms: i64) -> CoreResult<()> {
+    let mut parked = wait(db);
+    parked["parked_at_ms"] = serde_json::json!(chrono::Utc::now().timestamp_millis() - ago_ms);
+    db.execute(
+        "UPDATE runtime_events SET payload_json=? WHERE id=?",
+        (parked.to_string(), parked["event_id"].as_i64().unwrap()),
+    )?;
+    Ok(())
 }
