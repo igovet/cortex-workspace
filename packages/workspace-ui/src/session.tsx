@@ -1359,7 +1359,8 @@ export function Conversation(props: {
   const waiting = () => runtimeVisible() && factsReady() && stranded() && m().view.task.observedPhase !== "recovery"
     && !isAnswered(m().view.task)
     && (m().view.task.status === "needs_you" || m().view.task.conflict !== "none");
-  const waitingShown = createSteady(() => waiting() || undefined, { showAfter: 1500 });
+  // An interruption the runtime continues by itself passes through a brief owner wait; only a wait that lasts is drawn.
+  const waitingShown = createSteady(() => waiting() || undefined, { showAfter: 6000 });
   const currentResult = () => runtimeVisible() && factsReady() && !!m().view.task.result && !held() && !resultContinued() && !planning();
   const tailResult = () => currentResult() && !resultMarker() && !m().session.historyLater;
   const [resultControls, setResultControls] = createSignal<HTMLElement>();
@@ -1942,11 +1943,13 @@ export function TaskPage(props: { id: string }) {
     },
   };
   const titleWhy: StripItem = { id: "title-why", tone: "info", icon: <I n="alert" s={14} class="st-warn" />, domId: taskWhyId(props.id), get text() { return titleBlock(m()) ?? ""; } };
+  // The same brief owner wait during an interruption the runtime continues by itself: drawn only once it lasts.
+  const heldShown = createSteady(() => m().mode === "live" && !m().view.ownerDecision && m().view.task.observedPhase === "recovery" && run()?.kind === "held", { showAfter: 6000 });
   const status = createMemo<StripItem[]>(() => [
     ...(m().mode === "stopping" ? [stoppingItem] : []),
     ...(m().mode === "archived" ? [archived] : []),
     ...(["offline", "unconfirmed"].includes(m().mode) ? [offline] : []),
-    ...(m().mode === "live" && !m().view.ownerDecision && m().view.task.observedPhase === "recovery" && run()?.kind === "held" ? [interrupted] : []),
+    ...(heldShown() ? [interrupted] : []),
     ...(run()?.kind === "automatic" && m().view.task.observedPhase === "recovery" && m().view.task.status === "working" ? [recovering] : []),
     ...(run()?.kind === "evidence" && (m().mode === "paused" || m().mode === "live") ? [evidence] : []),
     ...(run()?.kind === "final" && (m().mode === "ended" || (m().mode === "review" && m().view.task.status === "failed")) ? [final] : []),
