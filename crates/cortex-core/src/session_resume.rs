@@ -301,10 +301,15 @@ pub fn find_tx(db: &Connection, task: &str, assignment: &str) -> CoreResult<Look
                 skipped: Some("quality_failure"),
             });
         };
+        let previous = if kind == Kind::RetryCheckpoint {
+            checkpoint_holder(db, task, &node, revision, assignment, previous)?
+        } else {
+            previous.to_owned()
+        };
         return holder(
             db,
             task,
-            previous,
+            &previous,
             kind,
             Gate {
                 window: None,
@@ -344,6 +349,51 @@ pub fn find_tx(db: &Connection, task: &str, assignment: &str) -> CoreResult<Look
             skipped,
         },
     })
+}
+
+/// The assignment whose saved session an infrastructure retry continues: the retried
+/// predecessor, or, when that predecessor never configured a session (its start was
+/// cut short, for example by a service restart), the predecessor it was itself retried
+/// from after an infrastructure ending, and so on. An attempt without a session changed
+/// nothing a saved session saw, so the earlier session is still the checkpoint.
+fn checkpoint_holder(
+    db: &Connection,
+    task: &str,
+    node: &str,
+    revision: i64,
+    assignment: &str,
+    previous: &str,
+) -> CoreResult<String> {
+    let retries = db
+        .prepare(
+            "SELECT payload_json FROM runtime_events WHERE task_id=? AND type='ASSIGNMENT_RETRIED' AND actor='runtime'
+             AND json_extract(payload_json,'$.node')=? AND json_extract(payload_json,'$.revision')=? ORDER BY id DESC",
+        )?
+        .query_map((task, node, revision), |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut holder = previous.to_owned();
+    // The newest retry named `previous`; each earlier one named its predecessor.
+    for raw in retries.iter().skip(1) {
+        if configured_by(db, task, &holder)?.is_some() {
+            break;
+        }
+        let earlier: Value = serde_json::from_str(raw)?;
+        let Some(before) = earlier["previous_assignment"]
+            .as_str()
+            .filter(|p| *p != assignment && *p != holder)
+        else {
+            break;
+        };
+        if earlier["reason"] == "node_review_changes_requested"
+            || !earlier["failure_class"]
+                .as_str()
+                .is_some_and(infrastructure_class)
+        {
+            break;
+        }
+        holder = before.to_owned();
+    }
+    Ok(holder)
 }
 
 /// The earlier assignments whose session a new node could continue, with the reason

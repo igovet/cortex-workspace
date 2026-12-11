@@ -338,7 +338,7 @@ stderr tail. No credential, argument or output text is kept.
 | `worker_lost` | the process vanished without the model ending its turn, the only refusals were for checkout changes, or the last submission was refused because the checkout kept changing | infrastructure |
 | `sandbox_unavailable` | the attempt's last command could not get a sandbox (`native_command_sandbox_unavailable`, `git_context_unavailable`) | infrastructure |
 | `owner_paused` | the owner stopped the worker or paused the task | infrastructure |
-| `runtime_restart` | the service stopped or restarted, or the driver was cancelled | infrastructure |
+| `runtime_restart` | the service stopped or restarted (including an engine the stop terminated before the service saw its own stop signal, and a worker start the stop cut short), or the driver was cancelled | infrastructure |
 | `transport_failure` | the turn ended with an unknown outcome or a transport error | infrastructure |
 | `engine_failure` | any other engine error | infrastructure |
 
@@ -663,7 +663,10 @@ profile, access class and instructions digest all equal the new attempt's, and t
 predecessor's channel is revoked:
 
 - `retry_checkpoint`: the node is retried after an infrastructure interruption, in
-  its kept copy; the `recovery_checkpoint` is the continuation prompt;
+  its kept copy; the `recovery_checkpoint` is the continuation prompt. When the
+  retried predecessor never configured a session (a restart cut its start short),
+  the session of the predecessor it was itself retried from after an
+  infrastructure ending is continued instead, back through every such attempt;
 - `review_repair`: the node is re-executed after its own independent review asked
   for changes; the findings in `node_review_repair` are the continuation prompt;
 - `same_role_node`: the next node of the same plan revision overlaps the paths of a
@@ -759,6 +762,30 @@ the strategy ladder, without a continuation or a new plan revision
   `runtime_restart`, so its node is retried at once, uncounted and not escalated;
   the retry carries those effects (`reverify`) and the fresh attempt is told to
   re-verify them from the files, Git state and receipts before redoing anything.
+
+A task that resumes on the ordinary path records the same: each worker attempt of
+the current plan revision whose process is settled while its node still runs and
+for which the previous service instance recorded no ending (its start was cut
+short, or the instance was killed before it recorded one) ended with that instance
+(`runtime_restart`, `restart_reason: previous_service_ended`;
+`NATIVE_RECOVERY_RESUMED` carries `lost_attempts`). An ending the previous instance
+recorded is kept.
+
+The service also recognises its own stop while it is still running. Engines run in
+transient user scopes bound to the service unit (`BindsTo`, `After`), so a systemd
+stop or restart of the service (a package upgrade included) terminates the engine
+scopes first and signals the service only after they are gone. A worker whose engine
+ended on a termination signal (`signal:15`, `exit:143`, SIGINT, SIGHUP or SIGKILL)
+checks whether the user manager has queued a stop or restart of the service's own
+unit (`systemctl --user list-jobs`) and waits for the service's stop signal (up to
+30 seconds when the stop is queued, 3 seconds otherwise). When the stop is observed
+the turn ends as the stop ends it (`native_service_stopped`, class
+`runtime_restart`) instead of `worker_lost`: the route is not counted as lost
+(`lost_routes` counts only non-interruption infrastructure losses), the lineage
+budget is not spent, the node is retried at once on its route and the saved engine
+session stays the `retry_checkpoint` candidate. A worker start the stop cut short
+after it provisioned an attempt is recorded the same way (`ending.phase: start`).
+An engine that ended any other way keeps its class.
 
 Once orderly shutdown signals the runtime to stop, it claims no new wait
 deliveries. A claim already made belongs to the old session and is not replayed.

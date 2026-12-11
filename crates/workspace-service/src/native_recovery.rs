@@ -1566,26 +1566,8 @@ fn restart_resume_tx(
         Err(error) => return Err(error),
     };
     // Each attempt the restart ended without a result: retried as `runtime_restart`.
-    let lost = db
-        .prepare(
-            "SELECT n.assignment_ref,p.attempt_id FROM runtime_nodes n JOIN runtime_tasks t USING(task_id)
-             JOIN delegation_provisioning p ON p.task_id=n.task_id AND p.idempotency_key=n.assignment_ref
-             WHERE n.task_id=? AND n.revision=t.revision AND n.status='running' AND n.result_json IS NULL
-             AND p.status='terminated' AND p.attempt_id IS NOT NULL",
-        )?
-        .query_map([task], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-        .collect::<Result<Vec<_>, _>>()?;
-    for (assignment, attempt) in &lost {
-        cortex_core::scheduler::retry::record_attempt_ending_tx(
-            db,
-            task,
-            assignment,
-            attempt,
-            "service_restarted",
-            "runtime_restart",
-            &json!({"cause":"service_restarted","restart_reason":reason,"boot_id":boot}),
-        )?;
-    }
+    let lost = restart_lost_attempts_tx(db, task)?;
+    record_restart_lost_tx(db, task, &lost, reason, boot)?;
     if resumed > 0 {
         lifecycle::event_tx(
             db,
@@ -1602,6 +1584,53 @@ fn restart_resume_tx(
             "uncertainty":uncertainty,"lost_attempts":lost.len(),"replayed":false}),
     )?;
     Ok(RestartResume::Resumed)
+}
+
+/// The worker attempts of the current plan revision whose process is settled while
+/// their node still runs without a result: what a previous service instance left.
+fn restart_lost_attempts_tx(
+    db: &rusqlite::Transaction<'_>,
+    task: &str,
+) -> CoreResult<Vec<(String, String)>> {
+    Ok(db
+        .prepare(
+            "SELECT n.assignment_ref,p.attempt_id FROM runtime_nodes n JOIN runtime_tasks t USING(task_id)
+             JOIN delegation_provisioning p ON p.task_id=n.task_id AND p.idempotency_key=n.assignment_ref
+             WHERE n.task_id=? AND n.revision=t.revision AND n.status='running' AND n.result_json IS NULL
+             AND p.status='terminated' AND p.attempt_id IS NOT NULL",
+        )?
+        .query_map([task], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<Result<Vec<_>, _>>()?)
+}
+
+/// Records each of `lost` as ended by the restart (`runtime_restart`): its node is
+/// retried at once on the same route, never counted as a lost route or against the
+/// infrastructure budget, and its saved engine session stays the continuation
+/// candidate. An ending the earlier instance already recorded (an engine crash, a
+/// refusal) is kept as it was (`record_attempt_ending_tx` writes one ending per
+/// attempt). Returns how many endings this call recorded.
+fn record_restart_lost_tx(
+    db: &rusqlite::Transaction<'_>,
+    task: &str,
+    lost: &[(String, String)],
+    reason: &str,
+    boot: Option<&str>,
+) -> CoreResult<usize> {
+    let mut recorded = 0;
+    for (assignment, attempt) in lost {
+        if cortex_core::scheduler::retry::record_attempt_ending_tx(
+            db,
+            task,
+            assignment,
+            attempt,
+            "service_restarted",
+            "runtime_restart",
+            &json!({"cause":"service_restarted","restart_reason":reason,"boot_id":boot}),
+        )? {
+            recorded += 1;
+        }
+    }
+    Ok(recorded)
 }
 
 /// Restore the interrupted phase when the exit that held a worker question is
@@ -1978,9 +2007,22 @@ fn recover_task_tx(
             | TaskState::WaitingUser
             | TaskState::AnswerReady
     ) {
+        // A worker the previous service instance ended while it stopped, before that
+        // instance recorded why (its start was cut short, or the instance was killed
+        // first), ended with that instance: a restart, never a lost worker.
+        let lost = if legacy {
+            0
+        } else {
+            let lost = restart_lost_attempts_tx(db, task)?;
+            record_restart_lost_tx(db, task, &lost, "previous_service_ended", boot)?
+        };
         // Restore the wait driver without claiming that an existing owner wait resumed.
         if state != TaskState::WaitingUser || legacy {
-            lifecycle::event_tx(db, &task, "NATIVE_RECOVERY_RESUMED", json!({"state":state}))?;
+            let mut resumed = json!({"state":state});
+            if lost > 0 {
+                resumed["lost_attempts"] = json!(lost);
+            }
+            lifecycle::event_tx(db, &task, "NATIVE_RECOVERY_RESUMED", resumed)?;
         }
         return Ok(Some((task.to_owned(), owner, state)));
     } else if state == TaskState::Recovering && descriptive_command_hold_tx(db, task)? {
@@ -4323,6 +4365,96 @@ mod restart_tests {
         );
         assert_eq!(count(&store, "LOOP_BROKEN"), 1);
         assert_eq!(count(&store, "AUTOMATIC_CONTINUATION"), 0);
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    /// Owner store 2026-12-11 00:56 (cortex 594906-594913): a second restart stopped
+    /// two replacement workers while they started. The stopping service recorded no
+    /// ending, so the next service retried them as `worker_lost`, counted them against
+    /// their routes and moved both nodes to other engines. The previous instance's end
+    /// is the only fact about them: they are recorded as ended by the restart. An
+    /// ending that instance did record is kept.
+    #[test]
+    fn a_worker_the_previous_service_left_without_an_ending_ended_with_the_restart() {
+        let (root, store) = store();
+        store
+            .write(|db| {
+                // Nothing else is unknown: the ordinary resume path, not the restart one.
+                db.execute("DELETE FROM runtime_requests WHERE request_key='w1'", [])?;
+                db.execute("UPDATE trusted_channels SET revoked_at='now'", [])?;
+                db.execute("INSERT INTO runtime_nodes(task_id,revision,node_id,role,objective,dependencies_json,scope_json,stage,status,assignment_ref)
+                    VALUES ('t',4,'crashed','worker-backend-dev','work','[]','[\"docs\"]','execution','running','a2')",[])?;
+                db.execute("INSERT INTO delegation_provisioning(idempotency_key,task_id,attempt_id,role_id,step,status,channel_id,owner_epoch,created_at,updated_at)
+                    VALUES ('a2','t','x2','worker-backend-dev','ready','terminated','c2','1','now','now')",[])?;
+                cortex_core::scheduler::retry::record_attempt_ending_tx(
+                    db, "t", "a2", "x2", "process_exited", "worker_lost",
+                    &json!({"cause":"process_exited","exit":"signal:11"}),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let resumed = store
+            .write(|db| {
+                recover_task_tx(
+                    db,
+                    "t",
+                    "EXECUTING",
+                    "owner".into(),
+                    1,
+                    false,
+                    false,
+                    Some("boot"),
+                    false,
+                )
+            })
+            .unwrap();
+        assert!(matches!(resumed, Some((_, _, TaskState::Executing))));
+        let classes: Vec<(String, String)> = store
+            .read(|db| {
+                Ok(db
+                    .prepare(
+                        "SELECT assignment_ref,json_extract(payload_json,'$.failure_class') FROM task_events
+                         WHERE event_type='assignment_failed' ORDER BY assignment_ref",
+                    )?
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<Result<_, _>>()?)
+            })
+            .unwrap();
+        assert_eq!(
+            classes,
+            [
+                ("a1".to_owned(), "runtime_restart".to_owned()),
+                ("a2".to_owned(), "worker_lost".to_owned())
+            ]
+        );
+        let lost: i64 = store
+            .read(|db| {
+                Ok(db.query_row(
+                    "SELECT json_extract(payload_json,'$.lost_attempts') FROM runtime_events
+                     WHERE type='NATIVE_RECOVERY_RESUMED'",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(lost, 1);
+        // A later restart records nothing again.
+        store
+            .write(|db| {
+                recover_task_tx(
+                    db,
+                    "t",
+                    "EXECUTING",
+                    "owner".into(),
+                    1,
+                    false,
+                    false,
+                    Some("boot"),
+                    false,
+                )
+            })
+            .unwrap();
+        assert_eq!(count(&store, "ATTEMPT_ENDED"), 2);
         drop(store);
         std::fs::remove_dir_all(root).unwrap();
     }

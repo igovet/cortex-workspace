@@ -72,6 +72,43 @@ pub(crate) fn service_unit() -> Option<String> {
     (leaf.ends_with(".service") && !leaf.contains(['\'', ' '])).then(|| leaf.to_owned())
 }
 
+const SYSTEMCTL: &str = "/usr/bin/systemctl";
+
+/// Whether `systemctl --user list-jobs` output holds a stop or restart job for `unit`
+/// (columns: job id, unit, job type, state).
+pub(crate) fn stop_job_listed(listing: &str, unit: &str) -> bool {
+    listing.lines().any(|line| {
+        let mut columns = line.split_whitespace().skip(1);
+        columns.next() == Some(unit) && matches!(columns.next(), Some("stop" | "restart"))
+    })
+}
+
+/// Whether the user manager has queued a stop (or restart) of the service's own unit.
+/// Engines and commands run in sibling scopes bound to the unit (`BindsTo`, `After`),
+/// so systemd stops them first, while the service still runs and before it receives its
+/// own signal. `false` outside a systemd service or when the manager cannot be asked
+/// within two seconds.
+pub(crate) async fn service_stop_queued() -> bool {
+    let Some(unit) = service_unit() else {
+        return false;
+    };
+    if !Path::new(SYSTEMCTL).exists() || std::env::var_os("XDG_RUNTIME_DIR").is_none() {
+        return false;
+    }
+    let listing = tokio::process::Command::new(SYSTEMCTL)
+        .args(["--user", "list-jobs", "--no-legend", "--no-pager", &unit])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    match tokio::time::timeout(std::time::Duration::from_secs(2), listing).await {
+        Ok(Ok(output)) if output.status.success() => {
+            stop_job_listed(&String::from_utf8_lossy(&output.stdout), &unit)
+        }
+        _ => false,
+    }
+}
+
 /// Placement selected once for both admission and the real supervisor spawn.
 #[derive(Clone, Debug)]
 pub(super) struct Placement {
@@ -278,6 +315,30 @@ mod tests {
         assert!(args.contains("CPUWeight=20") && args.contains("--nice=10"));
         assert!(args.contains("BindsTo=cortex-workspace.service"));
         assert!(!scope_args(1 << 30, None).join(" ").contains("BindsTo"));
+    }
+
+    #[test]
+    fn only_a_queued_stop_or_restart_of_the_own_unit_is_a_service_stop() {
+        let unit = "cortex-workspace.service";
+        // The shape `systemctl --user list-jobs --no-legend` prints while systemd stops
+        // the bound engine scopes before the service itself.
+        let stopping = "242432 cortex-workspace.service stop waiting\n\
+                        242433 run-p1-i2.scope stop running\n";
+        assert!(stop_job_listed(stopping, unit));
+        assert!(stop_job_listed(
+            "7 cortex-workspace.service restart waiting\n",
+            unit
+        ));
+        assert!(!stop_job_listed(
+            "7 cortex-workspace.service start waiting\n",
+            unit
+        ));
+        assert!(!stop_job_listed("8 run-p1-i2.scope stop running\n", unit));
+        assert!(!stop_job_listed(
+            "9 cortex-workspace-dev.service stop waiting\n",
+            unit
+        ));
+        assert!(!stop_job_listed("", unit));
     }
 
     #[test]

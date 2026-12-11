@@ -112,6 +112,63 @@ fn an_infrastructure_retry_continues_the_session_once() {
 }
 
 #[test]
+fn a_retry_whose_start_a_restart_cut_short_keeps_the_earlier_session() {
+    // a1 saved S1 and was ended by a service stop; its replacement a2 was stopped by a
+    // second restart before it configured a session; a3 still continues S1.
+    let (_p, s) = setup();
+    s.write(|db| {
+        node(db, "n", "a1", "failed", "[\"src\"]", Some("S1"), true)?;
+        retried(db, "n", "a1", json!({"failure_class":"runtime_restart"}))?;
+        db.execute(
+            "INSERT INTO trusted_channels(channel_id,secret_hash,task_id,principal_thread_id,role,assignment_id,attempt_id,owner_epoch,issued_at,revoked_at)
+             VALUES ('c-a2','fixture','t','thread','worker','a2','x-a2',1,'now','now')",
+            [],
+        )?;
+        retried(db, "n", "a2", json!({"failure_class":"runtime_restart"}))?;
+        db.execute(
+            "UPDATE runtime_nodes SET assignment_ref='a3',status='running' WHERE node_id='n'",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let c = s
+        .read(|db| session_resume::find_tx(db, "t", "a3"))
+        .unwrap()
+        .candidate
+        .expect("candidate");
+    assert_eq!(
+        (c.kind, c.session.as_str(), c.holder_assignment.as_str()),
+        (Kind::RetryCheckpoint, "S1", "a1")
+    );
+    // Route selection sees the same warm session.
+    let warm = s
+        .read(|db| session_resume::warm_routes_tx(db, "t", "a3"))
+        .unwrap();
+    assert_eq!(warm.len(), 1);
+    assert_eq!(warm[0].session, "S1");
+
+    // A quality failure in the chain ends the walk: the earlier session is not offered.
+    let (_p, s) = setup();
+    s.write(|db| {
+        node(db, "n", "a1", "failed", "[\"src\"]", Some("S1"), true)?;
+        retried(db, "n", "a1", json!({"failure_class":"result_refused"}))?;
+        retried(db, "n", "a2", json!({"failure_class":"runtime_restart"}))?;
+        db.execute(
+            "UPDATE runtime_nodes SET assignment_ref='a3',status='running' WHERE node_id='n'",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let found = s.read(|db| session_resume::find_tx(db, "t", "a3")).unwrap();
+    assert_eq!(
+        (found.candidate.is_none(), found.skipped),
+        (true, Some("no_saved_session"))
+    );
+}
+
+#[test]
 fn a_quality_failure_or_a_live_channel_starts_fresh() {
     let (_p, s) = setup();
     s.write(|db| {

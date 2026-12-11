@@ -632,6 +632,16 @@ impl Runtime {
                 if let Some(a) = &assignment {
                     self.guidance.lock().await.remove(a);
                     self.host.worker_stops.lock().await.remove(a);
+                    // A start the service stop cut short is the runtime's restart: the
+                    // next service retries the node on the same route.
+                    if error.code() == "native_service_stopped" || *stop.borrow() {
+                        if let Err(recorded) = self.record_start_stopped(task, a).await {
+                            eprintln!(
+                                "workspace-service: a worker start ended by the service stop was not recorded ({})",
+                                recorded.code()
+                            );
+                        }
+                    }
                 }
                 match error.code() {
                     // No launch to settle. The batch reconciles the current task state.
@@ -959,6 +969,23 @@ impl Runtime {
         if settled.is_ok() {
             worker_done.send_replace(true);
         }
+        // A service stop that terminated the engine before the service's own stop
+        // signal arrived (systemd stops the bound engine scopes first) ends the turn
+        // exactly as the stop does: a runtime restart, not a lost worker.
+        let mut turn = turn;
+        if is_worker {
+            let cause = match &turn {
+                Ok(cause) => *cause,
+                Err(error) => error.code(),
+            };
+            let exit = diagnostics.snapshot().exit;
+            if cause != "native_service_stopped"
+                && service_stop_cause(cause, true) == "native_service_stopped"
+                && Self::observed_service_stop(&mut stop, exit.as_deref()).await
+            {
+                turn = Err(CoreError::Refused("native_service_stopped"));
+            }
+        }
         if let Some(a) = assignment
             .as_ref()
             .filter(|_| attempt.refused_channel.is_none())
@@ -1006,6 +1033,66 @@ impl Runtime {
             }
         }
         Ok(TurnOutcome::Ordinary)
+    }
+    /// Whether the service is stopping, from what the runtime observes: its own stop
+    /// watch, or an engine that ended on a termination signal ([`termination_exit`])
+    /// while the user manager has queued the service's stop or restart, or just before
+    /// the stop watch fires within [`SERVICE_STOP_GRACE`]. An engine terminated by
+    /// anything else (a crash, an external kill with no stop following) is not.
+    async fn observed_service_stop(stop: &mut watch::Receiver<bool>, exit: Option<&str>) -> bool {
+        if *stop.borrow_and_update() {
+            return true;
+        }
+        if !termination_exit(exit) {
+            return false;
+        }
+        let queued = crate::native_command_scope::service_stop_queued().await;
+        let grace = if queued {
+            SERVICE_STOP_GRACE_QUEUED
+        } else {
+            SERVICE_STOP_GRACE
+        };
+        // A closed watch means the runtime itself is going away.
+        let stopped = tokio::time::timeout(grace, stop.wait_for(|stopped| *stopped))
+            .await
+            .is_ok();
+        stopped || queued
+    }
+    /// Records that a worker start the service stop cut short ended as a runtime
+    /// restart, when the start had already provisioned an attempt for the node.
+    async fn record_start_stopped(&self, task: &str, assignment: &str) -> CoreResult<()> {
+        let (t, a) = (task.to_owned(), assignment.to_owned());
+        self.host
+            .executor
+            .write(move |db| {
+                use rusqlite::OptionalExtension;
+                let Some(attempt) = db
+                    .query_row(
+                        "SELECT p.attempt_id FROM delegation_provisioning p JOIN runtime_nodes n
+                           ON n.task_id=p.task_id AND n.assignment_ref=p.idempotency_key
+                         WHERE p.task_id=? AND p.idempotency_key=? AND n.result_json IS NULL
+                           AND n.status IN ('running','failed')",
+                        (&t, &a),
+                        |r| r.get::<_, Option<String>>(0),
+                    )
+                    .optional()?
+                    .flatten()
+                else {
+                    return Ok(());
+                };
+                cortex_core::scheduler::retry::record_attempt_ending_tx(
+                    db,
+                    &t,
+                    &a,
+                    &attempt,
+                    "native_service_stopped",
+                    "runtime_restart",
+                    &json!({"cause":"native_service_stopped","phase":"start"}),
+                )?;
+                Ok(())
+            })?
+            .await
+            .map_err(|_| CoreError::Refused("native_host_closed"))?
     }
     /// Records why a worker attempt that has no accepted result ended
     /// (`scheduler::retry::record_attempt_ending_tx`): the turn's end as the runtime

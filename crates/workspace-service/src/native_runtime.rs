@@ -255,6 +255,84 @@ pub fn worker_ending_class(cause: &str, facts: &Value) -> &'static str {
     }
 }
 
+/// Whether an engine's recorded exit (`exit:<code>` or `signal:<number>`) is a
+/// termination request: SIGTERM, SIGINT, SIGHUP or SIGKILL, received directly or as a
+/// shell-style `128 + n` status. A service stop ends the engine scopes this way.
+pub fn termination_exit(exit: Option<&str>) -> bool {
+    matches!(
+        exit,
+        Some(
+            "signal:15"
+                | "exit:143"
+                | "signal:2"
+                | "exit:130"
+                | "signal:1"
+                | "exit:129"
+                | "signal:9"
+                | "exit:137"
+        )
+    )
+}
+/// How long a worker whose engine received a termination signal waits for the service's
+/// own stop before its end is recorded: long when the user manager has queued the
+/// service's stop (it signals the bound engine scopes first and the service only after
+/// they are gone), short otherwise (an interactive stop signals the whole process group
+/// at once).
+pub const SERVICE_STOP_GRACE_QUEUED: Duration = Duration::from_secs(30);
+pub const SERVICE_STOP_GRACE: Duration = Duration::from_secs(3);
+/// The cause recorded for a worker attempt that ended while the service was stopping:
+/// an engine the service stop terminated, a transport it closed or a start it cut short
+/// is the runtime's restart (`native_service_stopped`, class `runtime_restart`), never
+/// a lost worker. An end the model or the owner made (its own turn end, a refusal, a
+/// degenerate turn, a dependency checkpoint, the owner's stop or pause) keeps its cause.
+pub fn service_stop_cause(cause: &str, stopping: bool) -> &str {
+    match cause {
+        _ if !stopping => cause,
+        "turn_ended"
+        | "worker_refusal"
+        | "native_turn_degenerate"
+        | "dependency_checkpoint"
+        | "owner_stopped"
+        | "native_task_interrupted" => cause,
+        _ => "native_service_stopped",
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn an_engine_ended_by_the_service_stop_is_a_runtime_restart() {
+    let facts = json!({"refused_results":0,"drift_refusals":0});
+    for exit in ["signal:15", "exit:143", "signal:9", "exit:137", "signal:2"] {
+        assert!(termination_exit(Some(exit)), "{exit}");
+    }
+    for exit in [None, Some("exit:0"), Some("exit:1"), Some("signal:11")] {
+        assert!(!termination_exit(exit), "{exit:?}");
+    }
+    // The observed upgrade: the engine scope was stopped before the service.
+    let cause = service_stop_cause("process_exited", true);
+    assert_eq!(cause, "native_service_stopped");
+    assert_eq!(worker_ending_class(cause, &facts), "runtime_restart");
+    for cause in ["native_turn_outcome_unknown", "native_worker_start_failed"] {
+        assert_eq!(
+            worker_ending_class(service_stop_cause(cause, true), &facts),
+            "runtime_restart"
+        );
+    }
+    // Without a stop the same exit stays a lost worker.
+    assert_eq!(
+        worker_ending_class(service_stop_cause("process_exited", false), &facts),
+        "worker_lost"
+    );
+    // What the model or the owner did keeps its own class.
+    for cause in ["turn_ended", "worker_refusal", "owner_stopped"] {
+        assert_eq!(service_stop_cause(cause, true), cause);
+    }
+    // A restart is never a lost route (`lost_models`) and never spends the budget.
+    assert!(cortex_core::scheduler::retry::infrastructure_class(
+        "runtime_restart"
+    ));
+}
+
 #[cfg(test)]
 #[test]
 fn latest_unstable_review_refusal_uses_infrastructure_retry() {
