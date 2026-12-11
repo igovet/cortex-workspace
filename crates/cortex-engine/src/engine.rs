@@ -67,6 +67,10 @@ struct PromptActivity {
     /// duplicate or terminal call id from being reused by a later request in
     /// the same prompt.
     mcp_calls: HashMap<String, Option<String>>,
+    /// Display facts (server, tool, bounded redacted arguments) of every MCP call
+    /// the engine started in this prompt, by call id, for an owner card that a
+    /// correlated approval still reaches. Never an authority.
+    mcp_display: HashMap<String, Value>,
 }
 
 impl PromptActivity {
@@ -146,6 +150,7 @@ impl PromptActivity {
                     && matches!(status, Some("completed" | "failed" | "cancelled")))
             {
                 *binding = None;
+                self.mcp_display.remove(id);
             }
             return;
         }
@@ -171,7 +176,22 @@ impl PromptActivity {
         } else {
             None
         };
+        if update["_meta"]["is_mcp_tool_call"] == true {
+            if let Some(display) = mcp_display(input) {
+                self.mcp_display.insert(id.to_owned(), display);
+            }
+        }
         self.mcp_calls.insert(id.to_owned(), binding);
+    }
+
+    /// The display facts of the started MCP call an approval names by call id.
+    fn mcp_display(&self, params: &Value) -> Option<Value> {
+        if params["_meta"]["is_mcp_tool_approval"] != true {
+            return None;
+        }
+        self.mcp_display
+            .get(params["toolCall"]["toolCallId"].as_str()?)
+            .cloned()
     }
 
     fn take_mcp(&mut self, params: &Value) -> Option<String> {
@@ -187,6 +207,32 @@ impl PromptActivity {
         self.mcp_calls.get_mut(call["toolCallId"].as_str()?)?.take()
     }
 }
+/// Request field the Codex reader adds to an MCP tool-call approval it can correlate
+/// with a started MCP call: `{server, tool, arguments}` for the owner card only
+/// (`arguments` is bounded, redacted JSON text). Classification never reads it.
+pub const MCP_CALL_DISPLAY: &str = "cortexMcpCall";
+const MCP_DISPLAY_ARGUMENTS: usize = 2000;
+
+/// `{server, tool, arguments}` from a codex-acp MCP call's raw input.
+fn mcp_display(input: &Value) -> Option<Value> {
+    let name = |v: &Value| {
+        v.as_str()
+            .filter(|s| !s.is_empty() && s.len() <= 128)
+            .map(|s| redact(s))
+    };
+    let server = name(&input["server"])?;
+    let tool = name(&input["tool"])?;
+    let arguments = input.get("arguments").filter(|a| !a.is_null()).map(|a| {
+        let text = redact(&a.to_string());
+        let mut bounded: String = text.chars().take(MCP_DISPLAY_ARGUMENTS).collect();
+        if bounded.len() < text.len() {
+            bounded.push('…');
+        }
+        bounded
+    });
+    Some(json!({"server": server, "tool": tool, "arguments": arguments}))
+}
+
 #[derive(Default)]
 struct Loading {
     session: String,
@@ -488,7 +534,15 @@ impl Inner {
             .values_mut()
             .filter_map(|p| p.prompt.as_mut())
             .find(|p| p.session == session);
-        if let Some(tool) = prompt.and_then(|p| p.take_mcp(params)) {
+        // Only this reader writes the display field; an engine's own copy is dropped.
+        if let Some(fields) = params.as_object_mut() {
+            fields.remove(MCP_CALL_DISPLAY);
+        }
+        let Some(prompt) = prompt else { return };
+        if let Some(display) = prompt.mcp_display(params) {
+            params[MCP_CALL_DISPLAY] = display;
+        }
+        if let Some(tool) = prompt.take_mcp(params) {
             params["toolCall"]["name"] = Value::String(format!("mcp__cortex__{tool}"));
         }
     }
@@ -606,6 +660,7 @@ impl Inner {
                     anonymous_text: None,
                     work: false,
                     mcp_calls: HashMap::new(),
+                    mcp_display: HashMap::new(),
                 });
             p.insert(id, PendingCall { reply: tx, prompt });
         }
@@ -1520,6 +1575,7 @@ mod mcp_permission_tests {
             anonymous_text: None,
             work: false,
             mcp_calls: Default::default(),
+            mcp_display: Default::default(),
         }
     }
 
@@ -1564,6 +1620,35 @@ mod mcp_permission_tests {
         p.observe_mcp(&start("call-b", "cortex", "steer_worker"));
         p.observe_mcp(&start("call-b", "cortex", "steer_worker"));
         assert_eq!(p.take_mcp(&approval("call-b")), None);
+    }
+
+    /// A correlated approval of any server carries the started call's server, tool
+    /// and bounded, redacted arguments for the owner card; a finished call or a
+    /// non-MCP item carries nothing.
+    #[test]
+    fn started_mcp_calls_are_kept_for_display_only() {
+        let mut p = prompt();
+        p.observe_mcp(&start("call-a", "playwright", "browser_navigate"));
+        assert_eq!(
+            p.mcp_display(&approval("call-a")),
+            Some(json!({"server":"playwright","tool":"browser_navigate","arguments":"{\"x\":1}"}))
+        );
+        // Display never binds a tool identity for another server.
+        assert_eq!(p.take_mcp(&approval("call-a")), None);
+        let mut long = start("call-b", "cortex", "command_run");
+        long["rawInput"]["arguments"] = json!({"argv":["echo", "y".repeat(5000)]});
+        p.observe_mcp(&long);
+        let shown = p.mcp_display(&approval("call-b")).unwrap();
+        let args = shown["arguments"].as_str().unwrap();
+        assert_eq!(args.chars().count(), super::MCP_DISPLAY_ARGUMENTS + 1);
+        assert!(args.ends_with('…'));
+        p.observe_mcp(&json!({
+            "sessionUpdate": "tool_call_update", "toolCallId": "call-b", "status": "completed"
+        }));
+        assert_eq!(p.mcp_display(&approval("call-b")), None);
+        let mut plain = approval("call-a");
+        plain["_meta"] = json!({});
+        assert_eq!(p.mcp_display(&plain), None);
     }
 
     #[test]

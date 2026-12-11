@@ -288,8 +288,9 @@ execution worker when the owner message calls for replanning. For Codex,
 Workspace can correlate a tool start and its matching approval by call ID.
 The pinned adapter can also ask for a standalone Cortex approval before naming
 any tool. Workspace admits only a matching, session-bound one-time approval for
-the authenticated live steering coordinator. The gateway still checks the exact
-call. Later owner messages can amend the same running plan without restarting
+the session's own `cortex` server, for the steering coordinator as for every other
+role (see [Codex MCP approvals](../permissions-and-containment/index.md#native-engines)).
+The gateway still checks the exact call. Later owner messages can amend the same running plan without restarting
 unaffected workers or discarding completed results. Prefer a
 targeted amendment: the runtime carries unmentioned steps, prior outcomes and
 verification from the current plan. In targeted upserts, omit routing fields:

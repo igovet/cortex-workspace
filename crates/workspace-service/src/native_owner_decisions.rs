@@ -256,10 +256,38 @@ fn command_why(request: &Value, command: Option<&str>, ru: bool) -> Option<Strin
     })
 }
 
+/// The owner-facing sentence for an MCP tool-call approval.
+fn mcp_why(m: &permission::McpApproval, ru: bool) -> String {
+    let unknown = if ru { "не указан" } else { "not named" };
+    let server = m.server.as_deref().unwrap_or(unknown);
+    let tool = m.tool.as_deref().unwrap_or(unknown);
+    let mut why = if ru {
+        format!("Движок просит подтвердить вызов MCP-инструмента \"{tool}\" сервера \"{server}\".")
+    } else {
+        format!("The engine asks to approve a call of MCP tool \"{tool}\" on server \"{server}\".")
+    };
+    match (&m.arguments, ru) {
+        (Some(args), false) => why.push_str(&format!(" Arguments: {args}")),
+        (Some(args), true) => why.push_str(&format!(" Аргументы: {args}")),
+        (None, false) => why.push_str(" The engine sent no arguments with this approval."),
+        (None, true) => why.push_str(" Движок не передал аргументы с этим запросом."),
+    }
+    if m.tool.is_none() {
+        if let Some(message) = &m.message {
+            why.push_str(&format!(" ({message})"));
+        }
+    }
+    why
+}
+
 /// The decision details for an asked native request.
 pub(crate) fn details(request: &Value, role: &str, rule: &str, access: &str, ru: bool) -> Value {
     let command = permission::command_line(request);
-    let why = command_why(request, command.as_deref(), ru).or_else(|| {
+    let mcp = permission::mcp_approval(request);
+    let mcp_tool = mcp.as_ref().and_then(|m| {
+        Some(format!("mcp__{}__{}", m.server.as_deref()?, m.tool.as_deref()?))
+    });
+    let why = mcp.as_ref().map(|m| mcp_why(m, ru)).or_else(|| command_why(request, command.as_deref(), ru)).or_else(|| {
         // A run the engine declared with no command text and no path: say so
         // rather than leave an empty card.
         (command.is_none()
@@ -293,7 +321,7 @@ pub(crate) fn details(request: &Value, role: &str, rule: &str, access: &str, ru:
         "language": if ru { "ru" } else { "en" },
         "access": access,
         "rule": rule,
-        "tool": permission::tool_name(request),
+        "tool": permission::tool_name(request).map(str::to_owned).or(mcp_tool),
     })
 }
 
@@ -310,6 +338,55 @@ mod tests {
             super::command_why(&request, Some("bash -c"), true).as_deref(),
             Some("Удаляет файлы: /var/tmp/ui-rerun-$$.log")
         );
+    }
+
+    /// An MCP tool-call approval that still reaches the owner names the tool and
+    /// server (from Codex's message in a standalone approval) instead of "no command
+    /// text and no path", and shows the arguments the reader attached to a
+    /// correlated one.
+    #[test]
+    fn an_mcp_approval_card_names_tool_server_and_arguments() {
+        let message = "Allow the playwright MCP server to run tool \"browser_navigate\"?";
+        let standalone = json!({"toolCall":{"toolCallId":"elicitation:s:playwright:2","kind":"execute",
+            "status":"pending","title":"MCP tool call approval",
+            "rawInput":{"serverName":"playwright","description":message,"schema":{"type":"object","properties":{}}}},
+            "_meta":{"is_mcp_tool_approval":true},
+            "options":[{"optionId":"allow_once","name":"Allow","kind":"allow_once"},
+                {"optionId":"cancel","name":"Cancel","kind":"reject_once"}]});
+        let d = super::details(&standalone, "worker-general", "native_uncontained", "guarded", false);
+        assert_eq!(
+            d["why"],
+            "The engine asks to approve a call of MCP tool \"browser_navigate\" on server \"playwright\". The engine sent no arguments with this approval."
+        );
+        assert_eq!(d["tool"], "mcp__playwright__browser_navigate");
+        let card = cortex_engine::permission::owner_card(&standalone, "worker-general", "native_uncontained", false);
+        let title = card["toolCall"]["title"].as_str().unwrap();
+        assert!(
+            title.starts_with("Owner decision: worker-general wants to run MCP tool \"browser_navigate\" on server \"playwright\" because"),
+            "{title}"
+        );
+        let mut correlated = json!({"toolCall":{"toolCallId":"call-7","kind":"execute","status":"pending"},
+            "_meta":{"is_mcp_tool_approval":true},
+            "options":[{"optionId":"allow_once","name":"Allow","kind":"allow_once"}]});
+        correlated[cortex_engine::engine::MCP_CALL_DISPLAY] =
+            json!({"server":"playwright","tool":"browser_navigate","arguments":"{\"url\":\"https://example.org/\"}"});
+        let d = super::details(&correlated, "worker-general", "native_uncontained", "guarded", false);
+        assert_eq!(
+            d["why"],
+            "The engine asks to approve a call of MCP tool \"browser_navigate\" on server \"playwright\". Arguments: {\"url\":\"https://example.org/\"}"
+        );
+        // A message in another form still leaves the server and the engine's text.
+        let mut other = standalone.clone();
+        other["toolCall"]["rawInput"]["description"] = json!("Run a tool?");
+        let d = super::details(&other, "worker-general", "native_uncontained", "guarded", false);
+        assert_eq!(
+            d["why"],
+            "The engine asks to approve a call of MCP tool \"not named\" on server \"playwright\". The engine sent no arguments with this approval. (Run a tool?)"
+        );
+        // An ordinary request keeps the no-command sentence.
+        let plain = json!({"toolCall":{"kind":"execute","title":"x"}});
+        let d = super::details(&plain, "worker-general", "native_uncontained", "guarded", false);
+        assert!(d["why"].as_str().unwrap().starts_with("The engine sent no command text"));
     }
 
     /// A pending permission decision raises the notifier's `question`

@@ -286,6 +286,15 @@ fn server_name(name: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
+/// Codex's per-server MCP tool approval mode for every relay. Codex 0.166.0 asks for
+/// approval of an MCP tool call unless the tool is annotated read-only (or
+/// non-destructive and closed-world); `approve` turns that prompt off for the whole
+/// server (`requires_mcp_tool_approval_for_mode` in Codex `core/src/mcp_tool_call.rs`).
+/// Checked with the bundled binary against a local mock model: an unannotated tool's
+/// call ran with this mode and failed with "MCP tool call requires approval" without
+/// it; an unknown value refuses to load the config. The relays' own channel checks
+/// stay in force.
+pub(crate) const RELAY_APPROVAL_MODE: &str = "approve";
 /// One of the session's secret-free MCP relays, as the service handed it over in
 /// [`CODEX_MCP_SERVERS`] (the ACP stdio entry shape: name, command, args, env).
 struct Relay {
@@ -338,11 +347,19 @@ fn relays() -> io::Result<Vec<Relay>> {
                 })
                 .collect::<io::Result<Vec<_>>>()?;
             // One inline table, so no field of it is left over from another layer of this name.
+            // Every relay is Cortex's own gateway or an attached external server behind the
+            // channel-bound relay, and each re-checks the channel and the exact operation
+            // inside the call. `default_tools_approval_mode="approve"` (Codex
+            // `AppToolApproval::Approve`) therefore skips Codex's own MCP tool-call approval
+            // for them, which would otherwise become an ACP permission request for every
+            // tool without `readOnlyHint` (observed with Codex 0.166.0; see
+            // [`RELAY_APPROVAL_MODE`]).
             let layer = format!(
-                "mcp_servers.{name}={{command={},args=[{}],env={{{}}}}}",
+                "mcp_servers.{name}={{command={},args=[{}],env={{{}}},default_tools_approval_mode={}}}",
                 toml_string(&command),
                 args.join(","),
-                env.join(",")
+                env.join(","),
+                toml_string(RELAY_APPROVAL_MODE)
             );
             Ok(Relay { name, layer })
         })
@@ -709,6 +726,41 @@ mod tests {
                 crate::native_engine_policy::CODEX_WORKER_PROFILE
             )
         );
+    }
+
+    /// No model call: the real bundled Codex loads a relay layer carrying
+    /// [`super::RELAY_APPROVAL_MODE`] and refuses a value it does not know, so the
+    /// key and value are ones this Codex version reads (`CORTEX_TEST_CODEX_CLI` names
+    /// the binary).
+    #[test]
+    #[ignore = "requires the bundled Codex CLI 0.166.0 binary"]
+    fn real_codex_reads_the_relay_approval_mode() {
+        let binary = std::env::var_os("CORTEX_TEST_CODEX_CLI").expect("set CORTEX_TEST_CODEX_CLI");
+        let home = std::env::temp_dir().join(format!("cortex-relay-mode-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        let list = |mode: &str| {
+            std::process::Command::new(&binary)
+                .args([
+                    "-c",
+                    &format!(
+                        "mcp_servers.cortex={{command=\"/bin/true\",args=[],env={{}},default_tools_approval_mode=\"{mode}\"}}"
+                    ),
+                    "mcp",
+                    "list",
+                    "--json",
+                ])
+                .env("CODEX_HOME", &home)
+                .output()
+                .unwrap()
+        };
+        let accepted = list(super::RELAY_APPROVAL_MODE);
+        assert!(accepted.status.success(), "{accepted:?}");
+        let listed: serde_json::Value = serde_json::from_slice(&accepted.stdout).unwrap();
+        assert_eq!(listed[0]["name"], "cortex");
+        let refused = list("trusted");
+        assert!(!refused.status.success());
+        assert!(String::from_utf8_lossy(&refused.stderr).contains("unknown variant `trusted`"));
+        std::fs::remove_dir_all(&home).unwrap();
     }
 
     /// No model call: the real bundled Codex runs a command in its own sandbox under

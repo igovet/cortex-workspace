@@ -476,13 +476,13 @@ fn session_relays(root: &Path, native: &Path) {
     assert!(layer("mcp_servers.z-9.enabled=false"), "{argv:?}");
     assert!(
         layer(
-            r#"mcp_servers.cortex={command="/opt/cortex relay",args=["/proc/1/fd/3/cortex-mcp-0/broker.sock","quote\"d\\"],env={}}"#
+            r#"mcp_servers.cortex={command="/opt/cortex relay",args=["/proc/1/fd/3/cortex-mcp-0/broker.sock","quote\"d\\"],env={},default_tools_approval_mode="approve"}"#
         ),
         "{argv:?}"
     );
     assert!(
         layer(
-            r#"mcp_servers.codebase-memory-mcp={command="/opt/relay",args=[],env={"MODE"="relay\u0001"}}"#
+            r#"mcp_servers.codebase-memory-mcp={command="/opt/relay",args=[],env={"MODE"="relay\u0001"},default_tools_approval_mode="approve"}"#
         ),
         "{argv:?}"
     );

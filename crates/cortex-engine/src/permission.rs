@@ -596,6 +596,51 @@ pub fn paths(request: &Value) -> Vec<String> {
     }
     paths
 }
+/// What an engine's MCP tool-call approval names, for the owner card: the server, the
+/// tool and its arguments as far as the engine provided them. codex-acp sends the
+/// server and Codex's message (`Allow the <server> MCP server to run tool "<tool>"?`)
+/// in a standalone approval, and nothing but the call id in a correlated one, whose
+/// started call the engine reader attached (`engine::MCP_CALL_DISPLAY`). Display only.
+pub struct McpApproval {
+    pub server: Option<String>,
+    pub tool: Option<String>,
+    pub arguments: Option<String>,
+    pub message: Option<String>,
+}
+pub fn mcp_approval(request: &Value) -> Option<McpApproval> {
+    if request["_meta"]["is_mcp_tool_approval"] != true {
+        return None;
+    }
+    let text = |v: &Value, limit: usize| {
+        v.as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| crate::engine::redact(&s.chars().take(limit).collect::<String>()))
+    };
+    let started = &request[crate::engine::MCP_CALL_DISPLAY];
+    let input = &request["toolCall"]["rawInput"];
+    let message = text(&input["description"], 300);
+    let named = tool_name(request).and_then(|n| n.strip_prefix("mcp__"));
+    let server = text(&started["server"], 128)
+        .or_else(|| text(&input["serverName"], 128))
+        .or_else(|| named.and_then(|n| n.split_once("__")).map(|(s, _)| s.to_owned()));
+    // Codex's fallback message quotes the tool name.
+    let quoted = message.as_deref().and_then(|m| {
+        let (_, rest) = m.split_once("run tool \"")?;
+        let (tool, _) = rest.split_once('"')?;
+        (!tool.is_empty()).then(|| tool.to_owned())
+    });
+    let tool = text(&started["tool"], 128)
+        .or_else(|| named.and_then(|n| n.split_once("__")).map(|(_, t)| t.to_owned()))
+        .or(quoted);
+    let arguments = text(&started["arguments"], 2001);
+    Some(McpApproval {
+        server,
+        tool,
+        arguments,
+        message,
+    })
+}
 /// The owner card for an asked native request: the role, the operation kind,
 /// the exact paths and why it is outside the normal bounds lead the title, and
 /// only one-shot Allow once / Deny options are offered. A deletion keeps its
@@ -610,7 +655,28 @@ pub fn owner_card(request: &Value, role: &str, rule: &str, ru: bool) -> Value {
         let command_subject = (operation(request) == "run")
             .then(|| command_line(request))
             .flatten();
-        let subject = if let Some(c) = command_subject {
+        let mcp = mcp_approval(request).filter(|m| m.tool.is_some() || m.server.is_some());
+        let subject = if let Some(m) = mcp {
+            let unknown = "?";
+            let mut s = if ru {
+                format!(
+                    "MCP-инструмент \"{}\" сервера \"{}\"",
+                    m.tool.as_deref().unwrap_or(unknown),
+                    m.server.as_deref().unwrap_or(unknown)
+                )
+            } else {
+                format!(
+                    "MCP tool \"{}\" on server \"{}\"",
+                    m.tool.as_deref().unwrap_or(unknown),
+                    m.server.as_deref().unwrap_or(unknown)
+                )
+            };
+            if let Some(args) = &m.arguments {
+                s.push(' ');
+                s.push_str(args);
+            }
+            s
+        } else if let Some(c) = command_subject {
             let c: String = c.chars().take(200).collect();
             match cwd(request) {
                 Some(d) => {

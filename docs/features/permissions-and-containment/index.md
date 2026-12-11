@@ -152,6 +152,26 @@ model-visible inventory declares neither `exec_command` nor `write_stdin`; that
 does not cover a custom launch command or a live session. See [Codex shell tool
 inventory and `unified_exec`](../codex-engine/index.md#codex-shell-tool-inventory-and-unified_exec).
 
+**Codex MCP approvals.** Codex 0.166.0 asks for approval of every MCP tool call
+whose tool is not annotated read-only (or non-destructive and closed-world). The
+native Codex launcher therefore defines each relay it hands to App Server (the
+`cortex` gateway and every attached external server) with
+`default_tools_approval_mode="approve"` in the same inline `mcp_servers.<name>`
+layer, so these calls raise no engine approval; the gateway and relays still check
+the channel and exact operation inside every call. (Checked with the bundled Codex
+against a local mock model: an unannotated tool ran with this mode and failed with
+"MCP tool call requires approval" without it; an unknown value refuses the config.)
+If an approval still arrives, codex-acp 2.6.0 sends a correlated one (call id of a
+started MCP item, which Workspace binds to the `cortex` tool) or, when it cannot
+pick one started item (several Cortex calls of one Code Mode script in flight), a
+standalone one titled `MCP tool call approval` with call id
+`elicitation:<session>:<server>:<n>` and only the server name and Codex's message.
+Workspace allows a standalone approval once (`channel_mcp`) only for the session's
+own `cortex` server, in every role; another server's standalone approval follows
+the table below. A card that still reaches the owner names the MCP tool and
+server, plus the call's arguments (bounded and redacted) when the engine
+reported the started call, instead of "no command text and no path".
+
 **Runtime answers.** Cortex gateway and attached external MCP tools pass for
 every channel, because the gateway or relay re-checks the channel and operation.
 Native subagent and question tools, and every non-Cortex tool of the consultant,

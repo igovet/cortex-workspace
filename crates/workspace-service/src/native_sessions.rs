@@ -5611,6 +5611,32 @@ mod owner_request_tests {
         assert!(matches!(requests.claim("b"), Claim::Owned(_)));
     }
 }
+/// A codex-acp (2.6.0) standalone MCP tool-call approval for this session's `cortex`
+/// server, in the exact shape the adapter builds it (`ElicitationReporter.permission`
+/// with no correlated call): call id `elicitation:<session>:cortex:<n>`, kind `execute`,
+/// status `pending`, title `MCP tool call approval`, no tool name, and a raw input of
+/// only the server name, Codex's message and an empty (or null) form schema.
+fn standalone_cortex_approval(request: &Value, session: &str) -> bool {
+    let call = &request["toolCall"];
+    let input = &call["rawInput"];
+    let schema = &input["schema"];
+    request["_meta"]["is_mcp_tool_approval"] == true
+        && call["toolCallId"]
+            .as_str()
+            .and_then(|id| id.strip_prefix(&format!("elicitation:{session}:cortex:")))
+            .is_some_and(|sequence| sequence.parse::<u64>().is_ok_and(|n| n > 0))
+        && call["kind"] == "execute"
+        && call["status"] == "pending"
+        && call["title"] == "MCP tool call approval"
+        && call.get("name").is_none()
+        && input["serverName"] == "cortex"
+        && input["description"].is_string()
+        && (input.get("schema").is_some_and(Value::is_null)
+            || (schema["type"] == "object"
+                && schema["properties"]
+                    .as_object()
+                    .is_some_and(|p| p.is_empty())))
+}
 /// The allow option of a request the access mode allows because it names a
 /// channel-bound MCP tool (rule `channel_mcp`), from the same classification the
 /// decision path applies; `None` for every other request, including a channel tool
@@ -5631,39 +5657,19 @@ fn auto_channel_allow(
             return Some(option);
         }
     }
-    // The pinned Codex adapter can send a standalone, server-bound tool
-    // approval without an item/started call to correlate. Permit only the
-    // live steering channel's own gateway, and only for this single request.
-    // The MCP gateway still authenticates and validates the exact operation.
+    // The pinned Codex adapter sends a standalone, server-bound tool approval when it
+    // cannot correlate the approval with one started MCP item (for example several
+    // Cortex calls of one Code Mode script in flight at once). It names the server but
+    // not the tool. Permit it only for this session's own `cortex` gateway, for any
+    // role, and only for this single request: the gateway authenticates the channel
+    // and validates the exact operation inside the call, as for a correlated one.
+    // Another server's standalone approval is never allowed here.
     if engine == cortex_engine::environment::EngineKind::Codex
-        && i.role == "coordinator"
-        && i.stage.as_deref() == Some(lifecycle::steering::ACTIVE_STAGE)
-        && request["_meta"]["is_mcp_tool_approval"] == true
+        && i.session
+            .as_deref()
+            .is_some_and(|session| standalone_cortex_approval(request, session))
     {
-        let call = &request["toolCall"];
-        let input = &call["rawInput"];
-        let schema = &input["schema"];
-        let standalone = i.session.as_deref().is_some_and(|session| {
-            call["toolCallId"]
-                .as_str()
-                .and_then(|id| id.strip_prefix(&format!("elicitation:{session}:cortex:")))
-                .is_some_and(|sequence| sequence.parse::<u64>().is_ok_and(|n| n > 0))
-        });
-        if standalone
-            && call["kind"] == "execute"
-            && call["status"] == "pending"
-            && call["title"] == "MCP tool call approval"
-            && call.get("name").is_none()
-            && input["serverName"] == "cortex"
-            && input["description"].is_string()
-            && (input.get("schema").is_some_and(Value::is_null)
-                || (schema["type"] == "object"
-                    && schema["properties"]
-                        .as_object()
-                        .is_some_and(|p| p.is_empty())))
-        {
-            return permission::allow_option(request).filter(|option| option == "allow_once");
-        }
+        return permission::allow_option(request).filter(|option| option == "allow_once");
     }
     let read_only = crate::native_engine_policy::read_only(i);
     let home = std::env::var_os("HOME")
@@ -5688,6 +5694,122 @@ fn auto_channel_allow(
     (matches!(verdict.action, Action::Allow) && verdict.rule == "channel_mcp")
         .then(|| permission::allow_option(request))
         .flatten()
+}
+#[cfg(test)]
+mod standalone_mcp_approval_tests {
+    use super::*;
+
+    const SESSION: &str = "01a264be-9b15-7ea0-8f67-44ec59d142ae";
+
+    /// The request codex-acp 2.6.0 sent on 2026-12-11 for a worker's
+    /// `mcp__cortex__command_run` issued in one Code Mode script beside other Cortex
+    /// calls (so it could not correlate the approval with one started item): built by
+    /// `buildMcpPermissionRequest` from Codex 0.166.0's elicitation, whose fallback
+    /// message names the tool. The runtime recorded it as kind `execute`, tool null.
+    fn observed(server: &str, sequence: u64) -> Value {
+        let message = format!("Allow the {server} MCP server to run tool \"command_run\"?");
+        json!({"sessionId":SESSION,
+            "toolCall":{"toolCallId":format!("elicitation:{SESSION}:{server}:{sequence}"),
+                "kind":"execute","status":"pending","title":"MCP tool call approval",
+                "rawInput":{"serverName":server,"description":message,
+                    "schema":{"type":"object","properties":{}}},
+                "content":[{"type":"content","content":{"type":"text","text":message}}]},
+            "_meta":{"is_mcp_tool_approval":true},
+            "options":[
+                {"optionId":"allow_once","name":"Allow","kind":"allow_once"},
+                {"optionId":"allow_session","name":"Allow for this session","kind":"allow_always"},
+                {"optionId":"allow_always","name":"Always allow","kind":"allow_always"},
+                {"optionId":"cancel","name":"Cancel","kind":"reject_once"}]})
+    }
+
+    fn worker(role: &str, profile: &str) -> Identity {
+        Identity {
+            task: "t_9d3f5e9f83a7445d83083b63fea081c4".into(),
+            attempt: "a".into(),
+            principal: "worker".into(),
+            epoch: 1,
+            role: role.into(),
+            profile: Some(profile.into()),
+            stage: Some("execution".into()),
+            read_only: false,
+            assignment: Some("k".into()),
+            session: Some(SESSION.into()),
+        }
+    }
+
+    fn allow(request: &Value, i: &Identity, engine: EngineKind) -> Option<String> {
+        auto_channel_allow(
+            request,
+            i,
+            "guarded",
+            engine,
+            std::path::Path::new("/nonexistent/project"),
+            &["codebase-memory-mcp".to_owned()],
+        )
+    }
+
+    /// The owner's card came from exactly this request: a worker's standalone
+    /// approval for the session's own `cortex` gateway is now allowed once, in every
+    /// role (the gateway checks the call), and never with a remembered option.
+    #[test]
+    fn a_workers_standalone_cortex_approval_is_allowed_once() {
+        let request = observed("cortex", 4);
+        for (role, profile) in [
+            ("worker", "worker-general"),
+            ("worker", "worker-reviewer"),
+            ("coordinator", "coordinator"),
+            ("worker", "worker-senior-consultant"),
+        ] {
+            assert_eq!(
+                allow(&request, &worker(role, profile), EngineKind::Codex).as_deref(),
+                Some("allow_once"),
+                "{profile}"
+            );
+        }
+    }
+
+    #[test]
+    fn other_servers_sessions_shapes_and_engines_are_not_allowed() {
+        let i = worker("worker", "worker-general");
+        // An attached external server, or one nobody attached, is never allowed here.
+        for server in ["codebase-memory-mcp", "unattached", "cortex2"] {
+            assert_eq!(allow(&observed(server, 1), &i, EngineKind::Codex), None, "{server}");
+        }
+        // Another session's sequence, a zero or non-numeric sequence.
+        for id in [
+            "elicitation:another-session:cortex:1".to_owned(),
+            format!("elicitation:{SESSION}:cortex:0"),
+            format!("elicitation:{SESSION}:cortex:x"),
+            format!("{SESSION}:elicitation:cortex:1"),
+        ] {
+            let mut r = observed("cortex", 1);
+            r["toolCall"]["toolCallId"] = json!(id);
+            assert_eq!(allow(&r, &i, EngineKind::Codex), None, "{id}");
+        }
+        // Any change of the adapter's exact shape.
+        let changes: [(&str, Value); 6] = [
+            ("/toolCall/kind", json!("edit")),
+            ("/toolCall/status", json!("in_progress")),
+            ("/toolCall/title", json!("Question from MCP server")),
+            ("/toolCall/rawInput/serverName", json!("other")),
+            ("/toolCall/rawInput/schema", json!({"type":"object","properties":{"a":{}}})),
+            ("/_meta/is_mcp_tool_approval", json!(false)),
+        ];
+        for (pointer, value) in changes {
+            let mut r = observed("cortex", 1);
+            *r.pointer_mut(pointer).unwrap() = value;
+            assert_eq!(allow(&r, &i, EngineKind::Codex), None, "{pointer}");
+        }
+        let mut named = observed("cortex", 1);
+        named["toolCall"]["name"] = json!("Bash");
+        assert_eq!(allow(&named, &i, EngineKind::Codex), None);
+        // The shape is codex-acp's; another engine's request is classified as before.
+        assert_eq!(allow(&observed("cortex", 1), &i, EngineKind::Claude), None);
+        // Without a bound session nothing matches.
+        let mut unbound = i.clone();
+        unbound.session = None;
+        assert_eq!(allow(&observed("cortex", 1), &unbound, EngineKind::Codex), None);
+    }
 }
 impl PermissionPolicy for CorePolicy {
     fn authority(&self) -> FutureResult<'_, ()> {
