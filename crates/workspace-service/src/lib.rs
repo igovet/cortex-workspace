@@ -124,6 +124,7 @@ mod release_verification;
 mod remote;
 pub mod remote_policy;
 pub mod service_tmp;
+mod service_hold;
 mod session_bus;
 pub mod short_text_engine;
 pub mod shutdown_progress;

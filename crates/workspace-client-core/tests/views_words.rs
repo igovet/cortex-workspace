@@ -87,6 +87,10 @@ fn only_measured_and_known_resource_waits_are_shown() {
         resource_wait_label(Some("command_launch_cycle")),
         Some("Waiting for a fresh memory sample")
     );
+    assert_eq!(
+        resource_wait_label(Some("waiting_for_service_upgrade")),
+        Some("Waiting for the Cortex update to finish")
+    );
 }
 
 fn title_key(project: &str, task: &str, report: &str) -> ReportTitleKey {

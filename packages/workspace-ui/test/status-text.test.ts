@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { GENERIC_STATUS, STATUS_SETTINGS_PAGE, STATUS_TEXT, plainPhase, plainReason, plainStop, scrubCodes } from "../src/status-text";
+import { GENERIC_STATUS, STATUS_SETTINGS_PAGE, STATUS_TEXT, plainPhase, plainReason, plainStop, resourceWaitLabel, scrubCodes } from "../src/status-text";
 
 const OWNER_SEEN = ["review_incomplete", "review_cycle_limit", "continuation_cap", "external_blocker", "outcome_unknown", "settlement_blocked", "queue_blocked",
   "task_files_changed", "stale_result", "workspace_drift", "not_run", "owner_integration", "check_preflight_unavailable", "review_in_progress",
@@ -40,5 +40,12 @@ describe("status text", () => {
     expect(plainReason("task_without_live_attempt")).toMatch(/coordinator is taking over/);
     expect(plainReason("no_live_attempt")).toMatch(/coordinator is taking over/);
     expect(plainReason("owner_review_or_next_recovery")).toMatch(/You are needed/);
+  });
+});
+
+describe("resource wait labels", () => {
+  it("names a start waiting out the package upgrade hold", () => {
+    expect(resourceWaitLabel("service_upgrade_hold")).toBe("Waiting for the Cortex update to finish");
+    expect(resourceWaitLabel("waiting_for_service_upgrade")).toBe("Waiting for the Cortex update to finish");
   });
 });

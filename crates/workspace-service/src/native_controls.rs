@@ -385,6 +385,126 @@ mod stop_continuation_tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// A Debian upgrade masks the unit while the outgoing service still runs, so the user
+    /// manager refuses every engine scope ("Unit … is masked."). Those refusals are
+    /// maintenance: the start waits them out with one recorded wait and no start failure
+    /// or retry, and once the hold is lifted the next start runs and fails normally.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_scope_refused_by_the_upgrade_hold_is_waited_out_without_a_start_failure() {
+        use std::os::unix::fs::PermissionsExt;
+        struct Masked(PathBuf);
+        impl NativeRoutes for Masked {
+            fn route(&self, root: &Path, role: &str) -> CoreResult<SessionRoute> {
+                let mut route = FailingStart.route(root, role)?;
+                route.launch.executable = self.0.clone();
+                Ok(route)
+            }
+        }
+        let root =
+            std::env::temp_dir().join(format!("upgrade-hold-{}", crate::identity().unwrap()));
+        std::fs::create_dir(&root).unwrap();
+        let (hold, launches, engine) = (
+            root.join("hold"),
+            root.join("launches"),
+            root.join("engine"),
+        );
+        std::fs::write(&hold, b"").unwrap();
+        std::fs::write(
+            &engine,
+            format!(
+                "#!/bin/sh\necho launch >> '{}'\nif [ -e '{}' ]; then\n  echo 'Failed to start transient scope unit: Unit cortex-workspace.service is masked.' >&2\nfi\nexit 1\n",
+                launches.display(),
+                hold.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&engine, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = root.clone();
+        let routes = Arc::new(Masked(engine));
+        let runtime = Arc::new(
+            tokio::task::spawn_blocking(move || Runtime::open(&path, "project", routes))
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        let draft = runtime
+            .command(
+                "project".into(),
+                json!({"protocol":{"major":1,"minor":8},"requestId":"draft","projectId":"project",
+                    "actorId":actor(),"operation":"tasks.create","target":"project","expectedVersion":"0",
+                    "ownerEpoch":null,"payload":{"description":"Upgrade hold fixture","checkout":{"kind":"main"}}}),
+            )
+            .await
+            .unwrap();
+        runtime
+            .command(
+                "project".into(),
+                json!({"protocol":{"major":1,"minor":8},"requestId":"start","projectId":"project",
+                    "actorId":actor(),"operation":"tasks.start","target":draft["target"],
+                    "expectedVersion":draft["entityVersion"],"ownerEpoch":null,"payload":{}}),
+            )
+            .await
+            .unwrap();
+        let count = |sql: &'static str| {
+            let runtime = runtime.clone();
+            async move {
+                runtime
+                    .host
+                    .executor
+                    .read(move |db| Ok(db.query_row(sql, [], |r| r.get::<_, i64>(0))?))
+                    .unwrap()
+                    .await
+                    .unwrap()
+                    .unwrap()
+            }
+        };
+        let launched = || {
+            std::fs::read_to_string(&launches)
+                .map(|s| s.lines().count())
+                .unwrap_or(0)
+        };
+        for _ in 0..300 {
+            if launched() >= 3 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(launched() >= 3, "the start retried the refused scope");
+        assert_eq!(
+            count(
+                "SELECT count(*) FROM runtime_events WHERE type IN
+                 ('NATIVE_SESSION_START_FAILED','NATIVE_SESSION_START_RETRIED','AUTOMATIC_CONTINUATION')"
+            )
+            .await,
+            0,
+            "a refusal under the upgrade hold was recorded as a start failure"
+        );
+        assert_eq!(
+            count(
+                "SELECT count(*) FROM runtime_events WHERE type='NATIVE_RESOURCE_WAITING'
+                 AND json_extract(payload_json,'$.reason')='service_upgrade_hold'"
+            )
+            .await,
+            1,
+            "one maintenance wait across the refused attempts"
+        );
+        std::fs::remove_file(&hold).unwrap();
+        until(&runtime, |(_, failures, _, _)| *failures >= 1).await;
+        assert_eq!(
+            count(
+                "SELECT count(*) FROM runtime_events e WHERE e.type='NATIVE_RESOURCE_WAITING'
+                 AND NOT EXISTS(SELECT 1 FROM runtime_events x WHERE x.type='NATIVE_RESOURCE_WAIT_ENDED'
+                   AND json_extract(x.payload_json,'$.wait_id')=json_extract(e.payload_json,'$.wait_id'))"
+            )
+            .await,
+            0,
+            "the maintenance wait ended when the hold was lifted"
+        );
+        runtime.shutdown().await;
+        drop(runtime);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn automatic_host_tick_resumes_only_after_the_route_qualifies() {
         use cortex_core::lifecycle::automatic;

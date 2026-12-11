@@ -392,6 +392,9 @@ pub fn resource_wait_label(reason: Option<&str>) -> Option<&str> {
         "command_launch_cycle" | "waiting_for_command_launch" => {
             Some("Waiting for a fresh memory sample")
         }
+        "service_upgrade_hold" | "waiting_for_service_upgrade" => {
+            Some("Waiting for the Cortex update to finish")
+        }
         "Waiting for a fresh memory sample after another launch (128 MiB startup reserve)" => {
             Some(reason)
         }

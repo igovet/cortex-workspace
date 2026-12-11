@@ -288,6 +288,8 @@ fn read_orchestration_waits(
     for (node, assignment, reason, detail) in resource_waits(db, task)? {
         let resume = if reason.starts_with("memory_") {
             "memory_recovers"
+        } else if reason == "service_upgrade_hold" {
+            "service_upgrade_finished"
         } else {
             "resource_slot_released"
         };
@@ -1066,7 +1068,8 @@ fn resource_waits(db: &Connection, task: &str) -> CoreResult<Vec<ResourceWait>> 
                AND x.type='NATIVE_RESOURCE_WAIT_ENDED'
                AND json_extract(x.payload_json,'$.wait_id')=json_extract(e.payload_json,'$.wait_id'))
            AND reason IN ('memory_critical','memory_headroom','heavy_command_slot','engine_start_slot',
-               'memory_reserve','memory_psi','memory_hard_limit','memory_recovering','command_launch_cycle')
+               'memory_reserve','memory_psi','memory_hard_limit','memory_recovering','command_launch_cycle',
+               'service_upgrade_hold')
          ORDER BY reason LIKE 'memory_%' DESC, e.id DESC LIMIT 32",
     )?;
     let rows = statement.query_map((task, RESOURCE_WAIT_MIN_SECS), |row| {
@@ -1105,6 +1108,14 @@ fn resource_notice(
         ("engine_start_slot", true) => (
             "waiting_for_engine_start_slot",
             "Ожидаем запуска другого движка",
+        ),
+        ("service_upgrade_hold", false) => (
+            "waiting_for_service_upgrade",
+            "Waiting for the Cortex update to finish",
+        ),
+        ("service_upgrade_hold", true) => (
+            "waiting_for_service_upgrade",
+            "Ожидаем завершения обновления Cortex",
         ),
         (_, false) => ("waiting_for_memory", "Waiting for memory"),
         (_, true) => ("waiting_for_memory", "Ожидаем освобождения памяти"),
@@ -3038,6 +3049,14 @@ mod orchestration_wait_tests {
         ).unwrap();
         assert_eq!(resource_waits(&db, "t").unwrap()[0].2, "command_launch_cycle");
         db.execute("INSERT INTO runtime_events(task_id,type,payload_json) VALUES ('t','NATIVE_RESOURCE_WAIT_ENDED','{\"wait_id\":\"fresh\"}')", []).unwrap();
+        assert!(resource_waits(&db, "t").unwrap().is_empty());
+        // A start waiting out the package upgrade hold is shown like any other open wait.
+        db.execute("INSERT INTO runtime_events(task_id,type,payload_json) VALUES ('t','NATIVE_RESOURCE_WAITING','{\"wait_id\":\"hold\",\"revision\":2,\"owner_epoch\":7,\"assignment_ref\":\"a\",\"reason\":\"service_upgrade_hold\"}')", []).unwrap();
+        assert_eq!(
+            resource_waits(&db, "t").unwrap()[0].2,
+            "service_upgrade_hold"
+        );
+        db.execute("INSERT INTO runtime_events(task_id,type,payload_json) VALUES ('t','NATIVE_RESOURCE_WAIT_ENDED','{\"wait_id\":\"hold\"}')", []).unwrap();
         assert!(resource_waits(&db, "t").unwrap().is_empty());
     }
 

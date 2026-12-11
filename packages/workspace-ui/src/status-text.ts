@@ -28,6 +28,8 @@ export function resourceWaitLabel(reason: string | undefined): string | undefine
     case "waiting_for_heavy_command_slot": return "Waiting for another heavy command to finish";
     case "command_launch_cycle":
     case "waiting_for_command_launch": return "Waiting for a fresh memory sample";
+    case "service_upgrade_hold":
+    case "waiting_for_service_upgrade": return "Waiting for the Cortex update to finish";
     case "Waiting for a fresh memory sample after another launch (128 MiB startup reserve)": return reason;
     default: return undefined;
   }

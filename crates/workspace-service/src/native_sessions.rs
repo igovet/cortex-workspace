@@ -1518,7 +1518,40 @@ impl NativeHost {
         let mut resumed_competencies: Option<Vec<String>>;
         let launch_wait_began = tokio::time::Instant::now();
         let mut launch_backoff = Duration::from_secs(1);
+        // A scope refused because the unit is masked for a package upgrade: when the
+        // refusals began and when the next start may try again (`wait_out_service_hold`).
+        let mut masked_since: Option<tokio::time::Instant> = None;
+        let mut masked_retry_at: Option<tokio::time::Instant> = None;
+        let mut masked_backoff = Duration::from_secs(1);
+        let mut hold_notice: Option<HoldNotice> = None;
         let (session, engine, broker, external) = loop {
+            let waited = match wait_out_service_hold(
+                &self.executor,
+                &task,
+                assignment.as_deref(),
+                owner.epoch,
+                [
+                    managed.as_ref().map(|(_, watches)| watches),
+                    wait.as_ref().map(|w| &w.interrupts),
+                ],
+                masked_retry_at.take(),
+                &mut hold_notice,
+            )
+            .await
+            {
+                Ok(waited) => waited,
+                Err(error) => {
+                    self.settle_unstarted(credential, reservation).await?;
+                    return Err(error);
+                }
+            };
+            // Maintenance is not the start's time: its deadline moves by the wait.
+            if let Some(at) = managed
+                .as_mut()
+                .and_then(|(_, watches)| watches.technical_start.as_mut())
+            {
+                *at += waited;
+            }
             let authorize = || async {
                 if let Some(error) = managed
                     .as_ref()
@@ -2097,6 +2130,31 @@ impl NativeHost {
             if phase == "external_mcp" {
                 observation = ProcessObservation::Unknown;
             }
+            // A scope the user manager refused while the package upgrade holds the unit
+            // (or whose stderr names that refusal) is maintenance: nothing ran, nothing is
+            // recorded as a failure, and the start waits for the hold to be lifted or for
+            // the service stop instead of spending a retry, recovery or fallback attempt.
+            if !bound && observation == ProcessObservation::ConfirmedExited && broker_settled {
+                let refused = diagnostics
+                    .as_ref()
+                    .is_some_and(|d| crate::service_hold::refused_scope(&d.snapshot().stderr_tail));
+                let held = crate::service_hold::held();
+                let within = refused
+                    && masked_since
+                        .get_or_insert_with(tokio::time::Instant::now)
+                        .elapsed()
+                        < MASKED_SCOPE_RETRY_WINDOW;
+                if held || within {
+                    if !held {
+                        masked_retry_at = Some(tokio::time::Instant::now() + masked_backoff);
+                        masked_backoff = (masked_backoff * 2).min(Duration::from_secs(16));
+                    }
+                    attempt -= 1;
+                    continue;
+                }
+            }
+            // This attempt was not refused by the hold: its maintenance wait is over.
+            hold_notice = None;
             // One bounded retry: a transport that closed while configuring an unbound
             // session whose process (and relays) confirmably exited. A fresh process,
             // broker and relays start under the same channel; both attempts are recorded.
@@ -10200,6 +10258,92 @@ mod supersede_tests {
 
 /// How long a launch refused for a missing or unusable engine file keeps retrying.
 const LAUNCH_RETRY_WINDOW: Duration = Duration::from_secs(60);
+
+/// How long a start whose scope the user manager refused as masked keeps retrying when
+/// the hold itself is not observable here (only the engine's stderr names the mask). An
+/// observed hold (`service_hold::held`) is waited out without this bound.
+const MASKED_SCOPE_RETRY_WINDOW: Duration = Duration::from_secs(10 * 60);
+
+/// One maintenance wait of a start under the package upgrade hold
+/// (`NATIVE_RESOURCE_WAITING` with reason `service_upgrade_hold`). It spans the refused
+/// attempts of that start and ends (`NATIVE_RESOURCE_WAIT_ENDED`) when dropped: once an
+/// attempt is no longer refused, or the start ends.
+struct HoldNotice {
+    executor: Arc<StoreExecutor>,
+    task: String,
+    id: String,
+}
+impl Drop for HoldNotice {
+    fn drop(&mut self) {
+        // Queued on the owned writer, also when the start is dropped mid-wait.
+        let (task, id) = (self.task.clone(), self.id.clone());
+        let _ = self.executor.write(move |db| {
+            lifecycle::event_tx(
+                db,
+                &task,
+                "NATIVE_RESOURCE_WAIT_ENDED",
+                json!({"wait_id":id}),
+            )?;
+            Ok(())
+        });
+    }
+}
+
+/// Waits while the package upgrade holds this service's unit (`service_hold::held`), and
+/// until `retry_at` after a scope refused as masked. This is maintenance, not a failed
+/// start: it opens one `notice` for the start and consumes no start attempt, retry,
+/// recovery or engine fallback. A stop of the service, the batch or the worker ends it
+/// (the next service recovers the work); the start deadline does not, and the caller
+/// moves the deadline by the time waited, which this returns.
+async fn wait_out_service_hold(
+    executor: &Arc<StoreExecutor>,
+    task: &str,
+    assignment: Option<&str>,
+    epoch: i64,
+    interrupts: [Option<&LaunchInterrupts>; 2],
+    retry_at: Option<tokio::time::Instant>,
+    notice: &mut Option<HoldNotice>,
+) -> CoreResult<Duration> {
+    let began = tokio::time::Instant::now();
+    loop {
+        let now = tokio::time::Instant::now();
+        let held = crate::service_hold::held();
+        if !held && retry_at.is_none_or(|at| now >= at) {
+            break;
+        }
+        if let Some(stop) = interrupts.iter().flatten().find_map(|i| i.stopped()) {
+            return Err(stop);
+        }
+        if notice.is_none() {
+            let id = crate::native_effects::identity()?;
+            let (t, a, wait_id) = (task.to_owned(), assignment.map(str::to_owned), id.clone());
+            receive(executor.write(move |db| {
+                let (_, revision) = lifecycle::domain::task_tx(db, &t)?;
+                lifecycle::event_tx(
+                    db,
+                    &t,
+                    "NATIVE_RESOURCE_WAITING",
+                    json!({"wait_id":wait_id,"assignment_ref":a,"owner_epoch":epoch,
+                        "revision":revision,"reason":crate::service_hold::REASON,
+                        "observed":if held {"unit_masked"} else {"scope_refused_masked"}}),
+                )?;
+                Ok(())
+            })?)
+            .await?;
+            *notice = Some(HoldNotice {
+                executor: executor.clone(),
+                task: task.to_owned(),
+                id,
+            });
+        }
+        let pause = match retry_at {
+            Some(at) if !held && at > now => (at - now).min(Duration::from_secs(1)),
+            _ => Duration::from_secs(1),
+        };
+        tokio::time::sleep(pause).await;
+    }
+    Ok(began.elapsed())
+}
 
 /// A launch refusal caused by an engine executable or the Codex launcher being absent or
 /// unusable, which a finished package upgrade repairs without any change here.

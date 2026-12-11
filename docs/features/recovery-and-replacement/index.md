@@ -441,6 +441,37 @@ close reason and its stderr size, and names a private, redacted stderr tail file
 (see `SECURITY.md`). A channel with a retried attempt is never settled as
 "never launched" by restart recovery, because an engine process ran.
 
+### Starts during a package upgrade hold
+
+A Debian upgrade holds the service's user unit with a runtime mask before it stops
+the service (see [upgrade quiescing](../../project/packaging.md#upgrade-quiescing)).
+Engines run in transient scopes bound to that unit, so while the hold stands the
+user manager refuses every new scope ("Failed to start transient scope unit: Unit
+… is masked."). The outgoing service treats the hold as maintenance, not as a
+failed start:
+
+- Before each start attempt, and before it is admitted to an engine start slot, the
+  service checks whether its own unit is masked (a `/dev/null` link for the unit in
+  `$XDG_RUNTIME_DIR/systemd/user`, which `mask --runtime` creates, or in the owner's
+  or administrator's user unit directory). While it is, coordinator, worker, recovery
+  and handoff starts wait. The wait is recorded once per start as
+  `NATIVE_RESOURCE_WAITING` with reason `service_upgrade_hold` and closed with
+  `NATIVE_RESOURCE_WAIT_ENDED`. The task shows "Waiting for the Cortex update to
+  finish".
+- A start that failed before binding, whose engine process, broker and relays are
+  confirmed to have exited, is retried without a record while the hold is observed,
+  or when the engine's stderr names the masked-scope refusal (with backoff from 1 to
+  16 seconds, for up to 10 minutes when the hold itself is not observable). No
+  `NATIVE_SESSION_START_RETRIED` or `NATIVE_SESSION_START_FAILED` is recorded, so the
+  refusal consumes no start retry, recovery attempt, lost-worker retry or engine
+  fallback and triggers no escalation.
+- A start deadline (coordinator, handoff or technical-recovery start) is moved
+  forward by the time spent waiting.
+- The service stop that follows the hold ends the wait as an ordinary service stop
+  (`native_service_stopped`): the replacement service recovers the work on the same
+  route. If the hold is lifted without a stop (an aborted upgrade), the waiting start
+  continues at once.
+
 An MCP relay (the shipped service binary, `cortex-mcp-relay` and the test peers'
 relay mode) ends the process as soon as its broker connection ends. It never
 waits for its stdin read to return: an engine that is waiting for a tool reply
