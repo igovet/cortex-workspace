@@ -679,8 +679,6 @@ html[data-shell="phone"] .ws-plan-pop-step { min-height: 44px; }
    the button keeps the complete label and opens the worker's activity. */
 .task-conversation .dock .ws-team-lead > .st { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .task-conversation .dock .ws-team-now { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.task-conversation .ws-team-live { width: 7px; height: 7px; border-radius: 50%; flex: none; background: var(--run); }
-@media (prefers-reduced-motion: no-preference) { .task-conversation .ws-team-live { animation: ws-pulse .8s ease-in-out infinite alternate; } }
 .task-conversation .dock .ws-team-role,
 .task-conversation .dock .ws-team-lead > .st { font-weight: 550; }
 

@@ -116,7 +116,6 @@ input:not([type="checkbox"], [type="radio"]):focus-visible, textarea:focus-visib
 .i { display: inline-block; flex: none; width: 16px; height: 16px; background: linear-gradient(currentColor, currentColor) center / calc(100% - 1px) calc(100% - 1px) no-repeat; -webkit-mask: var(--m) center / contain no-repeat; mask: var(--m) center / contain no-repeat; }
 .i.s14 { width: 14px; height: 14px; }
 .i.s12 { width: 12px; height: 12px; }
-.spin { animation: ws-pulse 1.3s ease-in-out infinite alternate; }
 
 .grow { flex: 1 1 auto; min-width: 0; }
 .row { display: flex; align-items: center; gap: 8px; min-width: 0; }
@@ -695,8 +694,7 @@ body .task-body.live, body[data-tab="workers"] .task-body.live { grid-template-c
 .me.off .b { background: none; border: 1px solid var(--line-strong); color: var(--fg-2); }
 .me.bad .b { border: 1px solid color-mix(in srgb, var(--danger) 40%, transparent); background: var(--danger-tint); }
 .typing { display: flex; align-items: center; gap: 8px; margin: 4px 0 0 62px; font-size: var(--t-cap); color: var(--fg-3); }
-.typing .tick { width: 6px; height: 14px; background: var(--fg-2); animation: blink 1.1s steps(2, start) infinite; }
-@keyframes blink { to { visibility: hidden; } }
+.typing .tick { width: 6px; height: 14px; background: var(--fg-2); }
 .dock-w { position: relative; flex: none; z-index: 4; width: 100%; max-width: 942px; margin: 0 auto; padding: 0 29px 12px; }
 .new-pill { display: inline-flex; align-items: center; gap: 5px; width: max-content; height: 26px; margin: 0 auto 8px; padding: 0 10px; border-radius: 13px; background: var(--primary); color: var(--primary-fg); font-size: var(--t-cap); font-weight: 500; }
 body[data-filter="messages"] [data-k]:not([data-k~="messages"]),
@@ -859,8 +857,7 @@ body[data-filter="errors"] [data-k]:not([data-k~="errors"]) { display: none; }
 .title-prev dt { color: var(--fg-3); font-size: var(--t-cap); }
 .title-prev dd { margin: 0; min-width: 0; }
 .title-prev .tt { font-size: var(--t-ui); font-weight: 500; }
-.shimmer { display: inline-block; color: var(--fg-2); background: linear-gradient(90deg, var(--fg-3) 0%, var(--fg) 50%, var(--fg-3) 100%); background-size: 200% 100%; -webkit-background-clip: text; background-clip: text; -webkit-text-fill-color: transparent; animation: sh 1.6s linear infinite; }
-@keyframes sh { to { background-position: -200% 0; } }
+.shimmer { display: inline-block; color: var(--fg-2); }
 .two { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 8px; }
 .err { color: var(--danger); font-size: var(--t-cap); line-height: 16px; }
 

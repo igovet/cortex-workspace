@@ -22,9 +22,18 @@ export function isWebKitGtkShell(win: Window): boolean {
     && !/Android|Mobile|Chrom(?:e|ium)\//.test(ua);
 }
 
-/** Starts the nudge for `root` in the WebKitGTK shell; elsewhere it does nothing. Returns the disposer. */
+/**
+ * The desktop shell sets this when it turned WebKit's damage tracking off (`PropagateDamagingInformation`): WebKit then
+ * repaints the whole surface on every frame, and the nudge has nothing left to repair.
+ */
+export const fullRepaint = (win: Window) => (win as Window & { __CW_FULL_REPAINT__?: unknown }).__CW_FULL_REPAINT__ === true;
+
+/**
+ * Starts the nudge for `root` in the WebKitGTK shell, unless the shell already repaints the whole surface; elsewhere it does
+ * nothing. Returns the disposer.
+ */
 export function installRepaintNudge(root: Element, win: Window = window): () => void {
-  return isWebKitGtkShell(win) ? createRepaintNudge(root, win) : () => {};
+  return isWebKitGtkShell(win) && !fullRepaint(win) ? createRepaintNudge(root, win) : () => {};
 }
 
 export function createRepaintNudge(root: Element, win: Window): () => void {

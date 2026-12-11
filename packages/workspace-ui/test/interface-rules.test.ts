@@ -35,6 +35,22 @@ describe("interface rules", () => {
     expect(css).toMatch(/prefers-reduced-motion: reduce\)\s*\{\s*\.spin[^{]*\{[^}]*animation: none/);
   });
 
+  it("paces every endless indicator at 1.2 s or slower and keeps paint-heavy shimmers out", () => {
+    // In the desktop window every animation frame repaints the whole surface, so a pulse is never brisker than 1.2 s.
+    const sheets = ["workspace.css", "composer-status.css", "conversation.css", "mockup-styles.css", "external-wait.css"]
+      .map(name => readFileSync(join(SRC, name), "utf8").replace(/\/\*[\s\S]*?\*\//g, ""));
+    const ms = (value: string) => { const [, n, unit] = value.match(/(\d*\.?\d+)(ms|s)\b/)!; return parseFloat(n) * (unit === "s" ? 1000 : 1); };
+    const endless = sheets.flatMap(css => [...css.matchAll(/animation:\s*([^;}]+)/g)].flatMap(m => m[1].split(/,(?![^(]*\))/)))
+      .filter(part => /\binfinite\b/.test(part));
+    expect(endless.length).toBeGreaterThan(0);
+    for (const part of endless) expect(ms(part), part.trim()).toBeGreaterThanOrEqual(1200);
+    for (const css of sheets) for (const m of css.matchAll(/animation-duration:\s*([^;}]+)/g)) expect(ms(m[1]), m[0]).toBeGreaterThanOrEqual(1200);
+    // A dot the loader clock holds still has no animation of its own.
+    expect(sheets[0]).toMatch(/:is\(\.spin, \.mc-status-dot\)\[data-still\] \{[^}]*animation: none !important/);
+    // No gradient text shimmer: background-clip: text repaints the glyphs on every frame.
+    for (const css of sheets) expect(css).not.toMatch(/background-clip:\s*text/);
+  });
+
   it("keeps Workspace chrome in English except for controls that follow the device locale", () => {
     // The branch selector follows device locale. All other chrome is independent of task language.
     const copyPath = join(SRC, "copy.ts");
