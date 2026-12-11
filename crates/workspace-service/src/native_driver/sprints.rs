@@ -17,6 +17,7 @@ use std::{
 
 const PASS_EVERY: Duration = Duration::from_secs(2);
 mod finish_confirmation;
+mod queued_squash;
 mod planning;
 #[cfg(test)]
 pub(super) use planning::validate_tasks;
@@ -2523,6 +2524,8 @@ impl Service {
             .await?;
         // An owner's Finish that waits for the fresh result of its target update.
         self.finish_confirmations(project, &product).await;
+        // An owner's Finish queued behind files another task is still writing.
+        let squash_waiting = self.queued_squashes(project, &product).await;
         if product["sprints"].as_array().is_some_and(|sprints| {
             sprints
                 .iter()
@@ -2602,6 +2605,7 @@ impl Service {
                     || resumable_automatic_queue(s))
         }) || waiting_any
             || automatic_active
+            || squash_waiting
             || exits_pending;
         Ok(live)
     }

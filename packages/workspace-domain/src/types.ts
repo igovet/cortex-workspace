@@ -169,6 +169,8 @@ export type MergeState = MergeSeed & {
     origin?: "update";
     /** The owner's Finish confirmation: while armed, Cortex accepts the fresh result and merges by itself once its checks pass. */
     confirmation?: { ref: string; state: "armed" | "released" | "used"; cycle?: number; reason?: string; targetBranch?: string; deleteWorktree?: boolean } | null } | null;
+  /** The owner's confirmed squash waiting for files another task still writes: Cortex runs it by itself once they are released. */
+  queuedSquash?: { ref: string; state: "waiting" | "used" | "released"; holder: string; holderTitle: string; files: number; targetBranch: string; text: string; reason?: string } | null;
   source: string; into: string; startedAt: number | null; handedAt: number | null; finishedAt: number | null;
   guidance: string | null; step: number; failure: string | null; finished: boolean;
   before: { status: TaskStatus; acceptance: Acceptance | null; result: Result | null; digest: string | null }; mock?: true;

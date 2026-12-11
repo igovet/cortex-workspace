@@ -1736,6 +1736,24 @@ available again when the new result is ready; the target is changed only by the
 squash. A handoff that comes back unresolved, or a request that could not be
 confirmed, keeps the usual merge controls.
 
+### Finish into a checkout another task is writing
+
+When the target branch is checked out in a folder that another task is still
+using, a confirmed squash is no longer refused. The runtime lists the files the
+squash changes (including the accepted result Finish commits first) and compares
+them with the files that task may still write: its write leases and holdings, an
+owner file lease, and every uncommitted file in that checkout. If none overlaps,
+the squash runs at once beside the task: only the squash's own files are committed
+(`git commit --only`), the task's staged and unstaged files stay exactly as they
+are, and Git itself still refuses to overwrite any file the task changed. If some
+overlap, the owner's confirmation (method, target, message, delete-folder choice)
+is recorded on the merge as `merge.queuedSquash`, the dialog and the task status say
+**Cortex will merge into <target> as soon as «<task>» finishes writing N files**,
+and the same squash runs by itself on the first pass after those files are released
+(every runtime task event of the project wakes that pass). A queued squash that can
+no longer run is released with its reason; `WORKSPACE_FINISH_CONFIRMATION` records
+queueing and release.
+
 The owner's **Update from <target>** takes the same route when it stops at
 conflicts: the service marks the merge `merge.finishUpdate` with `origin: update`
 (no confirmation is armed), and the runtime hands it to the task's coordinator with

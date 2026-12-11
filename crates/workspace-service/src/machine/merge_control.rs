@@ -5,6 +5,7 @@ pub(crate) use super::integration::finish_update::{
     armed as finish_confirmation, next_request as finish_update_request,
     release as release_finish_confirmation,
 };
+pub(crate) use super::integration::beside::{release as release_queued_squash, waiting as queued_squash};
 use super::{git, integration, native::*, settings, task_merge};
 use cortex_core::workspace::control::Binding;
 use serde_json::{json, Value};

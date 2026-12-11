@@ -229,6 +229,20 @@ it("says Cortex merges by itself once checks pass when the confirmation stays ar
   expect(button("Confirm merge into main")).toBeUndefined();
 });
 
+it("says a confirmed merge waits for another task's files instead of showing a refusal", async () => {
+  const h = mount(true, "", [], undefined, false, { available: true, default: true, afterCommit: true });
+  h.open({ kind: "merge", taskId: "t", how: "squash" });
+  button("Confirm merge into main").click();
+  h.script.receipt(true, undefined, "queued_for_release", "Cortex will merge into main as soon as «Backfill» finishes writing 2 files");
+  await settle();
+  expect(active()).not.toBeNull();
+  expect(active()!.querySelector("[data-finish-queued]")?.textContent).toContain("as soon as «Backfill» finishes writing 2 files");
+  expect(active()!.textContent).not.toContain("still using this checkout");
+  expect(button("Confirm merge into main")).toBeUndefined();
+  button("Close").click();
+  expect(active()).toBeNull();
+});
+
 it.each([
   { status: "working" as const, text: "Updating from main…", open: false },
   { status: "needs_you" as const, text: "Waiting for your answer in the conversation", open: true },

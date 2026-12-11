@@ -42,6 +42,8 @@ pub(super) struct Plan<'a> {
     /// An owner squash of the task's own worktree whose target moved on: the target is
     /// brought into the task branch first (`finish_update`), never squashed unverified.
     pub update_first: bool,
+    /// The target checkout is still used by another task: the squash runs beside it.
+    pub beside: Option<super::beside::Beside>,
 }
 
 fn helper(name: &str) -> bool {
@@ -1019,7 +1021,7 @@ async fn squash(
             .await?;
         if branch.trim() != plan.target
             || source_common.trim() != target_common.trim()
-            || !git.clean(&tree).await?
+            || (plan.beside.is_none() && !git.clean(&tree).await?)
         {
             return Err(refuse(
                 "unsafe_target",
@@ -1028,7 +1030,13 @@ async fn squash(
         }
     }
     let snapshot = IndexSnapshot::capture(&tree, git).await?;
-    let result = integration_squash::squash(&tree, plan.source, plan.message, snapshot, git).await;
+    let result = match &plan.beside {
+        Some(beside) => {
+            integration_squash::squash_beside(&tree, plan.source, plan.message, snapshot, beside, git)
+                .await
+        }
+        None => integration_squash::squash(&tree, plan.source, plan.message, snapshot, git).await,
+    };
     // A clean temporary checkout is removed without force; a dirty or uncertain one stays.
     if let Err(e) = result {
         if e.code == "integration_failed" || e.code == "integration_conflict" {
@@ -1042,6 +1050,11 @@ async fn squash(
         plan,
         source_head,
     );
+    // A squash the owner's confirmation queued behind another task's files is used up.
+    let queued = &mut product["tasks"][plan.task]["merge"]["queuedSquash"];
+    if queued["state"] == "waiting" {
+        queued["state"] = json!("used");
+    }
     // A squash run under the owner's Finish confirmation uses it up.
     let confirmation = &mut product["tasks"][plan.task]["merge"]["finishUpdate"]["confirmation"];
     if plan.params["finishConfirmation"].is_string()

@@ -2,6 +2,7 @@
 //! commit. Admission refuses before any effect; the durable intent precedes Git and
 //! nothing is ever delegated to another runtime.
 pub(super) mod conflicts;
+pub(super) mod beside;
 mod effects;
 pub(super) mod finish_update;
 mod sprint;
@@ -1006,17 +1007,41 @@ async fn integrate(
         .find(|t| t["branch"] == target)
         .and_then(|t| t["path"].as_str())
         .map(std::path::PathBuf::from);
+    let mut beside_writer: Option<beside::Beside> = None;
     if let Some(tree) = target_tree.as_deref().filter(|t| !same(t, &path)) {
         if binding.is_some() && method == "squash" {
-            context::require_idle_checkout(root, project, tree)?;
             if !git.operation(tree).await?.is_null() {
                 return Err(refuse(
                     "operation_in_progress",
                     "Finish or abort the target checkout's Git operation first.",
                 ));
             }
+            // Another task is writing this checkout: the squash runs beside it when none
+            // of its files is one the task holds, and otherwise waits for their release.
+            if let Some(holder) = context::checkout_writer(root, project, tree)? {
+                let admitted = beside::admit(
+                    &beside::Target {
+                        root,
+                        state,
+                        project,
+                        task,
+                        tree,
+                        path: &path,
+                        target,
+                        source: &source,
+                        params,
+                    },
+                    &holder,
+                    git,
+                )
+                .await?;
+                match admitted {
+                    beside::Admission::Queued(reply) => return Ok(reply),
+                    beside::Admission::Beside(found) => beside_writer = Some(found),
+                }
+            }
         }
-        if !git.clean(tree).await? {
+        if beside_writer.is_none() && !git.clean(tree).await? {
             return Err(refuse(
                 "dirty_target",
                 "The target checkout has uncommitted work. Commit or move it yourself first.",
@@ -1113,6 +1138,7 @@ async fn integrate(
         owned_worktree: binding.is_some(),
         commit_accepted,
         update_first,
+        beside: beside_writer,
     };
     let outcome = effects::apply(&plan, &mut product, git).await;
     // An overlay failure after Git is ambiguous, not safe to rerun.

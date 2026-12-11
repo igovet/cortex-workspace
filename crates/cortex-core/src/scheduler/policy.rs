@@ -261,6 +261,22 @@ pub(crate) fn file_write_holder(
         .map(|h| h.task)
         .min())
 }
+/// The task that may still write each of these files of `root` now (an overlapping
+/// integration, review or verification reservation, or a writer's held scope), named by
+/// its task. Files nobody holds are absent.
+pub fn checkout_file_holders(
+    db: &Connection,
+    root: &Path,
+    files: &[String],
+) -> CoreResult<std::collections::BTreeMap<String, String>> {
+    let mut held = std::collections::BTreeMap::new();
+    for file in files {
+        if let Some(holder) = file_write_holder(db, root, file)? {
+            held.insert(file.clone(), holder);
+        }
+    }
+    Ok(held)
+}
 pub(crate) fn absolute(root: &str, paths: &[String]) -> Vec<String> {
     paths
         .iter()

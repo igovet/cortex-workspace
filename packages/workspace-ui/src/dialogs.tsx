@@ -10,7 +10,7 @@ import { createRequestFeedback, REQUESTING, RequestStatus } from "./request-feed
 import { I, MenuItem, Modal, Pop, useWantOverview } from "./kit";
 import { ActionBar, Row, Whole } from "./layout";
 import { behindTarget, checksLine, conflictFacts, fileName, mergeControls, finishBlocked, noCommitReason, needsOverride, repoOf, targetOptions, taskCheckout, worktreeWork } from "./review-model";
-import { automaticFinishTarget, automaticFinishOffer, clock, finishUpdateState, ownerHold, sameBranch } from "./selectors";
+import { automaticFinishTarget, automaticFinishOffer, clock, finishUpdateState, ownerHold, queuedSquash, sameBranch } from "./selectors";
 import { same as sameData } from "./stable";
 import { acceptBlocked } from "./review-model";
 import { CHECK_ICON } from "./worker";
@@ -201,8 +201,10 @@ function Merge(props: { d: Of<"merge">; onClose: () => void }) {
   const updatesFirst = () => !same() && how() === "squash" && isBound() && !!behind();
   // Cortex is updating the task after a Finish: nothing to confirm until the new result is ready.
   const [started, setStarted] = createSignal<string>();
+  const [queuedNote, setQueuedNote] = createSignal<string>();
+  const queued = () => queuedSquash(t())?.text ?? queuedNote();
   const updating = () => finishUpdateState(t()) ?? (started() ? { kind: "updating" as const, target: target(), merges: started()!.includes("by itself"),
-    text: started()!.includes("by itself") ? `Updating from ${target()}… Cortex will merge when checks pass` : `Updating from ${target()}…` } : null);
+    text: started()!.includes("by itself") ? `Updating from ${target()}… then merging automatically when checks pass` : `Updating from ${target()}…` } : null);
   // Its own confirmation: the update changes the reviewed tree and withdraws an acceptance, so it is never one press here.
   const update = () => ws.open({ kind: "update", taskId: t().id });
   // A result without acceptance is accepted for exactly this version on confirmation, then merged;
@@ -262,6 +264,7 @@ function Merge(props: { d: Of<"merge">; onClose: () => void }) {
         setRefusal({ outcome: done.outcome, message: done.message, digest: result.digest, version: result.version, target: destination });
         if (ws.store.receipt()?.requestId === done.requestId) ws.store.clearReceipt();
       }
+      if (done.ok && done.outcome === "queued_for_release") { setQueuedNote(done.message || "Cortex will merge as soon as the other task releases its files"); return; }
       if (done.ok && done.outcome === "updating_from_target") { setStarted(done.message || "Updating"); return; }
       if (done.ok) props.onClose();
     })().finally(() => { working = false; }), control);
@@ -318,7 +321,7 @@ function Merge(props: { d: Of<"merge">; onClose: () => void }) {
           <div class="chk"><I n={behind() ? "alert" : "check-circle"} s={14} class={behind() ? "st-warn" : "st-ok"} /><span>{behind() ? <>Behind <span class="mono">{target()}</span> by {behind()} commit{behind() === 1 ? "" : "s"}</> : <>Up to date with <span class="mono">{target()}</span></>}</span>
             {/* Only where the machine offers it, for a task with a worktree of its own; a control that always fails is not shown. */}
             <Show when={behind() && isWorktree() && ws.can(capabilityOf("update_from_target"))}><span class="src"><button class="btn btn-line btn-sm ws-pre-btn" onClick={update}>Update from {target()}…</button></span></Show></div>
-          <Show when={updatesFirst()}><p class="cap muted" data-finish-update>Confirm brings <span class="mono">{target()}</span> into the task branch first. Cortex then runs fresh review and verification, resolving any conflict through the task's coordinator; <span class="mono">{target()}</span> is not changed until the new result is merged.</p></Show>
+          <Show when={updatesFirst()}><p class="cap muted" data-finish-update>Confirm brings <span class="mono">{target()}</span> into the task branch first. Fresh review and verification then run, and any conflict is resolved automatically through the task's coordinator; <span class="mono">{target()}</span> is not changed until the new result is merged.</p></Show>
         </Show>
         <Show when={files() !== null} fallback={<div class="chk"><I n="help" s={14} class="faint" /><span>{ws.t("noCheckoutState")}</span></div>}>
           <div class="chk"><I n={files() ? "alert" : "check-circle"} s={14} class={files() ? "st-warn" : "st-ok"} /><span>{isWorktree() ? "Worktree" : "Project folder"} {files() ? `has ${files()} uncommitted file${files() === 1 ? "" : "s"}` : "is clean"}</span><span class="src">{checkoutNote()}</span></div>
@@ -344,10 +347,13 @@ function Merge(props: { d: Of<"merge">; onClose: () => void }) {
       </Show>
       </Show>
     </div>
+    <Show when={!updating() && queued()}>{text => <div class="dlg-b ws-stale" role="status" aria-label="Waiting to merge" data-finish-queued>
+      <span>{text()}. Your confirmation is recorded; nothing else is needed from you.</span>
+    </div>}</Show>
     <Show when={updating()}>{u => <div class="dlg-b ws-stale" role="status" aria-label="Updating the task" data-finish-updating>
       <span>{u().kind === "question"
-        ? <>Cortex is updating this task from <span class="mono">{u().target}</span>. {u().text}: the task's coordinator needs a decision about the conflicting changes. {u().merges ? "Cortex merges by itself once the checks pass after your answer." : "Finish will be available when the new result is ready."}</>
-        : <>{u().text}{u().text.endsWith("…") ? "" : "."} Cortex brought <span class="mono">{u().target}</span> into the task branch and is checking the updated result again. {u().merges ? "Nothing else is needed from you." : "Finish will be available when the new result is ready."}</>}</span>
+        ? <>Updating this task from <span class="mono">{u().target}</span>. {u().text}: the task's coordinator needs a decision about the conflicting changes. {u().merges ? "It merges automatically once the checks pass after your answer." : "Finish will be available when the new result is ready."}</>
+        : <>{u().text}{u().text.endsWith("…") ? "" : "."} <span class="mono">{u().target}</span> was brought into the task branch and the updated result is being checked again. {u().merges ? "Nothing else is needed from you." : "Finish will be available when the new result is ready."}</>}</span>
       <Show when={u().kind === "question"}><button class="btn btn-line btn-sm" onClick={() => { props.onClose(); ws.go({ name: "task", machine: view().machine.id, task: t().id }); }}>Open the conversation</button></Show>
     </div>}</Show>
     <Show when={!updating() && (currentRefusal() || needsReview())}><div class="dlg-b ws-stale" role="group" aria-label="Review required">
@@ -356,9 +362,11 @@ function Merge(props: { d: Of<"merge">; onClose: () => void }) {
       <button class="btn btn-line btn-sm" onClick={seeChecks}>Review changes and checks</button>
     </div></Show>
     <RequestStatus text={ws.store.pendingTask("accept_result", props.d.taskId) ? REQUESTING.accept_result : undefined} />
+    <Show when={!updating() && queued()}><ActionBar place="dialog" hint="The merge runs by itself as soon as those files are released.">
+      <button class="btn btn-primary btn-lg" data-autofocus onClick={() => props.onClose()}>Close</button></ActionBar></Show>
     <Show when={updating()}><ActionBar place="dialog" hint="Nothing reaches the target until the new result is merged.">
       <button class="btn btn-primary btn-lg" data-autofocus onClick={() => props.onClose()}>Close</button></ActionBar></Show>
-    <Show when={!updating()}><ActionBar place="dialog" hint={same() ? "Nothing is committed until you confirm." : pending() ? "Nothing is accepted or merged until you confirm." : "Nothing happens until you confirm."}>
+    <Show when={!updating() && !queued()}><ActionBar place="dialog" hint={same() ? "Nothing is committed until you confirm." : pending() ? "Nothing is accepted or merged until you confirm." : "Nothing happens until you confirm."}>
       <button class="btn btn-line btn-lg" data-autofocus onClick={() => props.onClose()}>Cancel</button>
       <button class="btn btn-primary btn-lg" aria-label={label()} aria-disabled={blocked() ? "true" : undefined} data-why={blocked() ?? undefined} onClick={e => { if (!blocked()) confirm(e); }}>
         <Show when={same() || how() === "squash"} fallback={label()}>{same() ? "Confirm commit to " : pending() ? `Accept v${t().result?.version} and merge into ` : "Confirm merge into "}<span class="l-branch">{target()}</span></Show></button></ActionBar></Show>

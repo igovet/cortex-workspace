@@ -1244,6 +1244,7 @@ async fn pull_request_fixture(scenario: &str) {
         owned_worktree: true,
         commit_accepted: false,
         update_first: false,
+        beside: None,
     };
     assert_eq!(
         effects::apply(&plan, &mut unresolved, &mut g)
@@ -2312,6 +2313,7 @@ async fn finish_accepted_worktree(at_acceptance: bool) {
         owned_worktree: true,
         commit_accepted: !at_acceptance,
         update_first: false,
+        beside: None,
     };
     assert_eq!(
         effects::apply(&plan, &mut product, &mut Git::new())
@@ -2394,6 +2396,7 @@ async fn finish_with_moved_target(conflicting: bool) {
         owned_worktree: true,
         commit_accepted: true,
         update_first: true,
+        beside: None,
     };
     let reply = effects::apply(&plan, &mut product, &mut Git::new())
         .await
@@ -2589,6 +2592,7 @@ async fn a_finish_confirmation_follows_a_moving_target_twice_then_is_released() 
             owned_worktree: true,
             commit_accepted: cycle == 1,
             update_first: true,
+            beside: None,
         };
         let reply = effects::apply(&plan, &mut product, &mut Git::new())
             .await
@@ -2664,6 +2668,7 @@ async fn only_the_target_merge_and_its_conflict_resolution_are_accepted_for_the_
             owned_worktree: true,
             commit_accepted: true,
             update_first: true,
+            beside: None,
         };
         effects::apply(&plan, &mut product, &mut Git::new())
             .await
@@ -2735,4 +2740,185 @@ fn a_finish_confirmation_is_released_only_by_its_own_reference() {
     assert_eq!(confirmation["reason"], "integration_conflict");
     assert!(finish_update::armed(&env.overlay()).is_none());
     assert!(!finish_update::release(&env.root, &env.state, "p1", "t1", "fc-1", "again").unwrap());
+}
+
+/// A squash while another task is still writing the target checkout.
+fn beside_plan<'a>(
+    env: &'a Env,
+    wt: &'a Path,
+    params: &'a Value,
+    verified: &'a Value,
+    beside: Option<beside::Beside>,
+) -> effects::Plan<'a> {
+    effects::Plan {
+        root: &env.root,
+        project: "p1",
+        state: &env.state,
+        task: "t1",
+        path: wt,
+        source: "task",
+        target: "main",
+        method: "squash",
+        message: "Owner squash",
+        params,
+        verified,
+        pending_paths: vec![],
+        target_tree: Some(env.root.clone()),
+        automatic: false,
+        already_landed: false,
+        verified_no_effect: false,
+        external_commit: None,
+        external_checkout_id: None,
+        owned_worktree: true,
+        commit_accepted: true,
+        update_first: false,
+        beside,
+    }
+}
+async fn admit_beside(env: &Env, wt: &Path, params: &Value) -> beside::Admission {
+    beside::admit(
+        &beside::Target {
+            root: &env.root,
+            state: &env.state,
+            project: "p1",
+            task: "t1",
+            tree: &env.root,
+            path: wt,
+            target: "main",
+            source: "task",
+            params,
+        },
+        "t2",
+        &mut Git::new(),
+    )
+    .await
+    .unwrap()
+}
+fn beside_product(env: &Env, record: Value) -> Value {
+    let product = json!({"tasks":{"t1":record,"t2":{"title":"Backfill"}},"sprints":[],
+        "drafts":{},"messages":[],"comments":{}});
+    settings::write_json(&product_path(&env.state, "p1").unwrap(), &product).unwrap();
+    product
+}
+
+#[tokio::test]
+async fn a_squash_that_shares_no_file_with_the_active_task_runs_beside_its_uncommitted_work() {
+    let env = Env::new("beside-free");
+    let (wt, record) = accepted_worktree(&env);
+    let mut product = beside_product(&env, record);
+    // The other task's work in the target checkout: an untracked and a staged new file.
+    fs::write(env.root.join("other.txt"), "writer untracked\n").unwrap();
+    fs::write(env.root.join("staged.txt"), "writer staged\n").unwrap();
+    git(&env.root, &["add", "staged.txt"]);
+    let params = json!({"confirmed":true,"taskId":"t1","digest":"d","method":"squash",
+        "message":"Owner squash","deleteWorktree":false});
+    let verified = json!({"resultId":"r1","version":2});
+    let found = match admit_beside(&env, &wt, &params).await {
+        beside::Admission::Beside(found) => found,
+        beside::Admission::Queued(reply) => panic!("queued: {reply}"),
+    };
+    assert!(found.files.contains(&"a.txt".to_owned()));
+    let before = git(&env.root, &["rev-parse", "main"]);
+    let plan = beside_plan(&env, &wt, &params, &verified, Some(found));
+    assert_eq!(
+        effects::apply(&plan, &mut product, &mut Git::new())
+            .await
+            .unwrap(),
+        json!({"done":true})
+    );
+    assert_eq!(git(&env.root, &["rev-parse", "main~1"]), before);
+    assert_eq!(git(&env.root, &["show", "main:a.txt"]), "accepted change");
+    // Only the squash's files are in the commit; the writer's files are exactly as left.
+    let committed = git(&env.root, &["show", "--name-only", "--format=", "main"]);
+    assert!(!committed.contains("other.txt") && !committed.contains("staged.txt"), "{committed}");
+    assert_eq!(
+        fs::read_to_string(env.root.join("other.txt")).unwrap(),
+        "writer untracked\n"
+    );
+    assert_eq!(
+        fs::read_to_string(env.root.join("staged.txt")).unwrap(),
+        "writer staged\n"
+    );
+    assert_eq!(
+        git(&env.root, &["status", "--porcelain"]),
+        "A  staged.txt\n?? other.txt"
+    );
+}
+
+#[tokio::test]
+async fn a_squash_over_files_the_active_task_writes_waits_and_then_runs_after_their_release() {
+    let env = Env::new("beside-queued");
+    let (wt, record) = accepted_worktree(&env);
+    let mut product = beside_product(&env, record);
+    // The other task has uncommitted changes to a file the squash also changes.
+    fs::write(env.root.join("a.txt"), "writer change\n").unwrap();
+    let params = json!({"confirmed":true,"taskId":"t1","digest":"d","method":"squash",
+        "message":"Owner squash","deleteWorktree":true});
+    let verified = json!({"resultId":"r1","version":2});
+    let before = git(&env.root, &["rev-parse", "main"]);
+    let reply = match admit_beside(&env, &wt, &params).await {
+        beside::Admission::Queued(reply) => reply,
+        beside::Admission::Beside(_) => panic!("must wait"),
+    };
+    assert_eq!(reply["queued"], true);
+    assert_eq!(reply["files"], 1);
+    assert_eq!(
+        reply["reason"],
+        "Cortex will merge into main as soon as «Backfill» finishes writing 1 file"
+    );
+    // Recorded with the owner's choices; nothing reached the target or the writer's file.
+    let saved = env.overlay();
+    let queued = beside::waiting(&saved).expect("a waiting squash");
+    assert_eq!(queued["holder"], "t2");
+    assert_eq!(queued["targetBranch"], "main");
+    assert_eq!(queued["message"], "Owner squash");
+    assert_eq!(queued["deleteWorktree"], true);
+    assert_eq!(git(&env.root, &["rev-parse", "main"]), before);
+    assert_eq!(
+        fs::read_to_string(env.root.join("a.txt")).unwrap(),
+        "writer change\n"
+    );
+    // Asked again while still held, it stays one queued squash.
+    let reference = queued["ref"].clone();
+    admit_beside(&env, &wt, &params).await;
+    assert_eq!(beside::waiting(&env.overlay()).unwrap()["ref"], reference);
+    // The files are released: the same squash now runs and uses the queue up.
+    git(&env.root, &["checkout", "-q", "--", "a.txt"]);
+    let found = match admit_beside(&env, &wt, &params).await {
+        beside::Admission::Beside(found) => found,
+        beside::Admission::Queued(reply) => panic!("still queued: {reply}"),
+    };
+    product = crate::machine::native::product(&env.state, "p1").unwrap();
+    let plan = beside_plan(&env, &wt, &params, &verified, Some(found));
+    effects::apply(&plan, &mut product, &mut Git::new())
+        .await
+        .unwrap();
+    assert_eq!(git(&env.root, &["show", "main:a.txt"]), "accepted change");
+    assert_eq!(env.overlay()["merge"]["queuedSquash"]["state"], "used");
+    assert!(beside::waiting(&env.overlay()).is_none());
+}
+
+#[tokio::test]
+async fn a_squash_beside_a_writer_never_overwrites_its_changed_file() {
+    let env = Env::new("beside-refuse");
+    let (wt, record) = accepted_worktree(&env);
+    let mut product = beside_product(&env, record);
+    fs::write(env.root.join("a.txt"), "writer change\n").unwrap();
+    let before = git(&env.root, &["rev-parse", "main"]);
+    let params = json!({"confirmed":true,"taskId":"t1","digest":"d","method":"squash",
+        "message":"Owner squash","deleteWorktree":false});
+    let verified = json!({"resultId":"r1","version":2});
+    // Even if the overlap were missed, Git refuses to overwrite the writer's file.
+    let missed = beside::Beside { files: vec![], dirty: String::new() };
+    let plan = beside_plan(&env, &wt, &params, &verified, Some(missed));
+    let error = effects::apply(&plan, &mut product, &mut Git::new())
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "integration_failed");
+    assert_eq!(git(&env.root, &["rev-parse", "main"]), before);
+    assert_eq!(
+        fs::read_to_string(env.root.join("a.txt")).unwrap(),
+        "writer change\n"
+    );
+    assert_eq!(git(&env.root, &["status", "--porcelain"]), "M a.txt");
 }

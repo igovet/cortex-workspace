@@ -387,7 +387,7 @@ export function finishHandoff(task: Task): { target: string; files: number; text
   if (!merge || !target || !mergeWithCoordinator(task)) return null;
   const files = Math.max(merge.files.length, merge.handoff?.manifest?.paths?.length ?? 0);
   const what = files > 0 ? `${files} conflict${files === 1 ? "" : "s"}` : "the conflicts";
-  return { target, files, text: `Cortex is resolving ${what} from updating with ${target}. Nothing is needed from you.` };
+  return { target, files, text: `Resolving ${what} from updating with ${target} automatically. Nothing is needed from you.` };
 }
 /** A conflict that is the owner's to act on: not one the task's coordinator resolves. */
 export const ownerConflict = (task: Task) => task.conflict !== "none" && !mergeWithCoordinator(task);
@@ -403,17 +403,26 @@ export function finishUpdateState(task: Task): { kind: "question" | "updating"; 
   // While the owner's Finish confirmation is armed, Cortex accepts the fresh result and merges by itself.
   const armed = merge.finishUpdate?.confirmation?.state === "armed";
   if (task.status === "needs_you") return { kind: "question", target, text: "Waiting for your answer in the conversation", merges: armed };
-  const text = armed ? `Updating from ${target}… Cortex will merge when checks pass` : `Updating from ${target}…`;
+  const text = armed ? `Updating from ${target}… then merging automatically when checks pass` : `Updating from ${target}…`;
   const resolving = finishHandoff(task) !== null;
   const checking = merge.finished && merge.freshChecks?.state === "requested" && task.status !== "ready_to_merge" &&
     (task.status !== "review" || (armed && task.reviewActions?.accept !== false && task.reviewActions?.acknowledgeOpenChecks !== true));
   return resolving || checking ? { kind: "updating", target, text, merges: armed } : null;
 }
 
+/** A confirmed squash that waits for files another task still writes; Cortex merges by itself once they are released. */
+export function queuedSquash(task: Task): { text: string; holder: string; files: number } | null {
+  const q = task.merge?.queuedSquash;
+  if (!q || q.state !== "waiting" || task.status === "done" || task.status === "closed_unverified") return null;
+  return { text: q.text || `Cortex will merge into ${q.targetBranch} as soon as «${q.holderTitle}» finishes writing ${q.files} file${q.files === 1 ? "" : "s"}`, holder: q.holder, files: q.files };
+}
+
 /** Observed phases of a working task that are not running work. */
 const QUIET_PHASES = new Set(["waiting", "recovery", "unknown"]);
 function statusFact(task: Task, filesWait: TaskView["filesWait"], ctx: { target: string; running: number; title: (id: string) => string; sprint: Sprint | null; ready: (id: string) => boolean; pending?: SprintOrderPending | null; held?: boolean }): Fact {
   if (task.status === "closed_unverified") return { text: "Closed by you · Not verified", tone: "st-idle", icon: "alert" };
+  const queued = queuedSquash(task);
+  if (queued) return { text: queued.text, tone: "st-run", icon: "hourglass" };
   const updating = finishUpdateState(task);
   if (updating) return updating.kind === "question" ? { text: updating.text, tone: "st-warn", icon: "question" } : { text: updating.text, tone: "st-run", icon: "loader", spin: true };
   const handoff = task.merge?.handoff?.state;

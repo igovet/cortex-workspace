@@ -460,6 +460,29 @@ fn writer(
     }
     Ok(None)
 }
+/// The task actively using this checkout, if any.
+pub(super) fn checkout_writer(root: &Path, project: &str, checkout: &Path) -> Result<Option<String>> {
+    let Some(store) = open(root, OpenMode::LiveReadOnly)? else {
+        return Ok(None);
+    };
+    store
+        .read(|db| writer(db, project, root, checkout, None, false))
+        .map_err(core)
+}
+/// The task that may still write each of these files of the checkout (its write leases
+/// and holdings, or an owner file lease), by file.
+pub(super) fn file_holders(
+    root: &Path,
+    checkout: &Path,
+    files: &[String],
+) -> Result<std::collections::BTreeMap<String, String>> {
+    let Some(store) = open(root, OpenMode::LiveReadOnly)? else {
+        return Ok(Default::default());
+    };
+    store
+        .read(|db| cortex_core::scheduler::policy::checkout_file_holders(db, checkout, files))
+        .map_err(core)
+}
 pub(super) fn require_idle_checkout(root: &Path, project: &str, checkout: &Path) -> Result<()> {
     let Some(store) = open(root, OpenMode::LiveReadOnly)? else {
         return Ok(());

@@ -3617,7 +3617,9 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
         }
         return ok();
       }
-      case "integrate": { const reply = await machine("product.integrate", task(command.taskId), { taskId: command.taskId, method: command.method, confirmed: command.confirmed, digest: command.digest, targetBranch: command.targetBranch, message: command.method === "pr" ? command.title ?? "" : command.message ?? "", body: command.message ?? "", draft: command.draft, deleteWorktree: command.deleteWorktree }) as { updating?: boolean; reason?: string } | null;
+      case "integrate": { const reply = await machine("product.integrate", task(command.taskId), { taskId: command.taskId, method: command.method, confirmed: command.confirmed, digest: command.digest, targetBranch: command.targetBranch, message: command.method === "pr" ? command.title ?? "" : command.message ?? "", body: command.message ?? "", draft: command.draft, deleteWorktree: command.deleteWorktree }) as { updating?: boolean; queued?: boolean; reason?: string } | null;
+        // The squash waits for files another task still writes: Cortex runs it as soon as they are released.
+        if (reply?.queued) return { ...ok(), outcome: "queued_for_release", message: reply.reason ?? "" };
         // The target moved on: the confirmation brought it into the task branch, and Cortex now updates the task.
         if (reply?.updating) return { ...ok(), outcome: "updating_from_target", message: reply.reason ?? "" };
         return withCleanup(ok(), reply, "Integration recorded."); }
@@ -4153,6 +4155,7 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
     settingsAssistant: createSettingsAssistantPort(
       params => (machineOn ? transport.request("machine.call", { op: "settings.assistant", params }) : Promise.resolve({ ok: false, code: "offline", message: "The machine service is unavailable." })) as Promise<{ ok?: boolean; result?: Record<string, unknown>; code?: string; message?: string }>,
       async () => { configRead = null; const facts = await machineFacts(); for (const notify of observers) notify({ kind: "machine", facts }); },
+      async () => { if (!machineOn) throw new Error("offline"); return (await machine<{ modelCleanupHistory?: unknown }>("config.read")).modelCleanupHistory; },
     ),
     resultQa: createResultQaPort((projectId, params) => transport.request("machine.call", { op: "product.task", projectId, params }) as Promise<{ ok?: boolean; result?: Record<string, unknown>; code?: string; message?: string }>, taskId => machineOn ? projectOfTask(taskId) : null),
     async takeDroppedFiles() {

@@ -142,6 +142,80 @@ pub(super) async fn squash(
         }
     }
 }
+/// The same squash into a checkout another task is still writing. Only the squash's own
+/// files are committed (`--only`), so the writer's staged and unstaged files stay exactly
+/// as they are; Git itself refuses, before touching anything, to overwrite a file the
+/// writer changed.
+pub(super) async fn squash_beside(
+    root: &Path,
+    source: &str,
+    message: &str,
+    snapshot: IndexSnapshot,
+    beside: &super::integration::beside::Beside,
+    git: &mut Git,
+) -> Result<()> {
+    match git.out(root, &["merge", "--squash", "--", source]).await {
+        Ok(_) => {}
+        Err(e) if e.code != "git_failed" => return Err(e),
+        Err(_) => return stopped_beside(root, snapshot, git).await,
+    }
+    let committed: Result<()> = async {
+        let only = |head: &'static [&'static str]| {
+            let mut a: Vec<&str> = vec!["--literal-pathspecs"];
+            a.extend_from_slice(head);
+            a.push("--");
+            a.extend(beside.files.iter().map(String::as_str));
+            a
+        };
+        if !git
+            .success(root, &only(&["diff", "--cached", "--quiet"]))
+            .await?
+        {
+            let mut a = only(&["commit", "--only", "-m"]);
+            a.insert(4, message);
+            git.out(root, &a).await?;
+        }
+        Ok(())
+    }
+    .await;
+    match committed {
+        Ok(()) => Ok(()),
+        Err(e) if e.code != "git_failed" => Err(e),
+        Err(_) => {
+            unchanged_head(root, &snapshot, git).await?;
+            snapshot.restore()?;
+            Err(refuse("integration_failed", "Git could not finish the target commit. Its previous staging selection was restored; the task commit is retained. Inspect the target checkout in Changes and fix its Git identity or commit hooks, then commit the retained changes there and refresh the task."))
+        }
+    }
+}
+/// `merge --squash` failed beside a writer: Git refused before touching files, or a real
+/// conflict left markers that `reset --merge` removes without touching the writer's
+/// unstaged files; the writer's staging selection is restored last.
+async fn stopped_beside(root: &Path, snapshot: IndexSnapshot, git: &mut Git) -> Result<()> {
+    unchanged_head(root, &snapshot, git).await?;
+    let unmerged = git
+        .out(root, &["ls-files", "--unmerged", "-z"])
+        .await
+        .map_err(|e| match e.code {
+            "git_timeout" => e,
+            _ => refuse("integration_unknown", "Integration stopped and the target checkout state could not be confirmed. Inspect the target checkout in Changes and refresh the task before continuing; do not repeat Merge blindly."),
+        })?;
+    if unmerged.is_empty() {
+        snapshot.restore()?;
+        return Err(refuse("integration_failed", "Git refused to combine the task changes with the target checkout, because another task changed a file this merge also changes. Nothing was committed and that task's files are untouched. Cortex retries when the files are released."));
+    }
+    let reset = git.success(root, &["reset", "--merge"]).await?;
+    let left = git
+        .out(root, &["ls-files", "--unmerged", "-z"])
+        .await
+        .unwrap_or_else(|_| "?".into());
+    if reset && left.is_empty() {
+        unchanged_head(root, &snapshot, git).await?;
+        snapshot.restore()?;
+        return Err(refuse("integration_conflict", "The task changes conflict with newer changes on the target branch, so nothing was committed. The squash was undone without touching the other task's files, and the task commit is retained. Update the task with the target branch's changes, resolve the conflict there, then merge again."));
+    }
+    Err(refuse("integration_conflict", "The task changes conflict with newer changes on the target branch, so nothing was committed, but Git could not fully undo the attempted merge: the target checkout may still contain conflict markers or staged task files. Inspect the target checkout in Changes and return those files to their last commit yourself, then refresh the task. The task commit is retained."))
+}
 pub(super) async fn unchanged_head(
     root: &Path,
     snapshot: &IndexSnapshot,
