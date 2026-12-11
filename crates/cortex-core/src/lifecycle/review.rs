@@ -251,6 +251,7 @@ mod typed_output_repair_tests {
 }
 
 pub mod private_handoff;
+pub mod rereview;
 
 pub fn escalate_for_observed_risk_tx(
     db: &Transaction<'_>,
@@ -2673,6 +2674,14 @@ pub fn advance_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
     // The review of a submitted sprint plan (see `sprint_planning`): findings return the
     // plan to its coordinator for a revision within the same bounded rules.
     let plan_review = super::sprint_planning::is_plan_review(&review);
+    // A re-review's late findings (about code an earlier review covered at the same
+    // bytes) do not block: they become follow-up notes for the coordinator, and a
+    // re-review with nothing else is an approval (`rereview::settle_tx`).
+    let mut result = result;
+    if !plan_review && result["verdict"] == "REQUEST_CHANGES" {
+        rereview::settle_tx(db, task, revision, &review, &mut result)?;
+    }
+    let result = result;
     let plan = super::plan::plan_in_force(db, task)?.unwrap_or(Value::Null);
     let deferred = super::plan::after_verification(&plan);
     let publication = blocked_publication(db, task, revision, &result)?;

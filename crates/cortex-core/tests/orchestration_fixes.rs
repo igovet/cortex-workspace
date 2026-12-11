@@ -1916,3 +1916,184 @@ fn sixty_four_steps_complete_review_rework_rereview_and_verification() {
     .unwrap();
     assert_eq!(state(&s), "RECONCILING");
 }
+
+/// A re-review after a repair cycle is scoped and converges (owner store
+/// 2026-12-11: 12 plan revisions, every repair cycle reviewed afresh in full, and
+/// each new reviewer found different problems in code earlier reviews had passed).
+/// The packet carries the prior findings by id and the repair delta with its
+/// digest, `REVIEW_STARTED` records both, a new finding about unchanged reviewed
+/// code is a non-blocking follow-up note unless it is a confirmed defect with
+/// evidence, and a re-review with only such notes proceeds like an approval.
+fn rereview_fixture() -> (Project, Store, EvidenceSnapshot, Value) {
+    let (p, s, mut e, _o) = executed();
+    e.artifacts.insert("review".into(), "e".repeat(64));
+    let (old, new, quiet, other, added) = (
+        "1".repeat(64),
+        "2".repeat(64),
+        "3".repeat(64),
+        "4".repeat(64),
+        "5".repeat(64),
+    );
+    use sha2::Digest;
+    let key = |p: &str| format!("file-read:{:x}", sha2::Sha256::digest(p.as_bytes()));
+    s.write(|db| {
+        // The earlier review cycle: completed, it requested changes to one file and
+        // read the others completely at the bytes they still have.
+        db.execute("INSERT INTO runtime_nodes(task_id,revision,node_id,role,objective,dependencies_json,scope_json,stage,status,assignment_ref,result_json)
+            VALUES ('t',0,'_review_0','worker-code-reviewer','review','[]','[]','review','completed','ar0',?)",
+            [json!({"verdict":"REQUEST_CHANGES","report_ref":"review0","findings":[
+                {"node":"n","files":["src/flagged.rs"],"fix":"Handle the error path","cross_cutting":false}]}).to_string()])?;
+        db.execute("INSERT INTO trusted_channels(channel_id,secret_hash,task_id,principal_thread_id,role,assignment_id,attempt_id,owner_epoch,issued_at)
+            VALUES ('cr0','fixture','t','thread0','worker','ar0','xr0',1,'now')", [])?;
+        for (path, sha) in [("src/flagged.rs", &old), ("src/quiet.rs", &quiet), ("src/other.rs", &other)] {
+            db.execute("INSERT INTO runtime_requests VALUES ('t',?,'cr0','native_file_read','fixture',?)",
+                (key(path), json!({"complete":true,"sha256":sha}).to_string()))?;
+        }
+        event_tx(db, "t", "REVIEW_PACKET", json!({"assignment_ref":"ar0","node":"_review_0","packet":{
+            "changed_files":{"files":[
+                {"path":"src/flagged.rs","current_sha256":old,"required":true},
+                {"path":"src/quiet.rs","current_sha256":quiet,"required":true},
+                {"path":"src/other.rs","current_sha256":other,"required":true}],"complete":true}}}))?;
+        bind(db, "_review_1", "ar", "xr", "cr")?;
+        db.execute("UPDATE trusted_channels SET assignment_id='ar' WHERE channel_id='cr'", [])?;
+        Ok(())
+    })
+    .unwrap();
+    let mut packet = json!({
+        "previous_review":{"assignment_ref":"ar0","findings":[
+            {"node":"n","files":["src/flagged.rs"],"fix":"Handle the error path"}]},
+        "changed_files":{"complete":true,"files":[
+            {"path":"src/flagged.rs","change":"modified","current_sha256":new,"required":true},
+            {"path":"src/quiet.rs","change":"modified","current_sha256":quiet,"required":true},
+            {"path":"src/other.rs","change":"modified","current_sha256":other,"required":true},
+            {"path":"src/added.rs","change":"added","current_sha256":added,"required":true}]},
+        "read_scope":["**"],"read_scope_covers_change":true,"outside_read_scope":[]});
+    s.read(|db| cortex_core::lifecycle::completion::mark_reviewed_before(db, "t", "ar", &mut packet))
+        .unwrap();
+    s.write(|db| {
+        event_tx(db, "t", "REVIEW_PACKET", json!({"assignment_ref":"ar","node":"_review_1","packet":packet}))?;
+        start_review_tx(db, "t", "ar", &e)?;
+        publish(db, "ar", "review")
+    })
+    .unwrap();
+    read_completely(&s, "src/flagged.rs", &new);
+    read_completely(&s, "src/added.rs", &added);
+    (p, s, e, packet)
+}
+fn latest_payload(s: &Store, kind: &str) -> Value {
+    s.read(|db| {
+        Ok(db.query_row(
+            "SELECT payload_json FROM runtime_events WHERE task_id='t' AND type=? ORDER BY id DESC LIMIT 1",
+            [kind],
+            |r| r.get::<_, String>(0),
+        )?)
+    })
+    .map(|raw| serde_json::from_str(&raw).unwrap())
+    .unwrap()
+}
+fn review_result(s: &Store) -> Value {
+    s.read(|db| {
+        Ok(db.query_row(
+            "SELECT result_json FROM runtime_nodes WHERE task_id='t' AND node_id='_review_1'",
+            [],
+            |r| r.get::<_, String>(0),
+        )?)
+    })
+    .map(|raw| serde_json::from_str(&raw).unwrap())
+    .unwrap()
+}
+
+#[test]
+fn a_rereview_is_scoped_to_prior_findings_and_the_repair_delta() {
+    let (_p, s, _e, packet) = rereview_fixture();
+    let rereview = &packet["rereview"];
+    assert_eq!(rereview["prior_findings"][0]["id"], "0:_review_0:1", "{rereview}");
+    assert_eq!(rereview["prior_reviews"][0]["assignment_ref"], "ar0");
+    let delta = rereview["delta"]["paths"].as_array().unwrap();
+    let reasons: Vec<(&str, &str)> = delta
+        .iter()
+        .map(|d| (d["path"].as_str().unwrap(), d["reason"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        reasons,
+        vec![("src/flagged.rs", "previous_finding"), ("src/added.rs", "not_reviewed_before")]
+    );
+    assert_eq!(delta[0]["previous_sha256"], "1".repeat(64));
+    assert_eq!(delta[0]["current_sha256"], "2".repeat(64));
+    assert_eq!(rereview["delta"]["reviewed_unchanged_files"], 2);
+    let files = &packet["changed_files"]["files"];
+    assert_eq!(files[0]["repair_delta"], true);
+    assert_eq!(files[1]["reviewed_before"], true);
+    assert!(files[1].get("repair_delta").is_none());
+    // The review's binding event records exactly what it covers.
+    let started = latest_payload(&s, "REVIEW_STARTED");
+    assert_eq!(started["rereview"]["prior_findings"], json!(["0:_review_0:1"]));
+    assert_eq!(started["rereview"]["delta_digest"], rereview["delta"]["digest"]);
+    assert_eq!(started["rereview"]["delta_paths"], 2);
+}
+
+#[test]
+fn a_rereview_finding_about_unchanged_reviewed_code_is_a_follow_up_note() {
+    let (_p, s, e, _packet) = rereview_fixture();
+    s.write(|db| {
+        record_result_tx(db, "t", "ar", &json!({"report_ref":"review","summary":"Needs work","checks":[],
+            "verdict":"REQUEST_CHANGES","findings":[
+                {"node":"n","files":["src/quiet.rs"],"fix":"Rename the helper","cross_cutting":false},
+                {"node":"n","files":["src/added.rs"],"fix":"Validate the new input","cross_cutting":false},
+                {"node":"n","files":["src/other.rs"],"fix":"The repaired caller now passes None here",
+                 "cross_cutting":false,"blocking_defect":{"kind":"correctness",
+                 "evidence":"src/flagged.rs:12 now calls parse(None); src/other.rs:40 unwraps it"}}]}), &e)?;
+        review::advance_tx(db, "t")
+    })
+    .unwrap();
+    let late = latest_payload(&s, "REVIEW_LATE_FINDINGS");
+    assert_eq!(late["disposition"], "repair_blocking_only", "{late}");
+    assert_eq!(late["late_findings"].as_array().unwrap().len(), 1);
+    assert_eq!(late["late_findings"][0]["files"], json!(["src/quiet.rs"]));
+    assert_eq!(late["rereview"]["prior_findings"], json!(["0:_review_0:1"]));
+    let result = review_result(&s);
+    assert_eq!(result["verdict"], "REQUEST_CHANGES");
+    let blocking: Vec<&str> = result["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["files"][0].as_str().unwrap())
+        .collect();
+    assert_eq!(blocking, vec!["src/added.rs", "src/other.rs"]);
+    assert_eq!(result["late_findings"][0]["fix"], "Rename the helper");
+    assert_ne!(state(&s), "VERIFYING");
+}
+
+#[test]
+fn a_rereview_with_only_late_findings_proceeds_like_an_approval() {
+    let (_p, s, e, _packet) = rereview_fixture();
+    s.write(|db| {
+        record_result_tx(db, "t", "ar", &json!({"report_ref":"review","summary":"Style notes","checks":[],
+            "verdict":"REQUEST_CHANGES","findings":[
+                {"node":"n","files":["src/quiet.rs","src/other.rs"],"fix":"Split the module","cross_cutting":false}]}), &e)?;
+        review::advance_tx(db, "t")
+    })
+    .unwrap();
+    let result = review_result(&s);
+    assert_eq!(result["verdict"], "APPROVE", "{result}");
+    assert_eq!(result["submitted_verdict"], "REQUEST_CHANGES");
+    assert_eq!(result["findings"], json!([]));
+    assert_eq!(latest_payload(&s, "REVIEW_LATE_FINDINGS")["disposition"], "approved_with_follow_up");
+    assert_eq!(state(&s), "VERIFYING");
+}
+
+/// A first review has no earlier review to scope it: nothing is late.
+#[test]
+fn a_first_review_has_no_rereview_scope() {
+    let (_p, s, _e) = review_with_packet(json!({"files":[
+        {"path":"src/a.rs","change":"written","by":["n"],"current_sha256":"a".repeat(64),"required":true}],
+        "total":1,"complete":true}));
+    let mut packet = json!({"changed_files":{"files":[
+        {"path":"src/a.rs","current_sha256":"a".repeat(64),"required":true}]}});
+    s.read(|db| cortex_core::lifecycle::completion::mark_reviewed_before(db, "t", "ar", &mut packet))
+        .unwrap();
+    assert!(packet.get("rereview").is_none(), "{packet}");
+    let findings = [json!({"node":"n","files":["src/a.rs"],"fix":"x"})];
+    let (blocking, late) = review::rereview::partition(&packet, &findings);
+    assert_eq!((blocking.len(), late.len()), (1, 0));
+}

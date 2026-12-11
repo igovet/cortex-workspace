@@ -1722,7 +1722,7 @@ fn schedule_review_tx(
         return Ok(());
     }
     db.execute("INSERT INTO runtime_nodes(task_id,revision,node_id,role,objective,dependencies_json,scope_json,stage,status)
-        VALUES (?,?,?,'worker-code-reviewer','Independently review the objective, implementation and retained reports against the original goal: the review packet goal lists it verbatim with the owner messages and the plan outcomes, and an approved stage that leaves an outcome undelivered is not the goal. Use the review packet change_boundary: inspect task-written paths across plans and relevant baseline changes. Check the current bytes when a write hash differs or is unavailable. Check claims that tests are excluded against the applicable build target, configuration or test listing. Disclose unverified coverage. The packet lists outstanding_verification_commands when earlier checks remain owed to runtime verification.',?,'[\"**\"]','review','pending')",
+        VALUES (?,?,?,'worker-code-reviewer','Independently review the objective, implementation and retained reports against the original goal: the review packet goal lists it verbatim with the owner messages and the plan outcomes, and an approved stage that leaves an outcome undelivered is not the goal. On a re-review the packet rereview section scopes the work: confirm each prior finding and review the repair delta and what it affects, not files an earlier review covered at the same bytes. Use the review packet change_boundary: inspect task-written paths across plans and relevant baseline changes. Check the current bytes when a write hash differs or is unavailable. Check claims that tests are excluded against the applicable build target, configuration or test listing. Disclose unverified coverage. The packet lists outstanding_verification_commands when earlier checks remain owed to runtime verification.',?,'[\"**\"]','review','pending')",
         (task,revision,format!("_review_{cycle}"),json!(nodes.iter().map(|n|&n.0).collect::<Vec<_>>()).to_string()))?;
     // The reviewer routes as review work at the highest complexity of the work it
     // reviews; it names no provider or model (independence is chosen by routing).
@@ -1797,6 +1797,14 @@ pub fn start_review_tx(
     ).optional()?.flatten();
     let mut payload =
         json!({"assignment_ref":assignment,"revision_digest":revision_digest,"binding":binding});
+    // A re-review records what it covers: the earlier reviews, the prior finding ids
+    // and the digest of the repair delta it was given.
+    if let Some(covered) = review_packet_of(db, task, assignment)?
+        .as_ref()
+        .and_then(super::review::rereview::summary)
+    {
+        payload["rereview"] = covered;
+    }
     if let Some(risk) = risk {
         payload["risk"] = json!(risk);
         let (revision, node): (i64, String) = db.query_row(
@@ -3034,7 +3042,7 @@ pub fn mark_reviewed_before(
             "guidance":"Start with required files bound to current bytes and without reviewed_before. Use read_capsule coverage pages for exact paths and status, then project_read in bounded pages. A historical path without a packet hash has no verified current file coverage."
         });
     }
-    Ok(())
+    super::review::rereview::annotate(db, task, assignment, packet)
 }
 /// Whether a read of the current bytes covered every line of the packet's
 /// `review_lines` ranges (the lines that differ from HEAD, with context). A file
@@ -3461,6 +3469,19 @@ pub fn outstanding_tx(
         } else {
             goal_coverage_missing(db, task, result)?
         };
+        if !missing.is_empty() {
+            return Ok(Some(("review_goal_coverage_required", missing)));
+        }
+    }
+    // A re-review requesting changes only for late findings is recorded as an
+    // approval with follow-up notes (`review::rereview`), so it answers goal_coverage.
+    if result["verdict"]
+        .as_str()
+        .is_some_and(|v| v.eq_ignore_ascii_case("REQUEST_CHANGES"))
+        && !super::outcome_review::scoped_assignment(db, task, assignment)?
+        && super::review::rereview::late_only(db, task, assignment, result)?
+    {
+        let missing = goal_coverage_missing(db, task, result)?;
         if !missing.is_empty() {
             return Ok(Some(("review_goal_coverage_required", missing)));
         }

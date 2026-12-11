@@ -1371,6 +1371,9 @@ pub fn reviewer_snapshot(
                     .collect::<Vec<_>>());
                 view["predecessor_reports"] = clipped_value(&report_refs, 6_000);
                 view["previous_review_report"] = body["previous_review"]["report_id"].clone();
+                if let Some(covered) = crate::lifecycle::review::rereview::summary(&body) {
+                    view["rereview"] = covered;
+                }
                 view["changed_file_counts"] = json!({"total":body["changed_files"]["total"],
                     "required":body["changed_files"]["required"],"complete":body["changed_files"]["complete"]});
                 view["read_scope_covers_change"] = body["read_scope_covers_change"].clone();

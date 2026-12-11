@@ -1465,7 +1465,7 @@ pub fn review_packet_tx(
                 "finding_routes":finding_routes,
                 "scheduled_routes":scheduled_routes,
                 "not_covered":previous["not_covered"],
-                "guidance":"Start with the repair reports, previous findings and outstanding coverage. Confirm the fixes and check required files without verified prior coverage at their current bytes. Judge the work independently against the original goal."
+                "guidance":"Start with the repair reports, previous findings and outstanding coverage. Confirm the fixes and check required files without verified prior coverage at their current bytes (the rereview section lists them as the repair delta). Judge that delta independently against the original goal; files an earlier review covered at the same bytes are not reopened."
             });
         }
     }
@@ -1662,7 +1662,8 @@ pub fn compose_runtime_synthesis_tx(
     let blocked: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=?
             AND (type IN ('REPLAN_REQUEST_ACCEPTED','RETURNED_TO_COORDINATOR','TASK_REOPENED',
-                'VERIFICATION_REVISED','REVIEW_CHANGES_REQUESTED','REVIEW_NOT_REQUIRED')
+                'VERIFICATION_REVISED','REVIEW_CHANGES_REQUESTED','REVIEW_NOT_REQUIRED',
+                'REVIEW_LATE_FINDINGS')
               OR type='VERIFICATION_FAILED' AND NOT EXISTS(SELECT 1 FROM runtime_events h
                 WHERE h.task_id=runtime_events.task_id AND h.type='VERIFICATION_HANDOFF_RECORDED'
                 AND json_extract(h.payload_json,'$.verification_event')=runtime_events.id)))

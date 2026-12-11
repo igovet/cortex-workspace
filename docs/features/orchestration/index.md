@@ -9,7 +9,7 @@ results. The runtime chooses what executes and whether the task can complete.
 See [verification status](../../project/verification.md) for retained test evidence
 and its automated evidence limits.
 
-On a request for changes, the runtime compares the reviewer’s outcome IDs with the accepted plan. A deferred outcome explicitly marked undelivered and assigned to no execution node goes to the coordinator with the review report. Outcomes scheduled after verification keep their existing order. The coordinator can ask for an owner decision while independent repairs run. If ordinary planning suffices, the turn can end without a question. Once repairs and any open question settle, the coordinator receives the outcome IDs and completed work before another full review.
+On a request for changes, the runtime compares the reviewer’s outcome IDs with the accepted plan. A deferred outcome explicitly marked undelivered and assigned to no execution node goes to the coordinator with the review report. Outcomes scheduled after verification keep their existing order. The coordinator can ask for an owner decision while independent repairs run. If ordinary planning suffices, the turn can end without a question. Once repairs and any open question settle, the coordinator receives the outcome IDs and completed work before another review, scoped to the repair delta ([scoped re-review](#scoped-re-review-after-a-repair-cycle)).
 
 A successful GitHub dispatch records a submission. The workflow’s remote result is a separate observation. For a repeat of the same direct dispatch, the owner sees the earlier receipt and a run ID when the complete, hash-bound output identifies it. A matching watch receipt can also show the exit status and observed step counts. A missing run ID stays unknown. Status reads remain available while deciding whether to dispatch again.
 
@@ -302,6 +302,52 @@ See [runtime-composed lifecycle](../task-lifecycle/index.md#runtime-composed-syn
 for exact eligibility, atomicity, recovery and display limits. The distinct
 `SYNTHESIS_RUNTIME_COMPOSED` event identifies this mechanism; it does not invent
 a coordinator turn or token observation. Ineligible results continue through coordinator reconciliation.
+
+## Scoped re-review after a repair cycle
+
+Every review after the first in a task lineage (since the last reopen) is a
+re-review. Its packet carries `rereview`:
+
+- `prior_reviews`: the earlier completed change reviews, newest first, with their
+  report, verdict and finding count;
+- `prior_findings`: the findings of the latest one, each with a stable id
+  `<revision>:<review node>:<n>`, which the reviewer confirms as resolved;
+- `delta`: the repair delta, every listed required file no earlier review read at
+  its current bytes (`reason` `changed_since_review`, `not_reviewed_before`, or
+  `previous_finding` for a file a prior finding named), with the SHA-256 the latest
+  earlier review was given and the current one, one `digest` over the whole delta,
+  `complete` (false when the change set is not fully listed) and the count of
+  reviewed, unchanged files.
+
+Delta files carry `repair_delta: true`; files an earlier review read at the same
+bytes carry `reviewed_before` and are not reopened. The reviewer reviews the delta
+and the code it affects (callers, interfaces, tests and documentation of what
+changed). The delta is identified per file by its previous and current hashes;
+the packet does not carry the textual diff between the two reviewed states.
+`REVIEW_STARTED` records what the review covers in `rereview`
+(`prior_reviews`, `prior_findings` ids, `delta_digest`, `delta_paths`,
+`delta_complete`); a packet refreshed after a re-binding recomputes it.
+
+A new repair finding whose files are all `reviewed_before` and outside the delta is
+late: the code it names passed an earlier review at these exact bytes. Unless the
+finding sets `blocking_defect` (`kind` `correctness` or `security`, with
+`evidence`), for example a defect the repair exposes in unchanged code, it does
+not block. The runtime moves it to the review result's `late_findings`, records
+`REVIEW_LATE_FINDINGS` (the late findings, `disposition`, the `rereview` summary)
+for the coordinator, whose capsule lists it as a decision, and repairs only the
+blocking findings. A re-review whose findings are all late is recorded as an
+approval (`verdict` `APPROVE`, `submitted_verdict` `REQUEST_CHANGES`,
+`disposition` `approved_with_follow_up`); `result_submit` therefore asks it for
+`goal_coverage` like any approval. Evidence findings, findings on unlisted files
+and first reviews are never late. A task with late findings keeps the coordinator
+reconciliation turn instead of a runtime-composed synthesis.
+
+The obligation is unchanged: the re-review is independent, binds its digest and
+must read every delta file; runtime verification runs the plan's full command set
+after every approving review, as before. Before this, every repair cycle was
+reviewed in full by a new reviewer and each found different problems in code
+earlier reviews had passed, so the cycles did not converge (owner store
+2026-12-11: twelve plan revisions over eleven hours).
 
 ## Review after a replan or reopen
 
@@ -856,7 +902,8 @@ APPROVE proceeds
 to verification when its `goal_coverage` reports every plan outcome delivered; an
 approval of a stage that leaves an outcome undelivered returns the task to its
 coordinator (`REVIEW_GOAL_NOT_MET`, `goal_not_met`) without any verification.
-REQUEST_CHANGES creates fix nodes followed by a fresh reviewer;
+REQUEST_CHANGES creates fix nodes followed by a fresh reviewer, whose review is scoped
+([scoped re-review after a repair cycle](#scoped-re-review-after-a-repair-cycle));
 BLOCK, which names the confirmed problems as findings, stops acceptance and goes
 back to the coordinator to address them. INCOMPLETE, which names in `not_covered`
 each part of the change the review cannot cover itself, with its dead-end

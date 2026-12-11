@@ -630,8 +630,8 @@ manifest (more than 20,000 files), a missing manifest or a baseline whose digest
 differs keeps the coordinator. Git-ignored files are not deliverable: a changed or unobserved ignored-files digest neither keeps the coordinator nor adds them to the list, which covers every file Git would track or show. Only execution-stage results are quoted; review
 summaries never are. Open owner questions, a repeated review (`review_cycle` other
 than 1) and any `REVIEW_NOT_REQUIRED`, `VERIFICATION_REVISED`, `VERIFICATION_FAILED`,
-`REVIEW_CHANGES_REQUESTED`, `REPLAN_REQUEST_ACCEPTED`, `RETURNED_TO_COORDINATOR` or
-`TASK_REOPENED` event keep the coordinator too.
+`REVIEW_CHANGES_REQUESTED`, `REVIEW_LATE_FINDINGS`, `REPLAN_REQUEST_ACCEPTED`,
+`RETURNED_TO_COORDINATOR` or `TASK_REOPENED` event keep the coordinator too.
 
 A writing turn's change list is complete whenever the engine can no longer write when
 it is taken: after the engine's reply (including its reply to a cancel), after an
