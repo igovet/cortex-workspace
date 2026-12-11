@@ -297,6 +297,15 @@ pub(crate) fn hold_submission_tx(
     // A copy whose folder is gone and that holds nothing is closed here, before the plan is
     // judged: the owner is never asked to repair a record the runtime can settle itself.
     missing::close_missing_tx(db, task)?;
+    // A copy removed with accepted, unintegrated work, or one whose Git registration is gone,
+    // is closed too. Lost accepted work is returned once so the coordinator plans it again.
+    let lost = missing::settle_unreachable_tx(db, task)?;
+    if !lost.is_empty() {
+        let (state, revision) = crate::lifecycle::domain::task_tx(db, task)?;
+        return Ok(Some(json!({"recorded":false,"state":state,"revision":revision,
+            "reason":"assignment_work_lost","lost_work":lost,
+            "message":"Nothing was recorded. The listed nodes' accepted results were in assignment copies that were removed before the runtime integrated them, so that work is not in the project. The runtime closed those copies itself (a branch it left is kept). Plan that work again in this plan and submit it with a fresh request_key. Do not inspect or repair the copies and do not ask the owner about them."})));
+    }
     if !unsettled(db, task)? {
         return Ok(None);
     }
@@ -331,11 +340,22 @@ pub(crate) fn hold_submission_tx(
         _ => "assignment_worktree_unintegrated",
     };
     let mut question = None;
+    let mut unreachable = false;
     for (assignment, _, state) in &rows {
-        if state == "bound"
-            && !disposition::required_on(db, task, Some(assignment))?
-            && disposition::ask_tx(db, task, assignment, reason)?
-        {
+        if state != "bound" || disposition::required_on(db, task, Some(assignment))? {
+            continue;
+        }
+        // A copy the runtime cannot observe right now (for example a folder on a volume
+        // that is not mounted) keeps its record; the plan is held, never refused for it.
+        let asked = match disposition::ask_tx(db, task, assignment, reason) {
+            Ok(asked) => asked,
+            Err(CoreError::Refused(code)) if code.starts_with("worktree_") => {
+                unreachable = true;
+                false
+            }
+            Err(error) => return Err(error),
+        };
+        if asked {
             question = db
                 .query_row(
                     "SELECT id FROM pending_questions WHERE task_id=? AND assignment_ref=?
@@ -382,12 +402,21 @@ pub(crate) fn hold_submission_tx(
         }
     }
     let (state, revision) = crate::lifecycle::domain::task_tx(db, task)?;
+    // The copies are runtime-owned: the message says what the runtime does with them and
+    // what the coordinator does meanwhile, never that a model or the owner repairs them.
+    let message = if question.is_some() {
+        "Nothing was recorded. The runtime asked the owner (question_id) what to do with work left in an assignment copy; it holds this plan until that answer. Do not inspect or repair the copies and do not ask the owner about them again. End the turn; planning resumes after the answer."
+    } else if unreachable {
+        "Nothing was recorded. An assignment copy cannot be observed right now (for example its folder is on a volume that is not mounted). The runtime keeps its record and checks it again on every plan submission and cleanup pass. Do not inspect or repair it and do not ask the owner about it. Submit the plan again with a fresh request_key in a later turn."
+    } else {
+        "Nothing was recorded. The runtime is settling the listed assignment copies itself (a scoped checkout decision or its cleanup pass). Do not inspect or repair them and do not ask the owner about them. End the turn, or submit the plan again with a fresh request_key in a later turn."
+    };
     Ok(Some(
         json!({"recorded":false,"state":state,"revision":revision,
         "reason":reason,"question_id":question,"blocked_worktrees":rows.into_iter().map(|(assignment, revision, state)|
             json!({"assignment_ref":assignment,"revision":revision,"checkout_state":state}))
             .collect::<Vec<_>>(),
-        "message":"Resolve the retained assignment worktrees before submitting another plan."}),
+        "message":message}),
     ))
 }
 

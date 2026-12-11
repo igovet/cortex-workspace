@@ -6,6 +6,12 @@
 //! `ASSIGNMENT_WORKTREE_RETIRED` the other disposition routes write) instead of refusing
 //! the next plan or asking the owner to repair a record. A branch the copy left behind is
 //! never touched here; the cleanup pass prunes it only while it still sits at its base.
+//!
+//! When the copy held a result the runtime had accepted but not yet integrated, or its
+//! folder is still there but no longer registered with Git, the plan judgment settles it
+//! as well ([`settle_unreachable_tx`]): the record is closed, a folder that is still present
+//! is left in place untouched, and lost accepted work is recorded on the task so the
+//! coordinator plans it again. No owner question is opened for either.
 use super::{event_tx, installed, recovery, CoreResult, Path, Worktree};
 use rusqlite::Connection;
 use serde_json::json;
@@ -14,6 +20,13 @@ use serde_json::json;
 pub(crate) const REMOVED_BY_HAND: &str = "removed_outside_cortex_no_unique_work";
 /// Reason recorded for a copy whose creation never completed and whose folder is absent.
 pub(crate) const NEVER_CREATED: &str = "creation_never_completed_folder_absent";
+/// Reason recorded for a bound copy removed outside Cortex after its result was accepted
+/// and before that result was integrated.
+pub(crate) const ACCEPTED_WORK_LOST: &str = "removed_outside_cortex_accepted_work_lost";
+/// Reason recorded for a copy whose folder exists but whose Git registration is gone.
+pub(crate) const UNREGISTERED: &str = "git_registration_removed_folder_left_in_place";
+/// Event naming accepted work the runtime can no longer reach, for the coordinator.
+pub(crate) const WORK_LOST: &str = "ASSIGNMENT_WORKTREE_WORK_LOST";
 
 /// True when the runtime holds a result accepted from this assignment or a transfer began.
 pub(super) fn accepted_work(
@@ -124,6 +137,115 @@ pub(crate) fn close_missing_tx(db: &Connection, task: &str) -> CoreResult<usize>
         closed += 1;
     }
     Ok(closed)
+}
+
+fn integration_began(db: &Connection, task: &str, checkout_id: &str) -> CoreResult<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runtime_events e WHERE e.task_id=?1 AND e.actor='runtime'
+           AND e.type='ASSIGNMENT_WORKTREE_INTEGRATING'
+           AND json_extract(e.payload_json,'$.checkout_id')=?2)",
+        (task, checkout_id),
+        |r| r.get(0),
+    )?)
+}
+
+fn absent(path: &Path) -> bool {
+    path.symlink_metadata()
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// The folder is present but Git no longer knows it as a worktree: its `.git` file or its
+/// administrative directory was removed (for example by `git worktree prune`).
+fn unregistered(path: &Path, witness: &serde_json::Value) -> bool {
+    path.is_dir()
+        && (absent(&path.join(".git"))
+            || witness["admin"]
+                .as_str()
+                .is_some_and(|admin| absent(Path::new(admin))))
+}
+
+/// Settle the bound copies of a planning task that the runtime can no longer reach and that
+/// [`close_missing_tx`] left alone: a removed folder whose result was accepted but not yet
+/// integrated, and a present folder whose Git registration is gone. Each record is closed
+/// (`ASSIGNMENT_WORKTREE_RETIRED`, `closed_by: runtime`); a present folder is left in place
+/// and the cleanup pass never removes it without a proof it cannot make. Accepted work that
+/// is gone is recorded (`ASSIGNMENT_WORKTREE_WORK_LOST`) and returned, so the plan reply
+/// tells the coordinator to plan it again. A copy with a live worker, one whose integration
+/// began (integration recovery owns it) or one on an unreachable volume keeps its route.
+pub(crate) fn settle_unreachable_tx(
+    db: &Connection,
+    task: &str,
+) -> CoreResult<Vec<serde_json::Value>> {
+    if !installed(db)? {
+        return Ok(Vec::new());
+    }
+    let phase: Option<String> = db
+        .query_row(
+            "SELECT state FROM runtime_tasks WHERE task_id=?",
+            [task],
+            |r| r.get(0),
+        )
+        .ok();
+    if !matches!(phase.as_deref(), Some("PLANNING" | "RECONCILING")) {
+        return Ok(Vec::new());
+    }
+    let rows = db
+        .prepare(&format!(
+            "SELECT w.revision,w.node_id,w.assignment_ref,w.plan_json,w.witness_json
+             FROM assignment_worktrees w
+             WHERE w.task_id=? AND w.state='bound' AND w.witness_json IS NOT NULL AND {}
+             ORDER BY w.rowid",
+            recovery::NOT_RETIRED
+        ))?
+        .query_map([task], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut lost = Vec::new();
+    for (revision, node, assignment, raw, witness) in rows {
+        let Ok(plan) = serde_json::from_str::<Worktree>(&raw) else {
+            continue;
+        };
+        let witness: serde_json::Value = serde_json::from_str(&witness).unwrap_or_default();
+        let removed = folder_absent(&plan.path);
+        if !(removed || unregistered(&plan.path, &witness))
+            || worker_live(db, task, &assignment)?
+            || integration_began(db, task, &plan.id)?
+        {
+            continue;
+        }
+        let accepted = accepted_work(db, task, revision, &assignment, &plan.id)?;
+        let reason = match (removed, accepted) {
+            (true, true) => ACCEPTED_WORK_LOST,
+            (true, false) => REMOVED_BY_HAND,
+            (false, _) => UNREGISTERED,
+        };
+        event_tx(
+            db,
+            task,
+            "ASSIGNMENT_WORKTREE_RETIRED",
+            json!({
+                "revision":revision,"assignment_ref":assignment,"checkout_id":plan.id,
+                "reason":reason,"path":plan.path,"branch":plan.branch,"closed_by":"runtime",
+                "folder_left_in_place":!removed,
+            }),
+        )?;
+        if accepted {
+            let entry = json!({
+                "revision":revision,"node":node,"assignment_ref":assignment,
+                "checkout_id":plan.id,"path":plan.path,"branch":plan.branch,"reason":reason,
+            });
+            event_tx(db, task, WORK_LOST, entry.clone())?;
+            lost.push(entry);
+        }
+    }
+    Ok(lost)
 }
 
 /// Every task of the store with an unsettled record, for the service's reconcile pass.
