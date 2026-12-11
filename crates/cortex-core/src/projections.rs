@@ -868,6 +868,10 @@ fn task_card(
                             )?
                         {
                             warnings.push("execution_activity_unconfirmed".into());
+                            warnings.push(
+                                unconfirmed_activity_waiter(db, runtime, raw, number(r, "revision"))?
+                                    .into(),
+                            );
                         }
                     }
                 }
@@ -1183,6 +1187,30 @@ pub fn worker_capacity_wait(db: &Connection, task: &str) -> CoreResult<bool> {
         [task],
         |r| r.get(0),
     )?)
+}
+
+/// Whom an unconfirmed execution waits on: a running node whose worker session is not
+/// bound yet waits for the runtime to start that worker; with no running node the
+/// coordinator's next turn is owed.
+fn unconfirmed_activity_waiter(
+    db: &Connection,
+    task: &str,
+    state: &str,
+    revision: i64,
+) -> CoreResult<&'static str> {
+    let node: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runtime_nodes n WHERE n.task_id=?1 AND n.revision=?2
+           AND n.status='running' AND n.result_json IS NULL
+           AND ((?3='EXECUTING' AND n.stage IN ('execution','outcome_review'))
+                OR (?3='REVIEWING' AND n.stage='review')))",
+        (task, revision, state),
+        |r| r.get(0),
+    )?;
+    Ok(if node {
+        "activity_waiting_for_worker_session"
+    } else {
+        "activity_waiting_for_coordinator_turn"
+    })
 }
 
 /// An executing phase can survive an interrupted driver without a live

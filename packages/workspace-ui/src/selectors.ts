@@ -618,7 +618,9 @@ export function buildIndex(state: WorkspaceState, now: number, orders: ReadonlyM
     const retryRecoveryFact: Fact | undefined = task.process === "live" && task.issue === "worker_retry_limit_waiting_for_delivery"
       ? { text: humanStatus(task.issue), tone: "st-warn", icon: "hourglass" } : undefined;
     const activityFact: Fact | undefined = activityUnconfirmed && task.status === "working"
-      ? retryRecoveryFact ?? { text: "Waiting for runtime activity", tone: "st-warn", icon: "hourglass" } : undefined;
+      ? retryRecoveryFact ?? { text: task.warnings?.includes("activity_waiting_for_worker_session") ? "Waiting for the runtime to start the worker session"
+        : task.warnings?.includes("activity_waiting_for_coordinator_turn") ? "Waiting for the runtime to start the coordinator's next turn"
+        : "Waiting for runtime activity", tone: "st-warn", icon: "hourglass" } : undefined;
     const checkoutConsultation: Fact | undefined = !unknown && task.process === "live"
       && (task.issue === "checkout_consultation" || task.orchestrationWaits?.some(wait => wait.reason === "checkout_consultation"))
       ? { text: "Waiting for the coordinator to review the retained checkout", tone: "st-warn", icon: "hourglass" }

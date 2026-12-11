@@ -171,7 +171,7 @@ fn runtime_activity_wait_clears_after_the_board_confirms_execution_again() {
 
     task.version = version(2);
     task.warnings.clear();
-    board(&mut store, 2, 2, vec![task]);
+    board(&mut store, 3, 3, vec![task]);
     index.reconcile(store.snapshot());
     let resumed = index.task(&task_key()).unwrap();
     assert_eq!(side_word(resumed), "Working");
@@ -228,6 +228,13 @@ fn same_confirmed_board_keeps_identity_and_notifies_only_the_changed_row() {
     diff.notify_tasks(&mut sink);
     assert_eq!(&*notifications.borrow(), &[2, 1]);
     assert!(Arc::ptr_eq(
+    task.warnings.push("activity_waiting_for_worker_session".into());
+    board(&mut store, 2, 2, vec![task.clone()]);
+    index.reconcile(store.snapshot());
+    let specific = index.task(&task_key()).unwrap();
+    assert_eq!(card_fact(specific).text, "Waiting for the runtime to start the worker session");
+
+    task.version = version(3);
         &first_a,
         store.snapshot().projects[&key()]
             .tasks

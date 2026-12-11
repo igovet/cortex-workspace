@@ -107,9 +107,18 @@ impl TaskView {
     }
 
     pub(crate) fn runtime_activity_wait(&self) -> Option<&'static str> {
-        (self.task.status == Some(TaskStatus::Working)
-            && warning(self, "execution_activity_unconfirmed"))
-        .then_some("Waiting for runtime activity")
+        if self.task.status != Some(TaskStatus::Working)
+            || !warning(self, "execution_activity_unconfirmed")
+        {
+            return None;
+        }
+        Some(if warning(self, "activity_waiting_for_worker_session") {
+            "Waiting for the runtime to start the worker session"
+        } else if warning(self, "activity_waiting_for_coordinator_turn") {
+            "Waiting for the runtime to start the coordinator's next turn"
+        } else {
+            "Waiting for runtime activity"
+        })
     }
 
     pub(crate) fn checkout_wait_work_continues(&self) -> Option<bool> {

@@ -112,6 +112,8 @@ it("shows unconfirmed activity until the runtime confirms work, with specific wa
   expect(model(state).running).toHaveLength(0);
   const line = () => document.querySelector(".timeline .ws-waiting")?.textContent;
   expect(line()).toBe("Waiting for runtime activity");
+  const specific = world({ ...running, warnings: ["execution_activity_unconfirmed", "activity_waiting_for_worker_session"] }, options);
+  expect(stateChip(model(specific))).toMatchObject({ text: "Waiting for the runtime to start the worker session" });
 
   const owner = world({ ...pending, orchestrationWaits: [{
     node: "consumer", assignmentRef: "w", revision: "3", reason: "dependency_handoff_owner_input",

@@ -102,6 +102,7 @@ fn board_distinguishes_unconfirmed_execution_from_worker_and_verifier_activity()
     let inactive = board_card();
     assert_eq!(inactive.phase, "execution");
     assert!(unconfirmed(&inactive));
+    assert!(inactive.warnings.iter().any(|w| w == "activity_waiting_for_coordinator_turn"));
 
     let worker = s.write(|db| {
         db.execute("UPDATE runtime_nodes SET status='running',assignment_ref='worker' WHERE node_id='next'", [])?;
@@ -109,6 +110,7 @@ fn board_distinguishes_unconfirmed_execution_from_worker_and_verifier_activity()
     }).unwrap();
     let starting = board_card();
     assert!(unconfirmed(&starting));
+    assert!(starting.warnings.iter().any(|w| w == "activity_waiting_for_worker_session"));
     let initial = r
         .query(CoreQuery::TasksBoard(Target { id: "p".into() }))
         .unwrap();
