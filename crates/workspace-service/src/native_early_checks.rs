@@ -357,6 +357,11 @@ impl EarlyChecks {
     /// What ran, failed or did not run for a task, and which declared checks relate
     /// to the files changed so far (the others are not run, never passed). Neither
     /// is a verification pass; the full required suite still runs once at the end.
+    /// How many files of the task's checkout changed since its watch began.
+    pub(crate) fn changed_files(&self, task: &str) -> usize {
+        self.lock().get(task).map_or(0, |s| s.changed.len())
+    }
+
     pub(crate) fn report(&self, task: &str) -> Value {
         let (results, root, changed, declared) = {
             let map = self.lock();

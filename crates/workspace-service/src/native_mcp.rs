@@ -755,6 +755,8 @@ impl Registry {
             proxy: None,
             runtime,
             entry: None,
+            index: None,
+            root: root.to_path_buf(),
             tools: grants.allowed_tools.len(),
             stderr_secrets: server
                 .env
@@ -774,18 +776,24 @@ impl Registry {
         )?;
         let credentials = credentials().map_err(|_| "launch_failed")?;
         let sandbox = sandbox.map(Arc::new);
-        if server.built_in
-            && server.name == "codebase-memory-mcp"
-            && !grants.allowed_tools.contains("index_repository")
-        {
-            // This is runtime-owned preparation, not a tool grant. A cold
-            // read-only channel gets a checkout index in this one attachment's
-            // cache, never an index_repository call or project write.
+        if server.built_in && server.name == "codebase-memory-mcp" {
+            // This is runtime-owned preparation, not a tool grant: the checkout is
+            // indexed in this one attachment's cache before the worker starts, so it
+            // needs neither index_repository nor project discovery calls. A cold
+            // read-only channel has no other way to an index and is withheld without
+            // one; any other channel starts regardless and the event records why not.
+            let read_only = !grants.allowed_tools.contains("index_repository");
             core.authorize(&credentials, &server.name)
                 .await
                 .map_err(|_| "launch_failed")?;
-            let sandbox = sandbox.as_ref().ok_or("containment_unavailable")?;
-            prepare_code_index(&launch, sandbox.clone()).await?;
+            let indexed = match sandbox.as_ref() {
+                Some(sandbox) => prepare_code_index(&launch, sandbox.clone()).await,
+                None => Err("containment_unavailable"),
+            };
+            if read_only {
+                indexed.clone()?;
+            }
+            attachment.index = Some(indexed);
         }
         let proxy = match sandbox {
             Some(sandbox) => {
@@ -932,13 +940,14 @@ fn finish_attachment(
     Ok(())
 }
 
-/// Prime the pinned server's private cache over a separate, supervised stdio
-/// session. The relay starts its own normal MCP handshake with this cache.
+/// The CBM project name and the call results of one runtime-owned, supervised stdio session.
 /// The vendor CLI is not used: it can start a detached coordination daemon.
-async fn prepare_code_index(
+async fn code_session(
     launch: &ExternalLaunch,
     sandbox: Arc<Sandbox>,
-) -> Result<(), &'static str> {
+    calls: Vec<(&'static str, Value)>,
+    deadline: Duration,
+) -> Result<Vec<Value>, &'static str> {
     use cortex_engine::wire::{read_frame, write_frame};
     use serde_json::json;
     use std::process::Stdio;
@@ -970,7 +979,7 @@ async fn prepare_code_index(
         .spawn()
         .map_err(|_| "code_index_unavailable")?;
     let group = Group(child.id().ok_or("code_index_unavailable")? as i32);
-    let result = tokio::time::timeout(Duration::from_secs(30), async {
+    let result = tokio::time::timeout(deadline, async {
         let mut input = child.stdin.take().ok_or(Error::Io)?;
         let mut output = BufReader::new(child.stdout.take().ok_or(Error::Io)?);
         write_frame(&mut input, &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
@@ -982,32 +991,61 @@ async fn prepare_code_index(
             return Err(Error::Protocol);
         }
         write_frame(&mut input, &json!({"jsonrpc":"2.0","method":"notifications/initialized"})).await?;
-        write_frame(&mut input, &json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{
-            "name":"index_repository","arguments":{"repo_path":launch.cwd,"mode":"fast","persistence":false}
-        }})).await?;
-        let indexed = read_frame(&mut output).await?.ok_or(Error::Protocol)?;
-        if indexed["id"] != 2 || indexed["result"]["isError"] == true
-            || indexed["result"]["structuredContent"]["status"] != "indexed"
-            || indexed["result"]["structuredContent"]["project"].as_str().is_none()
-        {
-            return Err(Error::Protocol);
+        let mut results = Vec::new();
+        for (n, (name, arguments)) in calls.into_iter().enumerate() {
+            let id = n as u64 + 2;
+            write_frame(&mut input, &json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
+                "params":{"name":name,"arguments":arguments}})).await?;
+            let reply = read_frame(&mut output).await?.ok_or(Error::Protocol)?;
+            if reply["id"] != id {
+                return Err(Error::Protocol);
+            }
+            results.push(reply["result"].clone());
         }
         drop(input);
         if !child.wait().await?.success() {
             return Err(Error::Io);
         }
-        Ok(())
+        Ok(results)
     }).await;
 
     drop(group);
-    if !matches!(result, Ok(Ok(()))) {
+    if !matches!(result, Ok(Ok(_))) {
         let _ = child.wait().await;
     }
     match result {
-        Ok(Ok(())) => Ok(()),
+        Ok(Ok(results)) => Ok(results),
         Ok(Err(_)) => Err("code_index_unavailable"),
         Err(_) => Err("code_index_timeout"),
     }
+}
+
+/// A tool result's JSON body: the structured content, or the JSON text of the first block.
+/// `None` for an error result.
+pub(crate) fn code_payload(result: &Value) -> Option<Value> {
+    if result["isError"] == true {
+        return None;
+    }
+    if result["structuredContent"].is_object() {
+        return Some(result["structuredContent"].clone());
+    }
+    serde_json::from_str(result["content"][0]["text"].as_str()?).ok()
+}
+
+/// Prime the pinned server's private cache over a separate, supervised stdio
+/// session and return the project name the index is stored under. The relay
+/// starts its own normal MCP handshake with this cache.
+async fn prepare_code_index(
+    launch: &ExternalLaunch,
+    sandbox: Arc<Sandbox>,
+) -> Result<String, &'static str> {
+    let call = ("index_repository",
+        serde_json::json!({"repo_path":launch.cwd,"mode":"fast","persistence":false}));
+    let results = code_session(launch, sandbox, vec![call], Duration::from_secs(30)).await?;
+    code_payload(&results[0])
+        .filter(|p| p["status"] == "indexed")
+        .and_then(|p| p["project"].as_str().map(str::to_owned))
+        .ok_or("code_index_unavailable")
 }
 
 /// An eligible server this session runs without, and a stable, secret-free reason.
@@ -1315,11 +1353,25 @@ pub(crate) struct Attachment {
     proxy: Option<Arc<ExternalProxy>>,
     runtime: PathBuf,
     entry: Option<RelayEntry>,
+    /// The runtime's checkout index of this session (CBM project name, or why none), set
+    /// for the bundled code-memory server only.
+    index: Option<Result<String, &'static str>>,
+    root: PathBuf,
     /// How many tools the owner's grants allow this session on the server.
     tools: usize,
     stderr_secrets: Vec<String>,
 }
 impl Attachment {
+    /// The runtime's index of this session's checkout: the CBM project name it is stored
+    /// under (a linked worktree is its own project) and `fresh` at session start, or the
+    /// stable reason there is none.
+    pub(crate) fn code_index(&self) -> Option<Value> {
+        let root = self.root.to_string_lossy();
+        Some(match self.index.as_ref()? {
+            Ok(project) => serde_json::json!({"state":"fresh","project":project,"root":root}),
+            Err(reason) => serde_json::json!({"state":"unavailable","reason":reason,"root":root}),
+        })
+    }
     /// Secret-free record of what this session is offered: the name and allowed-tool count.
     pub(crate) fn offered(&self) -> Option<Value> {
         Some(serde_json::json!({"server": self.name()?, "tools": self.tools}))
@@ -1336,6 +1388,7 @@ pub(crate) async fn record_offered(
     if servers.is_empty() {
         return Ok(());
     }
+    let indexes: Vec<Value> = attachments.iter().filter_map(Attachment::code_index).collect();
     let c = credential.clone();
     executor
         .write(move |db| {
@@ -1346,6 +1399,12 @@ pub(crate) async fn record_offered(
                 "NATIVE_EXTERNAL_MCP_OFFERED",
                 serde_json::json!({"channel_id":c.channel_id,"servers":servers}),
             )?;
+            // A failed index is a recorded fact, never a stop: the session runs without it.
+            for index in indexes {
+                let mut event = index;
+                event["channel_id"] = serde_json::json!(c.channel_id);
+                cortex_core::lifecycle::event_tx(db, &i.task, "NATIVE_CODE_INDEX", event)?;
+            }
             Ok(())
         })?
         .await
@@ -1506,6 +1565,45 @@ mod tests {
         assert!(!private_runtime_parent(&parent, uid));
         assert!(!private_runtime_parent(Path::new("/tmp"), uid));
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    fn attachment(index: Option<Result<String, &'static str>>) -> Attachment {
+        Attachment {
+            broker: None,
+            proxy: None,
+            runtime: PathBuf::from("/nonexistent/cortex-test-runtime"),
+            entry: None,
+            index,
+            root: PathBuf::from("/work/tree"),
+            tools: 0,
+            stderr_secrets: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn code_index_records_the_project_of_the_exact_checkout_or_why_there_is_none() {
+        let fresh = attachment(Some(Ok("work-tree".into()))).code_index().unwrap();
+        assert_eq!(fresh, json!({"state":"fresh","project":"work-tree","root":"/work/tree"}));
+        let failed = attachment(Some(Err("code_index_timeout"))).code_index().unwrap();
+        assert_eq!(
+            failed,
+            json!({"state":"unavailable","reason":"code_index_timeout","root":"/work/tree"})
+        );
+        assert!(attachment(None).code_index().is_none());
+    }
+
+    #[test]
+    fn code_payload_reads_structured_content_or_json_text_and_never_an_error() {
+        assert_eq!(
+            code_payload(&json!({"structuredContent":{"status":"indexed"}})),
+            Some(json!({"status":"indexed"}))
+        );
+        assert_eq!(
+            code_payload(&json!({"content":[{"type":"text","text":"{\"a\":1}"}]})),
+            Some(json!({"a":1}))
+        );
+        assert!(code_payload(&json!({"isError":true,"structuredContent":{"a":1}})).is_none());
+        assert!(code_payload(&json!({"content":[{"type":"text","text":"not json"}]})).is_none());
     }
 
     #[test]

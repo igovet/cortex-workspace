@@ -6,6 +6,7 @@ use cortex_core::{
     channels::{Credential, Identity},
     recovery_context, CoreError, CoreResult, Store,
 };
+use rusqlite::OptionalExtension;
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
@@ -124,6 +125,9 @@ pub(super) fn capsule(
         })?;
         value["result_preflight"] = json!({"required_reports":reports});
     }
+    if let Some(index) = code_index(store, &credential.channel_id, &i.task)? {
+        value["code_index"] = index;
+    }
     if let Some(bound) = args["at_revision"].as_i64() {
         let current: i64 = store.read(|db| {
             Ok(db.query_row(
@@ -150,6 +154,36 @@ pub(super) fn capsule(
     } else {
         defer_keeping_outcomes(store, i, value)
     }
+}
+
+/// The runtime's code index of this channel's checkout, from its session-start record:
+/// the CBM project name to query and whether the index still matches the checkout.
+/// `stale` once the task's checkout changed after the index was taken. Nothing when the
+/// session has no bundled code-memory server.
+fn code_index(store: &Store, channel: &str, task: &str) -> CoreResult<Option<Value>> {
+    let raw: Option<String> = store.read(|db| {
+        Ok(db
+            .query_row(
+                "SELECT payload_json FROM runtime_events WHERE task_id=? AND type='NATIVE_CODE_INDEX'
+                 AND json_extract(payload_json,'$.channel_id')=? ORDER BY id DESC LIMIT 1",
+                (task, channel),
+                |r| r.get(0),
+            )
+            .optional()?)
+    })?;
+    let Some(mut index) = raw.and_then(|r| serde_json::from_str::<Value>(&r).ok()) else {
+        return Ok(None);
+    };
+    if let Some(object) = index.as_object_mut() {
+        object.remove("channel_id");
+        object.remove("root");
+    }
+    let changed = crate::native_early_checks::shared().changed_files(task);
+    if index["state"] == "fresh" && changed > 0 {
+        index["state"] = json!("stale");
+        index["files_changed_since_index"] = json!(changed);
+    }
+    Ok(Some(index))
 }
 
 pub(super) fn review_coverage(
@@ -421,6 +455,35 @@ mod checkout_yield_gateway_tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn the_capsule_names_the_checkout_index_project_and_marks_it_stale_after_writes() {
+        let project = Project(
+            std::env::temp_dir().join(format!("capsule-index-{}", crate::identity().unwrap())),
+        );
+        std::fs::DirBuilder::new().mode(0o700).create(&project.0).unwrap();
+        let store = Store::open(
+            ProjectKey::new(&project.0, StoreChannel::Dev).unwrap(),
+            OpenMode::Initialize,
+        )
+        .unwrap();
+        TaskMachine::new(&store).create("indexed", "working", "owner").unwrap();
+        assert!(code_index(&store, "chan", "indexed").unwrap().is_none());
+        store
+            .write(|db| {
+                event_tx(db, "indexed", "NATIVE_CODE_INDEX", json!({"channel_id":"other",
+                    "state":"unavailable","reason":"code_index_timeout","root":"/x"}))?;
+                event_tx(db, "indexed", "NATIVE_CODE_INDEX", json!({"channel_id":"chan",
+                    "state":"fresh","project":"wt-a","root":"/x"}))?;
+                Ok(())
+            })
+            .unwrap();
+        let index = code_index(&store, "chan", "indexed").unwrap().unwrap();
+        assert_eq!(index, json!({"state":"fresh","project":"wt-a"}));
+        let target = crate::native_early_checks::Target { root: project.0.clone(), logical: None };
+        crate::native_early_checks::shared().register("indexed", target, vec![], None);
+        assert_eq!(code_index(&store, "chan", "indexed").unwrap().unwrap()["state"], "fresh");
     }
 
     #[test]
