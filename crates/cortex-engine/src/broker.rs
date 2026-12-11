@@ -91,10 +91,20 @@ const INGRESS_SLOTS: usize = READ_SLOTS + 1;
 /// backpressure and ingress fences uncommitted payloads as overloaded.
 const DEFERRED_BARRIERS: usize = 16;
 
+/// How long before a wire request's launch budget runs out a command still queued for
+/// launch admission is parked: the call answers that the command is queued and will run,
+/// and the command keeps its place in the admission queue under [`CommandRequest::park`].
+pub const COMMAND_PARK_MARGIN: Duration = Duration::from_secs(60);
+
 #[derive(Clone)]
 pub struct CommandRequest {
     closed: watch::Receiver<bool>,
-    deadline_ns: u64,
+    /// The absolute launch deadline (`CLOCK_BOOTTIME`): the wire budget, or the parked
+    /// admission bound once the request is parked.
+    deadline_ns: Arc<std::sync::atomic::AtomicU64>,
+    /// Set once the call answered "queued" for a command that still waits for launch
+    /// admission: the wire no longer bounds it, only the parked deadline does.
+    parked: Arc<std::sync::atomic::AtomicBool>,
     overloaded: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -126,17 +136,55 @@ impl CommandRequest {
             .unwrap_or(0);
         Self {
             closed,
-            deadline_ns,
+            deadline_ns: Arc::new(deadline_ns.into()),
+            parked: Arc::new(false.into()),
             overloaded: Arc::new(false.into()),
         }
     }
 
     pub fn deadline(&self) -> u64 {
+        self.deadline_ns.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The time left before the launch deadline (zero once it passed or without clock
+    /// evidence).
+    pub fn remaining(&self) -> Duration {
+        Duration::from_nanos(
+            self.deadline()
+                .saturating_sub(boot_time_ns().unwrap_or(u64::MAX)),
+        )
+    }
+
+    /// Whether the call already answered that this command is queued.
+    pub fn parked(&self) -> bool {
+        self.parked.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Detach a still-unlaunched command from its wire call: the call can answer
+    /// "queued, will run" while the command keeps waiting for launch admission for at
+    /// most `admission` more. Every clone of this request sees the new deadline, and a
+    /// later wire close no longer refuses the launch. Refused (false) when the request
+    /// was already cancelled or expired: that command must not launch.
+    pub fn park(&self, admission: Duration) -> bool {
+        if self.parked() {
+            return true;
+        }
+        if self.refusal().is_some() {
+            return false;
+        }
+        let Some(deadline) = boot_time_ns()
+            .and_then(|now| now.checked_add(u64::try_from(admission.as_nanos()).ok()?))
+        else {
+            return false;
+        };
         self.deadline_ns
+            .store(deadline, std::sync::atomic::Ordering::SeqCst);
+        self.parked.store(true, std::sync::atomic::Ordering::SeqCst);
+        true
     }
 
     pub fn refusal(&self) -> Option<&'static str> {
-        if *self.closed.borrow() {
+        if *self.closed.borrow() && !self.parked() {
             Some(
                 if self.overloaded.load(std::sync::atomic::Ordering::Relaxed) {
                     "command_ingress_overloaded_before_start"
@@ -144,7 +192,7 @@ impl CommandRequest {
                     "command_cancelled_before_start"
                 },
             )
-        } else if launch_deadline_expired(Some(self.deadline_ns)) {
+        } else if launch_deadline_expired(Some(self.deadline())) {
             Some("command_request_expired_before_start")
         } else {
             None
@@ -157,7 +205,7 @@ impl CommandRequest {
                 return code;
             }
             let remaining = self
-                .deadline_ns
+                .deadline()
                 .saturating_sub(boot_time_ns().unwrap_or(u64::MAX));
             // Periodic rechecks also cover a suspended host, which may advance
             // CLOCK_BOOTTIME further than the async timer's clock.
@@ -184,6 +232,15 @@ tokio::task_local! {
 /// is handed off to a task. Non-wire/internal callers have no wire request.
 pub fn command_cancellation() -> Option<CommandRequest> {
     COMMAND_REQUEST.try_with(Clone::clone).ok()
+}
+
+/// Run `call` as the wire request `request`, as the dispatcher runs a command call
+/// (for a caller that drives a handler without the wire, such as a test).
+pub async fn with_command_request<F: std::future::Future>(
+    request: CommandRequest,
+    call: F,
+) -> F::Output {
+    COMMAND_REQUEST.scope(request, call).await
 }
 
 struct CommandSignal {
@@ -1812,5 +1869,52 @@ mod scheduler_tests {
         })
         .await
         .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod park_tests {
+    use super::*;
+
+    /// A queued command parked before its wire budget ran out keeps a fresh admission
+    /// deadline shared by every clone, and a later wire close does not refuse it.
+    #[tokio::test]
+    async fn a_parked_request_outlives_its_wire_budget_and_close() {
+        let (close, closed) = watch::channel(false);
+        let request = CommandRequest::new(closed, Duration::from_millis(200));
+        let monitor = request.clone();
+        assert!(request.remaining() <= Duration::from_millis(200));
+        assert!(!monitor.parked());
+        assert!(request.park(Duration::from_secs(60)));
+        assert!(monitor.parked());
+        assert!(monitor.remaining() > Duration::from_secs(50));
+        assert_eq!(monitor.deadline(), request.deadline());
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        close.send_replace(true);
+        assert_eq!(monitor.refusal(), None);
+        // The parked deadline still bounds the launch.
+        let short = CommandRequest::new(watch::channel(false).1, Duration::from_secs(5));
+        assert!(short.park(Duration::from_millis(50)));
+        assert_eq!(
+            short.clone().wait_until_closed().await,
+            "command_request_expired_before_start"
+        );
+    }
+
+    /// A request already cancelled or expired cannot be parked: it never launches.
+    #[tokio::test]
+    async fn a_cancelled_or_expired_request_is_not_parked() {
+        let (close, closed) = watch::channel(false);
+        let cancelled = CommandRequest::new(closed, Duration::from_secs(5));
+        close.send_replace(true);
+        assert!(!cancelled.park(Duration::from_secs(60)));
+        assert_eq!(cancelled.refusal(), Some("command_cancelled_before_start"));
+        let expired = CommandRequest::new(watch::channel(false).1, Duration::from_millis(1));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!expired.park(Duration::from_secs(60)));
+        assert_eq!(
+            expired.refusal(),
+            Some("command_request_expired_before_start")
+        );
     }
 }

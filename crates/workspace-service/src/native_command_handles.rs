@@ -581,6 +581,9 @@ pub(super) fn settle(
     if let Some(checkout) = h.get("checkout") {
         value["checkout"] = checkout.clone();
     }
+    if failure.as_deref() == Some("timeout") {
+        timeout_receipt(&mut value, h);
+    }
     if let Some(hint) = nested_sandbox_hint(h["profile"].as_str().unwrap_or(""), &[&prefix, &tail])
     {
         value["nested_sandbox"] = hint;
@@ -727,6 +730,26 @@ fn unknown(store: &Store, task: &str, h: &Value) -> CoreResult<()> {
     })
 }
 #[allow(clippy::too_many_arguments)]
+/// The time limit of a worker command whose call gives no `timeout_seconds`: a run that
+/// hangs (observed: an integration script for 8.3 hours, a whole-project search for 30
+/// minutes twice) is stopped with every process it started and settles with a
+/// `timeout` receipt. An explicit `timeout_seconds` replaces it; runtime verification
+/// and external-job waits keep their own deadlines.
+pub(super) const DEFAULT_COMMAND_TIMEOUT_SECONDS: u64 = 20 * 60;
+
+/// The receipt fields of a run stopped at its time limit: the limit, whether it was the
+/// default, and how to give a longer run its own limit.
+pub(super) fn timeout_receipt(value: &mut Value, h: &Value) {
+    let limit = h["timeout_seconds"].as_u64();
+    let default = h["timeout_default"] == true;
+    value["timeout"] = json!({"limit_seconds":limit,"default":default});
+    let limit = limit.map_or_else(|| "its time limit".to_owned(), |s| format!("{s} seconds"));
+    value["message"] = json!(format!(
+        "Stopped at its time limit of {limit}{}: the command and every process it started were stopped, and its output up to then is retained. A run that needs longer gets a larger timeout_seconds; a command that hung needs its cause fixed before it is rerun.",
+        if default { " (the default when timeout_seconds is omitted)" } else { "" }
+    ));
+}
+
 pub(super) async fn execute(
     ex: Arc<StoreExecutor>,
     c: Credential,
@@ -794,7 +817,9 @@ pub(super) async fn execute(
         status: dir.join(&status_file),
         stop: dir.join(&stopping),
         reference: reference.clone(),
-        timeout: args["timeout_seconds"].as_u64().unwrap_or(1800),
+        timeout: args["timeout_seconds"]
+            .as_u64()
+            .unwrap_or(DEFAULT_COMMAND_TIMEOUT_SECONDS),
         launch_deadline_ns: wire_cancel
             .as_ref()
             .map(cortex_engine::broker::CommandRequest::deadline),
@@ -943,7 +968,8 @@ pub(super) async fn execute(
                 return Err(CoreError::Refused("command_handle_identity_mismatch"));
             }
             h = json!({"reference":reference,"identity":v["ready"],"status":status_file,"stop":stopping,
-                "output":output,"id":id,"argv":argv,"cwd":cwd,"profile":profile,"mode":mode,"denied":denied});
+                "output":output,"id":id,"argv":argv,"cwd":cwd,"profile":profile,"mode":mode,"denied":denied,
+                "timeout_seconds":spec.timeout,"timeout_default":args["timeout_seconds"].is_null()});
             if let Some(binding) = &checkout { h["checkout"] = binding.clone(); }
             let handle = h.clone();
             let op = operation.clone();
@@ -1334,6 +1360,11 @@ pub(super) fn public_status(store: &Store, task: &str, record: &Value) -> CoreRe
         return Ok(value);
     }
     let h = &record["handle"];
+    if !h.is_object() && record["launch_phase"] == "queued" {
+        // Parked while queued for launch admission: it runs once admitted.
+        return Ok(json!({"state":"queued","tool_call_ref":record["tool_call_ref"],
+            "complete":false,"settled":false,"launched":false,"queued_for":"launch_admission"}));
+    }
     if !h.is_object() || h["reference"] != record["tool_call_ref"] {
         return Err(CoreError::Refused("command_outcome_unknown"));
     }
@@ -3177,5 +3208,34 @@ mod resettle_tests {
             assert!(!prestart_retryable(Some(c)), "{c}");
         }
         assert!(!prestart_retryable(None));
+    }
+}
+
+#[cfg(test)]
+mod timeout_tests {
+    use super::*;
+
+    /// Measured: an integration script hung 8.3 hours and a whole-project search hit 30
+    /// minutes twice. A worker command without timeout_seconds is stopped at 20 minutes,
+    /// and its receipt names the limit and how to give a longer run its own.
+    #[test]
+    fn a_default_time_limit_hit_returns_a_clear_timeout_receipt() {
+        assert_eq!(DEFAULT_COMMAND_TIMEOUT_SECONDS, 1200);
+        let mut receipt = json!({"failure":"timeout","settled":true,"complete":false});
+        timeout_receipt(
+            &mut receipt,
+            &json!({"timeout_seconds":1200,"timeout_default":true}),
+        );
+        assert_eq!(receipt["timeout"], json!({"limit_seconds":1200,"default":true}));
+        let message = receipt["message"].as_str().unwrap();
+        assert!(message.contains("1200 seconds (the default when timeout_seconds is omitted)"));
+        assert!(message.contains("larger timeout_seconds"));
+        let mut explicit = json!({"failure":"timeout"});
+        timeout_receipt(
+            &mut explicit,
+            &json!({"timeout_seconds":5400,"timeout_default":false}),
+        );
+        assert_eq!(explicit["timeout"]["default"], false);
+        assert!(!explicit["message"].as_str().unwrap().contains("default"));
     }
 }

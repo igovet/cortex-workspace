@@ -159,11 +159,20 @@ available full PSI below 1% and some PSI below 5% and sufficient headroom allow
 recovery. A queued command stays queued for up to 20 minutes
 (`COMMAND_ADMISSION_BOUND`) while memory, the shared launch cycle or a heavy-command slot
 holds it, with its wait recorded (`NATIVE_RESOURCE_WAITING`); it never starts anyway. A
-model's command call also keeps its own launch budget (about four minutes, below the
-engine's tool-call timeout) and ends first with `command_request_expired_before_start`
-when that runs out. Either refusal is a settled no-launch receipt whose `message` says
-that nothing ran, that this is host contention and how to retry. Waits can display the
-controlling measurement.
+model's command call keeps its own launch budget (about four minutes, below the
+engine's tool-call timeout). A worker's command still queued one minute before that
+budget runs out is parked instead of failing: the call answers `state: queued` with the
+command's `tool_call_ref` (`NATIVE_COMMAND_QUEUED`, a queued receipt), the command keeps
+its place in the queue for the 20-minute bound and runs when admitted, and its settled
+receipt reaches the worker through `command_wait` or the end-of-turn continuation, as
+for any long command. A host request (`outside_command`, or a `command_run` rerouted to
+the host) answers pending at the same point, marked `launch_state: queued` while nothing
+has launched, and its receipt is delivered the same way. A parked command that is never
+admitted, or is stopped while queued, settles as `command_not_started` with its cause.
+Only a call that cannot be parked (a cancelled request) still ends with
+`command_request_expired_before_start`. Either refusal is a settled no-launch receipt
+whose `message` says that nothing ran, that this is host contention and how to retry.
+Waits can display the controlling measurement.
 
 `CORTEX_RESOURCE_NAMESPACE` isolates shared admission for a separate service;
 names use letters, digits, `.`, `-`, `_` and at most 64 characters. Invalid

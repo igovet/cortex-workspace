@@ -42,7 +42,9 @@ command with a fresh `request_key`. The hint does not grant authorization.
 When the timeout is settled as a no-launch receipt (`failure:
 command_not_started`, `launched: false`, `settled: true`, `cause:
 command_admission_timeout`, or `command_request_expired_before_start` when the
-call's own launch budget ended first), as for a direct `outside_command` or a rerouted
+call's own launch budget ended first and the call could not be parked; a worker call
+still queued near that budget answers `state: queued` instead and the command keeps
+waiting), as for a direct `outside_command` or a rerouted
 `command_run`, the same guidance is the receipt's `message`, with
 `retry_request_key: "fresh"`, in the reply and in its retained copy. It also
 points at the prompt's `limits` section, so the model spaces its retries within

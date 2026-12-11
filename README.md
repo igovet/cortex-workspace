@@ -600,7 +600,7 @@ For files needed only during a host command, use `"$CORTEX_COMMAND_TMPDIR"` or `
 
 Workspace sessions with an advertised `outside_command` can request an in-scope host operation from a linked checkout. Repair reviews list verification commands still owed from earlier attempts.
 
-Commands default to 1800 seconds (`outside_command` 600), overridable per call.
+Commands default to 1200 seconds (`outside_command` 600), overridable per call; a timed-out receipt names its limit. A worker command still queued for launch admission near its call's budget answers `queued` and runs when admitted; an exact rerun of a passing test or check at the same project digest returns the original receipt marked `reused`.
 Host command output drains for a bounded period after exit. The receipt shows
 whether the command launched and whether output capture completed. Correctable
 worker result refusals leave running commands available for the worker to use.

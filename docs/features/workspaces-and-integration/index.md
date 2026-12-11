@@ -308,8 +308,16 @@ Direct private/Git/denied-path overlays are not a guarantee against arbitrary ho
 code, outside aliases or Docker. A project digest does not cover outside resources.
 Auto grants writing workers full host execution. Development and Guarded use the broker's Landlock rules for writes. Reviewer and verification commands run with restricted writes. Verification can write to eligible existing Git-ignored directories. Ordinary owner-readable host files remain readable during verification, including when a project is rooted at `HOME`; Cortex stores and recognised credential paths stay hidden. Command environments filter Cortex/credential variables but
 use owner toolchains, validated SSH-agent access and shared network. `command_run`
-defaults to 1800 seconds (30 minutes; `timeout_seconds` sets more); outside commands
-default to 600 seconds. On a timeout, stop or authority loss the command and every
+defaults to 1200 seconds (20 minutes; `timeout_seconds` sets more, and a rerouted
+`command_run` keeps that default); outside commands default to 600 seconds. A run
+stopped at its limit settles with `failure: timeout`, a `timeout` object
+(`limit_seconds`, `default`) and a message naming the limit. Runtime verification and
+external-job waits keep their own deadlines. An exact rerun of a passing test or check
+(same argv and cwd, on the same worker channel) while the project digest its receipt
+recorded is still current, and whose run recorded no changed project path, returns that
+receipt with `reused: true` and `reused_from` instead of running again
+(`NATIVE_COMMAND_REUSED`); only known test, lint, type-check and format-check
+invocations qualify, and a later failing run of the same command ends the reuse. On a timeout, stop or authority loss the command and every
 process it started are stopped, including a child in its own process group (Playwright's
 detached `webServer` once kept its port after a timed-out run). A command's stdin is
 `/dev/null`: a killed Node child once left the shared MCP-server stdin non-blocking and

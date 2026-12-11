@@ -392,9 +392,36 @@ pub(super) async fn execute_rerouted(
 }
 const WORKER_REPLY_BUDGET: std::time::Duration = std::time::Duration::from_secs(240);
 
+/// How long a worker's host request call waits before it answers pending: the reply
+/// budget, or less when the call's launch budget would run out first, so a command
+/// still queued for launch admission is parked ([`park_pending`]) before it expires.
+fn reply_wait(wire: Option<&cortex_engine::broker::CommandRequest>) -> std::time::Duration {
+    let margin = cortex_engine::broker::COMMAND_PARK_MARGIN;
+    match wire.map(cortex_engine::broker::CommandRequest::remaining) {
+        Some(remaining) if remaining > margin => WORKER_REPLY_BUDGET.min(remaining - margin),
+        _ => WORKER_REPLY_BUDGET,
+    }
+}
+
+/// The call answers pending: a command not yet launched keeps waiting for launch
+/// admission (up to the admission bound) instead of expiring with the call's budget,
+/// and its receipt reaches the worker through the deferred-reply continuation.
+fn park_pending(wire: Option<&cortex_engine::broker::CommandRequest>) {
+    if let Some(wire) = wire {
+        wire.park(crate::native_resources::command_admission_bound());
+    }
+}
+
 fn deferred_outside_reply(key: &str) -> Value {
     json!({"state":"pending","complete":false,"settled":false,"request_key":key,
         "message":"Cortex is still observing this host request. End your turn when ready. The runtime will deliver its receipt to this assignment."})
+}
+
+/// The pending reply of a host request whose command has not launched yet: it is
+/// queued for launch admission and runs once admitted.
+fn queued_outside_reply(key: &str) -> Value {
+    json!({"state":"pending","launch_state":"queued","complete":false,"settled":false,"request_key":key,
+        "message":"This command is queued for launch admission (host memory or launch contention) and will run when admitted; nothing has run yet and no retry is needed. End your turn when no other work remains; the runtime will deliver its receipt to this assignment."})
 }
 
 fn defer_outside_reply_tx(
@@ -432,7 +459,11 @@ fn defer_outside_reply_tx(
             json!({"channel_id":channel,"attempt":attempt,"request_key":key}),
         )?;
     }
-    Ok(deferred_outside_reply(key))
+    if receipt["handle"].is_object() {
+        Ok(deferred_outside_reply(key))
+    } else {
+        Ok(queued_outside_reply(key))
+    }
 }
 
 /// The reply for a repeated, still-unsettled outside request of the same attempt:
@@ -738,9 +769,10 @@ async fn execute_as(
             })?).await
         } else if worker && args["allow_wait"] == true {
             let (started, mut launch) = tokio::sync::watch::channel(None);
+            let wire = cortex_engine::broker::command_cancellation();
             let waiting = crate::native_commands::OutsideWait {
                 dispatch_approval: repeat.clone(), started: Some(started),
-                wire_cancel: cortex_engine::broker::command_cancellation(),
+                wire_cancel: wire.clone(),
                 rule: rule.to_owned(), decider: decider.clone(),
             };
             let pending_reroute = rerouted.clone();
@@ -756,7 +788,8 @@ async fn execute_as(
             let reference = tokio::select! {
                 joined = &mut job => return joined.map_err(|_| CoreError::Refused("outside_outcome_unknown"))?,
                 state = observed => state,
-                _ = tokio::time::sleep(WORKER_REPLY_BUDGET) => {
+                _ = tokio::time::sleep(reply_wait(wire.as_ref())) => {
+                    park_pending(wire.as_ref());
                     return defer_outside_reply(&executor, &credential, &key).await;
                 }
             };
@@ -775,9 +808,10 @@ async fn execute_as(
                 job.await.map_err(|_| CoreError::Refused("outside_outcome_unknown"))?
             }
         } else {
+            let wire = cortex_engine::broker::command_cancellation();
             let waiting = crate::native_commands::OutsideWait {
                 dispatch_approval: repeat.clone(), started: None,
-                wire_cancel: cortex_engine::broker::command_cancellation(),
+                wire_cancel: wire.clone(),
                 rule: rule.to_owned(), decider: decider.clone(),
             };
             let mut job = tokio::spawn(monitor_outside_command(
@@ -785,9 +819,12 @@ async fn execute_as(
                 rerouted, writing_assignment, waiting, task.clone(),
             ));
             if worker {
-                match tokio::time::timeout(WORKER_REPLY_BUDGET, &mut job).await {
+                match tokio::time::timeout(reply_wait(wire.as_ref()), &mut job).await {
                     Ok(joined) => joined.map_err(|_| CoreError::Refused("outside_outcome_unknown"))?,
-                    Err(_) => defer_outside_reply(&executor, &credential, &key).await,
+                    Err(_) => {
+                        park_pending(wire.as_ref());
+                        defer_outside_reply(&executor, &credential, &key).await
+                    }
                 }
             } else {
                 job.await.map_err(|_| CoreError::Refused("outside_outcome_unknown"))?
@@ -1183,6 +1220,36 @@ mod deferred_reply_tests {
         }
     }
 
+    /// Owner stores 2026-12-11: a host command still queued for admission expired with
+    /// its call's 240-second launch budget while the call itself waited 240 seconds. The
+    /// call now answers before the budget runs out and parks the request, so the command
+    /// keeps waiting for admission and its receipt is delivered later.
+    #[tokio::test]
+    async fn a_pending_host_request_answers_and_parks_before_its_launch_budget_expires() {
+        let margin = cortex_engine::broker::COMMAND_PARK_MARGIN;
+        let wire = |budget| {
+            cortex_engine::broker::CommandRequest::new(tokio::sync::watch::channel(false).1, budget)
+        };
+        assert_eq!(reply_wait(None), WORKER_REPLY_BUDGET);
+        let at_ingress = reply_wait(Some(&wire(Duration::from_secs(240))));
+        assert!(at_ingress <= Duration::from_secs(240) - margin, "{at_ingress:?}");
+        assert!(at_ingress > Duration::from_secs(170), "{at_ingress:?}");
+        assert_eq!(
+            reply_wait(Some(&wire(Duration::from_secs(3600)))),
+            WORKER_REPLY_BUDGET
+        );
+        assert_eq!(
+            reply_wait(Some(&wire(Duration::from_secs(10)))),
+            WORKER_REPLY_BUDGET
+        );
+        let request = wire(Duration::from_secs(240));
+        let monitor = request.clone();
+        park_pending(Some(&request));
+        assert!(monitor.parked());
+        assert!(monitor.remaining() > Duration::from_secs(240));
+        park_pending(None);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn worker_reads_the_same_receipt_after_a_long_admission_wait() {
         let start = tokio::time::Instant::now();
@@ -1210,6 +1277,9 @@ mod deferred_reply_tests {
         let first = defer_outside_reply_tx(&db, "t", "channel", "attempt", "request").unwrap();
         assert_eq!(first["state"], "pending");
         assert_eq!(first["request_key"], "request");
+        // Not launched yet: the pending reply says it is queued and will run.
+        assert_eq!(first["launch_state"], "queued");
+        assert!(first["message"].as_str().unwrap().contains("will run when admitted"));
         assert_eq!(
             defer_outside_reply_tx(&db, "t", "channel", "attempt", "request").unwrap(),
             first

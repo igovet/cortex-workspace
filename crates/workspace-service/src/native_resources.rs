@@ -775,6 +775,17 @@ impl From<&crate::native_command_scope::Placement> for Destination {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HardLimit {
+
+/// [`COMMAND_ADMISSION_BOUND`], or a test's shorter bound: how long a parked command
+/// (one whose call already answered "queued") may still wait for launch admission.
+pub(super) fn command_admission_bound() -> Duration {
+    #[cfg(test)]
+    return COMMAND_ADMISSION_BOUND_FIXTURE
+        .try_with(|bound| *bound)
+        .unwrap_or(COMMAND_ADMISSION_BOUND);
+    #[cfg(not(test))]
+    COMMAND_ADMISSION_BOUND
+}
     Missing,
     Malformed,
     Unbounded,
@@ -1661,6 +1672,26 @@ pub(super) async fn command_channel<F>(
     executor: &Arc<StoreExecutor>,
     identity: &channels::Identity,
     argv: &[String],
+/// Keeps a test's admission fixtures for a launch the caller moves onto its own task.
+#[cfg(test)]
+pub(super) fn carry_fixtures<F>(
+    launch: F,
+) -> std::pin::Pin<Box<dyn Future<Output = F::Output> + Send>>
+where
+    F: Future + Send + 'static,
+{
+    let namespace = COMMAND_NAMESPACE_FIXTURE.try_with(Clone::clone).ok();
+    let bound = COMMAND_ADMISSION_BOUND_FIXTURE.try_with(|bound| *bound).ok();
+    let launch: std::pin::Pin<Box<dyn Future<Output = F::Output> + Send>> = match bound {
+        Some(bound) => Box::pin(COMMAND_ADMISSION_BOUND_FIXTURE.scope(bound, launch)),
+        None => Box::pin(launch),
+    };
+    match namespace {
+        Some(namespace) => Box::pin(COMMAND_NAMESPACE_FIXTURE.scope(namespace, launch)),
+        None => launch,
+    }
+}
+
     placement: &crate::native_command_scope::Placement,
     payload_pid: Option<u32>,
     wire_cancel: Option<cortex_engine::broker::CommandRequest>,
