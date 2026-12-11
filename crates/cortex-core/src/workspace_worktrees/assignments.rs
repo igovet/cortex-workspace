@@ -16,6 +16,8 @@ pub(crate) mod disposition;
 pub use disposition::consultation;
 #[path = "assignments/interrupted.rs"]
 mod interrupted;
+#[path = "assignments/missing.rs"]
+pub(crate) mod missing;
 #[path = "assignments/recovery.rs"]
 pub(crate) mod recovery;
 #[path = "assignments/retained_ignored.rs"]
@@ -292,6 +294,9 @@ pub(crate) fn hold_submission_tx(
     db: &Transaction<'_>,
     task: &str,
 ) -> CoreResult<Option<serde_json::Value>> {
+    // A copy whose folder is gone and that holds nothing is closed here, before the plan is
+    // judged: the owner is never asked to repair a record the runtime can settle itself.
+    missing::close_missing_tx(db, task)?;
     if !unsettled(db, task)? {
         return Ok(None);
     }
@@ -2997,6 +3002,7 @@ mod tests {
     use super::*;
     include!("assignments/android_recovery_tests.rs");
     include!("assignments/cleanup_tests.rs");
+    include!("assignments/missing_tests.rs");
     include!("assignments/required_disposition_tests.rs");
     include!("assignments/reproducible_output_tests.rs");
     use crate::{lifecycle::TaskMachine, OpenMode, ProjectKey, StoreChannel};
