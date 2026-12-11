@@ -7,12 +7,263 @@
 //! coordinator, which resolves mechanical conflicts itself and asks the owner in the
 //! task conversation when a conflict needs a product decision. Finish is available
 //! again once the fresh result is ready.
+//!
+//! The owner's confirmation itself stays armed on the merge record
+//! (`merge.finishUpdate.confirmation`): when the fresh result passes the runtime's
+//! mandatory review and verification and differs from the accepted result only by the
+//! target merge and its conflict resolution, the runtime accepts it under that
+//! confirmation and runs the same squash (see `native_driver::sprints`). Any other
+//! change, an owner answer other than the coordinator's recommendation, or a target that
+//! keeps moving releases it, and the owner accepts and finishes as usual.
 use super::{conflicts, effects};
 use crate::machine::{context, git::Git, native::*, settings, task_merge};
 use cortex_core::OpenMode;
 use rusqlite::OptionalExtension;
 use serde_json::{json, Value};
 use std::path::Path;
+
+/// How many times one Finish confirmation brings a moving target in before the owner
+/// decides again.
+pub(crate) const CONFIRMATION_CYCLES: u64 = 2;
+/// The event that records each decision about an owner's Finish confirmation.
+pub(crate) const CONFIRMATION_EVENT: &str = "WORKSPACE_FINISH_CONFIRMATION";
+
+/// The armed owner confirmation of a merge that Finish started, if any.
+pub(crate) fn armed(record: &Value) -> Option<&Value> {
+    let confirmation = &record["merge"]["finishUpdate"]["confirmation"];
+    (confirmation["state"] == "armed" && confirmation["ref"].is_string()).then_some(confirmation)
+}
+
+/// Record a decision about a Finish confirmation as a runtime event of the task.
+/// Returns the event id; `None` when the task has no runtime record to hold it.
+pub(crate) fn record_decision(
+    root: &Path,
+    project: &str,
+    task: &str,
+    payload: Value,
+) -> Option<i64> {
+    let store = context::open(root, OpenMode::RuntimeValidate)
+        .ok()
+        .flatten()?;
+    store
+        .write(|db| {
+            let runtime: Option<String> = db
+                .query_row(
+                    "SELECT e.runtime_task_id FROM workspace_tasks w JOIN workspace_executions e
+                     ON e.execution_id=w.execution_id AND e.task_id=w.task_id
+                     WHERE w.project_id=? AND w.task_id=?",
+                    (project, task),
+                    |r| r.get(0),
+                )
+                .optional()?;
+            match runtime {
+                Some(runtime) => Ok(Some(cortex_core::lifecycle::event_tx(
+                    db,
+                    &runtime,
+                    CONFIRMATION_EVENT,
+                    payload,
+                )?)),
+                None => Ok(None),
+            }
+        })
+        .ok()
+        .flatten()
+}
+
+/// The owner's Finish confirmation for this update: kept armed for the fresh result, the
+/// next cycle of the same confirmation, or released once the target kept moving.
+fn confirmation(plan: &effects::Plan<'_>, record: &Value, head: &str) -> Value {
+    let prior = armed(record).filter(|c| plan.params["finishConfirmation"] == c["ref"]);
+    let cycle = prior.map_or(1, |c| c["cycle"].as_u64().unwrap_or(1) + 1);
+    let reference = prior
+        .map(|c| c["ref"].clone())
+        .unwrap_or_else(|| json!(format!("fc-{}", settings::unique())));
+    let accepted = &record["acceptance"];
+    let mut confirmation = json!({
+        "ref": reference, "state": "armed", "cycle": cycle, "at": now_ms(),
+        "method": "squash", "targetBranch": plan.target, "message": plan.message,
+        "deleteWorktree": plan.params["deleteWorktree"] != false,
+        "acceptedVersion": prior.map_or(accepted["version"].clone(), |c| c["acceptedVersion"].clone()),
+        "acceptedDigest": prior.map_or(accepted["digest"].clone(), |c| c["acceptedDigest"].clone()),
+        "acceptedHead": head,
+    });
+    if cycle > CONFIRMATION_CYCLES {
+        confirmation["state"] = json!("released");
+        confirmation["reason"] = json!("target_moved_again");
+    }
+    let decision = if cycle > CONFIRMATION_CYCLES {
+        "released"
+    } else {
+        "armed"
+    };
+    if let Some(event) = record_decision(
+        plan.root,
+        plan.project,
+        plan.task,
+        json!({"decision":decision,"ref":confirmation["ref"],"cycle":cycle,
+            "reason":confirmation["reason"],"targetBranch":plan.target}),
+    ) {
+        confirmation["event"] = json!(event);
+    }
+    confirmation
+}
+
+/// Release the armed Finish confirmation `reference` of a task (the runtime could not
+/// finish under it), recording why. Nothing else of the task changes.
+pub(crate) fn release(
+    root: &Path,
+    state: &Path,
+    project: &str,
+    task: &str,
+    reference: &str,
+    reason: &str,
+) -> Result<bool> {
+    let released = {
+        let _lock = settings::Lock::new(state, "machine.lock")?;
+        let mut product = crate::machine::native::product(state, project)?;
+        let confirmation = &mut product["tasks"][task]["merge"]["finishUpdate"]["confirmation"];
+        if confirmation["ref"] != reference || confirmation["state"] != "armed" {
+            false
+        } else {
+            confirmation["state"] = json!("released");
+            confirmation["reason"] = json!(reason);
+            settings::write_json(&product_path(state, project)?, &product)?;
+            true
+        }
+    };
+    if released {
+        record_decision(
+            root,
+            project,
+            task,
+            json!({"decision":"released","ref":reference,"reason":reason}),
+        );
+    }
+    Ok(released)
+}
+
+/// Why the current task head is more than the accepted result plus the target merge and
+/// its conflict resolution, or `None` when it is exactly that. The merge commit must be
+/// the recorded one with the accepted head and the target as parents, nothing may be
+/// uncommitted, and every path that differs from Git's own automatic merge of the two
+/// must be one Git reported as conflicting.
+pub(crate) async fn beyond_update(
+    path: &Path,
+    record: &Value,
+    git: &mut Git,
+) -> Result<Option<&'static str>> {
+    let merge = &record["merge"];
+    let (Some(source), Some(target), Some(revision)) = (
+        merge["sourceRevision"].as_str(),
+        merge["targetRevision"].as_str(),
+        merge["freshChecks"]["revision"].as_str(),
+    ) else {
+        return Ok(Some("merge_record_incomplete"));
+    };
+    if merge["finished"] != true {
+        return Ok(Some("merge_not_finished"));
+    }
+    let head = git.out(path, &["rev-parse", "HEAD"]).await?;
+    if head.trim() != revision {
+        return Ok(Some("commits_after_merge"));
+    }
+    let parents = git
+        .out(path, &["show", "-s", "--format=%P", revision])
+        .await?;
+    if !parents.split_whitespace().eq([source, target]) {
+        return Ok(Some("merge_parents_changed"));
+    }
+    let local = git
+        .out(
+            path,
+            &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        )
+        .await?;
+    if !local.is_empty() {
+        return Ok(Some("uncommitted_changes"));
+    }
+    // Git's own merge of the two sides; with conflicts it exits 1 and lists the
+    // conflicting paths after the tree.
+    let (_, automatic) = git
+        .out_any(
+            path,
+            &[
+                "merge-tree",
+                "--write-tree",
+                "--name-only",
+                "--no-messages",
+                source,
+                target,
+            ],
+        )
+        .await?;
+    let mut lines = automatic.lines();
+    let Some(tree) = lines.next().map(str::trim).filter(|t| !t.is_empty()) else {
+        return Ok(Some("automatic_merge_unavailable"));
+    };
+    let conflicted: std::collections::BTreeSet<&str> =
+        lines.map(str::trim).filter(|l| !l.is_empty()).collect();
+    let differs = git
+        .out(
+            path,
+            &["diff", "--name-only", "--no-renames", tree, revision],
+        )
+        .await?;
+    if differs
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .any(|changed| !conflicted.contains(changed))
+    {
+        return Ok(Some("changes_beyond_merge"));
+    }
+    Ok(None)
+}
+
+/// Whether the owner answered a question asked since the confirmation was armed with
+/// anything but the coordinator's recommended option: that answer may have changed the
+/// result, so the owner accepts it himself.
+pub(crate) fn owner_answer_changed(
+    db: &rusqlite::Connection,
+    runtime: &str,
+    confirmation: &Value,
+) -> cortex_core::CoreResult<bool> {
+    let since = confirmation["event"].as_i64().unwrap_or(0);
+    let mut answers = db.prepare(
+        "SELECT payload_json FROM runtime_events WHERE task_id=? AND id>? AND type='USER_ANSWER_RECEIVED' ORDER BY id",
+    )?;
+    let answers = answers
+        .query_map((runtime, since), |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for answer in answers {
+        let answer: Value = serde_json::from_str(&answer).unwrap_or(Value::Null);
+        let (Some(question), Some(selected)) = (
+            answer["question_id"].as_str(),
+            answer["selected_option_index"].as_u64(),
+        ) else {
+            return Ok(true);
+        };
+        let asked: Option<String> = db
+            .query_row(
+                "SELECT payload_json FROM runtime_events WHERE task_id=? AND type='USER_QUESTION_REQUESTED'
+                 AND json_extract(payload_json,'$.question_id')=? ORDER BY id DESC LIMIT 1",
+                (runtime, question),
+                |r| r.get(0),
+            )
+            .optional()?;
+        let asked: Value = asked
+            .and_then(|a| serde_json::from_str(&a).ok())
+            .unwrap_or(Value::Null);
+        let recommended = asked["options"]
+            .as_array()
+            .and_then(|options| options.get(selected as usize))
+            .is_some_and(|option| option["recommended"] == true);
+        if !recommended {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
 
 /// The runtime revision the fresh result must come after (`task_merge::fresh_needed`).
 fn runtime_floor(root: &Path, project: &str, task: &str) -> Value {
@@ -57,7 +308,6 @@ pub(super) async fn bring_in(
     }
     let target_revision = super::update::target_revision(path, target, git).await?;
     let before = task_merge::abort_snapshot(path, git).await?;
-    let marker = json!({"target":target,"targetRevision":target_revision,"at":now_ms()});
     // A merge commit even when Git could fast-forward: the finished-merge record names
     // the task head and the target revision as its two parents.
     let merged = git
@@ -75,7 +325,8 @@ pub(super) async fn bring_in(
             ],
         )
         .await?;
-    if !merged {
+    let stopped = !merged;
+    if stopped {
         let (stop, other) = git.merge_marker(path).await?;
         if other || !stop.try_exists()? {
             if git.out(path, &["rev-parse", "HEAD"]).await?.trim() == head {
@@ -86,6 +337,16 @@ pub(super) async fn bring_in(
             }
             return Err(refuse("integration_unknown", "Git may have changed the task branch. Inspect it in Git before requesting another action; nothing was retried."));
         }
+    }
+    let confirmation = confirmation(plan, &product["tasks"][plan.task], &head);
+    let then = if confirmation["state"] == "armed" {
+        format!("Cortex merges into {target} by itself when the fresh checks pass.")
+    } else {
+        "Finish is available again when the new result is ready.".to_owned()
+    };
+    let marker = json!({"target":target,"targetRevision":target_revision,"at":now_ms(),
+        "confirmation":confirmation});
+    if stopped {
         let mut merge = conflicts::retain(
             path,
             plan.source,
@@ -110,7 +371,7 @@ pub(super) async fn bring_in(
         return Ok(json!({
             "done": false, "updating": true, "handback": "conflict", "conflictId": conflict_id,
             "reason": format!(
-                "{target} moved on, and bringing it into the task branch stopped at {n} conflicting file{}. Cortex is updating the task: its coordinator resolves the conflict and asks you in the conversation only if a product decision is needed. {target} was not changed. Finish is available again when the new result is ready.",
+                "{target} moved on, and bringing it into the task branch stopped at {n} conflicting file{}. Cortex is updating the task: its coordinator resolves the conflict and asks you in the conversation only if a product decision is needed. {target} was not changed. {then}",
                 if n == 1 { "" } else { "s" }
             ),
         }));
@@ -142,7 +403,7 @@ pub(super) async fn bring_in(
     Ok(json!({
         "done": false, "updating": true, "handback": "fresh_checks", "conflictId": conflict_id,
         "reason": format!(
-            "{target} moved on, so Cortex brought it into the task branch without conflicts and is running fresh review and verification of the updated result. {target} was not changed. Finish is available again when the new result is ready."
+            "{target} moved on, so Cortex brought it into the task branch without conflicts and is running fresh review and verification of the updated result. {target} was not changed. {then}"
         ),
     }))
 }
@@ -222,6 +483,51 @@ mod tests {
             .is_empty());
         record["merge"]["handoff"] = json!({"state":"active"});
         assert!(next_request(&record, "p", "e").is_none());
+    }
+
+    #[test]
+    fn only_an_answer_with_the_recommended_option_keeps_the_confirmation() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE runtime_events(id INTEGER PRIMARY KEY, task_id TEXT, type TEXT, payload_json TEXT)",
+        )
+        .unwrap();
+        let event = |kind: &str, payload: Value| {
+            db.execute(
+                "INSERT INTO runtime_events(task_id,type,payload_json) VALUES ('r',?,?)",
+                (kind, payload.to_string()),
+            )
+            .unwrap();
+            db.last_insert_rowid()
+        };
+        let armed = event(CONFIRMATION_EVENT, json!({"decision":"armed"}));
+        let confirmation = json!({"ref":"fc-1","state":"armed","event":armed});
+        assert!(!owner_answer_changed(&db, "r", &confirmation).unwrap());
+        event(
+            "USER_QUESTION_REQUESTED",
+            json!({"question_id":"q1","options":[
+            {"label":"Keep the task's logic","recommended":true},{"label":"Keep dev's logic"}]}),
+        );
+        event(
+            "USER_ANSWER_RECEIVED",
+            json!({"question_id":"q1","selected_option_index":0}),
+        );
+        assert!(!owner_answer_changed(&db, "r", &confirmation).unwrap());
+        // Another option, or a written answer, may change the result.
+        event(
+            "USER_QUESTION_REQUESTED",
+            json!({"question_id":"q2","options":[
+            {"label":"A","recommended":true},{"label":"B"}]}),
+        );
+        let other = event(
+            "USER_ANSWER_RECEIVED",
+            json!({"question_id":"q2","selected_option_index":1}),
+        );
+        assert!(owner_answer_changed(&db, "r", &confirmation).unwrap());
+        let later = json!({"ref":"fc-1","state":"armed","event":other});
+        assert!(!owner_answer_changed(&db, "r", &later).unwrap());
+        event("USER_ANSWER_RECEIVED", json!({"question_id":"q2"}));
+        assert!(owner_answer_changed(&db, "r", &later).unwrap());
     }
 
     #[test]

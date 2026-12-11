@@ -383,13 +383,17 @@ export function sprintOutputWait(sprint: Sprint | null, taskId: string, pending?
  *  product decision), then fresh review and verification run. Null once the fresh result is ready,
  *  and whenever the existing merge controls are the way forward (a handoff that returned, a request
  *  that could not be confirmed or was not sent). */
-export function finishUpdateState(task: Task): { kind: "question" | "updating"; target: string; text: string } | null {
+export function finishUpdateState(task: Task): { kind: "question" | "updating"; target: string; text: string; merges: boolean } | null {
   const merge = task.merge, target = merge?.finishUpdate?.target;
   if (!merge || !target || task.status === "done" || task.status === "closed_unverified") return null;
-  if (task.status === "needs_you") return { kind: "question", target, text: "Waiting for your answer in the conversation" };
+  // While the owner's Finish confirmation is armed, Cortex accepts the fresh result and merges by itself.
+  const armed = merge.finishUpdate?.confirmation?.state === "armed";
+  if (task.status === "needs_you") return { kind: "question", target, text: "Waiting for your answer in the conversation", merges: armed };
+  const text = armed ? `Updating from ${target}… Cortex will merge when checks pass` : `Updating from ${target}…`;
   const resolving = !merge.finished && task.conflict !== "none" && merge.handoff?.state === "active";
-  const checking = merge.finished && merge.freshChecks?.state === "requested" && task.status !== "review" && task.status !== "ready_to_merge";
-  return resolving || checking ? { kind: "updating", target, text: `Updating from ${target}…` } : null;
+  const checking = merge.finished && merge.freshChecks?.state === "requested" && task.status !== "ready_to_merge" &&
+    (task.status !== "review" || (armed && task.reviewActions?.accept !== false && task.reviewActions?.acknowledgeOpenChecks !== true));
+  return resolving || checking ? { kind: "updating", target, text, merges: armed } : null;
 }
 
 /** Observed phases of a working task that are not running work. */

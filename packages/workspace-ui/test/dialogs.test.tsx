@@ -197,6 +197,22 @@ it("compares with a moved target and confirms in one click, then says Cortex is 
   expect(active()).toBeNull();
 });
 
+it("says Cortex merges by itself once checks pass when the confirmation stays armed", async () => {
+  const h = mount(true, "", [], undefined, false, { available: true, default: true, afterCommit: true });
+  const updated = structuredClone(h.state);
+  updated.tasks[0].integrationFacts = { ...updated.tasks[0].integrationFacts!, behindTarget: 2 };
+  h.script.emit(projection("2", updated));
+  await settle();
+  h.open({ kind: "merge", taskId: "t", how: "squash" });
+  button("Confirm merge into main").click();
+  h.script.receipt(true, undefined, "updating_from_target", "main moved on. Cortex merges into main by itself when the fresh checks pass.");
+  await settle();
+  const note = active()!.querySelector("[data-finish-updating]")?.textContent ?? "";
+  expect(note).toContain("Updating from main… Cortex will merge when checks pass");
+  expect(note).toContain("Nothing else is needed from you");
+  expect(button("Confirm merge into main")).toBeUndefined();
+});
+
 it.each([
   { status: "working" as const, text: "Updating from main…", open: false },
   { status: "needs_you" as const, text: "Waiting for your answer in the conversation", open: true },

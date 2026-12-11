@@ -2390,13 +2390,24 @@ async fn finish_with_moved_target(conflicting: bool) {
     assert!(reply["reason"]
         .as_str()
         .unwrap()
-        .contains("Finish is available again"));
+        .contains("Cortex merges into main by itself when the fresh checks pass"));
     // The target is untouched and the worktree folder stays until a real squash.
     assert_eq!(git(&env.root, &["rev-parse", "main"]), target);
     assert!(wt.exists());
     let saved = env.overlay();
     assert!(saved["acceptance"].is_null());
     assert_eq!(saved["merge"]["finishUpdate"]["target"], "main");
+    // The owner's confirmation stays armed for the fresh result, with his choices.
+    let confirmation = &saved["merge"]["finishUpdate"]["confirmation"];
+    assert_eq!(confirmation["state"], "armed");
+    assert_eq!(confirmation["cycle"], 1);
+    assert_eq!(confirmation["method"], "squash");
+    assert_eq!(confirmation["targetBranch"], "main");
+    assert_eq!(confirmation["message"], "Owner squash");
+    assert_eq!(confirmation["deleteWorktree"], true);
+    assert_eq!(confirmation["acceptedVersion"], "2");
+    assert_eq!(confirmation["acceptedDigest"], "d");
+    assert!(confirmation["ref"].as_str().unwrap().starts_with("fc-"));
     assert_eq!(saved["merge"]["conflictId"], reply["conflictId"]);
     let accepted = git(
         &wt,
@@ -2519,4 +2530,196 @@ async fn the_folder_can_go_when_its_only_local_work_is_the_accepted_result() {
     assert!(!all_local(committed).await);
     fs::write(wt.join("a.txt"), "edited after acceptance\n").unwrap();
     assert!(!all_local(record).await);
+}
+
+/// The same Finish confirmation brings a moving target in twice; the third time the
+/// owner decides again.
+#[tokio::test]
+async fn a_finish_confirmation_follows_a_moving_target_twice_then_is_released() {
+    let env = Env::new("moving-target");
+    let (wt, record) = accepted_worktree(&env);
+    let mut product =
+        json!({"tasks":{"t1":record},"sprints":[],"drafts":{},"messages":[],"comments":{}});
+    settings::write_json(&product_path(&env.state, "p1").unwrap(), &product).unwrap();
+    let verified = json!({"resultId":"r1","version":2});
+    let mut reference = Value::Null;
+    for cycle in 1..=3u64 {
+        fs::write(env.root.join(format!("main{cycle}.txt")), "main moved\n").unwrap();
+        git(&env.root, &["add", "."]);
+        git(&env.root, &["commit", "-q", "-m", "Main moved"]);
+        let mut params = json!({"confirmed":true,"taskId":"t1","digest":"d","method":"squash",
+            "message":"Owner squash","deleteWorktree":false});
+        if cycle > 1 {
+            // The runtime's own run of the same confirmation after a fresh result.
+            params["finishConfirmation"] = reference.clone();
+            product["tasks"]["t1"]["acceptance"] = json!({"version":"3","digest":"d"});
+        }
+        let plan = effects::Plan {
+            root: &env.root,
+            project: "p1",
+            state: &env.state,
+            task: "t1",
+            path: &wt,
+            source: "task",
+            target: "main",
+            method: "squash",
+            message: "Owner squash",
+            params: &params,
+            verified: &verified,
+            pending_paths: vec![],
+            target_tree: Some(env.root.clone()),
+            automatic: false,
+            already_landed: false,
+            verified_no_effect: false,
+            external_commit: None,
+            external_checkout_id: None,
+            owned_worktree: true,
+            commit_accepted: cycle == 1,
+            update_first: true,
+        };
+        let reply = effects::apply(&plan, &mut product, &mut Git::new())
+            .await
+            .unwrap();
+        assert_eq!(reply["updating"], true, "{reply}");
+        let confirmation = env.overlay()["merge"]["finishUpdate"]["confirmation"].clone();
+        assert_eq!(confirmation["cycle"], cycle);
+        assert_eq!(confirmation["deleteWorktree"], false);
+        // The owner's accepted version stays the one he confirmed Finish for.
+        assert_eq!(confirmation["acceptedVersion"], "2");
+        if cycle == 1 {
+            reference = confirmation["ref"].clone();
+        } else {
+            assert_eq!(confirmation["ref"], reference);
+        }
+        if cycle <= finish_update::CONFIRMATION_CYCLES {
+            assert_eq!(confirmation["state"], "armed");
+            assert!(reply["reason"].as_str().unwrap().contains("by itself"));
+        } else {
+            assert_eq!(confirmation["state"], "released");
+            assert_eq!(confirmation["reason"], "target_moved_again");
+            assert!(reply["reason"]
+                .as_str()
+                .unwrap()
+                .contains("Finish is available again"));
+            assert!(finish_update::armed(&env.overlay()).is_none());
+        }
+        product =
+            settings::read_json(&product_path(&env.state, "p1").unwrap(), Value::Null).unwrap();
+    }
+}
+
+/// The runtime accepts under the owner's confirmation only a head that is exactly the
+/// accepted result merged with the target, plus the resolution of conflicting files.
+#[tokio::test]
+async fn only_the_target_merge_and_its_conflict_resolution_are_accepted_for_the_owner() {
+    for conflicting in [false, true] {
+        let env = Env::new("beyond-update");
+        let (wt, record) = accepted_worktree(&env);
+        let (file, text) = if conflicting {
+            ("a.txt", "main change\n")
+        } else {
+            ("c.txt", "main file\n")
+        };
+        fs::write(env.root.join(file), text).unwrap();
+        git(&env.root, &["add", "."]);
+        git(&env.root, &["commit", "-q", "-m", "Main moved"]);
+        let mut product =
+            json!({"tasks":{"t1":record},"sprints":[],"drafts":{},"messages":[],"comments":{}});
+        settings::write_json(&product_path(&env.state, "p1").unwrap(), &product).unwrap();
+        let params = json!({"confirmed":true,"taskId":"t1","digest":"d","method":"squash",
+            "message":"Owner squash"});
+        let verified = json!({"resultId":"r1","version":2});
+        let plan = effects::Plan {
+            root: &env.root,
+            project: "p1",
+            state: &env.state,
+            task: "t1",
+            path: &wt,
+            source: "task",
+            target: "main",
+            method: "squash",
+            message: "Owner squash",
+            params: &params,
+            verified: &verified,
+            pending_paths: vec![],
+            target_tree: Some(env.root.clone()),
+            automatic: false,
+            already_landed: false,
+            verified_no_effect: false,
+            external_commit: None,
+            external_checkout_id: None,
+            owned_worktree: true,
+            commit_accepted: true,
+            update_first: true,
+        };
+        effects::apply(&plan, &mut product, &mut Git::new())
+            .await
+            .unwrap();
+        let mut saved = env.overlay();
+        if conflicting {
+            // The coordinator resolves the conflicting file; the runtime commits the merge.
+            fs::write(wt.join("a.txt"), "resolved\n").unwrap();
+            git(&wt, &["add", "a.txt"]);
+            git(&wt, &["commit", "-q", "--no-edit"]);
+            saved["merge"]["finished"] = json!(true);
+            saved["merge"]["freshChecks"] =
+                json!({"state":"requested","revision":git(&wt, &["rev-parse", "HEAD"])});
+        }
+        let beyond = |record: Value| {
+            let wt = wt.clone();
+            async move {
+                finish_update::beyond_update(&wt, &record, &mut Git::new())
+                    .await
+                    .unwrap()
+            }
+        };
+        assert_eq!(beyond(saved.clone()).await, None);
+        // Anything uncommitted is more than the update.
+        fs::write(wt.join("extra.txt"), "more\n").unwrap();
+        assert_eq!(beyond(saved.clone()).await, Some("uncommitted_changes"));
+        fs::remove_file(wt.join("extra.txt")).unwrap();
+        if conflicting {
+            // A resolution that also changed a file that did not conflict.
+            git(&wt, &["reset", "-q", "--soft", "HEAD"]);
+            fs::write(wt.join("b.txt"), "changed while resolving\n").unwrap();
+            git(&wt, &["commit", "-q", "--amend", "-a", "--no-edit"]);
+            saved["merge"]["freshChecks"]["revision"] = json!(git(&wt, &["rev-parse", "HEAD"]));
+            assert_eq!(beyond(saved.clone()).await, Some("changes_beyond_merge"));
+        } else {
+            // A commit after the merge.
+            fs::write(wt.join("extra.txt"), "more\n").unwrap();
+            git(&wt, &["add", "extra.txt"]);
+            git(&wt, &["commit", "-q", "-m", "More"]);
+            assert_eq!(beyond(saved.clone()).await, Some("commits_after_merge"));
+        }
+    }
+}
+
+/// A confirmation the runtime could not finish under is released with its reason; a
+/// different or already released one is left alone.
+#[test]
+fn a_finish_confirmation_is_released_only_by_its_own_reference() {
+    let env = Env::new("release");
+    let record = json!({"merge":{"finishUpdate":{"confirmation":{"ref":"fc-1","state":"armed"}}}});
+    settings::write_json(
+        &product_path(&env.state, "p1").unwrap(),
+        &json!({"tasks":{"t1":record}}),
+    )
+    .unwrap();
+    assert!(finish_update::armed(&env.overlay()).is_some());
+    assert!(!finish_update::release(&env.root, &env.state, "p1", "t1", "fc-2", "x").unwrap());
+    assert!(finish_update::release(
+        &env.root,
+        &env.state,
+        "p1",
+        "t1",
+        "fc-1",
+        "integration_conflict"
+    )
+    .unwrap());
+    let confirmation = env.overlay()["merge"]["finishUpdate"]["confirmation"].clone();
+    assert_eq!(confirmation["state"], "released");
+    assert_eq!(confirmation["reason"], "integration_conflict");
+    assert!(finish_update::armed(&env.overlay()).is_none());
+    assert!(!finish_update::release(&env.root, &env.state, "p1", "t1", "fc-1", "again").unwrap());
 }

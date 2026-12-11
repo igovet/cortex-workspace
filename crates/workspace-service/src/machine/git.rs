@@ -806,6 +806,12 @@ impl Git {
     pub(super) async fn success(&mut self, path: &Path, a: &[&str]) -> Result<bool> {
         Ok(self.run(path, args(a), false, None).await?.ok)
     }
+    /// Standard output whatever the exit status, for commands whose non-zero status is
+    /// an answer (such as `merge-tree` reporting conflicts).
+    pub(super) async fn out_any(&mut self, path: &Path, a: &[&str]) -> Result<(bool, String)> {
+        let out = self.run(path, args(a), false, None).await?;
+        Ok((out.ok, out.text))
+    }
     pub async fn is_repo(&mut self, path: &Path) -> Result<bool> {
         let out = match self
             .run(

@@ -1042,6 +1042,20 @@ async fn squash(
         plan,
         source_head,
     );
+    // A squash run under the owner's Finish confirmation uses it up.
+    let confirmation = &mut product["tasks"][plan.task]["merge"]["finishUpdate"]["confirmation"];
+    if plan.params["finishConfirmation"].is_string()
+        && confirmation["ref"] == plan.params["finishConfirmation"]
+    {
+        confirmation["state"] = json!("used");
+        super::finish_update::record_decision(
+            plan.root,
+            plan.project,
+            plan.task,
+            json!({"decision":"completed","ref":plan.params["finishConfirmation"],
+                "targetBranch":plan.target,"deleteWorktree":plan.params["deleteWorktree"]}),
+        );
+    }
     save(plan, product)?;
     remove_temp(plan, &temporary, git).await;
     // The merge is recorded before optional cleanup: cleanup failure cannot undo it.

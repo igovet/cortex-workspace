@@ -16,6 +16,7 @@ use std::{
 };
 
 const PASS_EVERY: Duration = Duration::from_secs(2);
+mod finish_confirmation;
 mod planning;
 #[cfg(test)]
 pub(super) use planning::validate_tasks;
@@ -2520,6 +2521,8 @@ impl Service {
         let product = self
             .product_call("product.board", project, json!({}))
             .await?;
+        // An owner's Finish that waits for the fresh result of its target update.
+        self.finish_confirmations(project, &product).await;
         if product["sprints"].as_array().is_some_and(|sprints| {
             sprints
                 .iter()

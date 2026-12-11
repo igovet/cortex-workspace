@@ -477,6 +477,35 @@ pub async fn accept(
     accept_inner(root, project, task, state, product, p, git, false).await
 }
 
+/// Release an armed Finish confirmation, with its reason on the record and as an event,
+/// and answer with the owner-facing refusal. The caller holds the product for writing.
+fn release_confirmation(
+    root: &Path,
+    state: &Path,
+    project: &str,
+    task: &str,
+    product: &mut Value,
+    confirmation: &Value,
+    reason: &str,
+) -> Result<Refused> {
+    let saved = &mut product["tasks"][task]["merge"]["finishUpdate"]["confirmation"];
+    if saved["ref"] == confirmation["ref"] {
+        saved["state"] = json!("released");
+        saved["reason"] = json!(reason);
+        settings::write_json(&product_path(state, project)?, product)?;
+    }
+    super::integration::finish_update::record_decision(
+        root,
+        project,
+        task,
+        json!({"decision":"released","ref":confirmation["ref"],"reason":reason}),
+    );
+    Ok(refuse(
+        "finish_confirmation_released",
+        "The fresh result differs from the accepted one by more than the target update, so Cortex did not accept it for you. Review it, accept it and finish the task yourself.",
+    ))
+}
+
 pub(super) fn finish_branch(value: &Value) -> Option<&str> {
     value.as_str().filter(|branch| !branch.trim().is_empty())
 }
@@ -656,6 +685,38 @@ async fn accept_inner(
         None => super::retention::task_path(root, &record, git).await?,
     };
     let finish_consent = automatic_finish_consent(product, task, p)?;
+    // The runtime accepting a fresh result under the owner's armed Finish confirmation
+    // (`integration::finish_update`): only a result that passed review and verification
+    // with nothing open, and that differs from the accepted one only by the target
+    // merge and its conflict resolution. Anything else releases the confirmation and
+    // the owner accepts as usual.
+    use super::integration::finish_update;
+    let confirmation = match p.get("finishConfirmation").filter(|r| !r.is_null()) {
+        None => None,
+        Some(reference) => {
+            let armed = finish_update::armed(&product["tasks"][task])
+                .filter(|c| c["ref"] == *reference)
+                .cloned()
+                .ok_or_else(|| {
+                    refuse(
+                        "finish_confirmation_unavailable",
+                        "The owner's Finish confirmation for this task is no longer armed.",
+                    )
+                })?;
+            if p["acknowledgeOpenChecks"] == true {
+                return Err(refuse(
+                    "invalid_request",
+                    "A Finish confirmation never accepts open checks.",
+                ));
+            }
+            if let Some(reason) = finish_update::beyond_update(&path, &record, git).await? {
+                return Err(release_confirmation(
+                    root, state, project, task, product, &armed, reason,
+                )?);
+            }
+            Some(armed)
+        }
+    };
     if let Some(consent) = finish_consent.as_ref() {
         let current_target = if consent["targetBranch"].is_null() {
             checkout.is_none() && crate::native_effects::no_repository(&path).await
@@ -742,6 +803,14 @@ async fn accept_inner(
     let accepted: Result<Value> = store.write(|db| Ok((|| {
         // Start/owner replacement cannot race evidence validation and overlay replacement.
         let (actions, counts, runtime_task) = validate(db, &store, root, project, task, &record, p, native.as_ref().ok())?;
+        if let Some(confirmation) = &confirmation {
+            if finish_update::owner_answer_changed(db, &runtime_task, confirmation).map_err(context::core)? {
+                return Err(refuse("finish_confirmation_released", "owner_answer"));
+            }
+            cortex_core::lifecycle::event_tx(db, &runtime_task, finish_update::CONFIRMATION_EVENT,
+                json!({"decision":"accepted","ref":confirmation["ref"],"version":p["version"],"digest":p["digest"],
+                    "acceptedVersion":confirmation["acceptedVersion"]})).map_err(context::core)?;
+        }
         if automatic || finish_consent.is_some() {
             if crate::native_driver::sprints::unsettled_task_effects(db, &runtime_task)
                 .map_err(context::core)?.is_some()
@@ -770,6 +839,10 @@ async fn accept_inner(
                 json!({"head":source.head,"branch":source.branch,"content":source.content});
             if let Some(w) = &checkout { record["acceptance"]["commitSource"]["checkoutId"] = json!(w.id); }
         }
+        if let Some(confirmation) = &confirmation {
+            record["acceptance"]["acceptedBy"] = json!("runtime");
+            record["acceptance"]["finishConfirmation"] = confirmation["ref"].clone();
+        }
         if automatic {
             record["acceptance"]["automatic"] = json!(true);
         } else if let Some(consent) = finish_consent.as_ref() {
@@ -779,6 +852,19 @@ async fn accept_inner(
         settings::write_json(&product_path(state, project)?, product)?;
         Ok(json!({"done":true,"reclamation":product["tasks"][task]["reclamation"]}))
     })())).map_err(context::core)?;
+    if let (Err(refusal), Some(confirmation)) = (&accepted, &confirmation) {
+        if refusal.code == "finish_confirmation_released" {
+            return Err(release_confirmation(
+                root,
+                state,
+                project,
+                task,
+                product,
+                confirmation,
+                "owner_answer",
+            )?);
+        }
+    }
     if let (Err(refusal), Err(error)) = (&accepted, &native) {
         if refusal.code == "stale_result" {
             return Err(record_observation_refusal(

@@ -164,7 +164,9 @@ export type MergeState = MergeSeed & {
   } | null;
   freshChecks?: { state: "not_requested" | "request_unknown" | "requested"; revision: string; requestId?: string } | null;
   /** Set when the owner's Finish brought its moved target into the task branch: Cortex continues the update on its own. */
-  finishUpdate?: { target: string; targetRevision?: string; at?: number } | null;
+  finishUpdate?: { target: string; targetRevision?: string; at?: number;
+    /** The owner's Finish confirmation: while armed, Cortex accepts the fresh result and merges by itself once its checks pass. */
+    confirmation?: { ref: string; state: "armed" | "released" | "used"; cycle?: number; reason?: string; targetBranch?: string; deleteWorktree?: boolean } | null } | null;
   source: string; into: string; startedAt: number | null; handedAt: number | null; finishedAt: number | null;
   guidance: string | null; step: number; failure: string | null; finished: boolean;
   before: { status: TaskStatus; acceptance: Acceptance | null; result: Result | null; digest: string | null }; mock?: true;

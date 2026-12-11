@@ -36,4 +36,19 @@ describe("Finish update from the target", () => {
     const returned = state({ ...resolving, conflict: "conflict", status: "ready_to_merge", merge: { ...stoppedMerge(), finishUpdate: { target: "dev" }, handoff: { ...handoff, state: "returned" } } });
     expect(finishUpdateState(returned.tasks[0])).toBeNull();
   });
+  it("says Cortex merges by itself while the owner's Finish confirmation is armed", () => {
+    const armed = (patch: Partial<Task>): Partial<Task> => ({ ...checking, ...patch,
+      merge: { ...checking.merge!, finishUpdate: { target: "dev", confirmation: { ref: "fc-1", state: "armed", cycle: 1 } } } });
+    expect(view(state(armed({}))).fact.text).toBe("Updating from dev… Cortex will merge when checks pass");
+    expect(finishUpdateState(state(armed({})).tasks[0])?.merges).toBe(true);
+    // The fresh result is in review: Cortex accepts it under the confirmation, so the task still says so.
+    const ready = { status: "review" as const, reviewActions: { accept: true, reason: null, unblockAction: null } };
+    expect(view(state(armed(ready))).fact.text).toBe("Updating from dev… Cortex will merge when checks pass");
+    // A result whose checks did not pass goes to the owner's ordinary review.
+    expect(finishUpdateState(state(armed({ ...ready, reviewActions: { accept: false, reason: "A check failed", unblockAction: "request_changes" } })).tasks[0])).toBeNull();
+    expect(finishUpdateState(state(armed({ ...ready, reviewActions: { accept: true, reason: null, unblockAction: null, acknowledgeOpenChecks: true } })).tasks[0])).toBeNull();
+    // A released confirmation leaves the owner to accept and finish.
+    const released = { ...checking, status: "review" as const, merge: { ...checking.merge!, finishUpdate: { target: "dev", confirmation: { ref: "fc-1", state: "released" as const } } } };
+    expect(finishUpdateState(state(released).tasks[0])).toBeNull();
+  });
 });

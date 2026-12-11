@@ -1697,12 +1697,33 @@ stash or change of the target), and records the merge with `merge.finishUpdate`:
 
 Recorded checks are bound to the reviewed content, so they are not rerun over the
 merged tree; the fresh review and verification produce a new result instead.
-Meanwhile the dialog and the task status say **Updating from <target>…**, or
-**Waiting for your answer in the conversation** while a question is open, and the
-dialog offers no Confirm. Finish is available again when the new result is
-ready; the target is changed only by that later squash. A handoff that comes back
-unresolved, or a request that could not be confirmed, keeps the usual merge
-controls.
+
+The owner's confirmation stays armed on the merge record
+(`merge.finishUpdate.confirmation`: method, target, commit message, the **Delete
+worktree folder** choice and the accepted version it was given for), so the one
+click finishes the task. When the fresh result has passed the runtime's mandatory
+independent review and verification with no open check, the scheduler pass accepts
+it under that confirmation (`acceptance.acceptedBy: runtime` with the confirmation
+reference) and runs the same squash with the recorded choices, including deleting
+the worktree folder; the task is then closed for good. It accepts only a task head
+that is exactly the accepted result merged with the target plus the resolution of
+the files Git reported as conflicting: no later commit, nothing uncommitted and no
+other path that differs from Git's own merge of the two sides. A difference beyond
+that, an owner answer other than the coordinator's recommended option, or a squash
+that does not complete releases the confirmation, and the owner accepts and
+finishes as usual. A result whose review or verification fails goes through the
+usual repair, and the confirmation stays armed. If the target moves again before
+the squash, the same confirmation brings it in once more; after two updates it is
+released. Each decision (armed, accepted, released, completed) is recorded as a
+`WORKSPACE_FINISH_CONFIRMATION` runtime event.
+
+Meanwhile the dialog and the task status say **Updating from <target>… Cortex will
+merge when checks pass** (or **Updating from <target>…** once the confirmation was
+released), or **Waiting for your answer in the conversation** while a question is
+open, and the dialog offers no Confirm. Without an armed confirmation, Finish is
+available again when the new result is ready; the target is changed only by the
+squash. A handoff that comes back unresolved, or a request that could not be
+confirmed, keeps the usual merge controls.
 
 **Delete worktree folder** is also available when the worktree's only local work is
 the uncommitted accepted result (same content witness, no ignored files, no Git

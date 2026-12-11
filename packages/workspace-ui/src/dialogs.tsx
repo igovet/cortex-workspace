@@ -197,7 +197,8 @@ function Merge(props: { d: Of<"merge">; onClose: () => void }) {
   const updatesFirst = () => !same() && how() === "squash" && isBound() && !!behind();
   // Cortex is updating the task after a Finish: nothing to confirm until the new result is ready.
   const [started, setStarted] = createSignal<string>();
-  const updating = () => finishUpdateState(t()) ?? (started() ? { kind: "updating" as const, target: target(), text: `Updating from ${target()}…` } : null);
+  const updating = () => finishUpdateState(t()) ?? (started() ? { kind: "updating" as const, target: target(), merges: started()!.includes("by itself"),
+    text: started()!.includes("by itself") ? `Updating from ${target()}… Cortex will merge when checks pass` : `Updating from ${target()}…` } : null);
   // Its own confirmation: the update changes the reviewed tree and withdraws an acceptance, so it is never one press here.
   const update = () => ws.open({ kind: "update", taskId: t().id });
   // A result without acceptance is accepted for exactly this version on confirmation, then merged;
@@ -341,8 +342,8 @@ function Merge(props: { d: Of<"merge">; onClose: () => void }) {
     </div>
     <Show when={updating()}>{u => <div class="dlg-b ws-stale" role="status" aria-label="Updating the task" data-finish-updating>
       <span>{u().kind === "question"
-        ? <>Cortex is updating this task from <span class="mono">{u().target}</span>. {u().text}: the task's coordinator needs a decision about the conflicting changes. Finish will be available when the new result is ready.</>
-        : <>{u().text} Cortex brought <span class="mono">{u().target}</span> into the task branch and is checking the updated result again. Finish will be available when the new result is ready.</>}</span>
+        ? <>Cortex is updating this task from <span class="mono">{u().target}</span>. {u().text}: the task's coordinator needs a decision about the conflicting changes. {u().merges ? "Cortex merges by itself once the checks pass after your answer." : "Finish will be available when the new result is ready."}</>
+        : <>{u().text}{u().text.endsWith("…") ? "" : "."} Cortex brought <span class="mono">{u().target}</span> into the task branch and is checking the updated result again. {u().merges ? "Nothing else is needed from you." : "Finish will be available when the new result is ready."}</>}</span>
       <Show when={u().kind === "question"}><button class="btn btn-line btn-sm" onClick={() => { props.onClose(); ws.go({ name: "task", machine: view().machine.id, task: t().id }); }}>Open the conversation</button></Show>
     </div>}</Show>
     <Show when={!updating() && (currentRefusal() || needsReview())}><div class="dlg-b ws-stale" role="group" aria-label="Review required">
