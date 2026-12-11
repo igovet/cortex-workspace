@@ -179,6 +179,9 @@ A waiting verification polls every 250 ms and records `NATIVE_RESOURCE_WAITING` 
 `slots_in_use` and `slots_offered` measurements. The task's time breakdown
 (`counts.capacityReasons`) totals the waits and their time per reason, and the Work
 details list shows the heavy-command slot waits.
+A session start that finds the host user's one engine-start slot taken
+(`engine_start_slot`) asks for it again every 25 ms and rechecks its authority every
+250 ms, so it is not overtaken indefinitely by other starts that take a freed slot first.
 
 Verification uses the bounded pressure wait described above. Background Git
 fetch retains its separate one-fetch permit, host capacity checks and

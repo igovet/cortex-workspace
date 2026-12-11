@@ -660,6 +660,13 @@ fn slot_wait(code: &'static str, namespace: &str, limits: Limits) -> WaitReason 
 }
 
 const SAMPLE_CYCLE: Duration = Duration::from_millis(250);
+/// How often a queued engine start asks for the taken engine-start slot again. The slot is
+/// shared by every Cortex process of this user and freed after each handshake; other
+/// starters (short texts every 100 ms, new launches at once) take a freed slot first, so a
+/// slower retry can lose it again and again behind starts that each take milliseconds.
+/// A retry is one bind of an abstract socket; queued authority is still rechecked every
+/// [`SAMPLE_CYCLE`].
+const START_SLOT_RETRY: Duration = Duration::from_millis(25);
 const COMMAND_RECOVERY: Duration = Duration::from_secs(2);
 const COMMAND_ADMISSION_BOUND: Duration = Duration::from_secs(30);
 const STARTUP_RESERVE_KIB: u64 = 128 * 1024;
@@ -1341,8 +1348,12 @@ where
     R: Into<WaitReason>,
 {
     let mut notice: Option<(Notice, &'static str)> = None;
+    let mut authorized: Option<tokio::time::Instant> = None;
     loop {
-        authorize().await?;
+        if authorized.is_none_or(|at| at.elapsed() >= SAMPLE_CYCLE) {
+            authorize().await?;
+            authorized = Some(tokio::time::Instant::now());
+        }
         match try_launch()? {
             Ok(permit) => {
                 if let Some((notice, _)) = notice.take() {
@@ -1384,7 +1395,9 @@ where
                     .await?;
                     notice = Some((wait, code));
                 }
-                let interval = if matches!(
+                let interval = if code == "engine_start_slot" {
+                    START_SLOT_RETRY
+                } else if matches!(
                     code,
                     "heavy_command_slot"
                         | "command_launch_cycle"
@@ -1824,6 +1837,83 @@ mod tests {
             Some(19398656)
         );
         child.kill().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_queued_engine_start_takes_the_slot_between_other_starts() {
+        let identity = crate::native_effects::identity().unwrap();
+        let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+        assert!(crate::hermetic::is_private_home(&home));
+        let root = home.join(format!("resource-{identity}-start-slot"));
+        std::fs::create_dir(&root).unwrap();
+        let executor = tokio::task::spawn_blocking(move || {
+            Arc::new(StoreExecutor::open(crate::native_runtime::key(&root).unwrap()).unwrap())
+        })
+        .await
+        .unwrap();
+        let owner = receive(
+            executor
+                .publication(|store| {
+                    lifecycle::TaskMachine::new(store).create("t", "Start slot", "owner")
+                })
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        let limits = Limits {
+            critical_kib: 512 * 1024,
+            heavy_kib: 1536 * 1024,
+            slots: None,
+            auto_max: DEFAULT_AUTO_MAX,
+        };
+        let namespace = format!("cortex.test.{identity}");
+        // Another service starts engines back to back: each handshake holds the slot
+        // and the next start takes it again shortly after it is freed.
+        let held = bind_slot(&namespace, "engine.0").unwrap().unwrap();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let competitor = std::thread::spawn({
+            let (namespace, stop) = (namespace.clone(), stop.clone());
+            move || {
+                let mut held = Some(held);
+                while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(140));
+                    drop(held.take());
+                    std::thread::sleep(Duration::from_millis(60));
+                    held = bind_slot(&namespace, "engine.0").unwrap();
+                }
+            }
+        });
+        let authorized = std::sync::atomic::AtomicUsize::new(0);
+        let started = Instant::now();
+        let admitted = tokio::time::timeout(
+            Duration::from_secs(2),
+            wait_for_admission(
+                &executor,
+                "t",
+                None,
+                owner.epoch,
+                || {
+                    authorized.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    async { Ok(()) }
+                },
+                || {
+                    try_admit(
+                        || sample(16, 0.0, 16, Some(0.0)),
+                        limits,
+                        Work::Engine,
+                        &namespace,
+                    )
+                },
+            ),
+        )
+        .await;
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        drop(admitted.expect("a queued engine start lost every freed start slot").unwrap());
+        competitor.join().unwrap();
+        // Authority is rechecked on the sample cycle, not on every slot retry, and
+        // once more after admission.
+        let cycles = started.elapsed().as_millis() / SAMPLE_CYCLE.as_millis() + 2;
+        assert!(authorized.load(std::sync::atomic::Ordering::SeqCst) as u128 <= cycles + 1);
     }
 
     #[tokio::test]
