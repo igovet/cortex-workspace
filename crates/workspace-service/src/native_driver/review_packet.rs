@@ -497,6 +497,7 @@ impl NativeHost {
             }
         }
 
+        let base_commit = base.clone();
         #[cfg(test)]
         let barrier = self.review_packet_barrier.lock().unwrap().take();
         let (observation, draft, prepared) = tokio::task::spawn_blocking(move || {
@@ -520,6 +521,21 @@ impl NativeHost {
         else {
             return Ok(None);
         };
+        // The graph's view of the diff: changed symbols, their risk and direct callers.
+        // Left out, with a recorded reason, whenever the graph cannot say.
+        let intel = crate::native_code_intel::facts(
+            &self.mcp,
+            &observation.root,
+            base_commit.as_deref(),
+            true,
+            false,
+        )
+        .await;
+        if let Some(section) = intel.affected {
+            packet["affected_symbols"] = section;
+        }
+        crate::native_code_intel::record_skipped(&self.executor, task, "review_packet", &intel.skipped)
+            .await;
 
         let (t, o, n, a) = (
             task.to_owned(),

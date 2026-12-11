@@ -362,6 +362,11 @@ impl EarlyChecks {
         self.lock().get(task).map_or(0, |s| s.changed.len())
     }
 
+    /// How many times the task's checkout changed since its watch began.
+    pub(crate) fn generation(&self, task: &str) -> u64 {
+        self.lock().get(task).map_or(0, |s| s.generation)
+    }
+
     pub(crate) fn report(&self, task: &str) -> Value {
         let (results, root, changed, declared) = {
             let map = self.lock();
@@ -410,7 +415,7 @@ impl EarlyChecks {
                 }
             }
         });
-        WatchGuard { checks: self.clone(), task: task.to_owned(), handle }
+        WatchGuard { checks: self.clone(), task: task.to_owned(), handle, also: Vec::new() }
     }
 
     fn note_unobservable(&self, task: &str) {
@@ -427,11 +432,24 @@ pub(crate) struct WatchGuard {
     checks: EarlyChecks,
     task: String,
     handle: tokio::task::JoinHandle<()>,
+    /// Further jobs that live exactly as long as the watch.
+    also: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl WatchGuard {
+    pub(crate) fn also(mut self, job: tokio::task::JoinHandle<()>) -> Self {
+        self.also.push(job);
+        self
+    }
 }
 
 impl Drop for WatchGuard {
     fn drop(&mut self) {
         self.handle.abort();
+        for job in &self.also {
+            job.abort();
+        }
+        crate::native_code_intel::clear(&self.task);
         self.checks.stop(&self.task);
     }
 }
@@ -478,7 +496,16 @@ impl crate::native_sessions::NativeHost {
             .await
             .ok()?
             .unwrap_or_default();
-        Some(shared().watch(task, target, declared, sender))
+        // The code-memory test-impact hint is refreshed on the same quiet period.
+        let hint = crate::native_code_intel::watch_hint(
+            self.mcp.clone(),
+            self.executor.clone(),
+            task.to_owned(),
+            target.root.clone(),
+            DEBOUNCE,
+            POLL,
+        );
+        Some(shared().watch(task, target, declared, sender).also(hint))
     }
 }
 

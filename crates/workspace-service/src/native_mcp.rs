@@ -713,6 +713,77 @@ impl Registry {
         }
         Ok(())
     }
+    /// One runtime-owned, contained code-memory session over `root`: it indexes the
+    /// checkout in a private cache that vanishes with the session, then runs `calls`
+    /// (each addressed to the project the index created) and returns the project's name and their results.
+    /// The checkout is only read. `Err` is a stable reason code, never a stop: the caller
+    /// proceeds without the graph facts and records why.
+    pub(crate) async fn code_intel(
+        &self,
+        root: &Path,
+        calls: Vec<(&'static str, Value)>,
+        deadline: Duration,
+    ) -> Result<(String, Vec<Value>), &'static str> {
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let current;
+        let this = match self.reloaded() {
+            Ok(Some(fresh)) => {
+                current = fresh;
+                &current
+            }
+            Ok(None) => self,
+            Err(_) => return Err("invalid_mcp_registry"),
+        };
+        let server = this
+            .servers
+            .iter()
+            .find(|s| s.built_in && s.name == "codebase-memory-mcp")
+            .filter(|s| s.containment == Mode::Contained)
+            .ok_or("code_index_not_installed")?;
+        let executable = resolve(&server.command)
+            .or_else(|e| owner_resolve(&server.command).ok_or(e))
+            .map_err(|_| "executable_unavailable")?;
+        let id = crate::native_effects::identity().map_err(|_| "runtime_directory_unavailable")?;
+        let runtime = codebase_memory_runtime(
+            root,
+            std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
+            &format!("cbi-{}", &id[..12]),
+        )?;
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&runtime)
+            .map_err(|_| "runtime_directory_unavailable")?;
+        let _cleanup = Cleanup(runtime.clone());
+        // Only the built-in server's own containment applies; the channel never grants it.
+        let channel = Channel {
+            task: String::new(),
+            attempt: String::new(),
+            owner_epoch: 0,
+            principal: "runtime".into(),
+            role: "worker".into(),
+            profile: None,
+            stage: None,
+        };
+        let (launch, sandbox) = this.prepare(server, executable, &channel, root, &[], &runtime)?;
+        let sandbox = Arc::new(sandbox.ok_or("containment_unavailable")?);
+        let mut all = vec![(
+            "index_repository",
+            serde_json::json!({"repo_path":root,"mode":"fast","persistence":false}),
+        )];
+        all.extend(calls);
+        let mut results = code_session(&launch, sandbox, all, deadline).await?;
+        let project = code_payload(&results[0])
+            .filter(|p| p["status"] == "indexed")
+            .and_then(|p| p["project"].as_str().map(str::to_owned))
+            .ok_or("code_index_unavailable")?;
+        results.remove(0);
+        Ok((project, results))
+    }
     async fn attach_one(
         &self,
         server: &Server,
@@ -992,13 +1063,23 @@ async fn code_session(
         }
         write_frame(&mut input, &json!({"jsonrpc":"2.0","method":"notifications/initialized"})).await?;
         let mut results = Vec::new();
-        for (n, (name, arguments)) in calls.into_iter().enumerate() {
+        let mut project: Option<String> = None;
+        for (n, (name, mut arguments)) in calls.into_iter().enumerate() {
             let id = n as u64 + 2;
+            // Later calls of a session address the project the first one indexed.
+            if let (Some(project), Some(object)) = (&project, arguments.as_object_mut()) {
+                object.entry("project").or_insert_with(|| json!(project));
+            }
             write_frame(&mut input, &json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
                 "params":{"name":name,"arguments":arguments}})).await?;
             let reply = read_frame(&mut output).await?.ok_or(Error::Protocol)?;
             if reply["id"] != id {
                 return Err(Error::Protocol);
+            }
+            if project.is_none() {
+                project = code_payload(&reply["result"])
+                    .filter(|p| p["status"] == "indexed")
+                    .and_then(|p| p["project"].as_str().map(str::to_owned));
             }
             results.push(reply["result"].clone());
         }
@@ -2141,6 +2222,75 @@ mod tests {
         base
     }
     /// Run with the staged package executable, not an owner installation or account.
+    #[tokio::test]
+    #[ignore = "requires the bundled codebase-memory-mcp binary and Landlock"]
+    async fn runtime_code_intel_names_the_changed_symbol_and_its_callers_inside_containment() {
+        struct Scratch(PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let base = Scratch(scratch("code-intel"));
+        let root = base.0.join("project");
+        let home = base.0.join("home");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::write(
+            root.join("src/lib.rs"),
+            "pub fn helper(x: i32) -> i32 { x + 1 }\npub fn caller_a() -> i32 { helper(1) }\n\
+             pub fn caller_b() -> i32 { helper(2) }\n",
+        )
+        .unwrap();
+        let git = |args: &[&str]| {
+            assert!(std::process::Command::new("/usr/bin/git")
+                .env_clear()
+                .env("HOME", &home)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .current_dir(&root)
+                .status()
+                .unwrap()
+                .success());
+        };
+        git(&["init", "-q"]);
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "base"]);
+        let head = String::from_utf8(
+            std::process::Command::new("/usr/bin/git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&root)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/lib.rs"),
+            "pub fn helper(x: i32) -> i32 { x + 7 }\npub fn caller_a() -> i32 { helper(1) }\n\
+             pub fn caller_b() -> i32 { helper(2) }\n",
+        )
+        .unwrap();
+        let binary =
+            PathBuf::from(std::env::var_os("CORTEX_TEST_BUNDLED_CBM").expect("staged CBM path"));
+        let mut specs = builtin_specs(Path::new("/fixture/package/engines"));
+        specs["codebase-memory-mcp"]["command"] = json!(binary);
+        specs.as_object_mut().unwrap().remove("playwright");
+        let mut registry = Registry::parse(Some(&json!({"servers": specs})), home).unwrap();
+        registry.servers[0].built_in = true;
+        let facts = crate::native_code_intel::facts(&registry, &root, Some(head.trim()), true, true).await;
+        let affected = facts.affected.unwrap_or_else(|| panic!("skipped: {:?}", facts.skipped));
+        let lines = affected["lines"].as_array().unwrap();
+        assert_eq!(lines.len(), 1, "{affected}");
+        let line = lines[0].as_str().unwrap();
+        assert!(line.contains("helper") && line.contains("caller_a") && line.contains("caller_b"), "{line}");
+        assert!(line.starts_with("low "), "{line}");
+        // The pinned server selects no tests without coverage data: no hint, and a reason.
+        assert!(facts.tests.is_none());
+        assert_eq!(facts.skipped, [("test_impact_hint", "test_selection_unavailable")]);
+        // The session's private runtime is gone and the checkout holds no index files.
+        assert!(!root.join(".codebase-memory").exists());
+    }
+
     #[tokio::test]
     #[ignore = "requires the bundled codebase-memory-mcp binary and Landlock"]
     async fn cold_read_only_review_resolves_a_checkout_symbol() {

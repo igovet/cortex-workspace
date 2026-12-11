@@ -124,6 +124,11 @@ pub(super) fn capsule(
             crate::native_results::required_report_preflight(store, db, &credential.channel_id, i)
         })?;
         value["result_preflight"] = json!({"required_reports":reports});
+        // Which tests the changes so far touch, as the graph sees them: a suggestion for
+        // targeted runs while working; the final verification is complete regardless.
+        if let Some(hint) = crate::native_code_intel::hint(&i.task) {
+            value["test_impact_hint"] = hint;
+        }
     }
     if let Some(index) = code_index(store, &credential.channel_id, &i.task)? {
         value["code_index"] = index;

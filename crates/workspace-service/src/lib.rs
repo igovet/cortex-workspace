@@ -39,6 +39,7 @@ mod native_batch;
 mod native_build_cache;
 mod native_cargo;
 mod native_check_selection;
+mod native_code_intel;
 mod native_early_checks;
 mod native_change_set;
 #[doc(hidden)]
