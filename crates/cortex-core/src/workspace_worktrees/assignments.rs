@@ -376,7 +376,10 @@ pub(crate) fn hold_submission_tx(
                     |row| row.get::<_, String>(0),
                 )
                 .optional()?;
-            break;
+            // A copy the runtime settled itself holds no question: settle the next one.
+            if question.is_some() {
+                break;
+            }
         }
     }
     // Every copy was settled by the runtime itself (nothing unique, or only the state seeded
@@ -3642,8 +3645,8 @@ mod tests {
     }
 
     #[test]
-    fn planning_checkout_retry_preserves_conflicting_versions_until_reconciled() {
-        use crate::lifecycle::{domain, waits};
+    fn planning_checkout_conflict_keeps_both_versions_without_an_owner_question() {
+        use crate::lifecycle::domain;
 
         let fixture = Fixture::new();
         let (store, trees, owner) = setup(&fixture);
@@ -3680,131 +3683,52 @@ mod tests {
             .unwrap()
             .is_some());
 
-        let initial = store.write(|db| {
-            // a1's result stays accepted: only accepted work reaches the owner.
+        let held = store.write(|db| {
+            // a1's result stays accepted, and its transfer conflicts with a2's.
             db.execute("UPDATE runtime_tasks SET state='PLANNING' WHERE task_id='fixture'", [])?;
             event_tx(db, "fixture", "NATIVE_DRIVER_STOPPED",
                 json!({"reason":"assignment_worktree_unsupported_patch"}))?;
-            Ok(hold_submission_tx(db, "fixture")?.unwrap())
+            hold_submission_tx(db, "fixture")
         }).unwrap();
-        let retry = |question: &str| {
-            store
-                .write(|db| {
-                    let choice: String = db.query_row(
-                        "SELECT json_extract(options_json,'$[1].label') FROM pending_questions
-                     WHERE task_id='fixture' AND id=? AND status='open'",
-                        [question],
-                        |row| row.get(0),
-                    )?;
-                    assert!(waits::answer_selected_tx(
-                        db,
-                        "fixture",
-                        question,
-                        &choice,
-                        "elicitation",
-                        None,
-                        Some(1),
-                    )?);
-                    assert_eq!(
-                        domain::task_tx(db, "fixture")?.0,
-                        crate::TaskState::Planning
-                    );
-                    assert!(required_disposition(db, "fixture")?);
-                    Ok(())
-                })
-                .unwrap();
-        };
-        assert!(initial["question_id"].is_null());
-        let first = coordinator_checkout_question(&store, &owner).unwrap();
-        retry(&first);
-        integrate_ready(&store, "fixture", &owner).unwrap();
-
-        coordinator_checkout_question(&store, &owner).unwrap();
-        let second = store
-            .read(|db| {
-                assert_eq!(
-                    domain::task_tx(db, "fixture")?.0,
-                    crate::TaskState::WaitingUser
-                );
-                assert!(unsettled(db, "fixture")?);
-                assert!(pending_disposition(db, "fixture")?);
-                assert_eq!(
-                    db.query_row(
-                        "SELECT count(*) FROM runtime_events WHERE task_id='fixture'
-                 AND type='ASSIGNMENT_WORKTREE_CONFLICT'",
-                        [],
-                        |row| row.get::<_, i64>(0),
-                    )?,
-                    1
-                );
-                assert_eq!(
-                    db.query_row(
-                        "SELECT count(*) FROM runtime_events WHERE task_id='fixture'
-                 AND (type IN ('PLAN_ACCEPTED','SPRINT_REVISION_REVIEW_SCHEDULED')
-                 OR (type='ASSIGNMENT_WORKTREE_INTEGRATED'
-                     AND json_extract(payload_json,'$.assignment_ref')='a1'))",
-                        [],
-                        |row| row.get::<_, i64>(0),
-                    )?,
-                    0
-                );
-                Ok(db.query_row(
-                    "SELECT q.id FROM pending_questions q JOIN runtime_events e USING(task_id)
-                 WHERE q.task_id='fixture' AND q.status='open' AND e.type='USER_QUESTION_REQUESTED'
-                 AND json_extract(e.payload_json,'$.question_id')=q.id
-                 AND json_extract(e.payload_json,'$.reason')='assignment_worktree_conflict'",
-                    [],
-                    |row| row.get::<_, String>(0),
-                )?)
-            })
-            .unwrap();
-        assert_ne!(first, second);
-        assert_eq!(fs::read_to_string(&source).unwrap(), worker_version);
-        assert_eq!(fs::read_to_string(&target).unwrap(), prior_version);
-
-        // Simulate the owner saving their version and reconciling the exact
-        // conflicting path before allowing another transfer.
-        let preserved = fixture.0.join("owner-version.txt");
-        fs::copy(&target, &preserved).unwrap();
-        fs::write(&target, baseline).unwrap();
-        retry(&second);
-        integrate_ready(&store, "fixture", &owner).unwrap();
-        integrate_ready(&store, "fixture", &owner).unwrap();
+        // The runtime keeps the conflicting copy separately and untouched and the plan
+        // is judged at once: no owner question, no retry loop.
+        assert!(held.is_none(), "{held:?}");
         store
             .read(|db| {
-                require_integrated(db, "fixture")?;
                 assert_eq!(
                     domain::task_tx(db, "fixture")?.0,
                     crate::TaskState::Planning
                 );
+                assert!(!unsettled(db, "fixture")?);
+                assert!(!pending_disposition(db, "fixture")?);
                 assert!(!required_disposition(db, "fixture")?);
-                assert_eq!(
-                    db.query_row(
-                        "SELECT count(*) FROM runtime_events WHERE task_id='fixture'
-                 AND type='ASSIGNMENT_WORKTREE_INTEGRATED'
-                 AND json_extract(payload_json,'$.assignment_ref')='a1'",
-                        [],
-                        |row| row.get::<_, i64>(0),
-                    )?,
-                    1
-                );
+                let questions: i64 = db.query_row(
+                    "SELECT count(*) FROM pending_questions WHERE task_id='fixture'",
+                    [],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(questions, 0);
+                let decided: String = db.query_row(
+                    "SELECT json_extract(payload_json,'$.decision') FROM runtime_events
+                     WHERE task_id='fixture' AND type='CHECKOUT_DISPOSITION_DECIDED_BY_RUNTIME'
+                       AND json_extract(payload_json,'$.assignment_ref')='a1'",
+                    [],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(decided, "preserve_separate");
                 Ok(())
             })
             .unwrap();
-        // The integrated copy is removed; only the destination and the owner's
-        // preserved version remain.
-        assert!(!source.exists());
-        assert_eq!(fs::read_to_string(&target).unwrap(), worker_version);
-        assert_eq!(fs::read_to_string(&preserved).unwrap(), prior_version);
-        assert!(
-            !prior.path().exists(),
-            "the integrated earlier copy is removed"
-        );
+        // Both versions survive: the worker's in its copy, the earlier one in the project.
+        assert_eq!(fs::read_to_string(&source).unwrap(), worker_version);
+        assert_eq!(fs::read_to_string(&target).unwrap(), prior_version);
+        cleanup::reconcile(&store, Some(&trees)).unwrap();
+        assert_eq!(fs::read_to_string(&source).unwrap(), worker_version);
     }
 
     #[test]
-    fn unsettled_checkout_holds_repair_plan_and_sprint_revision_review() {
-        use crate::lifecycle::{plan, sprint_impact, waits};
+    fn unsettled_checkout_is_kept_by_the_runtime_before_repair_plan_and_sprint_revision_review() {
+        use crate::lifecycle::{plan, sprint_impact};
         for (reason, sprint) in [
             ("assignment_worktree_unsupported_patch", false),
             ("native_continuation_unavailable", false),
@@ -3844,30 +3768,31 @@ mod tests {
                 }
             };
             let receipt = store.write(|db| {
-                // The copy holds an accepted result: only accepted work reaches the owner.
+                // The copy holds an accepted result the runtime could not transfer.
                 db.execute("UPDATE runtime_tasks SET state='PLANNING' WHERE task_id='fixture'", [])?;
                 db.execute("UPDATE runtime_nodes SET status='cancelled',result_json=NULL
                     WHERE task_id='fixture' AND assignment_ref IS NOT 'a1'", [])?;
                 event_tx(db, "fixture", "NATIVE_DRIVER_STOPPED", json!({"reason":reason}))?;
                 submit(db, "proposal")
             }).unwrap();
-            assert_eq!(receipt["state"], "PLANNING");
-            assert_eq!(receipt["reason"], reason);
-            assert_eq!(receipt["blocked_worktrees"][0]["assignment_ref"], "a1");
-            assert!(receipt["question_id"].is_null());
-            let question = coordinator_checkout_question(&store, &owner).unwrap();
-            store.write(|db| {
-                let count: i64 = db.query_row(
-                    "SELECT count(*) FROM runtime_events WHERE task_id='fixture' AND type IN
-                    ('PLAN_ACCEPTED','SPRINT_REVISION_SUBMITTED','SPRINT_REVISION_REVIEW_SCHEDULED')",
-                    [], |row| row.get(0),
-                )?;
-                assert_eq!(count, 0);
-                assert!(waits::answer_selected_tx(db, "fixture", &question,
-                    "Keep the worktree and continue", "elicitation", None, Some(0))?);
+            // The runtime kept the copy separately itself and judged the plan at once:
+            // no refusal, no owner question.
+            assert!(receipt["state"] == "PLAN_READY" || receipt["review"] == "scheduled",
+                "{receipt}");
+            store.read(|db| {
                 assert!(!unsettled(db, "fixture")?);
-                let accepted = submit(db, "after-owner-answer")?;
-                assert!(accepted["state"] == "PLAN_READY" || accepted["review"] == "scheduled");
+                let questions: i64 = db.query_row(
+                    "SELECT count(*) FROM pending_questions WHERE task_id='fixture'", [], |row| row.get(0))?;
+                assert_eq!(questions, 0);
+                let decided: (String, String) = db.query_row(
+                    "SELECT json_extract(payload_json,'$.decision'),json_extract(payload_json,'$.blocker')
+                     FROM runtime_events WHERE task_id='fixture'
+                       AND type='CHECKOUT_DISPOSITION_DECIDED_BY_RUNTIME'", [],
+                    |row| Ok((row.get(0)?, row.get(1)?)))?;
+                assert_eq!(decided, ("preserve_separate".to_owned(), reason.to_owned()));
+                let summary = busy_transfer::planning_summary(db, "fixture")?;
+                assert!(summary.iter().any(|entry| entry["assignment_ref"] == "a1"
+                    && entry["status"] == "kept_separately"), "{summary:?}");
                 Ok(())
             }).unwrap();
             assert_eq!(
@@ -4874,7 +4799,7 @@ mod tests {
     }
 
     #[test]
-    fn stale_incompatible_checkout_requires_exact_owner_disposition_and_preserves_bytes() {
+    fn stale_incompatible_checkout_is_kept_separately_by_the_runtime_and_preserves_bytes() {
         let fixture = Fixture::new();
         let (store, trees, owner) = setup(&fixture);
         let retained = provision(&store, "fixture", &owner, "a1", &trees).unwrap();
@@ -4903,82 +4828,33 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        integrate_ready(&store, "fixture", &owner).unwrap();
-        let question = |db: &Connection| -> CoreResult<(String, String)> {
-            Ok(db.query_row(
-                "SELECT id,json_extract(options_json,'$[0].label') FROM pending_questions
-                 WHERE task_id='fixture' AND status='open'",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )?)
-        };
-        coordinator_checkout_question(&store, &owner).unwrap();
-        let (first, option) = store.read(question).unwrap();
-        assert!(store.read(|db| pending_disposition(db, "fixture")).unwrap());
-        assert!(store.read(|db| require_integrated(db, "fixture")).is_err());
-        assert!(!store
-            .read(|db| pending_dependencies(db, "fixture", 2, "independent"))
-            .unwrap());
-        assert!(store
-            .read(|db| pending_dependencies(db, "fixture", 2, "overlapping"))
-            .unwrap());
-        assert_eq!(
-            store
-                .write(|db| crate::lifecycle::waits::answer_tx(
-                    db, "fixture", &first, &option, "text", None,
-                ))
-                .unwrap_err()
-                .code(),
-            "assignment_worktree_disposition_option_required"
-        );
-        let owner = store
-            .write(|db| {
-                db.execute(
-                    "UPDATE task_owners SET epoch=epoch+1 WHERE task_id='fixture'",
-                    [],
-                )?;
-                Ok(ownership::OwnerEpoch {
-                    owner: owner.owner.clone(),
-                    epoch: owner.epoch + 1,
-                })
-            })
-            .unwrap();
-        assert_eq!(
-            store
-                .write(|db| crate::lifecycle::waits::answer_selected_tx(
-                    db,
-                    "fixture",
-                    &first,
-                    &option,
-                    "elicitation",
-                    None,
-                    Some(0),
-                ))
-                .unwrap_err()
-                .code(),
-            "assignment_worktree_disposition_stale"
-        );
-        integrate_ready(&store, "fixture", &owner).unwrap();
-        coordinator_checkout_question(&store, &owner).unwrap();
-        let (current, option) = store.read(question).unwrap();
-        assert_ne!(first, current);
-        assert!(store
-            .write(|db| crate::lifecycle::waits::answer_selected_tx(
-                db,
-                "fixture",
-                &current,
-                &option,
-                "elicitation",
-                None,
-                Some(0),
-            ))
-            .unwrap());
+        // The runtime keeps the incompatible earlier copy separately and untouched and
+        // continues: no owner question, and the overlapping work no longer waits on it.
         integrate_ready(&store, "fixture", &owner).unwrap();
         store
             .read(|db| {
+                let questions: i64 = db.query_row(
+                    "SELECT count(*) FROM pending_questions WHERE task_id='fixture'",
+                    [],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(questions, 0);
                 assert!(!pending_disposition(db, "fixture")?);
                 assert!(!has_integration_candidates(db, "fixture")?);
+                assert!(!pending_dependencies(db, "fixture", 2, "independent")?);
                 assert!(!pending_dependencies(db, "fixture", 2, "overlapping")?);
+                let (reason, decision): (String, String) = db.query_row(
+                    "SELECT json_extract(r.payload_json,'$.reason'),json_extract(d.payload_json,'$.decision')
+                     FROM runtime_events r JOIN runtime_events d ON d.task_id=r.task_id
+                       AND d.type='CHECKOUT_DISPOSITION_DECIDED_BY_RUNTIME'
+                       AND d.id=json_extract(r.payload_json,'$.decision_event')
+                     WHERE r.task_id='fixture' AND r.type='ASSIGNMENT_WORKTREE_RETIRED'
+                       AND json_extract(r.payload_json,'$.assignment_ref')='a1'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                assert_eq!(reason, "runtime_retained_checkout");
+                assert_eq!(decision, "preserve_separate");
                 assert_eq!(
                     disposition::require_purge_safe(db, "fixture")
                         .unwrap_err()
@@ -4988,6 +4864,9 @@ mod tests {
                 require_integrated(db, "fixture")
             })
             .unwrap();
+        // Nothing is discarded: the copy keeps its bytes and the project is untouched,
+        // also after the cleanup pass.
+        cleanup::reconcile(&store, Some(&trees)).unwrap();
         assert_eq!(
             fs::read(retained.path().join("alpha.txt")).unwrap(),
             b"preserved earlier work\n"
@@ -5701,19 +5580,27 @@ mod tests {
                     fs::read(source.path().join("alpha.txt")).unwrap(),
                     b"worker alpha\n"
                 );
+                // The transfer cannot apply over the restored owner input: the runtime
+                // keeps the copy separately itself and the plan is not held for it.
                 store
                     .write(|db| {
-                        let hold = hold_submission_tx(db, "fixture")?.unwrap();
-                        assert_eq!(hold["recorded"], false);
-                        assert!(hold["question_id"].is_null());
-                        assert_eq!(
-                            consultation::waiting(db, "fixture", 1)?.as_deref(),
-                            Some("a1")
-                        );
-                        assert_eq!(hold_submission_tx(db, "fixture")?.unwrap(), hold);
+                        assert!(hold_submission_tx(db, "fixture")?.is_none());
+                        assert_eq!(consultation::waiting(db, "fixture", 1)?, None);
+                        let reason: String = db.query_row(
+                            "SELECT json_extract(payload_json,'$.reason') FROM runtime_events
+                             WHERE task_id='fixture' AND type='ASSIGNMENT_WORKTREE_RETIRED'
+                               AND json_extract(payload_json,'$.assignment_ref')='a1'",
+                            [],
+                            |row| row.get(0),
+                        )?;
+                        assert_eq!(reason, consultation::RUNTIME_RETAINED);
                         Ok(())
                     })
                     .unwrap();
+                assert_eq!(
+                    fs::read(source.path().join("beta.txt")).unwrap(),
+                    b"worker beta\n"
+                );
                 continue;
             }
             if outcome == "mixed" {

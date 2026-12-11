@@ -1,4 +1,10 @@
-//! An owner may preserve an incompatible earlier checkout without applying it.
+//! The runtime decides what happens to an assignment checkout it could not transfer.
+//!
+//! A copy with nothing unique is retired, a failed or cancelled attempt's copy and a copy
+//! whose transfer conflicts or cannot apply are kept separately and untouched, and the task
+//! continues; each decision is recorded as [`consultation::RUNTIME_DECIDED`]. A copy with
+//! changes is never discarded automatically. No new owner question is opened about a
+//! worktree, copy or transfer; an owner answer to an earlier question stays in force.
 use super::{
     checkout, event_tx, ordinary, ownership, policy, CoreError, CoreResult, Store, Witness,
     Worktree,
@@ -37,36 +43,23 @@ struct Retained {
 }
 
 pub(super) const DISCARD_DECIDED: &str = "ASSIGNMENT_WORKTREE_DISCARD_DECIDED";
-const DISCARD_ACTION: &str = "discard_worktree";
-const DISCARD_PATCH_ACTION: &str = "discard_worktree_save_patch";
-/// Longest file list carried in the owner's question; the digest covers all files.
-const DISCARD_SHOWN_FILES: usize = 50;
 
-/// The two owner-only options the runtime appends to an authored checkout
-/// question that holds unintegrated changes. They are never part of the
-/// action list a coordinator may author, recommend or decide.
-fn discard_options(retained: &Retained) -> CoreResult<Vec<Value>> {
-    let loss = retained.tree.loss()?;
-    if loss.files.is_empty() && loss.commits == 0 {
-        return Ok(Vec::new());
-    }
-    let facts = |save_patch: bool| {
-        json!({
-            "files":loss.files.iter().take(DISCARD_SHOWN_FILES).map(|(path, _)| path).collect::<Vec<_>>(),
-            "file_count":loss.files.len(),"commits":loss.commits,"bytes":loss.bytes(),
-            "digest":loss.digest(),"save_patch":save_patch,
-        })
-    };
-    let summary = format!(
-        "{} changed file(s), {} byte(s), {} unmerged commit(s). The worktree, its branch and its directory are deleted permanently and this cannot be undone.",
-        loss.files.len(), loss.bytes(), loss.commits
-    );
-    Ok(vec![
-        json!({"label":"Discard the worktree and its changes","detail":summary,
-            "action":DISCARD_ACTION,"destructive":true,"discard":facts(false)}),
-        json!({"label":"Save a patch, then discard the worktree","detail":format!("{summary} A patch of every change is first saved to the task's attachments."),
-            "action":DISCARD_PATCH_ACTION,"destructive":true,"discard":facts(true)}),
-    ])
+/// Record a checkout disposition the runtime decided itself.
+fn record_runtime_decision(
+    db: &Connection,
+    task: &str,
+    assignment: &str,
+    decision: &str,
+    blocker: &str,
+    why: &str,
+) -> CoreResult<()> {
+    event_tx(
+        db,
+        task,
+        consultation::RUNTIME_DECIDED,
+        json!({"assignment_ref":assignment,"decision":decision,"blocker":blocker,"why":why}),
+    )?;
+    Ok(())
 }
 
 fn observed(db: &Connection, task: &str, assignment: &str) -> CoreResult<Option<Retained>> {
@@ -352,48 +345,6 @@ fn refusal_evidence(
     }
 }
 
-fn retry_already_refused(
-    db: &Connection,
-    task: &str,
-    binding: &Binding,
-    reason: &str,
-    evidence: Option<&Value>,
-) -> CoreResult<bool> {
-    let recent: Option<(i64, String)> = db
-        .query_row(
-            "SELECT requested.id,json_extract(held.payload_json,'$.binding')
-         FROM runtime_events held
-         JOIN pending_questions q ON q.task_id=held.task_id AND q.status='answered'
-           AND q.id=json_extract(held.payload_json,'$.question_id')
-         JOIN runtime_events requested ON requested.task_id=q.task_id AND requested.id<held.id
-           AND requested.type='USER_QUESTION_REQUESTED' AND requested.actor='runtime'
-           AND json_extract(requested.payload_json,'$.question_id')=q.id
-         WHERE held.task_id=?1 AND held.actor='runtime'
-           AND held.type='ASSIGNMENT_WORKTREE_DISPOSITION_WAIT'
-           AND q.assignment_ref=?2 AND q.dedup_key LIKE 'assignment-checkout-disposition:%'
-           AND json_extract(requested.payload_json,'$.required_retry')=1
-           AND json_extract(requested.payload_json,'$.reason')=?3
-           AND coalesce(json_extract(requested.payload_json,'$.options[1].label'),
-             json_extract(requested.payload_json,'$.options[1]'))=q.answer_text
-         ORDER BY held.id DESC LIMIT 1",
-            (task, &binding.assignment_ref, reason),
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?;
-    let Some((request, raw)) = recent else {
-        return Ok(false);
-    };
-    let mut previous: Binding = serde_json::from_str(&raw)?;
-    if previous.owner_epoch <= binding.owner_epoch {
-        previous.owner_epoch = binding.owner_epoch;
-    }
-    Ok(&previous == binding
-        && evidence
-            == refusal_evidence(db, task, binding, reason, request)?
-                .as_ref()
-                .map(|(_, value)| value))
-}
-
 fn blocked_retry_changed(
     db: &Connection,
     task: &str,
@@ -597,14 +548,32 @@ pub(super) fn ask_tx(
     if auto_dispose_tx(db, task, assignment)? {
         // Nothing unique was left in the copy: the runtime retired it itself and there is
         // no owner question. The cleanup pass removes the folder and branch.
+        record_runtime_decision(
+            db,
+            task,
+            assignment,
+            "retire",
+            reason,
+            "The copy holds nothing that is missing from the project.",
+        )?;
         return Ok(true);
     }
     // A failed or cancelled attempt holds no accepted work: the runtime keeps its copy
     // separately (folder and branch stay) and lists it for the coordinator.
     if super::busy_transfer::retain_unaccepted_tx(db, task, assignment)? {
+        record_runtime_decision(
+            db,
+            task,
+            assignment,
+            "preserve_separate",
+            reason,
+            "The copy's attempt failed or was cancelled and holds no accepted result; it is kept separately and untouched.",
+        )?;
         return Ok(true);
     }
-    consultation::request(db, task, assignment, reason)
+    // Any other obstacle: the copy is kept separately and untouched and the task
+    // continues (the exact keep-both pair is confirmed by the coordinator's turn).
+    consultation::decide_tx(db, task, assignment, reason)
 }
 
 /// True when a process has its working directory inside `path`.
@@ -693,160 +662,13 @@ pub(super) fn auto_dispose_tx(db: &Connection, task: &str, assignment: &str) -> 
     Ok(true)
 }
 
-struct QuestionPolicy {
-    required: bool,
-    blocked: bool,
-    facts: Option<(i64, Value)>,
-    keep_both_event: Option<i64>,
-    resume_state: Option<String>,
-}
-
-impl QuestionPolicy {
-    fn actions(&self) -> Vec<&'static str> {
-        let mut actions = vec!["preserve_separate"];
-        if !self.blocked {
-            actions.push(if self.required {
-                "retry_integration"
-            } else {
-                "keep_integration_required"
-            });
-        }
-        if self.keep_both_event.is_some() {
-            actions.push("keep_both");
-        }
-        actions
-    }
-}
-
-fn question_policy(
-    db: &Connection,
-    task: &str,
-    retained: &Retained,
-    reason: &str,
-) -> CoreResult<QuestionPolicy> {
-    let assignment = &retained.binding.assignment_ref;
-    let (state, _) = domain::task_tx(db, task)?;
-    let resume_state = match state {
-        crate::TaskState::Planning | crate::TaskState::Reconciling => Some(state.as_str().to_owned()),
-        crate::TaskState::WaitingUser => db.query_row(
-            "SELECT json_extract(e.payload_json,'$.resume_state')
-             FROM runtime_events e JOIN pending_questions q ON q.task_id=e.task_id
-               AND q.id=json_extract(e.payload_json,'$.question_id')
-             WHERE e.task_id=?1 AND e.type='USER_QUESTION_REQUESTED' AND q.assignment_ref=?2
-               AND q.status IN ('open','superseded') AND q.dedup_key LIKE 'assignment-checkout-disposition:%'
-               AND json_extract(e.payload_json,'$.resume_state') IN ('PLANNING','RECONCILING')
-             ORDER BY e.id DESC LIMIT 1",
-            (task,assignment), |row| row.get::<_, String>(0),
-        ).optional()?,
-        _ => None,
-    };
-    let required = required_on(db, task, Some(assignment))?;
-    let facts = refusal_evidence(db, task, &retained.binding, reason, i64::MAX)?;
-    let blocked = required
-        && resume_state.is_none()
-        && retry_already_refused(
-            db,
-            task,
-            &retained.binding,
-            reason,
-            facts.as_ref().map(|(_, value)| value),
-        )?;
-    let keep_both_event = facts
-        .as_ref()
-        .filter(|(_, value)| value["keep_both"].is_object())
-        .filter(|_| required && reason == "assignment_worktree_cancelled_changes")
-        .map(|(id, _)| *id);
-    Ok(QuestionPolicy {
-        required,
-        blocked,
-        facts,
-        keep_both_event,
-        resume_state,
-    })
-}
-
-fn publish_authored_question(
-    db: &Transaction<'_>,
-    task: &str,
-    assignment: &str,
-    reason: &str,
-    consultation: &str,
-    authored: &crate::channels::TechnicalRecoveryQuestion,
-) -> CoreResult<Option<String>> {
-    let Some(retained) = observed(db, task, assignment)? else {
-        return Ok(None);
-    };
-    let policy = question_policy(db, task, &retained, reason)?;
-    if authored.action_ids() != policy.actions() {
-        return Ok(None);
-    }
-    let id = format!("pq_{}", uuid::Uuid::new_v4().simple());
-    let saved = serde_json::to_value(&retained.binding)?;
-    let supersedes = db.prepare(
-        "SELECT id FROM pending_questions WHERE task_id=?1 AND assignment_ref=?2
-          AND dedup_key LIKE 'assignment-checkout-disposition:%'
-          AND (status='open' OR (status='superseded' AND EXISTS(
-            SELECT 1 FROM runtime_events r WHERE r.task_id=pending_questions.task_id
-              AND r.type='ASSIGNMENT_WORKTREE_LEGACY_QUESTION_PARKED'
-              AND json_extract(r.payload_json,'$.question_id')=pending_questions.id
-              AND NOT EXISTS(SELECT 1 FROM runtime_events other WHERE other.task_id=r.task_id
-                AND other.type='USER_QUESTION_REQUESTED' AND EXISTS(
-                  SELECT 1 FROM json_each(other.payload_json,'$.supersedes') WHERE value=pending_questions.id)))))
-          ORDER BY rowid",
-    )?.query_map((task, assignment), |row| row.get::<_,String>(0))?
-      .collect::<Result<Vec<_>, _>>()?;
-    db.execute(
-        "UPDATE pending_questions SET status='superseded',answered_at=?1
-         WHERE task_id=?2 AND assignment_ref=?3 AND status='open'
-           AND dedup_key LIKE 'assignment-checkout-disposition:%'",
-        (crate::now(), task, assignment),
-    )?;
-    let mut options = authored.stored_options();
-    let discard_from = options.len();
-    options.extend(discard_options(&retained)?);
-    let discard_indices: Vec<usize> = (discard_from..options.len()).collect();
-    let keep_both_index = authored
-        .action_ids()
-        .iter()
-        .position(|action| *action == "keep_both");
-    db.execute(
-        "INSERT INTO pending_questions (id,task_id,assignment_ref,dedup_key,text,options_json,status,created_at)
-         VALUES (?,?,?,?,?,?,'open',?)",
-        (&id, task, assignment, format!("{DEDUP_PREFIX}{id}"),
-            &authored.text, json!(options).to_string(), crate::now()),
-    )?;
-    event_tx(
-        db,
-        task,
-        "USER_QUESTION_REQUESTED",
-        json!({
-            "question_id":id,"assignment_ref":assignment,"question":authored.text,"description":authored.description,
-            "options":options,"asked_by":"coordinator","node_question":policy.resume_state.is_none(),
-            "technical_recovery_request":consultation,
-            "revision":saved["current_revision"],"reason":reason,"assignment_checkout_disposition":saved,
-            "required_retry":policy.required,"retry_blocked":policy.blocked,"retry_evidence_event":policy.facts.map(|(id,_)|id),
-            "text_resolver_checked":(reason=="assignment_worktree_conflict").then_some(true),
-            "keep_both_index":keep_both_index,"ignored_output_blocker_event":policy.keep_both_event,
-            "custody_policy":(reason=="assignment_worktree_cancelled_changes").then_some(super::retained_ignored::POLICY_VERSION),
-            "resume_state":policy.resume_state,"supersedes":supersedes,"option_ids":authored.action_ids(),
-            "discard_indices":discard_indices
-        }),
-    )?;
-    if policy.resume_state.is_some()
-        && domain::task_tx(db, task)?.0 != crate::TaskState::WaitingUser
-    {
-        domain::state_tx(db, task, crate::TaskState::WaitingUser, None)?;
-    }
-    Ok(Some(id))
-}
-
 pub(crate) fn require_purge_safe(db: &Connection, task: &str) -> CoreResult<()> {
     let mut query = db.prepare(
         "SELECT json_extract(payload_json,'$.retained_path') FROM runtime_events
          WHERE task_id=? AND actor='runtime'
            AND ((type='ASSIGNMENT_WORKTREE_RETIRED'
                  AND json_extract(payload_json,'$.reason') IN ('owner_retained_checkout','coordinator_retained_checkout',
-                   'runtime_retained_unaccepted_checkout'))
+                   'runtime_retained_unaccepted_checkout','runtime_retained_checkout'))
               OR type='ASSIGNMENT_WORKTREE_IGNORED_RETAINED')",
     )?;
     let mut rows = query.query([task])?;
@@ -1038,4 +860,60 @@ pub(super) fn scopes_disjoint(
         && !old
             .iter()
             .any(|a| next.iter().any(|b| policy::overlaps(a, b))))
+}
+
+/// A checkout question as an earlier release left it open: the owner may still answer it
+/// (keep, keep the transfer required, or the owner-only discard options), although the
+/// runtime no longer opens one.
+#[cfg(test)]
+pub(super) fn earlier_release_question_tx(
+    db: &Transaction<'_>,
+    task: &str,
+    assignment: &str,
+    reason: &str,
+) -> CoreResult<Option<String>> {
+    let Some(retained) = observed(db, task, assignment)? else {
+        return Ok(None);
+    };
+    let loss = retained.tree.loss()?;
+    let mut options = vec![
+        json!({"label":"Keep the worktree and continue","action":"preserve_separate"}),
+        json!({"label":"Keep integration required","action":"keep_integration_required"}),
+    ];
+    let discard_from = options.len();
+    if !loss.files.is_empty() || loss.commits != 0 {
+        let facts = |save_patch: bool| {
+            json!({
+                "files":loss.files.iter().take(50).map(|(path, _)| path).collect::<Vec<_>>(),
+                "file_count":loss.files.len(),"commits":loss.commits,"bytes":loss.bytes(),
+                "digest":loss.digest(),"save_patch":save_patch,
+            })
+        };
+        options.push(json!({"label":"Discard the worktree and its changes",
+            "action":"discard_worktree","destructive":true,"discard":facts(false)}));
+        options.push(json!({"label":"Save a patch, then discard the worktree",
+            "action":"discard_worktree_save_patch","destructive":true,"discard":facts(true)}));
+    }
+    let discard_indices: Vec<usize> = (discard_from..options.len()).collect();
+    let id = format!("pq_{}", uuid::Uuid::new_v4().simple());
+    db.execute(
+        "INSERT INTO pending_questions (id,task_id,assignment_ref,dedup_key,text,options_json,status,created_at)
+         VALUES (?,?,?,?,?,?,'open',?)",
+        (&id, task, assignment, format!("{DEDUP_PREFIX}{id}"), "Keep the earlier worktree?",
+            json!(options).to_string(), crate::now()),
+    )?;
+    event_tx(
+        db,
+        task,
+        "USER_QUESTION_REQUESTED",
+        json!({
+            "question_id":id,"assignment_ref":assignment,"question":"Keep the earlier worktree?",
+            "options":options,"asked_by":"coordinator","node_question":true,
+            "revision":retained.binding.current_revision,"reason":reason,
+            "assignment_checkout_disposition":retained.binding,
+            "required_retry":required_on(db, task, Some(assignment))?,"retry_blocked":false,
+            "discard_indices":discard_indices,
+        }),
+    )?;
+    Ok(Some(id))
 }

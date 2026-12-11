@@ -171,9 +171,10 @@ the exact runtime retry, a revoked predecessor channel, a confirmed process exit
 and settled command evidence. The successor receives a fresh assignment and
 channel and the runtime rechecks the checkout before launch.
 Deleting a worker checkout that holds unintegrated changes is an owner-only,
-irreversible consent. The runtime appends the two discard options itself to
-the owner's checkout question; a model cannot author, recommend or decide
-them, no runtime decision (including the technical timeout) selects them, and
+irreversible consent; the runtime never discards such a copy itself and keeps
+it separately instead. The two discard options exist only on a checkout
+question an earlier release left open, where the runtime appended them; a model
+cannot author, recommend or decide them, no runtime decision (including the technical timeout) selects them, and
 the service refuses the answer without the owner's explicit confirmation text
 and when the copy changed after the question was shown. The decision is
 recorded with a digest of the file list. Removal then uses the ordinary
@@ -235,7 +236,9 @@ check after the owner responds. When the journal proves the affected paths, the
 unconfirmed transfer holds those paths and allows unrelated work to proceed.
 
 An unsettled assignment checkout holds recovery plan acceptance and sprint
-revision review scheduling. A checkout disposition answer binds to the preserved
+revision review scheduling until the runtime decides it
+(`CHECKOUT_DISPOSITION_DECIDED_BY_RUNTIME`); no owner question is opened for it.
+An answer to a checkout question from an earlier release binds to the preserved
 checkout, its observed Git identity, the current plan and the owner epoch.
 Safe integration still requires confirmed worker exit and the existing write,
 scope and destination checks.

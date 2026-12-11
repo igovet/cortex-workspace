@@ -49,6 +49,25 @@ pub(super) fn accepted_work(
     )?)
 }
 
+/// Record the runtime's own disposition of a copy it could no longer reach.
+fn decided(
+    db: &Connection,
+    task: &str,
+    assignment: &str,
+    checkout: &str,
+    decision: &str,
+    reason: &str,
+) -> CoreResult<()> {
+    event_tx(
+        db,
+        task,
+        super::disposition::consultation::RUNTIME_DECIDED,
+        json!({"assignment_ref":assignment,"checkout_id":checkout,"decision":decision,
+            "blocker":reason,"why":"The runtime can no longer reach this copy (its folder or Git registration is gone); the record is closed instead of holding the plan."}),
+    )?;
+    Ok(())
+}
+
 fn worker_live(db: &Connection, task: &str, assignment: &str) -> CoreResult<bool> {
     Ok(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM capacity_reservations c WHERE c.task_id=?1
@@ -65,6 +84,26 @@ fn folder_absent(path: &Path) -> bool {
         .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
         // An absent parent can be an unmounted volume, not a removed copy.
         && path.parent().is_some_and(|parent| parent.is_dir())
+}
+
+/// The copy is gone for good: its folder is absent and so is its Git registration
+/// (the worktree's administrative directory), while the project's Git directory that
+/// held that registration is present. This covers a copy whose parent folder was
+/// removed too (for example the task's whole copies folder), which [`folder_absent`]
+/// alone cannot tell from an unmounted volume.
+fn gone(path: &Path, witness: Option<&serde_json::Value>) -> bool {
+    if folder_absent(path) {
+        return true;
+    }
+    let Some(admin) = witness.and_then(|w| w["admin"].as_str()).map(Path::new) else {
+        return false;
+    };
+    absent(path)
+        && absent(admin)
+        && admin
+            .parent()
+            .and_then(Path::parent)
+            .is_some_and(|common| common.is_dir())
 }
 
 /// Close the task's unsettled records whose folder is absent and that hold no work.
@@ -91,7 +130,8 @@ pub(crate) fn close_missing_tx(db: &Connection, task: &str) -> CoreResult<usize>
     }
     let rows = db
         .prepare(&format!(
-            "SELECT w.revision,w.assignment_ref,w.state,w.plan_json FROM assignment_worktrees w
+            "SELECT w.revision,w.assignment_ref,w.state,w.plan_json,w.witness_json
+             FROM assignment_worktrees w
              WHERE w.task_id=? AND w.state IN ('provisioning','bound') AND {}
              ORDER BY w.rowid",
             recovery::NOT_RETIRED
@@ -102,15 +142,17 @@ pub(crate) fn close_missing_tx(db: &Connection, task: &str) -> CoreResult<usize>
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
                 row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?,
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
     let mut closed = 0;
-    for (revision, assignment, state, raw) in rows {
+    for (revision, assignment, state, raw, witness) in rows {
         let Ok(plan) = serde_json::from_str::<Worktree>(&raw) else {
             continue;
         };
-        if !folder_absent(&plan.path) || worker_live(db, task, &assignment)? {
+        let witness = witness.and_then(|w| serde_json::from_str::<serde_json::Value>(&w).ok());
+        if !gone(&plan.path, witness.as_ref()) || worker_live(db, task, &assignment)? {
             continue;
         }
         let reason = if state == "provisioning" {
@@ -134,6 +176,7 @@ pub(crate) fn close_missing_tx(db: &Connection, task: &str) -> CoreResult<usize>
                 "reason":reason,"path":plan.path,"branch":plan.branch,"closed_by":"runtime",
             }),
         )?;
+        decided(db, task, &assignment, &plan.id, "retire", reason)?;
         closed += 1;
     }
     Ok(closed)
@@ -213,7 +256,7 @@ pub(crate) fn settle_unreachable_tx(
             continue;
         };
         let witness: serde_json::Value = serde_json::from_str(&witness).unwrap_or_default();
-        let removed = folder_absent(&plan.path);
+        let removed = gone(&plan.path, Some(&witness));
         if !(removed || unregistered(&plan.path, &witness))
             || worker_live(db, task, &assignment)?
             || integration_began(db, task, &plan.id)?
@@ -236,6 +279,7 @@ pub(crate) fn settle_unreachable_tx(
                 "folder_left_in_place":!removed,
             }),
         )?;
+        decided(db, task, &assignment, &plan.id, "retire", reason)?;
         if accepted {
             let entry = json!({
                 "revision":revision,"node":node,"assignment_ref":assignment,

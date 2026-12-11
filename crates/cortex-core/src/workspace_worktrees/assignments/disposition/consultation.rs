@@ -1,5 +1,17 @@
-//! A scoped turn of the task coordinator resolves an assignment checkout obstacle.
+//! Assignment checkout obstacles are decided by the runtime.
+//!
+//! A copy whose transfer conflicts or cannot apply is kept separately, untouched, and the
+//! task continues in the project folder; the required checks catch anything missing
+//! ([`decide_tx`]). Only the exact keep-both pair of an ignored output, which the runtime
+//! proves, is confirmed in a scoped turn of the task coordinator. The owner is never asked
+//! what to do with a worktree, copy or transfer.
 use super::*;
+
+/// Event recording a checkout disposition the runtime decided itself, with its reason.
+pub(crate) const RUNTIME_DECIDED: &str = "CHECKOUT_DISPOSITION_DECIDED_BY_RUNTIME";
+/// `ASSIGNMENT_WORKTREE_RETIRED` reason of a copy the runtime kept separately.
+pub(crate) const RUNTIME_RETAINED: &str = "runtime_retained_checkout";
+const RUNTIME_PRESERVED: &str = "runtime_preserved";
 
 const REQUESTED: &str = "ASSIGNMENT_WORKTREE_CONSULTATION_REQUESTED";
 const STARTED: &str = "ASSIGNMENT_WORKTREE_CONSULTATION_STARTED";
@@ -247,6 +259,59 @@ pub(in super::super) fn request(
     Ok(true)
 }
 
+/// Decide a checkout obstacle without the owner. The exact keep-both pair of an ignored
+/// output is confirmed by the coordinator's scoped turn ([`request`]); every other
+/// obstacle (a conflicting or unappliable transfer, an unintegrated or unobservable
+/// change) keeps the copy separately and untouched, and the task continues.
+/// Returns false, changing nothing, when the copy is not observed as settled.
+pub(in super::super) fn decide_tx(
+    db: &Transaction<'_>,
+    task: &str,
+    assignment: &str,
+    reason: &str,
+) -> CoreResult<bool> {
+    let Some(subject) = subject(db, task, assignment, reason)? else {
+        return Ok(false);
+    };
+    if subject.action() == "keep_both" {
+        return request(db, task, assignment, reason);
+    }
+    runtime_preserve(db, task, &subject, None)?;
+    Ok(true)
+}
+
+/// Keep the copy separately for the runtime and record why.
+fn runtime_preserve(
+    db: &Transaction<'_>,
+    task: &str,
+    subject: &Subject,
+    consultation: Option<i64>,
+) -> CoreResult<()> {
+    let retained = observed(db, task, &subject.assignment_ref)?
+        .ok_or(CoreError::Refused("assignment_worktree_disposition_stale"))?;
+    let decided = event_tx(
+        db,
+        task,
+        RUNTIME_DECIDED,
+        json!({
+            "assignment_ref":subject.assignment_ref,"checkout_id":subject.checkout_id,
+            "revision":retained.binding.revision,"current_revision":subject.current_revision,
+            "decision":"preserve_separate","blocker":subject.reason,"path":subject.path,
+            "retained_path":retained.path,"consultation_event":consultation,
+            "why":"The transfer of this copy could not be applied to the project folder. The runtime keeps the copy separately and untouched and continues the task in the project folder; the required checks catch anything missing.",
+        }),
+    )?;
+    retire_preserved(
+        db,
+        task,
+        &subject.assignment_ref,
+        RUNTIME_RETAINED,
+        json!({"decision_event":decided,"consultation_event":consultation,"closed_by":"runtime",
+            "blocker":subject.reason}),
+        true,
+    )
+}
+
 /// Read only technical checkout questions that suspended the planning phase.
 fn planning_cards(
     db: &Connection,
@@ -463,7 +528,7 @@ pub fn begin(
              AND e.type IN (?3,?4) AND json_extract(e.payload_json,'$.request_event')=r.id)
          WHERE r.task_id=?1 AND r.actor='runtime' AND r.type=?2
            AND (last.id IS NULL OR last.type=?3 OR
-             ((json_extract(last.payload_json,'$.outcome') NOT IN ('keep_both','preserve_separate','ask_owner','basis_changed')
+             ((json_extract(last.payload_json,'$.outcome') NOT IN ('keep_both','preserve_separate','ask_owner','basis_changed','runtime_preserved')
                 OR (json_extract(last.payload_json,'$.outcome')='ask_owner'
                     AND json_type(last.payload_json,'$.question_id') IS NULL))
               AND unixepoch(last.created_at)<=unixepoch('now')-min(1800,60 << min(5,max(0,
@@ -499,6 +564,21 @@ pub fn begin(
         settle(db, task, owner, request, "basis_changed")?;
         return Ok(None);
     }
+    if saved.action() != "keep_both" {
+        // Only the proven keep-both pair is the coordinator's to confirm; everything
+        // else is kept separately by the runtime without a turn or an owner question.
+        let settled = event_tx(
+            db,
+            task,
+            SETTLED,
+            json!({"request_event":request,"blocker_event":saved.blocker_event,
+                "assignment_ref":saved.assignment_ref,"checkout_id":saved.checkout_id,
+                "current_revision":saved.current_revision,"current_plan_event":saved.current_plan_event,
+                "outcome":RUNTIME_PRESERVED}),
+        )?;
+        runtime_preserve(db, task, &saved, Some(settled))?;
+        return Ok(None);
+    }
     let started = event_tx(
         db,
         task,
@@ -515,35 +595,17 @@ pub fn begin(
     let bounded = |text: &str| text.chars().take(1000).collect::<String>();
     let retained = observed(db, task, &saved.assignment_ref)?
         .ok_or(CoreError::Refused("assignment_worktree_disposition_stale"))?;
-    let actions = question_policy(db, task, &retained, &saved.reason)?.actions();
     Ok(Some(Consultation {
         request,
         key: attempt_key(request, started),
         action: saved.action(),
-        packet: json!({"available_action":saved.action(),"owner_question_actions":actions,
+        packet: json!({"available_action":saved.action(),
             "source_checkout":retained.path,"subject":saved,"goal":bounded(&goal),"node":node,"objective":bounded(&objective)}),
     }))
 }
 
 fn attempt_key(request: i64, started: i64) -> String {
     format!("checkout:{request}:{started}")
-}
-
-pub fn question_actions(db: &Connection, task: &str, key: &str) -> CoreResult<Vec<&'static str>> {
-    let Some(request) = key
-        .strip_prefix("checkout:")
-        .and_then(|ids| ids.split_once(':'))
-        .and_then(|(request, _)| request.parse::<i64>().ok())
-    else {
-        return Ok(Vec::new());
-    };
-    let Some((_, saved)) = read_request(db, task, request)? else {
-        return Ok(Vec::new());
-    };
-    let Some(retained) = observed(db, task, &saved.assignment_ref)? else {
-        return Ok(Vec::new());
-    };
-    Ok(question_policy(db, task, &retained, &saved.reason)?.actions())
 }
 
 fn turn_state(db: &Connection, task: &str, request: i64) -> CoreResult<Option<(i64, String)>> {
@@ -599,7 +661,8 @@ pub fn settle(
             // Retire that request so it cannot starve the next one.
             let retryable = outcome == "basis_changed" && db.query_row(
                 "SELECT json_extract(payload_json,'$.outcome') NOT IN
-                    ('keep_both','preserve_separate','ask_owner','basis_changed') FROM runtime_events WHERE id=?",
+                    ('keep_both','preserve_separate','ask_owner','basis_changed','runtime_preserved')
+                 FROM runtime_events WHERE id=?",
                 [id], |row| row.get::<_, bool>(0),
             )?;
             if !retryable {
@@ -642,31 +705,16 @@ pub fn settle(
         "assignment_ref":bound.assignment_ref,"checkout_id":bound.checkout_id,
         "current_revision":bound.current_revision,"current_plan_event":bound.current_plan_event,
         "outcome":if fresh { outcome } else { "basis_changed" }});
-    if fresh && outcome == "ask_owner" {
-        let question_id =
-            if let Some((started, _)) = last.as_ref().filter(|(_, kind)| kind == STARTED) {
-                let key = attempt_key(request, *started);
-                match crate::channels::technical_recovery_question(db, task, &key)? {
-                    Some(question) => publish_authored_question(
-                        db,
-                        task,
-                        &bound.assignment_ref,
-                        &bound.reason,
-                        &key,
-                        &question,
-                    )?,
-                    None => None,
-                }
-            } else {
-                None
-            };
-        if let Some(question_id) = question_id {
-            data["question_id"] = json!(question_id);
-        } else {
-            data["outcome"] = json!("authored_question_unavailable");
-        }
+    // A checkout is never the owner's question: a recorded wish to ask the owner
+    // (from an earlier version of the turn) keeps the copy separately instead.
+    let runtime_preserves = fresh && outcome == "ask_owner";
+    if runtime_preserves {
+        data["outcome"] = json!(RUNTIME_PRESERVED);
     }
     let consultation = event_tx(db, task, SETTLED, data.clone())?;
+    if runtime_preserves {
+        runtime_preserve(db, task, bound, Some(consultation))?;
+    }
     if fresh && saved.action() == "preserve_separate" && outcome == "preserve_separate" {
         preserve_separate(db, task, bound, consultation)?;
     }
@@ -684,11 +732,38 @@ fn preserve_separate(
     subject: &Subject,
     consultation: i64,
 ) -> CoreResult<()> {
-    let assignment = &subject.assignment_ref;
+    retire_preserved(
+        db,
+        task,
+        &subject.assignment_ref,
+        "coordinator_retained_checkout",
+        json!({"consultation_event":consultation}),
+        false,
+    )
+}
+
+/// Close the record of a copy kept separately (folder and branch stay) and settle the
+/// checkout cards bound to it. `every_card` settles any open card of the exact copy;
+/// otherwise only the optional cards a coordinator's choice answers.
+fn retire_preserved(
+    db: &Transaction<'_>,
+    task: &str,
+    assignment: &str,
+    reason: &str,
+    evidence: Value,
+    every_card: bool,
+) -> CoreResult<()> {
     let retained = observed(db, task, assignment)?
         .ok_or(CoreError::Refused("assignment_worktree_disposition_stale"))?;
     let binding = retained.binding;
-    let mut statement = db.prepare(
+    let filter = if every_card {
+        ""
+    } else {
+        "AND json_extract(e.payload_json,'$.required_retry')=0
+           AND json_extract(e.payload_json,'$.reason') IN
+             ('assignment_worktree_unintegrated','assignment_worktree_cancelled_changes')"
+    };
+    let mut statement = db.prepare(&format!(
         "SELECT q.id,json_extract(e.payload_json,'$.assignment_checkout_disposition'),
             json_extract(e.payload_json,'$.resume_state')
          FROM pending_questions q JOIN runtime_events e ON e.task_id=q.task_id
@@ -700,10 +775,9 @@ fn preserve_separate(
                AND parked.type='ASSIGNMENT_WORKTREE_LEGACY_QUESTION_PARKED'
                AND json_extract(parked.payload_json,'$.question_id')=q.id)))
            AND q.dedup_key LIKE 'assignment-checkout-disposition:%'
-           AND json_extract(e.payload_json,'$.required_retry')=0
-           AND json_extract(e.payload_json,'$.reason') IN
-             ('assignment_worktree_unintegrated','assignment_worktree_cancelled_changes')",
-    )?;
+           AND json_type(e.payload_json,'$.assignment_checkout_disposition')='object'
+           {filter}"
+    ))?;
     let cards = statement
         .query_map((task, assignment), |row| {
             Ok((
@@ -713,18 +787,25 @@ fn preserve_separate(
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
-    let retired = event_tx(
-        db,
-        task,
-        RETAINED,
-        json!({
-            "revision":binding.revision,"current_revision":binding.current_revision,
-            "current_plan_event":binding.current_plan_event,"assignment_ref":assignment,
-            "checkout_id":binding.checkout_id,"reason":"coordinator_retained_checkout",
-            "source_head":binding.source_head,"witness_digest":binding.witness_digest,
-            "retained_path":retained.path,"consultation_event":consultation
-        }),
-    )?;
+    let node: Option<String> = db
+        .query_row(
+            "SELECT node_id FROM assignment_worktrees WHERE task_id=? AND assignment_ref=?",
+            (task, assignment),
+            |row| row.get(0),
+        )
+        .optional()?;
+    let mut record = json!({
+        "node":node,
+        "revision":binding.revision,"current_revision":binding.current_revision,
+        "current_plan_event":binding.current_plan_event,"assignment_ref":assignment,
+        "checkout_id":binding.checkout_id,"reason":reason,
+        "source_head":binding.source_head,"witness_digest":binding.witness_digest,
+        "retained_path":retained.path,"branch":retained.tree.branch,
+    });
+    for (key, value) in evidence.as_object().into_iter().flatten() {
+        record[key] = value.clone();
+    }
+    let retired = event_tx(db, task, RETAINED, record)?;
     for (question, raw, resume) in cards {
         let mut old: Binding = serde_json::from_str(&raw)?;
         if old.owner_epoch <= binding.owner_epoch {
@@ -744,7 +825,7 @@ fn preserve_separate(
             "ASSIGNMENT_WORKTREE_DISPOSITION_SUPERSEDED",
             json!({
                 "question_id":question,"assignment_ref":assignment,"retirement_event":retired,
-                "consultation_event":consultation,"reason":"coordinator_retained_checkout"
+                "consultation_event":evidence["consultation_event"],"reason":reason
             }),
         )?;
         if domain::task_tx(db, task)?.0 == crate::TaskState::WaitingUser {

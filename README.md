@@ -124,8 +124,11 @@ can put away any retained task on a reachable machine without deleting its work.
 Unfinished tasks ask first. A note shows if stopping could not be confirmed, even for a Done task.
 Restore does not start or resume work.
 
-If you choose **Keep integration required** for a previous worker's checkout,
-Workspace resumes the transfer and keeps independent plan steps eligible to run.
+Workspace never asks what to do with a worker's temporary copy: the runtime
+integrates a clean transfer, retires an empty copy and keeps a copy whose
+transfer conflicts separately and untouched while the task continues. An answer
+of **Keep integration required** given to an earlier release's question still
+resumes that transfer and keeps independent plan steps eligible to run.
 
 A Workspace task waiting for another task’s files links to the holder in its conversation. Work details opens beside the conversation on desktop and below it on narrow screens. Tool rows show a single status-aware icon beside the action and its command or file path. It shows the current phase, owner decisions and active workers. Open the plan, worker directory, checks, checkout or run details for the supporting records. A failed worker attempt remains available in the conversation and worker directory after a replacement finishes the same step. Opening the earlier attempt shows its own recorded outcome and report. Questions and results remain in the conversation. Long chats automatically read earlier pages when the initial page contains only fragments of a coordinator reply or filtered worker activity.
 

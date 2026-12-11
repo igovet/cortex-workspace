@@ -11,7 +11,8 @@
 //!
 //! A copy whose node failed or was cancelled holds no accepted work. The runtime keeps
 //! it separately itself ([`UNACCEPTED`]): the record is closed, the folder and branch
-//! stay, and the coordinator capsule lists it.
+//! stay, and the coordinator capsule lists it. A copy whose transfer conflicts or cannot
+//! apply is kept separately the same way (`runtime_retained_checkout`) and listed too.
 use super::{event_tx, recovery, sprint, CoreResult};
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Value};
@@ -246,11 +247,18 @@ pub(crate) fn planning_summary(db: &Connection, task: &str) -> CoreResult<Vec<Va
     }
     let mut retained = db.prepare(
         "SELECT payload_json FROM runtime_events WHERE task_id=? AND actor='runtime'
-         AND type='ASSIGNMENT_WORKTREE_RETIRED' AND json_extract(payload_json,'$.reason')=?
+         AND type='ASSIGNMENT_WORKTREE_RETIRED' AND json_extract(payload_json,'$.reason') IN (?,?)
          ORDER BY id",
     )?;
     let rows = retained
-        .query_map((task, UNACCEPTED), |row| row.get::<_, String>(0))?
+        .query_map(
+            (
+                task,
+                UNACCEPTED,
+                super::disposition::consultation::RUNTIME_RETAINED,
+            ),
+            |row| row.get::<_, String>(0),
+        )?
         .collect::<Result<Vec<_>, _>>()?;
     for raw in rows {
         let record: Value = serde_json::from_str(&raw)?;
@@ -258,7 +266,7 @@ pub(crate) fn planning_summary(db: &Connection, task: &str) -> CoreResult<Vec<Va
             "node":record["node"],"revision":record["revision"],
             "assignment_ref":record["assignment_ref"],"status":"kept_separately",
             "node_status":record["node_status"],"path":record["retained_path"],
-            "branch":record["branch"],
+            "branch":record["branch"],"blocker":record["blocker"],
         }));
     }
     Ok(summary)

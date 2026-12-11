@@ -347,3 +347,40 @@ fn a_copy_on_an_unreachable_volume_holds_the_plan_without_a_refusal() {
     assert!(removal_events(&store, "ASSIGNMENT_WORKTREE_RETIRED").is_empty());
     fs::rename(&moved, &trees).unwrap();
 }
+
+// The whole folder that held the task's copies was removed and Git's registration of the
+// copy is gone too. The copy's parent is absent, which alone could be an unmounted volume;
+// the project's Git directory is present and no longer registers the copy, so the record
+// is stale. The runtime closes it and records why instead of refusing the plan.
+#[test]
+fn a_copy_whose_parent_folder_and_registration_are_gone_never_refuses_the_plan() {
+    let fixture = Fixture::new();
+    let (store, trees, owner) = setup(&fixture);
+    let a = provision(&store, "fixture", &owner, "a1", &trees).unwrap();
+    let plan = a.worktree.clone().unwrap();
+    cancel_ended(&store, "a1");
+    set_task_state(&store, "PLANNING");
+    let admin = witness_admin(&store, "a1");
+    let parent = plan.path.parent().unwrap().to_owned();
+    // The registration alone is still present: an absent parent is not yet proof.
+    fs::remove_dir_all(&parent).unwrap();
+    assert_eq!(store.write(|db| missing::close_missing_tx(db, "fixture")).unwrap(), 0);
+    git(store.key().checkout_root(), &["worktree", "prune"]);
+    assert!(!admin.exists());
+    store
+        .write(|db| {
+            event_tx(db, "fixture", "NATIVE_DRIVER_STOPPED",
+                json!({"reason":"assignment_worktree_unsupported_patch"}))?;
+            Ok(())
+        })
+        .unwrap();
+    let held = store.write(|db| hold_submission_tx(db, "fixture")).unwrap();
+    assert!(held.is_none(), "{held:?}");
+    let retired = removal_events(&store, "ASSIGNMENT_WORKTREE_RETIRED");
+    assert_eq!(retired.len(), 1);
+    assert_eq!(retired[0]["reason"], missing::REMOVED_BY_HAND);
+    let decided = removal_events(&store, "CHECKOUT_DISPOSITION_DECIDED_BY_RUNTIME");
+    assert_eq!(decided.len(), 1);
+    assert_eq!(decided[0]["decision"], "retire");
+    assert!(!store.read(|db| unsettled(db, "fixture")).unwrap());
+}

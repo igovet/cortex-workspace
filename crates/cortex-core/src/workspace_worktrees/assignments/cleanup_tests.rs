@@ -307,16 +307,20 @@ fn interrupted_removal_resumes_without_a_second_proof() {
 
 /// A cancelled first node whose copy holds unintegrated work, with the coordinator's
 /// checkout question open. Returns the question id and the copy's plan.
+/// A copy with unique work whose checkout question an earlier release left open: the
+/// owner-only discard options of that question still apply.
 fn discard_fixture(fixture: &Fixture) -> (Store, PathBuf, ownership::OwnerEpoch, String, Worktree) {
-    let (store, trees, owner, question, plan) = discard_fixture_with(fixture, false);
+    let (store, trees, owner, question, plan) = discard_fixture_with(fixture, false, true);
     (store, trees, owner, question.expect("owner question"), plan)
 }
 
 /// `in_project`: the same files were since committed in the project's own HEAD, as when a
 /// copy was a snapshot of owner work that landed. Then the runtime asks nothing.
+/// `earlier_question`: an earlier release had already opened the owner's checkout question.
 fn discard_fixture_with(
     fixture: &Fixture,
     in_project: bool,
+    earlier_question: bool,
 ) -> (Store, PathBuf, ownership::OwnerEpoch, Option<String>, Worktree) {
     let (store, trees, owner) = setup(fixture);
     store
@@ -359,8 +363,14 @@ fn discard_fixture_with(
             '[]','[\"alpha.txt\"]','execution','pending',NULL,NULL)", [])?;
         Ok(())
     }).unwrap();
+    let earlier = earlier_question.then(|| store.write(|db| {
+        disposition::earlier_release_question_tx(db, "fixture", "a1", "assignment_worktree_unintegrated")
+    }).unwrap().expect("earlier question"));
     integrate_ready(&store, "fixture", &owner).unwrap();
-    let question = coordinator_checkout_question(&store, &owner);
+    let question = store.read(|db| Ok(db.query_row(
+        "SELECT id FROM pending_questions WHERE task_id='fixture' AND status='open'", [], |r| r.get::<_, String>(0),
+    ).optional()?)).unwrap();
+    assert_eq!(question, earlier);
     (store, trees, owner, question, plan)
 }
 
@@ -401,7 +411,7 @@ fn a_bound_copy_removed_by_hand_after_its_result_was_accepted_is_not_closed_sile
 #[test]
 fn a_copy_whose_content_already_landed_is_retired_by_the_runtime_without_asking() {
     let fixture = Fixture::new();
-    let (store, trees, _owner, question, plan) = discard_fixture_with(&fixture, true);
+    let (store, trees, _owner, question, plan) = discard_fixture_with(&fixture, true, false);
     assert!(question.is_none(), "no owner question for a copy with no unique work");
     let disposed = removal_events(&store, "ASSIGNMENT_WORKTREE_AUTO_DISPOSED");
     assert_eq!(disposed.len(), 1);
@@ -415,12 +425,20 @@ fn a_copy_whose_content_already_landed_is_retired_by_the_runtime_without_asking(
 }
 
 #[test]
-fn a_copy_with_unique_work_still_asks_and_a_live_process_in_it_blocks_the_auto_removal() {
+fn a_copy_with_unique_work_is_kept_separately_by_the_runtime_and_never_discarded() {
     let fixture = Fixture::new();
-    let (store, _trees, _owner, question, plan) = discard_fixture_with(&fixture, false);
-    assert!(question.is_some());
+    let (store, trees, _owner, question, plan) = discard_fixture_with(&fixture, false, false);
+    assert!(question.is_none(), "no owner question about a copy");
     assert!(removal_events(&store, "ASSIGNMENT_WORKTREE_AUTO_DISPOSED").is_empty());
-    assert!(plan.path.exists());
+    assert!(removal_events(&store, "ASSIGNMENT_WORKTREE_DISCARD_DECIDED").is_empty());
+    let retired = removal_events(&store, "ASSIGNMENT_WORKTREE_RETIRED");
+    assert_eq!(retired.len(), 1);
+    assert_eq!(retired[0]["reason"], "runtime_retained_checkout");
+    assert_eq!(retired[0]["closed_by"], "runtime");
+    let decided = removal_events(&store, "CHECKOUT_DISPOSITION_DECIDED_BY_RUNTIME");
+    assert_eq!(decided.len(), 1);
+    assert_eq!(decided[0]["decision"], "preserve_separate");
+    assert!(decided[0]["why"].as_str().unwrap().contains("untouched"));
     let unique = store
         .read(|db| {
             let (_, plan_raw): (i64, String) = db.query_row(
@@ -430,7 +448,13 @@ fn a_copy_with_unique_work_still_asks_and_a_live_process_in_it_blocks_the_auto_r
         })
         .unwrap();
     assert_eq!(unique.files, vec!["alpha.txt".to_owned(), "new-file.txt".to_owned()]);
-    assert!(unique.commits.is_empty());
+    // The cleanup pass never removes the kept copy: its work stays untouched.
+    for _ in 0..2 {
+        assert_eq!(cleanup::reconcile(&store, Some(&trees)).unwrap().removed, 0);
+    }
+    assert!(plan.path.exists());
+    assert_eq!(fs::read_to_string(plan.path.join("alpha.txt")).unwrap(), "retained work\n");
+    assert!(branch_exists(store.key().checkout_root(), &plan.branch));
 }
 
 fn question_options(store: &Store, question: &str) -> Vec<serde_json::Value> {
@@ -555,8 +579,6 @@ fn models_and_the_runtime_cannot_choose_discard() {
     // The coordinator's recovery tool has no discard decision and its authored action list lacks one.
     let spec = include_str!("../../../../cortex-engine/schema/tools.json");
     assert!(!spec.contains("discard_worktree"));
-    let actions = store.read(|db| consultation::question_actions(db, "fixture", "checkout:0:0")).unwrap();
-    assert!(actions.iter().all(|a| !a.contains("discard")));
     let _ = owner;
     assert!(plan.path.exists());
     assert_eq!(cleanup::reconcile(&store, Some(&trees)).unwrap().removed, 0);

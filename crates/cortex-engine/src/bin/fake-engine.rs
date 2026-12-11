@@ -3020,39 +3020,12 @@ pub async fn main() {
                         let packet = raw.lines().filter_map(|line| serde_json::from_str::<Value>(line).ok())
                             .find(|value|value["subject"]["assignment_ref"].is_string()).unwrap_or_default();
                         let pair = packet["subject"]["pair"].is_object();
-                        let outcome=if packet["available_action"] == "preserve_separate"
-                            && full_scenario == "android-checkout-recovery-optional" {"preserve_separate"}
-                            else if pair && full_scenario.ends_with("-auto") {"keep_both"}
-                            else if pair && full_scenario.ends_with("-refused") {"retry"} else {"ask_owner"};
-                        let mut arguments = json!({
+                        // Only the proven keep-both pair reaches the coordinator; a checkout is
+                        // never the owner's question.
+                        let outcome = if pair && full_scenario.ends_with("-refused") {"retry"} else {"keep_both"};
+                        let arguments = json!({
                             "decision":outcome,"reason":"The fixture preserves the exact retained source and target evidence."
                         });
-                        if outcome == "ask_owner" {
-                            let actions = packet["owner_question_actions"].as_array().expect("offered owner actions");
-                            let options = actions.iter().map(|action| {
-                                let label = match action.as_str().unwrap() {
-                                    "preserve_separate" => "Keep the worktree and continue",
-                                    "retry_integration" => "Retry integration after reconciliation",
-                                    "keep_integration_required" => "Keep integration required",
-                                    "keep_both" => "Keep both file versions and continue the required transfer",
-                                    _ => panic!("unexpected checkout owner option"),
-                                };
-                                json!({"action":action,"label":label})
-                            }).collect::<Vec<_>>();
-                            let question = if actions.len() == 1 {
-                                "The transfer is still blocked. Can the task proceed with the worktree kept separately?"
-                            } else if packet["subject"]["required"] == true {
-                                "How should Cortex proceed after the required transfer was blocked?"
-                            } else {
-                                "Keep the earlier worktree and continue the current plan?"
-                            };
-                            let checkout = packet["source_checkout"].as_str().unwrap();
-                            let path = packet["subject"]["path"].as_str().unwrap_or_default();
-                            let description = format!(
-                                "The source checkout at `{checkout}` still holds the changes. Inspect the retained blocker before choosing how to continue. Affected path: `{path}`.",
-                            );
-                            arguments["question"] = json!({"text":question,"description":description,"options":options});
-                        }
                         json!({"name":"runtime_recovery_decide","arguments":arguments})
                     } else if mode == "desktop-coordinator" && android_recovery
                         && context["state"] == "PLANNING"

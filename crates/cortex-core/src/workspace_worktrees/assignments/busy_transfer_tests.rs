@@ -153,7 +153,7 @@ fn a_copy_waiting_only_for_a_busy_destination_keeps_its_transfer_without_an_owne
 }
 
 #[test]
-fn a_kept_transfer_that_meets_a_real_refusal_follows_the_consultation_route() {
+fn a_kept_transfer_that_meets_a_real_refusal_is_kept_separately_by_the_runtime() {
     let fixture = Fixture::new();
     let (store, owner, _copy) = busy_sprint_copy(&fixture, false, false);
     assert!(integrate_ready(&store, "fixture", &owner).is_err());
@@ -167,13 +167,17 @@ fn a_kept_transfer_that_meets_a_real_refusal_follows_the_consultation_route() {
             Ok(())
         })
         .unwrap();
-    // No longer kept: the plan check routes the copy to the existing consultation.
+    // No longer kept: the runtime keeps the copy separately itself, records why and
+    // judges the plan; no consultation and no owner question.
     let held = store.write(|db| hold_submission_tx(db, "fixture")).unwrap();
-    assert!(held.is_some());
-    assert_eq!(
-        events_of(&store, "ASSIGNMENT_WORKTREE_CONSULTATION_REQUESTED").len(),
-        1
-    );
+    assert!(held.is_none(), "{held:?}");
+    assert!(events_of(&store, "ASSIGNMENT_WORKTREE_CONSULTATION_REQUESTED").is_empty());
+    let decided = events_of(&store, "CHECKOUT_DISPOSITION_DECIDED_BY_RUNTIME");
+    assert_eq!(decided.len(), 1);
+    assert_eq!(decided[0]["decision"], "preserve_separate");
+    assert_eq!(questions(&store), 0);
+    assert!(store.read(|db| busy_transfer::planning_summary(db, "fixture")).unwrap()
+        .iter().any(|entry| entry["status"] == "kept_separately"));
 }
 
 #[test]

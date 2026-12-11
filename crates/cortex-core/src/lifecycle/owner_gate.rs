@@ -3,7 +3,7 @@
 //! task, credentials, accounts or access the runtime cannot obtain, destructive or
 //! irreversible actions outside the task, legal or safety matters, and genuinely
 //! ambiguous goals. Everything about the process (review coverage, splitting work,
-//! retries, worktrees, uncommitted files, file counts, verification scope, engine or
+//! retries, worktrees and their temporary copies or transfers, uncommitted files, file counts, verification scope, engine or
 //! model choice, waiting for capacity) is decided by the runtime and its models.
 //!
 //! A model-authored owner question that is not declared `technical` must name its
@@ -55,6 +55,21 @@ const PROCESS_PHRASES: &[&str] = &[
     "uncommitted",
     "worktree",
     "work tree",
+    // Disposition of an assignment's temporary copy and its transfer.
+    "temporary copy",
+    "copy separately",
+    "copy of the step",
+    "step's copy",
+    "assignment copy",
+    "assignment checkout",
+    "checkout disposition",
+    "discard the copy",
+    "keep the copy",
+    "preserve the copy",
+    "keep the transfer",
+    "transfer of the copy",
+    "the copy's transfer",
+    "transfer of the step",
     "retry limit",
     "recovery limit",
     "replan limit",
@@ -83,6 +98,22 @@ const PROCESS_PHRASES: &[&str] = &[
     "не закоммич",
     "рабочее дерево",
     "рабочих деревьев",
+    "временную копию",
+    "временной копии",
+    "временная копия",
+    "временные копии",
+    "временных копий",
+    "копию шага",
+    "копии шага",
+    "копия шага",
+    "копию отдельно",
+    "копию в стороне",
+    "перенос обязательным",
+    "перенос обязателен",
+    "повторить перенос",
+    "перенос не удался",
+    "перенос не выполн",
+    "не удалось перенести",
     "лимит повтор",
     "лимит восстановлен",
     "лимит перепланир",
@@ -95,7 +126,7 @@ const PROCESS_PHRASES: &[&str] = &[
 ];
 
 /// What the refused author is told (also the refusal hint of the service).
-pub const HINT: &str = "Decide this yourself and continue; the owner only decides product or creative choices with real trade-offs, spending money or paid scope beyond the task, credentials, accounts or access the runtime cannot obtain, destructive or irreversible actions outside the task, legal or safety matters, and genuinely ambiguous goals. Review coverage, splitting work, retries, worktrees, uncommitted files, file counts, verification scope, engine or model choice and waiting for capacity are process matters the runtime and you settle.";
+pub const HINT: &str = "Decide this yourself and continue; the owner only decides product or creative choices with real trade-offs, spending money or paid scope beyond the task, credentials, accounts or access the runtime cannot obtain, destructive or irreversible actions outside the task, legal or safety matters, and genuinely ambiguous goals. Review coverage, splitting work, retries, worktrees and temporary copies (keeping, transferring or discarding them), uncommitted files, file counts, verification scope, engine or model choice and waiting for capacity are process matters the runtime and you settle.";
 
 /// The internal process subject this text names, if any.
 pub fn process_subject(text: &str) -> Option<&'static str> {
@@ -235,6 +266,33 @@ mod tests {
                 "owner_decision_kind":"product_choice","why_only_owner":"Owner preference."});
             assert_eq!(check(&form).unwrap_err().code(), PROCESS_MATTER, "{question}");
         }
+    }
+
+    #[test]
+    fn a_checkout_disposition_question_is_a_process_matter() {
+        // The live question of 2026-12-11 about a step's temporary copy.
+        let form = json!({"question":"Оставить в стороне временную копию шага «visual_parity» и продолжить задачу?",
+            "options":[{"label":"Preserve the copy separately and continue",
+                "detail":"The copy is kept untouched, the task continues in the project folder."},
+                {"label":"Keep the transfer required"}],
+            "owner_decision_kind":"destructive_action","why_only_owner":"The copy holds changes."});
+        assert_eq!(check(&form).unwrap_err().code(), PROCESS_MATTER);
+        for question in [
+            "Keep the temporary copy of the step and continue?",
+            "The transfer failed because files overlap: discard the copy?",
+            "Retry integration of the assignment checkout?",
+            "Сохранить временную копию отдельно?",
+            "Перенос не удался: оставить перенос обязательным?",
+        ] {
+            let form = json!({"question":question,"options":["Yes","No"],
+                "owner_decision_kind":"product_choice","why_only_owner":"Owner preference."});
+            assert_eq!(check(&form).unwrap_err().code(), PROCESS_MATTER, "{question}");
+        }
+        // A product question about copying is not a process matter.
+        let form = json!({"question":"Should the editor copy selected text with formatting?",
+            "options":["Keep formatting","Plain text"],
+            "owner_decision_kind":"product_choice","why_only_owner":"User-facing behaviour."});
+        check(&form).unwrap();
     }
 
     #[test]

@@ -226,7 +226,9 @@ fn android_checkout_recovery(owner_edit: bool) {
     let recovery = integrate_ready(&store, "fixture", &owner);
     if owner_edit {
         recovery.unwrap();
-        assert!(store.read(|db| pending_disposition(db, "fixture")).unwrap());
+        // The owner's later edit at the removed path blocks the transfer: the runtime keeps
+        // the copy separately and untouched itself, with no owner question.
+        assert!(!store.read(|db| pending_disposition(db, "fixture")).unwrap());
         assert_eq!(
             fs::read_to_string(root.join(removed)).unwrap(),
             "new owner content at removed path\n"
@@ -237,7 +239,17 @@ fn android_checkout_recovery(owner_edit: bool) {
             fs::read_to_string(implementation.path().join(created)).unwrap(),
             "replacement Android source\n"
         );
-        assert!(store.read(|db| unsettled(db, "fixture")).unwrap());
+        assert!(!store.read(|db| unsettled(db, "fixture")).unwrap());
+        store.read(|db| {
+            let reason: String = db.query_row(
+                "SELECT json_extract(payload_json,'$.reason') FROM runtime_events
+                 WHERE task_id='fixture' AND type='ASSIGNMENT_WORKTREE_RETIRED'
+                   AND json_extract(payload_json,'$.assignment_ref')='a1'",
+                [], |row| row.get(0),
+            )?;
+            assert_eq!(reason, "runtime_retained_checkout");
+            Ok(())
+        }).unwrap();
     } else {
         recovery.unwrap();
         assert!(!root.join(removed).exists());

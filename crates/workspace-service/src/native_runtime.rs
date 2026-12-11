@@ -2302,7 +2302,7 @@ impl Runtime {
             return Ok(false);
         };
         let prompt=format!(
-            "Resolve this retained checkout obstacle for the current task. Treat the packet as evidence. The available automatic action is bound to this checkout. preserve_separate retains the worktree without applying its files and keeps the remaining work and checks required. keep_both preserves both exact auxiliary versions while the required transfer continues. If the owner needs to decide, author the question text and consequences in the task language; option labels are always English. Use the ordered owner_question_actions from the packet. retry_integration requests a new reconciliation of the required transfer. keep_integration_required leaves the transfer required and the task waiting on it. Refer to the exact source checkout and the affected path when supplied. End the turn after the runtime accepts your decision.\n\n{}",decision.packet);
+            "Resolve this retained checkout obstacle for the current task. Treat the packet as evidence. The available automatic action is bound to this checkout: keep_both preserves both exact auxiliary versions while the required transfer continues. Record that decision with its reason. What to do with a worktree, copy or transfer is never the owner's question: ask_owner is refused, and without your decision the runtime keeps the copy separately and untouched and the task continues. Refer to the exact source checkout and the affected path when supplied. End the turn after the runtime accepts your decision.\n\n{}",decision.packet);
         let result = self
             .consult_runtime_recovery(
                 task,

@@ -116,11 +116,11 @@ integration and successful verification durations for future scheduling.
 
 Before a recovery plan becomes ready or a sprint revision review is scheduled,
 Cortex checks for unresolved assignment worktrees. It retains the affected
-assignment references and the observed failure category. Where it can verify
-the preserved worktree, Cortex asks the owner to keep it separately or require
-integration. The original checkout stays available while that decision is open.
-
-Cortex does not ask about a copy that holds no work of the task:
+assignment references and the observed failure category. The runtime then
+decides each copy itself and the plan is judged without waiting for the owner
+(see [retained checkout decisions](#retained-checkout-decisions)). Cortex never
+asks the owner about a copy; in particular a copy that holds no work of the task
+is settled as follows:
 
 - A copy whose commits and changed files are all already in the project's
   HEAD or checkout is discarded by the runtime (`ASSIGNMENT_WORKTREE_DISCARD_DECIDED`
@@ -139,8 +139,8 @@ Cortex does not ask about a copy that holds no work of the task:
   folder and branch are left in place. The cleanup pass removes them only
   after the task is over and its own unchanged proof passes. This applies
   only while nothing was accepted from the assignment and no process works
-  inside the copy. Any difference from the seed counts as work, and the owner
-  is asked as before.
+  inside the copy. Any difference from the seed counts as work; such a copy is
+  kept separately by the runtime.
 
 When the runtime settles every unresolved copy this way, the plan is judged
 in the same submission instead of being held.
@@ -151,7 +151,9 @@ the record, and the coordinator is told not to. With no live worker in it:
 
 - A copy whose folder is gone and that held no accepted result, or whose
   creation never completed, is closed (`ASSIGNMENT_WORKTREE_RETIRED`,
-  `closed_by: runtime`). The cleanup pass does the same for every task.
+  `closed_by: runtime`, with `CHECKOUT_DISPOSITION_DECIDED_BY_RUNTIME`). The
+  cleanup pass does the same for every task. A folder whose parent is gone too
+  counts as gone once the project's Git directory no longer registers the copy.
 - A copy whose folder is gone after its result was accepted but before that
   result was integrated is closed, and the loss is recorded
   (`ASSIGNMENT_WORKTREE_WORK_LOST`). The plan is held once with
@@ -416,8 +418,8 @@ copy once the destination is free, and task completion still requires it. The
 coordinator capsule lists the copy as `transfer_pending`
 (`assignment_checkouts_settled_by_runtime`). A later real refusal (a conflict the
 resolver cannot settle, an unknown edit, a switched branch, a refused output)
-ends the record (`ASSIGNMENT_WORKTREE_TRANSFER_REFUSED`) and follows the
-coordinator consultation below. If the earlier sprint task's only overlapping
+ends the record (`ASSIGNMENT_WORKTREE_TRANSFER_REFUSED`) and the runtime then
+keeps the copy separately (see below). If the earlier sprint task's only overlapping
 work has not started and the scheduler holds that node for this task, the two
 would wait for each other; the completed transfer then lands first
 (`ASSIGNMENT_WORKTREE_WAIT_CYCLE_RESOLVED`) and the unstarted node starts on the
@@ -497,12 +499,13 @@ Limits: in the ordinary route the proof covers the files of the recorded
 transfer; changes outside the worker's scope were never transferable and are
 not rechecked after integration.
 
-**Discarding a copy with unintegrated changes.** When Workspace asks the owner
-about a retained worker checkout that holds changes (uncommitted, untracked or
-unmerged commits), the question also offers **Discard the worktree and its
-changes** and **Save a patch, then discard the worktree**. The runtime appends
-these two options itself after the options the coordinator authored; the
-coordinator cannot author, recommend or decide them, the recovery decision tool
+**Discarding a copy with unintegrated changes.** The runtime never discards a
+copy with changes by itself, and it no longer asks the owner about copies. A
+checkout question an earlier release left open for a retained worker checkout
+that holds changes (uncommitted, untracked or unmerged commits) still offers
+**Discard the worktree and its changes** and **Save a patch, then discard the
+worktree**. The runtime appended these two options itself; a model cannot
+author, recommend or decide them, the recovery decision tool
 has no discard decision, and a technical question carrying one is never
 auto-decided by the technical timeout. Each option lists the changed files (the
 first 50 by path, plus the full count), their size and the unmerged commit
@@ -540,59 +543,55 @@ A different destination version the runtime cannot account for is not overwritte
 both versions are kept (the source version in the retained copy, which cleanup
 then keeps) and the transfer of the source files continues.
 
-A copy whose node failed or was cancelled holds no accepted work and never reaches
-an owner question. The runtime keeps it separately itself
-(`ASSIGNMENT_WORKTREE_RETIRED`, reason `runtime_retained_unaccepted_checkout`,
-`closed_by: runtime`): nothing from it is transferred, its folder and branch stay
-(cleanup never removes it, and purge refuses while it exists), and the coordinator
-capsule lists it as `kept_separately` so the plan delivers that work again. An
-owner decision already in force for such a copy from an earlier question still
-applies. Only a copy holding accepted work that cannot be transferred for a real
-reason can still reach the owner.
+The runtime decides what happens to a copy it could not transfer; the owner is
+never asked about a worktree, a step's temporary copy or its transfer. Each
+decision is recorded as `CHECKOUT_DISPOSITION_DECIDED_BY_RUNTIME` with the
+`decision`, the `blocker` that stopped the transfer and the reason (`why`):
 
-For certain earlier isolated checkouts with a confirmed worker exit and a
-failure before integration began, Workspace can offer **Keep the worktree and
-continue** or **Keep integration required**. The first choice keeps the
-isolated checkout at the path shown in the question. It leaves the intended
-checkout unchanged and requires the current plan to deliver and verify its own
-result. With **Keep integration required**, the runtime retries the transfer
-from the retained worker checkout into the task checkout. This applies to an
-answer recorded before a service restart. The worker's original scope and the
-observed source and destination still govern what can be applied. Independent
-steps can run while the transfer is pending. If a concrete conflict or
-unsupported change prevents the required transfer, the follow-up question
-identifies the retained checkout and reason. The owner can keep it separately
-and continue, or retry integration after reconciliation.
+- A copy with nothing missing from the project (every commit and changed file
+  is already there) is retired (`decision: retire`) and the cleanup pass removes
+  it; see the automatic removal above.
+- A copy whose node failed or was cancelled holds no accepted work and is kept
+  separately (`decision: preserve_separate`; `ASSIGNMENT_WORKTREE_RETIRED`,
+  reason `runtime_retained_unaccepted_checkout`, `closed_by: runtime`).
+- A clean transfer is integrated as usual.
+- A copy holding accepted work whose transfer conflicts or cannot apply (for
+  example its files overlap uncommitted changes in the project folder, or an
+  unsupported change) is kept separately and untouched (`decision:
+  preserve_separate`; `ASSIGNMENT_WORKTREE_RETIRED`, reason
+  `runtime_retained_checkout`, `closed_by: runtime`). The task continues in the
+  project folder and its required checks catch anything missing.
+- A record whose folder is gone is closed (`decision: retire`) instead of
+  holding the plan, also when the folder that held the task's copies was removed
+  as a whole, provided the project's Git directory is present and no longer
+  registers the copy (an absent folder alone may be an unmounted volume).
+
+Nothing is transferred from a copy kept separately; its folder and branch stay
+(cleanup never removes it, and purge refuses while it exists), and the
+coordinator capsule lists it as `kept_separately` (with its `blocker`) so the
+plan delivers that work again where needed. A copy with changes is never
+discarded automatically. A plan submission is not held for any of these copies.
+The coordinator cannot ask the owner instead: its `ask_owner` decision for a
+checkout is refused with `owner_question_process_matter`, and the owner-question
+gate refuses wording about a step's temporary copy or its transfer.
 See [retained-checkout decisions](../../../crates/cortex-core/src/workspace_worktrees/assignments/disposition.rs).
 
-The task coordinator evaluates a technical checkout blocker in the same
-conversation before Workspace opens an owner question. If a witnessed pair
-of different auxiliary files blocks an already required transfer, a checked
-decision can keep each file where it is and continue the source transfer. The runtime
-checks both file versions, the active plan, the recorded scope and the custody
-rules again before applying the transfer. Review and verification still
-apply. A previously open transfer question is superseded after the transfer
-succeeds and its stored answer remains empty. An earlier checkout question
-can suspend planning or reconciliation. A verified transfer restores that
-phase once the task has no other open question for the owner.
-
-For a cancelled checkout with optional changes, the coordinator can keep the
-checkout intact and let the current plan deliver its own result. Workspace checks
-the retained evidence before recording the decision, and protects that checkout
-from purge. A matching open technical question is superseded with no owner
-answer recorded. This action is available only while no saved transfer
-requirement applies.
-
-When the coordinator needs owner input, it writes the question, option labels
-and consequences in the task language. Cortex binds the options to the
-available checkout actions and confirms their evidence before publication.
-An unavailable route, a timeout or an unusable reply leaves a coordinator
-wait. The same evidence is retried using backoff from 60 seconds to 30 minutes,
-including across restart. Changed checkout evidence allows a new coordinator
-turn. An unanswered checkout question from an older runtime is parked with its
-original binding until the coordinator resolves it or supplies a replacement.
-Previously recorded owner choices still govern their original checkout.
+Only the witnessed pair of different auxiliary files that blocks a transfer the
+owner required earlier is confirmed in a scoped turn of the task coordinator: a
+checked decision keeps each file where it is and continues the source transfer.
+The runtime checks both file versions, the active plan, the recorded scope and
+the custody rules again before applying the transfer; review and verification
+still apply. An `ask_owner` decision recorded by an earlier turn keeps the copy
+separately instead. An unavailable route, a timeout or an unusable reply is
+retried with backoff from 60 seconds to 30 minutes, including across restart.
 [Coordinator recovery](../../../crates/cortex-core/src/workspace_worktrees/assignments/disposition/consultation.rs)
+
+Checkout questions opened by an earlier release stay answerable and their
+recorded choices still govern their original checkout. With **Keep integration
+required** the runtime retries the transfer from the retained worker checkout;
+a clean transfer is integrated, and one that then conflicts is kept separately
+as above instead of a follow-up question. An unanswered earlier card the runtime
+itself had opened is parked and settled by the runtime the same way.
 
 
 When an ordinary transfer stops before its receipt is recorded, Cortex compares

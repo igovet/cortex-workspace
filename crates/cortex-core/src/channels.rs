@@ -231,8 +231,6 @@ fn technical_question_actions(
 ) -> CoreResult<Vec<String>> {
     let actions = if request.starts_with("stop:") {
         crate::lifecycle::automatic::consultation_question_actions(db, task, request)?
-    } else if request.starts_with("checkout:") {
-        crate::workspace::worktrees::assignments::consultation::question_actions(db, task, request)?
     } else if request.starts_with("owner-routing:") {
         return crate::lifecycle::question_routing::actions(db, task, request);
     } else {
@@ -320,6 +318,11 @@ pub fn record_technical_recovery_tx(
                 .ok_or(CoreError::Refused("technical_recovery_invalid_decision"))?;
             if decision != "ask_owner" && decision != action {
                 return refuse("technical_recovery_invalid_decision");
+            }
+            // What to do with a worktree, copy or transfer is the runtime's decision:
+            // the coordinator never asks the owner about a checkout.
+            if decision == "ask_owner" && request.starts_with("checkout:") {
+                return refuse(crate::lifecycle::owner_gate::PROCESS_MATTER);
             }
             if decision == "retry"
                 && request.starts_with("stop:")
