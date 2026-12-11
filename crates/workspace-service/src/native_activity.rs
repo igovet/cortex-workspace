@@ -252,6 +252,7 @@ fn command_failure_hint(v: &Value) -> Option<&'static str> {
         "timeout" => "The command exceeded its time limit. Check its retained output and any effects before retrying.",
         "process_signalled" => "A signal ended the command. Check its retained output and any effects before retrying.",
         "owner_stopped" => "The command was stopped. Check its retained output and any effects; do not automatically restart it.",
+        "runtime_stopped" => "Cortex stopped the command, not the owner. Check its retained output and any effects before running it again.",
         "authority_changed" => "The command lost authority while running. Check its retained output and any effects; do not rerun it through another route.",
         "wait_failed" | "interrupted_or_timeout" => "Cortex could not confirm a normal command exit. Inspect the retained receipt and reconcile any effects before retrying.",
         _ => return None,

@@ -27,6 +27,17 @@ fn role_name(role: &SessionRole) -> &'static str {
     }
 }
 
+/// The origin recorded with an interrupted worker attempt's end (`ATTEMPT_ENDED`),
+/// from its cause and failure class; `None` for an end the model or engine made.
+pub(super) fn interruption_origin(cause: &str, class: &str) -> Option<&'static str> {
+    match (cause, class) {
+        (_, "owner_paused") => Some("owner"),
+        ("native_service_stopped", _) => Some("service_stop"),
+        ("native_task_interrupted", _) => Some("runtime"),
+        _ => None,
+    }
+}
+
 struct TurnMarker {
     state_and_revision: (String, i64),
     has_synthesis: bool,
@@ -741,8 +752,12 @@ impl Runtime {
                     "engine_authentication_required_before_work" if !is_worker => {
                         return Err(error)
                     }
+                    // A worker start failure that ended only its own attempt: the
+                    // lost-worker path retries or reroutes this node while the batch's
+                    // other workers and their commands keep running.
                     "native_worker_stopped_before_launch"
-                    | "engine_authentication_required_before_work" => {
+                    | "engine_authentication_required_before_work"
+                    | crate::native_sessions::WORKER_START_FAILED => {
                         worker_done.send_replace(true);
                         return Ok(TurnOutcome::Ordinary);
                     }
@@ -1255,6 +1270,12 @@ impl Runtime {
                 let class = worker_ending_class(&cause, &facts);
                 let mut ending = facts;
                 ending["cause"] = json!(cause);
+                // Who ended an interrupted attempt: the owner's pause or stop, the
+                // service stopping, or otherwise the runtime itself (a batch stopped for
+                // recovery or a changed plan). Never the owner unless the owner acted.
+                if let Some(origin) = interruption_origin(&cause, class) {
+                    ending["origin"] = json!(origin);
+                }
                 if let Some(failure) = prompt_failure {
                     ending["prompt_failure"] = json!(failure.code());
                     if let PromptFailure::McpTransportClosed(reason) = failure {

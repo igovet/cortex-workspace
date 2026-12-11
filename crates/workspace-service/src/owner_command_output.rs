@@ -183,7 +183,7 @@ pub(crate) fn read(store: &Store, project: &str, p: ReadOutput) -> CoreResult<Va
     let (task, operation, receipt, output) = binding;
     let status = if receipt["settled"] != true && receipt["complete"] != true {
         "running"
-    } else if receipt["failure"] == "owner_stopped" {
+    } else if receipt["failure"] == "owner_stopped" || receipt["failure"] == "runtime_stopped" {
         "stopped"
     } else if receipt["complete"] == true && receipt["exit_code"] == 0 {
         "passed"

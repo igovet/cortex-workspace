@@ -62,6 +62,10 @@ async fn record_withheld(
     })?)
     .await
 }
+/// The refusal of a managed worker start whose failure ended only its own attempt
+/// (`NATIVE_SESSION_START_FAILED` with `scope: assignment`). The caller consumes it like
+/// any other worker ending; it never stops the task driver or the worker's siblings.
+pub(crate) const WORKER_START_FAILED: &str = "native_worker_start_failed";
 /// One failed session start attempt, as `record_start_failure` retains it.
 struct StartFailure {
     attempt: u32,
@@ -77,6 +81,9 @@ struct StartFailure {
     diagnostics: Option<cortex_engine::engine::DiagnosticSnapshot>,
     /// Withheld servers no event records yet (final failure only).
     withheld: Vec<(String, &'static str)>,
+    /// A worker start failure that ends only its own attempt (`scope: assignment`):
+    /// the task, its other workers and their commands keep running.
+    isolated: bool,
 }
 /// `NATIVE_SESSION_START_RETRIED` for a first attempt that starts once more,
 /// `NATIVE_SESSION_START_FAILED` for the final one. When an engine process ran,
@@ -127,6 +134,9 @@ async fn record_start_failure(
                         )?;
                     }
                     payload["blocker"] = json!(blocker);
+                    if failure.isolated {
+                        payload["scope"] = json!("assignment");
+                    }
                     "NATIVE_SESSION_START_FAILED"
                 }
                 None => "NATIVE_SESSION_START_RETRIED",
@@ -2079,6 +2089,22 @@ impl NativeHost {
                 && phase == "session_new")
                 .then(|| error.provider_limit())
                 .flatten();
+            // A managed worker start that failed for a generic reason (a handshake
+            // deadline, a closed transport, an engine refusal) after its process, broker
+            // and relays confirmably exited has no effect left to reconcile: the session
+            // was never prompted. It ends only this assignment's attempt; the lost-worker
+            // path retries the node and, after repeated losses on this engine and model,
+            // routes it elsewhere. Sibling workers and their commands keep running. An
+            // ACP authentication refusal keeps its own owner-facing stop.
+            let isolated = managed.is_some()
+                && assignment.is_some()
+                && !deciding
+                && !retry
+                && blocker == "native_session_start_failed"
+                && !(phase == "session_new" && matches!(error, Error::Rpc(-32000)))
+                && provider_limit.is_none()
+                && observation == ProcessObservation::ConfirmedExited
+                && broker_settled;
             let failure = StartFailure {
                 attempt,
                 phase,
@@ -2112,6 +2138,7 @@ impl NativeHost {
                         .map(|w| (w.server.clone(), w.reason))
                         .collect()
                 },
+                isolated,
             };
             // A launch refused because an engine file or the launcher is missing or unusable is
             // transient (a package upgrade replaces the files while this service still runs):
@@ -2211,6 +2238,29 @@ impl NativeHost {
             }
             if provider_limit.is_some() {
                 return Err(CoreError::Refused(LIMITED));
+            }
+            if isolated {
+                if let Some(assignment) = assignment.clone() {
+                    let task = identity.task.clone();
+                    let attempt = identity.attempt.clone();
+                    let ending = json!({"cause":WORKER_START_FAILED,"phase":phase,
+                        "error":match &error { Error::Refused(code) => (*code).to_owned(), other => other.to_string() },
+                        "origin":"runtime","scope":"assignment"});
+                    receive(self.executor.write(move |db| {
+                        cortex_core::scheduler::retry::record_attempt_ending_tx(
+                            db,
+                            &task,
+                            &assignment,
+                            &attempt,
+                            WORKER_START_FAILED,
+                            crate::native_runtime::worker_ending_class(WORKER_START_FAILED, &ending),
+                            &ending,
+                        )
+                        .map(|_| ())
+                    })?)
+                    .await?;
+                }
+                return Err(CoreError::Refused(WORKER_START_FAILED));
             }
             return Err(CoreError::Refused(blocker));
         };
@@ -9871,7 +9921,7 @@ async fn stop_channel_commands(commands: &crate::native_commands::Running, chann
             .values()
             .filter(|command| command.channel == channel)
             .map(|command| {
-                request_command_stop(&command.cancel);
+                request_command_stop(command);
                 command.done.clone()
             })
             .collect::<Vec<_>>()
@@ -9884,8 +9934,19 @@ async fn stop_channel_commands(commands: &crate::native_commands::Running, chann
     .await;
 }
 
-pub(super) fn request_command_stop(cancel: &tokio::sync::watch::Sender<bool>) {
-    cancel.send_if_modified(|stopped| !std::mem::replace(stopped, true));
+/// The runtime's stop of a running command. Its receipt records `runtime_stopped`, never
+/// `owner_stopped`; a stop already requested (by the owner) keeps its own origin.
+pub(super) fn request_command_stop(command: &crate::native_owner_controls::RunningCommand) {
+    command.cancel.send_if_modified(|stopped| {
+        if *stopped {
+            return false;
+        }
+        let _ = command
+            .origin
+            .set(crate::native_owner_controls::RUNTIME_STOPPED);
+        *stopped = true;
+        true
+    });
 }
 
 async fn stop_uncited(commands: &crate::native_commands::Running, channel: &str, cited: &[String]) {
@@ -9895,7 +9956,7 @@ async fn stop_uncited(commands: &crate::native_commands::Running, channel: &str,
             .iter()
             .filter(|(reference, command)| command.channel == channel && !cited.contains(reference))
             .map(|(_, command)| {
-                request_command_stop(&command.cancel);
+                request_command_stop(command);
                 command.done.clone()
             })
             .collect::<Vec<_>>()
@@ -9923,10 +9984,43 @@ mod supersede_tests {
                 channel: task.into(),
                 cancel,
                 done,
+                origin: Default::default(),
             },
             observed,
             done_tx,
         )
+    }
+
+    /// A command's receipt names who stopped it: the runtime's stop records
+    /// `runtime_stopped`, an earlier owner stop keeps `owner_stopped`, and a stop marker
+    /// written because the command lost its authority is `authority_changed`.
+    #[test]
+    fn a_runtime_stop_never_records_the_owner_as_its_origin() {
+        use crate::native_owner_controls::stop_failure;
+        let (runtime_stop, stopped, _) = running("t");
+        request_command_stop(&runtime_stop);
+        assert!(*stopped.borrow());
+        let mut failure = json!("owner_stopped");
+        stop_failure(&mut failure, false, &runtime_stop.origin);
+        assert_eq!(failure, "runtime_stopped");
+
+        let (owner_stop, stopped, _) = running("t");
+        owner_stop.cancel.send_replace(true);
+        // A later runtime stop of the same command does not rewrite the owner's.
+        request_command_stop(&owner_stop);
+        assert!(*stopped.borrow());
+        let mut failure = json!("owner_stopped");
+        stop_failure(&mut failure, false, &owner_stop.origin);
+        assert_eq!(failure, "owner_stopped");
+
+        let (unrequested, _, _) = running("t");
+        let mut failure = json!("owner_stopped");
+        stop_failure(&mut failure, true, &unrequested.origin);
+        assert_eq!(failure, "authority_changed");
+        // Any other ending is left alone.
+        let mut failure = json!("timeout");
+        stop_failure(&mut failure, true, &runtime_stop.origin);
+        assert_eq!(failure, "timeout");
     }
 
     #[tokio::test]

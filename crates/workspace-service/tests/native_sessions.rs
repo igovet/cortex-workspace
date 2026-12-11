@@ -2990,7 +2990,8 @@ async fn channel_source_project_and_commands() {
                 "SELECT json_extract(result_json,'$.failure') FROM runtime_requests WHERE request_key='uncited-live'",
                 [], |row| row.get(0),
             )?;
-            assert!(matches!(outcome.as_str(), "owner_stopped" | "authority_changed"), "{outcome}");
+            // The runtime stopped it, never the owner.
+            assert!(matches!(outcome.as_str(), "runtime_stopped" | "authority_changed"), "{outcome}");
             Ok(())
         }).unwrap();
         s.read(|db| {

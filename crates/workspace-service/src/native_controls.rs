@@ -2674,6 +2674,7 @@ done
                 channel: "dead-channel".into(),
                 cancel,
                 done: finished,
+                origin: Default::default(),
             },
         );
         let commands = runtime.host.commands.clone();

@@ -355,12 +355,21 @@ stderr tail. No credential, argument or output text is kept.
 | `owner_paused` | the owner stopped the worker or paused the task | infrastructure |
 | `runtime_restart` | the service stopped or restarted (including an engine the stop terminated before the service saw its own stop signal, and a worker start the stop cut short), or the driver was cancelled | infrastructure |
 | `transport_failure` | the turn ended with an unknown outcome or a transport error | infrastructure |
-| `engine_failure` | any other engine error | infrastructure |
+| `engine_failure` | any other engine error, including a worker session start that failed with its process confirmed exited (`native_worker_start_failed`) | infrastructure |
 
 The infrastructure classes are `engine_failure`, `transport_failure`,
 `worker_lost`, `authorization_loss`, `capacity_unavailable`, `owner_paused`,
 `runtime_restart`, `sandbox_unavailable` and `verifier_environment`. An attempt
-with an accepted result records nothing.
+with an accepted result records nothing. An interrupted attempt's end also
+records who ended it (`origin`): `owner` for the owner's stop or pause,
+`service_stop` for a service stop, and `runtime` when the runtime itself stopped
+the batch (recovery or a changed plan).
+
+A running command's receipt names who stopped it in the same way: the owner's
+command stop records `owner_stopped`, a stop the runtime makes (automatic
+recovery, an accepted result that supersedes the worker's uncited commands, a
+coordinator's stop of the worker) records `runtime_stopped`, and a command
+stopped because it lost its authority records `authority_changed`.
 
 A store error inside a runtime transition (`storage_unavailable`) is none of
 these. The driver retries the transition from the unchanged state after 1, 3

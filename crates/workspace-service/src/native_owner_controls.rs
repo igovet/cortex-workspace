@@ -97,6 +97,28 @@ pub(super) struct RunningCommand {
     pub(super) channel: String,
     pub(super) cancel: watch::Sender<bool>,
     pub(super) done: watch::Receiver<bool>,
+    /// Who asked for the stop: unset for the owner's own stop, set to
+    /// [`RUNTIME_STOPPED`] by a stop the runtime makes (`request_command_stop`).
+    pub(super) origin: StopOrigin,
+}
+/// The stop origin a running command's monitor reads when it settles the receipt.
+pub(super) type StopOrigin = Arc<std::sync::OnceLock<&'static str>>;
+/// The receipt failure of a command the runtime stopped (automatic recovery, a
+/// superseded or coordinator-stopped worker), never attributed to the owner.
+pub(super) const RUNTIME_STOPPED: &str = "runtime_stopped";
+/// The failure a stopped command's receipt records. The supervisor reports any stop
+/// marker as `owner_stopped`; a marker written because the command lost its authority
+/// (`authority_lost`, no stop was requested) is `authority_changed`, and one the
+/// runtime requested carries its origin. Only an owner stop keeps `owner_stopped`.
+pub(super) fn stop_failure(failure: &mut Value, authority_lost: bool, origin: &StopOrigin) {
+    if *failure != "owner_stopped" {
+        return;
+    }
+    if authority_lost {
+        *failure = json!("authority_changed");
+    } else if let Some(origin) = origin.get() {
+        *failure = json!(origin);
+    }
 }
 fn refused<T>(code: &'static str) -> CoreResult<T> {
     Err(CoreError::Refused(code))
@@ -2531,7 +2553,9 @@ fn present_worker_commands(rows: &[WorkerCommandRow], worker: Option<&str>) -> V
             "running"
         } else if observation["complete"] == true && observation["exit_code"] == 0 {
             "passed"
-        } else if observation["failure"] == "owner_stopped" {
+        } else if observation["failure"] == "owner_stopped"
+            || observation["failure"] == "runtime_stopped"
+        {
             "stopped"
         } else {
             "failed"
@@ -3583,6 +3607,7 @@ impl NativeHost {
         let reference = format!("native-command:{}", native_effects::identity()?);
         let (cancel, receiver) = watch::channel(false);
         let (done, finished) = watch::channel(false);
+        let stop_origin = StopOrigin::default();
         let t = task.to_owned();
         let o = owner.clone();
         let a = argv.to_vec();
@@ -3594,6 +3619,7 @@ impl NativeHost {
                 channel: String::new(), // Runtime-owned verification has no model channel.
                 cancel: cancel.clone(),
                 done: finished,
+                origin: stop_origin.clone(),
             },
         );
         let prepared = async {
@@ -3841,7 +3867,8 @@ impl NativeHost {
         }
         if *cancel.borrow() {
             receipt["observation"]["complete"] = json!(false);
-            receipt["observation"]["failure"] = json!("owner_stopped");
+            receipt["observation"]["failure"] =
+                json!(stop_origin.get().copied().unwrap_or("owner_stopped"));
         }
         // The verifier sandbox mounts deliverable files read-only.
         crate::native_change_set::add(

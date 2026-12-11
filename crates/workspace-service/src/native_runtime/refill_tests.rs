@@ -734,6 +734,9 @@ case "$line" in
     *'"method":"initialize"'*)
         printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{}}}\n' "$id" ;;
     *'"method":"session/new"'*)
+        if [ -f "$0/hang-new-$1" ]; then
+            continue
+        fi
         if [ -f "$0/handshake-$1" ]; then
             IFS= read -r error < "$0/handshake-$1"
             printf '{"jsonrpc":"2.0","id":%s,"error":%s}\n' "$id" "$error"
@@ -3216,6 +3219,136 @@ async fn refill_integrates_isolated_predecessor_while_sibling_runs() {
         &json!({"worktreeRoot": trees}),
     )
     .unwrap();
+/// Owner store 2026-12-11 (issue 92): one OpenCode worker's `session/new` missed its
+/// deadline (`deadline_outcome_unknown`) and the whole driver stopped, interrupting every
+/// sibling attempt as a runtime restart and giving a running command an `owner_stopped`
+/// receipt. A start failure whose process confirmably exited ends only its own attempt:
+/// the sibling worker and its command keep running, the task stays EXECUTING, and the
+/// lost-worker path dispatches the node again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_worker_session_start_timeout_ends_only_its_own_attempt() {
+    use crate::native_owner_controls::RunningCommand;
+    let (runtime, owner, task, root) = fixture_with_routes(Arc::new(CapacityPeer)).await;
+    runtime.host.executor.write(|db| {
+        db.execute("INSERT INTO runtime_nodes VALUES ('t',1,'other','worker-devops-engineer','Work','[]','[\"other\"]','execution','pending',NULL,NULL)", [])?;
+        Ok(())
+    }).unwrap().await.unwrap().unwrap();
+    // The engine for `next` never answers `session/new`: the route deadline expires.
+    std::fs::write(root.join("hang-new-next"), "").unwrap();
+    let (stop, cancelled) = watch::channel(false);
+    let run = {
+        let (runtime, task, owner) = (runtime.clone(), task.clone(), owner.clone());
+        tokio::spawn(async move { runtime.progress(&task, &owner, cancelled).await })
+    };
+    entered(&root, "other").await;
+    // A command the live sibling has running.
+    let (command_stop, command_stopped) = watch::channel(false);
+    let (command_done, command_finished) = watch::channel(false);
+    runtime.host.commands.lock().await.insert(
+        "native-command:sibling".into(),
+        RunningCommand {
+            task: task.clone(),
+            channel: "sibling".into(),
+            cancel: command_stop,
+            done: command_finished,
+            origin: Default::default(),
+        },
+    );
+    let events = |kind: &'static str| {
+        let ex = runtime.host.executor.clone();
+        async move {
+            ex.read(move |db| {
+                Ok(db
+                    .prepare("SELECT payload_json FROM runtime_events WHERE task_id='t' AND type=? ORDER BY id")?
+                    .query_map([kind], |r| r.get::<_, String>(0))?
+                    .map(|raw| Ok(serde_json::from_str::<Value>(&raw?).unwrap()))
+                    .collect::<CoreResult<Vec<_>>>()?)
+            })
+            .unwrap()
+            .await
+            .unwrap()
+            .unwrap()
+        }
+    };
+    let ended = tokio::time::timeout(FIXTURE_PROGRESS_BOUND, async {
+        loop {
+            let ended = events("ATTEMPT_ENDED").await;
+            if let Some(end) = ended
+                .into_iter()
+                .find(|e| e["cause"] == crate::native_sessions::WORKER_START_FAILED)
+            {
+                break end;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the failed start did not end its own attempt");
+    assert_eq!(ended["failure_class"], "engine_failure", "{ended}");
+    assert_eq!(ended["ending"]["phase"], "session_new", "{ended}");
+    assert_eq!(ended["ending"]["error"], "deadline_outcome_unknown", "{ended}");
+    assert_eq!(ended["ending"]["origin"], "runtime", "{ended}");
+    let failed = events("NATIVE_SESSION_START_FAILED").await;
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert_eq!(failed[0]["phase"], "session_new");
+    assert_eq!(failed[0]["error"], "deadline_outcome_unknown");
+    assert_eq!(failed[0]["scope"], "assignment");
+    // Nothing beyond that attempt stopped: no driver stop, no cancelled assignment,
+    // the sibling still runs its turn and its command was never signalled.
+    assert!(events("NATIVE_DRIVER_STOPPED").await.is_empty());
+    let (state, other, cancelled_nodes): (String, String, i64) = runtime.host.executor.read(|db| {
+        Ok((
+            db.query_row("SELECT state FROM runtime_tasks WHERE task_id='t'", [], |r| r.get(0))?,
+            db.query_row("SELECT status FROM runtime_nodes WHERE task_id='t' AND node_id='other'", [], |r| r.get(0))?,
+            db.query_row("SELECT count(*) FROM runtime_nodes WHERE task_id='t' AND status='cancelled'", [], |r| r.get(0))?,
+        ))
+    }).unwrap().await.unwrap().unwrap();
+    assert_eq!((state.as_str(), other.as_str(), cancelled_nodes), ("EXECUTING", "running", 0));
+    assert!(!*command_stopped.borrow(), "a sibling's command was stopped");
+    assert!(!run.is_finished(), "the driver stopped");
+    assert!(events("ATTEMPT_ENDED")
+        .await
+        .iter()
+        .all(|e| e["cause"] == crate::native_sessions::WORKER_START_FAILED));
+    // The lost-worker path dispatches the node again while the sibling still runs.
+    std::fs::remove_file(root.join("hang-new-next")).unwrap();
+    tokio::time::timeout(FIXTURE_PROGRESS_BOUND, async {
+        while !root.join("entered-next").exists() {
+            runtime.wake.notify_waiters();
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the failed worker was not dispatched again");
+    let retried = events("ASSIGNMENT_RETRIED").await;
+    assert!(
+        retried.iter().any(|r| r["node"] == "next" && r["failure_class"] == "engine_failure"),
+        "{retried:?}"
+    );
+    assert!(!*command_stopped.borrow());
+    assert!(!run.is_finished());
+    // A stop the runtime genuinely makes records its own origin, never the owner.
+    stop.send_replace(true);
+    let end = tokio::time::timeout(std::time::Duration::from_secs(30), run)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert!(matches!(
+        end.code(),
+        "native_task_interrupted" | "native_service_stopped"
+    ));
+    for ending in events("ATTEMPT_ENDED").await {
+        assert_ne!(ending["failure_class"], "owner_paused", "{ending}");
+        assert_ne!(ending["ending"]["origin"], "owner", "{ending}");
+    }
+    command_done.send_replace(true);
+    runtime.host.commands.lock().await.clear();
+    runtime.shutdown().await;
+    drop(runtime);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
     let git = |args: &[&str]| {
         let output = std::process::Command::new("/usr/bin/git")
             .current_dir(&root)

@@ -421,9 +421,18 @@ fresh process, broker and relays. The first attempt is recorded as
 `NATIVE_SESSION_START_RETRIED` (attempt 1, no blocker). Any other failure, an
 unconfirmed exit or a failure of the second attempt is final: it is recorded as
 `NATIVE_SESSION_START_FAILED` with its attempt number, phase, error, role and
-blocker, the reservation is settled, the channel is revoked and the task stops
-with the blocker as its reason: `coordinator_session_start_failed` for a
-coordinator, `native_session_start_failed` for a worker. Invalid launch
+blocker, the reservation is settled and the channel is revoked. A coordinator's
+final failure stops the task with `coordinator_session_start_failed`. A worker
+start the scheduler dispatched ends only that assignment's attempt when its engine
+process, broker and relays are confirmed to have exited and the failure is
+neither an ACP authentication refusal nor one of the specific blockers below (for
+example a `deadline_outcome_unknown` in `session_new`): the event carries
+`scope: assignment`, the attempt ends with cause `native_worker_start_failed`
+(class `engine_failure`, `origin: runtime`), and the lost-worker path retries the
+node on its backoff, moving it to another engine or model after repeated losses
+on the same one. The task, the other workers of the batch and their running
+commands are not stopped. Any other final worker start failure (an unconfirmed
+exit included) stops the task with `native_session_start_failed`. Invalid launch
 configuration detected before spawning records a static diagnostic and uses
 infrastructure backoff from the first refusal, preserving the current
 strategy rung. Each recorded attempt

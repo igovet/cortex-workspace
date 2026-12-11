@@ -1184,6 +1184,7 @@ pub(super) async fn outside_capture(
     late_path.retain();
     let (stop, mut stopped) = watch::channel(false);
     let (done, finished) = watch::channel(false);
+    let stop_origin = crate::native_owner_controls::StopOrigin::default();
     running.lock().await.insert(
         reference.clone(),
         crate::native_owner_controls::RunningCommand {
@@ -1191,6 +1192,7 @@ pub(super) async fn outside_capture(
             channel: credential.channel_id.clone(),
             cancel: stop,
             done: finished,
+            origin: stop_origin.clone(),
         },
     );
     let result = async {
@@ -1264,9 +1266,11 @@ pub(super) async fn outside_capture(
         if !prompts.is_empty() {
             status["sudo_prompts"] = json!(prompts);
         }
-        if *cancel.borrow() && status["failure"] == "owner_stopped" {
-            status["failure"] = json!("authority_changed");
-        }
+        crate::native_owner_controls::stop_failure(
+            &mut status["failure"],
+            *cancel.borrow(),
+            &stop_origin,
+        );
         let (actor, t) = (credential.channel_id, task);
         recv(executor.publication(move |store| {
             crate::native_command_handles::settle(
@@ -3752,6 +3756,7 @@ pub(super) async fn execute(
     }
     let (cancel, mut cancelled) = watch::channel(false);
     let (done, finished) = watch::channel(false);
+    let stop_origin = crate::native_owner_controls::StopOrigin::default();
     running.lock().await.insert(
         reference.clone(),
         crate::native_owner_controls::RunningCommand {
@@ -3759,6 +3764,7 @@ pub(super) async fn execute(
             channel: credential.channel_id.clone(),
             cancel: cancel.clone(),
             done: finished,
+            origin: stop_origin.clone(),
         },
     );
     // This role-gated observation is not a command_run or verifier receipt.
@@ -3785,7 +3791,7 @@ pub(super) async fn execute(
             tokio::select!{
                 status=child.wait()=>break status?.code(),
                 _=&mut deadline=>{failure=Some("timeout");break None;},
-                _=cancelled.changed()=>{if *cancelled.borrow(){failure=Some("owner_stopped");break None;}},
+                _=cancelled.changed()=>{if *cancelled.borrow(){failure=Some(stop_origin.get().copied().unwrap_or("owner_stopped"));break None;}},
                 _=tokio::time::sleep(Duration::from_millis(250))=>{
                     let c=credential.clone();let expected=mode.clone();let denied=denied.clone();let valid=recv(executor.write(move|db|{
                         let i=channels::authenticate(db,&c.channel_id,c.secret(),true)?;

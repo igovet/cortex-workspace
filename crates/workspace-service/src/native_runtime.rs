@@ -3171,7 +3171,7 @@ impl Runtime {
                 .values()
                 .filter(|command| command.task == task)
                 .map(|command| {
-                    crate::native_sessions::request_command_stop(&command.cancel);
+                    crate::native_sessions::request_command_stop(command);
                     command.done.clone()
                 })
                 .collect::<Vec<_>>()

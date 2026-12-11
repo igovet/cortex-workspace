@@ -1088,6 +1088,7 @@ pub(super) async fn execute(
     let unknown_task = i.task.clone();
     let (cancel, mut cancelled) = watch::channel(false);
     let (done, finished) = watch::channel(false);
+    let stop_origin = crate::native_owner_controls::StopOrigin::default();
     running.lock().await.insert(
         reference.clone(),
         crate::native_owner_controls::RunningCommand {
@@ -1095,6 +1096,7 @@ pub(super) async fn execute(
             channel: c.channel_id.clone(),
             cancel,
             done: finished,
+            origin: stop_origin.clone(),
         },
     );
     let status_executor = ex.clone();
@@ -1179,6 +1181,13 @@ pub(super) async fn execute(
                 poll=(poll*2).min(Duration::from_millis(50));
             };
             phase = "settlement";
+            // A stop marker this monitor wrote because the command lost its authority
+            // is not the owner's stop; a runtime stop carries its own origin.
+            crate::native_owner_controls::stop_failure(
+                &mut status["failure"],
+                !*cancelled.borrow(),
+                &stop_origin,
+            );
             phases.insert(
                 "process_wait_ms".into(),
                 json!(process_started.elapsed().as_millis() as u64),
@@ -1407,6 +1416,7 @@ pub(super) async fn recover(runtime: &crate::native_runtime::Runtime) -> CoreRes
         }
         let (cancel, mut cancelled) = watch::channel(false);
         let (done, finished) = watch::channel(false);
+        let stop_origin = crate::native_owner_controls::StopOrigin::default();
         running.lock().await.insert(
             reference.clone(),
             crate::native_owner_controls::RunningCommand {
@@ -1414,6 +1424,7 @@ pub(super) async fn recover(runtime: &crate::native_runtime::Runtime) -> CoreRes
                 channel: actor.clone(),
                 cancel,
                 done: finished,
+                origin: stop_origin.clone(),
             },
         );
         let ex = ex.clone();
@@ -1437,10 +1448,13 @@ pub(super) async fn recover(runtime: &crate::native_runtime::Runtime) -> CoreRes
                     }
                 }
                 let changes=recorded.clone().flatten();
+                let origin=stop_origin.clone();
                 let receiver=ex.publication(move|s|{
                     let dir=directory(s,&t);
                     match observe(&dir,&handle) {
-                        Ok(status) if status["state"]=="finished" => {
+                        Ok(mut status) if status["state"]=="finished" => {
+                            // Only a runtime stop request changes the recorded origin here.
+                            crate::native_owner_controls::stop_failure(&mut status["failure"],false,&origin);
                             let confirmed=settle(s,&t,&a,&k,&handle,&status,None,changes,None).is_ok();
                             if !confirmed {unknown(s,&t,&handle)?;}
                             Ok(Some(confirmed))
