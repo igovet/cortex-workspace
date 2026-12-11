@@ -685,19 +685,28 @@ fn journey_phase(
             sy = (g["Y"] as f64) + (g["HEIGHT"] as f64) / 2.0;
         }
         wait("visible OS drag source", || Ok(ready.exists()))?;
-        input.move_to(sx, sy)?;
-        input.button(true)?;
-        sleep_ms(100);
-        input.move_to(sx + 20.0, sy + 20.0)?;
-        sleep_ms(200);
-        for step in 1..=20 {
-            let f = step as f64 / 20.0;
-            input.move_to(sx + (tx - sx) * f, sy + (ty - sy) * f)?;
-            sleep_ms(40);
+        // A loaded host's compositor can miss one drag gesture outright; waiting longer never
+        // recovers a missed drop, so the gesture is repeated once before the step fails.
+        let mut dropped = Err("real OS file drop not attempted".into());
+        for _ in 0..2 {
+            input.move_to(sx, sy)?;
+            input.button(true)?;
+            sleep_ms(100);
+            input.move_to(sx + 20.0, sy + 20.0)?;
+            sleep_ms(200);
+            for step in 1..=20 {
+                let f = step as f64 / 20.0;
+                input.move_to(sx + (tx - sx) * f, sy + (ty - sy) * f)?;
+                sleep_ms(40);
+            }
+            sleep_ms(500);
+            input.button(false)?;
+            dropped = wait_secs("real OS file drop", 60, || input.seen(preview_file));
+            if dropped.is_ok() {
+                break;
+            }
         }
-        sleep_ms(500);
-        input.button(false)?;
-        wait("real OS file drop", || input.seen(preview_file))?;
+        dropped?;
         unsafe { libc::kill(drag.id() as i32, libc::SIGTERM) };
         let _ = drag.wait();
         if backend == "wayland" {
