@@ -228,6 +228,35 @@ pub(crate) fn append(text: &mut String, part: &str) {
     text.insert_str(end, part);
 }
 
+fn competency_section(id: &str, body: &str) -> String {
+    format!("\n\n## Competency: {id}\n\n{body}\n")
+}
+
+/// The competency sections `modules` (as [`append_competencies`] reports them) added
+/// to an instruction text, in order.
+pub(crate) fn competency_sections(modules: &[Value]) -> Vec<String> {
+    modules
+        .iter()
+        .filter_map(|m| {
+            let id = m["id"].as_str()?;
+            Some(competency_section(id, bundle().competencies.get(id)?))
+        })
+        .collect()
+}
+
+/// The instruction text without the node's competency sections: the part that stays the
+/// same for every node of a role on one route, so a session may continue on a node whose
+/// plan selected other competency modules (the new modules then travel in the brief).
+pub(crate) fn without_competencies(text: &str, modules: &[Value]) -> String {
+    let mut out = text.to_owned();
+    for section in competency_sections(modules) {
+        if let Some(at) = out.find(&section) {
+            out.replace_range(at..at + section.len(), "");
+        }
+    }
+    out
+}
+
 pub(crate) fn append_competencies(text: &mut String, ids: &[String]) -> CoreResult<Vec<Value>> {
     let mut assembled = Vec::with_capacity(ids.len());
     for id in ids {
@@ -235,7 +264,7 @@ pub(crate) fn append_competencies(text: &mut String, ids: &[String]) -> CoreResu
             .competencies
             .get(id)
             .ok_or(CoreError::Refused("native_competency_unavailable"))?;
-        let section = format!("\n\n## Competency: {id}\n\n{body}\n");
+        let section = competency_section(id, body);
         let source = crate::native_project::digest(body.as_bytes());
         assembled.push(serde_json::json!({"id":id,"version":format!("sha256:{source}"),
             "source_sha256":source,"source_bytes":body.len(),
@@ -483,6 +512,29 @@ mod tests {
             let consultant =
                 compose("worker-senior-consultant", Some("execution"), engine).unwrap();
             assert!(!consultant.contains("Use external_job_wait for the verified source"));
+        }
+    }
+
+    #[test]
+    fn the_stable_instructions_leave_out_only_the_competency_modules() {
+        for engine in [EngineKind::Claude, EngineKind::Codex, EngineKind::OpenCode] {
+            let compose_with = |ids: &[&str]| {
+                let mut text = compose("worker-general", Some("execution"), engine).unwrap();
+                let ids: Vec<String> = ids.iter().map(|id| (*id).to_owned()).collect();
+                let modules = append_competencies(&mut text, &ids).unwrap();
+                append(&mut text, "\n\nroute instructions");
+                (text, modules)
+            };
+            let (backend, backend_modules) = compose_with(&["backend", "testing"]);
+            let (frontend, frontend_modules) = compose_with(&["frontend"]);
+            assert_ne!(backend, frontend);
+            let stable = without_competencies(&backend, &backend_modules);
+            assert_eq!(stable, without_competencies(&frontend, &frontend_modules));
+            assert!(!stable.contains("## Competency:"));
+            assert!(stable.ends_with("route instructions") || stable.contains("route instructions\n"));
+            let sections = competency_sections(&frontend_modules);
+            assert_eq!(sections.len(), 1);
+            assert!(frontend.contains(&sections[0]));
         }
     }
 

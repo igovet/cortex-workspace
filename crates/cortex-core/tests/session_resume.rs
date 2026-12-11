@@ -828,3 +828,58 @@ fn route_selection_can_ask_which_sessions_are_warm() {
         .unwrap()
         .is_empty());
 }
+
+#[test]
+fn every_passing_session_is_offered_newest_first_and_an_oversized_one_is_kept_for_handoff() {
+    let (_p, s) = setup();
+    s.write(|db| {
+        placed(db, 1, "one", "worker-explorer", "[]", "a1", "completed", "[\"x\"]", Some("S1"))?;
+        usage(db, "S1", 10_000)?;
+        placed(db, 1, "two", "worker-explorer", "[]", "a2", "completed", "[\"y\"]", Some("S2"))?;
+        usage(db, "S2", 10_000)?;
+        placed(db, 1, "three", "worker-explorer", "[\"one\",\"two\"]", "a3", "running", "[\"z\"]", None)?;
+        Ok(())
+    })
+    .unwrap();
+    // Both pass: the host can continue the older one when only it matches its route.
+    let both = found(&s, "a3");
+    let sessions: Vec<&str> = both.candidates.iter().map(|c| c.session.as_str()).collect();
+    assert_eq!(sessions, ["S2", "S1"]);
+    assert_eq!(both.candidate.unwrap().session, "S2");
+    assert!(both.oversized.is_none());
+    // Both too large: nothing is offered, and the newest is kept as the handoff source.
+    s.write(|db| {
+        usage(db, "S1", session_resume::CONTEXT_LIMIT_TOKENS + 1)?;
+        usage(db, "S2", session_resume::CONTEXT_LIMIT_TOKENS + 2)
+    })
+    .unwrap();
+    let big = found(&s, "a3");
+    assert!(big.candidates.is_empty() && big.candidate.is_none());
+    assert_eq!(big.skipped, Some("context_too_large"));
+    let source = big.oversized.expect("oversized");
+    assert_eq!((source.session.as_str(), source.holder_assignment.as_str()), ("S2", "a2"));
+    // The oversized session is never claimed: it is a handoff source only.
+    assert!(!s
+        .write(|db| session_resume::claim_tx(db, "t", "a3", &source))
+        .unwrap());
+}
+
+#[test]
+fn the_stable_instructions_digest_is_read_from_the_configuration() {
+    let (_p, s) = setup();
+    s.write(|db| {
+        placed(db, 1, "one", "worker-explorer", "[]", "a1", "completed", "[\"x\"]", None)?;
+        event_tx(db, "t", "NATIVE_SESSION_CONFIGURED", json!({"channel_id":"c-a1","session":"S1",
+            "assignment":"a1","engine":"codex-acp","model":"m","parameters":{},"cwd":"/w","worktree":null,
+            "profile":"backend","read_only":false,"instructions_sha256":"full","stable_instructions_sha256":"stable"}))?;
+        usage(db, "S1", 10_000)?;
+        placed(db, 1, "two", "worker-explorer", "[\"one\"]", "a2", "running", "[\"y\"]", None)?;
+        Ok(())
+    })
+    .unwrap();
+    let c = found(&s, "a2").candidate.expect("candidate");
+    assert_eq!(
+        (c.instructions_sha256.as_deref(), c.stable_instructions_sha256.as_deref()),
+        (Some("full"), Some("stable"))
+    );
+}

@@ -146,6 +146,11 @@ pub(crate) struct Counts {
     pub sessions_resumed: u64,
     pub sessions_fresh: u64,
     pub fresh_reasons: BTreeMap<String, u64>,
+    /// Fresh sessions seeded with a compact handoff instead of the full capsule.
+    pub sessions_handoff: u64,
+    /// The capsule part of each worker attempt's first prompt, by its kind (`full`,
+    /// `compact_handoff`, `reference`): how many and how many bytes.
+    pub first_capsules: BTreeMap<String, (u64, u64)>,
     /// Capacity waits of the runtime's own resource admission by recorded reason
     /// (`heavy_command_slot`, `memory_headroom`, ...): how many waits and how long, so the
     /// owner sees how much time went to heavy-command slots as opposed to memory.
@@ -190,6 +195,10 @@ impl Breakdown {
                 "sessionsResumed": self.counts.sessions_resumed,
                 "sessionsFresh": self.counts.sessions_fresh,
                 "freshReasons": self.counts.fresh_reasons,
+                "sessionsHandoff": self.counts.sessions_handoff,
+                "firstCapsules": self.counts.first_capsules.iter()
+                    .map(|(kind, (count, bytes))| (kind.clone(), json!({"count":count,"bytes":bytes})))
+                    .collect::<serde_json::Map<String, Value>>(),
                 "capacityReasons": self.counts.capacity_reasons.iter()
                     .map(|(reason, (count, ms))| (reason.clone(), json!({"count":count,"ms":ms})))
                     .collect::<serde_json::Map<String, Value>>(),
@@ -401,6 +410,14 @@ pub(crate) fn compute(created: i64, events: &[Event], now: i64, truncated: bool)
                 }
                 let worker = text(p, "role") == Some("worker");
                 let review = worker && text(p, "stage") == Some("review");
+                if worker && p["first"] == true {
+                    if let Some(bytes) = p["capsule"]["bytes"].as_u64() {
+                        let kind = p["capsule"]["kind"].as_str().unwrap_or("unrecorded");
+                        let entry = counts.first_capsules.entry(kind.to_owned()).or_default();
+                        entry.0 += 1;
+                        entry.1 += bytes;
+                    }
+                }
                 let entry = attempts.entry(attempt).or_insert_with(|| Attempt {
                     start: e.at,
                     worker,
@@ -443,6 +460,9 @@ pub(crate) fn compute(created: i64, events: &[Event], now: i64, truncated: bool)
                     counts.sessions_resumed += 1;
                 } else if text(p, "path") == Some("fresh") {
                     counts.sessions_fresh += 1;
+                    if p["seed"].is_string() {
+                        counts.sessions_handoff += 1;
+                    }
                     let reason = text(p, "reason").unwrap_or("unknown");
                     *counts.fresh_reasons.entry(reason.to_owned()).or_default() += 1;
                 }
@@ -686,13 +706,14 @@ mod tests {
             state(2 * M, "PLANNING", "EXECUTING"),
             ev(2 * M, "ASSIGNMENT_CREATED", json!({"assignment_ref":"a1","node":"n1","revision":1})),
             // 2-4 min: first worker attempt fails (redo); 4-5 idle; 5-9 retry works.
-            ev(2 * M, "NATIVE_ATTEMPT_DELIVERY", json!({"attempt":"w1","role":"worker","assignment_ref":"a1","stage":"execution","first":true})),
+            ev(2 * M, "NATIVE_ATTEMPT_DELIVERY", json!({"attempt":"w1","role":"worker","assignment_ref":"a1","stage":"execution","first":true,"capsule":{"bytes":5000,"kind":"compact_handoff"}})),
             ev(4 * M, "WORKER_FAILED", json!({"attempt_id":"w1","assignment_ref":"a1"})),
             ev(4 * M, "ASSIGNMENT_RETRIED", json!({"assignment_ref":"a1"})),
             ev(5 * M, "NATIVE_ATTEMPT_DELIVERY", json!({"attempt":"w2","role":"worker","assignment_ref":"a1","stage":"execution","first":true})),
             ev(2 * M, "NATIVE_SESSION_PATH", json!({"assignment":"a1","path":"fresh","reason":"no_candidate"})),
             ev(5 * M, "NATIVE_SESSION_PATH", json!({"assignment":"a1","path":"resumed","reason":"resumed","kind":"retry_checkpoint"})),
             ev(5 * M, "NATIVE_SESSION_PATH", json!({"assignment":"a2","path":"fresh","reason":"no_candidate"})),
+            ev(5 * M, "NATIVE_SESSION_PATH", json!({"assignment":"a3","path":"fresh","reason":"context_too_large","seed":"compact_handoff","handoff_from":"a1"})),
             // 6-7 min the retry waits for an engine slot (outranks running).
             ev(6 * M, "NATIVE_WORKER_CAPACITY_WAITING", json!({"assignment_ref":"a1"})),
             ev(7 * M, "NATIVE_WORKER_CAPACITY_WAIT_ENDED", json!({"assignment_ref":"a1"})),
@@ -751,8 +772,11 @@ mod tests {
         );
         assert_eq!(
             (b.counts.sessions_resumed, b.counts.sessions_fresh, b.counts.fresh_reasons.get("no_candidate")),
-            (1, 2, Some(&2))
+            (1, 3, Some(&2))
         );
+        assert_eq!(b.counts.sessions_handoff, 1);
+        assert_eq!(b.json()["counts"]["firstCapsules"]["compact_handoff"], json!({"count":1,"bytes":5000}));
+        assert_eq!(b.json()["counts"]["freshReasons"]["context_too_large"], 1);
         assert_eq!(b.json()["counts"]["freshReasons"]["no_candidate"], 2);
         assert_eq!((b.n[Cat::Worker.ix()], b.n[Cat::Redo.ix()], b.n[Cat::Reviewer.ix()]), (1, 1, 1));
         assert_eq!((b.n[Cat::PausedOwner.ix()], b.n[Cat::PausedService.ix()]), (1, 1));

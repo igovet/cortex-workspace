@@ -24,8 +24,17 @@
 //! The four node kinds share one gate: the saved session's context must be small
 //! (reported by the engine, or, when the engine reported none and the route's catalogue
 //! entry carries a context window, estimated from the delivered bytes and the turns it
-//! took) and must leave room for the new brief inside the window. Of the candidates
-//! that pass, the most recently configured session wins.
+//! took) and must leave room for the new brief inside the window. Every candidate that
+//! passes is offered, most recently configured first ([`Lookup::candidates`]); the host
+//! continues the first one whose route, checkout, role and stable instructions match the
+//! attempt, so a newer session on another route no longer hides an older matching one.
+//!
+//! A related session the gate refuses only for its size is kept as
+//! [`Lookup::oversized`]. The host does not load it: the attempt starts a fresh
+//! session seeded with a compact handoff ([`SEED_COMPACT_HANDOFF`], built by
+//! `recovery_context::compact_handoff`) instead of the full capsule, for every engine.
+//! The same seed applies when a related session exists but cannot be continued (a
+//! changed route, checkout, role or instructions, or a refused load).
 //!
 //! A session is continued at most once per holder: [`claim_tx`] records the claim in
 //! the transaction that decides it, so two attempts never load the same session. The
@@ -41,6 +50,9 @@ use serde_json::{json, Value};
 pub const CONFIGURED: &str = "NATIVE_SESSION_CONFIGURED";
 pub const CLAIMED: &str = "NATIVE_SESSION_RESUME_CLAIMED";
 pub const PATH: &str = "NATIVE_SESSION_PATH";
+/// The `seed` of a fresh `NATIVE_SESSION_PATH` whose first capsule is the compact
+/// handoff of a related earlier session instead of the full capsule.
+pub const SEED_COMPACT_HANDOFF: &str = "compact_handoff";
 /// The reported tokens of a session's latest turn above which the next node does
 /// not continue it: a long context is re-read at every call, so a fresh session
 /// with the brief is cheaper than carrying it.
@@ -112,6 +124,9 @@ pub struct Candidate {
     pub profile: Option<String>,
     pub read_only: Option<bool>,
     pub instructions_sha256: Option<String>,
+    /// The digest of the instructions without the node's competency modules (plan data
+    /// that differs between nodes); `None` for sessions recorded before it existed.
+    pub stable_instructions_sha256: Option<String>,
     /// The session's context in tokens when it was offered, and whether the engine
     /// reported it (`reported`) or the runtime estimated it (`estimated`). `None` for
     /// the continuations that do not size the session.
@@ -120,9 +135,31 @@ pub struct Candidate {
 }
 #[derive(Debug, Default)]
 pub struct Lookup {
+    /// The most recently configured candidate (the first of `candidates`).
     pub candidate: Option<Candidate>,
+    /// Every candidate that passed, most recently configured first.
+    pub candidates: Vec<Candidate>,
     /// Why a possible continuation was not offered (`None` when none was possible).
     pub skipped: Option<&'static str>,
+    /// The most recently configured related session refused only because its context
+    /// is too large: the source of a compact handoff for the fresh session.
+    pub oversized: Option<Candidate>,
+}
+impl Lookup {
+    fn one(candidate: Candidate) -> Self {
+        Lookup {
+            candidate: Some(candidate.clone()),
+            candidates: vec![candidate],
+            skipped: None,
+            oversized: None,
+        }
+    }
+    fn skip(why: &'static str) -> Self {
+        Lookup {
+            skipped: Some(why),
+            ..Default::default()
+        }
+    }
 }
 
 fn paths_overlap(a: &[String], b: &[String]) -> bool {
@@ -183,6 +220,9 @@ fn candidate_from(kind: Kind, holder: &str, configured: &Value) -> Option<Candid
         profile: configured["profile"].as_str().map(str::to_owned),
         read_only: configured["read_only"].as_bool(),
         instructions_sha256: configured["instructions_sha256"]
+            .as_str()
+            .map(str::to_owned),
+        stable_instructions_sha256: configured["stable_instructions_sha256"]
             .as_str()
             .map(str::to_owned),
         context_tokens: None,
@@ -282,10 +322,7 @@ pub fn find_tx(db: &Connection, task: &str, assignment: &str) -> CoreResult<Look
             .as_str()
             .filter(|p| *p != assignment)
         else {
-            return Ok(Lookup {
-                candidate: None,
-                skipped: Some("no_predecessor"),
-            });
+            return Ok(Lookup::skip("no_predecessor"));
         };
         let kind = if retry["reason"] == "node_review_changes_requested" {
             Kind::ReviewRepair
@@ -296,10 +333,7 @@ pub fn find_tx(db: &Connection, task: &str, assignment: &str) -> CoreResult<Look
             Kind::RetryCheckpoint
         } else {
             // A quality failure (a refused result, a degenerate turn) starts clean.
-            return Ok(Lookup {
-                candidate: None,
-                skipped: Some("quality_failure"),
-            });
+            return Ok(Lookup::skip("quality_failure"));
         };
         let previous = if kind == Kind::RetryCheckpoint {
             checkpoint_holder(db, task, &node, revision, assignment, previous)?
@@ -324,30 +358,34 @@ pub fn find_tx(db: &Connection, task: &str, assignment: &str) -> CoreResult<Look
         estimate: window.is_some(),
     };
     let mut skipped = None;
-    let mut best: Option<(i64, Candidate)> = None;
+    let mut passed: Vec<(i64, Candidate)> = Vec::new();
+    let mut oversized: Option<(i64, Candidate)> = None;
     for (done, kind) in node_sources(db, task, revision, &node, &scope, assignment)? {
         let Some((id, _)) = configured_by(db, task, &done)? else {
             continue;
         };
         let found = holder(db, task, &done, kind, gate)?;
         match found.candidate {
-            Some(candidate) => {
-                if best.as_ref().is_none_or(|(best_id, _)| id > *best_id) {
-                    best = Some((id, candidate));
+            Some(candidate) => passed.push((id, candidate)),
+            None => {
+                skipped = skipped.or(found.skipped);
+                if let Some(big) = found.oversized {
+                    if oversized.as_ref().is_none_or(|(best, _)| id > *best) {
+                        oversized = Some((id, big));
+                    }
                 }
             }
-            None => skipped = skipped.or(found.skipped),
         }
     }
-    Ok(match best {
-        Some((_, candidate)) => Lookup {
-            candidate: Some(candidate),
-            skipped: None,
-        },
-        None => Lookup {
-            candidate: None,
-            skipped,
-        },
+    // Newest configuration first; a session reached through two relations is offered once.
+    passed.sort_by(|a, b| b.0.cmp(&a.0));
+    passed.dedup_by(|a, b| a.1.session == b.1.session);
+    let candidates: Vec<Candidate> = passed.into_iter().map(|(_, c)| c).collect();
+    Ok(Lookup {
+        candidate: candidates.first().cloned(),
+        skipped: if candidates.is_empty() { skipped } else { None },
+        candidates,
+        oversized: oversized.map(|(_, c)| c),
     })
 }
 
@@ -662,12 +700,7 @@ fn holder(
     kind: Kind,
     gate: Gate,
 ) -> CoreResult<Lookup> {
-    let skip = |why| {
-        Ok(Lookup {
-            candidate: None,
-            skipped: Some(why),
-        })
-    };
+    let skip = |why| Ok(Lookup::skip(why));
     let Some((_, configured)) = configured_by(db, task, previous)? else {
         return skip("no_saved_session");
     };
@@ -694,13 +727,15 @@ fn holder(
                 candidate.context_tokens = Some(used);
                 candidate.context_basis = Some(basis);
             }
-            Err(why) => return skip(why),
+            Err(why) => {
+                return Ok(Lookup {
+                    oversized: (why == "context_too_large").then_some(candidate),
+                    ..Lookup::skip(why)
+                })
+            }
         }
     }
-    Ok(Lookup {
-        candidate: Some(candidate),
-        skipped: None,
-    })
+    Ok(Lookup::one(candidate))
 }
 
 /// Claim `candidate` for `assignment` (once per holder), in the caller's transaction.

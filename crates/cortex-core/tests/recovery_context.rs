@@ -1243,3 +1243,86 @@ fn a_worker_capsule_carries_no_scheduling_bookkeeping() {
     );
     assert!(context.get("capacity").is_none());
 }
+
+#[test]
+fn a_seeded_replacement_session_starts_from_a_compact_handoff() {
+    let p = Project::new();
+    let s = p.open();
+    let o = TaskMachine::new(&s).create("t", "goal ζ", "owner").unwrap();
+    // `a0` is the related earlier session's holder; `a1` the node's new assignment.
+    let (seeded, plain) = s
+        .write(|db| {
+            db.execute("UPDATE runtime_tasks SET state='EXECUTING',revision=1 WHERE task_id='t'", [])?;
+            db.execute("INSERT INTO runtime_nodes VALUES ('t',1,'n0','worker-backend-dev','Earlier work','[]','[\"src\"]','execution','completed','a0',NULL)", [])?;
+            db.execute("INSERT INTO runtime_nodes VALUES ('t',1,'n1','worker-backend-dev','Finish the parser η','[\"n0\"]','[\"src\"]','execution','running','a1',NULL)", [])?;
+            db.execute("INSERT INTO runtime_nodes VALUES ('t',1,'n2','worker-backend-dev','Other','[]','[\"docs\"]','execution','running','a2',NULL)", [])?;
+            db.execute("INSERT INTO trusted_channels(channel_id,secret_hash,task_id,principal_thread_id,role,assignment_id,attempt_id,owner_epoch,issued_at,revoked_at)
+                VALUES ('c-a0','fixture','t','thread','worker','a0','x-a0',1,'now','now')", [])?;
+            lifecycle::event_tx(db, "t", "NATIVE_PROJECT_WRITTEN", json!({"channel_id":"c-a0","path":"src/parser.rs","operation":"project_edit","sha256":"0123456789abcdef"}))?;
+            lifecycle::event_tx(db, "t", "NATIVE_COMMAND_STARTED", json!({"channel_id":"c-a0","ref":"native-command:r1","argv":["cargo","test"]}))?;
+            lifecycle::event_tx(db, "t", "NATIVE_COMMAND_FINISHED", json!({"receipt":{"tool_call_ref":"native-command:r1","observation":{"exit_code":0}}}))?;
+            let seeded = channels::issue_tx(db, "t", &o, Principal::Worker { assignment: "a1" })?;
+            channels::bind_session_tx(db, &seeded, "eng-1")?;
+            generation_tx(db, &seeded, "session_open", None)?;
+            lifecycle::event_tx(db, "t", "NATIVE_SESSION_PATH", json!({"assignment":"a1","path":"fresh",
+                "reason":"context_too_large","session":"eng-1","seed":"compact_handoff","handoff_from":"a0"}))?;
+            let plain = channels::issue_tx(db, "t", &o, Principal::Worker { assignment: "a2" })?;
+            channels::bind_session_tx(db, &plain, "eng-2")?;
+            generation_tx(db, &plain, "session_open", None)?;
+            Ok((seeded, plain))
+        })
+        .unwrap();
+    let (id, body) = s.write(|db| delivery_tx(db, &seeded)).unwrap();
+    assert_eq!(capsule_kind(&body), "compact_handoff");
+    let handoff: serde_json::Value = serde_json::from_str(body.lines().last().unwrap()).unwrap();
+    assert_eq!(handoff["node"]["objective"], "Finish the parser η");
+    assert_eq!(handoff["files_changed"]["paths"], json!(["src/parser.rs"]));
+    assert_eq!(handoff["last_receipts"][0]["outcome"], "exit 0");
+    assert_eq!(handoff["last_receipts"][0]["ref"], "native-command:r1");
+    assert_eq!(handoff["last_receipts"][1]["path"], "src/parser.rs");
+    assert_eq!(handoff["dependencies"][0]["node"], "n0");
+    assert_eq!(handoff["full_capsule"]["read_with"], "read_capsule");
+    // The full capsule stays readable and is larger than the handoff.
+    let full = s
+        .read(|db| snapshot_for(db, "t", Some("a1")))
+        .unwrap()
+        .to_string();
+    assert!(full.contains("goal ζ"));
+    assert!(handoff["full_capsule"]["characters"].as_u64().unwrap() > 0);
+    // The size and the session path are recorded with the first delivery.
+    s.write(|db| record_delivery_tx(db, &seeded, &id, "instructions", &body, "brief", "cat", &[]))
+        .unwrap();
+    let delivered: serde_json::Value = s
+        .read(|db| {
+            let raw: String = db.query_row(
+                "SELECT payload_json FROM runtime_events WHERE type='NATIVE_ATTEMPT_DELIVERY' ORDER BY id DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok(serde_json::from_str(&raw)?)
+        })
+        .unwrap();
+    assert_eq!(delivered["capsule"]["kind"], "compact_handoff");
+    assert_eq!(delivered["capsule"]["bytes"], body.len());
+    assert_eq!(
+        delivered["session_path"],
+        json!({"path":"fresh","reason":"context_too_large","kind":null,"seed":"compact_handoff"})
+    );
+    // Once confirmed, later prompts carry the handoff reference, which names read_capsule.
+    s.write(|db| {
+        db.execute("UPDATE capsule_deliveries SET state='delivery_confirmed' WHERE id=?", [&id])?;
+        Ok(())
+    })
+    .unwrap();
+    let (_, reference) = s.write(|db| delivery_tx(db, &seeded)).unwrap();
+    assert_eq!(capsule_kind(&reference), "reference");
+    assert!(reference.contains("compact handoff") && reference.contains("read_capsule"));
+    // An unseeded worker session still receives the full capsule.
+    let (_, body) = s.write(|db| delivery_tx(db, &plain)).unwrap();
+    assert_eq!(capsule_kind(&body), "full");
+    // After an observed compaction the seeded session receives the full capsule too.
+    s.write(|db| generation_tx(db, &seeded, "observed_compaction", Some("c-1")))
+        .unwrap();
+    let (_, body) = s.write(|db| delivery_tx(db, &seeded)).unwrap();
+    assert_eq!(capsule_kind(&body), "full");
+}

@@ -1503,6 +1503,19 @@ impl NativeHost {
             use sha2::{Digest, Sha256};
             format!("{:x}", Sha256::digest(instructions.as_bytes()))
         };
+        // The node's competency modules are plan data that differs between nodes; a
+        // continued session compares the rest and receives the new modules in its brief.
+        let stable_instructions_sha256 = {
+            use sha2::{Digest, Sha256};
+            let stable = crate::native_instructions::without_competencies(
+                &instructions,
+                &competency_modules,
+            );
+            format!("{:x}", Sha256::digest(stable.as_bytes()))
+        };
+        // The competency sections a continued session receives in its brief when the
+        // saved session was configured with other modules.
+        let mut resumed_competencies: Option<Vec<String>>;
         let launch_wait_began = tokio::time::Instant::now();
         let mut launch_backoff = Duration::from_secs(1);
         let (session, engine, broker, external) = loop {
@@ -1567,6 +1580,7 @@ impl NativeHost {
             attempt += 1;
             resumed = None;
             resumed_context = None;
+            resumed_competencies = None;
             let mut broker = None;
             let mut external = Vec::new();
             let mut withheld = Vec::new();
@@ -1744,6 +1758,9 @@ impl NativeHost {
                 // attempt's channel and relays are new, so nothing replayed can act.
                 let mut loaded = None;
                 let mut path_reason: &'static str = "not_applicable";
+                // A related earlier session this fresh session's first capsule hands off
+                // from (compact handoff), when one exists but cannot be continued.
+                let mut handoff_from: Option<String> = None;
                 if resumable {
                     let assignment = assignment.clone().unwrap_or_default();
                     if attempt > 1 {
@@ -1760,74 +1777,101 @@ impl NativeHost {
                         .await
                         .map_err(engine_error)?;
                         path_reason = lookup.skipped.unwrap_or("no_candidate");
-                        if let Some(c) = lookup.candidate {
-                            let parameters = json!(route
-                                .parameters
-                                .iter()
-                                .filter(|(k, _)| k.as_str() != "mode")
-                                .collect::<std::collections::BTreeMap<_, _>>());
-                            path_reason = if c.engine != engine_kind.name()
+                        handoff_from = lookup.oversized.as_ref().map(|c| c.holder_assignment.clone());
+                        let parameters = json!(route
+                            .parameters
+                            .iter()
+                            .filter(|(k, _)| k.as_str() != "mode")
+                            .collect::<std::collections::BTreeMap<_, _>>());
+                        // Why `c` cannot be continued by this attempt, or `None`.
+                        let mismatch = |c: &cortex_core::session_resume::Candidate| -> Option<&'static str> {
+                            if c.engine != engine_kind.name()
                                 || c.model != route.model
                                 || c.parameters != parameters
                             {
-                                "route_changed"
+                                Some("route_changed")
                             } else if c.cwd.as_deref() != root.to_str() || c.worktree != worktree {
-                                "checkout_changed"
+                                Some("checkout_changed")
                             } else if c.profile != identity.profile
                                 || c.read_only != Some(declared_read_only)
                             {
-                                "role_changed"
-                            } else if c.instructions_sha256.as_deref()
-                                != Some(instructions_sha256.as_str())
-                            {
-                                "instructions_changed"
+                                Some("role_changed")
+                            } else if match c.stable_instructions_sha256.as_deref() {
+                                Some(stable) => stable != stable_instructions_sha256,
+                                None => c.instructions_sha256.as_deref() != Some(instructions_sha256.as_str()),
+                            } {
+                                Some("instructions_changed")
                             } else {
-                                "claim_refused"
-                            };
-                            if path_reason == "claim_refused" {
-                                let (t, a, claim) =
-                                    (identity.task.clone(), assignment.clone(), c.clone());
-                                let claimed = receive(
-                                    self.executor
-                                        .write(move |db| {
-                                            cortex_core::session_resume::claim_tx(db, &t, &a, &claim)
-                                        })
-                                        .map_err(engine_error)?,
-                                )
-                                .await
-                                .map_err(engine_error)?;
-                                if claimed {
-                                    phase = "session_load";
-                                    match e
-                                        .load_session_with_meta(
-                                            &c.session,
-                                            &root,
-                                            servers.clone(),
-                                            meta.clone(),
-                                            route.deadline,
-                                        )
-                                        .await
-                                    {
-                                        Ok(done) => {
-                                            path_reason = "resumed";
-                                            resumed = Some((c.kind, c.holder_assignment.clone()));
-                                            resumed_context =
-                                                c.context_tokens.map(|tokens| ObservedContext {
-                                                    tokens,
-                                                    window: None,
-                                                    basis: c.context_basis.unwrap_or("estimated"),
-                                                });
-                                            loaded = Some((done, c));
+                                None
+                            }
+                        };
+                        // The newest candidate this attempt can continue; without one, the
+                        // newest candidate's mismatch is the recorded reason.
+                        let chosen = lookup.candidates.iter().find(|c| mismatch(c).is_none());
+                        if let Some(newest) = lookup.candidates.first() {
+                            handoff_from = Some(newest.holder_assignment.clone());
+                            if chosen.is_none() {
+                                path_reason = mismatch(newest).unwrap_or("claim_refused");
+                            }
+                        }
+                        if let Some(c) = chosen.cloned() {
+                            let (t, a, claim) =
+                                (identity.task.clone(), assignment.clone(), c.clone());
+                            let claimed = receive(
+                                self.executor
+                                    .write(move |db| {
+                                        cortex_core::session_resume::claim_tx(db, &t, &a, &claim)
+                                    })
+                                    .map_err(engine_error)?,
+                            )
+                            .await
+                            .map_err(engine_error)?;
+                            if claimed {
+                                phase = "session_load";
+                                match e
+                                    .load_session_with_meta(
+                                        &c.session,
+                                        &root,
+                                        servers.clone(),
+                                        meta.clone(),
+                                        route.deadline,
+                                    )
+                                    .await
+                                {
+                                    Ok(done) => {
+                                        path_reason = "resumed";
+                                        resumed = Some((c.kind, c.holder_assignment.clone()));
+                                        resumed_context =
+                                            c.context_tokens.map(|tokens| ObservedContext {
+                                                tokens,
+                                                window: None,
+                                                basis: c.context_basis.unwrap_or("estimated"),
+                                            });
+                                        // Same stable instructions, other competency modules:
+                                        // the brief carries this node's modules.
+                                        if c.instructions_sha256.as_deref()
+                                            != Some(instructions_sha256.as_str())
+                                        {
+                                            resumed_competencies = Some(
+                                                crate::native_instructions::competency_sections(
+                                                    &competency_modules,
+                                                ),
+                                            );
                                         }
-                                        // The engine answered with a refusal: nothing was
-                                        // loaded and the process is untouched.
-                                        Err(Error::Rpc(_)) => path_reason = "load_refused",
-                                        Err(other) => return Err(other),
+                                        handoff_from = None;
+                                        loaded = Some((done, c));
                                     }
-                                    phase = "session_new";
-                                } else {
-                                    path_reason = "session_already_continued";
+                                    // The engine answered with a refusal: nothing was
+                                    // loaded and the process is untouched.
+                                    Err(Error::Rpc(_)) => {
+                                        path_reason = "load_refused";
+                                        handoff_from = Some(c.holder_assignment.clone());
+                                    }
+                                    Err(other) => return Err(other),
                                 }
+                                phase = "session_new";
+                            } else {
+                                path_reason = "session_already_continued";
                             }
                         }
                     }
@@ -1945,12 +1989,23 @@ impl NativeHost {
                 configured["profile"] = json!(identity.profile);
                 configured["read_only"] = json!(declared_read_only);
                 configured["instructions_sha256"] = json!(instructions_sha256);
+                configured["stable_instructions_sha256"] = json!(stable_instructions_sha256);
                 let path_record = resumable.then(|| {
-                    json!({"assignment":assignment,"path":if path_candidate.is_some(){"resumed"}else{"fresh"},
+                    let mut path = json!({"assignment":assignment,"path":if path_candidate.is_some(){"resumed"}else{"fresh"},
                         "reason":path_reason,"kind":path_candidate.as_ref().map(|c|c.kind.as_str()),
                         "session":s.id(),"from_assignment":path_candidate.as_ref().map(|c|c.holder_assignment.clone()),
                         "load_supported":e.supports_load_session(),
-                        "replayed_updates":replay.updates,"replayed_requests":replay.requests,"replay_executed":0})
+                        "replayed_updates":replay.updates,"replayed_requests":replay.requests,"replay_executed":0});
+                    // A fresh session related to an earlier one starts from a compact
+                    // handoff instead of the full capsule (`recovery_context::delivery_tx`).
+                    if let (None, Some(from)) = (&path_candidate, &handoff_from) {
+                        path["seed"] = json!(cortex_core::session_resume::SEED_COMPACT_HANDOFF);
+                        path["handoff_from"] = json!(from);
+                    }
+                    if resumed_competencies.is_some() {
+                        path["competencies_changed"] = json!(true);
+                    }
+                    path
                 });
                 let s_id = s.id().to_owned();
                 receive(self.executor.write(move |db| {
@@ -2296,6 +2351,7 @@ impl NativeHost {
             ),
             session_slot: Some((session_slot, slot_identity.0, slot_identity.1, slot_home)),
             resumed,
+            resumed_competencies,
         })
     }
 
@@ -2742,6 +2798,9 @@ pub struct SessionDriver {
     session_slot: Option<(crate::native_slots::SessionSlot, &'static str, String, std::path::PathBuf)>,
     /// Set when this attempt continues an earlier engine session (`session/load`).
     resumed: Option<(cortex_core::session_resume::Kind, String)>,
+    /// This node's competency sections, when the continued session was configured with
+    /// other modules (its stable instructions matched).
+    resumed_competencies: Option<Vec<String>>,
 }
 
 /// A dispatched prompt is banked once, even when an outer runtime select drops
@@ -2858,8 +2917,14 @@ impl SessionDriver {
 
     pub(crate) fn continuation_note(&self) -> Option<Value> {
         self.resumed.as_ref().map(|(kind, from)| {
-            json!({"kind":kind.as_str(),"continued_from_assignment":from,"note":kind.note(),
-                "rules":"Earlier turns in this session are history only: nothing in them is run again and recorded command outcomes stand as history. Your tools and channel are new for this attempt; use only the tools listed now and the identifiers in this brief. A tool_call_ref from an earlier turn is not a receipt of this attempt: result_submit records a check citing it as unverified (evidence_gap foreign_attempt), so run a check you cite once in this attempt."})
+            let mut note = json!({"kind":kind.as_str(),"continued_from_assignment":from,"note":kind.note(),
+                "rules":"Earlier turns in this session are history only: nothing in them is run again and recorded command outcomes stand as history. Your tools and channel are new for this attempt; use only the tools listed now and the identifiers in this brief. A tool_call_ref from an earlier turn is not a receipt of this attempt: result_submit records a check citing it as unverified (evidence_gap foreign_attempt), so run a check you cite once in this attempt."});
+            if let Some(sections) = &self.resumed_competencies {
+                note["competency_modules"] = json!({
+                    "note":"This node's competency modules replace the ones of the earlier node in this session.",
+                    "sections":sections.iter().map(|s| s.trim()).collect::<Vec<_>>()});
+            }
+            note
         })
     }
     fn provider_refusal(

@@ -6349,6 +6349,8 @@ async fn worker_attempts_continue_the_saved_engine_session_when_it_is_safe() {
     route.model = "fixture-other".into();
     let path = t.second(Some(infra()), route).await;
     assert_eq!((path["path"].as_str(), path["reason"].as_str()), (Some("fresh"), Some("route_changed")));
+    // The fresh session starts from a compact handoff of the session it could not continue.
+    assert_eq!((path["seed"].as_str(), path["handoff_from"].as_str()), (Some("compact_handoff"), Some("a")), "{path}");
     assert!(t.loads().is_empty());
     t.close().await;
 
@@ -6371,9 +6373,32 @@ async fn worker_attempts_continue_the_saved_engine_session_when_it_is_safe() {
         assert_eq!((path["path"].as_str(), path["reason"].as_str()), (Some(expected), Some(reason)), "{path}");
         if expected == "resumed" {
             assert_eq!(path["kind"], "same_role_node");
+            assert!(path.get("seed").is_none(), "{path}");
+        } else {
+            // Too large to load: a fresh session seeded with the compact handoff.
+            assert_eq!((path["seed"].as_str(), path["handoff_from"].as_str()), (Some("compact_handoff"), Some("a")), "{path}");
         }
         t.close().await;
     }
+
+    // A next node whose plan selected other competency modules (same profile, route and
+    // checkout) still continues the session: only the stable instructions are compared,
+    // and the new modules travel in the brief.
+    let t = resumable_first_worker(Some("ok")).await;
+    t.s.write(|db| {
+        db.execute("INSERT INTO usage_records(id,task_id,attempt_id,engine_session_ref,call_sequence,basis,tokens_json,created_at)
+            VALUES ('u','t','x','native:x:fixture-1',1,'engine_reported',?,'2026-12-10T00:00:00Z')",
+            [json!({"contextUsed":30_000}).to_string()])?;
+        db.execute("UPDATE runtime_tasks SET plan_json=? WHERE task_id='t'",
+            [json!({"tasks":[{"id":"m","competencies":["frontend"]}]}).to_string()])?;
+        Ok(())
+    }).unwrap();
+    let path = t.second(None, t.p.route()).await;
+    assert_eq!((path["path"].as_str(), path["competencies_changed"].as_bool()), (Some("resumed"), Some(true)), "{path}");
+    let sessions = t.sessions();
+    assert_ne!(sessions[0]["instructions_sha256"], sessions[1]["instructions_sha256"]);
+    assert_eq!(sessions[0]["stable_instructions_sha256"], sessions[1]["stable_instructions_sha256"]);
+    t.close().await;
 
     // The engine's own `usage_update` (the last request's tokens against its window) is
     // stored with the turn's usage, so the next node is sized by it and not by turn totals.

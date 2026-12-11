@@ -685,12 +685,15 @@ is hard-coded.
 
 **What is recorded.** `NATIVE_SESSION_CONFIGURED` carries the engine session id,
 engine, model, parameters, the working directory and checkout the session was
-created in, the worker profile, whether it was read-only, the assignment and a
-digest of its instructions.
+created in, the worker profile, whether it was read-only, the assignment, a
+digest of its instructions (`instructions_sha256`) and a digest of its stable
+instructions (`stable_instructions_sha256`): the same text without the node's
+competency modules, which the plan selects per node.
 
 **When a session is continued.** Only for an execution worker, in these cases, each
 only when the saved session's engine, model, parameters, directory and checkout,
-profile, access class and instructions digest all equal the new attempt's, and the
+profile, access class and stable instructions digest all equal the new attempt's
+(a session recorded without the stable digest compares the full one), and the
 predecessor's channel is revoked:
 
 - `retry_checkpoint`: the node is retried after an infrastructure interruption, in
@@ -728,14 +731,19 @@ session's attempts (four bytes a token), 56,000 tokens for the first recorded tu
 (`context_basis: estimated`; the constants are the medians of the stored reported
 usage: first turn 69,800 uncached input plus output tokens against 13,700 delivered
 tokens, later turns 10,900); with neither, the size is unknown and the session is not
-continued (`context_unknown`). Among the sessions that pass, the one
-configured most recently is continued. Route selection prefers a route that can
-continue such a session, never against the owner's rules
+continued (`context_unknown`). Every session that passes is a candidate, most
+recently configured first, and the attempt continues the first one whose route,
+checkout, role and stable instructions match it; only when none matches is the
+newest candidate's mismatch recorded as the reason. Route selection prefers a route
+that can continue such a session, never against the owner's rules
 ([warm session](../routing-and-fallback/index.md)).
 
 The brief of a continued session adds `session_continuation`, saying that earlier
-turns are history only and that its tools and channel are new. A quality failure
-(refused result, degenerate turn) never continues a session.
+turns are history only and that its tools and channel are new. When the continued
+session was configured with other competency modules, `session_continuation`
+also carries this node's modules (`competency_modules`) and the path records
+`competencies_changed`. A quality failure (refused result, degenerate turn) never
+continues a session.
 
 **One holder.** `NATIVE_SESSION_RESUME_CLAIMED` is written in the transaction that
 decides the continuation, once per saved session and holder: two attempts never load
@@ -755,16 +763,41 @@ A refused load (a JSON-RPC error reply) starts the fresh session in the same eng
 process; a load that fails any other way (timeout, transport loss) is an ordinary
 start failure and the start is not retried on the loaded session.
 
+**Compact handoff.** A session refused only for its size (`context_too_large`) is
+never loaded; neither is it a cold start. The new session is fresh on every engine
+(Claude, Codex and OpenCode alike, independent of an adapter's own compaction) and
+its first capsule is a compact handoff instead of the full capsule. The same applies
+when a related session exists but cannot be continued (a changed route, checkout,
+role or instructions, or a refused load). `NATIVE_SESSION_PATH` then carries
+`seed: compact_handoff` and `handoff_from` (the assignment that held the related
+session). The handoff carries the node (goal, scope, dependencies), its
+dependencies' report ids and verdicts, the files changed so far and the last eight
+receipts (writes with their path and digest, commands with their `tool_call_ref` and a
+one-line outcome) of this node's earlier assignments and of `handoff_from`, open
+findings (the node's review repair findings and the latest runtime verification
+failure), open owner questions, unresolved commands, the owner's write denials and
+rule-file protections, and the full capsule's revision and size. The full capsule
+stays readable on demand with `read_capsule`, and the owner's constraints still
+travel in the brief. Later prompts of the same context carry a short reference; an
+observed engine compaction delivers the full capsule as before. A quality failure
+or a node without a related session receives the full capsule.
+
 **Measurement.** `NATIVE_SESSION_PATH` records, for each execution attempt, `path`
 (`resumed` or `fresh`), `reason` (`resumed`, `no_candidate`, `load_unsupported`,
 `route_changed`, `checkout_changed`, `role_changed`, `instructions_changed`,
 `load_refused`, `quality_failure`, `session_already_continued`, `context_too_large`,
 `context_unknown`, `predecessor_channel_active`, `no_saved_session`,
-`startup_retry`), the `kind` and `from_assignment` when resumed, whether the engine
+`startup_retry`), the `kind` and `from_assignment` when resumed, `seed` and
+`handoff_from` for a compact handoff, whether the engine
 advertised `loadSession`, and the counts of replayed updates and requests
-(`replay_executed` is always 0). The task's time breakdown (`counts.sessionsResumed`,
+(`replay_executed` is always 0). Each `NATIVE_ATTEMPT_DELIVERY` records the capsule's
+bytes with its `kind` (`full`, `compact_handoff` or `reference`), and an attempt's
+first delivery repeats its session path (`session_path`: `path`, `reason`, `kind`,
+`seed`). The task's time breakdown (`counts.sessionsResumed`,
 `sessionsFresh` and `freshReasons`, shown as "N of M sessions resumed") counts the
-attempts by path and, for fresh ones, by reason. `counts.capacityReasons` totals the
+attempts by path and, for fresh ones, by reason; `counts.sessionsHandoff` counts the
+fresh sessions seeded with a compact handoff and `counts.firstCapsules` totals the
+count and bytes of worker attempts' first capsules per kind. `counts.capacityReasons` totals the
 capacity waits of the runtime's resource admission per recorded reason
 (`heavy_command_slot`, `memory_headroom`, ...) as a count and the time spent, so the
 heavy-command slot share of "Waiting for capacity" is visible.

@@ -129,6 +129,7 @@ fn warm(model: &str, effort: Option<&str>, tokens: Option<u64>, basis: &'static 
         profile: None,
         read_only: Some(false),
         instructions_sha256: None,
+        stable_instructions_sha256: None,
         context_tokens: tokens,
         context_basis: tokens.map(|_| basis),
     }
