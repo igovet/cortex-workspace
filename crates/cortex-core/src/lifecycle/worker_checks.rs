@@ -2,7 +2,8 @@
 //! Parity reference: delegation/evidence.py current_outcomes/accept_checks.
 use super::{
     completion::{
-        compound_checks_diagnostic, diagnostic_exit, trivial_command, unproved_inline_shell,
+        compound_checks_diagnostic, diagnostic_exit, search_command, trivial_command,
+        unproved_inline_shell,
     },
     probe_correction,
 };
@@ -144,6 +145,15 @@ impl Run {
                 serde_json::from_value::<Vec<String>>(self.receipt["argv"].clone())
                     .is_ok_and(|argv| diagnostic_exit(&argv, code))
             })
+    }
+    /// The run was launched and settled, but ended without an exit status (killed by
+    /// a signal, for example an emulator that crashed while shutting down). Its result
+    /// is not established: it is neither a pass nor a verified failure.
+    pub fn ended_without_exit(&self) -> bool {
+        !self.never_launched()
+            && self.receipt["settled"] == true
+            && self.receipt["exit_code"].is_null()
+            && (!self.receipt["signal"].is_null() || !self.receipt["failure"].is_null())
     }
     pub fn presented_failure(&self) -> bool {
         self.verified_failure()
@@ -501,6 +511,23 @@ pub fn accept_recorded_bindings(
     Ok(())
 }
 
+/// The exit status a cited check asserts: 0, or the worker-stated nonzero
+/// `expected_exit_code` when a nonzero exit is that check's success (for example
+/// `pgrep` exits 1 when no process is left). The runtime compares it with the
+/// recorded receipt; the statement itself never verifies anything.
+pub fn expected_exit(check: &Value) -> i64 {
+    check["expected_exit_code"]
+        .as_i64()
+        .filter(|code| (1..=255).contains(code))
+        .unwrap_or(0)
+}
+/// A supplied `expected_exit_code` must be an integer from 1 to 255.
+fn valid_expectation(check: &Value) -> bool {
+    check
+        .get("expected_exit_code")
+        .is_none_or(|code| code.as_i64().is_some_and(|code| (1..=255).contains(&code)))
+}
+
 /// Only cited commands and their matching history need full output hashing.
 /// Unrelated identities still remain in history, including unknown identities.
 pub fn relevant_references(checks: &[Value], runs: &[Run]) -> std::collections::BTreeSet<String> {
@@ -612,19 +639,29 @@ fn assess(check: &Value, runs: &[Run], digest: Option<&str>, duplicate: bool) ->
         });
     }
     let (index, run) = found[0];
+    let expected = expected_exit(check);
     let gap = if !run.complete() {
         Some("call_incomplete")
     } else if check["outcome"] == "failed" && run.technical_failure() {
         Some("technical_environment_failure")
-    } else if check["outcome"] == "passed" && run.receipt["exit_code"] != 0 {
-        Some("nonzero_exit")
-    } else if check["outcome"] == "failed" && run.receipt["exit_code"] == 0 {
-        Some("zero_exit")
+    } else if check["outcome"] == "passed" && run.receipt["exit_code"] != expected {
+        Some(if expected == 0 {
+            "nonzero_exit"
+        } else {
+            "unexpected_exit"
+        })
+    } else if check["outcome"] == "failed" && run.receipt["exit_code"] == expected {
+        Some(if expected == 0 {
+            "zero_exit"
+        } else {
+            "expected_exit"
+        })
     } else if !run.identity() {
         Some("command_unrecorded")
     } else if check["outcome"] == "passed"
         && serde_json::from_value::<Vec<String>>(run.receipt["argv"].clone())
-            .map(|a| trivial_command(&a))
+            // A search whose stated expected exit is "no match" asserts by its status.
+            .map(|a| trivial_command(&a) && !(expected == 1 && search_command(&a)))
             .unwrap_or(true)
     {
         Some("trivial_command")
@@ -681,6 +718,9 @@ pub fn evaluate_with_review(
     digest: Option<&str>,
     reviewer: bool,
 ) -> CoreResult<Vec<Value>> {
+    if !checks.iter().all(valid_expectation) {
+        return Err(CoreError::Refused("invalid_native_result"));
+    }
     let mut cited = std::collections::BTreeSet::new();
     let assessments: Vec<_> = checks
         .iter()
@@ -741,14 +781,17 @@ pub fn evaluate_with_review(
                     if latest.order > run.order {
                         if !latest.complete() {
                             gap = Some("later_run_unresolved")
-                        } else if latest.receipt["exit_code"] != 0 {
+                        } else if latest.receipt["exit_code"] != expected_exit(check) {
                             gap = Some("later_run_failed")
                         }
                     }
                 }
             }
             if let Some(gap) = gap {
-                c["outcome"] = json!(if matches!(gap, "nonzero_exit" | "later_run_failed") {
+                c["outcome"] = json!(if matches!(
+                    gap,
+                    "nonzero_exit" | "unexpected_exit" | "later_run_failed"
+                ) {
                     "failed"
                 } else {
                     "unverified"
@@ -780,8 +823,12 @@ pub fn evaluate_with_review(
             let run = &runs[a.run.unwrap()];
             if let Some(latest) = run
                 .latest_rerun(runs)
-                .filter(|r| r.complete() && r.receipt["exit_code"] == 0 && r.unique_reference(runs))
+                .filter(|r| r.complete() && r.unique_reference(runs))
             {
+                // A cited verified pass of the rerun already matched its own stated
+                // exit status (0 unless it states expected_exit_code); the runtime
+                // itself closes a failure only with an exit-0 rerun.
+                let passing = latest.receipt["exit_code"] == 0;
                 let cited: Vec<_> = checks
                     .iter()
                     .zip(&assessments)
@@ -800,7 +847,8 @@ pub fn evaluate_with_review(
                         .any(|r| r.order > run.order && !r.identity() && !r.never_launched());
                 if cited.len() == 1 && !unknown_later {
                     c["closed_by"] = json!(latest.reference());
-                } else if cited.is_empty()
+                } else if passing
+                    && cited.is_empty()
                     && !checks
                         .iter()
                         .any(|x| x["tool_call_ref"] == latest.reference())
@@ -1069,6 +1117,9 @@ pub fn evaluate_with_review(
     Ok(out)
 }
 
+/// How a worker states a check whose success is a nonzero exit, or leaves a
+/// command that is not a check uncited, instead of giving up.
+const EXPECTED_EXIT_HINT: &str = "If a nonzero exit is this check's asserted success (pgrep or a search that must find nothing exits 1), cite the same receipt as passed with expected_exit_code set to that status; the runtime verifies it against the receipt. A diagnostic or observation command that is not a check of the assignment need not be cited: describe it in the report";
 fn program(run: &Run) -> String {
     run.receipt["argv"][0]
         .as_str()
@@ -1108,6 +1159,11 @@ pub fn open_items(evaluated: &[Value], runs: &[Run]) -> Vec<String> {
     let mut items = Vec::new();
     for check in evaluated {
         if !matches!(check["outcome"].as_str(), Some("failed" | "unverified")) || resolved(check) {
+            continue;
+        }
+        // An unverified check that never claimed a pass is a disclosed gap with its
+        // blocker, not an open failure; the caller lists it with its own reason.
+        if check["outcome"] == "unverified" && check["claimed_outcome"] != "passed" {
             continue;
         }
         let reference = check["tool_call_ref"].as_str().unwrap_or("");
@@ -1172,6 +1228,17 @@ pub fn open_items(evaluated: &[Value], runs: &[Run]) -> Vec<String> {
                 items.push(format!("{label}: later_run_failed: a later run of the same command failed; repair and rerun only after confirming safety and no unknown external effects, then cite the latest passing run; otherwise retain the failure with a blocker"));
                 continue;
             }
+            if check["evidence_gap"] == "unexpected_exit" {
+                let observed = runs
+                    .iter()
+                    .find(|r| r.reference() == reference)
+                    .map_or_else(
+                        || "another status".to_owned(),
+                        |r| format!("exit {}", r.receipt["exit_code"]),
+                    );
+                items.push(format!("{label}: unexpected_exit: the cited run ended with {observed}, not the stated expected_exit_code {}; the check's assertion did not hold. Repair and rerun only after confirming safety and no unknown external effects, then cite the run that ends with the expected status; otherwise retain the failure with a blocker", expected_exit(check)));
+                continue;
+            }
             // Other evidence gaps do not establish the cited run's exit status.
             if check["evidence_gap"] != "nonzero_exit" {
                 continue;
@@ -1183,13 +1250,25 @@ pub fn open_items(evaluated: &[Value], runs: &[Run]) -> Vec<String> {
                 items.push(format!("{label}: nonzero_exit: cite the original failing inline shell as failed, not passed. Re-run it unchanged only after reconciling its receipt and confirming it is safe with no unknown external effects; otherwise retain the failure and submit assignment_outcome failed with a concrete blocker. Describe any exit-0 rerun in the report rather than citing it as passed."));
                 continue;
             }
-            items.push(format!("{label}: nonzero_exit: the cited run exited nonzero; repair and rerun only after confirming safety and no unknown external effects, then cite the passing run; otherwise retain the failure with a blocker"));
+            items.push(format!("{label}: nonzero_exit: the cited run exited nonzero; repair and rerun only after confirming safety and no unknown external effects, then cite the passing run; otherwise retain the failure with a blocker. {EXPECTED_EXIT_HINT}"));
             continue;
         }
         if check["evidence_strength"] != "verified" {
             let gap = check["evidence_gap"]
                 .as_str()
                 .unwrap_or("unverified_failure");
+            let signalled = runs
+                .iter()
+                .find(|r| r.reference() == reference)
+                .filter(|r| gap == "call_incomplete" && r.ended_without_exit());
+            if let Some(run) = signalled {
+                let how = match run.receipt["signal"].as_i64() {
+                    Some(signal) => format!("was killed by signal {signal}"),
+                    None => "ended without an exit status".to_owned(),
+                };
+                items.push(format!("{label}: call_incomplete: the cited run {how}, so it is not a verified failure (and never a pass). If this command is a check of the assignment, rerun it only after reconciling its effects and safety and cite that receipt. If it is not a check (a teardown, shutdown or diagnostic step that ended after the checks you cite ran), do not cite it as failed: cite it as unverified with a blocker that names the residual risk, or leave it uncited and describe it in the report"));
+                continue;
+            }
             if gap == "technical_environment_failure" {
                 items.push(format!("{label}: technical_environment_failure: git check-ignore reported that this checkout is not a Git repository; retain the original failure, do not repeat this inapplicable command, and submit any replacement as a separate check with the reason for the replacement and its own receipt"));
             } else {
@@ -1211,7 +1290,7 @@ pub fn open_items(evaluated: &[Value], runs: &[Run]) -> Vec<String> {
             } else {
                 "cite the passing run under the same name"
             };
-            items.push(format!("{label}: no_passing_rerun: no later run of the same {} argv, cwd and profile; use {original} to recover the argv and cwd. Re-run it unchanged only after reconciling its receipt and confirming the command has no unknown external effects and is safe to repeat; otherwise retain the original failed receipt and submit assignment_outcome failed with a concrete blocker. {citation}", program(failed)));
+            items.push(format!("{label}: no_passing_rerun: no later run of the same {} argv, cwd and profile; use {original} to recover the argv and cwd. Re-run it unchanged only after reconciling its receipt and confirming the command has no unknown external effects and is safe to repeat; otherwise retain the original failed receipt and submit assignment_outcome failed with a concrete blocker. {citation}. {EXPECTED_EXIT_HINT}", program(failed)));
             continue;
         };
         let rerun = latest.reference();
@@ -2278,6 +2357,141 @@ mod tests {
         ] {
             assert!(run("failure", 1, code, argv, "").presented_failure());
         }
+    }
+    /// A check may state the nonzero exit that is its success; the runtime verifies
+    /// it against the receipt, and any other status (a signal included) is not a pass.
+    #[test]
+    fn a_stated_expected_exit_is_verified_against_the_receipt() {
+        let pgrep = || json!(["pgrep", "-a", "-f", "qemu-system"]);
+        let expecting = |outcome: &str, reference: &str, code: Value| {
+            let mut c = check(outcome, reference);
+            c["expected_exit_code"] = code;
+            c
+        };
+        // No process left: exit 1 is the asserted outcome.
+        let none_left = run("none-left", 1, 1, pgrep(), "");
+        let plain = evaluate_pair(&[check("passed", "none-left")], &[none_left.clone()]).unwrap();
+        assert_eq!(plain[0]["outcome"], "failed");
+        assert_eq!(plain[0]["evidence_gap"], "nonzero_exit");
+        assert!(open_items(&plain, &[none_left.clone()])[0].contains("expected_exit_code"));
+        let stated = evaluate_pair(
+            &[expecting("passed", "none-left", json!(1))],
+            &[none_left.clone()],
+        )
+        .unwrap();
+        assert_eq!(stated[0]["outcome"], "passed");
+        assert_eq!(stated[0]["evidence_strength"], "verified");
+        assert_eq!(stated[0]["revision_binding"]["kind"], "checkout");
+        assert_eq!(stated[0]["expected_exit_code"], 1);
+
+        // A process remained (exit 0) or pgrep itself failed (exit 2): the assertion
+        // did not hold and the claimed pass is kept as failed.
+        for (code, gap) in [(0, "unexpected_exit"), (2, "unexpected_exit")] {
+            let observed = run("observed", 1, code, pgrep(), "");
+            let result = evaluate_pair(
+                &[expecting("passed", "observed", json!(1))],
+                &[observed.clone()],
+            )
+            .unwrap();
+            assert_eq!(result[0]["outcome"], "failed", "{code}");
+            assert_eq!(result[0]["evidence_gap"], gap);
+            assert_eq!(result[0]["evidence_strength"], "verified");
+            assert!(!resolved(&result[0]));
+            assert!(open_items(&result, &[observed])[0].contains("unexpected_exit"));
+        }
+        // A later run of the same command with another status still fails the pass.
+        let later = run("later", 2, 0, pgrep(), "");
+        let result = evaluate_pair(
+            &[expecting("passed", "none-left", json!(1))],
+            &[none_left.clone(), later],
+        )
+        .unwrap();
+        assert_eq!(result[0]["outcome"], "failed");
+        assert_eq!(result[0]["evidence_gap"], "later_run_failed");
+
+        // A signal is never the stated status.
+        let mut killed = run("killed", 1, 0, pgrep(), "");
+        killed.receipt["complete"] = json!(false);
+        killed.receipt["exit_code"] = Value::Null;
+        killed.receipt["signal"] = json!(11);
+        killed.receipt["failure"] = json!("process_signalled");
+        killed.receipt["settled"] = json!(true);
+        let result = evaluate_pair(&[expecting("passed", "killed", json!(1))], &[killed]).unwrap();
+        assert_eq!(result[0]["outcome"], "unverified");
+        assert_eq!(result[0]["evidence_gap"], "call_incomplete");
+
+        // A printing search that must find nothing asserts by its status 1.
+        let search = run("search", 1, 1, json!(["grep", "-rn", "TODO", "src"]), "");
+        let result = evaluate_pair(&[expecting("passed", "search", json!(1))], &[search]).unwrap();
+        assert_eq!(result[0]["outcome"], "passed");
+        assert_eq!(result[0]["evidence_strength"], "verified");
+
+        // An ordinary failing test stays an open failure, and an expectation outside
+        // 1..=255 is refused.
+        let test = run("test", 1, 101, json!(["cargo", "test"]), "");
+        let result = evaluate_pair(&[check("failed", "test")], &[test.clone()]).unwrap();
+        assert_eq!(result[0]["outcome"], "failed");
+        assert!(!resolved(&result[0]));
+        for bad in [json!(0), json!(256), json!("1"), json!(1.5)] {
+            assert_eq!(
+                evaluate_pair(&[expecting("passed", "test", bad)], &[test.clone()])
+                    .unwrap_err()
+                    .code(),
+                "invalid_native_result"
+            );
+        }
+        // A failed claim that states an expectation the receipt met is not a failure.
+        let result = evaluate_pair(
+            &[expecting("failed", "none-left", json!(1))],
+            &[none_left.clone()],
+        )
+        .unwrap();
+        assert_eq!(result[0]["evidence_gap"], "expected_exit");
+        // An earlier failed citation of the same pgrep closes once a later exact
+        // rerun is cited as a verified pass of the stated status.
+        let rerun = run("rerun", 2, 1, pgrep(), "");
+        let result = evaluate_pair(
+            &[
+                check("failed", "none-left"),
+                expecting("passed", "rerun", json!(1)),
+            ],
+            &[none_left, rerun],
+        )
+        .unwrap();
+        assert_eq!(result[0]["closed_by"], "rerun");
+        assert_eq!(result[1]["outcome"], "passed");
+    }
+    /// A run killed by a signal and cited as failed is not a verified failure; the
+    /// refusal says how to report a teardown that is not a check instead of giving up.
+    #[test]
+    fn a_signalled_run_cited_as_failed_names_the_residual_risk_route() {
+        let mut killed = run(
+            "teardown",
+            1,
+            0,
+            json!(["timeout", "2700", "emulator", "-avd", "fixture"]),
+            "",
+        );
+        killed.receipt["complete"] = json!(false);
+        killed.receipt["exit_code"] = Value::Null;
+        killed.receipt["signal"] = json!(11);
+        killed.receipt["failure"] = json!("process_signalled");
+        killed.receipt["settled"] = json!(true);
+        killed.receipt["launched"] = json!(true);
+        assert!(killed.ended_without_exit() && !killed.verified_failure());
+        let result = evaluate_pair(&[check("failed", "teardown")], &[killed.clone()]).unwrap();
+        assert_eq!(result[0]["evidence_gap"], "call_incomplete");
+        let items = open_items(&result, &[killed.clone()]);
+        assert_eq!(items.len(), 1);
+        assert!(
+            items[0].contains("signal 11") && items[0].contains("cite it as unverified"),
+            "{items:?}"
+        );
+        // Cited as unverified with its blocker, it is a disclosed gap, not an open item.
+        let mut unverified = check("unverified", "teardown");
+        unverified["blocker"] = json!("The emulator crashed with signal 11 while shutting down.");
+        let result = evaluate_pair(&[unverified], &[killed.clone()]).unwrap();
+        assert!(open_items(&result, &[killed]).is_empty());
     }
     #[test]
     fn opaque_shell_failure_guidance_allows_blocker_without_mandatory_rerun() {

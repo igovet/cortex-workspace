@@ -786,6 +786,17 @@ fn git_subcommand(words: &[String]) -> &[String] {
 fn diff_asserts(args: &[String]) -> bool {
     args.iter().any(|s| s == "--exit-code" || s == "--quiet")
 }
+/// A text search (`grep` family, `rg`, `git grep`) whose exit status is "match"
+/// (0) or "no match" (1). A printing search proves nothing by exit 0, but a check
+/// that states `expected_exit_code` 1 asserts that nothing matched.
+pub(super) fn search_command(argv: &[String]) -> bool {
+    let words = command_words(argv);
+    match words.first().map(|head| base(head)) {
+        Some("grep" | "egrep" | "fgrep" | "rg") => true,
+        Some("git") => git_subcommand(words).first().map(String::as_str) == Some("grep"),
+        _ => false,
+    }
+}
 /// Exit 1 is an ordinary result from these observation commands. Preserve
 /// higher exit codes and explicit assertion forms as potentially failed checks.
 pub(super) fn diagnostic_exit(argv: &[String], code: i64) -> bool {

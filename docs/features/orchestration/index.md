@@ -1395,6 +1395,31 @@ recorded in `tool_result_observations` for display and audit only. The runtime
 never observes their exit code or retains their complete output, so they never
 verify a check; run checks through `command_run`.
 
+**Only cited commands are checks.** A command the worker ran is not a check by
+itself: only a `checks` item that cites its receipt makes it one (and an earlier
+submission's cited failure stays one, below). A diagnostic, observation or
+teardown command the worker does not cite never blocks a success result; the
+report describes it. A check whose asserted success is a nonzero exit status (for
+example `pgrep` exiting 1 because no emulator process is left, or a search that
+must find nothing) states it with the optional `expected_exit_code` (1 to 255) on
+its `passed` item. The runtime verifies the cited receipt against that statement:
+the run completed with exactly that exit status and intact output, bound to the
+submitted checkout or work set, and no later run of the same command ended with
+another status. A different status is the check's failure, kept as `failed` with
+`evidence_gap: "unexpected_exit"` (and `later_run_failed` for a later run); a
+signal or an incomplete receipt is never a pass. With a stated `expected_exit_code`
+of 1, a printing search (`grep`, `rg`, `git grep` without `-q`) asserts that nothing
+matched and is not trivial, and such a citation is no longer dropped as a
+diagnostic exit. The statement never relabels a test, lint, type check or build
+that reported failures. A run killed by a signal (an emulator that crashed while
+shutting down after the cited checks passed) has no exit status: cited as
+`failed` it is not a verified failure, and the `open_failed_check` item says so
+and names the route: cite it as `unverified` with a blocker naming the residual
+risk, or leave it uncited and describe it in the report. A receipt that is not a
+verified failure counts as cited again when a later submission cites it as
+`unverified` or `not_run`. An `unverified` check with its blocker is a disclosed
+gap; a refusal that lists it says it does not by itself refuse the result.
+
 **Insufficient evidence is kept, never refused silently and never promoted.** A
 `passed` claim that is not verified is recorded as `outcome: "unverified"` with
 `claimed_outcome: "passed"`, the structured `evidence_gap` code and a runtime
@@ -1426,7 +1451,9 @@ with its `claimed_outcome`/`evidence_gap`, and `closed_by` for a closed failure
 `evidence_gap` codes (`assess` in `crates/cortex-core/src/lifecycle/worker_checks.rs`):
 `tool_call_ref_missing`, `tool_call_ref_unknown`, `ref_already_cited`,
 `ambiguous_ref`, `call_incomplete`, `nonzero_exit`, `zero_exit` (a failed claim
-citing exit 0), `command_unrecorded`, `trivial_command`, `revision_mismatch`,
+citing exit 0), `unexpected_exit` (a passed claim whose receipt did not end with its
+stated `expected_exit_code`), `expected_exit` (a failed claim whose receipt ended
+with its stated `expected_exit_code`), `command_unrecorded`, `trivial_command`, `revision_mismatch`,
 `later_run_failed`, `later_run_unresolved` (below).
 
 ### Verification runs after approval

@@ -208,12 +208,17 @@ fn validate_result_with(
     let mut all: Vec<Value> = submitted.to_vec();
     let first_carried = all.len();
     for (r, name) in &presented {
-        let cited = submitted.iter().any(|c| {
-            matches!(c["outcome"].as_str(), Some("passed" | "failed")) && c["tool_call_ref"] == *r
-        });
         let Some(run) = runs.iter().find(|run| run.receipt["tool_call_ref"] == *r) else {
             continue;
         };
+        // A receipt that is not a verified failure (for example a run killed by a
+        // signal) may also be cited again as unverified or not_run with its blocker.
+        let cited = submitted.iter().any(|c| {
+            c["tool_call_ref"] == *r
+                && (matches!(c["outcome"].as_str(), Some("passed" | "failed"))
+                    || (!run.verified_failure()
+                        && matches!(c["outcome"].as_str(), Some("unverified" | "not_run"))))
+        });
         if cited
             || all[first_carried..]
                 .iter()
@@ -353,7 +358,10 @@ fn validate_result_with(
     all.retain_mut(|c| {
         let carried = index >= first_carried;
         index += 1;
+        // A pass that states the nonzero exit it asserts (`expected_exit_code`, for
+        // example a search that must find nothing) is a check, not a diagnostic.
         if matches!(c["outcome"].as_str(), Some("passed" | "failed"))
+            && !(c["outcome"] == "passed" && worker_checks::expected_exit(c) != 0)
             && c["tool_call_ref"].as_str().is_some_and(|r| diagnostics.contains(r)) {
             return false;
         }
@@ -914,7 +922,17 @@ fn unresolved_check_items(checks: &[Value], runs: &[lifecycle::worker_checks::Ru
             _ => "the retained evidence does not verify the check",
         }
         .to_owned();
-        items.push(format!("{label} [{reference}]: {reason}"));
+        // A gap recorded with its blocker is disclosed with the result; say so, so the
+        // worker does not mistake it for what refused this submission.
+        let disclosed = if check["blocker"]
+            .as_str()
+            .is_some_and(|blocker| !blocker.trim().is_empty())
+        {
+            " (recorded with its blocker as a disclosed gap; it does not by itself refuse the result)"
+        } else {
+            ""
+        };
+        items.push(format!("{label} [{reference}]: {reason}{disclosed}"));
     }
     items
 }
@@ -1472,6 +1490,207 @@ mod evidence_tests {
         assert_eq!(result["checks"][0]["tool_call_ref"], reference);
         assert_eq!(result["remaining"], args["remaining"]);
         assert_eq!(result["blocker"], args["blocker"]);
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    /// Owner store 2026-12-11 (emulator boot node): the worker booted an emulator,
+    /// verified it, shut it down and confirmed with `pgrep` (exit 1: no process left)
+    /// that nothing remained; the emulator itself was killed by signal 11 while shutting
+    /// down. Success was refused twice with `open_failed_check` and the worker gave up.
+    /// A check now states its asserted nonzero exit, the runtime verifies it against the
+    /// receipt, and a teardown that is not a check stays a disclosed residual risk. A
+    /// cited check whose receipt contradicts its stated expectation is still refused.
+    #[test]
+    fn teardown_crash_and_expected_no_match_no_longer_force_a_give_up() {
+        let root = std::env::temp_dir().join(format!(
+            "native-teardown-{}",
+            crate::native_effects::identity().unwrap()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let store = Store::open(
+            ProjectKey::new(&root, StoreChannel::Dev).unwrap(),
+            OpenMode::Initialize,
+        )
+        .unwrap();
+        let owner = TaskMachine::new(&store)
+            .create("t", "checks", "owner")
+            .unwrap();
+        let c = store.write(|db| {
+            db.execute("UPDATE runtime_tasks SET state='EXECUTING',revision=1 WHERE task_id='t'", [])?;
+            db.execute("INSERT INTO runtime_nodes (task_id,revision,node_id,role,objective,dependencies_json,scope_json,stage,status,assignment_ref)
+                VALUES ('t',1,'emu','worker-mobile-dev','Boot the emulator and shut it down','[]','[]','execution','running','a')", [])?;
+            channels::issue_tx(db, "t", &owner, channels::Principal::Worker { assignment: "a" })
+        }).unwrap();
+        store
+            .write(|db| channels::bind_session_tx(db, &c, "fixture-session"))
+            .unwrap();
+        let i = store
+            .read(|db| channels::authenticate(db, &c.channel_id, c.secret(), true))
+            .unwrap();
+        let digest = "b".repeat(64);
+        let evidence = || EvidenceSnapshot {
+            project_digest: Some(digest.clone()),
+            ..Default::default()
+        };
+        let dir = store.key().directory().join("t").join(".native-output");
+        cortex_core::store::locks::private_directory(dir.parent().unwrap(), true).unwrap();
+        cortex_core::store::locks::private_directory(&dir, true).unwrap();
+        // One retained command per row, inserted in launch order.
+        let add = |key: &str, argv: Value, exit: Option<i64>, body: &[u8]| {
+            use std::io::Write;
+            let id = format!("lo_{key}");
+            let mut file =
+                cortex_core::store::locks::open_private(&dir.join(format!("{id}.bin")), true, false)
+                    .unwrap();
+            file.write_all(body).unwrap();
+            file.sync_all().unwrap();
+            let hash = crate::native_project::digest(body);
+            let reference = format!("native-command:{key}");
+            let mut receipt = json!({"tool_call_ref":reference,"argv":argv,"cwd":root,
+                "profile":"development","complete":true,"settled":true,"launched":true,
+                "exit_code":exit,"signal":null,"failure":null,"revision_digest":digest,
+                "large_output_id":id,"byte_count":body.len()});
+            let (signal, failure) = if exit.is_none() {
+                receipt["complete"] = json!(false);
+                receipt["signal"] = json!(11);
+                receipt["failure"] = json!("process_signalled");
+                (Some("11"), Some("process_signalled"))
+            } else {
+                (None, None)
+            };
+            store.write(|db| {
+                db.execute("INSERT INTO large_outputs VALUES (?,'t',?,'terminal',?,?,?,0,?,?,?,'fixture')",
+                    rusqlite::params![id, c.channel_id, hash, format!("{id}.bin"), body.len() as i64, exit, signal, failure])?;
+                db.execute("INSERT INTO runtime_requests VALUES ('t',?,?,'command_run','bound',?)",
+                    (key, &c.channel_id, receipt.to_string()))?;
+                Ok(())
+            }).unwrap();
+            reference
+        };
+        let emulator = add(
+            "emulator",
+            json!(["timeout", "--kill-after=5", "2700", "emulator", "-avd", "fixture", "-no-window"]),
+            None,
+            b"emulator: shutting down\n",
+        );
+        let boot = add(
+            "boot",
+            json!(["adb", "-s", "emulator-5558", "shell", "getprop", "sys.boot_completed"]),
+            Some(0),
+            b"1\n",
+        );
+        let pgrep = add("pgrep", json!(["pgrep", "-a", "-f", "qemu-system"]), Some(1), b"");
+        let mut report = String::from("# Emulator\n");
+        let skeleton = cortex_core::assignment_brief::skeleton("worker-mobile-dev", "execution");
+        for section in skeleton["sections"].as_array().unwrap() {
+            report.push_str(&format!(
+                "\n{}\n\nThe emulator booted and was shut down.\n",
+                section["heading"].as_str().unwrap()
+            ));
+        }
+        let submission = |key: &str, checks: Value| {
+            json!({"request_key":key,"report":report,"summary":"The emulator booted and was shut down.",
+                "checks":checks})
+        };
+        let refused = |args: &Value| -> Vec<String> {
+            let error = submit(&store, &c, &i, args, evidence(), &[]).unwrap_err();
+            assert_eq!(error.code(), "open_failed_check", "{args}");
+            let items = refusal_missing(&store, &c, &i, args, error.code()).unwrap();
+            record_refusal(&store, &c, &i, error.code(), Some(&items), &[]).unwrap();
+            items
+        };
+
+        // The live first submission: the teardown cited as failed, the expected
+        // no-match pgrep cited as an ordinary pass. Still refused, but the refusal
+        // now names the route that finishes the work instead of only giving up.
+        let first = refused(&submission(
+            "first",
+            json!([
+                {"name":"Boot property","outcome":"passed","tool_call_ref":boot},
+                {"name":"Teardown diagnostic","outcome":"failed","tool_call_ref":emulator},
+                {"name":"QEMU cleanup","outcome":"passed","tool_call_ref":pgrep}
+            ]),
+        ));
+        let rendered = first.join("\n");
+        assert!(
+            rendered.contains("signal 11") && rendered.contains("cite it as unverified"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("nonzero_exit") && rendered.contains("expected_exit_code"),
+            "{rendered}"
+        );
+        // The live second submission: the teardown relabelled unverified, the pgrep
+        // cited as failed. A cited failed check is still a failed check.
+        let second = refused(&submission(
+            "second",
+            json!([
+                {"name":"Boot property","outcome":"passed","tool_call_ref":boot},
+                {"name":"Teardown diagnostic","outcome":"unverified","tool_call_ref":emulator,
+                 "blocker":"The emulator was killed by signal 11 while shutting down."},
+                {"name":"QEMU cleanup","outcome":"failed","tool_call_ref":pgrep}
+            ]),
+        ));
+        let rendered = second.join("\n");
+        assert!(rendered.contains("no_passing_rerun") && rendered.contains("expected_exit_code"));
+        assert!(
+            second
+                .iter()
+                .filter(|item| item.contains(&emulator))
+                .all(|item| item.contains("does not by itself refuse")),
+            "{second:?}"
+        );
+
+        // A stated expectation the receipt contradicts is refused: pgrep found a
+        // process (exit 0) where the check asserts none is left.
+        let left = add("left", json!(["pgrep", "-f", "emulator-5558"]), Some(0), b"4242\n");
+        let contradicted = submission(
+            "contradicted",
+            json!([
+                {"name":"Boot property","outcome":"passed","tool_call_ref":boot},
+                {"name":"Emulator gone","outcome":"passed","tool_call_ref":left,"expected_exit_code":1}
+            ]),
+        );
+        let checked =
+            check_only(&store, &c, &i, &contradicted, evidence(), &[], false).unwrap();
+        assert_eq!(checked["code"], "open_failed_check", "{checked}");
+        assert!(checked["missing"].to_string().contains("unexpected_exit"), "{checked}");
+
+        // The corrected submission: the pgrep states its asserted exit 1, the teardown
+        // is not cited (the runtime keeps the earlier citation as an unverified gap),
+        // and the uncited pgrep that found a process is not a check.
+        let accepted = submission(
+            "accepted",
+            json!([
+                {"name":"Boot property","outcome":"passed","tool_call_ref":boot},
+                {"name":"QEMU cleanup","outcome":"passed","tool_call_ref":pgrep,"expected_exit_code":1}
+            ]),
+        );
+        let receipt = submit(&store, &c, &i, &accepted, evidence(), &[]).unwrap();
+        assert_eq!(receipt["outcome"], "recorded", "{receipt}");
+        let (status, result) = store
+            .read(|db| {
+                Ok(db.query_row(
+                    "SELECT status,result_json FROM runtime_nodes WHERE assignment_ref='a'",
+                    [],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                )?)
+            })
+            .unwrap();
+        assert_ne!(status, "failed");
+        let result: Value = serde_json::from_str(&result).unwrap();
+        let checks = result["checks"].as_array().unwrap();
+        let named = |name: &str| checks.iter().find(|c| c["name"] == name).unwrap();
+        assert_eq!(named("QEMU cleanup")["outcome"], "passed", "{result}");
+        assert_eq!(named("QEMU cleanup")["evidence_strength"], "verified");
+        assert_eq!(named("QEMU cleanup")["expected_exit_code"], 1);
+        assert_eq!(named("Boot property")["outcome"], "passed");
+        let teardown = named("Teardown diagnostic");
+        assert_eq!(teardown["outcome"], "unverified", "{result}");
+        assert_eq!(teardown["tool_call_ref"], emulator.as_str());
+        assert!(teardown["blocker"].as_str().is_some_and(|b| !b.is_empty()));
+        assert!(!checks.iter().any(|c| c["tool_call_ref"] == left.as_str()));
         drop(store);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -2214,7 +2433,7 @@ fn open_failed_check_hint() -> String {
         .as_str()
         .unwrap_or(cortex_core::assignment_brief::BASELINE_HELPER)
         .to_owned();
-    format!("The listed checks are open. Inspect their receipts first. If the receipt proves a safe local repair, you may rerun the exact command under the same accepted scope. Do not blindly repeat opaque shells or commands with unknown external effects (including an HTTP conflict): retain the original failed receipt and submit assignment_outcome failed with blocker.kind and a concrete blocker.detail when safe repair is not established. A replacement must have its own receipt and must never be reported as a pass for the original check. For partial work, set objective_status partial and name the unfinished parts in remaining. If the failure is the planned test-first baseline (your assignment asks you to show a regression failing before the fix; the plan node has test_first_baseline), the raw nonzero run is not the baseline's check: run the same test through the runtime's assertion helper, `{helper}`, naming the expected failing test and failure text with --match (and the exact status with --exit); it keeps the output and exits 0 only when the run failed as named, and it exits nonzero when the test passes or fails differently. Run the helper directly and cite its passing receipt as the baseline check. The source fix and the later passing regression stay with the dependent nodes.")
+    format!("The listed checks are open. Inspect their receipts first. Only the commands you cite are checks. If a nonzero exit is a cited check's asserted success (pgrep or a search that must find nothing exits 1), cite that receipt as passed with expected_exit_code set to the status; the runtime verifies it against the receipt. A teardown or diagnostic step that is not a check (for example an emulator killed by a signal while shutting down after the cited checks ran) is cited as unverified with a blocker naming the residual risk, or left uncited and described in the report. If the receipt proves a safe local repair, you may rerun the exact command under the same accepted scope. Do not blindly repeat opaque shells or commands with unknown external effects (including an HTTP conflict): retain the original failed receipt and submit assignment_outcome failed with blocker.kind and a concrete blocker.detail when safe repair is not established. A replacement must have its own receipt and must never be reported as a pass for the original check. For partial work, set objective_status partial and name the unfinished parts in remaining. If the failure is the planned test-first baseline (your assignment asks you to show a regression failing before the fix; the plan node has test_first_baseline), the raw nonzero run is not the baseline's check: run the same test through the runtime's assertion helper, `{helper}`, naming the expected failing test and failure text with --match (and the exact status with --exit); it keeps the output and exits 0 only when the run failed as named, and it exits nonzero when the test passes or fails differently. Run the helper directly and cite its passing receipt as the baseline check. The source fix and the later passing regression stay with the dependent nodes.")
 }
 /// The worker-facing reply to a correctable refusal: its code and what to change.
 /// Nothing was recorded or published; the channel stays active.
