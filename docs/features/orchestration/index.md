@@ -913,7 +913,8 @@ owner store 2026-11-21: three assignments were each refused twice for the same 3
 files). Changed bytes are a new file to read. The refusal hint points to
 `read_batch`, up to eight inline `project_read` items per call. An accepted INCOMPLETE
 never leads to verification by itself. Any findings start their fixes first, a
-`cross_cutting` one included (it takes the conservative fix of every plan task;
+`cross_cutting` one included (it is routed as described under
+[targeted review fixes](#targeted-review-fixes);
 before, an INCOMPLETE review with a cross-cutting finding skipped its fixes, went to
 verification and lost the finding). Otherwise `REVIEW_DEAD_END_ROUTED` records the
 blocked parts. When every blocked part not already decided by the owner is one the
@@ -1099,9 +1100,9 @@ Implemented in `crates/cortex-core/src/lifecycle/review.rs` and the `workspace-s
 
 ### Coordinator return budget
 
-A failed worker (`worker_failed`), a worker the owner stopped when nothing else can run (`worker_stopped_by_owner`), a lost worker whose retries are used up, or a review that requests changes without findings on a plan with several implementers (`review_changes_without_findings`) returns the task to the coordinator instead of stopping. The runtime records `RETURNED_TO_COORDINATOR`, revokes the worker channels, cancels the live assignments and moves through RECOVERING to PLANNING. `MAX_COORDINATOR_RETURNS` bounds these returns. The count covers `RETURNED_TO_COORDINATOR` events after the task's latest `PLAN_ACCEPTED`, `USER_ANSWER_RECEIVED` or `USER_STEERING` event. An accepted plan or explicit user guidance therefore renews the allowance, and failures in earlier plan revisions do not exhaust later work. A second bound, `MAX_AUTONOMOUS_COORDINATOR_RETURNS` (6), counts returns since the user last spoke (`USER_STEERING`, `USER_ANSWER_RECEIVED` or `WORKER_USER_ANSWER_RECEIVED`), across plan revisions. A new plan alone does not renew it, so a coordinator that answers every return with another plan of failing work stops for the user instead of looping. The boundaries are event ids, so existing stores need no migration. A sprint plan review that requests changes returns the plan with reason `plan_review_requested_changes`. Completion of a planning task weighs only the newest plan review; earlier, superseded plan reviews and their checks do not count, and a plan review records no execution-route independence warning.
+A failed worker (`worker_failed`), a worker the owner stopped when nothing else can run (`worker_stopped_by_owner`), a lost worker whose retries are used up, a review that requests changes without findings on a plan with several implementers (`review_changes_without_findings`), or a review finding whose repair file no current task's scope covers on such a plan (`review_findings_unowned`) returns the task to the coordinator instead of stopping. The runtime records `RETURNED_TO_COORDINATOR`, revokes the worker channels, cancels the live assignments and moves through RECOVERING to PLANNING. `MAX_COORDINATOR_RETURNS` bounds these returns. The count covers `RETURNED_TO_COORDINATOR` events after the task's latest `PLAN_ACCEPTED`, `USER_ANSWER_RECEIVED` or `USER_STEERING` event. An accepted plan or explicit user guidance therefore renews the allowance, and failures in earlier plan revisions do not exhaust later work. A second bound, `MAX_AUTONOMOUS_COORDINATOR_RETURNS` (6), counts returns since the user last spoke (`USER_STEERING`, `USER_ANSWER_RECEIVED` or `WORKER_USER_ANSWER_RECEIVED`), across plan revisions. A new plan alone does not renew it, so a coordinator that answers every return with another plan of failing work stops for the user instead of looping. The boundaries are event ids, so existing stores need no migration. A sprint plan review that requests changes returns the plan with reason `plan_review_requested_changes`. Completion of a planning task weighs only the newest plan review; earlier, superseded plan reviews and their checks do not count, and a plan review records no execution-route independence warning.
 
-When either allowance is exhausted, the return is refused. A worker failure or an exhausted lost-worker retry then becomes a continuation on the strategy ladder (no-stop policy): the next attempt escalates its route, consults, or hands the work to another role; the owner is not asked. A review without findings instead falls through to the conservative fallback fixes described under [targeted review fixes](#targeted-review-fixes).
+When either allowance is exhausted, the return is refused. A worker failure or an exhausted lost-worker retry then becomes a continuation on the strategy ladder (no-stop policy): the next attempt escalates its route, consults, or hands the work to another role; the owner is not asked. A review without findings, or with findings no current task owns, instead falls through to the conservative fallback fixes described under [targeted review fixes](#targeted-review-fixes).
 
 An owner-stopped worker or reviewer (its node is `cancelled` and a `WORKER_STOPPED_BY_OWNER` event follows the latest return to the coordinator) does not end the task. Cancellations the runtime makes itself when it returns to the coordinator carry no such event, so they never trigger another return. The stopped worker's open question is cancelled with it. Independent siblings keep running. Once no node is running and none is runnable, the runtime returns the task to the coordinator with the reason `worker_stopped_by_owner`, so it can replan or finish. Dependents of the stopped node never start silently: the return cancels them with the other unfinished nodes. When the return allowance is exhausted, the stop question says in plain words that a worker was stopped and the remaining planned work depends on it or has nothing left to run; it never shows an internal code.
 
@@ -1172,8 +1173,17 @@ their current bytes. Each fix depends on
 the review plus the fixes of the selected tasks it transitively depended on in
 the plan, so related fixes keep the plan's order. When findings are omitted or empty and there are multiple implementing tasks,
 the runtime returns to the coordinator to plan the remedy while its return
-budget remains (see [coordinator return budget](#coordinator-return-budget)). Otherwise, absent findings or unconfinable findings (a cross-cutting finding,
-a file outside the scope or findings too long for one objective) produce the
+budget remains (see [coordinator return budget](#coordinator-return-budget)). A
+finding naming a repair file that no current task's scope covers (its task was
+replanned away, or a cross-cutting file no task owns) has no task to repair it:
+with multiple implementing tasks the runtime schedules no fixes and returns all
+findings to the coordinator (`RETURNED_TO_COORDINATOR`, `review_findings_unowned`;
+`REVIEW_CHANGES_REQUESTED` records `returned: true`, `unowned_files` and the
+`finding_routes`), so the coordinator plans the repair by the role that owns the
+file instead of every task receiving findings about files it does not own.
+Otherwise, absent findings or unconfinable findings (a cross-cutting finding with
+one affected task, a file outside the named task's scope that another task owns,
+an unknown reference, or findings too long for one objective) produce the
 conservative fix of every original plan task
 with the review summary. These broad fallback fixes
 retain the original plan's direct dependency edges: each fix depends on the

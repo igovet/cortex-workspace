@@ -24,6 +24,7 @@ pub const STATUS_TEXT: &[(&str, &str)] = &[
     ("review_incomplete", "The review is incomplete"),
     ("review_blocked", "The independent review blocked this result"),
     ("review_changes_without_findings", "The review requested changes without identifying findings"),
+    ("review_findings_unowned", "The review found problems in files no current step covers"),
     ("review_project_revision_changed", "The project changed while it was being reviewed"),
     ("review_project_revision_unstable", "The project kept changing during review"),
     ("review_cycle_limit", "The review reached its retry limit"),

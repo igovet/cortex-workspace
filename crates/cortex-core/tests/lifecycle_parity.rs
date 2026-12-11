@@ -2422,6 +2422,103 @@ fn cross_cutting_review_finding_schedules_only_the_affected_branches() {
     assert_eq!(fixes, vec!["_fix_1_b", "_fix_1_n"]);
     assert_eq!(state(&s), "EXECUTING");
 }
+
+/// Review findings at plan revision 1 against a node replanned away in revision 0
+/// whose file no current branch owns. Returns the scheduled `_fix_` nodes.
+fn review_with_orphaned_finding(cross_cutting: bool) -> (Project, Store, Vec<String>) {
+    let (p, s, _) = setup();
+    let mut e = evidence('b');
+    finish_execution(&s, &mut e);
+    s.write(|db| {
+        // The replanned-away node of the previous revision.
+        db.execute(
+            "INSERT INTO runtime_nodes VALUES ('t',0,'settings_panel','worker-frontend-dev','Panel','[]','[\"packages/ui\"]','execution','completed',NULL,'{}')",
+            [],
+        )?;
+        db.execute(
+            "INSERT INTO runtime_nodes VALUES ('t',1,'docs','worker-technical-writer','Docs branch','[]','[\"docs\"]','execution','completed',NULL,'{}')",
+            [],
+        )?;
+        db.execute(
+            "INSERT INTO runtime_nodes VALUES ('t',1,'web_smoke','worker-qa-engineer','Smoke branch','[]','[\"scripts\"]','execution','completed',NULL,'{}')",
+            [],
+        )?;
+        add_review_tx(db, "t", &e)?;
+        db.execute(
+            "UPDATE runtime_nodes SET status='completed',result_json=? WHERE node_id='_review_1'",
+            [json!({"verdict":"REQUEST_CHANGES","summary":"panel and docs","report_ref":"review","findings":[
+                {"node":"docs","cross_cutting":false,"files":["docs/guide.md"],"fix":"Correct the guide"},
+                {"node":"settings_panel","cross_cutting":cross_cutting,"files":["packages/ui/panel.css"],
+                    "fix":"Let the comparison table scroll in the sheet"}
+            ]}).to_string()],
+        )?;
+        cortex_core::lifecycle::review::advance_tx(db, "t")?;
+        Ok(())
+    })
+    .unwrap();
+    let fixes = s
+        .read(|db| {
+            Ok(db
+                .prepare("SELECT node_id FROM runtime_nodes WHERE task_id='t' AND node_id LIKE '\\_fix\\_%' ESCAPE '\\' ORDER BY node_id")?
+                .query_map([], |r| r.get(0))?
+                .collect::<Result<Vec<_>, _>>()?)
+        })
+        .unwrap();
+    (p, s, fixes)
+}
+
+fn latest_payload(s: &Store, kind: &str) -> Value {
+    s.read(|db| {
+        let raw: String = db.query_row(
+            "SELECT payload_json FROM runtime_events WHERE task_id='t' AND type=? ORDER BY id DESC LIMIT 1",
+            [kind],
+            |r| r.get(0),
+        )?;
+        Ok(serde_json::from_str(&raw)?)
+    })
+    .unwrap()
+}
+
+#[test]
+fn a_finding_no_current_branch_owns_goes_to_the_coordinator_not_every_branch() {
+    for cross_cutting in [true, false] {
+        let (_p, s, fixes) = review_with_orphaned_finding(cross_cutting);
+        // No branch receives findings about files it does not own, the unrelated
+        // smoke branch included.
+        assert!(fixes.is_empty(), "{cross_cutting}: {fixes:?}");
+        assert_eq!(state(&s), "RECOVERING", "{cross_cutting}");
+        assert_eq!(
+            latest_payload(&s, "RETURNED_TO_COORDINATOR")["reason"],
+            "review_findings_unowned"
+        );
+        let requested = latest_payload(&s, "REVIEW_CHANGES_REQUESTED");
+        assert_eq!(requested["returned"], true);
+        assert_eq!(requested["targeted"], false);
+        assert_eq!(requested["fixes"], json!([]));
+        assert_eq!(
+            requested["fallback"],
+            if cross_cutting {
+                "cross_cutting_unassigned"
+            } else {
+                "files_outside_scope"
+            }
+        );
+        assert_eq!(requested["unowned_files"], json!(["packages/ui/panel.css"]));
+        assert_eq!(requested["findings"].as_array().unwrap().len(), 2);
+        let routes = requested["finding_routes"].as_array().unwrap();
+        assert_eq!(routes[0]["current_plan_nodes"], json!(["docs"]));
+        assert_eq!(routes[1]["source_node"], "settings_panel");
+        assert_eq!(routes[1]["source_revision"], 0);
+        assert_eq!(routes[1]["current_plan_nodes"], json!([]));
+        // The coordinator's recovery context carries the complete findings.
+        let context = s
+            .read(|db| cortex_core::recovery_context::snapshot(db, "t"))
+            .unwrap()
+            .to_string();
+        assert!(context.contains("Let the comparison table scroll in the sheet"));
+        assert!(context.contains("Correct the guide"));
+    }
+}
 // Mirrors tests/test_worker_wait_continuation.py::test_complete_batch_resumes_same_worker_session_without_blocking_sibling.
 #[test]
 fn complete_question_batch_readies_one_continuation_without_blocking_siblings() {

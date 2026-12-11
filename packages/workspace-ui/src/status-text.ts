@@ -54,6 +54,7 @@ export const STATUS_TEXT: Record<string, string> = {
   review_incomplete: "The review is incomplete",
   review_blocked: "The independent review blocked this result",
   review_changes_without_findings: "The review requested changes without identifying findings",
+  review_findings_unowned: "The review found problems in files no current step covers",
   review_project_revision_changed: "The project changed while it was being reviewed",
   native_task_interrupted: "The task was interrupted",
   native_service_stopped: "The workspace service stopped",

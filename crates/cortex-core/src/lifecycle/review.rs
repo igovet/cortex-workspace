@@ -3149,6 +3149,45 @@ pub fn advance_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
             }
         }
     }
+    // A repair file that no current branch owns (its node was replanned away, or a
+    // cross-cutting contract nobody holds) has no branch to repair it. The fallback
+    // below would hand every finding to every branch, so with several branches the
+    // coordinator plans the repair instead, with the complete findings. The legacy
+    // one-branch fallback is unchanged.
+    let unowned: BTreeSet<&str> = findings
+        .into_iter()
+        .flatten()
+        .filter(|f| !evidence_finding(f))
+        .flat_map(|f| f["files"].as_array().into_iter().flatten())
+        .filter_map(Value::as_str)
+        .filter(|path| {
+            safe_finding_path(path)
+                && !scopes
+                    .values()
+                    .any(|scope| scope.iter().any(|allowed| matches(path, allowed)))
+        })
+        .collect();
+    if !unowned.is_empty()
+        && rows.len() > 1
+        && domain::return_to_coordinator_tx(db, task, "review_findings_unowned")?
+    {
+        let routes = finding_routes(
+            db,
+            task,
+            revision,
+            revision,
+            findings.map_or(&[], Vec::as_slice),
+        )?;
+        event_tx(
+            db,
+            task,
+            "REVIEW_CHANGES_REQUESTED",
+            json!({"review":review,"revision":revision,"fixes":[],"targeted":false,
+                "fallback":fallback,"returned":true,"unowned_files":unowned,
+                "findings":result["findings"],"finding_routes":routes}),
+        )?;
+        return Ok(());
+    }
     let mut objectives = BTreeMap::new();
     if fallback.is_none() {
         for (node, items) in &grouped {

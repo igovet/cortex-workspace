@@ -228,7 +228,10 @@ single-node legacy plan can be read with inferred ownership, while ambiguous or
 unknown ownership is refused. Review findings are similarly scope-checked: a
 finding names existing plan nodes and non-empty paths within their declared scope;
 cross-cutting findings are assigned to all affected branches, and an unassignable
-finding remains a coordinator recovery item.
+finding remains a coordinator recovery item: on a plan with several branches, a
+finding whose file no current branch owns (for example after a replan removed its
+branch) returns the review's findings to the coordinator (`review_findings_unowned`)
+instead of a fix for every branch.
 
 An evidence finding names a current execution result and specifies the missing
 observation. Cortex puts that execution node back into scheduling with the
@@ -907,9 +910,10 @@ the current revision. The published question uses the coordinator's wording
 and carries the actions that remain available for that stop.
 When an independent review reports a defect whose files no current repair node covers,
 the `review_findings_scope` refusal tells the reviewer to keep it as a finding with
-`cross_cutting: true`; the runtime then retains the complete finding and asks the
-coordinator to replan, and the same conservative fallback applies after the bounded
-correction window. The runtime keeps a bounded copy of the repair findings (node, files,
+`cross_cutting: true`; the runtime then retains the complete finding and, on a plan
+with several branches, returns the findings to the coordinator to replan
+(`review_findings_unowned`) instead of fixing every branch; the same applies after
+the bounded correction window. The runtime keeps a bounded copy of the repair findings (node, files,
 fix) of a scope-refused review submission with the refusal record. When the accepted
 resubmission of the same attempt no longer covers one of those files by any finding,
 the runtime carries the dropped finding forward as a `cross_cutting` finding and
