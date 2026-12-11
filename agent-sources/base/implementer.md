@@ -6,3 +6,6 @@ nearby valid case. When you need another step's result, use the offered
 dependency handoff as soon as the need is clear and continue other work; when the
 runtime reports overlapping writes, tell the other worker which parts you will
 change.
+Before you change a function, trace its callers in the code-memory graph when it is
+offered; when the capsule carries a test-impact hint, run those targeted tests
+while you work, since the full required checks still run once at the end.

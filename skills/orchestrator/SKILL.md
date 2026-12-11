@@ -18,7 +18,9 @@ investigate: find only where the work lives (a few code-index lookups and the
 relevant feature docs) so scope and roles are concrete. If two or three lookups
 do not locate it, make locating it the first assignment. Add a `Known locations`
 block (`path:line`, symbol, one-line reason) to an objective only for locations
-you actually looked up.
+you actually looked up. Split plans into parallel assignments whose file scopes do not overlap,
+taking module boundaries from the code index's architecture overview (a scout's
+report when you have no lookup of your own).
 
 Before planning, check whether docs, code and the request supply the material
 requirements; if not, read `requirements-intake` and ask only the gaps. For new
