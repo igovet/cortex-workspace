@@ -1,12 +1,9 @@
+import { isWebKitGtkShell } from "./repaint-nudge";
+
 /** The Linux Tauri shell uses WebKitGTK/GTK3. Its native drag surface treats
  * snapshot device pixels as logical pixels. Only this shell uses a DOM preview:
  * browser/phone engines keep their native feedback, without guessing from DPR. */
-function usesDomPreview(win: Window) {
-  const bridge = (win as Window & { __TAURI_INTERNALS__?: { invoke?: unknown } }).__TAURI_INTERNALS__;
-  const ua = win.navigator.userAgent;
-  return typeof bridge?.invoke === "function" && /\bLinux\b/.test(ua) && /\bAppleWebKit\//.test(ua)
-    && !/Android|Mobile|Chrom(?:e|ium)\//.test(ua);
-}
+const usesDomPreview = isWebKitGtkShell;
 
 export function setDragPreview(e: DragEvent & { currentTarget: HTMLElement }) {
   const source = e.currentTarget, doc = source.ownerDocument, win = doc.defaultView;

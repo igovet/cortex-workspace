@@ -1941,3 +1941,8 @@ section:first-child > .ws-keys-h { margin-top: 0; }
 html:not([data-shell="phone"]) :is(.spin, .shimmer, .mc-status-dot[data-tone="working"]) { animation-timing-function: steps(4, end) !important; }
 html:not([data-shell="phone"]) :is([data-busy], .btn[aria-busy="true"])::after { animation-timing-function: linear, steps(4, end) !important; }
 html[data-blurred] *, html[data-blurred] *::after, html[data-blurred] *::before { animation-play-state: paused !important; }
+/* repaint-nudge.ts: in the Linux desktop shell a changed element is repainted once more by flipping this outline between two
+   fully transparent colours. Both are drawn as nothing; the flip only makes WebKit repaint the element's box. A focused
+   element keeps its own focus outline. */
+[data-ws-repaint]:not(:focus, :focus-within) { outline: 1px solid rgba(0, 0, 0, 0); }
+[data-ws-repaint="1"]:not(:focus, :focus-within) { outline-color: rgba(255, 255, 255, 0); }

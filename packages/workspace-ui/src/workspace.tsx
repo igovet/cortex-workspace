@@ -39,6 +39,7 @@ import { Inbox, NotFound } from "./pages";
 import { EmptyUntilRead, projectsPending } from "./skeleton";
 import { createPanels, type createStreamingTextPreference } from "./prefs";
 import { createPress } from "./press";
+import { installRepaintNudge } from "./repaint-nudge";
 import { acceptNeedsTick } from "./review-model";
 import { parseRoute, type Route, type Router } from "./router";
 import { TaskPage } from "./session";
@@ -271,6 +272,8 @@ export function Workspace(props: WorkspaceProps) {
   onCleanup(installLinkSelection(document, writeClipboard));
   const press = createPress();
   onCleanup(press.dispose);
+  // WebKitGTK on NVIDIA can leave a changed node unpainted; the Linux desktop shell repaints changed elements once more.
+  onCleanup(installRepaintNudge(document.body));
   const around: Shell = props.shell ?? { kind: "desktop" };
   const phone = around.kind === "phone" ? around : undefined;
   // The shell may supply a JSX getter. Sidebar availability belongs to the same port the store negotiates.

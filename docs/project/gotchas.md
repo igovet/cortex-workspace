@@ -742,3 +742,31 @@ the flash but paints everything on the CPU, which made the pointer and every ani
 keeps GPU painting by default; `CORTEX_WEBKIT_NO_DMABUF=1` applies the CPU path on exactly that pairing
 (`apps/cortex-workspace-desktop/src-tauri/src/webkit_env.rs`), and an explicit setting of the WebKit variable is left as it is.
 
+### Changed text stays blank until selected (2026-12-11)
+
+On the same pairing with GPU painting, WebKitGTK 2.52 sometimes misses the damage of a node whose content changed: the
+DOM is right, but the old tile stays on screen, so a coordinator message shows its frame and copy button without text, or
+a Workers row is empty. Selecting the area repaints it and the text appears at once.
+
+The desktop shell repaints changed elements once more (`packages/workspace-ui/src/repaint-nudge.ts`, installed by
+`Workspace`). It runs only in the Linux Tauri shell (`isWebKitGtkShell`, the same check the drag preview uses), never in a
+browser or the Android app. One `MutationObserver` on the page body collects the elements whose children or text changed,
+skipping CodeMirror and other editable areas. A frame after the change was laid out, the outermost of them flip
+`data-ws-repaint` between `"0"` and `"1"`, which switches a 1px outline between two fully transparent colours
+(`workspace.css`). WebKit treats that as a paint-only change of the element's box: no layout, no extra layer, no animation,
+and nothing visible. A transparent outline with `outline-style: none` would not work, because WebKit considers two
+invisible outlines equal and skips the repaint. At most one animation frame callback is pending at a time; more than 64
+changed elements in a frame nudge the body once instead. While the window is blurred or hidden (`data-blurred`,
+`data-hidden` from `press.ts`) nothing is nudged and no frame is requested; what changed meanwhile is nudged once when the
+window is focused or shown again. A focused element keeps its own focus outline.
+
+WebKitGTK 2.52 also has the runtime feature `PropagateDamagingInformation` (on by default; switchable through
+`webkit_settings_set_feature_enabled`, available since 2.42). Turning it off would make every frame repaint the whole
+surface on the GPU. It is not used: the `webkit2gtk` 2.0.2 crate binds the API only up to 2.40, and the nudge costs less.
+
+To check the fix on the owner machine (NVIDIA, Wayland, installed desktop app): open a task whose coordinator is writing,
+keep the window focused, and watch new coordinator messages and the Workers table as they update. Every message block
+shows its text as soon as it appears, and no row stays empty; no text needs to be selected to appear. Then switch to
+another window while the task runs and come back: anything that changed meanwhile is drawn on focus. The pointer and
+animations stay as smooth as before.
+
