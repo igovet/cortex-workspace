@@ -1038,12 +1038,14 @@ impl Runtime {
     /// watch, or an engine that ended on a termination signal ([`termination_exit`])
     /// while the user manager has queued the service's stop or restart, or just before
     /// the stop watch fires within [`SERVICE_STOP_GRACE`]. An engine terminated by
-    /// anything else (a crash, an external kill with no stop following) is not.
+    /// anything else (a crash, an external kill with no stop following) is not. An engine
+    /// adapter that handles SIGTERM itself exits cleanly (`exit:0`) in the middle of a
+    /// turn, so a clean unprompted exit is checked against the same stop facts.
     async fn observed_service_stop(stop: &mut watch::Receiver<bool>, exit: Option<&str>) -> bool {
         if *stop.borrow_and_update() {
             return true;
         }
-        if !termination_exit(exit) {
+        if !termination_exit(exit) && exit != Some("exit:0") {
             return false;
         }
         let queued = crate::native_command_scope::service_stop_queued().await;
