@@ -6530,7 +6530,13 @@ fn record_verification(
     let mut complete_receipts = passed;
     let mut observed_failure = false;
     let mut verified_handoff_receipts = Vec::new();
-    for (index, key) in receipt_keys.iter().enumerate() {
+    // Receipts name their commands in plan order; after a targeted verification repair
+    // the runtime runs the previously failed commands first and may stop at the first
+    // repeated failure, so the retained receipts are an ordered subset of the commands.
+    // Only every command, each with its own passing receipt, is a pass.
+    let mut matched = vec![false; commands.len()];
+    let mut last_slot: Option<usize> = None;
+    for key in receipt_keys {
         let s:Option<String>=db.query_row("SELECT result_json FROM runtime_requests WHERE task_id=? AND actor='runtime-verifier'
             AND request_key=? AND operation='verification_command'",(task,key),|r|r.get(0)).optional()?;
         let v: Value =
@@ -6557,6 +6563,17 @@ fn record_verification(
             |r| r.get(0),
         )?;
         let sealed = v["argv"][0] == "cortex-verify-container";
+        let slot = commands
+            .iter()
+            .enumerate()
+            .find(|(i, argv)| {
+                !matched[*i] && last_slot.is_none_or(|last| *i > last) && **argv == v["argv"]
+            })
+            .map(|(i, _)| i);
+        if let Some(s) = slot {
+            matched[s] = true;
+            last_slot = Some(s);
+        }
         let bound_receipt = v["complete"] == true
             && (!sealed || immutable_source_matches(snapshot, &v["source_evidence"]))
             && v["exit_code"].as_i64().is_some()
@@ -6567,7 +6584,7 @@ fn record_verification(
             && v["review_event"] == json!(review_event)
             && v["owner_close_event"] == json!(binding.owner_close)
             && v["owner_epoch"] == epoch
-            && commands.get(index) == Some(&v["argv"])
+            && slot.is_some()
             && crate::workspace::worktrees::receipt_matches(db, task, &v, true)?
             && (v.get("checkout").is_none() || v["task"] == task);
         let untruncated = v["truncated"] != true && v["output_truncated"] != true;
@@ -6592,7 +6609,7 @@ fn record_verification(
         }
         if !valid {
             passed = false;
-            unresolved.extend(commands.get(index).cloned());
+            unresolved.extend(slot.and_then(|s| commands.get(s)).cloned());
         }
         checks.push(v);
     }
@@ -6600,7 +6617,10 @@ fn record_verification(
     if let Some(environment) = environment {
         if !observed_failure
             || receipt_keys.len() >= commands.len()
-            || commands.get(receipt_keys.len()) != Some(&environment["argv"])
+            || !commands
+                .iter()
+                .enumerate()
+                .any(|(i, argv)| !matched[i] && *argv == environment["argv"])
         {
             return refuse("verification_receipt_missing");
         }
@@ -6656,7 +6676,13 @@ fn record_verification(
         }
     }
     if !passed {
-        unresolved.extend(commands.iter().skip(receipt_keys.len()).cloned());
+        unresolved.extend(
+            commands
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| !matched[*i])
+                .map(|(_, argv)| argv.clone()),
+        );
         verification["unresolved_commands"] = json!(unresolved);
     }
     if !passed && super::automatic::enabled(db, task)? {
@@ -6794,6 +6820,22 @@ fn record_verification(
                 [task],
             )?;
         }
+        // A product failure in files a current node owns goes back to that node as a
+        // targeted repair of this revision (`verification_repair`), not a new plan.
+        // Failures no node owns, and a command past its repair limit, take the
+        // coordinator route below with the failure history.
+        if binding.owner_close.is_none()
+            && !ordered_verification
+            && super::verification_repair::route_tx(
+                db,
+                task,
+                revision,
+                verification_event,
+                &verification,
+            )?
+        {
+            return Ok(false);
+        }
         // A scenario that fails a second time owes a diagnosis before another fix is
         // chosen: the next accepted plan starts with a read-only diagnostic worker
         // (`diagnosis`). History is the whole task, so a new plan or a retry keeps it.
@@ -6813,9 +6855,13 @@ fn record_verification(
         // stop is a continuation that changes approach (escalated routes, the senior
         // consultant, another role), never a stop for the owner.
         let failures: i64 = db.query_row(
+            // A failure that already received a targeted repair has its own budget
+            // (`verification_repair::MAX_TARGETED_REPAIRS`) and is not a replan.
             "SELECT count(*) FROM runtime_events WHERE task_id=?1 AND type='VERIFICATION_FAILED'
              AND id>coalesce((SELECT max(id) FROM runtime_events WHERE task_id=?1
-                 AND type IN ('AUTOMATIC_RESUMED','TASK_REOPENED')),0)",
+                 AND type IN ('AUTOMATIC_RESUMED','TASK_REOPENED')),0)
+             AND id NOT IN (SELECT json_extract(payload_json,'$.verification_event')
+                 FROM runtime_events WHERE task_id=?1 AND type='VERIFICATION_REPAIR_ASSIGNED')",
             [task],
             |r| r.get(0),
         )?;

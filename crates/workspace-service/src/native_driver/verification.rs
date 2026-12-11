@@ -127,8 +127,13 @@ impl NativeHost {
     /// fails the same way again, the verification becomes the runtime's own wait
     /// (`VERIFICATION_ENVIRONMENT_WAIT`, no replan and no ladder rung) and is run again
     /// after bounded backoff, after which the runtime asks the owner one question.
-    /// A repeated write-denied diagnostic on unchanged inputs stops automatic retries. A real failure stays a failure; nothing
-    /// unverified is recorded as passed.
+    /// A repeated write-denied diagnostic on unchanged inputs stops automatic retries.
+    /// An infrastructure-like failure (`verification_repair::infrastructure_failure`:
+    /// a wall-clock limit, a kill, every failing test on a timing deadline) of a run
+    /// with no other failure is rerun once, only that command; only a repeat failure
+    /// counts. After a targeted verification repair the previously failed commands run
+    /// first and a repeated failure among them ends the run; the full set must still
+    /// pass. A real failure stays a failure; nothing unverified is recorded as passed.
     pub(super) async fn verify_plan(
         &self,
         task: &str,
@@ -268,7 +273,21 @@ impl NativeHost {
                 checkout: intent_checkout,
             };
             intent.check(db, &t, &o)?;
-            Ok(Some((commands, bound, std::sync::Arc::new(intent))))
+            // After a targeted verification repair the commands that failed run
+            // first; the rest of the set still runs before anything passes.
+            let first = cortex_core::lifecycle::verification_repair::rerun_first(db, &t)?;
+            let mut order: Vec<usize> = (0..commands.len())
+                .filter(|i| first.contains(&json!(commands[*i])))
+                .collect();
+            let prioritized = order.len();
+            order.extend((0..commands.len()).filter(|i| !first.contains(&json!(commands[*i]))));
+            Ok(Some((
+                commands,
+                bound,
+                std::sync::Arc::new(intent),
+                order,
+                prioritized,
+            )))
         })?)
         .await;
         let intent = match intent {
@@ -277,7 +296,7 @@ impl NativeHost {
             }
             result => result?,
         };
-        let Some((commands, bound, intent)) = intent else {
+        let Some((commands, bound, intent, order, prioritized)) = intent else {
             return Ok(Verified::Recorded);
         };
         let run = intent.run.clone();
@@ -289,7 +308,8 @@ impl NativeHost {
         let mut keys = Vec::new();
         let mut observed_failure = false;
         let mut all_exits_observed = true;
-        for (index, argv) in commands.iter().cloned().enumerate() {
+        for (position, index) in order.iter().copied().enumerate() {
+            let argv = commands[index].clone();
             let before = final_snapshot.clone();
             // A separate, complete whole-checkout observation is needed for any
             // cross-task inference; the review binding may cover only task files.
@@ -323,6 +343,40 @@ impl NativeHost {
             if let (Some(reason), false) = (
                 environment.filter(|reason| *reason != "verification_snapshot_unavailable"),
                 rechecking || stale.is_some() || observed_failure,
+            ) {
+                let (t, o, a, first) = (
+                    task.to_owned(),
+                    owner.clone(),
+                    json!(argv),
+                    receipt["tool_call_ref"].clone(),
+                );
+                let checking = intent.clone();
+                recv(self.executor.write(move |db| {
+                    checking.check(db, &t, &o)?;
+                    completion::record_verification_rerun_tx(db, &t, &a, reason, &first)
+                })?)
+                .await?;
+                key = format!("{run}:{index}:rerun");
+                (receipt, environment, stale) = self
+                    .verification_run(
+                        task, owner, &intent, index, &key, &argv, &bound, &digest, mode,
+                    )
+                    .await?;
+                receipts.push(receipt["tool_call_ref"].clone());
+            }
+            // An infrastructure-like failure (a wall-clock limit, a kill, every failing
+            // test on a timing deadline) of a run with no other failure yet is rerun
+            // once, only this command. The rerun is admitted through the same
+            // resource gate as every verification command, so it starts only when
+            // the host is not under memory pressure. Only a repeat failure counts.
+            if let (Some(reason), None, None, false, 1) = (
+                cortex_core::lifecycle::verification_repair::infrastructure_failure(
+                    &receipt["observation"],
+                ),
+                environment,
+                stale.as_ref(),
+                observed_failure,
+                receipts.len(),
             ) {
                 let (t, o, a, first) = (
                     task.to_owned(),
@@ -477,6 +531,7 @@ impl NativeHost {
                     let (t, o) = (task.to_owned(), owner.clone());
                     let checking = intent.clone();
                     let blocker = json!({"argv":argv,"reason":reason,"receipts":receipts});
+                    let keys = canonical_keys(&keys);
                     recv(self.executor.write(move |db| {
                         checking.check(db, &t, &o)?;
                         completion::record_verification_failure_before_environment_tx(
@@ -499,7 +554,10 @@ impl NativeHost {
                     return Ok(Verified::Recorded);
                 }
                 let (t, o, a) = (task.to_owned(), owner.clone(), json!(argv));
-                let remaining_commands = commands[index + 1..].to_vec();
+                let remaining_commands: Vec<Vec<String>> = order[position + 1..]
+                    .iter()
+                    .map(|i| commands[*i].clone())
+                    .collect();
                 let checking = intent.clone();
                 let wait = recv(self.executor.write(move |db| {
                     checking.check(db, &t, &o)?;
@@ -525,14 +583,15 @@ impl NativeHost {
             let t = task.to_owned();
             let o = owner.clone();
             let observation = &receipt["observation"];
-            observed_failure |= observation["complete"] == true
+            let failed_here = observation["complete"] == true
                 && observation["output_truncated"] == false
                 && observation["failure"].is_null()
                 && observation["signal"].is_null()
                 && observation["exit_code"]
                     .as_i64()
                     .is_some_and(|code| (1..126).contains(&code));
-            keys.push(key.clone());
+            observed_failure |= failed_here;
+            keys.push((index, key.clone()));
             let witness = matching_peer_witness(before_peer, after_peer, &receipt);
             let checking = intent.clone();
             recv(self.executor.write(move |db| {
@@ -568,7 +627,13 @@ impl NativeHost {
                 Ok(())
             })?)
             .await?;
+            // A previously failed command that fails again after its repair ends the run:
+            // the rest stays owed and the failure routes again with exact evidence.
+            if failed_here && position < prioritized {
+                break;
+            }
         }
+        let keys = canonical_keys(&keys);
         let t = task.to_owned();
         let o = owner.clone();
         let checkout_id = checkout.worktree.as_ref().map(|w| w.id.clone());
@@ -756,6 +821,13 @@ impl NativeHost {
         })?).await?;
         Ok((raw, environment, stale))
     }
+}
+
+/// The retained check keys of a run in plan order, whatever order the commands ran in.
+fn canonical_keys(keys: &[(usize, String)]) -> Vec<String> {
+    let mut keys = keys.to_vec();
+    keys.sort_by_key(|(index, _)| *index);
+    keys.into_iter().map(|(_, key)| key).collect()
 }
 
 /// A witness is deliberately optional: detached HEAD, inaccessible Git, incomplete

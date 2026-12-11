@@ -38,6 +38,13 @@ impl Project {
              flaky) if [ -e state/ran ]; then exit 0; fi; : > state/ran; exit 127;;\n\
              missing) if [ -e state/ok ]; then exit 0; fi; echo 'cargo: not found' >&2; exit 127;;\n\
              fail) echo 'assertion failed: left == right'; exit 1;;\n\
+             elapsed) if [ -e state/elapsed ]; then exit 0; fi; : > state/elapsed;\n\
+               echo 'test tests::timing ... FAILED';\n\
+               echo \"thread 'tests::timing' panicked at src/timing.rs:3:5:\";\n\
+               echo 'independent assignment blocked: Elapsed(())'; exit 101;;\n\
+             owned) echo 'test tests::a ... FAILED';\n\
+               echo \"thread 'tests::a' panicked at src/a.rs:3:5:\";\n\
+               echo 'assertion failed: left == right'; exit 101;;\n\
              *) exit 0;;\n\
              esac\n",
         )
@@ -448,4 +455,222 @@ async fn reconcile(h: &NativeHost, o: &OwnerEpoch) {
         Ok(_) => {}
         Err(e) => assert_eq!(e.code(), "not_found"),
     }
+}
+
+/// cortex t_5181 609926: a test that failed only on its timing deadline (`Elapsed`)
+/// under host load replanned the whole task. The runtime reruns only that command
+/// once; the rerun's pass completes the verification without a replan.
+#[tokio::test]
+async fn a_timing_deadline_failure_is_rerun_once_and_passes_without_a_replan() {
+    let p = Project::new("elapsed");
+    let (h, o, s) = verifying(&p, "elapsed").await;
+    reconcile(&h, &o).await;
+    if sandbox_ran(&s) {
+        assert_eq!(count(&s, "VERIFICATION_RERUN"), 1);
+        let rerun = latest(&s, "VERIFICATION_RERUN");
+        assert_eq!(rerun["reason"], "test_deadline");
+        assert_eq!(rerun["argv"], json!(["/bin/sh", "check.sh", "elapsed"]));
+        assert_eq!(count(&s, "VERIFICATION_PASSED"), 1);
+        assert_eq!(count(&s, "VERIFICATION_FAILED"), 0);
+        assert_eq!(count(&s, "PLAN_ACCEPTED"), 0);
+        assert_eq!(count(&s, "VERIFICATION_REPAIR_ASSIGNED"), 0);
+        assert_ne!(state(&s), "PLANNING");
+    }
+    close(h).await;
+}
+
+/// A second branch `docs` beside the fixture's `work` (scope `src`), both completed
+/// in the accepted plan.
+fn two_branches(s: &Store, verification: Value) {
+    s.write(|db| {
+        db.execute("INSERT INTO runtime_nodes VALUES ('t',1,'docs','worker-technical-writer','Docs','[]','[\"docs\"]','execution','completed','b',?)",
+            [json!({"report_ref":"r2","report_digest":"e".repeat(64),"checks":[]}).to_string()])?;
+        db.execute("UPDATE runtime_tasks SET plan_json=? WHERE task_id='t'",
+            [json!({"tasks":[{"id":"work"},{"id":"docs"}],"verification":verification}).to_string()])?;
+        Ok(())
+    })
+    .unwrap();
+}
+fn nodes(s: &Store) -> Vec<(String, String)> {
+    s.read(|db| {
+        Ok(db
+            .prepare(
+                "SELECT node_id,objective FROM runtime_nodes WHERE task_id='t' ORDER BY rowid",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?)
+    })
+    .unwrap()
+}
+
+/// An assertion failure in a file of branch `work` goes back to `work` only, as a
+/// targeted repair of the same revision with the command and the failure excerpt in
+/// its objective, not as a new plan.
+#[tokio::test]
+async fn an_assertion_failure_in_an_owned_file_is_repaired_by_that_branch_only() {
+    let p = Project::new("owned");
+    let (h, o, s) = verifying(&p, "owned").await;
+    two_branches(&s, json!([["/bin/sh", "check.sh", "owned"]]));
+    let _ = h.advance("t".into(), o.clone()).await;
+    if sandbox_ran(&s) {
+        assert_eq!(count(&s, "VERIFICATION_FAILED"), 1);
+        assert_eq!(count(&s, "VERIFICATION_RERUN"), 0);
+        assert_eq!(count(&s, "VERIFICATION_REPAIR_ASSIGNED"), 1);
+        let repair = latest(&s, "VERIFICATION_REPAIR_ASSIGNED");
+        assert_eq!(repair["fixes"], json!(["_fix_0_work"]), "{repair}");
+        assert_eq!(repair["attempt"], 1);
+        assert_eq!(
+            repair["rerun_first"],
+            json!([["/bin/sh", "check.sh", "owned"]])
+        );
+        assert_eq!(repair["routes"][0]["files"], json!(["src/a.rs"]));
+        let fixes: Vec<_> = nodes(&s)
+            .into_iter()
+            .filter(|(id, _)| id.starts_with("_fix_"))
+            .collect();
+        assert_eq!(fixes.len(), 1, "{fixes:?}");
+        assert_eq!(fixes[0].0, "_fix_0_work");
+        assert!(
+            fixes[0].1.contains("/bin/sh check.sh owned"),
+            "{}",
+            fixes[0].1
+        );
+        assert!(
+            fixes[0].1.contains("assertion failed: left == right"),
+            "{}",
+            fixes[0].1
+        );
+        assert!(fixes[0].1.contains("src/a.rs"), "{}", fixes[0].1);
+        assert_eq!(count(&s, "PLAN_ACCEPTED"), 0);
+        assert_eq!(count(&s, "AUTOMATIC_CONTINUATION"), 0);
+        assert_ne!(state(&s), "PLANNING");
+    }
+    close(h).await;
+}
+
+/// After a targeted repair the failed command runs first and a repeated failure ends
+/// the run: the other command stays owed, and the failure is routed again.
+#[tokio::test]
+async fn after_a_repair_the_failed_command_runs_first_and_a_repeat_stops_the_run() {
+    let p = Project::new("first");
+    let (h, o, s) = verifying(&p, "owned").await;
+    let pass = json!(["/bin/sh", "check.sh", "pass"]);
+    let owned = json!(["/bin/sh", "check.sh", "owned"]);
+    two_branches(&s, json!([pass, owned]));
+    s.write(|db| {
+        cortex_core::lifecycle::event_tx(
+            db,
+            "t",
+            "VERIFICATION_REPAIR_ASSIGNED",
+            json!({"revision":1,"verification_event":0,"attempt":1,"fixes":["_fix_0_work"],
+                "commands":[owned],"rerun_first":[owned]}),
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let _ = h.advance("t".into(), o.clone()).await;
+    if sandbox_ran(&s) {
+        let first: Value = s
+            .read(|db| {
+                let raw: String = db.query_row(
+                    "SELECT payload_json FROM runtime_events WHERE task_id='t' AND type='NATIVE_COMMAND_STARTED' AND json_extract(payload_json,'$.verificationIndex') IS NOT NULL ORDER BY id LIMIT 1",
+                    [], |r| r.get(0))?;
+                Ok(serde_json::from_str(&raw)?)
+            })
+            .unwrap();
+        assert_eq!(first["argv"], owned, "{first}");
+        let failed = latest(&s, "VERIFICATION_FAILED");
+        assert_eq!(failed["checks"].as_array().unwrap().len(), 1, "{failed}");
+        assert_eq!(failed["checks"][0]["argv"], owned);
+        assert_eq!(failed["unresolved_commands"], json!([owned, pass]));
+        let repair = latest(&s, "VERIFICATION_REPAIR_ASSIGNED");
+        assert_eq!(repair["attempt"], 2, "{repair}");
+        assert_eq!(count(&s, "VERIFICATION_REPAIR_ASSIGNED"), 2);
+    }
+    close(h).await;
+}
+
+/// The failed command runs first, but a pass needs the full set; its checks are
+/// recorded in plan order.
+#[tokio::test]
+async fn after_a_repair_the_full_set_must_pass_in_plan_order() {
+    let p = Project::new("fullset");
+    let (h, o, s) = verifying(&p, "pass").await;
+    let a = json!(["/bin/sh", "check.sh", "pass"]);
+    let b = json!(["/bin/sh", "check.sh", "other"]);
+    two_branches(&s, json!([a, b]));
+    s.write(|db| {
+        cortex_core::lifecycle::event_tx(
+            db,
+            "t",
+            "VERIFICATION_REPAIR_ASSIGNED",
+            json!({"revision":1,"verification_event":0,"attempt":1,"fixes":["_fix_0_work"],
+                "commands":[b],"rerun_first":[b]}),
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    reconcile(&h, &o).await;
+    if sandbox_ran(&s) {
+        let first: Value = s
+            .read(|db| {
+                let raw: String = db.query_row(
+                    "SELECT payload_json FROM runtime_events WHERE task_id='t' AND type='NATIVE_COMMAND_STARTED' AND json_extract(payload_json,'$.verificationIndex') IS NOT NULL ORDER BY id LIMIT 1",
+                    [], |r| r.get(0))?;
+                Ok(serde_json::from_str(&raw)?)
+            })
+            .unwrap();
+        assert_eq!(first["argv"], b, "{first}");
+        let passed = latest(&s, "VERIFICATION_PASSED");
+        assert_eq!(passed["checks"][0]["argv"], a, "{passed}");
+        assert_eq!(passed["checks"][1]["argv"], b, "{passed}");
+        assert_eq!(count(&s, "VERIFICATION_FAILED"), 0);
+    }
+    close(h).await;
+}
+
+/// A command that already had its targeted repairs goes to the coordinator with the
+/// failure history: no further fix node.
+#[tokio::test]
+async fn a_repeat_failure_past_the_repair_limit_goes_to_the_coordinator() {
+    let p = Project::new("limit");
+    let (h, o, s) = verifying(&p, "owned").await;
+    let owned = json!(["/bin/sh", "check.sh", "owned"]);
+    two_branches(&s, json!([owned]));
+    s.write(|db| {
+        for attempt in 1..=2 {
+            cortex_core::lifecycle::event_tx(
+                db,
+                "t",
+                "VERIFICATION_REPAIR_ASSIGNED",
+                json!({"revision":0,"verification_event":attempt,"attempt":attempt,
+                    "fixes":["_fix_0_work"],"commands":[owned],"rerun_first":[owned]}),
+            )?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let _ = h.advance("t".into(), o.clone()).await;
+    if sandbox_ran(&s) {
+        assert_eq!(count(&s, "VERIFICATION_FAILED"), 1);
+        assert_eq!(count(&s, "VERIFICATION_REPAIR_ASSIGNED"), 2);
+        let limit = latest(&s, "VERIFICATION_REPAIR_LIMIT_REACHED");
+        assert_eq!(limit["commands"], json!([owned]), "{limit}");
+        assert_eq!(limit["repairs"].as_array().unwrap().len(), 2);
+        assert!(nodes(&s).iter().all(|(id, _)| !id.starts_with("_fix_")));
+        assert_eq!(state(&s), "PLANNING");
+        let context = s
+            .read(|db| cortex_core::recovery_context::snapshot(db, "t"))
+            .unwrap();
+        let history = &context["verification_failure"]["targeted_repairs"];
+        assert!(
+            history
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|h| h["type"] == "VERIFICATION_REPAIR_LIMIT_REACHED"),
+            "{history}"
+        );
+    }
+    close(h).await;
 }

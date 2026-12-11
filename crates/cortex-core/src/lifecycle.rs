@@ -33,6 +33,7 @@ pub mod reconciliation;
 pub mod release_qualification;
 pub mod repair_checks;
 pub mod review;
+pub mod verification_repair;
 pub mod runtime;
 pub mod scope_reduction;
 pub mod shared_conflict;
@@ -76,7 +77,8 @@ pub fn allowed(source: TaskState, target: TaskState) -> bool {
         PlanReady => target == Executing,
         Executing => matches!(target, Reviewing | Verifying | WaitingUser),
         Reviewing => matches!(target, Executing | Verifying | WaitingUser),
-        Verifying => matches!(target, Reconciling | Planning | Reviewing),
+        // Executing: a targeted repair of a failed verification (`verification_repair`).
+        Verifying => matches!(target, Reconciling | Planning | Reviewing | Executing),
         Reconciling => matches!(target, Completed | WaitingUser | Reviewing | Verifying),
         WaitingUser => matches!(target, Planning | Reconciling | Executing | Reviewing),
         Recovering => matches!(

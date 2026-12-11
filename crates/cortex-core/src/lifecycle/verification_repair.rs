@@ -1,0 +1,696 @@
+//! Routing of a failed runtime verification by what failed.
+//!
+//! The runtime's own verification runs every command of the plan on the reviewed
+//! bytes. A failed command is one of two kinds, judged from its retained receipt:
+//!
+//! - **Infrastructure-like** ([`infrastructure_failure`]): the command or a stage of it
+//!   hit a wall-clock limit (exit 124 or 137, a `test-fast` stage that exited 124 or
+//!   137, the verifier's own deadline) or every failing test failed on a timing
+//!   deadline (`Elapsed(())`, `deadline has elapsed`, `exceeded 60s`). The service
+//!   reruns only that command once, admitted through the same resource gate as every
+//!   verification command (it waits while the host is under memory pressure), and only
+//!   a repeat failure counts.
+//! - **Product**: anything else with complete output (a failed assertion, a compile
+//!   error, a lint), and an infrastructure-like failure that failed again on its rerun.
+//!
+//! A product failure whose failing files every belong to current plan branches goes
+//! back to those branches as a targeted repair of the same revision ([`route_tx`]):
+//! one `_fix_<cycle>_<node>` execution node per owning branch, with the failed command
+//! and its bounded failure excerpt in the objective, the same node shape and routing a
+//! review repair uses. The repair is reviewed (a re-review scoped to the repair delta)
+//! and verification runs again, the previously failed commands first
+//! ([`rerun_first`]); the full set must still pass on the final bytes. A command that
+//! already received [`MAX_TARGETED_REPAIRS`] targeted repairs in the task, a failure
+//! with no failing file, or a file no branch owns goes to the coordinator with the
+//! failure history instead (`VERIFICATION_REPAIR_LIMIT_REACHED`,
+//! `VERIFICATION_REPAIR_UNROUTED`).
+use super::{diagnosis, domain, event_tx, loop_guard};
+use crate::{CoreResult, TaskState};
+use rusqlite::{Connection, OptionalExtension, Transaction};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Recorded when failed verification commands go back to the branches that own them.
+pub const ASSIGNED: &str = "VERIFICATION_REPAIR_ASSIGNED";
+/// Recorded when a failed command already had its targeted repairs.
+pub const LIMIT_REACHED: &str = "VERIFICATION_REPAIR_LIMIT_REACHED";
+/// Recorded when a product failure has no branch that owns it.
+pub const UNROUTED: &str = "VERIFICATION_REPAIR_UNROUTED";
+/// Targeted repairs one failing command receives in a task before the coordinator
+/// replans with the failure history.
+pub const MAX_TARGETED_REPAIRS: usize = 2;
+const OUTPUT_TAIL: usize = 256 * 1024;
+const MAX_FILES: usize = 16;
+const EXCERPT_CHARS: usize = 3000;
+const SOURCE_EXTENSIONS: &[&str] = &[
+    "rs", "ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts", "py", "go", "sh", "slint", "kt",
+    "java", "swift", "c", "h", "cc", "cpp", "hpp", "vue", "svelte", "css", "html",
+];
+
+/// Markers of a test that failed on a timing deadline rather than on its assertion,
+/// matched on the normalized panic message (`loop_guard::normalize`: lower case,
+/// digit runs as `#`).
+const DEADLINE_MARKERS: &[&str] = &[
+    "elapsed(())",
+    "deadline has elapsed",
+    "exceeded #s",
+    "exceeded #ms",
+    "timed out after",
+];
+
+/// The retained output text of a verification command's observation.
+fn output(observation: &Value) -> String {
+    let field = |k: &str| observation[k].as_str().unwrap_or("");
+    let text = format!(
+        "{}\n{}\n{}",
+        field("stdout"),
+        field("stderr"),
+        field("test_fast_failures")
+    );
+    let mut start = text.len().saturating_sub(OUTPUT_TAIL);
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    text[start..].to_owned()
+}
+
+fn infrastructure_scenario(scenario: &str) -> bool {
+    if let Some(stage) = scenario.strip_prefix("stage ") {
+        return stage.ends_with(" exit 124") || stage.ends_with(" exit 137");
+    }
+    if scenario.starts_with("restart-failure: deadline") {
+        return true;
+    }
+    match scenario.split_once(" :: ") {
+        Some((_, marker)) => DEADLINE_MARKERS.iter().any(|m| marker.contains(m)),
+        None => false,
+    }
+}
+
+/// Why a failed verification command's outcome looks like the host rather than the
+/// reviewed work: `command_timeout` (the verifier's own deadline), `time_limit` (exit
+/// 124), `killed` (exit 137), `stage_time_limit` (a `test-fast` stage that hit its
+/// limit) or `test_deadline` (every failing test failed on a timing deadline). `None`
+/// for a pass, an environmental outcome handled by `completion::verifier_environment`,
+/// truncated output, or anything that names a real failure (an assertion, a compile
+/// error, a lint, a test without a deadline marker).
+pub fn infrastructure_failure(observation: &Value) -> Option<&'static str> {
+    if observation["failure"] == "command_timeout" {
+        return Some("command_timeout");
+    }
+    if observation["complete"] != true
+        || !observation["failure"].is_null()
+        || observation["output_truncated"] == true
+    {
+        return None;
+    }
+    let code = observation["exit_code"].as_i64()?;
+    if code == 0 {
+        return None;
+    }
+    let scenarios = diagnosis::scenarios(&output(observation));
+    if !scenarios.is_empty() {
+        if !scenarios.iter().all(|s| infrastructure_scenario(s)) {
+            return None;
+        }
+        return Some(if scenarios.iter().all(|s| s.starts_with("stage ")) {
+            "stage_time_limit"
+        } else {
+            "test_deadline"
+        });
+    }
+    match code {
+        124 => Some("time_limit"),
+        137 => Some("killed"),
+        _ => None,
+    }
+}
+
+/// Project-relative source files named where a failure is reported: a panic location,
+/// a compiler or linter `-->` location, a test runner's failed file. Absolute paths
+/// inside one of `roots` become relative; anything else outside the project, a
+/// dependency or a build output is left out. Sorted and bounded.
+pub fn failing_files(output: &str, roots: &[String]) -> Vec<String> {
+    let mut files = BTreeSet::new();
+    for line in output.lines() {
+        let lower = line.to_lowercase();
+        let reported = lower.contains("panicked at ")
+            || lower.contains("--> ")
+            || lower.trim_start().starts_with("fail ")
+            || line.contains('❯')
+            || lower.contains("error");
+        if !reported {
+            continue;
+        }
+        for token in line.split(|c: char| c.is_whitespace() || "()[]{}<>\"'`,;❯".contains(c)) {
+            if let Some(path) = source_path(token, roots) {
+                files.insert(path);
+            }
+        }
+    }
+    files.into_iter().take(MAX_FILES).collect()
+}
+
+fn source_path(token: &str, roots: &[String]) -> Option<String> {
+    // Drop a trailing `:line:column:` location.
+    let mut path = token.trim_end_matches(':');
+    while let Some((head, tail)) = path.rsplit_once(':') {
+        if !tail.is_empty() && tail.chars().all(|c| c.is_ascii_digit()) {
+            path = head;
+        } else {
+            break;
+        }
+    }
+    let ext = path.rsplit_once('.').map(|(_, e)| e)?;
+    if !SOURCE_EXTENSIONS.contains(&ext) {
+        return None;
+    }
+    let mut relative = path;
+    if relative.starts_with('/') {
+        relative = roots.iter().find_map(|root| {
+            relative
+                .strip_prefix(root.trim_end_matches('/'))
+                .and_then(|rest| rest.strip_prefix('/'))
+        })?;
+    }
+    let relative = relative.trim_start_matches("./");
+    let excluded = relative.is_empty()
+        || relative.starts_with('/')
+        || relative.contains("://")
+        || relative.contains(['$', '~', '\\', '*'])
+        || relative
+            .split('/')
+            .any(|part| matches!(part, "" | "." | ".." | "node_modules" | "target" | ".cargo"));
+    (!excluded).then(|| relative.to_owned())
+}
+
+fn observation(db: &Connection, task: &str, receipt: &str) -> CoreResult<Value> {
+    let raw: Option<String> = db
+        .query_row(
+            "SELECT json_extract(result_json,'$.observation') FROM runtime_requests
+             WHERE task_id=? AND actor='native-verifier-output' AND operation='native_command_output'
+               AND json_extract(result_json,'$.tool_call_ref')=? LIMIT 1",
+            (task, receipt),
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    Ok(raw
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or(Value::Null))
+}
+
+/// Whether the runtime already reran `argv` in the verification run that recorded
+/// `event` (a `VERIFICATION_RERUN` after the previous verification outcome).
+fn rerun_in_run(
+    db: &Connection,
+    task: &str,
+    revision: i64,
+    argv: &Value,
+    event: i64,
+) -> CoreResult<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=?1 AND type='VERIFICATION_RERUN'
+           AND json_extract(payload_json,'$.revision')=?2 AND json_extract(payload_json,'$.argv')=json(?3)
+           AND id<?4 AND id>coalesce((SELECT max(id) FROM runtime_events WHERE task_id=?1
+               AND type IN ('VERIFICATION_PASSED','VERIFICATION_FAILED') AND id<?4),0))",
+        (task, revision, argv.to_string(), event),
+        |r| r.get(0),
+    )?)
+}
+
+fn roots(db: &Connection, task: &str, check: &Value) -> CoreResult<Vec<String>> {
+    let mut roots: Vec<String> = Vec::new();
+    if let Some(cwd) = check["cwd"].as_str() {
+        roots.push(cwd.to_owned());
+    }
+    let stored: Vec<String> = db
+        .prepare(
+            "SELECT project_root FROM tasks WHERE id=?1 AND project_root IS NOT NULL
+             UNION SELECT workspace_root FROM task_workspaces WHERE task_id=?1 AND workspace_root IS NOT NULL",
+        )?
+        .query_map([task], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    roots.extend(stored);
+    // The longest root first, so a nested checkout wins over its parent.
+    roots.sort_by_key(|root| std::cmp::Reverse(root.len()));
+    roots.dedup();
+    Ok(roots)
+}
+
+/// Earlier targeted repairs of the task (since it was last reopened), oldest first.
+fn prior_repairs(db: &Connection, task: &str) -> CoreResult<Vec<(i64, Value)>> {
+    let rows = db
+        .prepare(
+            "SELECT id,payload_json FROM runtime_events WHERE task_id=?1 AND type=?2
+               AND id>coalesce((SELECT max(id) FROM runtime_events WHERE task_id=?1 AND type='TASK_REOPENED'),0)
+             ORDER BY id",
+        )?
+        .query_map((task, ASSIGNED), |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(id, raw)| serde_json::from_str(&raw).ok().map(|v| (id, v)))
+        .collect())
+}
+
+fn excerpt(verification: &Value, argv: &Value, observation: &Value) -> String {
+    let recorded = verification["diagnostics"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|d| d["argv"] == *argv)
+        .and_then(|d| d["excerpt"].as_str())
+        .map(str::to_owned);
+    let text = recorded.unwrap_or_else(|| diagnosis::scenarios(&output(observation)).join("\n"));
+    text.chars().take(EXCERPT_CHARS).collect()
+}
+
+fn unrouted_tx(
+    db: &Transaction<'_>,
+    task: &str,
+    revision: i64,
+    event: i64,
+    reason: &str,
+    detail: Value,
+) -> CoreResult<bool> {
+    event_tx(
+        db,
+        task,
+        UNROUTED,
+        json!({"revision":revision,"verification_event":event,"reason":reason,"detail":detail}),
+    )?;
+    Ok(false)
+}
+
+/// Route the failed verification `event` (payload `verification`) of `revision` as a
+/// targeted repair when every failure is a product failure in files current branches
+/// own and no failing command is past [`MAX_TARGETED_REPAIRS`]. Creates one fix node
+/// per owning branch, records [`ASSIGNED`] and moves the task to EXECUTING. Returns
+/// false, having changed no state, when the coordinator route applies.
+pub fn route_tx(
+    db: &Transaction<'_>,
+    task: &str,
+    revision: i64,
+    event: i64,
+    verification: &Value,
+) -> CoreResult<bool> {
+    if domain::task_tx(db, task)? != (TaskState::Verifying, revision) {
+        return Ok(false);
+    }
+    let failed: Vec<&Value> = verification["checks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|c| !(c["complete"] == true && c["exit_code"] == 0))
+        .collect();
+    if failed.is_empty() {
+        return Ok(false);
+    }
+    // Product failures to repair, and infrastructure-like failures this run did not
+    // rerun (an earlier failure already failed the run): those are rerun first next time.
+    let mut product: Vec<(&Value, Value)> = Vec::new();
+    let mut pending_infrastructure: Vec<Value> = Vec::new();
+    for check in &failed {
+        let observed = check["complete"] == true
+            && check["failure"].is_null()
+            && check["output_truncated"] != true
+            && check["truncated"] != true
+            && check["exit_code"]
+                .as_i64()
+                .is_some_and(|code| (1..126).contains(&code) || code == 137);
+        if !observed {
+            return unrouted_tx(
+                db,
+                task,
+                revision,
+                event,
+                "incomplete_check",
+                json!({"argv":check["argv"],"exit_code":check["exit_code"],"failure":check["failure"]}),
+            );
+        }
+        let seen = observation(db, task, check["receipt_ref"].as_str().unwrap_or(""))?;
+        if infrastructure_failure(&seen).is_some()
+            && !rerun_in_run(db, task, revision, &check["argv"], event)?
+        {
+            pending_infrastructure.push(check["argv"].clone());
+            continue;
+        }
+        product.push((check, seen));
+    }
+    if product.is_empty() {
+        return unrouted_tx(
+            db,
+            task,
+            revision,
+            event,
+            "infrastructure_only",
+            json!({"commands":pending_infrastructure}),
+        );
+    }
+    let prior = prior_repairs(db, task)?;
+    let attempts = |argv: &Value| {
+        prior
+            .iter()
+            .filter(|(_, p)| {
+                p["commands"]
+                    .as_array()
+                    .is_some_and(|commands| commands.contains(argv))
+            })
+            .count()
+    };
+    let exhausted: Vec<Value> = product
+        .iter()
+        .map(|(check, _)| &check["argv"])
+        .filter(|argv| attempts(argv) >= MAX_TARGETED_REPAIRS)
+        .cloned()
+        .collect();
+    if !exhausted.is_empty() {
+        let history: Vec<Value> = prior
+            .iter()
+            .filter(|(_, p)| {
+                p["commands"]
+                    .as_array()
+                    .is_some_and(|commands| exhausted.iter().any(|argv| commands.contains(argv)))
+            })
+            .map(|(id, p)| {
+                json!({"event":id,"verification_event":p["verification_event"],"attempt":p["attempt"],
+                    "fixes":p["fixes"],"commands":p["commands"]})
+            })
+            .collect();
+        event_tx(
+            db,
+            task,
+            LIMIT_REACHED,
+            json!({"revision":revision,"verification_event":event,"commands":exhausted,
+                "limit":MAX_TARGETED_REPAIRS,"repairs":history}),
+        )?;
+        return Ok(false);
+    }
+    // Each owning branch with the failures (command, its files there, excerpt) it repairs.
+    let mut grouped: BTreeMap<String, Vec<(Value, Vec<String>, String)>> = BTreeMap::new();
+    let mut routes = Vec::new();
+    for (check, seen) in &product {
+        let files = failing_files(&output(seen), &roots(db, task, check)?);
+        if files.is_empty() {
+            return unrouted_tx(
+                db,
+                task,
+                revision,
+                event,
+                "no_failing_file",
+                json!({"argv":check["argv"]}),
+            );
+        }
+        let Some(owners) = super::review::verification_failure_owners(db, task, revision, &files)?
+        else {
+            return unrouted_tx(
+                db,
+                task,
+                revision,
+                event,
+                "unowned_files",
+                json!({"argv":check["argv"],"files":files}),
+            );
+        };
+        let text = excerpt(verification, &check["argv"], seen);
+        routes.push(
+            json!({"argv":check["argv"],"files":files,"nodes":owners.keys().collect::<Vec<_>>()}),
+        );
+        for (node, owned) in owners {
+            grouped
+                .entry(node)
+                .or_default()
+                .push((check["argv"].clone(), owned, text.clone()));
+        }
+    }
+    let cycle: i64 = db.query_row(
+        "SELECT review_cycle FROM runtime_tasks WHERE task_id=?",
+        [task],
+        |r| r.get(0),
+    )?;
+    let plan: Value = {
+        let raw: Option<String> = db.query_row(
+            "SELECT plan_json FROM runtime_tasks WHERE task_id=?",
+            [task],
+            |r| r.get(0),
+        )?;
+        serde_json::from_str(raw.as_deref().unwrap_or("{}"))?
+    };
+    let mut nodes = Vec::new();
+    for node in grouped.keys() {
+        let fix = format!("_fix_{cycle}_{node}");
+        let exists: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM runtime_nodes WHERE task_id=? AND revision=? AND node_id=?)",
+            (task, revision, &fix),
+            |r| r.get(0),
+        )?;
+        if exists {
+            return unrouted_tx(
+                db,
+                task,
+                revision,
+                event,
+                "repair_node_exists",
+                json!({"node":fix}),
+            );
+        }
+        let (role, scope, assignment): (String, String, Option<String>) = db.query_row(
+            "SELECT role,scope_json,assignment_ref FROM runtime_nodes
+             WHERE task_id=? AND revision=? AND node_id=? AND stage='execution'",
+            (task, revision, node),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        let scope =
+            crate::scheduler::policy::effective_scope_tx(db, task, assignment.as_deref(), &scope)?;
+        nodes.push((node.clone(), fix, role, scope));
+    }
+    let attempt = product
+        .iter()
+        .map(|(check, _)| attempts(&check["argv"]))
+        .max()
+        .unwrap_or(0)
+        + 1;
+    let mut fixes = Vec::new();
+    for (node, fix, role, scope) in nodes {
+        let items = &grouped[&node];
+        let mut objective = String::from(
+            "The runtime's final verification of this revision failed after the review approved it. Repair the failure within your assigned scope:\n",
+        );
+        let mut files = Vec::new();
+        for (argv, owned, text) in items {
+            let command = argv
+                .as_array()
+                .map(|parts| {
+                    parts
+                        .iter()
+                        .map(|p| p.as_str().unwrap_or_default())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .unwrap_or_default();
+            objective.push_str(&format!(
+                "- Command: {command}\n  Failing files in your scope: {}\n  Failure excerpt:\n{}\n",
+                owned.join(", "),
+                text.lines()
+                    .map(|line| format!("    {line}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            ));
+            files.extend(owned.iter().cloned());
+        }
+        objective.push_str(
+            "\nFind the cause from the excerpt, fix it, and run the failing test or check itself before reporting. Leave unrelated issues alone and report any required change outside your scope. In your report, list every changed project-relative path and your verification. The runtime reruns the failed commands first, then the full verification.\n",
+        );
+        db.execute(
+            "INSERT INTO runtime_nodes(task_id,revision,node_id,role,objective,dependencies_json,scope_json,stage,status)
+             VALUES (?,?,?,'worker-general',?,?,?,'execution','pending')",
+            (task, revision, &fix, objective, json!([node]).to_string(), json!(scope).to_string()),
+        )?;
+        let routing = super::review::repair_routing(
+            &plan,
+            &node,
+            &role,
+            &scope,
+            &files,
+            "runtime_verification_repair",
+        );
+        super::plan::record_node_routing_tx(db, task, &fix, &routing)?;
+        fixes.push(fix);
+    }
+    let commands: Vec<Value> = product.iter().map(|(c, _)| c["argv"].clone()).collect();
+    let mut rerun_first = commands.clone();
+    for argv in pending_infrastructure {
+        if !rerun_first.contains(&argv) {
+            rerun_first.push(argv);
+        }
+    }
+    // The re-review that follows covers the repair, not the same review problem coming
+    // back: the review cycle counter restarts like a review raising a new problem.
+    event_tx(
+        db,
+        task,
+        "REVIEW_CYCLE_RESET",
+        json!({"review":Value::Null,"revision":revision,"base":cycle,"reason":"verification_repair"}),
+    )?;
+    let key = loop_guard::key(
+        "verification_repair",
+        "",
+        &commands
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("|"),
+    );
+    event_tx(
+        db,
+        task,
+        ASSIGNED,
+        json!({"revision":revision,"verification_event":event,"attempt":attempt,
+            "limit":MAX_TARGETED_REPAIRS,"fixes":fixes,"commands":commands,
+            "rerun_first":rerun_first,"routes":routes,"key":key}),
+    )?;
+    domain::state_tx(db, task, TaskState::Executing, None)?;
+    Ok(true)
+}
+
+/// The commands the next verification of the current revision runs first: those of
+/// the targeted repair not yet followed by a verification outcome.
+pub fn rerun_first(db: &Connection, task: &str) -> CoreResult<Vec<Value>> {
+    let raw: Option<String> = db
+        .query_row(
+            "SELECT e.payload_json FROM runtime_events e JOIN runtime_tasks t ON t.task_id=e.task_id
+             WHERE e.task_id=?1 AND e.type=?2 AND json_extract(e.payload_json,'$.revision')=t.revision
+               AND NOT EXISTS(SELECT 1 FROM runtime_events v WHERE v.task_id=?1 AND v.id>e.id
+                   AND v.type IN ('VERIFICATION_PASSED','VERIFICATION_FAILED','PLAN_ACCEPTED','TASK_REOPENED'))
+             ORDER BY e.id DESC LIMIT 1",
+            (task, ASSIGNED),
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(raw
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|v| v["rerun_first"].as_array().cloned())
+        .unwrap_or_default())
+}
+
+/// The targeted repairs since the latest passing verification, with any limit or
+/// unrouted decision, for the coordinator's view of the failure history.
+pub fn history(db: &Connection, task: &str) -> CoreResult<Vec<Value>> {
+    let rows = db
+        .prepare(
+            "SELECT id,type,payload_json FROM runtime_events WHERE task_id=?1 AND type IN (?2,?3,?4)
+               AND id>coalesce((SELECT max(id) FROM runtime_events WHERE task_id=?1 AND type='VERIFICATION_PASSED'),0)
+             ORDER BY id DESC LIMIT 6",
+        )?
+        .query_map((task, ASSIGNED, LIMIT_REACHED, UNROUTED), |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows
+        .into_iter()
+        .rev()
+        .filter_map(|(id, kind, raw)| {
+            let v: Value = serde_json::from_str(&raw).ok()?;
+            Some(match kind.as_str() {
+                ASSIGNED => {
+                    json!({"event":id,"type":kind,"verification_event":v["verification_event"],
+                    "attempt":v["attempt"],"fixes":v["fixes"],"commands":v["commands"]})
+                }
+                LIMIT_REACHED => {
+                    json!({"event":id,"type":kind,"verification_event":v["verification_event"],
+                    "commands":v["commands"],"limit":v["limit"]})
+                }
+                _ => json!({"event":id,"type":kind,"verification_event":v["verification_event"],
+                    "reason":v["reason"]}),
+            })
+        })
+        .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn observed(code: i64, stdout: &str) -> Value {
+        json!({"complete":true,"exit_code":code,"failure":null,"output_truncated":false,"stdout":stdout,"stderr":""})
+    }
+
+    #[test]
+    fn a_timing_deadline_or_stage_limit_is_infrastructure_like() {
+        // cortex t_5181 609926: one flaky `Elapsed` test and a stage at its time limit.
+        let elapsed = "test-fast: step=1 stage=cargo exit=101\n\
+            test native_driver::verification::cargo_provenance_tests::host_verification ... FAILED\n\
+            thread 'native_driver::verification::cargo_provenance_tests::host_verification' (3938840) panicked at crates/workspace-service/src/native_driver/verification.rs:1148:19:\n\
+            independent assignment blocked by the verifier: Elapsed(())\n";
+        assert_eq!(
+            infrastructure_failure(&observed(1, elapsed)),
+            Some("test_deadline")
+        );
+        let stage = "test-fast: step=1 stage=ui exit=124\nStep 1: exit=124, 600.01s\n";
+        assert_eq!(
+            infrastructure_failure(&observed(1, stage)),
+            Some("stage_time_limit")
+        );
+        let exceeded = "thread 'main' (3136536) panicked at crates/workspace-service/tests/native_sessions.rs:16540:13:\n\
+            native session case exceeded 60s: inline_result_is_published_once()\n";
+        assert_eq!(
+            infrastructure_failure(&observed(101, exceeded)),
+            Some("test_deadline")
+        );
+        assert_eq!(
+            infrastructure_failure(&observed(124, "")),
+            Some("time_limit")
+        );
+        assert_eq!(infrastructure_failure(&observed(137, "")), Some("killed"));
+        assert_eq!(
+            infrastructure_failure(&json!({"complete":false,"failure":"command_timeout"})),
+            Some("command_timeout")
+        );
+    }
+
+    #[test]
+    fn an_assertion_compile_error_or_mixed_failure_is_a_product_failure() {
+        let assertion = "test pins::tests::consistent ... FAILED\n\
+            thread 'pins::tests::consistent' (1) panicked at crates/cortex-xtask/src/pins.rs:418:9:\n\
+            assertion `left == right` failed\n";
+        assert_eq!(infrastructure_failure(&observed(101, assertion)), None);
+        let mixed = format!(
+            "{assertion}thread 'other' (2) panicked at src/a.rs:1:1:\nindependent: Elapsed(())\n"
+        );
+        assert_eq!(infrastructure_failure(&observed(101, &mixed)), None);
+        let compile = "error[E0308]: mismatched types\n  --> src/lib.rs:3:5\n";
+        assert_eq!(infrastructure_failure(&observed(101, compile)), None);
+        assert_eq!(infrastructure_failure(&observed(1, "")), None);
+        let mut truncated = observed(124, "");
+        truncated["output_truncated"] = json!(true);
+        assert_eq!(infrastructure_failure(&truncated), None);
+        assert_eq!(infrastructure_failure(&observed(0, "")), None);
+    }
+
+    #[test]
+    fn failing_files_are_the_reported_project_locations() {
+        let out = "     Running tests/native_sessions.rs (target/debug/deps/native-abc)\n\
+            thread 'a' (9) panicked at crates/x/src/pins.rs:418:9:\n\
+            error[E0308]: mismatched types\n  --> /work/repo/crates/y/src/lib.rs:3:5\n\
+            thread 'b' panicked at /rustc/abc/library/core/src/panicking.rs:1:1:\n\
+            thread 'c' panicked at /home/u/.cargo/registry/src/dep/lib.rs:2:2:\n\
+             FAIL  tests/ui.test.ts > suite > case\n\
+             ❯ ./tests/ui.test.ts:12:3\n";
+        assert_eq!(
+            failing_files(out, &["/work/repo".into()]),
+            vec![
+                "crates/x/src/pins.rs",
+                "crates/y/src/lib.rs",
+                "tests/ui.test.ts"
+            ]
+        );
+        assert!(failing_files("assertion failed: left == right\n", &[]).is_empty());
+    }
+}

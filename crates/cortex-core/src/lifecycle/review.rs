@@ -1182,6 +1182,92 @@ fn file_owners<'a>(
     Some(owners)
 }
 
+/// The current branches that own the failing `files` of a runtime verification failure,
+/// each with the files it owns, by the same plan-time scopes and per-file owner rule a
+/// review repair uses. None when there is no current branch, a path is not a safe
+/// project path, or a file has no owner.
+pub(super) fn verification_failure_owners(
+    db: &rusqlite::Connection,
+    task: &str,
+    revision: i64,
+    files: &[String],
+) -> CoreResult<Option<BTreeMap<String, Vec<String>>>> {
+    let scopes = effective_repair_scopes(db, task, revision)?;
+    if scopes.is_empty() || files.is_empty() || files.iter().any(|p| !safe_finding_path(p)) {
+        return Ok(None);
+    }
+    let paths = files.iter().map(String::as_str).collect::<Vec<_>>();
+    Ok(file_owners(None, &scopes, &paths, false).map(|owners| {
+        owners
+            .into_iter()
+            .map(|(node, files)| (node.to_owned(), files))
+            .collect()
+    }))
+}
+
+/// The routing a runtime-created repair of `id` inherits: the original node's domain
+/// and route context, with a focused documentation or testing specialty when the
+/// repair names only such files. File classes distinguish focused
+/// documentation/testing repairs from the original work's domain without introducing
+/// another worker role; product code named on a testing or writing node goes to a
+/// developer. `source` names the runtime decision in `competency_decision_source`.
+pub(super) fn repair_routing(
+    plan: &Value,
+    id: &str,
+    role: &str,
+    scope: &[String],
+    files: &[String],
+    source: &str,
+) -> Value {
+    let docs = |p: &String| p.starts_with("docs/") || p == "docs" || p.ends_with(".md");
+    let tests = |p: &String| p.starts_with("tests/") || p == "tests";
+    let original = super::plan::node_routing(plan, id);
+    let support_work = matches!(original["work_kind"].as_str(), Some("testing" | "writing"))
+        || matches!(
+            original["competencies"].as_array().map(Vec::as_slice),
+            Some([module]) if module == "testing" || module == "documentation"
+        );
+    let some = !files.is_empty();
+    let specialty = if some && files.iter().all(docs) {
+        "worker-technical-writer"
+    } else if some && files.iter().all(|p| crate::strategy::test_file(p)) {
+        "worker-qa-engineer"
+    } else if some
+        && (read_only(role, "execution")
+            || ["worker-qa-engineer", "worker-technical-writer"].contains(&role)
+            || support_work)
+    {
+        crate::strategy::fix_role(files)
+    } else if !read_only(role, "execution") {
+        role
+    } else if scope.iter().all(docs) {
+        "worker-technical-writer"
+    } else if scope.iter().all(tests) {
+        "worker-qa-engineer"
+    } else {
+        "worker-backend-dev"
+    };
+    // Retain the original work's domain and route context on its fix.
+    let mut inherited = super::plan::routing_fields(&original);
+    if let Some((_, competencies)) = super::plan::legacy_profile(specialty)
+        .filter(|_| specialty != role || original.get("competencies").is_none())
+    {
+        inherited["competencies"] = json!(competencies);
+        if specialty != role || inherited.get("work_kind").is_none() {
+            inherited["work_kind"] = json!(crate::scheduler::role_kind(specialty));
+        }
+    } else if let Some(competencies) = original.get("competencies") {
+        inherited["competencies"] = competencies.clone();
+        if let Some(reason) = original.get("base_sufficiency_reason") {
+            inherited["base_sufficiency_reason"] = reason.clone();
+        }
+    }
+    if inherited.get("competencies").is_some() {
+        inherited["competency_decision_source"] = json!(source);
+    }
+    inherited
+}
+
 /// Keep the submitted source bound to its original revision while projecting
 /// the branches whose current scope could receive a repair.
 pub(super) fn finding_routes(
@@ -3258,8 +3344,6 @@ pub fn advance_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
             objectives.insert(node.clone(), objective);
         }
     }
-    let docs = |p: &String| p.starts_with("docs/") || p == "docs" || p.ends_with(".md");
-    let tests = |p: &String| p.starts_with("tests/") || p == "tests";
     // The files the findings for one fix name: its own findings, or every finding
     // when the fix is not targeted.
     let named = |id: &str| -> CoreResult<Vec<String>> {
@@ -3359,33 +3443,7 @@ pub fn advance_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
         // File classes distinguish focused documentation/testing repairs from
         // the original work's domain without introducing another worker role.
         let files = named(id)?;
-        let original = super::plan::node_routing(&plan, id);
-        let support_work = matches!(original["work_kind"].as_str(), Some("testing" | "writing"))
-            || matches!(
-                original["competencies"].as_array().map(Vec::as_slice),
-                Some([module]) if module == "testing" || module == "documentation"
-            );
-        let some = !files.is_empty();
-        let specialty = if some && files.iter().all(docs) {
-            "worker-technical-writer"
-        } else if some && files.iter().all(|p| crate::strategy::test_file(p)) {
-            "worker-qa-engineer"
-        } else if some
-            && (read_only(role, "execution")
-                || ["worker-qa-engineer", "worker-technical-writer"].contains(&role.as_str())
-                || support_work)
-        {
-            // Product code named on a testing or writing node goes to a developer.
-            crate::strategy::fix_role(&files)
-        } else if !read_only(role, "execution") {
-            role.as_str()
-        } else if scope.iter().all(docs) {
-            "worker-technical-writer"
-        } else if scope.iter().all(tests) {
-            "worker-qa-engineer"
-        } else {
-            "worker-backend-dev"
-        };
+        let inherited = repair_routing(&plan, id, role, scope, &files, "runtime_review_repair");
         let mut deps = vec![review.clone()];
         // A typed-output correction must receive the previous accepted body
         // from the exact current producer. This is a report dependency, not a
@@ -3469,24 +3527,6 @@ pub fn advance_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
         let fix = format!("_fix_{cycle}_{id}");
         db.execute("INSERT INTO runtime_nodes(task_id,revision,node_id,role,objective,dependencies_json,scope_json,stage,status)
             VALUES (?,?,?,'worker-general',?,?,?,'execution','pending')",(task,revision,&fix,objective,json!(deps).to_string(),json!(scope).to_string()))?;
-        // Retain the original work's domain and route context on its fix.
-        let mut inherited = super::plan::routing_fields(&original);
-        if let Some((_, competencies)) = super::plan::legacy_profile(specialty)
-            .filter(|_| specialty != role || original.get("competencies").is_none())
-        {
-            inherited["competencies"] = json!(competencies);
-            if specialty != role || inherited.get("work_kind").is_none() {
-                inherited["work_kind"] = json!(crate::scheduler::role_kind(specialty));
-            }
-        } else if let Some(competencies) = original.get("competencies") {
-            inherited["competencies"] = competencies.clone();
-            if let Some(reason) = original.get("base_sufficiency_reason") {
-                inherited["base_sufficiency_reason"] = reason.clone();
-            }
-        }
-        if inherited.get("competencies").is_some() {
-            inherited["competency_decision_source"] = json!("runtime_review_repair");
-        }
         super::plan::record_node_routing_tx(db, task, &fix, &inherited)?;
         fixes.push(fix);
     }

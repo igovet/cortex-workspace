@@ -490,6 +490,7 @@ fn verification_failure(db: &Connection, task: &str) -> CoreResult<Value> {
         .collect();
     let mut result = json!({"event":id,"revision":failed["revision"],"failed_commands":commands,"diagnostics":diagnostics,
         "diagnosis_required":crate::lifecycle::diagnosis::coordinator_view(db, task)?,
+        "targeted_repairs":crate::lifecycle::verification_repair::history(db, task)?,
         "note":"what the runtime's own verification found; the full verifier output is the runtime's record and not readable from a worker channel. Start from these lines instead of rerunning the whole suite."});
     if let Some(blocked) = failed.get("environment_blocker") {
         result["environment_blocker"] = json!({

@@ -1511,8 +1511,10 @@ with its stated `expected_exit_code`), `command_unrecorded`, `trivial_command`, 
 Verification is not run concurrently with review. The native driver starts the
 plan's verification commands only after an independent APPROVE on the exact plan
 revision, reviewer assignment and project digest, and after worker teardown is
-confirmed. A failed command on that approved digest follows the coordinator
-repair path and repair limit; it is never softened into a diagnostic pass. A
+confirmed. A failed command on that approved digest follows the targeted or
+coordinator repair path and its limits
+([failed verification routed by what failed](#failed-verification-routed-by-what-failed));
+it is never softened into a diagnostic pass. A
 REQUEST_CHANGES, replan, rebound review or digest drift means verification runs
 for the new approved binding.
 
@@ -1545,6 +1547,56 @@ If an earlier command in the same run has already produced a genuine failure,
 that receipt goes to repair together with the environmental diagnostic.
 Commands that have yet to run remain required. A failed verification carries
 its `failure_key` for the strategy ladder.
+
+#### Failed verification routed by what failed
+
+Before any replan the runtime classifies each failed verification command from its
+retained receipt (`crates/cortex-core/src/lifecycle/verification_repair.rs`):
+
+- **Infrastructure-like** (`infrastructure_failure`): exit 124 (`time_limit`) or 137
+  (`killed`), the verifier's own deadline (`command_timeout`), a `test-fast` stage that
+  exited 124 or 137 with no failing test named (`stage_time_limit`), or every failing
+  test failed on a timing deadline: `Elapsed(())`, `deadline has elapsed`,
+  `exceeded 60s` (`test_deadline`). A failing assertion next to a deadline is a product
+  failure. In a run with no other failure yet, the service reruns only that command
+  once (`VERIFICATION_RERUN` with that reason). The rerun goes through the same resource
+  gate as every verification command, so it waits while the host is under memory
+  pressure. A pass of the rerun counts and the run continues; only a repeat failure is
+  recorded.
+- **Product**: a failed assertion, a compile error, a lint, any other failure with
+  complete output, and an infrastructure-like failure that failed again on its rerun.
+
+A product failure goes back as a targeted repair of the same revision when every
+failing file it reports belongs to a current plan branch. The failing files are the
+project paths of panic locations, compiler and linter `-->` locations and failed test
+runner files in the retained output. They map to branches by the same plan-time scopes
+and per-file owner rule a review repair uses. The runtime creates one `_fix_<cycle>_<node>` execution
+node per owning branch. Its objective carries the failed command, the branch's failing
+files and the bounded failure excerpt. Its routing is inherited the way a review
+repair's is (`competency_decision_source: runtime_verification_repair`). The runtime
+records `VERIFICATION_REPAIR_ASSIGNED {revision, verification_event, attempt, fixes,
+commands, rerun_first, routes}` and moves the task VERIFYING to EXECUTING. Sibling
+branches are untouched and no plan is created. The repair is reviewed by a re-review
+scoped to the repair delta, and the review cycle counter restarts for it
+(`REVIEW_CYCLE_RESET` with reason `verification_repair`). Then verification runs again:
+the commands that failed run first, and a repeated failure among them ends that run
+with the remaining commands still owed. Every command must still pass on the final
+bytes before completion. Checks are recorded in plan order whatever order they ran in.
+
+The coordinator replans with the failure history instead when:
+
+- the failure is incomplete (`incomplete_check`);
+- the output names no failing file (`no_failing_file`);
+- a file belongs to no current branch (`unowned_files`);
+- the fix node already exists (`repair_node_exists`), recorded as
+  `VERIFICATION_REPAIR_UNROUTED`;
+- the same command already received two targeted repairs in the task
+  (`MAX_TARGETED_REPAIRS`), recorded as `VERIFICATION_REPAIR_LIMIT_REACHED` with the
+  earlier repairs.
+
+A failure that received a targeted repair does not count toward the replan limit. The
+coordinator capsule lists the repairs, limits and unrouted decisions since the last pass
+as `verification_failure.targeted_repairs`.
 
 #### Repeated failing scenario: diagnosis before the next fix
 

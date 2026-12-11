@@ -306,6 +306,11 @@ task was created or last reopened) or equals a project state an independent
 reviewer approved. A revision that already has a reviewer, or a project that
 cannot be observed, is always reviewed.
 
+A failed verification whose product failure lies in files a current branch owns
+returns that branch to work on the same revision: `VERIFYING → EXECUTING` with
+`VERIFICATION_REPAIR_ASSIGNED`. The repair is then reviewed and verified again
+(see [failed verification routed by what failed](../orchestration/index.md#failed-verification-routed-by-what-failed)).
+
 An informational answer before any plan or worker, and the answer composed from
 the reports of an [answer plan](../orchestration/index.md#answer-plans), is
 delivered and the task stays open: `PLANNING → WAITING_USER` with the blocker
@@ -936,7 +941,13 @@ command left an empty procedure is refused (`verification_required`). The same
 question is asked again only after the chosen answer was tried and its rechecks failed the same way; it
 names its attempt number. Exceeding the verifier's own deadline
 (`command_timeout`), output past the retained limit, a signal, an owner stop and a
-nonzero exit with complete output stay real failures. A plan's launcher prefix
+nonzero exit with complete output stay real failures, not environment waits. A
+wall-clock limit (exit 124 or 137, the verifier's deadline, a `test-fast` stage at
+its limit) or a test that failed only on a timing deadline is rerun once by itself
+first. Only a repeat failure is recorded. A recorded product failure in files a
+current branch owns goes back to that branch as a targeted repair rather than a
+replan (see
+[failed verification routed by what failed](../orchestration/index.md#failed-verification-routed-by-what-failed)). A plan's launcher prefix
 (`timeout 900 cargo ...`, `env -C dir node ...`) is checked at plan acceptance on
 the same search path for both the launcher and the program it runs, so a program
 the verifier would not find is reported then (`verification_executable_unavailable`).
