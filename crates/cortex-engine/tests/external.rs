@@ -18,6 +18,7 @@ struct Core {
     live: AtomicBool,
     requests: Mutex<HashMap<String, (String, Option<Value>)>>,
     dispatches: AtomicUsize,
+    respawns: AtomicUsize,
 }
 impl ExternalCore for Core {
     fn authorize<'a>(&'a self, _: &'a Credentials, _: &'a str) -> FutureResult<'a, Channel> {
@@ -60,6 +61,12 @@ impl ExternalCore for Core {
             Ok(Reservation::Dispatch)
         })
     }
+    fn respawned<'a>(&'a self, _: &'a Credentials, _: &'a str, _: &'static str, _: &'static str) -> FutureResult<'a, ()> {
+        Box::pin(async move {
+            self.respawns.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })
+    }
     fn complete<'a>(
         &'a self,
         _: &'a Credentials,
@@ -83,6 +90,7 @@ fn core() -> Arc<Core> {
         live: AtomicBool::new(true),
         requests: Mutex::new(HashMap::new()),
         dispatches: AtomicUsize::new(0),
+        respawns: AtomicUsize::new(0),
     })
 }
 async fn proxy(mode: &str, c: Arc<Core>) -> ExternalProxy {
@@ -580,4 +588,23 @@ async fn a_runtime_call_yields_to_a_worker_call_in_flight_and_never_delays_it() 
     .await
     .expect("a runtime call must not hold back the worker's calls");
     assert!(graph_reply.unwrap().unwrap().is_some() && code_reply.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn a_server_that_dies_mid_session_is_restarted_and_the_call_succeeds() {
+    let fixture = ExternalFixture::new();
+    let core = core();
+    let p = fixture.start(core.clone(), "codebase-memory-mcp", true).await;
+    discover(&p).await;
+    let mut call = request(31, "search_graph");
+    call["params"]["arguments"]["die_once"] = json!(true);
+    // The server exits while serving this call: the worker still gets a normal result.
+    let reply = p.handle(call).await.unwrap().unwrap();
+    assert_eq!(reply["id"], 31);
+    assert_eq!(reply["result"]["tool"], "search_graph", "{reply}");
+    assert_eq!(core.respawns.load(Ordering::SeqCst), 1);
+    // Later calls keep working on the new server, and a server that died between calls
+    // is restarted by the next one.
+    assert_eq!(p.handle(request(32, "search_graph")).await.unwrap().unwrap()["result"]["tool"], "search_graph");
+    p.shutdown().await.unwrap();
 }

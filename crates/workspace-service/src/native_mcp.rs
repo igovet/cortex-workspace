@@ -1122,6 +1122,10 @@ async fn prepare_code_index(
     launch: &ExternalLaunch,
     sandbox: Arc<Sandbox>,
 ) -> Result<String, &'static str> {
+    #[cfg(test)]
+    if tests::FAIL_INDEX.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err("code_index_unavailable");
+    }
     let call = ("index_repository",
         serde_json::json!({"repo_path":launch.cwd,"mode":"fast","persistence":false}));
     let results = code_session(launch, sandbox, vec![call], Duration::from_secs(10)).await?;
@@ -1303,6 +1307,40 @@ impl ExternalCore for CorePort {
                     cortex_core::external::complete_tx(db, &credential, &server, &id, &reply)
                 })
                 .map_err(|_| Error::Forbidden)?
+                .await
+                .map_err(|_| Error::Closed)?
+                .map_err(|_| Error::Forbidden)
+        })
+    }
+    fn respawned<'a>(
+        &'a self,
+        c: &'a Credentials,
+        server: &'a str,
+        reason: &'static str,
+        outcome: &'static str,
+    ) -> cortex_engine::FutureResult<'a, ()> {
+        Box::pin(async move {
+            self.credentials(c)?;
+            let credential = self.credential.clone();
+            let server = server.to_owned();
+            self.executor
+                .write(move |db| {
+                    let i = cortex_core::channels::authenticate(
+                        db,
+                        &credential.channel_id,
+                        credential.secret(),
+                        false,
+                    )?;
+                    cortex_core::lifecycle::event_tx(
+                        db,
+                        &i.task,
+                        "NATIVE_EXTERNAL_MCP_RESPAWN",
+                        serde_json::json!({"channel_id":credential.channel_id,
+                            "server":server,"reason":reason,"outcome":outcome}),
+                    )?;
+                    Ok(())
+                })
+                .map_err(|_| Error::Closed)?
                 .await
                 .map_err(|_| Error::Closed)?
                 .map_err(|_| Error::Forbidden)
@@ -1695,6 +1733,8 @@ mod tests {
         assert!(!private_runtime_parent(Path::new("/tmp"), uid));
         std::fs::remove_dir_all(&base).unwrap();
     }
+
+    pub(super) static FAIL_INDEX: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
     fn attachment(index: Option<Result<String, &'static str>>) -> Attachment {
         Attachment {
@@ -2604,11 +2644,53 @@ mod tests {
                     }}),
                 ))
                 .await?;
+            // The server dies mid-session: the next call restarts it and still succeeds.
+            proxy.terminate_server();
+            while !proxy.exited() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let after = proxy
+                .handle(ask(
+                    5,
+                    "tools/call",
+                    json!({"name":"search_graph","arguments":{
+                        "project":projects[0],"name_pattern":"^cortex_cold_review_fixture$"
+                    }}),
+                ))
+                .await?;
+            if after.as_ref().map(|r| &r["result"]["isError"]) == Some(&json!(true)) || after.is_none() {
+                return Err(Error::Protocol);
+            }
             Ok::<_, Error>((listed, query))
         })
         .await;
         drop(proxy);
         attachment.shutdown().await.unwrap();
+        // A failed index never withholds the tool: it is attached and offered all the same.
+        FAIL_INDEX.store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut unindexed = Vec::new();
+        let mut grants = registry.servers[0].grants();
+        grants.narrow(&channel).unwrap();
+        let outcome = registry
+            .attach_one(
+                &registry.servers[0],
+                grants,
+                &channel,
+                &root,
+                &[],
+                &root,
+                Path::new("/usr/bin/true"),
+                &credentials,
+                Arc::new(Port),
+                &mut unindexed,
+            )
+            .await;
+        FAIL_INDEX.store(false, std::sync::atomic::Ordering::SeqCst);
+        outcome.expect("a failed index must not withhold the server");
+        let unindexed = unindexed.pop().unwrap();
+        assert_eq!(unindexed.code_index().unwrap()["state"], "unavailable");
+        assert_eq!(unindexed.offered().unwrap()["server"], "codebase-memory-mcp");
+        unindexed.shutdown().await.unwrap();
         let (listed, query) = checked
             .expect("cold review exchange timed out")
             .expect("cold review MCP exchange failed");

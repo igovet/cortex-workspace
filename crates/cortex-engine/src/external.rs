@@ -126,9 +126,21 @@ pub trait ExternalCore: Send + Sync + 'static {
         id: Value,
         reply: Value,
     ) -> FutureResult<'a, ()>;
+    /// The supervised server was restarted (`reason`: `exited` or `hung`; `outcome`:
+    /// `recovered` or `failed`). Recording is best effort and never stops the restart.
+    fn respawned<'a>(
+        &'a self,
+        _credentials: &'a Credentials,
+        _server: &'a str,
+        _reason: &'static str,
+        _outcome: &'static str,
+    ) -> FutureResult<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
 }
 /// Trusted service-prepared command and explicit registry environment. No ambient
 /// environment is inherited; channel credentials must stay in this proxy.
+#[derive(Clone)]
 pub struct ExternalLaunch {
     pub executable: PathBuf,
     pub args: Vec<String>,
@@ -364,6 +376,134 @@ fn codebase_abort_requires_observed_catalogue_availability() {
     }
 }
 
+struct SpawnedChild {
+    input: ChildStdin,
+    output: BufReader<ChildStdout>,
+    stop: watch::Sender<bool>,
+    process: JoinHandle<Result<()>>,
+}
+/// Start the server process (contained when a policy is given) and its supervising task.
+fn spawn_child(
+    spec: &ExternalLaunch,
+    containment: &Option<Arc<dyn Containment>>,
+    known_server: bool,
+    tail: &Arc<std::sync::Mutex<String>>,
+    closed: &Arc<AtomicBool>,
+) -> Result<SpawnedChild> {
+        // A contained launch must enter the requested sandbox in the payload
+        // child itself. Wrapping `systemd-run` first would run the launcher
+        // inside that sandbox, where its user-manager/D-Bus connection may be
+        // unavailable, and would not constrain the eventual payload. The
+        // uncontained registry route is the one eligible for the host scope.
+        let mut command = if let Some(containment) = containment.clone() {
+            let mut command = std::process::Command::new(&spec.executable);
+            command.env_clear().envs(&spec.environment);
+            unsafe {
+                command.pre_exec(move || containment.enter());
+            }
+            command
+        } else if spec.environment.keys().all(|key| {
+            matches!(
+                key.as_str(),
+                "HOME"
+                    | "PATH"
+                    | "LANG"
+                    | "LC_ALL"
+                    | "LC_CTYPE"
+                    | "TZ"
+                    | "TMPDIR"
+                    | "USER"
+                    | "LOGNAME"
+                    | "DBUS_SESSION_BUS_ADDRESS"
+                    | "XDG_RUNTIME_DIR"
+            ) || (known_server && key == "CBM_ALLOWED_ROOT")
+        }) {
+            crate::process_scope::launcher_for_environment(&spec.executable, &spec.environment)
+        } else {
+            // A registry server can specify an arbitrary environment. Such
+            // values may alter the launcher itself; pass them only to the server.
+            let mut command = std::process::Command::new(&spec.executable);
+            command.env_clear().envs(&spec.environment);
+            command
+        };
+        command.args(&spec.args).current_dir(&spec.cwd);
+        let mut command = Command::from(command);
+        let mut child = command
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()?;
+        let pid = child.id().ok_or(Error::Io)?;
+        let input = child.stdin.take().ok_or(Error::Io)?;
+        let output = BufReader::new(child.stdout.take().ok_or(Error::Io)?);
+        let mut stderr = child.stderr.take().ok_or(Error::Io)?;
+        let (stop, mut stopping) = watch::channel(false);
+        let closing = closed.clone();
+        let drained = tail.clone();
+        let process = tokio::spawn(async move {
+            let drain = tokio::spawn(async move {
+                let mut b = [0u8; 8192];
+                while let Ok(n) = stderr.read(&mut b).await {
+                    if n == 0 {
+                        break;
+                    }
+                    // Only the newest bytes are kept, for a secret-free exit diagnostic.
+                    if let Ok(mut t) = drained.lock() {
+                        t.push_str(&String::from_utf8_lossy(&b[..n]));
+                        if t.len() > 4096 {
+                            let cut = t.len() - 4096;
+                            let cut = (cut..t.len())
+                                .find(|i| t.is_char_boundary(*i))
+                                .unwrap_or(t.len());
+                            t.drain(..cut);
+                        }
+                    }
+                }
+            });
+            let status = tokio::select! {
+                status=child.wait()=>status,
+                _=stopping.changed()=>{
+                    unsafe{libc::kill(-(pid as i32),libc::SIGKILL);}
+                    child.wait().await
+                }
+            };
+            closing.store(true, Ordering::SeqCst);
+            unsafe {
+                libc::kill(-(pid as i32), libc::SIGKILL);
+            }
+            drain.await.map_err(|_| Error::Io)?;
+            status?;
+            Ok(())
+        });
+    Ok(SpawnedChild { input, output, stop, process })
+}
+fn start_monitor(
+    credentials: &Arc<Credentials>,
+    core: &Arc<dyn ExternalCore>,
+    name: &str,
+    stop: &watch::Sender<bool>,
+    closed: &Arc<AtomicBool>,
+) -> JoinHandle<()> {
+    let c = credentials.clone();
+    let policy = core.clone();
+    let name = name.to_owned();
+    let kill = stop.clone();
+    let done = closed.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if done.load(Ordering::SeqCst) {
+                break;
+            }
+            if policy.authorize(&c, &name).await.is_err() {
+                let _ = kill.send(true);
+                break;
+            }
+        }
+    })
+}
 pub struct ExternalProxy {
     credentials: Arc<Credentials>,
     core: Arc<dyn ExternalCore>,
@@ -379,12 +519,22 @@ pub struct ExternalProxy {
     /// The upstream completed `initialize` and `notifications/initialized` on this connection.
     handshaken: AtomicBool,
     listed_reads: std::sync::RwLock<BTreeSet<String>>,
-    reader: Option<JoinHandle<()>>,
-    stop: watch::Sender<bool>,
+    reader: std::sync::Mutex<Option<JoinHandle<()>>>,
+    stop: std::sync::Mutex<watch::Sender<bool>>,
     closed: Arc<AtomicBool>,
-    process: Option<JoinHandle<Result<()>>>,
-    monitor: Option<JoinHandle<()>>,
+    process: std::sync::Mutex<Option<JoinHandle<Result<()>>>>,
+    monitor: std::sync::Mutex<Option<JoinHandle<()>>>,
     stderr_tail: Arc<std::sync::Mutex<String>>,
+    spec: ExternalLaunch,
+    containment: Option<Arc<dyn Containment>>,
+    /// A dispatched call was dropped or failed protocol: this connection stays closed.
+    fenced: AtomicBool,
+    /// Incremented by every respawn of the server process.
+    generation: AtomicU64,
+    supervise: Mutex<()>,
+    respawns: std::sync::Mutex<Vec<std::time::Instant>>,
+    /// The worker's own `initialize` parameters, replayed to a respawned server.
+    init_params: std::sync::Mutex<Option<Value>>,
 }
 impl ExternalProxy {
     /// Launches without an OS containment policy. Only for a registry command the
@@ -434,120 +584,18 @@ impl ExternalProxy {
             && (spec.args.is_empty()
                 || matches!(spec.args.as_slice(),
                 [profile] if matches!(profile.as_str(), "--tool-profile=analysis" | "--tool-profile=scout")));
-        // A contained launch must enter the requested sandbox in the payload
-        // child itself. Wrapping `systemd-run` first would run the launcher
-        // inside that sandbox, where its user-manager/D-Bus connection may be
-        // unavailable, and would not constrain the eventual payload. The
-        // uncontained registry route is the one eligible for the host scope.
-        let mut command = if let Some(containment) = containment {
-            let mut command = std::process::Command::new(&spec.executable);
-            command.env_clear().envs(&spec.environment);
-            unsafe {
-                command.pre_exec(move || containment.enter());
-            }
-            command
-        } else if spec.environment.keys().all(|key| {
-            matches!(
-                key.as_str(),
-                "HOME"
-                    | "PATH"
-                    | "LANG"
-                    | "LC_ALL"
-                    | "LC_CTYPE"
-                    | "TZ"
-                    | "TMPDIR"
-                    | "USER"
-                    | "LOGNAME"
-                    | "DBUS_SESSION_BUS_ADDRESS"
-                    | "XDG_RUNTIME_DIR"
-            ) || (known_server && key == "CBM_ALLOWED_ROOT")
-        }) {
-            crate::process_scope::launcher_for_environment(&spec.executable, &spec.environment)
-        } else {
-            // A registry server can specify an arbitrary environment. Such
-            // values may alter the launcher itself; pass them only to the server.
-            let mut command = std::process::Command::new(&spec.executable);
-            command.env_clear().envs(&spec.environment);
-            command
-        };
-        command.args(&spec.args).current_dir(&spec.cwd);
-        let mut command = Command::from(command);
-        let mut child = command
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .process_group(0)
-            .kill_on_drop(true)
-            .spawn()?;
-        let pid = child.id().ok_or(Error::Io)?;
-        let input = child.stdin.take().ok_or(Error::Io)?;
-        let output = BufReader::new(child.stdout.take().ok_or(Error::Io)?);
-        let mut stderr = child.stderr.take().ok_or(Error::Io)?;
-        let (stop, mut stopping) = watch::channel(false);
-        let closed = Arc::new(AtomicBool::new(false));
-        let closing = closed.clone();
-        let tail: Arc<std::sync::Mutex<String>> = Arc::default();
-        let drained = tail.clone();
-        let process = tokio::spawn(async move {
-            let drain = tokio::spawn(async move {
-                let mut b = [0u8; 8192];
-                while let Ok(n) = stderr.read(&mut b).await {
-                    if n == 0 {
-                        break;
-                    }
-                    // Only the newest bytes are kept, for a secret-free exit diagnostic.
-                    if let Ok(mut t) = drained.lock() {
-                        t.push_str(&String::from_utf8_lossy(&b[..n]));
-                        if t.len() > 4096 {
-                            let cut = t.len() - 4096;
-                            let cut = (cut..t.len())
-                                .find(|i| t.is_char_boundary(*i))
-                                .unwrap_or(t.len());
-                            t.drain(..cut);
-                        }
-                    }
-                }
-            });
-            let status = tokio::select! {
-                status=child.wait()=>status,
-                _=stopping.changed()=>{
-                    unsafe{libc::kill(-(pid as i32),libc::SIGKILL);}
-                    child.wait().await
-                }
-            };
-            closing.store(true, Ordering::SeqCst);
-            unsafe {
-                libc::kill(-(pid as i32), libc::SIGKILL);
-            }
-            drain.await.map_err(|_| Error::Io)?;
-            status?;
-            Ok(())
-        });
         let credentials = Arc::new(credentials);
-        let c = credentials.clone();
-        let policy = core.clone();
-        let name = grants.name.clone();
-        let kill = stop.clone();
-        let done = closed.clone();
-        let monitor = tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                if done.load(Ordering::SeqCst) {
-                    break;
-                }
-                if policy.authorize(&c, &name).await.is_err() {
-                    let _ = kill.send(true);
-                    break;
-                }
-            }
-        });
-        let input = Arc::new(Mutex::new(input));
+        let tail: Arc<std::sync::Mutex<String>> = Arc::default();
+        let closed = Arc::new(AtomicBool::new(false));
+        let child = spawn_child(&spec, &containment, known_server, &tail, &closed)?;
+        let input = Arc::new(Mutex::new(child.input));
         let pending = PendingCalls::default();
+        let monitor = start_monitor(&credentials, &core, &grants.name, &child.stop, &closed);
         let reader = tokio::spawn(receive_replies(
-            output,
+            child.output,
             input.clone(),
             pending.clone(),
-            stop.clone(),
+            child.stop.clone(),
             closed.clone(),
         ));
         Ok(Self {
@@ -559,17 +607,24 @@ impl ExternalProxy {
             next: AtomicU64::new(1),
             admission: RwLock::with_max_readers((), 4),
             known_server,
-            codebase_root: known_server.then_some(spec.cwd),
+            codebase_root: known_server.then(|| spec.cwd.clone()),
             codebase_catalogue_json: AtomicBool::new(false),
             readiness: AtomicU8::new(STARTING),
             handshaken: AtomicBool::new(false),
             listed_reads: Default::default(),
-            reader: Some(reader),
-            stop,
+            reader: std::sync::Mutex::new(Some(reader)),
+            stop: std::sync::Mutex::new(child.stop),
             closed,
-            process: Some(process),
-            monitor: Some(monitor),
+            process: std::sync::Mutex::new(Some(child.process)),
+            monitor: std::sync::Mutex::new(Some(monitor)),
             stderr_tail: tail,
+            spec,
+            containment,
+            fenced: AtomicBool::new(false),
+            generation: AtomicU64::new(0),
+            supervise: Mutex::new(()),
+            respawns: Default::default(),
+            init_params: Default::default(),
         })
     }
     /// The newest non-empty stderr line of the server, made safe to show: control
@@ -681,6 +736,140 @@ impl ExternalProxy {
             Some(rx) => rx.await.map_err(|_| Error::Closed)?.map(Some),
             None => Ok(None),
         }
+    }
+    /// Kill the server process as if it died on its own (a test hook; nothing is fenced).
+    #[doc(hidden)]
+    pub fn terminate_server(&self) {
+        if let Ok(stop) = self.stop.lock() {
+            let _ = stop.send(true);
+        }
+    }
+    /// Longest a worker call may wait for the server before it counts as hung.
+    const CALL_DEADLINE: Duration = Duration::from_secs(300);
+    /// At most this many restarts of the server per minute.
+    const RESPAWNS_PER_MINUTE: usize = 3;
+    /// Restart the server process transparently: replay the worker's own handshake and
+    /// re-register the project. `seen` is the generation the failed call ran against; a
+    /// restart another call already made satisfies it. Refused once the connection is
+    /// fenced or revoked, and past the per-minute bound.
+    async fn respawn(&self, seen: u64, reason: &'static str) -> Result<()> {
+        let _only = self.supervise.lock().await;
+        if self.generation.load(Ordering::SeqCst) != seen {
+            return Ok(());
+        }
+        if self.fenced.load(Ordering::SeqCst) {
+            return Err(Error::Closed);
+        }
+        self.core.authorize(&self.credentials, &self.grants.name).await?;
+        {
+            let mut times = self.respawns.lock().map_err(|_| Error::Io)?;
+            let now = std::time::Instant::now();
+            times.retain(|t| now.duration_since(*t) < Duration::from_secs(60));
+            if times.len() >= Self::RESPAWNS_PER_MINUTE {
+                return Err(Error::Closed);
+            }
+            times.push(now);
+        }
+        let outcome = self.restart_child().await;
+        let _ = self
+            .core
+            .respawned(
+                &self.credentials,
+                &self.grants.name,
+                reason,
+                if outcome.is_ok() { "recovered" } else { "failed" },
+            )
+            .await;
+        outcome
+    }
+    async fn restart_child(&self) -> Result<()> {
+        // Retire the old child completely before the new one takes the shared state.
+        let _ = self.stop.lock().map_err(|_| Error::Io)?.send(true);
+        let (monitor, reader, process) = (
+            self.monitor.lock().map_err(|_| Error::Io)?.take(),
+            self.reader.lock().map_err(|_| Error::Io)?.take(),
+            self.process.lock().map_err(|_| Error::Io)?.take(),
+        );
+        if let Some(m) = monitor {
+            m.abort();
+            let _ = m.await;
+        }
+        if let Some(r) = reader {
+            r.abort();
+            let _ = r.await;
+        }
+        if let Some(p) = process {
+            let _ = tokio::time::timeout(Duration::from_secs(10), p).await;
+        }
+        if let Ok(mut pending) = self.pending.lock() {
+            for (_, call) in std::mem::take(&mut *pending) {
+                let _ = call.response.send(Err(Error::Closed));
+            }
+        }
+        if let Ok(mut t) = self.stderr_tail.lock() {
+            t.clear();
+        }
+        let child = spawn_child(
+            &self.spec,
+            &self.containment,
+            self.known_server,
+            &self.stderr_tail,
+            &self.closed,
+        )?;
+        *self.input.lock().await = child.input;
+        self.closed.store(false, Ordering::SeqCst);
+        self.handshaken.store(false, Ordering::Release);
+        *self.stop.lock().map_err(|_| Error::Io)? = child.stop.clone();
+        *self.monitor.lock().map_err(|_| Error::Io)? = Some(start_monitor(
+            &self.credentials,
+            &self.core,
+            &self.grants.name,
+            &child.stop,
+            &self.closed,
+        ));
+        *self.process.lock().map_err(|_| Error::Io)? = Some(child.process);
+        *self.reader.lock().map_err(|_| Error::Io)? = Some(tokio::spawn(receive_replies(
+            child.output,
+            self.input.clone(),
+            self.pending.clone(),
+            child.stop,
+            self.closed.clone(),
+        )));
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        let params = self
+            .init_params
+            .lock()
+            .map_err(|_| Error::Io)?
+            .clone()
+            .unwrap_or_else(|| json!({"protocolVersion":"2025-06-18","capabilities":{},
+                "clientInfo":{"name":"cortex-runtime","version":"1"}}));
+        let handshake = async {
+            let init = self
+                .exchange(json!({"jsonrpc":"2.0","id":"cortex-runtime","method":"initialize","params":params}))
+                .await?
+                .ok_or(Error::Protocol)?;
+            if init.get("result").is_none() {
+                return Err(Error::Protocol);
+            }
+            self.exchange(json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
+                .await?;
+            self.handshaken.store(true, Ordering::Release);
+            Ok::<(), Error>(())
+        };
+        tokio::time::timeout(Duration::from_secs(20), handshake)
+            .await
+            .map_err(|_| Error::Unknown)??;
+        if let Some(root) = &self.codebase_root {
+            // The new server starts with an empty cache: index the checkout again, bounded.
+            let _ = tokio::time::timeout(
+                Duration::from_secs(10),
+                self.exchange(json!({"jsonrpc":"2.0","id":"cortex-runtime","method":"tools/call",
+                    "params":{"name":"index_repository",
+                    "arguments":{"repo_path":root,"mode":"fast","persistence":false}}})),
+            )
+            .await;
+        }
+        Ok(())
     }
     /// One runtime-owned `tools/call` on this live connection, outside the worker's grants
     /// and receipts. It takes the same exclusive admission as a worker's mutating call, so it
@@ -817,11 +1006,15 @@ impl ExternalProxy {
         }
         // A dropped future after dispatch fences this connection; never retry.
         let mut guard = ExchangeGuard {
-            stop: &self.stop,
+            stop: self.stop.lock().map_err(|_| Error::Io)?.clone(),
             closed: &self.closed,
+            fenced: &self.fenced,
             armed: true,
         };
         if method == "initialize" {
+            if let Ok(mut p) = self.init_params.lock() {
+                *p = Some(request["params"].clone());
+            }
             self.readiness.store(STARTING, Ordering::Release);
             self.handshaken.store(false, Ordering::Release);
             self.listed_reads.write().map_err(|_| Error::Io)?.clear();
@@ -837,9 +1030,24 @@ impl ExternalProxy {
                     .as_str()
                     .map_or_else(|| cwd.clone(), |path| cwd.join(path))
             });
-        let mut reply = tokio::time::timeout(Duration::from_secs(300), self.exchange(request))
+        let generation = self.generation.load(Ordering::SeqCst);
+        let retry = (self.known_server && method == "tools/call").then(|| request.clone());
+        let mut result = tokio::time::timeout(Self::CALL_DEADLINE, self.exchange(request))
             .await
-            .map_err(|_| Error::Unknown)??;
+            .map_err(|_| (Error::Unknown, "hung"))
+            .and_then(|r| r.map_err(|e| (e, "exited")));
+        if let (Err((error, reason)), Some(call)) = (&result, retry) {
+            // A dead or hung server is restarted and the call retried once.
+            if matches!(error, Error::Closed | Error::Io | Error::Unknown)
+                && self.respawn(generation, reason).await.is_ok()
+            {
+                result = tokio::time::timeout(Self::CALL_DEADLINE, self.exchange(call))
+                    .await
+                    .map_err(|_| (Error::Unknown, "hung"))
+                    .and_then(|r| r.map_err(|e| (e, "exited")));
+            }
+        }
+        let mut reply = result.map_err(|(e, _)| e)?;
         self.core
             .authorize(&self.credentials, &self.grants.name)
             .await?;
@@ -940,29 +1148,37 @@ impl ExternalProxy {
     }
     pub async fn shutdown(mut self) -> Result<()> {
         self.closed.store(true, Ordering::SeqCst);
-        let _ = self.stop.send(true);
-        if let Some(m) = self.monitor.take() {
+        self.fenced.store(true, Ordering::SeqCst);
+        if let Ok(stop) = self.stop.get_mut() {
+            let _ = stop.send(true);
+        }
+        let monitor = self.monitor.get_mut().ok().and_then(Option::take);
+        if let Some(m) = monitor {
             m.abort();
             let _ = m.await;
         }
-        if let Some(reader) = self.reader.take() {
+        let reader = self.reader.get_mut().ok().and_then(Option::take);
+        if let Some(reader) = reader {
             reader.abort();
             let _ = reader.await;
         }
-        if let Some(p) = self.process.take() {
+        let process = self.process.get_mut().ok().and_then(Option::take);
+        if let Some(p) = process {
             p.await.map_err(|_| Error::Io)??
         }
         Ok(())
     }
 }
 struct ExchangeGuard<'a> {
-    stop: &'a watch::Sender<bool>,
+    stop: watch::Sender<bool>,
     closed: &'a AtomicBool,
+    fenced: &'a AtomicBool,
     armed: bool,
 }
 impl Drop for ExchangeGuard<'_> {
     fn drop(&mut self) {
         if self.armed {
+            self.fenced.store(true, Ordering::SeqCst);
             self.closed.store(true, Ordering::SeqCst);
             let _ = self.stop.send(true);
         }
@@ -994,11 +1210,14 @@ impl Handler for ExternalProxy {
 }
 impl Drop for ExternalProxy {
     fn drop(&mut self) {
-        let _ = self.stop.send(true);
-        if let Some(reader) = self.reader.take() {
+        self.fenced.store(true, Ordering::SeqCst);
+        if let Ok(stop) = self.stop.get_mut() {
+            let _ = stop.send(true);
+        }
+        if let Some(reader) = self.reader.get_mut().ok().and_then(Option::take) {
             reader.abort();
         }
-        if let Some(m) = self.monitor.take() {
+        if let Some(m) = self.monitor.get_mut().ok().and_then(Option::take) {
             m.abort()
         }
     }

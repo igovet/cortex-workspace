@@ -1034,6 +1034,10 @@ pub async fn main() {
                     .unwrap();
                     continue;
                 }
+                "tools/call" if args["die_once"] == true && !std::path::Path::new("died").is_file() => {
+                    std::fs::write("died", b"1").unwrap();
+                    std::process::exit(3);
+                }
                 "tools/call" if args["hold"] == true => {
                     std::fs::write("entered", b"ready").unwrap();
                     while !std::path::Path::new("release").is_file() {
