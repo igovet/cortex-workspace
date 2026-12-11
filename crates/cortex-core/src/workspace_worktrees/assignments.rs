@@ -3446,6 +3446,128 @@ mod tests {
     #[test]
     fn private_review_keeps_the_canonical_snapshot_across_restart() {
         let fixture = Fixture::new();
+    /// Owner store 2026-12-11: a reviewer without a complete file binding waited
+    /// 0.7 h behind another task's writer because its hold was the checkout root.
+    /// The hold is the task's declared scopes: a writer elsewhere in the same
+    /// checkout no longer delays the review, a writer under them still does, and a
+    /// node that declared the whole project keeps the checkout root.
+    #[test]
+    fn a_review_without_a_file_binding_waits_only_for_writers_under_its_declared_scopes() {
+        let fixture = Fixture::new();
+        let (store, _trees, _owner) = setup(&fixture);
+        select_private_review(&store);
+        TaskMachine::new(&store)
+            .create("peer", "Independent writer", "owner")
+            .unwrap();
+        let root = store.key().checkout_root().to_str().unwrap().to_owned();
+        store.write(|db| {
+            event_tx(db, "fixture", "RUNTIME_UNCERTAINTY_RECORDED",
+                json!({"reason":"turn_outcome_unknown"}))?;
+            db.execute("UPDATE runtime_tasks SET state='EXECUTING',revision=1 WHERE task_id='peer'", [])?;
+            db.execute("INSERT INTO runtime_nodes VALUES
+                ('peer',1,'edit','worker-backend-dev','Edit','[]',?,'execution','running','peer-a',NULL)",
+                [json!(["gamma.txt"]).to_string()])?;
+            assert!(policy::review_writer_tx(db, "fixture")?.is_none());
+            db.execute("INSERT INTO runtime_nodes VALUES
+                ('peer',1,'next','worker-backend-dev','Edit','[]',?,'execution','running','peer-b',NULL)",
+                [json!(["beta.txt"]).to_string()])?;
+            let wait = policy::review_writer_tx(db, "fixture")?.unwrap();
+            assert_eq!(wait["paths"], json!([format!("{root}/beta.txt")]));
+            assert_eq!(wait["holder_node"], "next");
+            db.execute("UPDATE runtime_nodes SET status='completed' WHERE task_id='peer' AND node_id='next'", [])?;
+            db.execute("INSERT INTO runtime_nodes VALUES ('fixture',1,'whole','worker-backend-dev','Work',
+                '[]','[\".\"]','execution','completed',NULL,NULL)", [])?;
+            let wait = policy::review_writer_tx(db, "fixture")?.unwrap();
+            assert_eq!(wait["paths"], json!([root]));
+            assert_eq!(wait["holder_node"], "edit");
+            Ok(())
+        }).unwrap();
+    }
+
+    /// Issue 93: after another actor's changes exhausted a review's rebind budget,
+    /// the next review reads a stable private snapshot even with no writer running,
+    /// and while another task's writer runs in the checkout a review that cannot
+    /// take a snapshot waits for a quiet checkout instead of binding it live.
+    #[test]
+    fn exhausted_external_drift_admits_the_next_review_on_a_snapshot_or_a_quiet_checkout() {
+        let fixture = Fixture::new();
+        let (store, _trees, owner) = setup(&fixture);
+        select_private_review(&store);
+        TaskMachine::new(&store)
+            .create("peer", "Independent writer", "owner")
+            .unwrap();
+        store.write(|db| {
+            event_tx(db, "fixture", "RUNTIME_UNCERTAINTY_RECORDED",
+                json!({"reason":"turn_outcome_unknown"}))?;
+            db.execute("UPDATE runtime_nodes SET status='completed' WHERE task_id='fixture' AND stage='execution'", [])?;
+            db.execute("UPDATE runtime_tasks SET state='EXECUTING',revision=1 WHERE task_id='peer'", [])?;
+            assert!(!crate::lifecycle::review::external_drift_exhausted(db, "fixture")?);
+            assert!(!policy::review_snapshot_candidate(db, "fixture")?);
+            event_tx(db, "fixture", "REVIEW_REVISION_UNSTABLE", json!({
+                "assignment_ref":"review-0","observed_digest":"d","bound_digest":"b","drift":"external"}))?;
+            assert!(crate::lifecycle::review::external_drift_exhausted(db, "fixture")?);
+            assert!(policy::review_writer_tx(db, "fixture")?.is_none());
+            assert!(policy::review_snapshot_candidate(db, "fixture")?);
+            db.execute("INSERT INTO runtime_nodes VALUES
+                ('peer',1,'edit','worker-backend-dev','Edit','[]',?,'execution','running','peer-a',NULL)",
+                [json!(["gamma.txt"]).to_string()])?;
+            let wait = policy::review_writer_tx(db, "fixture")?.unwrap();
+            assert_eq!(wait["reason"], "external_drift_quiet_checkout");
+            assert_eq!(wait["holder_assignment"], "peer-a");
+            assert!(policy::review_snapshot_candidate(db, "fixture")?);
+            // The snapshot could not be taken: the review waits for the writer.
+            defer_review(db, "fixture", &owner, "review-1", "review_revision_unavailable")?;
+            assert!(!policy::review_snapshot_candidate(db, "fixture")?);
+            assert!(policy::review_writer_tx(db, "fixture")?.is_some());
+            db.execute("UPDATE runtime_nodes SET status='completed' WHERE task_id='peer'", [])?;
+            assert!(policy::review_writer_tx(db, "fixture")?.is_none());
+            // A reopened task starts with a fresh budget.
+            event_tx(db, "fixture", "TASK_REOPENED", json!({}))?;
+            assert!(!crate::lifecycle::review::external_drift_exhausted(db, "fixture")?);
+            Ok(())
+        }).unwrap();
+    }
+
+    /// A worker in its own isolated checkout never writes the canonical files an
+    /// owner file lease protects, so it is not held behind that lease; a canonical
+    /// claim of the same node still is. Integration checks the lease again.
+    #[test]
+    fn an_isolated_worker_does_not_wait_on_an_owner_lease_of_the_canonical_checkout() {
+        use crate::scheduler::SchedulingPolicy;
+        use crate::store::owner_file_leases as leases;
+        let fixture = Fixture::new();
+        let (store, _trees, _owner) = setup(&fixture);
+        TaskMachine::new(&store)
+            .create("solo", "Owner-leased writer", "owner")
+            .unwrap();
+        let epoch = leases::EditorEpoch::new();
+        let editor = leases::Editor {
+            epoch: &epoch,
+            session: "window",
+        };
+        let checkout = leases::Checkout::identify(store.key().checkout_root()).unwrap();
+        let file = leases::RelativePath::new("owner.txt").unwrap();
+        store
+            .write(|db| {
+                db.execute(
+                    "UPDATE runtime_tasks SET state='EXECUTING',revision=1 WHERE task_id='solo'",
+                    [],
+                )?;
+                db.execute(
+                    "INSERT INTO runtime_nodes VALUES ('solo',1,'edit','worker-backend-dev','Edit',
+                '[]','[\"owner.txt\"]','execution','pending',NULL,NULL)",
+                    [],
+                )?;
+                leases::activate_editor_tx(db, &epoch)?;
+                leases::acquire_tx(db, editor, &checkout, &file)?;
+                let native = policy::NativePolicy::default();
+                assert!(!native.may_claim(db, "solo", "edit")?);
+                assert!(native.may_claim_with_checkout(db, "solo", "edit", None)?);
+                Ok(())
+            })
+            .unwrap();
+    }
+
         let (store, trees, owner) = setup(&fixture);
         select_private_review(&store);
         let key = store.key().clone();

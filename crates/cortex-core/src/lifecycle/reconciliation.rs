@@ -1179,23 +1179,15 @@ fn baseline_manifest(db: &Connection, task: &str) -> CoreResult<BTreeMap<String,
 /// exactly the task's attributed files.
 pub const DECLARED_SCOPES: &str = "declared_scopes";
 
-/// What a review binds when the task's own changes cannot be fully attributed (a
-/// command or turn without a complete change record): the attributed files plus
-/// every file under a write scope its execution nodes declared, as present now or
-/// at the execution baseline. Files of other actors outside those scopes are not
-/// what the verdict depends on, so a change to them no longer invalidates the
-/// review; a change to any bound file still does. `None` (the whole checkout stays
-/// bound) when there is no current manifest, when a node declared no scope or the
-/// whole project, or when the set exceeds `REVIEW_BINDING_FILES`.
-fn declared_scope_binding<'a>(
+/// The canonical write scopes every execution node of the task declared, across
+/// its plans. `None` when a node declared no scope, the whole project (`.`), an
+/// absolute path or a path leaving the checkout, so no narrower set than the
+/// whole checkout exists. Review bindings with incomplete attribution and the
+/// scheduler's review hold both derive their narrowest set from it.
+pub(crate) fn declared_execution_scopes(
     db: &Connection,
     task: &str,
-    attributed: impl Iterator<Item = &'a String>,
-    current: Option<&BTreeMap<String, String>>,
-) -> CoreResult<Option<(BTreeSet<String>, Vec<String>)>> {
-    let Some(current) = current else {
-        return Ok(None);
-    };
+) -> CoreResult<Option<BTreeSet<String>>> {
     let mut scopes = BTreeSet::new();
     let rows = db
         .prepare("SELECT scope_json FROM runtime_nodes WHERE task_id=? AND stage='execution'")?
@@ -1214,9 +1206,29 @@ fn declared_scope_binding<'a>(
             scopes.insert(scope);
         }
     }
-    if scopes.is_empty() {
+    Ok((!scopes.is_empty()).then_some(scopes))
+}
+
+/// What a review binds when the task's own changes cannot be fully attributed (a
+/// command or turn without a complete change record): the attributed files plus
+/// every file under a write scope its execution nodes declared, as present now or
+/// at the execution baseline. Files of other actors outside those scopes are not
+/// what the verdict depends on, so a change to them no longer invalidates the
+/// review; a change to any bound file still does. `None` (the whole checkout stays
+/// bound) when there is no current manifest, when a node declared no scope or the
+/// whole project, or when the set exceeds `REVIEW_BINDING_FILES`.
+fn declared_scope_binding<'a>(
+    db: &Connection,
+    task: &str,
+    attributed: impl Iterator<Item = &'a String>,
+    current: Option<&BTreeMap<String, String>>,
+) -> CoreResult<Option<(BTreeSet<String>, Vec<String>)>> {
+    let Some(current) = current else {
         return Ok(None);
-    }
+    };
+    let Some(scopes) = declared_execution_scopes(db, task)? else {
+        return Ok(None);
+    };
     let before = baseline_manifest(db, task)?;
     let mut bound = BTreeSet::new();
     for path in attributed.cloned().chain(

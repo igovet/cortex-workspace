@@ -1350,7 +1350,9 @@ fn shared_checkout_review_waits_for_active_writers_and_queues_new_writers() {
         .unwrap();
     s.write(|db| {
         db.execute("UPDATE runtime_tasks SET state='EXECUTING',revision=1", [])?;
-        node(db, "t", "done", "worker-backend-dev", &["one"], &[])?;
+        // The finished node declared the whole project: with incomplete
+        // attribution the review holds the checkout root.
+        node(db, "t", "done", "worker-backend-dev", &["."], &[])?;
         db.execute(
             "UPDATE runtime_nodes SET status='completed' WHERE task_id='t'",
             [],
@@ -1450,7 +1452,7 @@ fn ordinary_integration_pending_does_not_reserve_checkout_for_review() {
         .unwrap();
     store.write(|db| {
         db.execute("UPDATE runtime_tasks SET state='EXECUTING',revision=1", [])?;
-        node(db, "t", "finished", "worker-backend-dev", &["first"], &[])?;
+        node(db, "t", "finished", "worker-backend-dev", &["."], &[])?;
         node(db, "u", "next", "worker-backend-dev", &["second"], &[])?;
         db.execute("UPDATE runtime_nodes SET status='completed' WHERE task_id='t'", [])?;
         event_tx(db, "t", "NATIVE_WRITER_TURN_CHANGES", json!({
@@ -1599,7 +1601,9 @@ fn check_queued_review_against_waiting_writer(state: &str) {
                 &[".cache/monitor/**"],
                 &[],
             )?;
-            node(db, "t", "fix", "worker-backend-dev", &["src/quiz.rs"], &[])?;
+            // The fix declared the whole project, so an incompletely attributed
+            // review has no narrower hold than the checkout root.
+            node(db, "t", "fix", "worker-backend-dev", &["."], &[])?;
             db.execute(
                 "UPDATE runtime_nodes SET status='completed' WHERE task_id='t'",
                 [],
@@ -1794,12 +1798,9 @@ fn check_external_observation_during_review(attribution_complete: bool) {
         .write(|db| {
             let held = write_conflict_tx(db, "v")?.unwrap();
             assert_eq!(held["holder_task"], "t");
-            let held_path = if attribution_complete {
-                project.0.join("src/import.rs")
-            } else {
-                project.0.clone()
-            };
-            assert_eq!(held["paths"], json!([held_path]));
+            // Without complete attribution the hold is the task's declared scope,
+            // never the checkout root.
+            assert_eq!(held["paths"], json!([project.0.join("src/import.rs")]));
             let retained = current_tx(db, "u", assignment)?.unwrap();
             observe_external_job_tx(
                 db,

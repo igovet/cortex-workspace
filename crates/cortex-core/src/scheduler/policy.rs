@@ -568,6 +568,14 @@ fn review_paths(
                     );
                 }
                 if checkout_bound {
+                    // A live review bound to the whole checkout keeps holding it, so
+                    // no new writer changes what it binds. Admitting it waits only
+                    // for writers under the task's declared scopes.
+                    if matches!(purpose, ReviewCheckout::Entry) {
+                        if let Some(paths) = declared_review_hold(db, task, root)? {
+                            return Ok(paths);
+                        }
+                    }
                     return Ok(checkout());
                 }
                 if let Some(assignment) = assignment {
@@ -598,8 +606,40 @@ fn review_paths(
     }
     Ok(match reconciliation::review_lease_files(db, task)? {
         Some(paths) => absolute(root, &paths.into_iter().collect::<Vec<_>>()),
-        None => checkout(),
+        None => declared_review_hold(db, task, root)?.unwrap_or_else(checkout),
     })
+}
+
+/// The narrowest hold of a review without a complete file-level binding: each
+/// scope the task's execution nodes declared, a pattern cut back to its literal
+/// directory. `None` keeps the checkout root: a node declared no scope or the
+/// whole project, a pattern has no literal directory, or the plan hands its
+/// review a private copy (`private_handoff_review`).
+fn declared_review_hold(
+    db: &Connection,
+    task: &str,
+    root: &str,
+) -> CoreResult<Option<Vec<String>>> {
+    if crate::lifecycle::plan::plan_in_force(db, task)?
+        .is_some_and(|plan| plan.get("private_handoff_review").is_some())
+    {
+        return Ok(None);
+    }
+    let Some(scopes) = reconciliation::declared_execution_scopes(db, task)? else {
+        return Ok(None);
+    };
+    let mut held = BTreeSet::new();
+    for scope in scopes {
+        let literal = match scope.find(['*', '?', '[']) {
+            None => scope,
+            Some(glob) => match scope[..glob].rfind('/') {
+                Some(end) => scope[..end].to_owned(),
+                None => return Ok(None),
+            },
+        };
+        held.insert(literal);
+    }
+    Ok(Some(absolute(root, &held.into_iter().collect::<Vec<_>>())))
 }
 
 /// A live writer of a scoped result can still alter its canonical paths,
@@ -1009,6 +1049,23 @@ pub fn review_writer_tx(db: &Connection, task: &str) -> CoreResult<Option<Value>
             }
         }
     }
+    // After external drift exhausted the rebind budget, a review of the live
+    // checkout waits for a quiet checkout: while another task's writer runs in it,
+    // the review is admitted only in a private snapshot (`review_snapshot_candidate`
+    // accepts this holder) or not at all.
+    if matches!(state.as_str(), "EXECUTING" | "REVIEWING")
+        && crate::lifecycle::review::external_drift_exhausted(db, task)?
+    {
+        if let Some(h) = holdings_tx(db)?
+            .into_iter()
+            .find(|h| h.task != task && h.root.as_deref() == Some(&root))
+        {
+            let mut conflict =
+                json!({"node":"review","reason":"external_drift_quiet_checkout","paths":[]});
+            h.identify(&mut conflict);
+            return Ok(Some(conflict));
+        }
+    }
     Ok(None)
 }
 
@@ -1049,7 +1106,11 @@ pub fn review_snapshot_candidate(db: &Connection, task: &str) -> CoreResult<bool
     if let Some(blocker) = review_writer_tx(db, task)? {
         return Ok(blocker["holder_assignment"].is_string());
     }
-    shared_checkout_active_tx(db, task, &root)
+    // Another actor's changes already exhausted a review's rebind budget: the next
+    // review reads a stable snapshot even when no writer of another task is
+    // running now (the drift may come from an integration or the owner).
+    Ok(shared_checkout_active_tx(db, task, &root)?
+        || crate::lifecycle::review::external_drift_exhausted(db, task)?)
 }
 
 /// Whether another task holds a running writer in this same checkout and may
@@ -1468,7 +1529,10 @@ impl NativePolicy {
         {
             return Ok(false);
         }
-        if owner_blocker_tx(db, &root, &paths)?.is_some() {
+        // An owner file lease protects the canonical checkout. A worker in its own
+        // isolated copy never writes there; its integration checks the lease again
+        // before applying (`require_*assignment_integration`).
+        if !isolated && owner_blocker_tx(db, &root, &paths)?.is_some() {
             return Ok(false);
         }
         for h in holdings_tx(db)? {

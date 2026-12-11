@@ -476,6 +476,11 @@ each runtime check's `revision_digest` are the approving review's binding, and
 worker's check receipt, the presented result identity and an owner's check rerun
 compare). The runtime still runs the plan's verification commands against the
 real checkout, so a breakage another actor's change causes still fails there.
+Verification is invalidated (`VERIFICATION_REVISION_CHANGED`, the task returns to
+review) only when the approving review's binding changed: with a task-file or
+declared-scope binding (`binding.scope: "declared_scopes"`), another task's edit
+outside the bound files neither refuses verification nor sends the task back to
+review, while an edit of a bound file still does.
 
 The raw runtime command event binds owner reruns to the checkout digest
 observed before and after the command. An immutable snapshot must also carry
@@ -501,9 +506,14 @@ observation of the whole checkout keeps its own bounds.
 the scheduler leases the literal checkout-relative paths in a complete,
 authoritative review-file binding. Tasks with disjoint review inputs can proceed
 in parallel. When attribution is incomplete, or a legacy review has no
-file-level binding, the lease conservatively covers the checkout root until the
-recorded packet binds the files under the task's declared scopes; from then on the
-lease covers those files. Runtime
+file-level binding, the lease covers the write scopes the task's execution nodes
+declared (a pattern cut back to its literal directory) until the recorded packet
+binds the files under them; from then on the lease covers those files. It covers
+the checkout root only when no narrower set exists (a node declared no scope or the
+whole project, or a pattern has no literal directory). A reviewer waiting for
+admission waits only for writers under that set, even when its running review binds
+the whole checkout and so keeps holding the root (owner store 2026-12-11: a
+reviewer waited 0.7 h behind another task's writer of unrelated files). Runtime
 verification and reconciliation keep their full-checkout hold because their
 commands and evidence can depend on the whole project. A plan using only the
 explicit offline container route can verify a sealed snapshot while a live writer
@@ -525,7 +535,9 @@ in the shared checkout even though its scope does not overlap the reviewed files
 the reviewer then reads the reviewed state frozen at review start, and its file
 reads, searches and Git diffs never see the other task's later edits. The final
 review binding must still match the intended checkout before verification or
-acceptance can rely on it.
+acceptance can rely on it. A worker in its own isolated checkout is not held behind
+an owner file lease of the canonical checkout; its integration checks the lease
+again before applying.
 
 The snapshot is a private copy of the project's Git-visible files and its index,
 recorded with a digest of every copied file (`REVIEW_WORKTREE_BOUND`). A review
@@ -925,6 +937,16 @@ sealed source no longer matches the checkout, the record identifies that check
 and the sealed-source comparison, even if the task-file binding still matches.
 
 The existing stop policy still applies. The coordinator's recovery context
+Once external drift has exhausted the rebind budget (an unstable refusal with
+`drift: "external"`, or an approved whole-checkout binding invalidated before
+verification, since the task was last reopened), the next review is not bound to
+the live checkout again. It is admitted in the private read-only snapshot even when
+no other task's writer runs at that moment. While another task's writer runs in
+the same checkout and no snapshot can be taken, the review waits for a quiet
+checkout (`NATIVE_WRITE_CONFLICT_WAITING` with `reason:
+"external_drift_quiet_checkout"`). The drift guard and the instability handoff stay
+as described above.
+
 carries the comparison so it can refresh the affected review or checks when
 their inputs are known, without treating stale evidence as valid or claiming
 that unrelated work caused the drift.

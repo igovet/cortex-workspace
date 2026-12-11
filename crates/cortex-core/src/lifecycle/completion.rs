@@ -1580,7 +1580,9 @@ pub fn review_changed_checkout_tx(
         .unwrap_or(Value::Null);
     let mut changed = json!({"review_event":review_event,"reviewed_digest":reviewed,"observed_digest":current,
     "binding":{"kind":bound["kind"],"reason":bound["reason"]},
-    "why":if bound["kind"] == "task_files" {
+    "why":if bound["scope"] == super::reconciliation::DECLARED_SCOPES {
+        "A file under this task's declared scopes, which its review bound, changed after the review."
+    } else if bound["kind"] == "task_files" {
         "A file this task's review bound changed after the review."
     } else if let Some(reason) = bound["reason"].as_str() {
         checkout_binding_why(reason)
@@ -1589,6 +1591,9 @@ pub fn review_changed_checkout_tx(
     }});
     if bound["kind"] != "task_files" && bound["reason"].is_null() {
         changed["binding"]["reason"] = json!("not_recorded");
+    }
+    if bound["scope"].is_string() {
+        changed["binding"]["scope"] = bound["scope"].clone();
     }
     event_tx(db, task, "VERIFICATION_REVISION_CHANGED", changed)?;
     schedule_review_tx(db, task, snapshot, true)

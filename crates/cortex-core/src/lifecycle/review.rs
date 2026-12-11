@@ -1796,6 +1796,24 @@ pub const DRIFT_REFUSALS: &[&str] = &[
 ];
 
 pub const UNSTABLE_HANDOFF: &str = "unstable_checkout_handoff";
+
+/// Whether another actor's changes already exhausted a review's rebind budget for
+/// this task since it was last reopened: an unstable refusal charged to the runtime
+/// (`drift: "external"`, recorded only past `MAX_REVIEW_REBINDS`), or an approved
+/// whole-checkout binding invalidated before verification could run. The next
+/// review admission then reads a stable private snapshot, or waits for a quiet
+/// checkout (`scheduler::policy::review_writer_tx`), instead of binding the live
+/// checkout again.
+pub fn external_drift_exhausted(db: &rusqlite::Connection, task: &str) -> CoreResult<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=?1 AND actor='runtime'
+           AND ((type='REVIEW_REVISION_UNSTABLE' AND json_extract(payload_json,'$.drift')='external')
+             OR (type='VERIFICATION_REVISION_CHANGED' AND json_extract(payload_json,'$.binding.kind')='checkout'))
+           AND id>coalesce((SELECT max(id) FROM runtime_events WHERE task_id=?1 AND type='TASK_REOPENED'),0))",
+        [task],
+        |r| r.get(0),
+    )?)
+}
 pub const UNSTABLE_CHECKOUT: &str = "review_project_revision_unstable";
 
 /// This submission reports only a dead end. An earlier runtime observation

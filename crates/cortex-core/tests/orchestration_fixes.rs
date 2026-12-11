@@ -1359,6 +1359,87 @@ fn incomplete_command_attribution_still_requires_only_the_tasks_own_changes() {
     }
 }
 
+/// Issue 93: runtime verification began and was invalidated within 30 s by a
+/// change elsewhere in the shared checkout, returning the task to review.
+/// Verification compares the review's declared-scope binding: another task's edit
+/// outside the scopes neither refuses nor invalidates it, an edit of a bound file
+/// still does, and the record names the declared-scope binding. Only an approved
+/// whole-checkout binding invalidated by drift counts as exhausted external drift.
+#[test]
+fn verification_of_a_declared_scope_review_ignores_unrelated_changes() {
+    let record = json!({"changed_paths_complete":false,"changed_paths_reason":"outcome_unknown"});
+    let (_p, s, mut e, _o, packet) = attributed_review_scoped(record, &[], None);
+    assert_eq!(packet["review_binding"]["scope"], "declared_scopes");
+    read_task_files(&s);
+    approve(&s, &e).unwrap();
+    s.write(|db| review::advance_tx(db, "t")).unwrap();
+    assert_eq!(state(&s), "VERIFYING");
+    // Another task changes README.md and other/*: verification proceeds.
+    e.project_digest = Some("8".repeat(64));
+    s.write(|db| {
+        verification_preflight_tx(db, "t", &e)?;
+        assert_eq!(
+            review_changed_checkout_tx(db, "t", &e).unwrap_err().code(),
+            "verification_revision_unchanged"
+        );
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(state(&s), "VERIFYING");
+    // A file under the declared scope changes: verification refuses and the task
+    // returns to review.
+    e.task_files
+        .insert("src/generated.rs".into(), "file:644:changed".into());
+    s.write(|db| {
+        assert_eq!(
+            verification_preflight_tx(db, "t", &e).unwrap_err().code(),
+            "verification_review_revision_changed"
+        );
+        review_changed_checkout_tx(db, "t", &e)
+    })
+    .unwrap();
+    assert_eq!(state(&s), "REVIEWING");
+    let changed: Value = serde_json::from_str(
+        &s.read(|db| {
+            Ok(db.query_row(
+                "SELECT payload_json FROM runtime_events WHERE type='VERIFICATION_REVISION_CHANGED'",
+                [],
+                |r| r.get::<_, String>(0),
+            )?)
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(changed["binding"]["kind"], "task_files");
+    assert_eq!(changed["binding"]["scope"], "declared_scopes");
+    assert!(!s
+        .read(|db| review::external_drift_exhausted(db, "t"))
+        .unwrap());
+}
+
+/// A whole-checkout review keeps refusing on other actors' changes; past the
+/// rebind budget the refusal is charged to the runtime and marks the task's
+/// external drift as exhausted, so the next review admission uses a snapshot or a
+/// quiet checkout (`scheduler::policy::review_snapshot_candidate`).
+#[test]
+fn external_drift_past_the_rebind_budget_is_recorded_as_exhausted() {
+    let record = json!({"changed_paths_complete":false,"changed_paths_reason":"outcome_unknown"});
+    let (_p, s, mut e, _o, _) = attributed_review_scoped(record, &[], Some("[\".\"]"));
+    assert_eq!(bindings(&s)[0]["binding_scope"], "checkout");
+    let mut refusals = Vec::new();
+    for (i, c) in ['c', 'd', 'e', 'f', '7'].into_iter().enumerate() {
+        e.project_digest = Some(c.to_string().repeat(64));
+        refusals.push(preflight(&s, &format!("k{i}"), &e));
+    }
+    assert_eq!(
+        refusals.last().cloned().flatten().as_deref(),
+        Some("review_project_revision_unstable")
+    );
+    assert!(s
+        .read(|db| review::external_drift_exhausted(db, "t"))
+        .unwrap());
+}
+
 /// A node that declared the whole project leaves no narrower set: incomplete
 /// attribution then still binds the whole checkout.
 #[test]
