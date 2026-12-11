@@ -9,6 +9,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction};
 use serde_json::{json, Value};
 
 pub mod automatic;
+pub mod capability_claim;
 pub mod completion;
 pub mod diagnosis;
 pub mod domain;

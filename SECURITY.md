@@ -1901,7 +1901,9 @@ byte budget.
 
 The runtime rejects a failed worker result with `tool_unavailable` before
 publication when the submission lacks the capability name or obstacle detail.
-These fields are worker observations and grant no access.
+These fields are worker observations and grant no access. An execution worker's
+claim is also refused, at most twice per attempt, when the runtime observed no
+failure, refusal, denial or wait in that attempt; the refusal changes no access.
 
 The serving coordinator can make the first desktop package qualification
 designation during planning, but cannot override an existing designation.

@@ -28,7 +28,6 @@ const CONSTRAINT_BUDGET: usize = 5_000;
 const QUESTION_BUDGET: usize = 3_000;
 const SOURCE_BUDGET: usize = 2_000;
 const ATTEMPT_BUDGET: usize = 3_000;
-const RESERVATION_BUDGET: usize = 1_500;
 const COMMAND_BUDGET: usize = 3_000;
 const VERIFICATION_BUDGET: usize = 6_000;
 const EVENT_PAYLOAD_CHARS: usize = 1_500;
@@ -910,13 +909,18 @@ pub fn trim_for_worker(context: &mut Value, own_assignment: &str) {
         let (own, others): (Vec<Value>, Vec<Value>) = rows
             .into_iter()
             .partition(|a| a["assignment"] == own_assignment);
+        // The worker's own attempt keeps its identity only: channel, engine session,
+        // owner epoch and provisioning step are runtime bookkeeping, not work facts.
+        let mut shown: Vec<Value> = own
+            .into_iter()
+            .map(|a| json!({"attempt":a["attempt"],"assignment":a["assignment"],"role":a["role"]}))
+            .collect();
         if !others.is_empty() {
-            let mut shown = own;
             shown.push(json!({"other_attempts":others.len(),
                 "note":"current_nodes carries each node's assignment and status"}));
-            context["attempts"] = json!(shown);
             trimmed.push("attempts");
         }
+        context["attempts"] = json!(shown);
     }
     // Nodes: the worker's own node and the nodes it depends on keep their detail; the
     // rest are identifiers with status, the report to read and nothing else.
@@ -1057,16 +1061,10 @@ pub fn snapshot_untrimmed_for(
         &format!("SELECT json_object('attempt',attempt_id,'role',role_id,'assignment',idempotency_key,
         'channel',channel_id,'engine_session',engine_session_ref,'step',step,'status',status,'owner_epoch',owner_epoch)
         {af} ORDER BY rowid DESC"), task, rows_for(ATTEMPT_BUDGET))?, ATTEMPT_BUDGET, "current_nodes carries each node's assignment and status", n);
-    // Capacity reservations are runtime scheduling state no coordinator decision uses;
-    // only a worker capsule carries them.
-    let rf = "FROM capacity_reservations WHERE task_id=?";
-    let reservations = if own_assignment.is_some() {
-        Some(clip("capacity", fetch(db,
-        &format!("SELECT json_object('id',reservation_id,'attempt',attempt_id,'kind',kind,'state',state)
-        {rf} ORDER BY rowid DESC"), task, rows_for(RESERVATION_BUDGET))?, RESERVATION_BUDGET, "released reservations are history only", n))
-    } else {
-        None
-    };
+    // Capacity reservations are runtime scheduling state no coordinator or worker
+    // decision uses. A worker that read `"kind":"worker","state":"reserved"` rows
+    // took them for exhausted capacity and gave up (owner store 2026-12-11), so no
+    // capsule carries them.
     // Match modern and legacy finished events separately so the receipt
     // expression index can find the outcome and the legacy NULL-receipt rows.
     let uf = "FROM runtime_events s WHERE s.task_id=? AND s.type='NATIVE_COMMAND_STARTED'
@@ -1198,9 +1196,6 @@ pub fn snapshot_untrimmed_for(
     }
     if command_events > COMMAND_EVENT_COUNT_LIMIT {
         context["command_events_not_restated_is_lower_bound"] = json!(true);
-    }
-    if let Some(reservations) = reservations {
-        context["capacity"] = json!(reservations);
     }
     if context.to_string().chars().count() > MAX_CHARACTERS {
         return Err(CoreError::Refused("coordinator_recovery_context_limit"));

@@ -6123,6 +6123,11 @@ impl GatewayCore for CorePolicy {
             }
             {
                 use crate::native_turn_guard::Outcome;
+                // A refused or failed call is an observed failure of this attempt for a
+                // later capability blocker (`capability_claim`).
+                if name != "result_submit" && !matches!(&result, Ok(v) if v["isError"] != true) {
+                    crate::native_results::note_tool_refusal(&credentials.channel_id);
+                }
                 match &result {
                     Ok(v) if v["isError"] == true => {
                         let code = v["structuredContent"]["code"]

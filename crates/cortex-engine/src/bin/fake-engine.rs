@@ -3670,7 +3670,9 @@ pub async fn main() {
                                 arguments["goal_coverage"] = json!([{"id":"goal","delivered":false}]);
                             }
                         }
-                        json!({"name":"result_submit","arguments":arguments})
+                        let tool_failure = arguments["assignment_outcome"] == "failed"
+                            && arguments["blocker"]["kind"] == "tool_unavailable";
+                        json!({"name":"result_submit","arguments":arguments,"__fixture_tool_failure":tool_failure})
                     };
                     let params = contract_defaults(params, mode);
                     Some(format!("call:{params}"))
@@ -3736,6 +3738,13 @@ pub async fn main() {
                         .unwrap()
                         .remove("__fixture_drop_terminal_ack")
                         == Some(Value::Bool(true));
+                    // A fixture whose result names a missing tool first reports that tool's
+                    // failed call, as a real engine does before such a result.
+                    let tool_failure = params
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("__fixture_tool_failure")
+                        == Some(Value::Bool(true));
                     // A fixture that tests a missing contract field opts out of the defaults.
                     if params
                         .as_object_mut()
@@ -3770,6 +3779,15 @@ pub async fn main() {
                     };
                     for text in &before {
                         wire::write_frame(&mut output, &chunk(text)).await.unwrap();
+                    }
+                    if tool_failure {
+                        for update in [
+                            json!({"sessionUpdate":"tool_call","toolCallId":"fixture-failed-call","title":"fixture-tool --run","kind":"execute","status":"in_progress"}),
+                            json!({"sessionUpdate":"tool_call_update","toolCallId":"fixture-failed-call","status":"failed",
+                                "rawOutput":{"exit_code":127,"stderr":"fixture-tool: command not found"}}),
+                        ] {
+                            wire::write_frame(&mut output,&json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":update}})).await.unwrap();
+                        }
                     }
                     if mode.starts_with("desktop-") {
                         for update in [

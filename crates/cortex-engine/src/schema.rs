@@ -851,7 +851,7 @@ pub fn catalogue(role: &str, profile: Option<&str>, stage: Option<&str>) -> Resu
                 blocker["if"] = json!({"required":["kind"],"properties":{"kind":{"enum":["tool_unavailable"]}}});
                 blocker["then"] = json!({"required":["capability"]});
                 let kind = &mut blocker["properties"]["kind"]["description"];
-                *kind = json!(format!("{} For tool_unavailable, blocker.capability is required and must identify the exact missing capability.", kind.as_str().unwrap_or_default()));
+                *kind = json!(format!("{} For tool_unavailable, blocker.capability is required and must identify the exact missing capability. An execution attempt's tool_unavailable is refused while the attempt observed no failure (a failed or refused tool call, a denied permission, a failed command or a resource wait): continue the work instead.", kind.as_str().unwrap_or_default()));
             }
         }
     }

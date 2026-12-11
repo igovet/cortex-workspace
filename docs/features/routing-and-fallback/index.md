@@ -1290,6 +1290,15 @@ fix node inherits `complexity`, `work_kind`, `provider`, `model` and `model_reas
 from the node it fixes, and a review node routes as `review` work at the highest
 complexity of the nodes it reviews, with no provider or model hint.
 
+An execution attempt that failed with a `tool_unavailable` blocker while the
+runtime observed no failure of that attempt (see
+[result submission](../markdown-reports/index.md#result-submission-arguments))
+marks its engine and model: later execution routes of the same task, since it
+was last reopened, avoid that model and prefer another engine whenever the usable
+routes offer one (`unobserved_blocker_routes` on the routed node). A replanned
+node can carry a new id, so the whole task counts. A pin or an owner list with no
+other usable route keeps the route.
+
 A reviewer's route avoids the models of the execution nodes it judges (and prefers
 another engine) whenever the usable routes offer one; see
 [orchestration](../orchestration/index.md#coordinator-return-budget) for the recorded

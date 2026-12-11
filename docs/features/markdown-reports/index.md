@@ -150,6 +150,16 @@ absence or refusal in `blocker.detail`. The runtime refuses an incomplete
 blocker before publishing the result, so the worker can continue in the same
 attempt or describe the actual obstacle.
 
+An execution worker's `tool_unavailable` failure also needs a failure the
+runtime observed in the same attempt: a failed tool call the engine reported
+(other than `result_submit`), a refused channel tool call, a denied or cancelled
+permission, a command diagnostic, a failed or nonzero command, an access request,
+a resource or write-conflict wait, or a failed check cited in the result. Without
+one, `result_submit` refuses with `capability_blocker_unobserved`: nothing ended
+the assignment, its tools are available, and the worker continues in the same
+session or names the exact call that failed. After two such refusals in one
+attempt the claim is recorded as submitted, so the refusal never loops.
+
 ## Report reads
 
 Report reads use bounded cursors and exact report identities. Workers receive
