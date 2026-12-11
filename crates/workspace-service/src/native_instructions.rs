@@ -208,14 +208,12 @@ pub(crate) fn skill_ids(name: &str) -> Vec<&'static str> {
 /// the installed engine offers no switch that stops assistant text, and the
 /// runtime records whatever text is generated.
 pub(crate) const TOOL_CALLS_ONLY: &str = "# Output rule: tool calls only\n\n\
-This session is a delegated Cortex worker. While work remains, write no assistant text at all: every response consists only of tool calls. \
-Do not write a plan, an announcement of the next step, a progress update, a status note, a finding, a summary or an acknowledgement as assistant text, \
-not before the first tool call, not between tool calls and not after a tool result. \
-Nobody reads that text as part of your work; the runtime records any text you generate in the worker's activity. \
-Put everything you need to communicate into tool arguments: findings, decisions, assumptions, risks and the report go into the structured result \
-(`result_submit` or an owned report draft), and a genuine owner question goes through `ask_question`. \
-Wherever the instructions below say to explain, state, describe, say or report something, they mean the content of those tool arguments, never assistant text. \
-After the final tool call, end the turn without text, or with at most one short sentence; it never replaces the structured result.\n\n";
+This session is a delegated Cortex worker. While work remains, respond only with tool calls: no plan, announcement, \
+progress note, finding or summary as assistant text. Nobody reads that text; the runtime only records it. \
+Findings, decisions, risks and the report go into tool arguments (`result_submit` or an owned report draft), \
+and a genuine owner question goes through `ask_question`. \
+Wherever the instructions below say to explain, state or report something, they mean those tool arguments. \
+After the final tool call, end the turn without text, or with at most one short sentence.\n\n";
 /// Closing restatement of [`TOOL_CALLS_ONLY`], the last text of the prompt.
 pub(crate) const TOOL_CALLS_ONLY_AGAIN: &str = "\n# Output rule: tool calls only (repeated)\n\n\
 While work remains, respond only with tool calls: no plan, announcement, progress update, finding or summary as assistant text before, between or after tool calls. \
@@ -246,11 +244,11 @@ pub(crate) fn append_competencies(text: &mut String, ids: &[String]) -> CoreResu
     }
     Ok(assembled)
 }
-const CODE_MODE_SHEET_BUDGET: usize = 8_000;
+const CODE_MODE_SHEET_BUDGET: usize = 6_000;
 
 /// The names Claude can call. A bare Cortex name (`project_edit`) is reported as an
 /// unavailable tool by this engine and cost workers extra calls.
-const CLAUDE_TOOL_NAMES: &str = "\nCall every Cortex tool by its full engine name `mcp__cortex__<name>`, for example `mcp__cortex__project_edit`. The bare name is not callable on this engine. A call whose arguments cannot be parsed changes nothing: resend it with valid JSON escaping, or split a large edit into smaller calls.\n";
+const CLAUDE_TOOL_NAMES: &str = "\nCall every Cortex tool by its full engine name `mcp__cortex__<name>`, for example `mcp__cortex__project_edit`. The bare name is not callable on this engine.\n";
 
 /// The role/stage comes from Core's authenticated channel, not an engine request.
 /// Only the tools actually served on that channel appear in the Codex supplement.
@@ -279,11 +277,11 @@ pub(crate) fn compose(name: &str, stage: Option<&str>, engine: EngineKind) -> Co
         text.push_str(TOOL_CALLS_ONLY);
     }
     text.push_str(&p.body);
-    text.push_str("\n## Native capability boundary\n\nThis host is partially migrated. Only the tools advertised on this channel are available. Missing capabilities must be reported, never replaced with native engine mutations or invented receipts.\n");
+    text.push_str("\n## Native capability boundary\n\nOnly the tools advertised on this channel are available. Report a missing capability; never replace it with native engine mutations or invented receipts.\n");
     if tools.iter().any(|tool| tool["name"] == "outside_command") {
-        text.push_str("\nFor an in-scope host operation that needs outside_command, request it through this channel. In Workspace Auto this includes writing probes and installing dependencies in a linked checkout for any role. Use the tool directly without asking the owner to authorize ordinary writes. The runtime evaluates each request under the current access mode. Report an access blocker with the actual refusal and respect a denial.\n");
-        text.push_str("\nA sudo preflight result of password_needed records that sudo -n true did not succeed. When the task permits the privileged operation and allows password prompts, submit the exact operation through outside_command with plain sudo so Workspace can show the owner its private Password for sudo prompt if needed. Keep passwords out of chat, questions and command arguments. Follow the command receipt through settlement and respect an actual refusal or cancellation.\n");
-        text.push_str("\nBefore a Docker test on a shared daemon, read the launcher and Compose files from the actual execution checkout. Check explicit project and resource names, host ports and paths, external volumes and networks, and the lock shared by all callers. A linked checkout can have a different lock inode while Docker resource names stay global. For a new disposable stack whose launcher and project rules permit a distinct name, opt into CORTEX_COMPOSE_PROJECT_NAME from the linked worker checkout by passing it to the supported launcher or Compose project option. Use the same name for inspection and cleanup, and isolate the other resources as well. If the launcher lacks an override, use a private copy only when project rules permit it and the same check and cleanup still apply. A project-required fixed name needs an authorized isolated daemon or verified exclusive use across all callers. Do not start or clean that stack while another run owns it or its ownership is unknown.\n");
+        text.push_str("\nFor an in-scope host operation that needs outside_command, call it directly; in Workspace Auto that includes probes and dependency installs in a linked checkout. The runtime evaluates each request under the current access mode: report a refusal as returned and respect a denial.\n");
+        text.push_str("\nA sudo preflight result of password_needed only records that sudo -n true failed. When the task permits the privileged operation and allows password prompts, submit the exact operation through outside_command with plain sudo so Workspace can show the owner its private Password for sudo prompt. Keep passwords out of chat, questions and command arguments.\n");
+        text.push_str("\nBefore a Docker test on a shared daemon, read the launcher and Compose files from the actual execution checkout and check project and resource names, ports, paths, external volumes and networks, and the lock all callers share; a linked checkout can have a different lock inode while Docker resource names stay global. For a disposable stack the project lets you rename, opt into CORTEX_COMPOSE_PROJECT_NAME through the launcher or Compose project option and use that name for inspection and cleanup. A project-required fixed name needs an authorized isolated daemon or verified exclusive use across all callers; never start or clean a stack another run owns or whose ownership is unknown.\n");
     }
     if tools.iter().any(|tool| {
         matches!(
@@ -297,12 +295,12 @@ pub(crate) fn compose(name: &str, stage: Option<&str>, engine: EngineKind) -> Co
             )
         )
     }) {
-        text.push_str("\nIn new and revised plans, keep each owner restriction attached to the operation it governs. A failed sudo -n true preflight is a host observation. Record it separately from owner restrictions. Preserve an explicit no-sudo restriction for its stated scope. If a later owner request needs privilege and the earlier restriction may still cover it, ask whether the restriction applies to that operation before assigning privileged work. Use the owner question tool when offered or ask in the conversation during live steering. For a permitted privileged host operation, plan for the owner's private sudo prompt if authentication is needed.\n");
-        text.push_str("\nIf an existing external operation is still making progress, keep its identity and completed evidence in the next plan or handoff. Give the observer the exact run identity and a verified status source that updates while the observer is idle. When observation needs only reads, plan it as read-only and keep notes in the private report, without writing a checkout log. This lets independent review run during the wait. Keep a compatible wait on its existing assignment. If no compatible publisher is available, make that an explicit prerequisite or use a supported producer notification. Reassign monitoring only when the observation route or required work has changed.\n");
-        text.push_str("\nTreat Docker availability in host preflight as daemon reachability. Plan Docker verification using the actual execution checkout's launcher and project rules. Prefer an authorized separate test stack with isolated ports, volumes, networks, paths and locks when the project permits it. Preserve a required fixed project name and confirm how all callers share exclusive access or use an authorized isolated daemon. If an exact resource is busy, gather scoped evidence of the holder and use a supported producer status or notification if available. Continue independent checks while that resource is occupied. A Compose label alone does not establish a live holder or a compatible status source.\n");
+        text.push_str("\nIn new and revised plans, keep each owner restriction attached to the operation it governs. A failed sudo -n true preflight is a host observation, not an owner restriction. Preserve an explicit no-sudo restriction for its stated scope; when a later request needs privilege the restriction may cover, ask whether the restriction applies to that operation before assigning privileged work. A permitted privileged operation can use the owner's private sudo prompt.\n");
+        text.push_str("\nKeep an external operation that is still progressing, with its identity and completed evidence, in the next plan or handoff. Give its observer the exact run identity and a verified status source that updates while the observer is idle; when observing needs only reads, plan it as read-only and keep notes in the private report, so review can run during the wait. Keep a compatible wait on its existing assignment, and reassign monitoring only when the observation route or required work changed.\n");
+        text.push_str("\nTreat Docker availability in host preflight as daemon reachability. Plan Docker verification from the execution checkout's launcher and project rules, preferring an authorized separate stack with isolated ports, volumes, networks, paths and locks. Preserve a required fixed project name and establish exclusive use or an isolated daemon. A Compose label alone does not establish a live holder or a compatible status source.\n");
     }
     if tools.iter().any(|tool| tool["name"] == "external_job_wait") {
-        text.push_str("\nWhen the only remaining work is to observe an existing external operation, check whether its producer already updates a supported status artifact independently of this worker. Use external_job_wait for the verified source and exact run, then end the turn when Cortex confirms the wait. After a deadline, a read-only observer can continue waiting for that same run in the current assignment. If the available evidence is an unsupported snapshot or needs this worker to keep polling, preserve the observations and request a revised observation route when that tool is offered. In-progress status by itself is not a failure or work for another role. Treat the producer's status as an observation when you verify the result.\n");
+        text.push_str("\nObserving an existing external operation: Use external_job_wait for the verified source and exact run when its producer updates a supported status artifact on its own, then end the turn once Cortex confirms the wait. If the only evidence is an unsupported snapshot or would need you to keep polling, keep the observations and request a revised observation route. In-progress status alone is not a failure, and the producer's status is an observation, not verification.\n");
     }
     let discovery = if engine == EngineKind::Claude {
         "`mcp__cortex__tools_discover`"
@@ -310,12 +308,12 @@ pub(crate) fn compose(name: &str, stage: Option<&str>, engine: EngineKind) -> Co
         "`tools_discover`"
     };
     if tools.iter().any(|tool| tool["name"] == "project_read") {
-        text.push_str("\nFor a reference to a project skill, use only the startup Project skills catalogue for this execution checkout. Match the owner's request to the listed names and descriptions. When the catalogue continues, use the advertised list_project_skills tool to complete the selection before deciding a match is missing or ambiguous. Read the selected entry through the advertised read_skill tool. An empty catalogue means project skills are unavailable in this session. Never search for skills in the checkout, HOME, global engine skill directories, sibling projects or other checkouts. If a request to use a skill does not identify a unique published match, or the request leaves using an existing skill versus creating one unclear, ask one focused owner question through the advertised question route. This applies in every language. Use an explicitly selected bundled skill through its role-approved read_skill entry.\n");
+        text.push_str("\nProject skills come only from the startup Project skills catalogue for this execution checkout (complete it with list_project_skills when the catalogue continues) and are read through read_skill; an empty catalogue means none are available. Never search for skills in the checkout, HOME, engine skill directories or other projects. If a skill request does not identify one published entry, or it is unclear whether to use or create a skill, ask one focused owner question. Use an explicitly selected bundled skill through its read_skill entry.\n");
     } else {
-        text.push_str("\nUse only the bundled skill entries available to this role through read_skill. Do not look for other skills in HOME, global engine skill directories, or other projects.\n");
+        text.push_str("\nUse only the bundled skill entries available to this role through read_skill.\n");
     }
     text.push_str(&format!(
-        "\nUse {discovery} only for the Cortex server's active tools and schemas. For external MCP tools, including code indexes, use the engine's tool list or search if offered. Read the tool's live description and schema and use the exact name advertised by the engine. Do not substitute the Cortex namespace or infer a tool name from a display title. If the code index offers no text search, search the task checkout with project_search (file contents) and project_glob (file names) where offered, otherwise with rg or grep through command_run where available. For other missing external tools, use authorized project reads where available. Do not guess a tool name.\n\nAfter a JSON parsing error, split a large edit into smaller independent changes.\n"
+        "\nUse {discovery} only for the Cortex server's tools. For external MCP tools, such as code indexes, use the engine's tool list or search if offered and the exact name advertised by the engine. Do not guess a tool name. If the code index offers no text search, search the task checkout with project_search (file contents) and project_glob (file names) where offered, otherwise with rg or grep through command_run where available; for other missing external tools, use authorized project reads where available. After a JSON parsing error, split a large edit into smaller changes.\n"
     ));
     if engine == EngineKind::Claude {
         text.push_str(CLAUDE_TOOL_NAMES);
@@ -352,6 +350,9 @@ pub(crate) fn compose(name: &str, stage: Option<&str>, engine: EngineKind) -> Co
             "project_read",
             "project_edit",
             "plan_submit",
+            "steer_plan",
+            "steer_worker",
+            crate::native_release_verification::TOOL,
             "read_skill",
         ];
         tools.sort_by_key(|t| {
@@ -904,5 +905,35 @@ mod tests {
             &serde_json::json!({"required":["n"],"properties":{"n":{"type":"integer","minimum":1,"maximum":3},"choice":{"enum":["a","b"]}}}),
         );
         assert!(s.contains("n=") && s.contains("1..3") && s.contains("choice?="));
+    }
+
+    /// Session-start instructions stay small: before the 2026-12 prompt audit a Codex
+    /// worker started with about 39,000 characters of role instructions. A part that
+    /// grows past these bounds should replace text, not add to it. The test prints the
+    /// measured sizes (`--nocapture`) together with the served tool descriptions.
+    #[test]
+    fn startup_instructions_stay_within_budget() {
+        for (name, stage, other_budget, codex_budget) in [
+            ("orchestrator", None, 16_500, 22_500),
+            ("worker-general", Some("execution"), 17_000, 22_000),
+            ("worker-explorer", Some("execution"), 17_000, 22_000),
+            ("worker-code-reviewer", Some("review"), 17_500, 22_000),
+            ("worker-build-verification", Some("execution"), 17_000, 22_000),
+            ("worker-senior-consultant", Some("execution"), 10_000, 14_000),
+        ] {
+            let role = if name == "orchestrator" { "coordinator" } else { "worker" };
+            let tools: Vec<Value> = schema::catalogue(role, (role == "worker").then_some(name), stage)
+                .unwrap()
+                .into_iter()
+                .filter(|t| supports(stage, t["name"].as_str().unwrap_or("")))
+                .collect();
+            let tool_json: usize = tools.iter().map(|t| t.to_string().chars().count()).sum();
+            for engine in [EngineKind::Claude, EngineKind::Codex, EngineKind::OpenCode] {
+                let size = compose(name, stage, engine).unwrap().chars().count();
+                println!("{name} {stage:?} {engine:?}: instructions={size} tool_json={tool_json}");
+                let budget = if engine == EngineKind::Codex { codex_budget } else { other_budget };
+                assert!(size <= budget, "{name} {engine:?}: {size} > {budget}");
+            }
+        }
     }
 }

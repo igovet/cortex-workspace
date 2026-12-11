@@ -477,7 +477,7 @@ impl Roles {
                 .map(|(id, text)| format!("### Skill `{id}`\n\n{text}"))
                 .collect();
             parts.push(format!(
-                "## Skills already included\n\nThese skills apply to almost every session of your kind, so the runtime includes them here in full. Follow them from your first action; do not read them again with `read_skill`.\n\n{}",
+                "## Skills already included\n\nThey apply to every session of your kind; do not read them again with `read_skill`.\n\n{}",
                 body.join("\n\n")
             ));
         }
@@ -487,7 +487,7 @@ impl Roles {
                 .map(|(id, trigger)| format!("- `{id}` -- {trigger}"))
                 .collect();
             parts.push(format!(
-                "## Skills, and when to read one\n\nThe `read_skill` tool on the `cortex` MCP server returns one skill by its exact name from the list below; use it, not an engine-native skill loader. When an action below becomes necessary, call Cortex MCP `read_skill` with that id before the action, then follow its body. Do not read skills whose trigger has not arisen or re-read skills already included above:\n{}",
+                "## Skills, and when to read one\n\nWhen a trigger below arises, read that skill by its id with the Cortex `read_skill` tool (not an engine-native skill loader) before acting, then follow it:\n{}",
                 lines.join("\n")
             ));
         }

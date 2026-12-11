@@ -33,7 +33,7 @@ bounded by construction and never stops a task for size:
   (`NATIVE_TURN_DEGENERATE`), guidance, routing and delivery events. The list is
   `NOISE` in `crates/cortex-core/src/recovery_context.rs`; a busy worker turn
   therefore no longer pushes the plan, verification and answer decisions out of
-  the 6,000-character decision budget. The runtime finds the newest retained
+  the 4,000-character decision budget. The runtime finds the newest retained
   decisions by event type and reads the matching payloads. `command_events_not_restated` counts the
   command events up to 1,024. When more events exist,
   `command_events_not_restated_is_lower_bound` is true. The separate
@@ -44,10 +44,14 @@ bounded by construction and never stops a task for size:
   recovery event can record that the outcome remains unknown. The journal
   preserves that disposition, and an outcome must come from its retained
   evidence.
-- No capsule carries capacity reservations or other scheduling bookkeeping. A
-  worker capsule's `attempts` keeps only its own attempt's identity (attempt,
-  assignment, role) and a count of the others; channel, engine session, owner
-  epoch and provisioning step stay in the store. A worker that read reserved
+- No capsule carries capacity reservations or other scheduling bookkeeping. The
+  coordinator capsule's `attempts` rows carry attempt, role, assignment, step and
+  status; channel, engine session and owner epoch stay in the store because no
+  tool accepts them. A worker capsule's `attempts` keeps only its own attempt's
+  identity (attempt, assignment, role) and a count of the others. Retained
+  command-wait outcomes (`command_wait_history`) appear only in a worker
+  capsule, for its own assignment: the coordinator runs no commands and reads
+  results through `current_nodes`. A worker that read reserved
   capacity rows took them for exhausted capacity and gave up.
 - The full capsule is sent once per context generation (session open, session
   replacement, observed compaction). Later prompts in the same generation whose
@@ -71,8 +75,10 @@ bounded by construction and never stops a task for size:
   identifier. Objectives, scopes, dependency lists and results fall back through
   shorter previews (with `size_chars` and `sha256`); at the last tier the result
   prose is omitted (`result_omitted`, read the report by its `report_ref`) until
-  the whole list fits its budget, which is guaranteed for the 64-node,
-  8,000-character plan admission maximum. The recipient worker's own objective
+  the richer tiers fit 18,000 characters; the identifier-only last tier fits
+  34,000, which is guaranteed for the 64-node, 8,000-character plan admission
+  maximum. The richest tier keeps objectives up to 1,200 and results up to 1,500
+  characters: a completed node's full result is its report, read by `report_ref`. The recipient worker's own objective
   is always complete.
 - `constraints` lists the owner's messages to a working task (`owner_steering`
   rows, id `steering:<n>`, with their `deny_write`/`allow_write` paths and
