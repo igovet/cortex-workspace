@@ -618,6 +618,8 @@ fn process_inside(path: &Path) -> bool {
 /// the same content in that HEAD or in the project checkout, and no process works inside it.
 /// The decision is recorded as the same discard decision the owner would make, bound to the
 /// copy's exact loss digest, so the cleanup pass removes the folder (forced) and its branch.
+/// A copy whose only content is the uncommitted state seeded into it at provisioning is
+/// closed without a question and left in place ([`super::seeded::retire_tx`]).
 pub(super) fn auto_dispose_tx(db: &Connection, task: &str, assignment: &str) -> CoreResult<bool> {
     let Some(retained) = observed(db, task, assignment)? else {
         return Ok(false);
@@ -625,14 +627,25 @@ pub(super) fn auto_dispose_tx(db: &Connection, task: &str, assignment: &str) -> 
     if retained.path.exists() && process_inside(&retained.path) {
         return Ok(false);
     }
-    if retained.tree.has_ignored_entries().unwrap_or(true) {
-        return Ok(false);
-    }
-    let Ok(unique) = retained.tree.unique_work(&retained.logical) else {
-        return Ok(false);
+    let unique = if retained.tree.has_ignored_entries().unwrap_or(true) {
+        None
+    } else {
+        retained.tree.unique_work(&retained.logical).ok()
     };
-    if !unique.is_empty() {
-        return Ok(false);
+    if !unique.as_ref().is_some_and(|unique| unique.is_empty()) {
+        // The copy may still hold only the uncommitted project state that provisioning
+        // seeded into it (another task's or the owner's work, recorded in the baseline
+        // journal). That is no work of this assignment: close the record and keep the
+        // folder, without a question.
+        let binding = &retained.binding;
+        return super::seeded::retire_tx(
+            db,
+            task,
+            assignment,
+            &retained.tree,
+            binding.current_revision,
+            &binding.source_head,
+        );
     }
     let loss = retained.tree.loss()?;
     let binding = &retained.binding;

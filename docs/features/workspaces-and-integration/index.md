@@ -120,6 +120,31 @@ assignment references and the observed failure category. Where it can verify
 the preserved worktree, Cortex asks the owner to keep it separately or require
 integration. The original checkout stays available while that decision is open.
 
+Cortex does not ask about a copy that holds no work of the task:
+
+- A copy whose commits and changed files are all already in the project's
+  HEAD or checkout is discarded by the runtime (`ASSIGNMENT_WORKTREE_DISCARD_DECIDED`
+  with `decided_by: runtime`, then `ASSIGNMENT_WORKTREE_AUTO_DISPOSED`). The
+  cleanup pass then removes it.
+- A copy provisioned from a checkout with uncommitted work starts with that
+  work copied in. Provisioning records each seeded path and its content
+  fingerprint in the copy's baseline journal. When the copy has no commit above
+  its base and every file still matches that journal, it holds only the seed.
+  This covers the same paths and content, with nothing added, changed or
+  restored, and no ignored output other than seeded or reproducible output. The
+  seed is someone else's in-progress work, so the runtime retires the copy
+  without a question, even when the checkout has since changed. The event is
+  `ASSIGNMENT_WORKTREE_RETIRED` with `reason: runtime_retained_seeded_checkout`,
+  `closed_by: runtime`, `seeded_files` and a `seed_digest` of the journal. The
+  folder and branch are left in place. The cleanup pass removes them only
+  after the task is over and its own unchanged proof passes. This applies
+  only while nothing was accepted from the assignment and no process works
+  inside the copy. Any difference from the seed counts as work, and the owner
+  is asked as before.
+
+When the runtime settles every unresolved copy this way, the plan is judged
+in the same submission instead of being held.
+
 A recorded assignment copy that the runtime can no longer reach is settled by
 the runtime before it judges the next plan; the owner is never asked to repair
 the record, and the coordinator is told not to. With no live worker in it:

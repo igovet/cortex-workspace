@@ -24,6 +24,8 @@ pub(crate) mod recovery;
 mod retained_ignored;
 #[path = "assignments/review.rs"]
 pub(crate) mod review;
+#[path = "assignments/seeded.rs"]
+pub(crate) mod seeded;
 #[path = "assignments/sprint.rs"]
 pub(crate) mod sprint;
 pub use review::{
@@ -367,6 +369,11 @@ pub(crate) fn hold_submission_tx(
                 .optional()?;
             break;
         }
+    }
+    // Every copy was settled by the runtime itself (nothing unique, or only the state seeded
+    // at provisioning): the plan is judged now instead of being held for another round.
+    if question.is_none() && !unreachable && !unsettled(db, task)? {
+        return Ok(None);
     }
     if question.is_none() {
         let (phase, revision) = crate::lifecycle::domain::task_tx(db, task)?;
@@ -3034,6 +3041,7 @@ mod tests {
     include!("assignments/missing_tests.rs");
     include!("assignments/required_disposition_tests.rs");
     include!("assignments/reproducible_output_tests.rs");
+    include!("assignments/seeded_tests.rs");
     use crate::{lifecycle::TaskMachine, OpenMode, ProjectKey, StoreChannel};
     use std::{
         fs,
