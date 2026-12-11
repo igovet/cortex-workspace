@@ -197,7 +197,18 @@ pub fn build_engines(root: &Path, output: &Path) -> Res<()> {
     let archive = scratch.0.join("node.tar.xz");
     run(
         Command::new("curl")
-            .args(["-fsSL", "--proto", "=https", "--tlsv1.2", "-o"])
+            .args([
+                "-fsSL",
+                "--proto",
+                "=https",
+                "--tlsv1.2",
+                "--retry",
+                "5",
+                "--retry-all-errors",
+                "--retry-delay",
+                "3",
+                "-o",
+            ])
             .arg(&archive)
             .arg(format!(
                 "https://nodejs.org/dist/v{version}/{archive_name}.tar.xz"
