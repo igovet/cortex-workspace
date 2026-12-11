@@ -16,6 +16,11 @@ async fn open(root: &std::path::Path) -> Arc<Runtime> {
     )
 }
 
+/// How long the fixture task has been idle: past the liveness grace and well under the stall threshold, so a slow
+/// restart between setup and the sweep never turns the liveness recovery under test into a stall question.
+const IDLE: i64 = 300;
+const _: () = assert!(IDLE > cortex_core::lifecycle::liveness::GRACE_SECS && IDLE + 120 < cortex_core::lifecycle::stall::STALL_SECS);
+
 /// An EXECUTING task whose recorded events are `age` seconds old.
 async fn executing(runtime: &Runtime, age: i64) {
     runtime
@@ -81,7 +86,7 @@ async fn an_executing_task_without_a_driver_is_handed_to_its_coordinator_and_rep
     let root = std::env::temp_dir().join(format!("liveness-{}", crate::identity().unwrap()));
     std::fs::create_dir(&root).unwrap();
     let runtime = open(&root).await;
-    executing(&runtime, 600).await;
+    executing(&runtime, IDLE).await;
     assert_eq!(runtime.liveness_sweep().await.unwrap(), 1);
     assert_eq!(recoveries(&runtime).await, 1);
     // The ordinary technical stop: the task is owed a coordinator continuation.
@@ -109,7 +114,7 @@ async fn a_recovery_that_returns_the_task_to_executing_waits_out_its_backoff() {
     let root = std::env::temp_dir().join(format!("liveness-backoff-{}", crate::identity().unwrap()));
     std::fs::create_dir(&root).unwrap();
     let runtime = open(&root).await;
-    executing(&runtime, 600).await;
+    executing(&runtime, IDLE).await;
     assert_eq!(runtime.liveness_sweep().await.unwrap(), 1);
     for _ in 0..3 {
         // The continuation failed and left the task as it was.
@@ -140,7 +145,7 @@ async fn a_task_waiting_on_the_owner_or_driven_is_left_alone() {
     let root = std::env::temp_dir().join(format!("liveness-waits-{}", crate::identity().unwrap()));
     std::fs::create_dir(&root).unwrap();
     let runtime = open(&root).await;
-    executing(&runtime, 600).await;
+    executing(&runtime, IDLE).await;
     // A live driver.
     let (cancel, _cancelled) = watch::channel(false);
     let (done, finished) = watch::channel(false);
@@ -176,7 +181,7 @@ async fn a_restart_finds_the_violation_again() {
     let root = std::env::temp_dir().join(format!("liveness-restart-{}", crate::identity().unwrap()));
     std::fs::create_dir(&root).unwrap();
     let first = open(&root).await;
-    executing(&first, 600).await;
+    executing(&first, IDLE).await;
     first.shutdown().await;
     drop(first);
     let second = open(&root).await;
