@@ -1,6 +1,8 @@
 // @vitest-environment jsdom
 import { createRoot } from "solid-js";
 import { render } from "solid-js/web";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mountPhone, PAIR_WORDS, Workspace, type PhoneMachine, type PhoneShell, type PhoneState } from "../src";
 import type { PhoneNotificationWords, PhoneTap } from "../src/phone-shell";
@@ -520,6 +522,50 @@ describe("the phone shell of the shared interface", () => {
     expect(app.back()).toBe(true); await settle();
     expect(location.pathname).not.toMatch(/archive$/);
   });
+});
+
+it("opens the work panel as a full-screen sheet with its own Back, closed by Android Back, its frame fixed and its composer at the bottom", async () => {
+  const f = fakeShell({ active: "a", machines: [machine("a", "Workstation")] });
+  const s = service(["projects.list", "machine.call"]);
+  s.answers["service.capabilities"] = () => ({ methods: ["projects.list", "machine.call"], machine: true });
+  s.answers["projects.list"] = () => [{ projectId: "p", displayName: "Project", canonicalRoot: "/p", activation: {} }];
+  s.answers["project.snapshot"] = () => snapshot("1", [wireTask({ executionId: "e", phase: "execution", runtimeState: "EXECUTING", executionState: "running" })]);
+  s.answers["machine.call"] = raw => ({ ok: true, result: (raw as { op: string }).op === "workers" ? [] : { tasks: {}, sprints: [] } });
+  f.transports.set("a", s);
+  const app = await mount(f.shell);
+  history.pushState(null, "", "/m/local/t/task-1/workers");
+  window.dispatchEvent(new PopStateEvent("popstate"));
+  await settle();
+  const dock = () => document.querySelector<HTMLElement>("aside.work-dock")!;
+  expect(dock().hidden).toBe(false);
+  // The sheet's own header: Back first, then the tabs, all in one fixed band above the content.
+  const top = dock().querySelector(".work-dock-top")!;
+  expect(top.firstElementChild?.getAttribute("aria-label")).toBe("Close work panel");
+  expect(top.querySelector(".work-dock-head nav")).toBeTruthy();
+  expect(top.nextElementSibling?.classList.contains("work-dock-content")).toBe(true);
+  // The conversation behind the sheet takes no input while it is open.
+  expect((document.querySelector(".task-conversation-column") as HTMLElement & { inert?: boolean }).inert).toBe(true);
+  button("Close work panel")!.click(); await settle();
+  expect(dock().hidden).toBe(true);
+  button("Work panel")!.click(); await settle();
+  expect(dock().hidden).toBe(false);
+  expect(app.back()).toBe(true); await settle();
+  expect(dock().hidden).toBe(true);
+  expect(location.pathname).toMatch(/\/t\/task-1/);
+
+  // jsdom has no layout, so the sheet's geometry is read from the phone rules themselves.
+  const css = ["work-dock.css", "phone.css"].map(name => readFileSync(join(__dirname, "..", "src", name), "utf8")).join("\n");
+  const rule = (selector: string) => css.split("\n").find(line => line.startsWith(`${selector} {`)) ?? "";
+  // Full width, no rounded edge or shadow: nothing of the conversation shows beside it.
+  expect(rule('.ws-app[data-shell="phone"]')).toContain("--right-drawer-width: 100%");
+  expect(rule('.ws-app[data-shell="phone"] aside.work-dock.work-dock.work-dock')).toMatch(/width: 100%;.*border-radius: 0;.*box-shadow: none;.*overscroll-behavior: contain/);
+  // Only the content scrolls: a worker's page is clipped around its own scroller, so its heading and composer stay put, and the
+  // areas around the sheet cannot be scrolled by the engine (a focused field brought into view) at all.
+  expect(rule('html[data-shell="phone"] .work-dock-content:has(> .dock-worker-pages > .livepane)')).toContain("overflow: clip");
+  expect(rule('html[data-shell="phone"] :is(.l-page-body[data-scroll="none"], .task-conversation-workspace)')).toContain("overflow: clip");
+  expect(rule('.ws-app[data-shell="phone"] aside.work-dock *')).toContain("overscroll-behavior: contain");
+  // The worker composer sits where the conversation's composer sits, above the system bar.
+  expect(rule('html[data-shell="phone"] .dock-worker-detail .dock-w')).toContain("padding-block-end: calc(8px + var(--inset-bottom))");
 });
 
 it("uses the compact Web title, tab controls and drawer without changing the saved wide sidebar preference", async () => {

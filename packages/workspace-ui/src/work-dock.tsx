@@ -163,7 +163,13 @@ export function WorkDockFrame(props: { id: string; toggleId: string; open: boole
       }
     }}>
     <Show when={shown() && (props.open || dockPeek())}><PanelWidthGrip side="right" class="work-dock-grip work-dock-grip-x" label="Resize work panel" controls={props.id} width={width()} min={260} max={720} initial={340} save={setWidth} />{heightGrip()}
-    {props.header}</Show>
+    <Show when={ws.shell.kind === "phone"} fallback={props.header}>
+      {/* On the phone the panel is a full-screen sheet: its own Back closes it, as Android Back does. */}
+      <div class="work-dock-top">
+        <button type="button" class="ib work-dock-close" aria-label="Close work panel" onClick={closer}><I n="arrow-left" /></button>
+        {props.header}
+      </div>
+    </Show></Show>
     <div class="work-dock-content" ref={revealCutIn}>{props.children}</div>
   </aside>;
 }

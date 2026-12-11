@@ -297,7 +297,6 @@ html[data-shell="phone"] .work-dock-head .work-dock-tab > .i { width: 15px; heig
 .ws-app:is([data-shell="phone"], [data-compact-web]) .ws-right-backdrop { opacity: 0; visibility: hidden; pointer-events: none; }
 .ws-app:is([data-shell="phone"], [data-compact-web]) .ws-right-backdrop[data-open] { opacity: 1; visibility: visible; pointer-events: auto; }
 .ws-app:is([data-shell="phone"], [data-compact-web]) [data-dock-dragging] > .ws-right-backdrop { opacity: var(--dp); visibility: visible; }
-.ws-app[data-shell="phone"] aside.work-dock.work-dock.work-dock { box-shadow: var(--elev-3); border-start-start-radius: 16px; border-end-start-radius: 16px; }
 .ws-app[data-shell="phone"] .work-dock[hidden] { display: none; transform: translateX(100%); box-shadow: none; }
 .ws-app[data-shell="phone"] [data-dock-dragging] > .work-dock { display: flex; transform: translateX(calc((1 - var(--dp)) * 100%)); }
 @media (prefers-reduced-motion: no-preference) {
@@ -322,6 +321,18 @@ html[data-shell="phone"] .work-dock-head .work-dock-tab > .i { width: 15px; heig
   box-shadow: none;
 }
 .ws-app:is([data-shell="phone"], [data-compact-web]) .work-dock-grip { display: none; }
+/* On the phone the right panel is a full-screen sheet over the conversation: it slides in from the right edge, covers the whole
+   task area, and nothing of the conversation shows beside it. Its frame (header, tabs, a worker's heading and composer) never
+   scrolls; only the content area inside it does, and a scroll that reaches an end stops there instead of moving what is behind.
+   The worker composer sits at the bottom where the conversation's composer sits. */
+.ws-app[data-shell="phone"] { --right-drawer-width: 100%; }
+.ws-app[data-shell="phone"] aside.work-dock.work-dock.work-dock { width: 100%; border-inline-start: 0; border-radius: 0; box-shadow: none; overscroll-behavior: contain; }
+.ws-app[data-shell="phone"] aside.work-dock * { overscroll-behavior: contain; }
+html[data-shell="phone"] .work-dock-content:has(> .dock-worker-pages > .livepane) { overflow: clip; }
+.work-dock-top { display: flex; flex: none; align-items: stretch; min-width: 0; background: var(--bg-tab-strip); }
+.work-dock-top > .work-dock-close { flex: none; align-self: center; width: 44px; height: 44px; margin-inline-start: 2px; }
+.work-dock-top > .work-dock-head { flex: 1; min-width: 0; padding-inline-start: 0; }
+html[data-shell="phone"] .dock-worker-detail .dock-w { padding-block-end: calc(8px + var(--inset-bottom)); }
 
 .work-dock :is(.work-fold-label, .work-fold-body .kv, .work-fold-body .cap.faint,
   .work-dock-worker-goal, .dock-directory-heading p, .wcard .l2),
@@ -353,6 +364,7 @@ html[data-shell="phone"] .work-dock-head .work-dock-tab > .i { width: 15px; heig
 .sprint-dock-board > .lnk { align-self: start; margin: 8px 12px; }
 .sprint-dock-board .board-wrap { flex: 1; min-height: 0; }
 .ws-app:is([data-shell="phone"], [data-compact-web]) .sp-body > .work-dock { width: 90%; }
+.ws-app[data-shell="phone"] .sp-body > aside.work-dock.work-dock.work-dock { width: 100%; }
 
 /* Where the time went (Work details): a stacked bar and its legend; colours are the existing state tokens. */
 .ws-time { display: grid; gap: 8px; }

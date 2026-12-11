@@ -10,6 +10,10 @@ html[data-shell="phone"] { --t-cap: 11.5px; --t-sec: 13px; --t-ui: 14px; --t-con
 html[data-shell="phone"], html[data-shell="phone"] body { height: var(--ws-vh, 100%); }
 html[data-shell="phone"] body { padding: var(--inset-top) var(--inset-right) var(--inset-bottom) var(--inset-left); box-sizing: border-box; overscroll-behavior: none; }
 html[data-shell="phone"] #root { height: 100%; }
+/* Nothing outside a scroller may scroll. A hidden overflow can still be scrolled by the engine (Android WebView brings a focused
+   field into view that way when the keyboard opens), which shifted the whole task area, the right panel's frame with it, and left
+   it shifted; a clipped one cannot be scrolled at all. */
+html[data-shell="phone"] :is(.l-page-body[data-scroll="none"], .task-conversation-workspace) { overflow: clip; }
 
 /* A finger scrolls the content itself, so no scrollbar is drawn and none takes room. The lists and pages were laid out with
    that strip as part of their right margin, and an engine may or may not keep an unpainted strip, so each gets that margin

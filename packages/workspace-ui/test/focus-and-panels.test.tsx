@@ -180,7 +180,11 @@ describe("panel toggles", () => {
     const opener = toggle("Work panel")!;
     opener.click(); await flush();
     expect(document.querySelector<HTMLElement>(".task-conversation-column")?.inert).toBe(true);
-    expect(workPanel().querySelector('[aria-label="Close work panel"]')).toBeNull();
+    // The phone panel is a full-screen sheet, so no backdrop shows beside it: its own Back closes it and returns focus to the toggle.
+    workPanel().querySelector<HTMLButtonElement>('.work-dock-top > [aria-label="Close work panel"]')!.click(); await flush();
+    expect(workPanel().hidden).toBe(true);
+    expect(document.activeElement).toBe(opener);
+    opener.click(); await flush();
     document.querySelector<HTMLButtonElement>('[aria-label="Dismiss work panel"]')!.click(); await flush();
     expect(document.activeElement).toBe(opener);
     opener.click(); await flush();
