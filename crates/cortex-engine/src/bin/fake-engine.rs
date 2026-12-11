@@ -5241,15 +5241,29 @@ pub async fn main() {
                 // process's working directory, `session|process`.
                 // `tool-kind:<kind>`: one completed tool call of that ACP kind
                 // (`none` sends it without a kind), then an answer.
-                if text == "working-folder" || text.starts_with("tool-kind:") {
+                // `tool-refused:<kind>`: the same call refused by the engine (a
+                // removed tool, a permission answered no): it fails with a tool
+                // error, and the model still answers.
+                if text == "working-folder"
+                    || text.starts_with("tool-kind:")
+                    || text.starts_with("tool-refused:")
+                {
                     let mut updates = Vec::new();
-                    if let Some(kind) = text.strip_prefix("tool-kind:") {
-                        let mut call = json!({"sessionUpdate":"tool_call","toolCallId":"kind-call","title":"Fixture tool","status":"in_progress"});
+                    let (kind, status) = match text.strip_prefix("tool-refused:") {
+                        Some(kind) => (Some(kind), "failed"),
+                        None => (text.strip_prefix("tool-kind:"), "completed"),
+                    };
+                    if let Some(kind) = kind {
+                        let mut call = json!({"sessionUpdate":"tool_call","toolCallId":"kind-call","title":"Fixture tool","status":"pending"});
                         if kind != "none" {
                             call["kind"] = json!(kind);
                         }
                         updates.push(call);
-                        updates.push(json!({"sessionUpdate":"tool_call_update","toolCallId":"kind-call","status":"completed"}));
+                        let mut done = json!({"sessionUpdate":"tool_call_update","toolCallId":"kind-call","status":status});
+                        if status == "failed" {
+                            done["content"] = json!([{"type":"content","content":{"type":"text","text":"Error: this tool is not available in a read-only session."}}]);
+                        }
+                        updates.push(done);
                         updates.push(json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Answered after a tool."}}));
                     } else {
                         let folder = format!(

@@ -252,10 +252,12 @@ describe("side chat panel", () => {
   });
 
   it("shows a failed or interrupted answer as such, never as an answer, and a refusal in words", async () => {
-    const fake = fakePort([entry("a", "failed", { reason: "timeout" }), entry("b", "interrupted")]);
+    const fake = fakePort([entry("a", "failed", { reason: "timeout" }), entry("b", "interrupted"), entry("c", "failed", { reason: "tool_call" })]);
     mount(fake.port);
     await tick();
     expect(panel()!.textContent).toContain("No answer in time");
+    // Only a tool that is not read-only and still ran discards an answer; a refused call never does.
+    expect(panel()!.textContent).toContain("The answer was not used: a tool that is not read-only ran.");
     expect(panel()!.textContent).toContain("Interrupted");
     fake.port.ask = async () => ({ ok: false, code: "side_chat_no_route", message: "No model can answer here." });
     type("Anyone?");

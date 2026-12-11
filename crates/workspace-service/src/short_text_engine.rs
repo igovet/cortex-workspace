@@ -21,10 +21,12 @@
 //! written to a project store, no runtime task or channel exists, and the
 //! session is never shown in a task's history.
 //!
-//! [`side_answer`] is the same run for the task side chat, with one difference:
-//! on Claude it works in the task's checkout so Claude Code's native read tools
-//! (Read, Grep, Glob) can read it, still read-only and without MCP, shell,
-//! edit, network or delegation tools (see its documentation).
+//! [`side_answer`] is the same run for the task side chat and questions about a
+//! result, with two differences: on Claude it works in the task's checkout and
+//! offers only Claude Code's native read tools (Read, Grep, Glob), still
+//! read-only and without MCP, shell, edit, network or delegation tools (see its
+//! documentation); and a refused tool call or permission request does not make
+//! the answer unusable: the model is told no and answers without it.
 use cortex_engine::{
     engine::{Engine, Event, PermissionDecision, PermissionPolicy},
     environment::{EngineKind, LaunchSpec},
@@ -165,7 +167,19 @@ pub async fn complete(
     budget: Duration,
 ) -> Result<String, &'static str> {
     let system = editorial_system("Generate the requested short editable text. Use the supplied context. Respond with text only.");
-    turn(launch, model, parameters, &system, prompt, budget, None).await
+    turn(launch, model, parameters, &system, prompt, budget, Run::Text).await
+}
+
+/// What a run answers, and so which tool calls it tolerates.
+#[derive(Clone, Copy)]
+enum Run<'a> {
+    /// A short machine text: any tool call or permission request makes it unusable.
+    Text,
+    /// An owner's side question, reading the given checkout or (`None`) only its
+    /// prompt. A refused tool call or permission request is told no and the
+    /// model answers without it; only a tool call that is not read-only and was
+    /// reported as completed makes the answer unusable.
+    Owner(Option<&'a std::path::Path>),
 }
 
 /// Add the canonical skill without introducing task-role instructions.
@@ -178,7 +192,10 @@ fn editorial_system(system: &str) -> String {
     format!("{system}\n\nApply the following only within the requested language, output format and length limits; those requirements take precedence.\n\n{body}")
 }
 
-/// A human-facing side-chat answer without project file access.
+/// A human-facing side-chat answer without project file access (an engine
+/// without a side-chat file reader). Its session offers no built-in tools on
+/// Claude; a tool call that is refused is told no and the model answers without
+/// it, as in [`side_answer`].
 pub async fn side_result_answer(
     launch: LaunchSpec,
     model: &str,
@@ -188,7 +205,7 @@ pub async fn side_result_answer(
     budget: Duration,
 ) -> Result<String, &'static str> {
     let system = editorial_system(system);
-    turn(launch, model, parameters, &system, prompt, budget, None).await
+    turn(launch, model, parameters, &system, prompt, budget, Run::Owner(None)).await
 }
 
 /// A result answer uses the hardened, tool-free short-text session.
@@ -200,12 +217,20 @@ pub async fn result_answer(
     prompt: &str,
     budget: Duration,
 ) -> Result<String, &'static str> {
-    turn(launch, model, parameters, system, prompt, budget, None).await
+    turn(launch, model, parameters, system, prompt, budget, Run::Text).await
 }
 
 /// Native Claude Code tools a side-chat session also goes without: it reads
 /// the checkout and nothing else, so it fetches and searches no network.
 pub const SIDE_CHAT_DISALLOWED_TOOLS: &[&str] = &["WebFetch", "WebSearch"];
+
+/// The only built-in Claude Code tools a side-chat session that reads the
+/// checkout is offered (`_meta.claudeCode.options.tools`, the explicit tool set
+/// of the pinned claude-agent-acp): every other built-in tool, the tool search
+/// and its deferred tools included, does not exist in the session, so the model
+/// cannot try a tool that is not read-only. A session without file access gets
+/// an empty set.
+pub const SIDE_CHAT_CLAUDE_TOOLS: &[&str] = &["Read", "Grep", "Glob"];
 
 /// Whether a side-chat run on `engine` reads the checkout: Claude through its
 /// native Read, Grep and Glob, Codex (whose native shell is off) through the
@@ -250,8 +275,12 @@ fn side_files_call(call: &Value) -> bool {
 /// launcher's verified relay layers (never ACP `session/new` servers); its
 /// permission requests are allowed, every other one is rejected.
 ///
-/// On both, only `read` and `search` calls and calls of that server are
-/// accepted; any other tool call makes the answer unusable (`tool_call`). A
+/// On both, `read` and `search` calls and calls of that server are accepted.
+/// Any other tool call is refused (the tool does not exist in the session, or
+/// its permission request is answered no): the model gets that tool error and
+/// keeps answering, so one refused call never drops the answer. Only a call that
+/// is not read-only and is nevertheless reported as completed makes the answer
+/// unusable (`tool_call`): the session's read-only guarantee was not kept. A
 /// rejected permission request does not: the model is told no and answers
 /// without that file.
 pub async fn side_answer(
@@ -274,7 +303,7 @@ pub async fn side_answer(
         &system,
         prompt,
         budget,
-        Some(checkout),
+        Run::Owner(Some(checkout)),
     )
     .await
 }
@@ -286,8 +315,12 @@ async fn turn(
     system: &str,
     prompt: &str,
     budget: Duration,
-    checkout: Option<&std::path::Path>,
+    run: Run<'_>,
 ) -> Result<String, &'static str> {
+    let (owner, checkout) = match run {
+        Run::Text => (false, None),
+        Run::Owner(checkout) => (true, checkout),
+    };
     if launch.engine == EngineKind::Codex && launch.codex_launcher.is_none() {
         return Err("codex_hardening_unavailable");
     }
@@ -376,11 +409,13 @@ async fn turn(
         let meta = claude.then(|| {
             let mut meta = crate::native_engine_policy::claude_session_meta();
             meta["systemPrompt"] = Value::from(system);
-            if side {
+            if owner {
                 if let Some(tools) = meta["claudeCode"]["options"]["disallowedTools"].as_array_mut()
                 {
                     tools.extend(SIDE_CHAT_DISALLOWED_TOOLS.iter().map(|t| Value::from(*t)));
                 }
+                let offered: &[&str] = if side { SIDE_CHAT_CLAUDE_TOOLS } else { &[] };
+                meta["claudeCode"]["options"]["tools"] = Value::from(offered.to_vec());
             }
             meta
         });
@@ -423,19 +458,23 @@ async fn turn(
                         text.push_str(update["content"]["text"].as_str().unwrap_or(""));
                     }
                 }
-                Some(kind @ ("tool_call" | "tool_call_update")) if side => {
+                Some(kind @ ("tool_call" | "tool_call_update")) if owner => {
                     let id = update["toolCallId"].as_str().unwrap_or("").to_owned();
                     // The project files server only reads, whatever kind the engine gives its calls.
                     let read = matches!(update["kind"].as_str(), Some("read" | "search"));
                     match update.get("kind").filter(|k| !k.is_null()) {
-                        _ if side_files_call(update) && !id.is_empty() => {
+                        _ if side && side_files_call(update) && !id.is_empty() => {
                             reads.insert(id);
                         }
-                        Some(_) if read && !id.is_empty() => {
+                        Some(_) if side && read && !id.is_empty() => {
                             reads.insert(id);
                         }
                         None if kind == "tool_call_update" && reads.contains(&id) => {}
-                        _ => acted = true,
+                        // A call that is not read-only and still ran: the guarantee was not kept.
+                        _ if update["status"] == "completed" => acted = true,
+                        // Refused (a removed tool, a permission answered no) or not run:
+                        // the model gets the tool error and keeps answering.
+                        _ => {}
                     }
                 }
                 Some("tool_call" | "tool_call_update") => acted = true,
@@ -465,9 +504,10 @@ async fn turn(
             crate::native_slots::observe_error(&slot_home, slot_identity.0, slot_identity.1, error);
         }
         let reply = reply.map_err(|_| "engine_failed")?;
-        // A side chat's rejected request (a credential file, a path outside the
-        // checkout) was answered no; the model answers without it.
-        if asked.load(Ordering::SeqCst) && !side {
+        // An owner answer's rejected request (a credential file, a path outside
+        // the checkout, a tool that is not read-only) was answered no; the model
+        // answers without it.
+        if asked.load(Ordering::SeqCst) && !owner {
             return Err("permission_requested");
         }
         if acted {

@@ -1709,7 +1709,7 @@ During review, send text and attachments in the ordinary task composer to contin
 work with the coordinator. A change to the worktree can block acceptance while
 follow-up instructions remain available. For a read-only answer, choose
 **Ask about result…** on an eligible result card. Side chat opens with its own draft. Press Enter to send. The question and answer
-stay in Side chat, bound to the task, result version and digest. Choose **Task side chat** to return to the general task discussion. For an edit suggested in a question, **Draft these changes…** adds its text to the main changes editor. **Move text to task message** stages an over-limit draft as an attachment. You can edit the task message before sending it.
+stay in Side chat, bound to the task, result version and digest. On Claude and Codex the answer may also read the result's checkout with read-only tools and sees the task folder's branch facts, so it can say where the work is and what still has to reach another branch; it never runs a command or changes a file. See [task side chat](../features/side-chat/index.md#questions-about-a-result). Choose **Task side chat** to return to the general task discussion. For an edit suggested in a question, **Draft these changes…** adds its text to the main changes editor. **Move text to task message** stages an over-limit draft as an attachment. You can edit the task message before sending it.
 
 ## Result links
 

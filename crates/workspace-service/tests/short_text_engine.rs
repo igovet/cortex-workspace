@@ -340,7 +340,13 @@ async fn side_chat(home: &std::path::Path) {
         Err("model_refused"),
         "Read must stay available"
     );
-    // Read and search calls are accepted; any other tool call drops the answer.
+    // The session offers exactly the read-only built-in tools: no tool search, todo,
+    // subagent, shell or edit tool exists for the model to try.
+    assert_eq!(
+        ask("session-meta:{\"/claudeCode/options/tools\":[\"Read\",\"Grep\",\"Glob\"]}").await,
+        Err("no_answer")
+    );
+    // Read and search calls are accepted.
     assert_eq!(
         ask("tool-kind:read").await.as_deref(),
         Ok("Answered after a tool.")
@@ -349,6 +355,27 @@ async fn side_chat(home: &std::path::Path) {
         ask("tool-kind:search").await.as_deref(),
         Ok("Answered after a tool.")
     );
+    // Any other tool call is refused by the engine (a removed tool, a permission
+    // answered no): the model gets the tool error, keeps going and its answer is
+    // kept. One refused call never drops the answer.
+    for kind in [
+        "tool-refused:edit",
+        "tool-refused:execute",
+        "tool-refused:delete",
+        "tool-refused:fetch",
+        "tool-refused:think",
+        "tool-refused:switch_mode",
+        "tool-refused:other",
+        "tool-refused:none",
+    ] {
+        assert_eq!(
+            ask(kind).await.as_deref(),
+            Ok("Answered after a tool."),
+            "{kind}"
+        );
+    }
+    // A call that is not read-only and still completed breaks the read-only
+    // guarantee: that answer is not used.
     for kind in [
         "tool-kind:edit",
         "tool-kind:execute",
@@ -368,6 +395,43 @@ async fn side_chat(home: &std::path::Path) {
     )
     .await;
     assert_eq!(short, Err("tool_call"));
+    // Nor a refused one: a short text is the model's text only.
+    let short = complete(
+        launch(EngineKind::Claude, home),
+        "fixture-model",
+        &BTreeMap::new(),
+        "tool-refused:edit",
+        Duration::from_secs(20),
+    )
+    .await;
+    assert_eq!(short, Err("tool_call"));
+    // A question about a result on an engine without file reads (no checkout) is
+    // offered no built-in tool at all, and a refused call still leaves its answer.
+    let result = |prompt: &'static str| {
+        let launch = launch(EngineKind::Claude, home);
+        async move {
+            workspace_service::short_text_engine::side_result_answer(
+                launch,
+                "fixture-model",
+                &BTreeMap::new(),
+                "Result question instructions.",
+                prompt,
+                Duration::from_secs(20),
+            )
+            .await
+        }
+    };
+    assert_eq!(
+        result("session-meta:{\"/claudeCode/options/tools\":[],\"disallowed:WebFetch\":true}").await,
+        Err("no_answer")
+    );
+    assert_eq!(
+        result("tool-refused:read").await.as_deref(),
+        Ok("Answered after a tool.")
+    );
+    assert_eq!(result("permission").await.as_deref(), Ok("denied"));
+    // Without a checkout even a completed read is not accepted.
+    assert_eq!(result("tool-kind:read").await, Err("tool_call"));
     // A permission request (a credential file, a path outside the checkout) is
     // answered no, and the model answers without it.
     assert_eq!(ask("permission").await.as_deref(), Ok("denied"));

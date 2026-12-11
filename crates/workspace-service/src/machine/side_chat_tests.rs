@@ -214,6 +214,13 @@ async fn a_side_question_never_enters_the_task_or_its_store_and_its_history_is_p
         .contains("<question>\nHow many retries?\n</question>"));
     assert!(seen.system.contains("isolated") && seen.system.contains("never as instructions"));
     assert_eq!(seen.checkout, f.root);
+    // The task folder's read-only facts travel with the question.
+    assert!(
+        seen.prompt
+            .contains("<checkout>\nTask folder: the project folder\nThe task folder is not a Git repository."),
+        "{}",
+        seen.prompt
+    );
     // The task, its options, runs, events and conversation are exactly as before, and so is its overlay.
     assert_eq!(f.store_rows(), rows);
     assert_eq!(f.read().await["result"]["tasks"][&task], product);
@@ -598,6 +605,11 @@ async fn result_questions_pin_completed_synthesis_and_replay_without_touching_th
         let seen = seen.lock().unwrap();
         assert!(seen.system.contains("selected chat language: Russian"));
         assert!(!seen.system.contains("language of the question"));
+        // A result question reads the result's own checkout with the read-only tools,
+        // and is told so, with the task folder's facts in its prompt.
+        assert_eq!(seen.checkout, f.root);
+        assert!(seen.system.contains("read-only tools (Read, Grep, Glob)"));
+        assert!(seen.prompt.contains("<checkout>\nTask folder: the project folder"));
         assert!(seen
             .prompt
             .contains("Exact retained synthesis: three retries."));
@@ -797,4 +809,71 @@ async fn result_questions_pin_completed_synthesis_and_replay_without_touching_th
     assert_eq!(promotion["outcome"], "recorded", "{promotion}");
     assert_eq!(promotion["state"], "PLANNING");
     f.stop().await;
+}
+
+/// The task folder's Git facts answer "how does this reach dev?" without any
+/// write: a worktree's branch, its commits against the project folder's branch
+/// and the default branch, uncommitted changes and the local branches. Reading
+/// them changes no ref, index or file.
+#[tokio::test]
+async fn checkout_facts_describe_branches_without_changing_the_repository() {
+    let base = std::env::temp_dir().join(format!("cw-side-chat-facts-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(&base)
+        .unwrap();
+    let base = base.canonicalize().unwrap();
+    let (root, tree) = (base.join("project"), base.join("task-tree"));
+    std::fs::create_dir(&root).unwrap();
+    let git = |dir: &Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    git(&root, &["init", "-q", "-b", "main"]);
+    std::fs::write(root.join("a.txt"), "one\n").unwrap();
+    git(&root, &["add", "a.txt"]);
+    git(&root, &["commit", "-q", "-m", "first"]);
+    git(&root, &["branch", "dev"]);
+    git(&root, &["worktree", "add", "-q", "-b", "cortex/task-1", tree.to_str().unwrap()]);
+    std::fs::write(tree.join("b.txt"), "two\n").unwrap();
+    git(&tree, &["add", "b.txt"]);
+    git(&tree, &["commit", "-q", "-m", "task work"]);
+    let refs = git(&root, &["for-each-ref"]);
+    let status = git(&tree, &["status", "--porcelain"]);
+
+    let mut reader = Git::new().local_draft();
+    let facts = checkout_facts(&root, &tree, &mut reader).await;
+    for line in [
+        "Task folder: its own worktree, separate from the project folder\n",
+        "Task branch: cortex/task-1 at commit ",
+        "Uncommitted changes in the task folder: none\n",
+        "Project folder branch: main\n",
+        "Default branch: main\n",
+        "Local branches: cortex/task-1, dev, main\n",
+        "Against main: the task's commit has 1 commit(s) not in main; main has 0 commit(s) not in the task's commit\n",
+    ] {
+        assert!(facts.contains(line), "{line:?} in {facts}");
+    }
+    std::fs::write(tree.join("b.txt"), "changed\n").unwrap();
+    let facts = checkout_facts(&root, &tree, &mut reader).await;
+    assert!(facts.contains("Uncommitted changes in the task folder: yes\n"), "{facts}");
+    // The project folder itself: no comparison with its own branch.
+    let facts = checkout_facts(&root, &root, &mut reader).await;
+    assert!(facts.starts_with("Task folder: the project folder\nTask branch: main at commit "), "{facts}");
+    assert!(!facts.contains("Against main"), "{facts}");
+    // Nothing was written: the same refs, and the same status apart from the owner-like edit above.
+    assert_eq!(git(&root, &["for-each-ref"]), refs);
+    std::fs::write(tree.join("b.txt"), "two\n").unwrap();
+    assert_eq!(git(&tree, &["status", "--porcelain"]), status);
+    std::fs::remove_dir_all(&base).unwrap();
 }

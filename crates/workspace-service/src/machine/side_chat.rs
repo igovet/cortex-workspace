@@ -158,12 +158,7 @@ fn choose(
 ) -> std::result::Result<Chosen, &'static str> {
     #[cfg(test)]
     if let Some(chosen) = tests::injected(root, settings) {
-        return chosen.map(|mut chosen| {
-            if result_only {
-                chosen.route["fileAccess"] = json!("context_only");
-            }
-            chosen
-        });
+        return chosen;
     }
     let environment = super::config_read::environment(config).map_err(|_| "no_settings")?;
     let directory = context::directory(root).map_err(|_| "no_project_store")?;
@@ -175,7 +170,7 @@ fn choose(
     let launch = selected
         .session_launch(root)
         .map_err(|_| "engine_unavailable")?;
-    let files = !result_only && crate::short_text_engine::side_chat_reads_files(launch.engine);
+    let files = crate::short_text_engine::side_chat_reads_files(launch.engine);
     let (model, parameters) = (selected.model().to_owned(), selected.parameters.clone());
     Ok(Chosen {
         route: json!({"engine":selected.engine(),"model":model,
@@ -186,7 +181,8 @@ fn choose(
                 .enable_all()
                 .build()
                 .map_err(|_| "engine_unavailable")?;
-            if result_only {
+            // A result question on an engine without file reads answers from its prompt.
+            if result_only && !files {
                 return runtime.block_on(crate::short_text_engine::side_result_answer(
                     launch,
                     &model,
@@ -548,11 +544,119 @@ pub(super) async fn assemble(
         }
         _ => diff.push_str("No diff: the task has no recorded base revision in Git."),
     }
+    section(
+        &mut out,
+        "checkout",
+        &cut(&checkout_facts(root, &checkout, git).await, MAX_CHECKOUT_FACTS),
+    );
     section(&mut out, "task_diff", &cut(&diff, 16_000));
     Ok(Assembled {
         context: short_text::limited(&out, MAX_CONTEXT),
         checkout,
     })
+}
+
+/// The checkout facts' bound.
+pub(super) const MAX_CHECKOUT_FACTS: usize = 2_000;
+
+/// Read-only Git facts about the task's folder (`checkout`) for a side
+/// question such as how its work reaches another branch: whether it is the
+/// project folder or its own worktree, its branch and commit, whether it has
+/// uncommitted changes, the project folder's branch, the repository's default
+/// branch, up to 20 local branches, and how many commits the task's commit and
+/// each of those two branches hold that the other does not. Every read is a Git
+/// query without optional locks; a fact that cannot be read is left out.
+pub(super) async fn checkout_facts(root: &Path, checkout: &Path, git: &mut Git) -> String {
+    let mut out = format!(
+        "Task folder: {}\n",
+        if checkout == root {
+            "the project folder"
+        } else {
+            "its own worktree, separate from the project folder"
+        }
+    );
+    if !git.is_repo(checkout).await.unwrap_or(false) {
+        out.push_str("The task folder is not a Git repository.\n");
+        return out;
+    }
+    let branch_of = |text: String| {
+        let name = text.trim().to_owned();
+        (name != "HEAD" && super::git::valid_branch(&name) && !name.starts_with('-'))
+            .then_some(name)
+    };
+    let task_branch = git
+        .out(checkout, &["rev-parse", "--abbrev-ref", "HEAD"])
+        .await
+        .ok()
+        .and_then(branch_of);
+    let commit = git
+        .out(checkout, &["rev-parse", "--short", "HEAD"])
+        .await
+        .map(|c| short_text::visible(c.trim()))
+        .unwrap_or_default();
+    out.push_str(&format!(
+        "Task branch: {} at commit {}\n",
+        task_branch.as_deref().unwrap_or("(detached or unknown)"),
+        if commit.is_empty() { "(none)" } else { &commit }
+    ));
+    if let Ok(clean) = git.clean(checkout).await {
+        out.push_str(&format!(
+            "Uncommitted changes in the task folder: {}\n",
+            if clean { "none" } else { "yes" }
+        ));
+    }
+    let project_branch = if checkout == root {
+        task_branch.clone()
+    } else {
+        git.out(root, &["rev-parse", "--abbrev-ref", "HEAD"])
+            .await
+            .ok()
+            .and_then(branch_of)
+    };
+    if checkout != root {
+        out.push_str(&format!(
+            "Project folder branch: {}\n",
+            project_branch.as_deref().unwrap_or("(detached or unknown)")
+        ));
+    }
+    let default = git.default_branch(root).await.ok().and_then(branch_of);
+    if let Some(default) = &default {
+        out.push_str(&format!("Default branch: {default}\n"));
+    }
+    if let Ok(list) = git
+        .out(
+            root,
+            &["for-each-ref", "--count=20", "--format=%(refname:short)", "refs/heads"],
+        )
+        .await
+    {
+        let names: Vec<String> = list.lines().filter_map(|l| branch_of(l.to_owned())).collect();
+        if !names.is_empty() {
+            out.push_str(&format!("Local branches: {}\n", names.join(", ")));
+        }
+    }
+    let mut targets: Vec<String> = Vec::new();
+    for target in [project_branch, default].into_iter().flatten() {
+        if Some(&target) != task_branch.as_ref() && !targets.contains(&target) {
+            targets.push(target);
+        }
+    }
+    for target in targets {
+        let range = format!("refs/heads/{target}...HEAD");
+        if let Ok(counts) = git
+            .out(checkout, &["rev-list", "--left-right", "--count", &range])
+            .await
+        {
+            let mut parts = counts.split_whitespace().map(str::parse::<u64>);
+            if let (Some(Ok(behind)), Some(Ok(ahead))) = (parts.next(), parts.next()) {
+                out.push_str(&format!(
+                    "Against {target}: the task's commit has {ahead} commit(s) not in {target}; \
+                     {target} has {behind} commit(s) not in the task's commit\n"
+                ));
+            }
+        }
+    }
+    out
 }
 
 pub(super) fn system(files: bool) -> String {
@@ -564,7 +668,9 @@ pub(super) fn system(files: bool) -> String {
          Answer in the language of the question, concisely.",
         if files {
             "Answer from the task context in the prompt and from project files you read with your \
-             read-only tools (Read, Grep, Glob) inside the task's folder."
+             read-only tools (Read, Grep, Glob) inside the task's folder. Only read-only tools exist \
+             here: never try to run commands or change files; when a tool call is refused, answer \
+             from what you can read."
         } else {
             "You have no file tools here: answer from the task context in the prompt, and say so when it \
              does not show what is asked."

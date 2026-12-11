@@ -41,7 +41,7 @@ export function sideChatReason(entry: SideChatEntry): string {
   if (entry.state === "interrupted") return "Interrupted: the machine stopped before the answer was written. Ask again.";
   const words: Record<string, string> = {
     timeout: "No answer in time. Ask again, or pick a faster model.",
-    tool_call: "The answer was dropped: the model tried a tool that is not read-only.",
+    tool_call: "The answer was not used: a tool that is not read-only ran. Ask again.",
     no_read_only_mode: "This engine offers no read-only mode, so it cannot answer here.",
     codex_hardening_unavailable: "This Codex connection cannot be checked as hardened, so it cannot answer here.",
     engine_unavailable: "The engine could not be started.",
