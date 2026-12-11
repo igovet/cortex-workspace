@@ -145,6 +145,8 @@ html[data-shell="phone"] .ws-drawer .ws-machine-m-t > :last-child { line-height:
 /* The list takes all the height the head and the foot leave; its project heads stay in view while their tasks scroll. */
 .sidebar-e .sb-scroll { padding-top: 2px; }
 .sidebar-e .proj-group { position: relative; }
+/* The sticky row's 2px cover shadow sits in this gap, never over the hover or selection of the project above. */
+.sidebar-e .proj-group + .proj-group { margin-top: 2px; }
 .sidebar-e .proj-group > .proj-wrap { position: sticky; top: 0; z-index: 1; margin-top: 0; background: var(--bg-sidebar); box-shadow: 0 -2px 0 var(--bg-sidebar); }
 .sidebar-e .proj-group > .proj-wrap:hover { background: linear-gradient(var(--bg-hover), var(--bg-hover)), var(--bg-sidebar); }
 .sidebar-e .proj-group > .proj-wrap:has(> .proj[aria-current="page"]) { background: linear-gradient(var(--bg-selected), var(--bg-selected)), var(--bg-sidebar); }
