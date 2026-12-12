@@ -662,6 +662,18 @@ pub(crate) fn core_detail(error: &CoreError) -> Option<Value> {
             "proposed_count":proposed,"maximum":maximum,
             "hint":"Keep the accepted outcomes and their verification. If the owner requested an additional result and the plan is full, bring it to the ordinary planning boundary to arrange separate work."
         }),
+        CoreError::VerificationOutcomeBindingChanged {
+            command_index,
+            submitted,
+            inherited,
+        } => json!({
+            "code":code,
+            "field":format!("plan.verification[{command_index}]"),
+            "command_index":command_index,
+            "submitted_outcome_ids":submitted,
+            "inherited_outcome_ids":inherited,
+            "hint":"Keep the inherited outcome binding for this exact command. Omit the conflicting entry from plan.verification_outcomes_by_command to let the runtime inherit the stored outcome IDs, or submit the exact inherited IDs."
+        }),
         _ => return None,
     };
     Some(
@@ -888,6 +900,23 @@ mod tests {
             assert_ne!(r["structuredContent"]["hint"], generic, "{code}");
             assert!(r["structuredContent"]["field"].is_string(), "{code}");
         }
+    }
+
+    #[test]
+    fn binding_conflict_names_command_and_inherited_outcomes() {
+        let detail = core_detail(&CoreError::VerificationOutcomeBindingChanged {
+            command_index: 2,
+            submitted: json!(["outcome-new"]),
+            inherited: json!(["outcome-old"]),
+        })
+        .unwrap();
+        let body = &detail["structuredContent"];
+        assert_eq!(body["code"], "verification_outcome_binding_changed");
+        assert_eq!(body["field"], "plan.verification[2]");
+        assert_eq!(body["command_index"], 2);
+        assert_eq!(body["submitted_outcome_ids"], json!(["outcome-new"]));
+        assert_eq!(body["inherited_outcome_ids"], json!(["outcome-old"]));
+        assert!(body["hint"].as_str().unwrap().contains("Omit the conflicting entry"));
     }
 
     #[test]

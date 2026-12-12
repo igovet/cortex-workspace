@@ -1,13 +1,13 @@
 //! A worker's proposed owner question and the exact scoped coordinator disposition.
-use super::{field, question_payload, QuestionPresentation};
+use super::{QuestionPresentation, field, question_payload};
 use crate::{
+    CoreError, CoreResult,
     channels::Identity,
     error::refuse,
     lifecycle::{domain, event_tx, request_digest, request_tx},
-    CoreError, CoreResult,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 const REQUESTED: &str = "WORKER_QUESTION_CONSULTATION_REQUESTED";
 const SETTLED: &str = "WORKER_QUESTION_CONSULTATION_SETTLED";
@@ -67,9 +67,9 @@ pub fn pending(
     proposal: Option<&str>,
 ) -> CoreResult<Option<super::super::obstacles::DecisionTrigger>> {
     let found = db.query_row(
-        "SELECT e.payload_json,n.node_id,n.objective,EXISTS(SELECT 1 FROM runtime_events c
-           WHERE c.task_id=t.task_id AND c.type='OWNER_DECISION_COORDINATOR_STARTED'
-           AND json_extract(c.payload_json,'$.obstacle')=json_extract(e.payload_json,'$.proposal'))
+        "SELECT e.payload_json,n.node_id,n.objective,EXISTS(SELECT 1 FROM runtime_events started
+           WHERE started.task_id=t.task_id AND started.type='OWNER_DECISION_COORDINATOR_STARTED'
+           AND json_extract(started.payload_json,'$.obstacle')=json_extract(e.payload_json,'$.proposal'))
          FROM runtime_events e JOIN runtime_tasks t USING(task_id)
          JOIN runtime_nodes n ON n.task_id=e.task_id AND n.revision=t.revision
            AND n.assignment_ref=json_extract(e.payload_json,'$.assignment_ref')
@@ -109,6 +109,52 @@ pub fn pending(
             })
         })
         .transpose()
+}
+
+/// Record the observed ACP write for the coordinator that owns this consultation.
+pub fn record_dispatch(
+    db: &Transaction<'_>,
+    task: &str,
+    proposal: &str,
+    channel: &str,
+) -> CoreResult<()> {
+    if pending(db, task, Some(proposal))?.is_some() {
+        event_tx(
+            db,
+            task,
+            "WORKER_QUESTION_CONSULTATION_DISPATCHED",
+            json!({"proposal":proposal,"channel_id":channel}),
+        )?;
+    }
+    Ok(())
+}
+
+/// Returns whether the current consultation has reached the coordinator's durable
+/// prompt-delivery boundary. Channel issuance alone is admission and remains exposed
+/// through [`pending`] for replay fencing.
+pub fn delivered(db: &Connection, task: &str, proposal: &str) -> CoreResult<bool> {
+    if pending(db, task, Some(proposal))?.is_none() {
+        return Ok(false);
+    }
+    Ok(db.query_row(
+        "SELECT EXISTS(
+           SELECT 1 FROM runtime_events requested
+           JOIN runtime_tasks t ON t.task_id=requested.task_id
+           JOIN runtime_events started ON started.task_id=requested.task_id
+             AND started.type='OWNER_DECISION_COORDINATOR_STARTED'
+             AND json_extract(started.payload_json,'$.obstacle')=json_extract(requested.payload_json,'$.proposal')
+           JOIN runtime_events delivery ON delivery.task_id=requested.task_id
+             AND delivery.type='WORKER_QUESTION_CONSULTATION_DISPATCHED'
+             AND delivery.id>started.id
+             AND json_extract(delivery.payload_json,'$.proposal')=json_extract(requested.payload_json,'$.proposal')
+             AND json_extract(delivery.payload_json,'$.channel_id')=json_extract(started.payload_json,'$.channel_id')
+           WHERE requested.task_id=?1 AND requested.type=?2
+             AND json_extract(requested.payload_json,'$.proposal')=?3
+             AND t.revision=json_extract(requested.payload_json,'$.revision'))
+        ",
+        (task, REQUESTED, proposal),
+        |r| r.get(0),
+    )?)
 }
 
 pub fn outcome(db: &Connection, task: &str, proposal: &str) -> CoreResult<Option<Value>> {

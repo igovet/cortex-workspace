@@ -158,7 +158,7 @@ function Brief(props: { m: SessionModel; active: boolean }) {
       <Show when={s().base}>{b => <span>Base <span class="mono">{b().branch}</span> at <span class="mono">{b().commit}</span></span>}</Show>
       <Show when={ws.t("sessionBadge")}><span>{ws.t("sessionBadge")}</span></Show>
       <Show when={t().titleState === "pending" && ws.store.mode === "demo"}><span>Naming…</span></Show>
-      <Show when={t().titleState === "failed"}><span class="st-warn">Title not generated <button class="lnk" {...ws.needs("generate_title")} onClick={() => ws.run({ type: "generate_title", taskId: t().id })}>Retry</button></span></Show>
+      <Show when={t().titleState === "failed"}><span class="st-warn">Title not generated</span></Show>
       <Show when={full()}>{text => <CopySource text={text()} />}</Show>
     </div>
   </div>;

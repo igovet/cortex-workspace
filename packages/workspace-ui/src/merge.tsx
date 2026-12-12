@@ -265,13 +265,14 @@ const Lines = (props: { path: string; side: Pick<CodeSide, "start" | "lines" | "
   <div class={`cl${props.side.hit.includes(i()) ? " hit" : ""}`}><span class="n">{props.side.start + i()}</span><span class="m"></span><span class="c"><Code path={props.path} text={line} /></span></div>}</For></div>;
 const Column = (props: { title: string; side: CodeSide; path: string }) => <div class="cf-side" data-side={props.title.toLowerCase()}><div class="cf-col"><b>{props.title}</b><span class="mono">{props.side.ref}</span></div><div class="cf-code"><Lines path={props.path} side={props.side} /></div></div>;
 
-/** A path shortened in the middle: the folders give way first, the file name stays, and the whole path shows on hover. */
+/** A path shortened in the middle: the folders give way first, the file name stays. While the folders are cut, the
+ *  shared tooltip and a press show the whole path from data-whole; the text itself always holds the whole path. */
 export function MidPath(props: { path: string; class?: string }) {
   const parts = () => {
     const p = props.path, name = p.slice(p.lastIndexOf("/") + 1), keep = name.length > 24 ? 16 : name.length;
     return [p.slice(0, p.length - keep), p.slice(p.length - keep)] as const;
   };
-  return <span class={`mid${props.class ? ` ${props.class}` : ""}`} title={props.path}><span class="mid-a">{parts()[0]}</span><span class="mid-b">{parts()[1]}</span></span>;
+  return <span class={`mid${props.class ? ` ${props.class}` : ""}`}><span class="mid-a" data-whole={props.path}>{parts()[0]}</span><span class="mid-b">{parts()[1]}</span></span>;
 }
 
 /** A real conflict the service could not preview (too large, binary, a type or mode change) carries its one note in place of
@@ -282,7 +283,7 @@ export function previewNotice(note: string, cortex: boolean) {
   const what = note.startsWith("Preview limit") ? "This file is too large to preview here."
     : note.startsWith("Binary conflict") ? "This is a binary file, so it cannot be previewed here."
     : "This conflict changes the file's type, link or mode, so it cannot be previewed here.";
-  return `${what} ${cortex ? "Cortex resolves it; or open it in your editor." : "Resolve it in your editor and stage it with git add, then Finish merge."}`;
+  return `${what} ${cortex ? "It is being resolved automatically; or open it in your editor." : "Resolve it in your editor and stage it with git add, then Finish merge."}`;
 }
 
 function Block(props: { taskId: string; file: ConflictFile; block: ConflictBlock; cx: Cx; fenced?: boolean; base: boolean; cortex: boolean; editor?: Route }) {

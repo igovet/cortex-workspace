@@ -11,7 +11,7 @@
 //! screen can wait for it honestly instead of showing a list that is merely absent.
 use super::*;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     path::PathBuf,
     sync::{Arc, Mutex, OnceLock},
     time::{Instant, SystemTime},
@@ -164,7 +164,7 @@ impl InventoryBatch {
             return Ok(());
         }
         let mut complete = true;
-        let mut models = BTreeSet::new();
+        let mut seen = crate::machine::routing_cleanup::Seen::new();
         for (id, answer) in answers {
             let latest = crate::config_read_model::latest_snapshot(env, &id);
             if let Some(answer) = answer {
@@ -172,7 +172,9 @@ impl InventoryBatch {
                     // A concurrent refresh superseded this wave. It owns its result.
                     return Ok(());
                 }
-                models.extend(answer.models);
+                for model in answer.models {
+                    seen.entry(model).or_default().insert(id.clone());
+                }
             } else {
                 complete = false;
             }
@@ -181,7 +183,7 @@ impl InventoryBatch {
             &self.folder,
             &self.registry_revision,
             &self.engine,
-            complete.then_some(models),
+            complete.then_some(seen),
         )
     }
 }

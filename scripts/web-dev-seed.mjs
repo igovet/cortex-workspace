@@ -47,7 +47,24 @@ if (process.argv[2] === "register") {
   }
   if (!ready) throw Error("Fixture project did not activate");
   await writeFile(seedFile,JSON.stringify({projectId:project.projectId}),{mode:0o600});
-} else if (process.argv[2] === "store") {
+} else if (process.argv[2] === "observe") {
+  const {projectId} = JSON.parse(await readFile(seedFile,"utf8"));
+  try {
+    await rpc("projects.activate",{projectId});
+  } catch (error) {
+    // The restarted service may already be restoring this same registered project.
+    if (error.message !== "seed RPC refused: project_activation_running") throw error;
+  }
+  for (let i=0;i<300;i++) {
+    if ((await rpc("projects.status",{projectId})).ready) break;
+    if (i===299) throw Error("Seeded project did not activate");
+    await delay(100);
+  }
+  const facts = await rpc("machine.call",{op:"product.facts",projectId,params:{taskIds:["webdev-draft-0"]}});
+  const digest = facts?.result?.product?.tasks?.["webdev-draft-0"]?.workspaceDigest;
+  if (typeof digest !== "string" || !/^[a-f0-9]{64}$/.test(digest)) throw Error("Seeded project digest unavailable");
+  await writeFile(resolve(scratch,"slice-digest"),digest,{mode:0o600});
+} else if (["store","finalize"].includes(process.argv[2])) {
   const {projectId} = JSON.parse(await readFile(seedFile,"utf8"));
   try { await lstat(process.env.WEBDEV_SOCKET); throw Error("Stop the fixture service before seeding"); }
   catch (error) { if (error.code !== "ENOENT") throw error; }
@@ -88,6 +105,25 @@ if (process.argv[2] === "register") {
   if (sqlite("SELECT project_root FROM workspace_projects WHERE project_id="+quote(projectId)+";")!==root)
     throw Error("Fixture store project mismatch");
   const at="2026-01-01T00:00:00Z";
+  if (process.argv[2] === "finalize") {
+    if (profile !== "slice") throw Error("Slice profile required");
+    const digest = await readFile(resolve(scratch,"slice-digest"),"utf8");
+    if (!/^[a-f0-9]{64}$/.test(digest)) throw Error("Invalid observed digest");
+    const receipt = {receipt:{revision:1,argv:["synthetic-fixture"],revision_digest:digest,observation:{complete:false,exit_code:null,failure:"native_verification_sandbox_unavailable"},tool_call_ref:"synthetic-fixture"}};
+    sqlite(`INSERT INTO runtime_events(task_id,type,actor,payload_json,created_at) VALUES ('webdev-runtime-0','NATIVE_COMMAND_FINISHED','webdev',${quote(JSON.stringify(receipt))},${quote(at)});`);
+    const version=sqlite("SELECT max(id) FROM runtime_events WHERE task_id='webdev-runtime-0';");
+    database.close();
+    const productFile=resolve(scratch,"state/cortex-workspace-dev/product",`${projectId}.json`);
+    const product=JSON.parse(await readFile(productFile,"utf8"));
+    const done=product.tasks["webdev-draft-0"];
+    done.acceptance.version=version;
+    done.acceptance.digest=digest;
+    // The synthetic command is explicitly not run, not a passing receipt.
+    done.acceptance.open.not_run=1;
+    done.integration.digest=digest;
+    await writeFile(productFile,JSON.stringify(product),{mode:0o600});
+    process.exit(0);
+  }
   const sql=["PRAGMA foreign_keys=ON; BEGIN IMMEDIATE;"];
   for(let n=0;n<(profile === "slice" ? 4 : 3);n++) {
     const task="webdev-runtime-"+n, draft="webdev-draft-"+n, session="webdev-session-"+n, execution="webdev-execution-"+n;
@@ -171,6 +207,13 @@ VALUES ('webdev-runtime-1','USER_QUESTION_REQUESTED','webdev',${quote(JSON.strin
   product.tasks["webdev-draft-1"]={archiveHold:"stopped"};
   product.tasks["webdev-draft-2"]={archiveHold:"stopped"};
   product.tasks["webdev-draft-0"]={title:"Synthetic history 0",titleState:"user",status:"done",acceptance:{version:"1",digest:"synthetic-accepted",automatic:true,open:{failed:0,not_run:0,unverified:0}},integration:{method:"squash",targetBranch:"main",digest:"synthetic-accepted",automatic:true},work:"merged"};
+  if (profile === "slice") {
+    // Keep the execution-scoped product record self-consistent when the service
+    // cannot derive review identity from this synthetic, non-running execution.
+    const done = product.tasks["webdev-draft-0"];
+    done.executionId = "webdev-execution-0";
+    // Runtime checks project the result record; finalize binds it to the observed folder.
+  }
   await writeFile(productFile,JSON.stringify(product),{mode:0o600});
   if (profile === "slice") {
     // Use the shipped portable preference in the disposable config, without probing an engine.

@@ -49,6 +49,12 @@ pub enum CoreError {
         code: &'static str,
         entries: Vec<(usize, &'static str)>,
     },
+    #[error("verification_outcome_binding_changed")]
+    VerificationOutcomeBindingChanged {
+        command_index: usize,
+        submitted: serde_json::Value,
+        inherited: serde_json::Value,
+    },
     #[error("invalid_required_reports")]
     IndirectRequiredReport { node: usize, entry: usize },
     #[error("invalid_plan_context")]
@@ -99,6 +105,9 @@ impl CoreError {
         match self {
             Self::Refused(code) => code,
             Self::VerificationEntries { code, .. } => code,
+            Self::VerificationOutcomeBindingChanged { .. } => {
+                "verification_outcome_binding_changed"
+            }
             Self::CompletionRevisionDrift(_) => "completion_project_revision_changed",
             Self::QuestionState { .. } => "question_state",
             Self::IndirectRequiredReport { .. } => "invalid_required_reports",

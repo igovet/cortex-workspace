@@ -119,17 +119,18 @@ it("keeps the temporary title without any updating state until the generated tit
   let titled: number | null = null;
   const s = machine(0, () => titled !== null && Date.now() >= titled);
   await saveDraft(s, wait, 0);
-  titled = Date.now() + 10_000;
+  titled = Date.now() + 130_000;
   await wait(1000);
   expect(landed()).toBe(true);
   const card = cardTitle("Installed input journey");
   expect(card).toBeDefined();
-  // Nine seconds on: still the temporary title, nothing being confirmed, the card open to the owner.
-  for (let i = 0; i < 8; i++) { await wait(1000); expect(syncing()).toBe(false); }
+  // Beyond the old one-minute poll cutoff, the machine can still be writing the title.
+  await wait(128_000);
+  expect(syncing()).toBe(false);
   expect(card!.isConnected).toBe(true);
   expect(card!.textContent).toContain("Installed input journey");
   expect(document.body.textContent).not.toContain("Generated journey title");
-  // The job ends at ten seconds: the same card element now reads the generated title.
+  // The job ends: the same card element now reads the generated title.
   for (let i = 0; i < 4 && !document.body.textContent?.includes("Generated journey title"); i++) await wait(1000);
   expect(card!.isConnected).toBe(true);
   expect(card!.textContent).toBe("Generated journey title");

@@ -6,11 +6,15 @@
 export type SudoPrompt = {
   promptId: string; title: string; prompt: string; command: string; cwd: string | null;
   taskId: string | null; task: string | null; worker: string | null; projectId: string | null; projectName: string | null;
+  savedAvailable?: boolean; savedExpiresAt?: number; canRemember?: boolean;
   openedAt: number; expiresAt: number;
 };
 export type SudoPrompts = { prompts: SudoPrompt[]; phoneAnswers: boolean };
 export type SudoRequests = {
   "askpass.list": Record<string, never>;
+  "askpass.remember": { promptId: string; password: string; hours: 1 | 3 | 8 | 24 };
+  "askpass.useSaved": { promptId: string };
+  "askpass.forget": Record<string, never>;
   "askpass.answer": { promptId: string; password: string } | { promptId: string; cancel: true };
 };
 
@@ -28,6 +32,7 @@ export function readSudoPrompts(raw: unknown): SudoPrompts {
     if (!isStr(p.promptId) || !/^[0-9a-f]{1,64}$/.test(p.promptId) || !isStr(p.command) || !isNum(p.openedAt) || !isNum(p.expiresAt)) throw bad("prompt");
     return {
       promptId: p.promptId, title: isStr(p.title) ? p.title : "Password for sudo", prompt: isStr(p.prompt) ? p.prompt : "", command: p.command,
+      savedAvailable: p.savedAvailable === true && isNum(p.savedExpiresAt), savedExpiresAt: isNum(p.savedExpiresAt) ? p.savedExpiresAt : undefined,
       cwd: orNull(p.cwd), taskId: orNull(p.taskId), task: orNull(p.task), worker: orNull(p.worker),
       projectId: orNull(p.projectId), projectName: orNull(p.projectName), openedAt: p.openedAt, expiresAt: p.expiresAt,
     };

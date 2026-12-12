@@ -237,6 +237,9 @@ pub fn worker_ending_class(cause: &str, facts: &Value) -> &'static str {
         "owner_stopped" => "owner_paused",
         "native_task_interrupted" if facts["owner_paused"] == true => "owner_paused",
         "native_service_stopped" | "native_task_interrupted" => "runtime_restart",
+        // A guidance cancel whose reply could not be observed is local worker loss,
+        // not a service-wide restart; siblings must remain eligible to run.
+        "native_guidance_preemption_unconfirmed" => "worker_lost",
         // The latest submission reached the checkout guard and found a moving
         // revision. Earlier correctable refusals did not end this turn.
         "turn_ended" if facts["last_refusal"] == "review_project_revision_unstable" => {
@@ -368,6 +371,17 @@ fn latest_unstable_review_refusal_uses_infrastructure_retry() {
 
     facts["last_refusal"] = json!("review_file_coverage_required");
     assert_eq!(worker_ending_class("turn_ended", &facts), "result_refused");
+}
+
+#[cfg(test)]
+#[test]
+fn unconfirmed_guidance_preemption_is_local_worker_loss() {
+    let facts = json!({"refused_results": 0, "drift_refusals": 0});
+    assert_eq!(
+        worker_ending_class("native_guidance_preemption_unconfirmed", &facts),
+        "worker_lost"
+    );
+    assert!(cortex_core::scheduler::retry::infrastructure_class("worker_lost"));
 }
 
 mod external_probe;
@@ -559,6 +573,7 @@ impl Runtime {
     ) -> CoreResult<Self> {
         Self::open_with(root, key(root)?, project, routes, false, None).map(|(runtime, _)| runtime)
     }
+    #[cfg(test)]
     fn open_with(
         root: &Path,
         key: ProjectKey,
@@ -567,12 +582,24 @@ impl Runtime {
         shared: bool,
         workspace_state: Option<PathBuf>,
     ) -> CoreResult<(Self, String)> {
+        Self::open_with_shutdown(root, key, project, routes, shared, workspace_state, None)
+    }
+
+    fn open_with_shutdown(
+        root: &Path,
+        key: ProjectKey,
+        project: &str,
+        routes: Arc<dyn NativeRoutes>,
+        shared: bool,
+        workspace_state: Option<PathBuf>,
+        shutdown: Option<watch::Sender<bool>>,
+    ) -> CoreResult<(Self, String)> {
         use rusqlite::OptionalExtension;
 
         if key.checkout_root() != root {
             return Err(CoreError::Refused("project_context_conflict"));
         }
-        let host = match (shared, workspace_state) {
+        let mut host = match (shared, workspace_state) {
             (true, None) => {
                 NativeHost::open_shared_for_recovery(key, routes.mcp_registry_for(root)?)?
             }
@@ -582,6 +609,9 @@ impl Runtime {
             (false, None) => NativeHost::open_for_recovery(key, routes.mcp_registry_for(root)?)?,
             (true, Some(_)) => return Err(CoreError::Refused("invalid_workspace_host")),
         };
+        if let Some(shutdown) = shutdown {
+            host.shutdown = shutdown;
+        }
         *host.routes.write().unwrap() = Some(routes.clone());
         let project = project.to_owned();
         let root = root.to_string_lossy().into_owned();
@@ -639,8 +669,10 @@ impl Runtime {
         project: &str,
         routes: Arc<dyn NativeRoutes>,
         state: PathBuf,
+        shutdown: watch::Sender<bool>,
     ) -> CoreResult<Self> {
-        Self::open_with(root, key, project, routes, false, Some(state)).map(|(runtime, _)| runtime)
+        Self::open_with_shutdown(root, key, project, routes, false, Some(state), Some(shutdown))
+            .map(|(runtime, _)| runtime)
     }
     pub(crate) async fn draft_attachments(
         &self,

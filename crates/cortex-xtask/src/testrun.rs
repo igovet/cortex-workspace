@@ -18,9 +18,11 @@ mod affected;
 #[path = "testrun_rust.rs"]
 mod rust;
 use std::fs;
+use std::io::{self, BufRead, BufReader, IsTerminal, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::Instant;
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 /// Per-test deadline for the Vitest suites, in milliseconds.
 const TEST_MS: &str = "60000";
@@ -80,6 +82,105 @@ fn report_failure(index: usize, stage: &str, code: i32) {
     eprintln!("\ntest-fast: step={} stage={stage} exit={code}", index + 1);
 }
 
+/// Wall-clock milestones of a Vitest step, derived only from the lines it prints.
+///
+/// The default reporter prints one `RUN` banner before the per-file workers start
+/// and one line per completed test file. An outer `timeout` kill therefore leaves a
+/// known phase: no banner, a banner without a completed file (the worker spawn and
+/// import window), files still completing, or the final summary. Only the child's own
+/// output is observed; no command, environment or deadline changes.
+#[derive(Clone)]
+struct PhaseTrace {
+    started: Instant,
+    banner_at: Option<Instant>,
+    files: usize,
+    summary_at: Option<Instant>,
+    last_output_at: Option<Instant>,
+}
+
+impl Default for PhaseTrace {
+    fn default() -> Self {
+        Self {
+            started: Instant::now(),
+            banner_at: None,
+            files: 0,
+            summary_at: None,
+            last_output_at: None,
+        }
+    }
+}
+
+impl PhaseTrace {
+    fn observe(&mut self, line: &str) {
+        static ANSI: OnceLock<regex::Regex> = OnceLock::new();
+        let plain;
+        let line = if line.contains('\x1b') {
+            plain = ANSI
+                .get_or_init(|| regex::Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]").unwrap())
+                .replace_all(line, "");
+            plain.as_ref()
+        } else {
+            line
+        };
+        let line = line.trim();
+        if line.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        self.last_output_at = Some(now);
+        if self.banner_at.is_none() && line.starts_with("RUN ") && line.contains(" v") {
+            self.banner_at = Some(now);
+        }
+        if is_test_file_result(line) {
+            self.files += 1;
+        }
+        if line.starts_with("Test Files ") || line.starts_with("Tests ") {
+            self.summary_at = Some(now);
+        }
+    }
+
+    fn phase(&self) -> &'static str {
+        if self.summary_at.is_some() {
+            "summary"
+        } else if self.files > 0 {
+            "tests"
+        } else if self.banner_at.is_some() {
+            "before-first-test-file"
+        } else {
+            "startup"
+        }
+    }
+
+    /// The facts a killed step appends to its bounded `Step N: exit=` record.
+    fn detail(&self) -> String {
+        let silent = self.last_output_at.unwrap_or(self.started).elapsed();
+        format!(
+            "phase={} banner={} files_completed={} silent_s={:.1}",
+            self.phase(),
+            self.banner_at.is_some(),
+            self.files,
+            silent.as_secs_f64()
+        )
+    }
+}
+
+/// Whether a default-reporter line names one completed test file.
+///
+/// Vitest marks a finished file with a status glyph and then its path; a pass, an
+/// assertion failure and a skip all end that file's import and test phase.
+fn is_test_file_result(line: &str) -> bool {
+    const MARKS: [&str; 6] = ["✓", "×", "✗", "↓", "❯", "✔"];
+    let Some(rest) = MARKS.iter().find_map(|mark| line.strip_prefix(mark)) else {
+        return false;
+    };
+    let Some(path) = rest.split_whitespace().next() else {
+        return false;
+    };
+    [".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs"]
+        .iter()
+        .any(|extension| path.ends_with(extension))
+}
+
 fn cargo_step(name: &str, packages: &[&str], extra: &[&str]) -> Step {
     let mut argv = vec![
         "cargo".to_string(),
@@ -111,6 +212,33 @@ fn npm_step(name: &str, dir: &'static str, script: &str, seconds: u64) -> Step {
         seconds,
         needs_modules: true,
     }
+}
+
+/// Vitest's default pool starts one worker per available CPU minus one. The UI suite
+/// has one file per worker (245 files now), so on a 16-CPU host that is 15 concurrent
+/// forks, a measured 5.3 GB peak and about 640 CPU-seconds for the stage. A verifier
+/// command can be granted as little as a tenth of RAM when another command holds the
+/// aggregate budget (3.3 GB here), and the verifier's CPU weight gives it only a
+/// fraction of the host under load, so the 600 s stage bound is reachable. Capping the
+/// pool at four concurrent workers kept every file and test, measured a 2.45 GB peak
+/// and about 500 CPU-seconds, and still finished the same suite well inside the bound.
+fn vitest_max_workers(parallelism: usize) -> usize {
+    parallelism.saturating_sub(1).clamp(1, 4)
+}
+
+/// The cap applies only to the UI stage. An explicit nonempty caller value wins; an
+/// empty value is treated as unset (Vitest 5.1.0's own truthiness check does the same),
+/// and an unknown CPU count leaves Vitest's own default in place. The runner's own
+/// value is always at least one.
+fn ui_worker_cap(
+    step: &str,
+    caller: Option<&std::ffi::OsStr>,
+    parallelism: Option<usize>,
+) -> Option<usize> {
+    if step != "ui" || caller.is_some_and(|value| !value.is_empty()) {
+        return None;
+    }
+    parallelism.map(vitest_max_workers)
 }
 
 fn steps(_root: &Path) -> Res<Vec<Step>> {
@@ -330,6 +458,73 @@ fn find_gnu_timeout(cwd: &Path) -> Option<PathBuf> {
     )
 }
 
+fn spawn_reader(
+    pipe: impl io::Read + Send + 'static,
+    stderr: bool,
+    trace: Arc<Mutex<PhaseTrace>>,
+    done: mpsc::Sender<()>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(pipe);
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            match reader.read_until(b'\n', &mut line) {
+                Ok(0) => break,
+                Ok(_) => {
+                    if let Ok(mut trace) = trace.lock() {
+                        trace.observe(&String::from_utf8_lossy(&line));
+                    }
+                    let forwarded = if stderr {
+                        let mut output = io::stderr().lock();
+                        output.write_all(&line).and_then(|()| output.flush())
+                    } else {
+                        let mut output = io::stdout().lock();
+                        output.write_all(&line).and_then(|()| output.flush())
+                    };
+                    if forwarded.is_err() {
+                        break;
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        let _ = done.send(());
+    })
+}
+
+/// Run one Vitest step with its output forwarded line by line, so an outer `timeout`
+/// kill can be reported against the phase it ended.
+///
+/// The direct child is waited for exactly as `status()` would. A descendant can still
+/// hold a pipe after it exits, so the readers get a bounded drain window and are then
+/// detached instead of waiting for EOF.
+fn run_traced(command: &mut Command) -> io::Result<(ExitStatus, PhaseTrace)> {
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let trace = Arc::new(Mutex::new(PhaseTrace::default()));
+    let (done, finished) = mpsc::channel();
+    let mut readers = Vec::new();
+    if let Some(pipe) = child.stdout.take() {
+        readers.push(spawn_reader(pipe, false, Arc::clone(&trace), done.clone()));
+    }
+    if let Some(pipe) = child.stderr.take() {
+        readers.push(spawn_reader(pipe, true, Arc::clone(&trace), done.clone()));
+    }
+    drop(done);
+    let status = child.wait();
+    for _ in 0..readers.len() {
+        let _ = finished.recv_timeout(Duration::from_millis(500));
+    }
+    // Dropping a still-blocked handle detaches its thread; it cannot outlive this process.
+    drop(readers);
+    let trace = trace.lock().map(|trace| trace.clone()).unwrap_or_default();
+    status.map(|status| (status, trace))
+}
+
 pub fn run(root: &Path, options: &Options) -> Res<i32> {
     let mut all = steps(root)?;
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
@@ -445,6 +640,10 @@ pub fn run(root: &Path, options: &Options) -> Res<i32> {
         Some(dir) => format!("{}:{path}", dir.display()),
         None => path,
     };
+    // One pool cap for the UI stage: an explicit nonempty caller value (a developer
+    // measuring another pool size) keeps its own value; an empty value is unset.
+    let parallelism = std::thread::available_parallelism().ok().map(|n| n.get());
+    let caller_workers = std::env::var_os("VITEST_MAX_WORKERS");
     let start = Instant::now();
     let mut failed = false;
     for (index, step) in selected.iter().enumerate() {
@@ -465,6 +664,9 @@ pub fn run(root: &Path, options: &Options) -> Res<i32> {
             .env("PATH", &path)
             .env("CARGO_TARGET_DIR", &target)
             .env("CORTEX_WORKSPACE_CHANNEL", "dev");
+        if let Some(workers) = ui_worker_cap(&step.name, caller_workers.as_deref(), parallelism) {
+            command.env("VITEST_MAX_WORKERS", workers.to_string());
+        }
         // Sprint scenarios nest deep async calls whose debug frames exceed the 2 MiB test-thread default.
         if std::env::var_os("RUST_MIN_STACK").is_none() {
             command.env("RUST_MIN_STACK", "16777216");
@@ -486,15 +688,24 @@ pub fn run(root: &Path, options: &Options) -> Res<i32> {
         let status = if step.argv.first().is_some_and(|s| s == "cargo")
             && step.argv.get(1).is_some_and(|s| s == "test")
         {
-            rust::run(&mut command).map(|(status, diagnostics)| (status, Some(diagnostics)))
+            rust::run(&mut command).map(|(status, diagnostics)| (status, Some(diagnostics), None))
+        } else if step.needs_modules && !io::stdout().is_terminal() {
+            // The verifier captures this output: keep the phase an outer kill ends in.
+            run_traced(&mut command).map(|(status, trace)| (status, None, Some(trace)))
         } else {
-            command.status().map(|status| (status, None))
+            command.status().map(|status| (status, None, None))
         };
-        let (status, diagnostics) =
+        let (status, diagnostics, trace) =
             status.map_err(|e| format!("cannot start {}: {e}", step.name))?;
         let code = status.code().unwrap_or(124);
+        // A bounded `Step N: exit=` record already reaches the verifier's failure excerpt,
+        // so the phase rides there instead of on a line that excerpt would drop.
+        let phase = trace
+            .filter(|_| code == 124)
+            .map(|trace| format!("; {}", trace.detail()))
+            .unwrap_or_default();
         println!(
-            "Step {}: exit={code}, {:.2}s",
+            "Step {}: exit={code}, {:.2}s{phase}",
             index + 1,
             tick.elapsed().as_secs_f64()
         );
@@ -586,6 +797,29 @@ mod tests {
         assert!(run(&root, &unknown)
             .unwrap_err()
             .contains("unknown step nope"));
+    }
+
+    #[test]
+    fn the_ui_worker_cap_stays_below_the_host_and_at_most_four() {
+        assert_eq!(vitest_max_workers(1), 1);
+        assert_eq!(vitest_max_workers(2), 1);
+        assert_eq!(vitest_max_workers(3), 2);
+        assert_eq!(vitest_max_workers(5), 4);
+        assert_eq!(vitest_max_workers(16), 4);
+        assert_eq!(vitest_max_workers(64), 4);
+    }
+
+    #[test]
+    fn the_ui_worker_cap_applies_only_to_the_ui_step_and_yields_to_a_nonempty_caller() {
+        use std::ffi::OsStr;
+        assert_eq!(ui_worker_cap("ui", None, Some(16)), Some(4));
+        assert_eq!(ui_worker_cap("ui", Some(OsStr::new("")), Some(16)), Some(4));
+        assert_eq!(ui_worker_cap("ui", Some(OsStr::new("8")), Some(16)), None);
+        assert_eq!(ui_worker_cap("ui", Some(OsStr::new("0")), Some(16)), None);
+        assert_eq!(ui_worker_cap("ui", None, Some(1)), Some(1));
+        assert_eq!(ui_worker_cap("ui", None, None), None);
+        assert_eq!(ui_worker_cap("desktop-ui", None, Some(16)), None);
+        assert_eq!(ui_worker_cap("phone-ui", None, Some(16)), None);
     }
 
     #[test]
@@ -686,5 +920,45 @@ mod tests {
         assert!(!is_gnu_version(success, &stdout));
         let missing = version_probe(Path::new("/nonexistent/cortex-timeout-absent"));
         assert_eq!(missing.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn phase_trace_distinguishes_the_pre_test_window_from_running_tests() {
+        let mut trace = PhaseTrace::default();
+        assert_eq!(trace.phase(), "startup");
+        trace.observe("\x1b[1m\x1b[30m\x1b[46m RUN \x1b[49m\x1b[39m\x1b[22m \x1b[36mv5.1.0 \x1b[39m\x1b[90m/checkout/packages/workspace-ui\x1b[39m\n");
+        assert_eq!(trace.phase(), "before-first-test-file");
+        assert_eq!(trace.files, 0);
+        assert!(trace.banner_at.is_some());
+        trace.observe(" \x1b[32m✓\x1b[39m test/first-use.test.tsx \x1b[2m(\x1b[22m\x1b[2m14 tests\x1b[22m\x1b[2m)\x1b[22m\x1b[32m 12678\x1b[2mms\x1b[22m\x1b[39m\n");
+        assert_eq!(trace.phase(), "tests");
+        assert_eq!(trace.files, 1);
+        trace.observe(" \x1b[2mTest Files \x1b[22m \x1b[1m\x1b[32m1 passed\x1b[39m\x1b[22m\x1b[90m (1)\x1b[39m\n");
+        assert_eq!(trace.phase(), "summary");
+    }
+
+    #[test]
+    fn a_failed_or_skipped_file_also_ends_the_pre_test_window() {
+        let mut trace = PhaseTrace::default();
+        trace.observe(" RUN  v5.1.0 /checkout\n");
+        trace.observe(" × test/broken.test.ts (2 tests | 1 failed) 30ms\n");
+        assert_eq!(trace.phase(), "tests");
+        assert_eq!(trace.files, 1);
+    }
+
+    #[test]
+    fn a_step_killed_before_its_first_file_reports_the_pre_test_phase() {
+        // A signalled child is what the runner maps to exit 124, the outer kill's code.
+        let mut command = Command::new("/bin/sh");
+        command.args([
+            "-c",
+            "printf ' RUN  v5.1.0 /checkout\\n'; sleep 0.2; kill -9 $$",
+        ]);
+        let (status, trace) = run_traced(&mut command).unwrap();
+        assert_eq!(status.code(), None, "the child must end by signal");
+        assert_eq!(trace.phase(), "before-first-test-file");
+        assert_eq!(trace.files, 0);
+        assert!(trace.banner_at.is_some());
+        assert!(trace.detail().contains("files_completed=0"));
     }
 }

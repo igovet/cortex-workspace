@@ -613,7 +613,7 @@ describe("a merge the owner confirmed that waits for another task's files", () =
     const p = port(() => ({}), undefined, MACHINE_COMMANDS.map(capabilityOf));
     const { root } = await open(world(wt(), queued("waiting")), "/m/local/t/t", p);
     const text = root.textContent ?? "";
-    expect(text).toContain("Merge into main is queued. Cortex merges it as soon as «Other task» finishes writing 3 files. Nothing else is needed from you.");
+    expect(text).toContain("Merge into main is queued. It runs as soon as «Other task» finishes writing 3 files. Nothing else is needed from you.");
     expect(text).not.toContain("Open Ready to merge");
     const view = buildIndex(world(wt(), queued("waiting")), 1).views[0];
     expect(view.fact.text).toBe("Merge queued");

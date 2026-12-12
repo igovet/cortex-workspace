@@ -15,6 +15,7 @@ import { CODE_LANGUAGE, CodeRefusal, type CodeEvent, type CodeFile, type LocalCo
 import { same } from "../stable";
 import { FactsReadOrder, type ScopedProjectFacts } from "../facts-order";
 import { plainReason } from "../status-text";
+import { queuedMergeText } from "../queued-copy";
 import { classifiedPlanningFailure } from "../selectors";
 import { readBoards, removeBoard, writeBoard, type BoardStorage, type CachedBoard } from "./board-cache";
 import { liveMembers, presentSprint, unreadMembers, type SavedSprint } from "./sprint-members";
@@ -707,9 +708,12 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
     invalidated.add(projectId);
     for (const notify of observers) notify({ kind: "refresh" });
   };
+  // One attempt: 120 s for admission and 25 s to run, plus engine teardown,
+  // up to 20 s to save a sprint title (or 12 s to read Git input before admission), and polling margin.
+  const singleAttemptPollBudget = 180_000;
   /** Read a job the machine started on its own until it is written, then reread the project. */
   async function followJob(projectId: string, sprintId: string, jobId: string) {
-    for (const until = Date.now() + 60_000; Date.now() < until;) {
+    for (const until = Date.now() + singleAttemptPollBudget; Date.now() < until;) {
       await new Promise(resolve => setTimeout(resolve, 1200));
       const reply = await transport.request("machine.call", { op: "product.task", projectId, params: { action: "short_text_poll", sprintId, jobId } }).catch(() => null) as { ok?: boolean; result?: { state?: string } } | null;
       if (reply?.ok !== true) return;
@@ -719,7 +723,7 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
   const projectOfCheckout = (checkoutId: string) => checkoutId.split(":")[0];
   const projectOfTask = (taskId: string) => tasks.get(taskId)?.projectId ?? null;
   /**
-   * One short model text on the machine: the job is started, then read until it is written or a minute has passed.
+   * One short model text on the machine: start the job and poll for a bounded time until it finishes.
    * It changes no repository, so it does not drop the repository cache, and a lost reply is just no text.
    */
   async function shortText(projectId: string, params: { action: string; taskId?: string; sprintId?: string } & Record<string, unknown>): Promise<Record<string, unknown> | null> {
@@ -731,7 +735,10 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
     const started = await call(params).catch(() => null);
     const jobId = typeof started?.jobId === "string" ? started.jobId : null;
     if (!jobId) return started?.state === "done" ? started : null;
-    for (const until = Date.now() + 60_000; Date.now() < until;) {
+    // Task titles can stay running across three admission/engine attempts and two backoffs.
+    // Allow time for those attempts, claim/save, and teardown.
+    const pollBudget = params.action === "generate_title" ? 10 * 60_000 : singleAttemptPollBudget;
+    for (const until = Date.now() + pollBudget; Date.now() < until;) {
       await new Promise(resolve => setTimeout(resolve, 1200));
       const read = await call({ action: "short_text_poll", ...(params.taskId ? { taskId: params.taskId } : {}), ...(params.sprintId ? { sprintId: params.sprintId } : {}), jobId }).catch(() => null);
       if (!read) return null;
@@ -3619,11 +3626,20 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
         }
         return ok();
       }
-      case "integrate": { const reply = await machine("product.integrate", task(command.taskId), { taskId: command.taskId, method: command.method, confirmed: command.confirmed, digest: command.digest, targetBranch: command.targetBranch, message: command.method === "pr" ? command.title ?? "" : command.message ?? "", body: command.message ?? "", draft: command.draft, deleteWorktree: command.deleteWorktree }) as { updating?: boolean; queued?: boolean; reason?: string } | null;
-        // The squash waits for files another task still writes: Cortex runs it as soon as they are released.
-        if (reply?.queued) return { ...ok(), outcome: "queued_for_release", message: reply.reason ?? "" };
-        // The target moved on: the confirmation brought it into the task branch, and Cortex now updates the task.
-        if (reply?.updating) return { ...ok(), outcome: "updating_from_target", message: reply.reason ?? "" };
+      case "integrate": { const reply = await machine("product.integrate", task(command.taskId), { taskId: command.taskId, method: command.method, confirmed: command.confirmed, digest: command.digest, targetBranch: command.targetBranch, message: command.method === "pr" ? command.title ?? "" : command.message ?? "", body: command.message ?? "", draft: command.draft, deleteWorktree: command.deleteWorktree }) as { updating?: boolean; queued?: boolean; reason?: string; holder?: string; holderTitle?: string; files?: number } | null;
+        // The squash waits for files another task still writes: the screens word the wait from these fields, never the service sentence.
+        if (reply?.queued) {
+          const holder = reply.holder ?? "", holderTitle = reply.holderTitle || holder, files = reply.files ?? 0;
+          return { ...ok(), outcome: "queued_for_release", message: queuedMergeText(command.targetBranch, holderTitle, files),
+            queuedSquash: { target: command.targetBranch, holder, holderTitle, files } };
+        }
+        // The target moved on: the confirmation brought it into the task branch, and the task updates.
+        if (reply?.updating) {
+          const merges = /\bby itself\b/.test(reply.reason ?? "");
+          return { ...ok(), outcome: "updating_from_target",
+            message: merges ? `Updating from ${command.targetBranch}. Fresh review and verification run, then it merges automatically.` : `Updating from ${command.targetBranch}. Finish is available when the new result is ready.`,
+            updatingTarget: { target: command.targetBranch, merges } };
+        }
         return withCleanup(ok(), reply, "Integration recorded."); }
       case "set_target":
         if (command.taskId) { await taskCall(task(command.taskId), { action: "target", taskId: command.taskId, branch: command.branch }); return ok(); }
@@ -3893,6 +3909,7 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
   });
   /** One answer to a sudo prompt, sent once. The message is not kept; a refusal comes back in words, never with the message. */
   const SUDO_WORDS: Record<string, string> = {
+    saved_unavailable: "No saved password is available. Type an answer or cancel.",
     unknown_sudo_prompt: "This prompt already closed: it was answered, cancelled or expired, or its command ended.",
     invalid_sudo_password: "The password could not be sent: it is empty, too long or spans more than one line.",
     remote_operation_refused: "Passwords and tokens from phones are turned off on the computer. Answer on the computer, or cancel.",
@@ -3917,9 +3934,10 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
     }
     return readOwnerActionReply(reply);
   };
-  const sudoAnswer = async (message: { promptId: string; password: string } | { promptId: string; cancel: true }) => {
-    if (!serviceMethods.includes("askpass.answer")) throw new Refusal("unsupported", "This machine cannot take a sudo password.");
-    try { await transport.request("askpass.answer", message); }
+  type SudoRequests = import("@cortex/workspace-domain").SudoRequests;
+  const sudoAnswer = async <M extends "askpass.answer" | "askpass.remember" | "askpass.useSaved">(method: M, message: SudoRequests[M]) => {
+    if (!serviceMethods.includes(method)) throw new Refusal("unsupported", "This machine cannot take a sudo password.");
+    try { await transport.request(method, message); }
     catch (error) {
       const text = error instanceof Error ? error.message : String(error);
       const code = Object.keys(SUDO_WORDS).find(key => text.includes(key));
@@ -4393,11 +4411,18 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
       // The machine's sudo password prompts. An older service has none: nothing to show, nothing to send.
       async list() {
         if (!serviceMethods.includes("askpass.list")) return null;
-        return readSudoPrompts(await transport.request("askpass.list", {}));
+        const list = readSudoPrompts(await transport.request("askpass.list", {}));
+        for (const prompt of list.prompts) {
+          prompt.canRemember = serviceMethods.includes("askpass.remember") && !!prompt.taskId;
+          prompt.savedAvailable &&= serviceMethods.includes("askpass.useSaved");
+        }
+        return list;
       },
       watch: listener => transport.subscribe(event => { if (event.type === "owner_state") listener(); }),
-      async answer(promptId, password) { await sudoAnswer({ promptId, password }); },
-      async cancel(promptId) { await sudoAnswer({ promptId, cancel: true }); },
+      async remember(promptId, password, hours) { await sudoAnswer("askpass.remember", { promptId, password, hours }); },
+      async useSaved(promptId) { await sudoAnswer("askpass.useSaved", { promptId }); },
+      async answer(promptId, password) { await sudoAnswer("askpass.answer", { promptId, password }); },
+      async cancel(promptId) { await sudoAnswer("askpass.answer", { promptId, cancel: true }); },
     },
     ownerActions: {
       // Access the machine's tasks lack. An older service has none: nothing to show, nothing to send.

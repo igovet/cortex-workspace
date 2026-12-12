@@ -813,17 +813,52 @@ impl Runtime {
             });
         }
         if let Some(obstacle) = decision {
-            let deadline = tokio::time::Instant::now()
-                + budget.unwrap_or_else(|| self.routes.owner_decision_timeout(&self.host.root));
+            let reply_budget =
+                budget.unwrap_or_else(|| self.routes.owner_decision_timeout(&self.host.root));
+            let admission_deadline = tokio::time::Instant::now() + reply_budget;
             let result = if *stop.borrow_and_update() || *cancelled.borrow() {
                 Err(CoreError::Refused("native_task_interrupted"))
             } else {
+                let turn = async {
+                    if !obstacle.starts_with("wqc_") {
+                        return tokio::time::timeout_at(admission_deadline, driver.prompt(&scoped_prompt))
+                            .await
+                            .map_err(|_| CoreError::Refused("owner_decision_turn_timeout"))?
+                            .map(|_| ());
+                    }
+                    let (delivered, delivery_seen) = tokio::sync::oneshot::channel();
+                    let prompt = driver.prompt_owner_decision(&scoped_prompt, delivered);
+                    tokio::pin!(prompt);
+                    let sent = tokio::select! {
+                        biased;
+                        sent = delivery_seen => match sent {
+                            Ok(sent) if sent < admission_deadline => sent,
+                            Ok(_) => return Err(CoreError::Refused("owner_decision_turn_timeout")),
+                            Err(_) => return prompt.await.map(|_| ()),
+                        },
+                        _ = tokio::time::sleep_until(admission_deadline) => return Err(CoreError::Refused("owner_decision_turn_timeout")),
+                        result = &mut prompt => return result.map(|_| ()),
+                    };
+                    let (task, proposal, channel) =
+                        (task.to_owned(), obstacle.clone(), driver.channel_id().to_owned());
+                    self.host.executor.write(move |db| {
+                        cortex_core::lifecycle::waits::question_consultation::record_dispatch(
+                            db, &task, &proposal, &channel,
+                        )
+                    })?
+                    .await
+                    .map_err(|_| CoreError::Refused("native_host_closed"))??;
+                    let reply_budget = reply_budget.min(crate::native_sessions::worker_question::CONSULTATION_DEADLINE);
+                    tokio::time::timeout_at(sent + reply_budget, prompt)
+                        .await
+                        .map_err(|_| CoreError::Refused("owner_decision_turn_timeout"))?
+                        .map(|_| ())
+                };
                 tokio::select! {
                     biased;
                     _ = stop.changed() => Err(CoreError::Refused("native_service_stopped")),
                     _ = cancelled.changed() => Err(CoreError::Refused("native_task_interrupted")),
-                    _ = tokio::time::sleep_until(deadline) => Err(CoreError::Refused("owner_decision_turn_timeout")),
-                    result = driver.prompt(&scoped_prompt) => result.map(|_| ()),
+                    result = turn => result,
                 }
             };
             // Fence a late tool call in the writer transaction before awaiting
@@ -996,9 +1031,7 @@ impl Runtime {
                                             driver.forward_coordinator_guidance(next?).await?;
                                         },
                                         Some(message) = guidance.recv() => {
-                                            let result = driver.prompt(&crate::native_owner_controls::guidance_prompt(&message)).await;
-                                            driver.guidance_delivery(message, result.is_ok(), false).await?;
-                                            result?;
+                                            self.guided_prompt(&driver, TurnInput::Guidance(message), &mut guidance, true).await?;
                                         }
                                     }
                                 }
@@ -1037,9 +1070,7 @@ impl Runtime {
                                         driver.forward_coordinator_guidance(next?).await?;
                                     },
                                     Some(message) = guidance.recv(), if !external_job => {
-                                        let result = driver.prompt(&crate::native_owner_controls::guidance_prompt(&message)).await;
-                                        driver.guidance_delivery(message, result.is_ok(), false).await?;
-                                        result?;
+                                        self.guided_prompt(&driver, TurnInput::Guidance(message), &mut guidance, is_worker).await?;
                                     }
                                 }
                             },

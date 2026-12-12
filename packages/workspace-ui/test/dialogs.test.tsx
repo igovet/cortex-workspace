@@ -221,11 +221,13 @@ it("says Cortex merges by itself once checks pass when the confirmation stays ar
   await settle();
   h.open({ kind: "merge", taskId: "t", how: "squash" });
   button("Confirm merge into main").click();
-  h.script.receipt(true, undefined, "updating_from_target", "main moved on. Cortex merges into main by itself when the fresh checks pass.");
+  h.script.receipt(true, undefined, "updating_from_target", "main moved on. Cortex merges into main by itself when the fresh checks pass.",
+    { updatingTarget: { target: "main", merges: true } });
   await settle();
   const note = active()!.querySelector("[data-finish-updating]")?.textContent ?? "";
-  expect(note).toContain("Updating from main… Cortex will merge when checks pass");
+  expect(note).toContain("Updating from main… then merging automatically when checks pass");
   expect(note).toContain("Nothing else is needed from you");
+  expect(note).not.toContain("Cortex");
   expect(button("Confirm merge into main")).toBeUndefined();
 });
 
@@ -233,14 +235,32 @@ it("says a confirmed merge waits for another task's files instead of showing a r
   const h = mount(true, "", [], undefined, false, { available: true, default: true, afterCommit: true });
   h.open({ kind: "merge", taskId: "t", how: "squash" });
   button("Confirm merge into main").click();
-  h.script.receipt(true, undefined, "queued_for_release", "Cortex will merge into main as soon as «Backfill» finishes writing 2 files");
+  // The service's own sentence names the program; the dialog must render its own neutral copy.
+  h.script.receipt(true, undefined, "queued_for_release", "Cortex will merge into main as soon as «Backfill» finishes writing 2 files",
+    { queuedSquash: { target: "main", holder: "h", holderTitle: "Backfill", files: 2 } });
   await settle();
   expect(active()).not.toBeNull();
-  expect(active()!.querySelector("[data-finish-queued]")?.textContent).toContain("as soon as «Backfill» finishes writing 2 files");
+  const queued = active()!.querySelector("[data-finish-queued]")?.textContent ?? "";
+  expect(queued).toContain("The merge into main will run as soon as «Backfill» finishes writing 2 files");
+  expect(queued).not.toContain("Cortex");
   expect(active()!.textContent).not.toContain("still using this checkout");
   expect(button("Confirm merge into main")).toBeUndefined();
   button("Close").click();
   expect(active()).toBeNull();
+});
+
+it("reads an older saved queued sentence as neutral copy", async () => {
+  const h = mount(true, "", [], undefined, false, { available: true, default: true, afterCommit: true });
+  const updated = structuredClone(h.state);
+  updated.tasks[0] = { ...updated.tasks[0], merge: { ...stoppedMerge(), gitState: "completed", finished: true,
+    queuedSquash: { ref: "qs-1", state: "waiting", holder: "h", holderTitle: "Backfill", files: 2, targetBranch: "main",
+      text: "Cortex will merge into main as soon as «Backfill» finishes writing 2 files" } } };
+  h.script.emit(projection("2", updated));
+  await settle();
+  h.open({ kind: "merge", taskId: "t", how: "squash" });
+  const note = active()!.querySelector("[data-finish-queued]")?.textContent ?? "";
+  expect(note).toContain("The merge into main will run as soon as «Backfill» finishes writing 2 files");
+  expect(note).not.toContain("Cortex");
 });
 
 it.each([

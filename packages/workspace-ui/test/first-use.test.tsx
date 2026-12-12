@@ -3,8 +3,8 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { homedir } from "node:os";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
-import { spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
+import { runFixtureCommand } from "./fixture-command";
 import { NativeService } from "./native-machine";
 import { render } from "solid-js/web";
 import { afterEach, expect, it, vi } from "vitest";
@@ -57,7 +57,9 @@ async function machine() {
   mkdirSync(repo,{recursive:true});
   const env={PATH:process.env.PATH!,HOME:home,XDG_CONFIG_HOME:resolve(home,"config"),XDG_STATE_HOME:resolve(home,"xdg-state")};
   function git(...args: string[]) {
-    const r=spawnSync("git",args,{cwd:repo,env,encoding:"utf8"}); expect(r.status,r.stderr).toBe(0); return r.stdout.trim();
+    // Fixture Git runs before the first await, so Vitest cannot interrupt a wedged child;
+    // the helper bounds it and fails this test by name instead of the whole stage.
+    const r=runFixtureCommand("git",args,{cwd:repo,env}); expect(r.status,r.stderr).toBe(0); return r.stdout.trim();
   }
   git("init","-q","-b","main"); git("config","user.name","Fixture"); git("config","user.email","fixture@example.invalid");
   writeFileSync(resolve(repo,"a.txt"),"one\ntwo\n"); git("add","."); git("commit","-qm","Initial");

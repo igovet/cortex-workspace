@@ -576,29 +576,29 @@ describe("real port", () => {
       expect(ops).not.toContain("workers");
     });
 
-    it("names a task and drafts integration text through background jobs without waiting for a model", async () => {
-      vi.useFakeTimers();
+    it("observes a task title through its longer budget and keeps template drafts unchanged", async () => {
+      vi.useFakeTimers({ now: 0 });
       try {
         const {s,p,ready} = helper();
         await ready();
         const updates: PortUpdate[] = [];
         const stop = p.subscribe(u => updates.push(u));
-        let titlePolls = 0;
         const answer = s.answers["machine.call"]!;
         s.answers["machine.call"] = message => {
           const call = message as {op:string; params?: Record<string, unknown>};
           const action = call.op === "product.task" ? call.params?.action : undefined;
           if (action === "generate_title") return {ok:true,result:{jobId:"st_1"}};
           if (action === "draft_integration_text") return {ok:true,result:{jobId:"st_2"}};
-          if (action === "short_text_poll" && call.params?.jobId === "st_1") return {ok:true,result:++titlePolls < 2 ? {state:"running"} : {state:"done",source:"model",route:{model:"haiku"}}};
+          if (action === "short_text_poll" && call.params?.jobId === "st_1") return {ok:true,result:Date.now() < 480_000 ? {state:"running"} : {state:"done",source:"model",route:{model:"haiku"}}};
           if (action === "short_text_poll") return {ok:true,result:{state:"done",source:"template",text:{message:"Update 1 file"},route:null}};
           return answer(message);
         };
         // The command returns at once; the refresh follows when the job is written.
         expect((await p.command(envelope({type:"generate_title",taskId:"task-1"}))).ok).toBe(true);
         expect(updates.some(u => u.kind === "refresh")).toBe(false);
-        await vi.advanceTimersByTimeAsync(3000);
-        expect(titlePolls).toBe(2);
+        await vi.advanceTimersByTimeAsync(180_000);
+        expect(updates.some(u => u.kind === "refresh")).toBe(false);
+        await vi.advanceTimersByTimeAsync(300_000);
         expect(updates.some(u => u.kind === "refresh")).toBe(true);
         const text = p.draftIntegrationText!({taskId:"task-1",method:"squash",targetBranch:"main"});
         await vi.advanceTimersByTimeAsync(1500);
@@ -610,32 +610,129 @@ describe("real port", () => {
       } finally { vi.useRealTimers(); }
     });
 
-    it("names a sprint through a background job and rereads the project when it is written", async () => {
-      vi.useFakeTimers();
-      try {
-        const {s,p,ready} = helper({sprints:[{id:"sp",projectId:"p",planning:"created",materializedVersion:1,taskIds:[],conversation:[],history:[]}]});
-        await ready();
-        const updates: PortUpdate[] = [];
-        const stop = p.subscribe(u => updates.push(u));
-        let polls = 0;
-        const answer = s.answers["machine.call"]!;
-        const seen: Record<string, unknown>[] = [];
-        s.answers["machine.call"] = message => {
-          const call = message as {op:string; params?: Record<string, unknown>};
-          const action = call.op === "product.task" ? call.params?.action : undefined;
-          if (action === "generate_sprint_title") { seen.push(call.params!); return {ok:true,result:{jobId:"st_9"}}; }
-          if (action === "short_text_poll") { seen.push(call.params!); return {ok:true,result:++polls < 2 ? {state:"running"} : {state:"done",source:"model",saved:true}}; }
-          return answer(message);
-        };
-        expect((await p.command(envelope({type:"generate_sprint_title",sprintId:"sp"}))).ok).toBe(true);
-        expect(updates.some(u => u.kind === "refresh")).toBe(false);
-        await vi.advanceTimersByTimeAsync(3000);
-        expect(polls).toBe(2);
-        expect(seen[1]).toMatchObject({action:"short_text_poll",sprintId:"sp",jobId:"st_9"});
-        expect(updates.some(u => u.kind === "refresh")).toBe(true);
-        stop();
-      } finally { vi.useRealTimers(); }
-    });
+    it.each(["squash", "checkout Commit", "Push", "pending checkout Commit"] as const)(
+      "observes one %s draft job past the old cutoff and stops polling",
+      async kind => {
+        vi.useFakeTimers({ now: 0 });
+        try {
+          const {s,p,ready} = helper();
+          await ready();
+          const action = kind === "squash" ? "draft_integration_text" : kind === "Push" ? "draft_push_summary" : "draft_checkout_commit";
+          const pending = kind === "pending checkout Commit";
+          const answer = s.answers["machine.call"]!;
+          const starts = vi.fn();
+          const polls = vi.fn();
+          s.answers["machine.call"] = message => {
+            const {op,params} = message as {op:string; params?: Record<string, unknown>};
+            if (op === "product.task" && params?.action === action) {
+              starts(params);
+              return {ok:true,result:{jobId:"st_draft"}};
+            }
+            if (op === "product.task" && params?.action === "short_text_poll") {
+              polls(params);
+              return {ok:true,result:pending || Date.now() < 150_000 ? {state:"running"} :
+                {state:"done",source:"model",text:kind === "Push" ? {body:"Summarize changes"} : {message:"Summarize changes"},route:{model:"haiku"}}};
+            }
+            return answer(message);
+          };
+
+          const result = vi.fn();
+          const draft = kind === "squash" ? p.draftIntegrationText!({taskId:"task-1",method:"squash",targetBranch:"main"})
+            : kind === "Push" ? p.draftPushSummary!({checkoutId:"p:main",remote:"origin",branch:"main"})
+            : p.draftCheckoutCommit!({checkoutId:"p:main"});
+          void draft.then(result);
+          await vi.advanceTimersByTimeAsync(60_000);
+          expect(result).not.toHaveBeenCalled();
+          await vi.advanceTimersByTimeAsync(90_000);
+          if (pending) {
+            expect(result).not.toHaveBeenCalled();
+            await vi.advanceTimersByTimeAsync(30_000);
+            expect(result).toHaveBeenCalledExactlyOnceWith(null);
+          } else {
+            expect(result).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+              source:"model",model:"haiku",...(kind === "Push" ? {body:"Summarize changes"} : {message:"Summarize changes"}),
+            }));
+          }
+          expect(polls).toHaveBeenCalled();
+          for (const [params] of polls.mock.calls) {
+            expect(params).toEqual({action:"short_text_poll",jobId:"st_draft",...(kind === "squash" ? {taskId:"task-1"} : {})});
+          }
+          const settledPolls = polls.mock.calls.length;
+          await vi.advanceTimersByTimeAsync(60_000);
+          expect(polls).toHaveBeenCalledTimes(settledPolls);
+          expect(starts).toHaveBeenCalledTimes(1);
+        } finally { vi.useRealTimers(); }
+      },
+    );
+
+    it.each(["explicit", "automatic", "automatic pending"] as const)(
+      "observes the %s sprint title job past the old cutoff without starting another job",
+      async kind => {
+        vi.useFakeTimers({ now: 0 });
+        let stop = () => {};
+        try {
+          const sprint = {id:"sp",projectId:"p",title:null as string | null,description:"Plan the changes",
+            planning:"created",materializedVersion:1,taskIds:[],conversation:[],history:[]};
+          const product = {sprints: kind === "explicit" ? [sprint] : []};
+          const {s,p,ready} = helper(product);
+          await ready();
+          const onRefresh = vi.fn();
+          stop = p.subscribe(u => { if (u.kind === "refresh") onRefresh(); });
+          const answer = s.answers["machine.call"]!;
+          const starts = vi.fn();
+          const polls = vi.fn();
+          s.answers["machine.call"] = message => {
+            const {op,params} = message as {op:string; params?: Record<string, unknown>};
+            if (op === "product.sprint" && params?.action === "create") {
+              starts("create");
+              product.sprints.push(sprint);
+              return {ok:true,result:{sprintId:"sp",titleJobId:"st_9"}};
+            }
+            if (op === "product.task" && params?.action === "generate_sprint_title") {
+              starts("generate_sprint_title");
+              return {ok:true,result:{jobId:"st_9"}};
+            }
+            if (op === "product.task" && params?.action === "short_text_poll") {
+              polls(params);
+              if (kind === "automatic pending" || Date.now() < 174_000) return {ok:true,result:{state:"running"}};
+              sprint.title = "Generated sprint title";
+              return {ok:true,result:{state:"done",source:"model",saved:true}};
+            }
+            return answer(message);
+          };
+
+          const payload: WorkspaceCommand = kind === "explicit" ? {type:"generate_sprint_title",sprintId:"sp"} : {
+            type:"create_sprint",projectId:"p",description:sprint.description,runMode:"manual",
+            settings:{model:"model",effort:"high",mode:"guarded",language:"en",
+              coordinator:{mode:"auto",strategy:"quality",adaptiveEscalation:false}},
+          };
+          expect((await p.command(envelope(payload))).ok).toBe(true);
+          // Let any create-command refresh finish before observing the title job.
+          await vi.advanceTimersByTimeAsync(60_000);
+          expect(sprint.title).toBeNull();
+          onRefresh.mockClear();
+          const earlyPolls = polls.mock.calls.length;
+          await vi.advanceTimersByTimeAsync(114_000);
+          expect(polls.mock.calls.length).toBeGreaterThan(earlyPolls);
+          if (kind === "automatic pending") {
+            expect(onRefresh).not.toHaveBeenCalled();
+            await vi.advanceTimersByTimeAsync(6_000);
+            expect(sprint.title).toBeNull();
+          } else {
+            expect(onRefresh).toHaveBeenCalledTimes(1);
+            const [facts] = await p.query("project.facts", {projectId:"p",git:false});
+            expect(facts.sprints).toContainEqual(expect.objectContaining({id:"sp",title:"Generated sprint title"}));
+          }
+          for (const [params] of polls.mock.calls) {
+            expect(params).toEqual({action:"short_text_poll",sprintId:"sp",jobId:"st_9"});
+          }
+          const settledPolls = polls.mock.calls.length;
+          await vi.advanceTimersByTimeAsync(60_000);
+          expect(polls).toHaveBeenCalledTimes(settledPolls);
+          expect(starts).toHaveBeenCalledExactlyOnceWith(kind === "explicit" ? "generate_sprint_title" : "create");
+        } finally { stop(); vi.useRealTimers(); }
+      },
+    );
 
     it("keeps cached Git facts after an action and publishes the fresh snapshot later", async () => {
       vi.useFakeTimers();
@@ -1603,6 +1700,29 @@ describe("real port", () => {
       expect(asked.find(a => a.op === "product.integrate")?.params).toMatchObject({deleteWorktree:true});
       s.answers["executions.control"] = () => ({outcome:"partial_effect",message:"Applied: model, effort. Not confirmed: language, mode."});
       expect(await p.command(envelope({type:"set_task_settings",taskId:"task-1",settings:{model:"r"}}))).toMatchObject({ok:false,outcome:"partial_effect",message:expect.stringContaining("Not confirmed: language, mode")});
+    });
+
+    it("words a queued or updating Finish itself instead of printing the service sentence", async () => {
+      const { s, p, ready } = helper();
+      await ready();
+      const answer = s.answers["machine.call"]!;
+      s.answers["machine.call"] = message => (message as { op: string }).op === "product.integrate"
+        ? { ok: true, result: { done: false, queued: true, holder: "h", holderTitle: "Backfill", files: 2,
+            reason: "Cortex will merge into main as soon as «Backfill» finishes writing 2 files" } }
+        : answer(message);
+      const queued = await p.command(envelope({ type: "integrate", taskId: "task-1", method: "squash", confirmed: true, digest: "d", targetBranch: "main", message: "Task", now: 1 }));
+      expect(queued).toMatchObject({ ok: true, outcome: "queued_for_release",
+        message: "The merge into main will run as soon as «Backfill» finishes writing 2 files",
+        queuedSquash: { target: "main", holder: "h", holderTitle: "Backfill", files: 2 } });
+      expect(queued.message).not.toContain("Cortex");
+
+      s.answers["machine.call"] = message => (message as { op: string }).op === "product.integrate"
+        ? { ok: true, result: { done: false, updating: true, handback: "fresh_checks",
+            reason: "main moved on, so Cortex brought it into the task branch without conflicts. Cortex merges into main by itself when the fresh checks pass." } }
+        : answer(message);
+      const updating = await p.command(envelope({ type: "integrate", taskId: "task-1", method: "squash", confirmed: true, digest: "d", targetBranch: "main", message: "Task", now: 1 }, "req-2"));
+      expect(updating).toMatchObject({ ok: true, outcome: "updating_from_target", updatingTarget: { target: "main", merges: true } });
+      expect(updating.message).not.toContain("Cortex");
     });
 
     it("shows a chosen task route at once, never reads first, and keeps it over a stale read", async () => {

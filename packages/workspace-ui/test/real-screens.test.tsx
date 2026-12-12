@@ -687,7 +687,7 @@ describe("a merge Cortex hands to the task's coordinator", () => {
     };
     return s;
   }
-  const SAYS = "Cortex is resolving 6 conflicts from updating with dev. Nothing is needed from you.";
+  const SAYS = "Resolving 6 conflicts from updating with dev automatically. Nothing is needed from you.";
 
   for (const state of ["pending", "active"] as const) it(`says plainly that Cortex resolves it and asks nothing of the owner (${state})`, async () => {
     await open(handed(state), TASK + "/changes/conflict");
@@ -718,7 +718,7 @@ describe("a merge Cortex hands to the task's coordinator", () => {
     expect(document.body.textContent).not.toContain("Resolve the conflict first");
     // The runtime's merge prompt is one quiet line, never an owner bubble with its instruction text.
     expect(document.body.textContent).not.toContain("Only act on a merge handoff");
-    expect(all("[data-runtime-notice] > span:first-of-type").map(n => n.textContent)).toEqual(["Cortex handed the merge conflicts to the coordinator"]);
+    expect(all("[data-runtime-notice] > span:first-of-type").map(n => n.textContent)).toEqual(["Merge conflicts handed to the coordinator for automatic resolution"]);
     expect(all(".mine").some(b => b.textContent?.includes("merge"))).toBe(false);
   });
 
@@ -726,7 +726,7 @@ describe("a merge Cortex hands to the task's coordinator", () => {
     await open(handed("pending"), TASK + "/changes/conflict");
     const notice = all("[data-preview-limit]");
     expect(notice).toHaveLength(1);
-    expect(notice[0].textContent).toContain("This file is too large to preview here. Cortex resolves it; or open it in your editor.");
+    expect(notice[0].textContent).toContain("This file is too large to preview here. It is being resolved automatically; or open it in your editor.");
     expect(document.body.textContent).not.toContain("Preview limit reached");
     expect($(".cf3")).toBeNull();
     expect(all(".cf-col b").map(b => b.textContent)).not.toContain("Result");
@@ -736,7 +736,10 @@ describe("a merge Cortex hands to the task's coordinator", () => {
   it("lays the sides out for a narrow panel: whole paths on hover, Base behind a toggle, code that scrolls", async () => {
     await open(handed("pending"), TASK + "/changes/conflict");
     const names = all(".flist .fitem .mid");
-    expect(names.map(n => n.getAttribute("title"))).toEqual(files.map(f => f.path));
+    // The shown text holds the whole path, and the cut folders name it whole through data-whole, never a native title.
+    expect(names.map(n => n.textContent)).toEqual(files.map(f => f.path));
+    expect(names.map(n => n.querySelector(".mid-a")!.getAttribute("data-whole"))).toEqual(files.map(f => f.path));
+    expect(all(".flist [title]")).toEqual([]);
     // The file name is kept whole and only the folders shorten.
     expect(names[1].querySelector(".mid-b")!.textContent).toBe("DetailView.tsx");
     (all(".flist .fitem")[1] as HTMLButtonElement).click();
@@ -1563,10 +1566,43 @@ describe("what no screen says", () => {
     expect([...document.querySelector(".tier")!.querySelectorAll("button")].map(b => b.textContent)).toEqual(["Light", "Standard", "Deep", "Flagship"]);
     expect(document.querySelector('input[aria-label="Use Claude"]')).toBeTruthy();
   });
-  it("edits a title by clicking it, with no second control beside it", async () => {
-    await open(machine(), `/m/${LOCAL_MACHINE_ID}/t/task-1`);
-    expect(document.querySelector(".brief")?.textContent).not.toMatch(/Title (generated|set)|Edit|Rename/);
-    expect(document.querySelector(".ws-title")).toBeTruthy();
+  it.each(["generated", "failed"] as const)("shows the %s title outcome only after the service publishes it, without Retry", async titleState => {
+    const taskFacts: Record<string, TaskOverlay> = {};
+    const s = machine(undefined, undefined, { taskFacts });
+    const answer = s.answers["machine.call"]!;
+    s.answers["machine.call"] = message => {
+      const { op, params } = message as { op: string; params?: { action: string; title: string } };
+      if (op === "product.task" && params?.action === "rename") {
+        taskFacts["task-1"] = { title: params.title, titleState: "user" };
+        return { ok: true, result: {} };
+      }
+      return answer(message);
+    };
+    await open(s, TASK);
+    const title = () => $<HTMLButtonElement>("button.ws-title");
+    const warning = () => $(".brief .meta .st-warn")?.textContent?.trim();
+    expect(title()?.textContent?.trim()).toBe("Fix the login race");
+    expect(warning()).toBeUndefined();
+    expect($(".brief .meta")?.textContent).not.toContain("Naming…");
+
+    taskFacts["task-1"] = titleState === "generated"
+      ? { title: "Resolve login race", titleState }
+      : { titleState };
+    s.send({ type: "refresh" });
+    await settled();
+    expect(title()?.textContent?.trim()).toBe(titleState === "generated" ? "Resolve login race" : "Fix the login race");
+    expect(warning()).toBe(titleState === "failed" ? "Title not generated" : undefined);
+    expect(button("Retry", ".brief .meta")).toBeUndefined();
+
+    title()!.click();
+    type("Task title", "Owner title");
+    button("Save", ".ws-fe")!.click();
+    await settled();
+    expect(s.calls).toContainEqual({ operation: "machine.call", message: { op: "product.task", projectId: "p", params: {
+      action: "rename", taskId: "task-1", title: "Owner title",
+    } } });
+    expect(title()?.textContent?.trim()).toBe("Owner title");
+    expect(warning()).toBeUndefined();
   });
   it("has nothing to count on an empty project, and says no zero", async () => {
     await open(machine([]), `/m/${LOCAL_MACHINE_ID}`);

@@ -28,6 +28,8 @@ pub(crate) use policy::{
     coordinator_models_valid, tier_efforts_valid, CoordinatorAsk, COORDINATOR_MODELS,
 };
 mod presentation;
+/// Reserved machine-generated work-kind backup conditions in preferred_when.
+pub(crate) const GENERATED_BACKUP: &str = "cortex-backup:";
 pub(crate) mod quota;
 pub mod short_text;
 use cortex_core::{CoreError, CoreResult};

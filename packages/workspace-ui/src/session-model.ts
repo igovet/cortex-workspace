@@ -73,18 +73,18 @@ export function workerCounts(workers: Worker[]) {
 /** Prompts the runtime itself sends the coordinator for a task merge. They are recorded on the owner's message route, but
  *  the owner never wrote them: they read as one runtime line, never as an owner bubble, and their instruction text is not shown. */
 const RUNTIME_MERGE_PROMPTS: [string, string][] = [
-  ["The owner requested help with a task merge.", "Cortex handed the merge conflicts to the coordinator"],
-  ["The owner handed you one stopped merge", "Cortex handed the merge conflicts to the coordinator"],
-  ["The owner confirmed Finish while ", "Cortex handed the merge conflicts to the coordinator"],
-  ["The owner asked to update this task branch from ", "Cortex handed the merge conflicts to the coordinator"],
-  ["Run a fresh independent review and runtime verification for the resolved task merge", "Cortex asked for fresh review and verification of the merged result"],
+  ["The owner requested help with a task merge.", "Merge conflicts handed to the coordinator for automatic resolution"],
+  ["The owner handed you one stopped merge", "Merge conflicts handed to the coordinator for automatic resolution"],
+  ["The owner confirmed Finish while ", "Merge conflicts handed to the coordinator for automatic resolution"],
+  ["The owner asked to update this task branch from ", "Merge conflicts handed to the coordinator for automatic resolution"],
+  ["Run a fresh independent review and runtime verification for the resolved task merge", "Fresh review and verification of the merged result requested"],
 ];
 /** The runtime line for a merge prompt Cortex sent (request ids `workspace-merge-…`), or null for the owner's own message. */
 export function runtimeMergeNotice(text: string, id?: string | null): string | null {
   const body = text.trim();
   const known = RUNTIME_MERGE_PROMPTS.find(([start]) => body.startsWith(start));
   if (known) return known[1];
-  return id?.startsWith("workspace-merge-") ? "Cortex sent the coordinator the next step of the merge" : null;
+  return id?.startsWith("workspace-merge-") ? "Next step of the merge sent to the coordinator" : null;
 }
 /**
  * Where an owner message to the coordinator is, from the runtime's facts: taken from the queue by the service, recorded

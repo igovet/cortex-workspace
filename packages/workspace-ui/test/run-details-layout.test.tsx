@@ -31,10 +31,11 @@ it("keeps a short value beside its label and puts a long one under it", () => {
   expect(rows.map(r => r.querySelector("dt")!.textContent)).toEqual(["Turns", "Resolved model", "Settings profile", "Selection reason", "Path"]);
   expect(rows.map(r => r.children.length)).toEqual([2, 2, 2, 2, 2]);
   expect(rows.map(r => r.hasAttribute("data-stack"))).toEqual([false, false, true, true, true]);
-  // A code value keeps the mono face and names itself whole on hover, since it is cut rather than wrapped.
+  // A code value keeps the mono face and names itself whole through data-whole (the shared tooltip and a press), since it is cut rather than wrapped; never a native title.
   const path = rows[4].querySelector("dd")!;
   expect(path.classList.contains("mono")).toBe(true);
-  expect(path.title).toBe("/home/owner/projects/example/.cortex/worktrees/task-with-a-long-name");
+  expect(path.getAttribute("data-whole")).toBe("/home/owner/projects/example/.cortex/worktrees/task-with-a-long-name");
+  expect(path.hasAttribute("title")).toBe(false);
   expect(kvStacks("21 h 26 min")).toBe(false);
   expect(kvStacks("Frontier, target effort Extra high")).toBe(true);
 });

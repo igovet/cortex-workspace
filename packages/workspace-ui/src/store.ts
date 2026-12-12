@@ -895,6 +895,8 @@ export function createWorkspaceStore(port: WorkspacePort & LocalCodePort, option
     watchSudoPrompts: port.sudoPrompts?.watch ? (listener: () => void) => port.sudoPrompts!.watch!(listener) : undefined,
     watchOwnerActions: port.ownerActions?.watch ? (listener: () => void) => port.ownerActions!.watch!(listener) : undefined,
     sudoPrompts: () => port.sudoPrompts ? port.sudoPrompts.list() : Promise.resolve(null),
+    rememberSudo: (id: string, password: string, hours: 1 | 3 | 8 | 24) => port.sudoPrompts?.remember?.(id, password, hours) ?? Promise.reject(new Error(COPY.notOffered)),
+    useSavedSudo: (id: string) => port.sudoPrompts?.useSaved?.(id) ?? Promise.reject(new Error(COPY.notOffered)),
     answerSudo: (promptId: string, password: string) => port.sudoPrompts ? port.sudoPrompts.answer(promptId, password) : Promise.reject(new Error(COPY.notOffered)),
     cancelSudo: (promptId: string) => port.sudoPrompts ? port.sudoPrompts.cancel(promptId) : Promise.reject(new Error(COPY.notOffered)),
     /** Access the machine's tasks lack (sign-ins, sudo); null when its service has none. A token is sent once and never kept. */

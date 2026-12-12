@@ -920,14 +920,22 @@ pub fn assignment_for_receipt(
     if !installed(db)? || checkout["id"].is_null() {
         return Ok(None);
     }
-    Ok(db
+    let ordinary = db
         .query_row(
             "SELECT assignment_ref FROM assignment_worktrees
          WHERE task_id=? AND json_extract(plan_json,'$.id')=?",
             (task, checkout["id"].as_str()),
             |r| r.get(0),
         )
-        .optional()?)
+        .optional()?;
+    if ordinary.is_some() {
+        return Ok(ordinary);
+    }
+    // Private review worktrees are retained in their own authority table.
+    // Carrying only the checkout id is intentional, so recover the exact
+    // assignment before the launch-time binding recheck instead of falling
+    // back to the task's shared checkout.
+    review::assignment_for_receipt(db, task, checkout)
 }
 
 fn checkpoint_checkout(
@@ -3737,6 +3745,14 @@ mod tests {
         let checkout = provision_review(&store, "fixture", &owner, "review-1", &trees).unwrap();
         let path = checkout.path().to_owned();
         assert_ne!(path, root);
+        let receipt_binding = checkout.evidence(owner.epoch).unwrap()["checkout"].clone();
+        assert_eq!(
+            store
+                .read(|db| assignment_for_receipt(db, "fixture", &receipt_binding))
+                .unwrap()
+                .as_deref(),
+            Some("review-1")
+        );
         assert_eq!(fs::read(path.join("alpha.txt")).unwrap(), b"review input\n");
         assert_eq!(
             fs::read(path.join("added.txt")).unwrap(),

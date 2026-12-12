@@ -1,13 +1,14 @@
 import { createSignal } from "solid-js";
 import { render } from "solid-js/web";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { AssistantChat, AssistantEntry, AssistantRevision, SettingsAssistantPort } from "@cortex/workspace-domain";
+import type { AssistantChat, AssistantEntry, AssistantPreview, AssistantRevision, SettingsAssistantPort } from "@cortex/workspace-domain";
 import { AutoConfigPanel, AUTO_GOALS, autoConfigReason, type AutoModelGroup } from "../src/auto-config";
 import { assistantChat, createSettingsAssistantPort } from "../src/port/settings-assistant";
 import { SIDE_CHAT_PLACE, type SideChatPlace } from "../src/prefs";
 
 const goals = AUTO_GOALS.map(g => ({ id: g.id, label: g.label }));
-const empty = (): AssistantChat => ({ strategy: null, models: null, target: { kind: "active" }, entries: [], revisions: [], goals });
+const empty = (): AssistantChat => ({ strategy: null, models: null, target: { kind: "active" }, entries: [], revisions: [], goals, automationModels: [], preview: null });
+const preview = (goal: AssistantPreview["goal"] = "balanced"): AssistantPreview => ({ id: "p1", goal, models: [], automationModels: [], target: { kind: "active" }, activeProfile: null, reference: "absent", sections: [], work: {}, coordinator: null, reasons: [] });
 const done = (id: string, question: string, extra: Partial<AssistantEntry> = {}): AssistantEntry => ({ id, question, at: 1, state: "done", answer: "Configured.", ...extra });
 const revision = (extra: Partial<AssistantRevision> = {}): AssistantRevision => ({
   id: "r1", entry: "e1", at: 1, summary: "Cap Codex at two sessions.", surfaces: ["model_availability"], truncated: false, undone: false,
@@ -21,16 +22,20 @@ function fake(initial: AssistantChat = empty()) {
     history: async () => { calls.push("history"); return chat; },
     start: async (goal, target, models) => {
       calls.push(`start:${goal}`); sent.push(target); picks.push(models);
-      const entry = done("e1", AUTO_GOALS.find(g => g.id === goal)!.label, models ? { models } : {});
-      chat = { ...chat, strategy: goal, models: models ?? null, entries: [entry], revisions: [revision()] };
-      return { ok: true, entry, chat };
+      const pending = preview(goal);
+      chat = { ...chat, strategy: goal, models: models ?? null, preview: pending };
+      return { ok: true, preview: pending, chat };
     },
     send: async (message, target, models) => {
       calls.push(`send:${message}`); sent.push(target); picks.push(models);
       const entry = done(`e${chat.entries.length + 1}`, message, { answer: "Refined." });
-      chat = { ...chat, entries: [...chat.entries, entry] };
+      // The service clears a pending preview when a reply starts; the new reply proposes its own.
+      chat = { ...chat, strategy: chat.strategy ?? "balanced", entries: [...chat.entries, entry], preview: null };
       return { ok: true, entry, chat };
     },
+    modelChoices: async () => ({ ok: true, auto: true, models: [] }),
+    confirm: async () => { calls.push("confirm"); return { ok: true, changed: false, chat }; },
+    cleanupHistory: async () => ({ ok: true, notices: [] }),
     poll: async () => null,
     undo: async id => { calls.push(`undo:${id}`); chat = { ...chat, revisions: chat.revisions.map(r => r.id === id ? { ...r, undone: true } : r) }; return { ok: true, chat }; },
     clear: async () => { calls.push("clear"); chat = empty(); return true; },
@@ -62,9 +67,12 @@ describe("Auto configuration panel", () => {
     buttons[2]!.click();
     await tick();
     expect(calls).toContain("start:quality");
-    expect(document.querySelector(".autocfg-start")).toBeNull();
-    expect(text()).toContain("Quality first, spend doesn't matter");
-    expect(text()).toContain("Configured.");
+    expect(text()).toContain("A preview is pending. No settings have been applied.");
+    expect(text()).not.toContain("Configured.");
+    // A message refines a pending preview without applying it; only Confirm writes.
+    write("Change it"); send().click(); await tick();
+    expect(calls).toContain("send:Change it");
+    expect(calls).not.toContain("confirm");
   });
   it("shows the exact before and after difference of an apply, and Undo restores through the port", async () => {
     const { port, calls } = fake({ ...empty(), strategy: "balanced", entries: [done("e1", "Balance between quality and spend")], revisions: [revision()] });
@@ -149,9 +157,8 @@ describe("Auto configuration: choosing the models first", () => {
     await tick();
     expect(calls).toContain("start:balanced");
     expect(picks.at(-1)).toEqual([{ engine: "claude-agent-acp", id: "opus" }, { engine: "codex-acp", id: "sol" }]);
-    // The selection stays visible in the history.
-    expect(document.querySelector(".autocfg-used summary")!.textContent).toBe("2 models selected");
-    expect(document.querySelector(".autocfg-used p")!.textContent).toBe("Opus 5.5, 6.2 Sol");
+    // A pending preview is not an applied chat entry.
+    expect(document.querySelector(".autocfg-used")).toBeNull();
   });
   it("cannot continue with nothing ticked, and Select all / Clear all work per engine", async () => {
     const { port, calls } = fake();
@@ -196,7 +203,7 @@ describe("settings assistant port", () => {
     const wire = { id: "e1", question: "q", at: 1, state: "done", answer: "a", secret: "x", strategy: "saving" };
     const chat = { strategy: "saving", models: [{ engine: "codex-acp", id: "sol", extra: 1 }], target: { kind: "new_profile", name: "p" }, goals, entries: [wire], revisions: [{ id: "r", entry: "e1", at: 1, summary: "s", surfaces: ["routing"], diff: [{ path: "p", before: "1", after: null, extra: 1 }], truncated: false, undone: false, previous: { routing: {} } }] };
     let refreshed = 0;
-    const port = createSettingsAssistantPort(async params => { asked.push(params); return { ok: true, result: { chat, entry: wire } }; }, async () => { refreshed++; });
+    const port = createSettingsAssistantPort(async params => { asked.push(params); return { ok: true, result: { chat, entry: wire, preview: preview("saving"), undo: { revision: "r" } } }; }, async () => { refreshed++; });
     const started = await port.start("saving", { kind: "new_profile", name: "p" }, [{ engine: "codex-acp", id: "sol" }]);
     expect(asked[0]).toEqual({ action: "start", goal: "saving", target: { kind: "new_profile", name: "p" }, models: [{ engine: "codex-acp", id: "sol" }] });
     expect(started.ok && started.chat.models).toEqual([{ engine: "codex-acp", id: "sol" }]);
@@ -255,7 +262,7 @@ describe("Auto configuration: after a run ends", () => {
     const saved = revision({ profile: { kind: "created", name: "light-trio" } });
     const chat: AssistantChat = { ...empty(), strategy: "balanced", entries: [done("e1", "Balance")], revisions: [saved] };
     const { port } = fake(empty());
-    port.start = async () => { setNames(["fast", "light-trio"]); return { ok: true, entry: chat.entries[0]!, chat }; };
+    port.history = async () => { setNames(["fast", "light-trio"]); return chat; };
     mount(port, { names });
     await tick();
     document.querySelector<HTMLInputElement>(".autocfg-target input[type='checkbox']")!.click();
@@ -263,8 +270,7 @@ describe("Auto configuration: after a run ends", () => {
     const name = document.querySelector<HTMLInputElement>("input[aria-label='New profile name']")!;
     name.value = "light-trio"; name.dispatchEvent(new Event("input", { bubbles: true }));
     await tick();
-    document.querySelectorAll<HTMLButtonElement>(".autocfg-goal")[1]!.click();
-    await tick(); await tick();
+    await tick();
     expect(text()).toContain("Saved as the new profile light-trio.");
     expect(document.querySelector("input[aria-label='New profile name']")).toBeNull();
     expect(text()).not.toContain("A profile with that name exists");
@@ -274,11 +280,10 @@ describe("Auto configuration: after a run ends", () => {
     const live: AssistantChat = { ...empty(), strategy: "balanced", entries: [running()], revisions: [saved] };
     const finished: AssistantChat = { ...live, entries: [done("e1", "Balance")] };
     const { port } = fake(empty());
-    port.start = async () => ({ ok: true, entry: running(), chat: live });
+    port.history = async () => live;
     port.poll = async () => ({ entry: finished.entries[0]!, chat: finished });
     mount(port);
     await tick();
-    document.querySelectorAll<HTMLButtonElement>(".autocfg-goal")[1]!.click();
     await tick(); await tick();
     expect(document.querySelector(".sidechat-wait")).toBeNull();
     expect(text()).toContain("Configured.");

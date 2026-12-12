@@ -1544,7 +1544,8 @@ must find nothing) states it with the optional `expected_exit_code` (1 to 255) o
 its `passed` item. The runtime verifies the cited receipt against that statement:
 the run completed with exactly that exit status and intact output, bound to the
 submitted checkout or work set, and no later run of the same command ended with
-another status. A different status is the check's failure, kept as `failed` with
+another status. Completion revalidates the original receipt against the same
+accepted status. A different status is the check's failure, kept as `failed` with
 `evidence_gap: "unexpected_exit"` (and `later_run_failed` for a later run); a
 signal or an incomplete receipt is never a pass. With a stated `expected_exit_code`
 of 1, a printing search (`grep`, `rg`, `git grep` without `-q`) asserts that nothing
@@ -1655,9 +1656,10 @@ retained receipt (`crates/cortex-core/src/lifecycle/verification_repair.rs`):
   `test-fast` stage that exited 124 or 137 with no failing test named, or every failing
   test failed on a timing deadline: `Elapsed(())`, `deadline has elapsed`,
   `exceeded 60s`. A failing assertion next to a deadline is not a timeout.
-- **Memory pressure** (`memory_pressure`): out-of-memory markers in the output
+- **Memory pressure** (`memory_pressure`): out-of-memory diagnostics in the output
   (`out of memory`, `memory allocation of`, `cannot allocate memory`, `oom-kill`,
   `signal: 9, SIGKILL`), or a kill (exit 137 or SIGKILL) that is not a time limit.
+  Test-runner names and status lines do not count as memory diagnostics.
 - **Test failure** (`test_failure`): complete output whose failures are identified
   failing tests (`test x ... FAILED`, TAP `not ok`, a test-level `FAIL file > test`) with
   no compile error, lint or suite-level error.

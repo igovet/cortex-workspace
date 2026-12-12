@@ -3196,29 +3196,6 @@ async fn refill_busy_keeps_live_workers_and_claims_one_replacement() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn refill_integrates_isolated_predecessor_while_sibling_runs() {
-    struct Scratch(PathBuf);
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-    let temp = Scratch(
-        std::env::temp_dir().join(format!("isolated-refill-{}", crate::identity().unwrap())),
-    );
-    crate::local::private_tree(&temp.0).unwrap();
-    let root = temp.0.join("project");
-    let state = temp.0.join("state");
-    let trees = temp.0.join("trees");
-    std::fs::create_dir(&root).unwrap();
-    crate::local::private_tree(&state).unwrap();
-    crate::local::private_tree(&trees).unwrap();
-    crate::machine::settings::write_json(
-        &state.join("machine.json"),
-        &json!({"worktreeRoot": trees}),
-    )
-    .unwrap();
 /// Owner store 2026-12-11 (issue 92): one OpenCode worker's `session/new` missed its
 /// deadline (`deadline_outcome_unknown`) and the whole driver stopped, interrupting every
 /// sibling attempt as a runtime restart and giving a running command an `owner_stopped`
@@ -3349,6 +3326,29 @@ async fn a_worker_session_start_timeout_ends_only_its_own_attempt() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refill_integrates_isolated_predecessor_while_sibling_runs() {
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let temp = Scratch(
+        std::env::temp_dir().join(format!("isolated-refill-{}", crate::identity().unwrap())),
+    );
+    crate::local::private_tree(&temp.0).unwrap();
+    let root = temp.0.join("project");
+    let state = temp.0.join("state");
+    let trees = temp.0.join("trees");
+    std::fs::create_dir(&root).unwrap();
+    crate::local::private_tree(&state).unwrap();
+    crate::local::private_tree(&trees).unwrap();
+    crate::machine::settings::write_json(
+        &state.join("machine.json"),
+        &json!({"worktreeRoot": trees}),
+    )
+    .unwrap();
     let git = |args: &[&str]| {
         let output = std::process::Command::new("/usr/bin/git")
             .current_dir(&root)

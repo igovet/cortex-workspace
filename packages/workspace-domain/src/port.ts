@@ -83,7 +83,11 @@ export type CommandEnvelope = {
  * on events, on return to the window and after the owner's own action, never on a timer).
  */
 export type GitInterest = "facts" | "git" | "status";
-export type CommandReceipt = { requestId: string; ok: boolean; outcome: string; message: string; entityId?: string; entityVersion?: string; deletedTaskIds?: string[]; keptPaths?: string[]; worktreeCleanupNotice?: boolean };
+export type CommandReceipt = { requestId: string; ok: boolean; outcome: string; message: string; entityId?: string; entityVersion?: string; deletedTaskIds?: string[]; keptPaths?: string[]; worktreeCleanupNotice?: boolean;
+  /** A confirmed squash that waits for another task's files, as fields the screens word themselves. */
+  queuedSquash?: { target: string; holder: string; holderTitle: string; files: number };
+  /** A Finish that brought a moved target into the task branch; `merges` says the armed confirmation merges by itself. */
+  updatingTarget?: { target: string; merges: boolean } };
 
 /** One folder the machine found. `git` says a `.git` is there. */
 export type DirectoryEntry = { path: string; git: boolean };
@@ -192,6 +196,8 @@ export interface WorkspacePort {
     /** Tells when a prompt opened or closed, so `list` is read then and not on a short timer. Absent where the port cannot be told. */
     watch?(listener: () => void): () => void;
     answer(promptId: string, password: string): Promise<void>;
+    remember?(promptId: string, password: string, hours: 1 | 3 | 8 | 24): Promise<void>;
+    useSaved?(promptId: string): Promise<void>;
     cancel(promptId: string): Promise<void>;
   };
   /**
@@ -262,26 +268,36 @@ export type SideChatEntry = {
   route?: { engine?: string; model?: string; effort?: string | null; fileAccess?: "read_tools" | "context_only" };
 };
 export type AssistantGoalId = "saving" | "balanced" | "quality";
-export type AssistantTarget = { kind: "active" } | { kind: "new_profile"; name: string };
+export type AssistantTarget = { kind: "active" } | { kind: "new_profile"; name: string; replace?: false } | { kind: "saved_profile"; name: string; replace: boolean };
 export type AssistantDiffRow = { path: string; before: string | null; after: string | null };
 export type AssistantRevision = {
   id: string; entry: string; at: number; summary: string; surfaces: string[]; diff: AssistantDiffRow[]; truncated: boolean; undone: boolean;
-  profile?: { kind: "saved" | "created" | "removed" | "kept" | "none"; name?: string; failed?: string; reason?: string };
+  profile?: { kind: "saved" | "created" | "created_inactive" | "replaced" | "restored" | "removed" | "kept" | "none"; name?: string; failed?: string; reason?: string };
 };
 /** One model of the owner's selection for Auto configuration: a switched-on model of an engine. */
 export type AssistantModel = { engine: string; id: string };
+export type AssistantJson = null | boolean | number | string | AssistantJson[] | { [key: string]: AssistantJson };
+export type AssistantPreviewSection = { section: string; disposition: "global_only_not_saved" | "preserved" | "unchanged" | "changed"; active: { count: number; diff: AssistantDiffRow[]; slots: AssistantJson }; infinity: { status: string; [key: string]: AssistantJson } };
+export type AssistantWorkAssignment = { primary: { engine: string; model: string }; backup: { engine: string; model: string }; reason: string; backupCondition: string };
+export type AssistantPreview = { id: string; goal: AssistantGoalId; models: AssistantModel[]; automationModels: AssistantModel[]; target: AssistantTarget; activeProfile: string | null; reference: "present" | "absent"; sections: AssistantPreviewSection[]; work: Record<string, AssistantWorkAssignment>; coordinator: AssistantJson; reasons: string[] };
+export type AssistantChoice = AssistantModel & { label: string | null };
+export type ModelCleanupNotice = { id: string; models: { engine: string; model: string; count: number; active: boolean; profiles: string[] }[] };
 export type AssistantEntry = SideChatEntry & { strategy?: string; /** The models selected when this reply was asked for. */ models?: AssistantModel[] };
 export type AssistantChat = {
   strategy: AssistantGoalId | null; /** The models the chat configures; null before the first message. */ models: AssistantModel[] | null; target: AssistantTarget; entries: AssistantEntry[]; revisions: AssistantRevision[];
   goals: { id: AssistantGoalId; label: string }[];
+  automationModels: AssistantModel[]; preview: AssistantPreview | null;
 };
 export type AssistantRefusal = { ok: false; code: string; message: string };
 export type SettingsAssistantPort = {
   history(): Promise<AssistantChat | null>;
-  /** The first message: the models to use and one of the three goals. */
-  start(goal: AssistantGoalId, target?: AssistantTarget, models?: AssistantModel[]): Promise<{ ok: true; entry: AssistantEntry; chat: AssistantChat } | AssistantRefusal>;
-  /** Any later message; it runs on the goal the chat remembers, and on the models it remembers unless some are named. */
-  send(message: string, target?: AssistantTarget, models?: AssistantModel[]): Promise<{ ok: true; entry: AssistantEntry; chat: AssistantChat } | AssistantRefusal>;
+  /** Generate a pending preview; this does not apply settings. */
+  start(goal: AssistantGoalId, target?: AssistantTarget, models?: AssistantModel[], automationModels?: AssistantModel[]): Promise<{ ok: true; preview: AssistantPreview; chat: AssistantChat } | AssistantRefusal>;
+  modelChoices(): Promise<{ ok: true; auto: true; models: AssistantChoice[] } | AssistantRefusal>;
+  confirm(previewId: string): Promise<{ ok: true; changed: boolean; chat: AssistantChat } | AssistantRefusal>;
+  cleanupHistory(): Promise<{ ok: true; notices: ModelCleanupNotice[] } | AssistantRefusal>;
+  /** Null assistantModel explicitly selects Auto; omitted preserves the service's Auto behavior. */
+  send(message: string, target?: AssistantTarget, models?: AssistantModel[], automationModels?: AssistantModel[], assistantModel?: AssistantModel | null): Promise<{ ok: true; entry: AssistantEntry; chat: AssistantChat } | AssistantRefusal>;
   poll(entryId: string): Promise<{ entry: AssistantEntry; chat: AssistantChat } | null>;
   undo(revisionId: string): Promise<{ ok: true; chat: AssistantChat } | AssistantRefusal>;
   clear(): Promise<boolean>;

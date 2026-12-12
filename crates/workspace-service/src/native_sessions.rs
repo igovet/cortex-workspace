@@ -404,6 +404,7 @@ pub struct NativeHost {
     pub(super) executor: Arc<StoreExecutor>,
     pub(super) root: PathBuf,
     pub(super) driver: tokio::sync::Mutex<()>,
+    pub(super) shutdown: tokio::sync::watch::Sender<bool>,
     pub(super) verification_running: std::sync::Mutex<std::collections::HashSet<String>>,
     pub(super) commands: crate::native_commands::Running,
     pub(super) worker_stops: WorkerStops,
@@ -562,6 +563,7 @@ impl NativeHost {
             executor,
             root,
             driver: tokio::sync::Mutex::new(()),
+            shutdown: tokio::sync::watch::channel(false).0,
             verification_running: Default::default(),
             commands: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
             worker_stops: Default::default(),
@@ -2814,8 +2816,6 @@ pub(crate) enum SessionWait {
     ExternalJob(Duration),
     /// An open external-job watch: the turn ends and the runtime parks the node.
     ExternalJobWatch,
-    /// An open external-job watch: the turn ends and the runtime parks the node.
-    ExternalJobWatch,
     DependencyCheckpoint,
     DependencyPending(Value),
     Ready,
@@ -3073,6 +3073,12 @@ impl SessionDriver {
         result
     }
 
+    pub(super) async fn prompt_owner_guidance(&self, text: &str, message: &Value) -> CoreResult<Turn> {
+        let result = self.prompt_inner(text, &[], None, None).await;
+        self.guidance_delivery_result(message, &result).await?;
+        result
+    }
+
     pub(super) async fn prompt_active_steering(
         &self,
         text: &str,
@@ -3095,6 +3101,16 @@ impl SessionDriver {
             reply_budget,
         )
         .await
+    }
+
+    /// Send the owner-decision prompt with an exact ACP wire-send notice. The
+    /// caller owns the separate admission and reply deadlines for this turn.
+    pub(super) async fn prompt_owner_decision(
+        &self,
+        text: &str,
+        delivered: tokio::sync::oneshot::Sender<tokio::time::Instant>,
+    ) -> CoreResult<Turn> {
+        self.prompt_inner(text, &[], None, Some(delivered)).await
     }
 
     async fn prompt_inner(
@@ -4357,30 +4373,51 @@ impl SessionDriver {
     pub(crate) fn channel_id(&self) -> &str {
         &self.credential.channel_id
     }
-    /// `delivered`: the guidance prompt reached the engine (it was active, even if a
-    /// later guidance message cancelled it); `preempted`: a newer guidance replaced it.
-    pub(crate) async fn guidance_delivery(
+
+    pub(super) async fn guidance_preemption(
         &self,
-        request: Value,
-        delivered: bool,
-        preempted: bool,
+        owner_message: Option<&Value>,
+        coordinator_items: &[Value],
+        observed: crate::native_owner_controls::GuidancePreemption,
     ) -> CoreResult<()> {
+        let request = owner_message.and_then(|m| m["requestId"].as_str()).map(str::to_owned);
+        let items: Vec<_> = coordinator_items.iter().map(|m| json!({
+            "guidance_id":m["guidance_id"], "source_request":m["source_request"]
+        })).collect();
+        if request.is_none() && items.is_empty() { return Ok(()); }
         let channel = self.credential.channel_id.clone();
-        receive(self.executor.write(move |db| {
-            let task: String = db.query_row(
-                "SELECT task_id FROM trusted_channels WHERE channel_id=?",
-                [&channel],
-                |r| r.get(0),
-            )?;
-            lifecycle::event_tx(
-                db,
-                &task,
-                "NATIVE_GUIDANCE_SETTLED",
-                json!({"request":request["requestId"],"delivered":delivered,"preempted":preempted}),
-            )?;
+        let session = self.session.id().to_owned();
+        session_state_write(&self.executor, move |db| {
+            let (task, attempt): (String, String) = db.query_row(
+                "SELECT task_id,attempt_id FROM trusted_channels WHERE channel_id=?", [&channel],
+                |r| Ok((r.get(0)?, r.get(1)?)))?;
+            lifecycle::event_tx(db, &task, "NATIVE_GUIDANCE_PREEMPTION", json!({
+                "request":request, "coordinator_items":items, "attempt":attempt,
+                "channel_id":channel, "session":session,
+                "cancel_initiated":observed.cancel_initiated, "cancel_sent":observed.cancel_sent,
+                "original_prompt":observed.original_prompt
+            }))?;
             Ok(())
-        })?)
-        .await
+        }).await
+    }
+
+    async fn guidance_delivery_result(&self, message: &Value, result: &CoreResult<Turn>) -> CoreResult<()> {
+        let Some(request) = message["requestId"].as_str().map(str::to_owned) else { return Ok(()); };
+        let delivered = result.as_ref().is_ok_and(|turn| {
+            !matches!(turn.stop_reason.as_str(), "cancelled" | "refusal") && !self.worker_refused()
+        });
+        let channel = self.credential.channel_id.clone();
+        let session = self.session.id().to_owned();
+        session_state_write(&self.executor, move |db| {
+            let (task, attempt): (String, String) = db.query_row(
+                "SELECT task_id,attempt_id FROM trusted_channels WHERE channel_id=?", [&channel],
+                |r| Ok((r.get(0)?, r.get(1)?)))?;
+            lifecycle::event_tx(db, &task, "NATIVE_GUIDANCE_SETTLED", json!({
+                "request":request, "attempt":attempt, "channel_id":channel,
+                "session":session, "delivered":delivered
+            }))?;
+            Ok(())
+        }).await
     }
     /// Watch the durable attempt-bound queue. A wake is only an optimization;
     /// the initial read also catches instructions committed before this wait.
@@ -4768,9 +4805,6 @@ impl SessionDriver {
             }
             if wait["kind"] == "dependency" && wait["status"] == "checkpoint" {
                 return Ok((SessionWait::DependencyCheckpoint, None));
-                if wait["watch"] == true {
-                    return Ok((SessionWait::ExternalJobWatch, None));
-                }
             }
             if wait["kind"] == "external_job" && wait["status"] == "open" {
                 if wait["watch"] == true {
@@ -5605,7 +5639,6 @@ async fn settle(
         }
         let worker: Option<(String, String)> = db.query_row(
             "SELECT task_id,attempt_id FROM trusted_channels WHERE channel_id=? AND role='worker'",
-                waits::external_job_watch::park_settled(db, &task, Some(&c.channel_id))?;
             [&c.channel_id], |r| Ok((r.get(0)?,r.get(1)?)),
         ).optional()?;
         if let Some((task, attempt)) = worker {

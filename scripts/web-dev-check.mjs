@@ -1,9 +1,487 @@
 // Foreground no-paid browser smoke. The URL capability never goes to stdout.
 import {spawn} from "node:child_process";
-import {readFile, writeFile, mkdir} from "node:fs/promises";
-import {readFileSync, writeFileSync} from "node:fs";
+import {readFile, readdir, writeFile, mkdir} from "node:fs/promises";
+import {mkdirSync, readFileSync, writeFileSync} from "node:fs";
+import {createHash} from "node:crypto";
 import {resolve} from "node:path";
+import {fileURLToPath} from "node:url";
 import {setTimeout as delay} from "node:timers/promises";
+
+// One absolute deadline covers the critical timeout evidence, socket/browser shutdown and
+// the child reap. Stack capture reserves its own part of that same deadline.
+export const TEARDOWN_BUDGET_MS=5000;
+export const STACK_CAPTURE_BUDGET_MS=3000;
+export const SIGTERM_GRACE_MS=1000;
+export const SIGKILL_GRACE_MS=1000;
+
+// Teardown measures its one budget with a monotonic clock. A wall-clock correction can
+// make a Date.now-based deadline look younger and hide work already spent shutting the
+// debugger, event stream and browser down; performance.now() cannot move backwards.
+export const monotonicNow=()=>performance.now();
+
+export function createDispatcher({send, onStall=()=>{}, log=()=>{}, nextId=()=>0, timeoutMs=30000, graceMs=30000, budgetMs=90000, now=()=>Date.now(), setTimer=setTimeout, clearTimer=clearTimeout, getPhase=()=>null}) {
+  let budget=budgetMs;
+  const pending=new Map();
+  const start=(entry)=>{
+    entry.attempt+=1;
+    // Snapshot the run scenario at every dispatch, retries included, so a timeout is
+    // attributed to the phase the command was sent in, not to a later checkpoint.
+    entry.phase=getPhase();
+    entry.id=nextId();
+    entry.startedAt=now();
+    pending.set(entry.id,entry);
+    entry.timer=setTimer(()=>timedOut(entry),timeoutMs);
+    send(entry.id,entry.method,entry.params,entry.sessionId);
+  };
+  const finish=(entry,ok,value)=>{
+    if(entry.timer) clearTimer(entry.timer);
+    pending.delete(entry.id);
+    (ok?entry.resolve:entry.reject)(value);
+  };
+  const timedOut=(entry)=>{
+    if(pending.get(entry.id)!==entry) return;
+    pending.delete(entry.id);
+    try { onStall({method:entry.method,attempt:entry.attempt,params:entry.params,label:entry.label,phase:entry.phase,elapsedMs:now()-entry.startedAt}); } catch {}
+    if(entry.readOnly && entry.attempt===1 && budget>=timeoutMs) {
+      budget-=timeoutMs;
+      log(`Browser command ${entry.method}${entry.label?" ("+entry.label+")":""} was unanswered for ${Math.round(timeoutMs/1000)} s; renderer stall recorded in browser-stall.json, repeating the read-only observation once.`);
+      start(entry);
+      return;
+    }
+    if(entry.readOnly) {
+      entry.reject(Error("Browser command timed out: "+entry.method));
+      return;
+    }
+    // A non-replayable command keeps its one dispatch. A late successful reply is
+    // still the result of that command, so wait a bounded grace period and resolve it.
+    entry.timer=setTimer(()=>{
+      if(pending.get(entry.id)===entry) { pending.delete(entry.id); entry.reject(Error("Browser command timed out: "+entry.method)); }
+    },graceMs);
+    pending.set(entry.id,entry);
+  };
+  return {
+    call(method,params={},sessionId,{label,readOnly=false}={}) {
+      return new Promise((resolveCall,rejectCall)=>{
+        const entry={method,params,sessionId,label,readOnly:readOnly===true,attempt:0,id:0,startedAt:0,phase:null,timer:null,resolve:resolveCall,reject:rejectCall};
+        start(entry);
+      });
+    },
+    reply(message) {
+      const entry=pending.get(message.id);
+      if(!entry) return false;
+      finish(entry,!message.error,message.error?Error("Browser command refused"):message.result);
+      return true;
+    },
+    close(error) {
+      for(const entry of [...pending.values()]) finish(entry,false,error);
+    },
+    get pendingCount() { return pending.size; }
+  };
+}
+
+export function sanitizeScriptUrl(value,limit=280) {
+  // A script URL can carry the run's capability in a fragment or query; evidence keeps
+  // only the service-relative module path so a stall record is safe to retain.
+  return String(value??"")
+    .replace(/^(?:[a-z][a-z0-9+.-]*:)?\/\/[^/]+/i,"")
+    .replace(/[?#].*$/,"")
+    .slice(0,limit);
+}
+
+export function pausedFrameSummary(params,{limit=8,urlLimit=280}={}) {
+  const frames=Array.isArray(params?.callFrames)?params.callFrames:[];
+  return frames.slice(0,limit).map(frame=>({
+    fn:String(frame?.functionName??"").slice(0,120)||"(anonymous)",
+    url:sanitizeScriptUrl(frame?.url,urlLimit),
+    line:Number.isInteger(frame?.location?.lineNumber)?frame.location.lineNumber:null,
+    column:Number.isInteger(frame?.location?.columnNumber)?frame.location.columnNumber:null,
+  }));
+}
+
+// A second CDP client on the page target, armed before the seeded navigation. A renderer
+// blocked in a long task answers no ordinary command, but Debugger.pause is delivered as an
+// inspector interrupt and yields the blocked JavaScript frames. The probe works only on the
+// failure path (after a command already timed out), always resumes immediately, and never
+// rejects: a missing stack is recorded as a bounded diagnostic, not as a new failure.
+export function createStackProbe({url, WebSocketImpl=WebSocket, timeoutMs=2000}={}) {
+  let ws=null, session=null, nextId=0;
+  const waiters=new Map();
+  let pendingPause=null;
+  const command=(method,params={},bound=timeoutMs)=>new Promise(done=>{
+    if(!ws) { done(null); return; }
+    const id=++nextId;
+    const timer=setTimeout(()=>{waiters.delete(id);done(null);},bound);
+    waiters.set(id,message=>{clearTimeout(timer);done(message);});
+    try { ws.send(JSON.stringify({id,method,params,...(session?{sessionId:session}:{})})); }
+    catch { clearTimeout(timer); waiters.delete(id); done(null); }
+  });
+  const resume=()=>{ void command("Debugger.resume",{},timeoutMs); };
+  const probe={
+    async open(targetId) {
+      try {
+        const socket=new WebSocketImpl(url);
+        ws=socket;
+        // The handshake is optional diagnostics: a socket that never opens, errors or
+        // closes early may cost at most one probe bound, then the smoke continues without
+        // a stack and the failed transport is disposed.
+        await new Promise((ok,fail)=>{
+          let settled=false;
+          const finish=(error)=>{
+            if(settled) return;
+            settled=true;
+            clearTimeout(timer);
+            if(!error) { ok(); return; }
+            try { socket.close(); } catch {}
+            if(ws===socket) { ws=null; session=null; }
+            fail(error);
+          };
+          const timer=setTimeout(()=>finish(Error("renderer stack probe connection timed out")),timeoutMs);
+          socket.onopen=()=>finish();
+          socket.onerror=()=>finish(Error("renderer stack probe connection failed"));
+          socket.onclose=()=>{ if(ws===socket) { ws=null; session=null; } finish(Error("renderer stack probe connection closed")); };
+        });
+        socket.onerror=()=>{ if(ws!==socket) return; ws=null; session=null; for(const [id,waiter] of [...waiters]) { waiters.delete(id); waiter(null); } };
+        socket.onclose=()=>{ if(ws===socket) { ws=null; session=null; } for(const [id,waiter] of [...waiters]) { waiters.delete(id); waiter(null); } };
+        socket.onmessage=event=>{
+          let message;
+          try { message=JSON.parse(event.data); } catch { return; }
+          if(message.id && waiters.has(message.id)) {
+            const waiter=waiters.get(message.id); waiters.delete(message.id); waiter(message); return;
+          }
+          if(message.method==="Debugger.paused" && message.sessionId===session) {
+            const frames=pausedFrameSummary(message.params);
+            resume();
+            if(pendingPause) { const finish=pendingPause; pendingPause=null; finish(frames); }
+          }
+        };
+        const attached=await command("Target.attachToTarget",{targetId,flatten:true});
+        if(!attached?.result?.sessionId) throw Error("renderer stack probe could not attach");
+        session=attached.result.sessionId;
+        const enabled=await command("Debugger.enable");
+        if(!enabled || enabled.error) throw Error("renderer stack probe could not enable the debugger");
+        return true;
+      } catch(error) { console.error("Renderer stack probe could not attach:",String(error)); probe.close(); return false; }
+    },
+    pause() {
+      return new Promise(done=>{
+        if(!ws) { done({available:false}); return; }
+        const timer=setTimeout(()=>{ if(pendingPause===finish) pendingPause=null; done({unanswered:true}); },timeoutMs);
+        const finish=frames=>{clearTimeout(timer);done({frames});};
+        pendingPause=finish;
+        void command("Debugger.pause",{},timeoutMs).then(reply=>{
+          if((!reply || reply.error) && pendingPause===finish) {
+            clearTimeout(timer); pendingPause=null;
+            done({error:reply?.error?.message??"Debugger.pause was not answered"});
+          }
+        });
+      });
+    },
+    close() {
+      if(pendingPause) { const finish=pendingPause; pendingPause=null; finish({closed:true}); }
+      for(const [id,waiter] of [...waiters]) { waiters.delete(id); waiter(null); }
+      try { ws?.close(); } catch {}
+      ws=null; session=null;
+    },
+    get attached() { return ws!==null && session!==null; }
+  };
+  return probe;
+}
+
+// One bounded lifetime for stall diagnostics. A capture starts the moment the dispatcher
+// reports the timeout; teardown awaits the tracked capture (at most the shared budget) so
+// its pause/persistence can finish before the debugger socket and renderer are closed.
+export function createCaptureLifetime({capture, teardownMs=5000, setTimer=setTimeout, clearTimer=clearTimeout}={}) {
+  // Critical commits are separate from the whole capture: a capture reports when its
+  // durable run/attempt plus stack evidence is on disk, and teardown may wait only for
+  // that commit. Best-effort enrichment keeps running behind it and never extends the
+  // terminal deadline. The default settle still waits for every capture for the existing
+  // whole-lifetime callers.
+  const outstanding=new Set();
+  const critical=new Set();
+  let uncommitted=0;
+  return {
+    record(context) {
+      const entry={done:false,promise:null,committed:false};
+      let resolveCritical;
+      entry.promise=new Promise(resolve=>{resolveCritical=resolve;});
+      // Critical settlement reports whether the durable commit actually happened, so a
+      // failed write leaves the capture uncommitted rather than looking like a record.
+      const markCritical=(committed=true)=>{
+        if(entry.done) return;
+        entry.done=true;
+        entry.committed=committed!==false;
+        if(!entry.committed) uncommitted+=1;
+        critical.delete(entry);
+        resolveCritical();
+      };
+      critical.add(entry);
+      let pending;
+      try { pending=Promise.resolve(capture(context,{markCritical})); }
+      catch(error) { pending=Promise.reject(error); }
+      const tracked=pending.catch(()=>{}).finally(()=>{markCritical(false);outstanding.delete(tracked);});
+      outstanding.add(tracked);
+      return tracked;
+    },
+    async settle({budgetMs=teardownMs,criticalOnly=false}={}) {
+      const snapshot=criticalOnly?[...critical]:[...outstanding];
+      if(snapshot.length===0) return {settled:true,pending:0};
+      const waiting=criticalOnly?snapshot.map(entry=>entry.promise):snapshot;
+      let timer;
+      const bound=new Promise(done=>{timer=setTimer(()=>done(false),budgetMs);});
+      try { await Promise.race([Promise.all(waiting).then(()=>true),bound]); }
+      finally { clearTimer(timer); }
+      return {settled:criticalOnly?critical.size===0:outstanding.size===0,pending:outstanding.size};
+    },
+    get pending() { return outstanding.size; },
+    // Captures whose critical commit never reached the file; each one emitted its own
+    // bounded diagnostic and must not be read as a stored record.
+    get uncommitted() { return uncommitted; }
+  };
+}
+
+export const DRAFT_DIAGNOSTIC_EXPRESSION = `(() => {const e=document.querySelector('[aria-label="Save draft"]');const r=e?.getBoundingClientRect();const hit=r&&document.elementFromPoint(r.x+r.width/2,r.y+r.height/2);return {location:location.pathname,viewport:{w:innerWidth,h:innerHeight},save:e?{disabled:e.disabled,ariaDisabled:e.getAttribute('aria-disabled'),rect:{x:r.x,y:r.y,w:r.width,h:r.height},hit:hit?.outerHTML?.slice(0,500)}:null,alerts:[...document.querySelectorAll('[role="alert"],.error,[aria-live]')].map(x=>x.textContent?.slice(0,400)),buttons:[...document.querySelectorAll('button')].map(x=>({text:x.textContent?.trim().slice(0,100),label:x.getAttribute('aria-label'),disabled:x.disabled})),hasTitle:!!document.querySelector('[aria-label="Task title (optional)"]'),hasDraft:document.body.innerText.includes('Web loop draft')}})()`;
+
+// Best-effort failure evidence. A missing seed only skips the seed-only RPCs;
+// every observation and write here may fail without replacing the save error.
+export async function collectDraftFailureDiagnostics({seeded, out, evaluate, screenshot, writeFile, resolvePath, request, token, log=()=>{}}) {
+  const data=await evaluate(DRAFT_DIAGNOSTIC_EXPRESSION);
+  await writeFile(resolvePath(out,"draft-failure.json"),JSON.stringify(data,null,2),{mode:0o600});
+  const failureShot=await screenshot();
+  await writeFile(resolvePath(out,"draft-failure.png"),Buffer.from(failureShot.data,"base64"),{mode:0o600});
+  if(seeded && typeof seeded.projectId==="string" && seeded.projectId) {
+    for (const [label,operation,message] of [
+      ["product-board","machine.call",{op:"product.board",projectId:seeded.projectId,params:{}}],
+      ["product-facts","machine.call",{op:"product.facts",projectId:seeded.projectId,params:{}}],
+    ]) {
+      try {const response=await request({"x-webdev-token":token},operation,message);const body=await response.text();await writeFile(resolvePath(out,"draft-failure-"+label+".json"),body,{mode:0o600});log("draft RPC",label,"status",response.status,"bytes",body.length);}
+      catch(error){log("draft RPC",label,"error",String(error));}
+    }
+  }
+  log("Draft failure diagnostics saved:",JSON.stringify(data));
+  return data;
+}
+
+export async function failDraftSave({collect, log=()=>{}, message="Draft save did not complete"}) {
+  try { await collect(); } catch(error) { log("Draft failure diagnostics unavailable:",String(error)); }
+  throw Error(message);
+}
+
+// Every foreground run retains its own evidence directory under the checkout root. An
+// exclusive mkdir makes the location collision-free across processes: a repeated run id
+// takes the next free suffix instead of rewriting a file another run already committed.
+export function allocateCaptureEvidence({out, runId="run", log=()=>{}}={}) {
+  if(!out) throw Error("Capture evidence root is required");
+  const safe=String(runId??"run").replace(/[^A-Za-z0-9._-]+/g,"-").replace(/^[.-]+|[.-]+$/g,"").slice(0,80)||"run";
+  for(let suffix=0;suffix<1000;suffix+=1) {
+    const dir=resolve(out,suffix===0?`run-${safe}`:`run-${safe}-${suffix}`);
+    try { mkdirSync(dir,{mode:0o700}); }
+    catch(error) {
+      if(error?.code==="EEXIST") continue;
+      throw error;
+    }
+    const paths={dir,criticalFile:resolve(dir,"browser-stall.json"),enrichmentFile:resolve(dir,"browser-stall-enrichment.json")};
+    try { log(`Browser stall evidence locations: critical ${paths.criticalFile}; enrichment ${paths.enrichmentFile}`); } catch {}
+    return paths;
+  }
+  throw Error("could not allocate a private browser stall evidence directory");
+}
+
+// Terminal evidence has two separate paths. The critical path commits the exact
+// run/attempt record and then the paused stack, or an explicit unavailable reason,
+// before any renderer sampling, bridge call or page probe. The enrichment path adds
+// those optional observations afterwards on the same evidence object, so a later
+// write can never clear the stack or reattribute another attempt. The factory is
+// exported because the smoke and its regressions must call this same entry point.
+export function createStallCapture({
+  getStackProbe=()=>null,
+  getPageTargetId=()=>null,
+  port,
+  scratch,
+  runId,
+  harnessSha,
+  stallFile,
+  enrichmentFile: enrichmentOverride,
+  token,
+  readFile: read=readFile,
+  writeFile: write=writeFile,
+  fetch: fetchImpl=fetch,
+  AbortSignal: abortSignal=globalThis.AbortSignal,
+  request,
+  pageProbe,
+  procText,
+  readdir: listDir=readdir,
+  threadTicks,
+  console: output=console,
+  setTimer=setTimeout,
+  clearTimer=clearTimeout,
+  delay: wait=delay,
+  stackBudgetMs=STACK_CAPTURE_BUDGET_MS,
+}={}) {
+  let stallSeq=0;
+  const recordKey=(entry)=>`${entry?.run}\u0000${entry?.seq}\u0000${entry?.attempt}`;
+  const cloneEvidence=(entry)=>JSON.parse(JSON.stringify(entry));
+  // Critical evidence and optional enrichment keep separate files and separate write
+  // queues. A delayed enrichment update can therefore neither hold the minimal/stack
+  // commit for its own or another attempt nor rewrite it after teardown.
+  const enrichmentFile=enrichmentOverride ?? (stallFile.endsWith(".json")
+    ? `${stallFile.slice(0,-5)}-enrichment.json`
+    : `${stallFile}-enrichment.json`);
+  const createStore=(file)=>{
+    const records=new Map();
+    let loading=null;
+    let writes=Promise.resolve();
+    const load=()=>loading??(loading=(async()=>{
+      try {
+        const stored=JSON.parse(await read(file,"utf8"));
+        if(Array.isArray(stored)) for(const entry of stored) if(entry && typeof entry==="object") records.set(recordKey(entry),entry);
+      } catch {}
+    })());
+    const persist=(evidence)=>{
+      const writeEntry=async()=>{
+        await load();
+        // Key the merge by run and the capture sequence (the command/attempt identity),
+        // so one attempt can only replace its own record.
+        records.set(recordKey(evidence),cloneEvidence(evidence));
+        await write(file,JSON.stringify([...records.values()],null,2),{mode:0o600});
+      };
+      writes=writes.then(writeEntry,writeEntry);
+      return writes;
+    };
+    return persist;
+  };
+  const persistCritical=createStore(stallFile);
+  const persistEnrichment=createStore(enrichmentFile);
+  const bounded=async(promise,ms,unavailable)=>{ let timer; try { return await Promise.race([promise,new Promise(done=>{timer=setTimer(()=>done(unavailable),ms);})]); } finally { clearTimer(timer); } };
+  const probeFailure=(error)=>({unavailable:String(error)});
+  const stackEvidence=(value)=>{
+    if(value?.frames) return value;
+    if(value?.unavailable) return {unavailable:String(value.unavailable)};
+    if(value?.unanswered) return {unavailable:"renderer pause did not answer"};
+    if(value?.available===false) return {unavailable:"no stack probe attached"};
+    return {unavailable:"renderer pause returned no frames"};
+  };
+  // A failed write is a bounded diagnostic, never evidence that a record exists: it is
+  // reported here and nowhere counted as a commit.
+  const commit=async(label,evidence)=>{
+    try { await persistCritical(evidence); return true; }
+    catch(error) {
+      evidence.persistence=probeFailure(error);
+      try { output.error(`Browser stall ${label} evidence not persisted:`,String(error)); } catch {}
+      return false;
+    }
+  };
+  const capture=async(stall,{markCritical=()=>{}}={})=>{
+    // Dispatch the pause before any slow host or bridge read: teardown may close the
+    // debugger socket and renderer as soon as the terminal failure unwinds.
+    const probe=getStackProbe();
+    const stackPromise=probe
+      ? probe.pause().catch(error=>probeFailure(error))
+      : Promise.resolve({unavailable:"no stack probe attached"});
+    // The minimal run/harness/target/command/attempt record is committed before the stack
+    // and before any /proc, host, page or bridge read, so a blocked optional read can never
+    // keep the fact of this terminal timeout off disk.
+    const evidence={at:new Date().toISOString(),seq:++stallSeq,run:runId,harness:harnessSha,pageTarget:getPageTargetId(),
+      label:stall.label??null,phase:stall.phase??null,elapsedMs:stall.elapsedMs??null,method:stall.method,attempt:stall.attempt,
+      expression:typeof stall.params?.expression==="string"?stall.params.expression.slice(0,400):null};
+    await commit("minimal",evidence);
+    // Commit the stack (or its bounded explicit unavailable reason) on the critical path,
+    // independently of every optional probe below.
+    try {
+      const stack=await bounded(stackPromise,stackBudgetMs,{unavailable:`renderer pause did not answer within ${stackBudgetMs} ms`});
+      evidence.stack=stackEvidence(stack);
+    } catch(error) {
+      evidence.stack={unavailable:"stack capture could not be recorded"};
+    }
+    // Critical settlement means this stack commit is durable; an unfinished write leaves
+    // the capture uncommitted instead of pretending the stack reached the file.
+    markCritical(await commit("stack",evidence));
+    try {
+      evidence.load=(await procText("/proc/loadavg"))?.trim()??null;
+      evidence.memory=((await procText("/proc/meminfo"))??"").split("\n").filter(line=>/^(MemFree|MemAvailable|SwapFree):/.test(line));
+    } catch(error) { evidence.load=probeFailure(error); evidence.memory=[]; }
+    try {
+      const targets=await bounded(fetchImpl("http://127.0.0.1:"+port+"/json/list",{signal:abortSignal.timeout(2000)}).then(response=>response.json()),2500,{timeout:true});
+      evidence.targets=targets?.timeout?targets:targets.filter(t=>t.type==="page").map(t=>({id:t.id,url:String(t.url).replace(/#.*$/,""),title:t.title}));
+    } catch(error) { evidence.targets=probeFailure(error); }
+    try {
+      // Chrome starts renderers from its zygote, not directly from the browser, so scan
+      // the process table for this run own user-data-dir instead of following children.
+      const profile="--user-data-dir="+scratch+"/chrome";
+      const pids=await listDir("/proc").catch(()=>[]);
+      evidence.renderers=[];
+      for(const name of pids.filter(name=>/^\d+$/.test(name))) {
+        const cmd=(await procText(`/proc/${name}/cmdline`))??"";
+        if(!cmd.includes("--type=renderer") || !cmd.includes(profile)) continue;
+        const pid=name;
+        const first=await threadTicks(pid);
+        await wait(1000);
+        const second=await threadTicks(pid);
+        const before=new Map((first??[]).map(t=>[t.tid,t.ticks]));
+        const status=(await procText(`/proc/${pid}/status`))??"";
+        evidence.renderers.push({pid:Number(pid),rss:(status.match(/VmRSS:\s*(\d+ kB)/)??[])[1]??null,
+          threads:(second??[]).map(t=>({...t,ticksDelta:t.ticks-(before.get(t.tid)??t.ticks)}))});
+      }
+    } catch(error) { evidence.renderers=probeFailure(error); }
+    try {
+      const started=Date.now();
+      const response=await bounded(request({"x-webdev-token":token},"service.status"),2000,{timeout:true});
+      if(response?.timeout) evidence.bridge=response;
+      else {
+        const body=response.ok?await bounded(response.json(),1000,null):null;
+        evidence.bridge={status:response.status,latencyMs:Date.now()-started,channel:body?.result?.channel??null};
+      }
+    } catch(error) { evidence.bridge=probeFailure(error); }
+    try { evidence.page=await bounded(pageProbe(),6000,{timeout:true}); } catch(error) { evidence.page=probeFailure(error); }
+    try {
+      evidence.cgroup={max:(await procText("/sys/fs/cgroup/cpu.max"))?.trim()??null,
+        stat:((await procText("/sys/fs/cgroup/cpu.stat"))??"").split("\n").filter(line=>/^(usage_usec|nr_throttled|throttled_usec) /.test(line))};
+    } catch(error) { evidence.cgroup=probeFailure(error); }
+    const renderers=Array.isArray(evidence.renderers)?evidence.renderers.map(r=>({pid:r.pid,rss:r.rss,threads:r.threads?.length??null,busy:(r.threads??[]).filter(t=>t.ticksDelta>0).length})):evidence.renderers;
+    // The human-readable summary is emitted before the best-effort enrichment write, so a
+    // delayed optional write cannot hide the terminal command, stack and host observations.
+    output.error("Browser renderer stall recorded:",JSON.stringify({run:runId,harness:evidence.harness,label:evidence.label,phase:evidence.phase,elapsedMs:evidence.elapsedMs,method:stall.method,targets:evidence.targets,bridge:evidence.bridge,page:evidence.page,stack:evidence.stack,renderers}));
+    try { await persistEnrichment(evidence); } catch(error) { output.error(`Browser stall enrichment evidence not persisted (${enrichmentFile}):`,String(error)); }
+  };
+  return capture;
+}
+
+// One absolute monotonic deadline covers the critical evidence wait, debugger/protocol
+// shutdown, SIGTERM and a remaining-time-capped SIGKILL and reap. The critical wait
+// stops before the termination reserve, and both termination waits are capped by the
+// remaining monotonic time and skipped once it is spent, so neither a wall-clock
+// correction nor a stalled optional probe can extend teardown past the five-second budget.
+export async function teardownTerminalEvidence({
+  stallDiagnostics=null,stackProbe=null,eventsController=null,ws=null,browser,
+  budgetMs=TEARDOWN_BUDGET_MS,sigtermGraceMs=SIGTERM_GRACE_MS,sigkillGraceMs=SIGKILL_GRACE_MS,
+  now=monotonicNow,delay: wait=delay,console: output=console,
+}={}) {
+  const started=now();
+  const deadline=started+budgetMs;
+  const remaining=()=>Math.max(0,deadline-now());
+  const safely=(operation)=>{ try { operation(); } catch {} };
+  const exit=()=>new Promise(done=>{ try { browser.once("exit",done); } catch { done(); } });
+  const settleBudget=Math.max(0,remaining()-sigtermGraceMs-sigkillGraceMs);
+  const settled=stallDiagnostics?await stallDiagnostics.settle({budgetMs:settleBudget,criticalOnly:true}):{settled:true,pending:0};
+  if(!settled.settled) output.error("Renderer stall critical evidence did not finish within the teardown budget ("+settled.pending+" pending); browser-stall.json may hold only the minimal record.");
+  else if(stallDiagnostics?.uncommitted>0) output.error("Renderer stall evidence was not committed for "+stallDiagnostics.uncommitted+" capture(s); the failed write is a diagnostic, not a stored record.");
+  safely(()=>stackProbe?.close());
+  safely(()=>eventsController?.abort());
+  safely(()=>ws?.close());
+  const waitForExit=(cap)=>{
+    const left=Math.min(cap,remaining());
+    if(left<=0) return Promise.resolve();
+    return Promise.race([exit(),wait(left)]);
+  };
+  safely(()=>browser.kill("SIGTERM"));
+  if(browser.exitCode===null) await waitForExit(sigtermGraceMs);
+  if(browser.exitCode===null) {
+    safely(()=>browser.kill("SIGKILL"));
+    await waitForExit(sigkillGraceMs);
+  }
+}
+
+const isMain = Boolean(process.argv[1]) && resolve(process.argv[1]) === fileURLToPath(new URL(import.meta.url));
+if (isMain) {
 const scratch = process.env.WEBDEV_SCRATCH;
 if (!scratch) throw Error("Run under scripts/web-dev.sh");
 const url = await readFile(resolve(scratch,"url"),"utf8");
@@ -41,12 +519,23 @@ const nextEvent=(async()=>{
 void nextEvent.catch(()=>{}); // Handle an early failure until the check awaits it.
 const out = resolve(process.cwd(), ".workspace-build/web-dev-evidence");
 await mkdir(out,{recursive:true,mode:0o700});
+// Bind every stall record to the exact harness bytes that produced it, so evidence from
+// different rewrites is never attributed to the wrong revision.
+const harnessSha=createHash("sha256").update(readFileSync(fileURLToPath(import.meta.url))).digest("hex");
 const browser = spawn(process.env.WEBDEV_CHROME || "/usr/bin/google-chrome", [
   "--headless","--disable-gpu","--no-first-run",
+  // The checked document is an automation target, not a background tab: keep its
+  // renderer scheduled while it loads routes instead of letting Chrome throttle it.
+  "--disable-background-timer-throttling","--disable-backgrounding-occluded-windows",
+  "--disable-renderer-backgrounding",
   "--remote-debugging-address=127.0.0.1","--remote-debugging-port=0",
   "--user-data-dir="+resolve(scratch,"chrome"),"about:blank"
 ], {stdio:"ignore"});
 let ws;
+let pageTargetId=null;
+let stackProbe=null;
+let stallDiagnostics=null;
+// The module-level TEARDOWN_BUDGET_MS is one absolute deadline for this teardown.
 try {
   let port;
   for (let i=0;i<200;i++) {
@@ -59,17 +548,97 @@ try {
   ws = new WebSocket(info.webSocketDebuggerUrl);
   await new Promise((ok,fail) => {ws.onopen=ok;ws.onerror=fail;});
   let id=0;
-  const waiting=new Map();
-  ws.onmessage=e=>{const m=JSON.parse(e.data);if(m.id && waiting.has(m.id)) {
-    const {ok,fail}=waiting.get(m.id);waiting.delete(m.id);
-    m.error ? fail(Error("Browser command refused")) : ok(m.result);
-  }};
-  function call(method,params={},sessionId) {
-    return new Promise((ok,fail)=>{const n=++id;waiting.set(n,{ok,fail});ws.send(JSON.stringify({id:n,method,params,...(sessionId?{sessionId}:{})}));});
-  }
+  const probes=new Map();
+  // Each run scenario names its phase explicitly before its navigation and waits. The
+  // dispatcher snapshots that phase at every dispatch (retries included), so a timeout is
+  // attributed to the scenario the command was sent in, never to a later checkpoint.
+  let phase="startup";
+  const scenario=(name)=>{ phase=String(name); };
+  const dispatcher=createDispatcher({
+    send:(n,method,params,sessionId)=>ws.send(JSON.stringify({id:n,method,params,...(sessionId?{sessionId}:{})})),
+    nextId:()=>++id,
+    getPhase:()=>phase,
+    onStall:(stall)=>{ stallDiagnostics?.record({...stall,phase:stall.phase??phase}); },
+    log:(line)=>console.log(line),
+  });
+  ws.onmessage=e=>{const m=JSON.parse(e.data);
+    if(m.id && probes.has(m.id)) {
+      const p=probes.get(m.id); probes.delete(m.id); clearTimeout(p.timer); p.done(m.result??null); return;
+    }
+    dispatcher.reply(m);
+  };
+  ws.onclose=()=>{for(const p of probes.values()){clearTimeout(p.timer);p.done(null);}probes.clear();
+    dispatcher.close(Error("Browser connection closed"));};
+  // A blocked webview main thread leaves every renderer-side DevTools command unanswered
+  // while the browser process still serves its own endpoints. Record what the host reports
+  // about that exact stall, and let one read-only observation repeat on the same 30 s
+  // deadline so a starved renderer is not mistaken for a product hang.
+  const runId=resolve(scratch).split("/").pop();
+  // Each run writes its own critical and enrichment files: a later smoke process in the
+  // same checkout must never rewrite a stack this run already reported as persisted.
+  const evidencePaths=allocateCaptureEvidence({out,runId,log:line=>console.log(line)});
+  // Every authoritative capture for this run lands in the run's exclusive directory, so a
+  // later foreground smoke allocates a new directory and cannot overwrite these bytes.
+  const capturePath=(name)=>resolve(evidencePaths.dir,name);
+  console.log("Authoritative capture directory: "+evidencePaths.dir);
+  const stallFile=evidencePaths.criticalFile;
+  // Read-only page observation while a command is outstanding. A plain evaluate
+  // answers only if the renderer still services its command queue; the
+  // requestAnimationFrame count then separates "the page produced no frames"
+  // from "the page runs but this particular capture stayed unanswered".
+  const cdpProbe=async (params,timeoutMs)=>new Promise(done=>{
+    const n=++id;
+    const timer=setTimeout(()=>{if(probes.delete(n)) done(null);},timeoutMs);
+    probes.set(n,{timer,done});
+    try { ws.send(JSON.stringify({id:n,method:"Runtime.evaluate",params,sessionId})); }
+    catch { if(probes.delete(n)) { clearTimeout(timer); done(null); } }
+  });
+  const pageProbe=async ()=>{
+    const plain=await cdpProbe({expression:"performance.now()",returnByValue:true},2000);
+    const frames=await cdpProbe({expression:"(() => new Promise(resolve => {const t0=performance.now();let n=0;const step=()=>{n++;if(performance.now()-t0>=1000)resolve({frames:n,ms:Math.round(performance.now()-t0),visibility:document.visibilityState,focus:document.hasFocus()});else requestAnimationFrame(step);};requestAnimationFrame(step);}))()",returnByValue:true,awaitPromise:true},3000);
+    return {
+      main:plain?{value:plain.result?.value??null,exception:!!plain.exceptionDetails}:{unanswered:true},
+      animationFrame:frames?(frames.exceptionDetails?{exception:true}:frames.result?.value??null):{unanswered:true}
+    };
+  };
+  const procText=(path)=>readFile(path,"utf8").catch(()=>null);
+  const threadTicks=async (pid)=>{
+    let tids;
+    try { tids=await readdir(`/proc/${pid}/task`); } catch { return null; }
+    const rows=[];
+    for(const tid of tids) {
+      const stat=await procText(`/proc/${pid}/task/${tid}/stat`);
+      if(!stat) continue;
+      const fields=stat.slice(stat.lastIndexOf(")")+2).split(" ");
+      rows.push({tid:Number(tid),state:fields[0],ticks:Number(fields[11])+Number(fields[12]),
+        wchan:(await procText(`/proc/${pid}/task/${tid}/wchan`))?.trim()??"?"});
+    }
+    return rows;
+  };
+  // Critical timeout evidence is committed by the shared production factory before any
+  // best-effort enrichment; teardown waits only for that commit inside one deadline.
+  const captureStall=createStallCapture({
+    getStackProbe:()=>stackProbe,
+    getPageTargetId:()=>pageTargetId,
+    port,scratch,runId,harnessSha,stallFile,enrichmentFile:evidencePaths.enrichmentFile,token,
+    readFile,writeFile,fetch,AbortSignal,request,pageProbe,
+    procText,readdir,threadTicks,console,delay,
+  });
+  stallDiagnostics=createCaptureLifetime({capture:captureStall,teardownMs:TEARDOWN_BUDGET_MS});
+  // Only explicitly opted-in read-only observations repeat, at most once. Mutations,
+  // Input, navigation and configuration keep exactly one dispatch; a late successful
+  // reply is still that command's result. Read-only observations opt in per call.
+  const call=(method,params={},sessionId,attempt=1,label,options={})=>dispatcher.call(method,params,sessionId,{label,...options});
   const target=await call("Target.createTarget",{url:"about:blank"});
   const {sessionId}=await call("Target.attachToTarget",{targetId:target.targetId,flatten:true});
   await call("Page.enable",{},sessionId);
+  pageTargetId=target.targetId;
+  stackProbe=createStackProbe({url:info.webSocketDebuggerUrl});
+  if(!await stackProbe.open(pageTargetId)) {
+    stackProbe=null;
+    console.error("Renderer stack probe unavailable; a stall record will omit the paused JavaScript frames.");
+  }
+  scenario("startup");
   await call("Emulation.setDeviceMetricsOverride",{width:1280,height:800,deviceScaleFactor:1,mobile:false},sessionId);
   await call("Page.navigate",{url},sessionId);
   async function evaluate(expression) {
@@ -77,22 +646,55 @@ try {
     if(r.exceptionDetails) throw Error("Browser evaluation failed");
     return r.result.value;
   }
+  async function read(expression) {
+    const r=await call("Runtime.evaluate",{expression,returnByValue:true,awaitPromise:true},sessionId,1,undefined,{readOnly:true});
+    if(r.exceptionDetails) throw Error("Browser evaluation failed");
+    return r.result.value;
+  }
   async function until(expression,failure,attempts=150) {
-    for(let i=0;i<attempts;i++) { if(await evaluate(expression)) return; await delay(100); }
+    for(let i=0;i<attempts;i++) { if(await read(expression)) return; await delay(100); }
     throw Error(failure);
   }
   const connected = "document.body.innerText.includes('Connected') && document.body.innerText.includes('Web development')";
+  const machineConnected = "document.querySelector('.machine-connection-text')?.textContent === 'Connected'";
   await until(connected,"Connected fixture did not render",300);
   // Reload a History API route as Vite does after a full hot update.
   const diagnostics = new URL("/settings/machine/local/diagnostics", url);
+  scenario("settings-route");
   await call("Page.navigate",{url:diagnostics.href},sessionId);
   await until("location.pathname === '/settings/machine/local/diagnostics' && document.body.innerText.includes('Run diagnostics')","Deep link lost the disposable web transport or its route");
+  // Reopening the capability URL loads a fresh document. The tab layer restores
+  // the tab saved before that reload, so the active route is the Settings
+  // diagnostics page, not Home. Observe the restored page and the live machine
+  // connection, then navigate Home explicitly for the checks that need it.
+  const beforeReload = JSON.stringify(await evaluate("performance.timeOrigin"));
+  scenario("settings-restore");
   await call("Page.navigate",{url},sessionId);
-  await until(connected,"Fixture did not reconnect");
-  // Edit an actual development UI module, observe Vite update this same page,
-  // then restore its exact bytes. Refuse to overwrite a concurrent change.
-  const probe=resolve(process.cwd(),"packages/workspace-ui/production/web-dev-hmr.ts");
+  const restored = `performance.timeOrigin !== ${beforeReload}` +
+    " && location.pathname === '/settings/machine/local/diagnostics'" +
+    " && document.body.innerText.includes('Run diagnostics') && " + machineConnected;
+  await until(restored,"Fixture did not restore its saved Settings tab as a connected fresh document",300);
+  const backToWorkspace = "(()=>[...document.querySelectorAll('a.nav')].find(e=>e.textContent.trim()==='Back to workspace' && e.getBoundingClientRect().width>0))()";
+  let backPoint=null;
+  for(let i=0;i<100;i++) {
+    backPoint=await evaluate(`(() => {const e=${backToWorkspace};if(!e)return null;const r=e.getBoundingClientRect();return r.width && r.height ? {x:r.x+r.width/2,y:r.y+r.height/2}:null})()`);
+    if(backPoint) break;
+    await delay(100);
+  }
+  if(!backPoint) throw Error("Restored Settings tab has no visible Back to workspace link");
+  await call("Input.dispatchMouseEvent",{type:"mousePressed",button:"left",clickCount:1,...backPoint},sessionId);
+  await call("Input.dispatchMouseEvent",{type:"mouseReleased",button:"left",clickCount:1,...backPoint},sessionId);
+  await until(connected,"Explicit navigation from the restored tab did not reach the connected Home",300);
+  console.log("Reconnect observed on a fresh document with the saved Settings tab restored; explicit navigation reached the connected Home.");
+  // Edit the development UI module the Dev entry imports, observe Vite update this same
+  // page, then restore its exact bytes. The server serves a copy of the reviewed module from
+  // this run's private scratch, so the tracked checkout is never written. Refuse to
+  // overwrite a concurrent change.
+  scenario("hot-update");
+  const probe=resolve(scratch,"web-dev-hmr.ts");
   const original=readFileSync(probe,"utf8");
+  if(original!==readFileSync(resolve(process.cwd(),"packages/workspace-ui/production/web-dev-hmr.ts"),"utf8"))
+    throw Error("Hot-update scratch copy differs from the reviewed module");
   const changed=original.replace('"baseline"','"observed-hot-update"');
   if(changed===original || await evaluate("document.documentElement.dataset.webdevHotProbe")!=="baseline")
     throw Error("Hot-update probe baseline missing");
@@ -119,6 +721,7 @@ try {
   if(readFileSync(probe,"utf8")!==original) throw Error("Hot-update source was not restored");
   console.log("Vite propagated a UI module edit to the existing browser page; source restored.");
   // Exercise an actual pointer against the project row.
+  scenario("project-open");
   const box=await evaluate(`(() => {const e=[...document.querySelectorAll("button,a,div")].find(x=>x.textContent.trim()==="Web development" && x.getBoundingClientRect().width>0);if(!e)return null;const r=e.getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2}})()`);
   if(!box) throw Error("Project target not rendered");
   await call("Input.dispatchMouseEvent",{type:"mouseMoved",...box},sessionId);
@@ -135,6 +738,7 @@ try {
   }
   if (!projectOpened) throw Error("Project or seeded tasks did not render after pointer input");
   if (seeded) {
+    scenario("seeded");
     const history=await request({"x-webdev-token":token},"native.query",{
       protocol:{major:2,mapping:2},requestId:"seed-history",projectId:seeded.projectId,
       operation:"history.page",payload:{target:"webdev-draft-0",cursor:null,limit:20}
@@ -176,6 +780,7 @@ try {
        !scopeTask.result?.openChecks?.some(c=>c.name.includes("Android")) ||
        !scopeTask.result?.openChecks?.some(c=>c.name.includes("iOS")))
       throw Error("Accepted result scope was not projected by the real service");
+    scenario("accepted-scope");
     let scopeShown=false;
     for(let i=0;i<200;i++) {
       scopeShown=await evaluate(`(() => {const card=[...document.querySelectorAll(".rcard")].find(e=>e.textContent.includes("Synthetic build 47"));
@@ -186,11 +791,12 @@ try {
       await delay(100);
     }
     if(!scopeShown) throw Error("Accepted result scope did not render on the task conversation");
-    const scopeShot=await call("Page.captureScreenshot",{format:"png"},sessionId);
-    await writeFile(resolve(out,"seeded-accepted-scope.png"),Buffer.from(scopeShot.data,"base64"),{mode:0o600});
+    const scopeShot=await call("Page.captureScreenshot",{format:"png"},sessionId,1,"seeded-accepted-scope",{readOnly:true});
+    await writeFile(capturePath("seeded-accepted-scope.png"),Buffer.from(scopeShot.data,"base64"),{mode:0o600});
     console.log("Accepted result scope projected and rendered on the task conversation; screenshot saved.");
-    const historyShot=await call("Page.captureScreenshot",{format:"png"},sessionId);
-    await writeFile(resolve(out,"seeded-history.png"),Buffer.from(historyShot.data,"base64"),{mode:0o600});
+    scenario("seeded-history");
+    const historyShot=await call("Page.captureScreenshot",{format:"png"},sessionId,1,"seeded-history",{readOnly:true});
+    await writeFile(capturePath("seeded-history.png"),Buffer.from(historyShot.data,"base64"),{mode:0o600});
     console.log("Seeded history page and rendered conversation observed; screenshot saved.");
     const pressTarget=async (expression, scroll = false) => {
       let point=null;
@@ -212,6 +818,7 @@ try {
       }
       throw Error("Work details dock did not open");
     };
+    scenario("seeded-worker");
     await openWorkDetails();
     await pressTarget("document.querySelector('.work-dock:not([hidden]) .work-dock-roster-open')");
     await pressTarget("document.querySelector('.work-dock:not([hidden]) .dock-worker-directory a[href$=\"/workers/webdev-worker\"]')");
@@ -227,8 +834,8 @@ try {
       await delay(100);
     }
     if(!workerOpened) throw Error("Seeded finished worker did not open as read-only activity beside the conversation");
-    const workerView=await call("Page.captureScreenshot",{format:"png"},sessionId);
-    await writeFile(resolve(out,"seeded-worker.png"),Buffer.from(workerView.data,"base64"),{mode:0o600});
+    const workerView=await call("Page.captureScreenshot",{format:"png"},sessionId,1,"seeded-worker",{readOnly:true});
+    await writeFile(capturePath("seeded-worker.png"),Buffer.from(workerView.data,"base64"),{mode:0o600});
     console.log("Seeded finished worker observed in the work panel; screenshot saved. Queued guidance verified in the service projection; rendered queued guidance unobserved.");
     // Normal real-service task routes: synthetic file contention is observable without starting an engine.
     const waitDiagnostic=async () => {
@@ -238,10 +845,11 @@ try {
       const diagnostic={httpStatus:response.status,replyType:body.result?.data?.type,errorCode:body.error?.code,
         task:task && {taskId:task.taskId,phase:task.phase,runtimeState:task.runtimeState,executionState:task.executionState,warnings:task.warnings,waitReason:task.waitReason,filesWait:task.filesWait,orchestrationWaits:task.orchestrationWaits},
         ui:await evaluate(`(() => ({path:location.pathname,waits:[...document.querySelectorAll('.ws-waiting')].map(e=>e.textContent),strips:[...document.querySelectorAll('.l-lane .l-strip')].map(e=>e.textContent),loading:[...document.querySelectorAll('[aria-busy="true"]')].map(e=>e.getAttribute('aria-label'))}))()`)};
-      await writeFile(resolve(out,"seeded-wait-diagnostic.json"),JSON.stringify(diagnostic,null,2),{mode:0o600});
+      await writeFile(capturePath("seeded-wait-diagnostic.json"),JSON.stringify(diagnostic,null,2),{mode:0o600});
       console.log("Synthetic wait diagnostic: "+JSON.stringify(diagnostic));
     };
     const openWait=async () => {
+      scenario("file-wait");
       await pressTarget(`[...document.querySelectorAll('a.nav')].find(e=>e.textContent.trim()==='Home' && e.getBoundingClientRect().width>0)`);
       await pressTarget(`[...document.querySelectorAll('a')].find(e=>e.textContent.trim()==='Web development' && e.getBoundingClientRect().width>0)`);
       await pressTarget(`[...document.querySelectorAll("a,button")].find(e=>e.textContent.includes("Synthetic history 2"))`);
@@ -265,8 +873,8 @@ try {
         !document.querySelector('.l-lane .l-strip') && !wait.querySelector('details');
     })()`))
       throw Error("The sole file wait path was not directly visible in the conversation");
-    const waitShot=await call("Page.captureScreenshot",{format:"png"},sessionId);
-    await writeFile(resolve(out,"seeded-file-wait.png"),Buffer.from(waitShot.data,"base64"),{mode:0o600});
+    const waitShot=await call("Page.captureScreenshot",{format:"png"},sessionId,1,"seeded-file-wait",{readOnly:true});
+    await writeFile(capturePath("seeded-file-wait.png"),Buffer.from(waitShot.data,"base64"),{mode:0o600});
     await pressTarget(fileLink, true);
     for(let i=0;i<100;i++) {
       if(await evaluate(`location.pathname.endsWith('/t/webdev-draft-2/code') && new URLSearchParams(location.search).get('file')==='src/synthetic-settings.rs' && document.body.innerText.includes('WEBDEV_WAIT_FIXTURE')`)) break;
@@ -284,20 +892,22 @@ try {
     }
     if(!await evaluate(`location.pathname+location.search===${JSON.stringify(holderHref)}`)) throw Error("File-holder link did not open the holding task");
     await openWait();
+    scenario("work-details");
     await openWorkDetails();
     if(await evaluate(`!!document.querySelector('[aria-label="Waiting"], .ws-wait-list')`))
       throw Error("Future-step Waiting section was rendered");
-    const waitCardsShot=await call("Page.captureScreenshot",{format:"png"},sessionId);
-    await writeFile(resolve(out,"seeded-work-details.png"),Buffer.from(waitCardsShot.data,"base64"),{mode:0o600});
+    const waitCardsShot=await call("Page.captureScreenshot",{format:"png"},sessionId,1,"seeded-work-details",{readOnly:true});
+    await writeFile(capturePath("seeded-work-details.png"),Buffer.from(waitCardsShot.data,"base64"),{mode:0o600});
     console.log("Real-service synthetic file wait, Code and holder links, and Work details without future-step Waiting section observed; screenshots saved.");
   }
-  const button = await evaluate(`(() => {const e=[...document.querySelectorAll("button,a.nav")].find(x=>x.textContent.trim().startsWith("New task") && x.getBoundingClientRect().width>0);if(!e)return null;const r=e.getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2}})()`);
-  if(!button) throw Error("New task button unavailable");
+  scenario("connected-draft");
+  const button = await evaluate(`(() => {const e=document.querySelector("a.sb-newtask") ?? [...document.querySelectorAll("a,button")].find(x=>x.textContent.trim().startsWith("New task") && x.getBoundingClientRect().width>0);if(!e || e.getBoundingClientRect().width===0)return null;const r=e.getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2}})()`);
+  if(!button) throw Error("New task control unavailable");
   await call("Input.dispatchMouseEvent",{type:"mousePressed",button:"left",clickCount:1,...button},sessionId);
   await call("Input.dispatchMouseEvent",{type:"mouseReleased",button:"left",clickCount:1,...button},sessionId);
   let input;
   for(let i=0;i<100;i++) {
-    input=await evaluate(`(() => {if(!document.querySelector('[aria-label="Task title (optional)"]'))return null;const e=document.querySelector("textarea");if(!e)return null;const r=e.getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2}})()`);
+    input=await read(`(() => {if(!document.querySelector('[aria-label="Task title (optional)"]'))return null;const e=document.querySelector("textarea");if(!e)return null;const r=e.getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2}})()`);
     if(input) break;
     await delay(100);
   }
@@ -307,8 +917,8 @@ try {
   await call("Input.insertText",{text:"Long draft ".repeat(10000)},sessionId);
   const length=await evaluate("document.querySelector('textarea').value.length");
   if(length!==110000) throw Error("Long draft not retained");
-  const shot=await call("Page.captureScreenshot",{format:"png"},sessionId);
-  await writeFile(resolve(out,"connected.png"),Buffer.from(shot.data,"base64"),{mode:0o600});
+  const shot=await call("Page.captureScreenshot",{format:"png"},sessionId,1,"connected-draft",{readOnly:true});
+  await writeFile(capturePath("connected.png"),Buffer.from(shot.data,"base64"),{mode:0o600});
   const titleBox=await evaluate(`(() => {const e=document.querySelector('[aria-label="Task title (optional)"]');if(!e)return null;const r=e.getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2}})()`);
   if(!titleBox) throw Error("Draft title input unavailable");
   await call("Input.dispatchMouseEvent",{type:"mousePressed",button:"left",clickCount:1,...titleBox},sessionId);
@@ -322,34 +932,36 @@ try {
   await call("Input.dispatchMouseEvent",{type:"mouseReleased",button:"left",clickCount:1,...saveBox},sessionId);
   let saved=false;
   for(let i=0;i<200;i++) {
-    saved=await evaluate("document.body.innerText.includes('Web loop draft') && !document.querySelector('[aria-label=\\\"Task title (optional)\\\"]')");
+    saved=await read("document.body.innerText.includes('Web loop draft') && !document.querySelector('[aria-label=\\\"Task title (optional)\\\"]')");
     if(saved) break;
     await delay(100);
   }
   if(!saved) {
-    const diagnostics=await evaluate(`(() => {const e=document.querySelector('[aria-label="Save draft"]');const r=e?.getBoundingClientRect();const hit=r&&document.elementFromPoint(r.x+r.width/2,r.y+r.height/2);return {location:location.pathname,viewport:{w:innerWidth,h:innerHeight},save:e?{disabled:e.disabled,ariaDisabled:e.getAttribute('aria-disabled'),rect:{x:r.x,y:r.y,w:r.width,h:r.height},hit:hit?.outerHTML?.slice(0,500)}:null,alerts:[...document.querySelectorAll('[role="alert"],.error,[aria-live]')].map(x=>x.textContent?.slice(0,400)),buttons:[...document.querySelectorAll('button')].map(x=>({text:x.textContent?.trim().slice(0,100),label:x.getAttribute('aria-label'),disabled:x.disabled})),hasTitle:!!document.querySelector('[aria-label="Task title (optional)"]'),hasDraft:document.body.innerText.includes('Web loop draft')}})()`);
-    await writeFile(resolve(out,"draft-failure.json"),JSON.stringify(diagnostics,null,2),{mode:0o600});
-    const failureShot=await call("Page.captureScreenshot",{format:"png"},sessionId);
-    await writeFile(resolve(out,"draft-failure.png"),Buffer.from(failureShot.data,"base64"),{mode:0o600});
-    for (const [label,operation,message] of [
-      ["product-board","machine.call",{op:"product.board",projectId:seeded.projectId,params:{}}],
-      ["product-facts","machine.call",{op:"product.facts",projectId:seeded.projectId,params:{}}],
-    ]) {
-      try {const response=await request({"x-webdev-token":token},operation,message);const body=await response.text();await writeFile(resolve(out,"draft-failure-"+label+".json"),body,{mode:0o600});console.error("draft RPC",label,"status",response.status,"bytes",body.length);}
-      catch(error){console.error("draft RPC",label,"error",String(error));}
-    }
-    console.error("Draft failure diagnostics saved:",JSON.stringify(diagnostics));
-    throw Error("Draft save did not complete");
+    await failDraftSave({
+      collect:()=>collectDraftFailureDiagnostics({
+        seeded,
+        out,
+        evaluate,
+        screenshot:()=>call("Page.captureScreenshot",{format:"png"},sessionId,1,"draft-failure",{readOnly:true}),
+        writeFile,
+        resolvePath:resolve,
+        request,
+        token,
+        log:(...args)=>console.error(...args),
+      }),
+      log:(...args)=>console.error(...args),
+    });
   }
   const event=await Promise.race([nextEvent,delay(10000).then(()=>{throw Error("No framed service event");})]);
   if(!event || typeof event.type!=="string") throw Error("Invalid service event");
   console.log("A newline-framed service event was observed after subscription.");
-  console.log("Connected fixture opened by pointer; 110000-character draft saved; screenshot saved to .workspace-build/web-dev-evidence/connected.png");
+  console.log("Connected fixture opened by pointer; 110000-character draft saved; screenshot saved to "+capturePath("connected.png"));
   // The separate scripted fixture has a fake working worker and never calls the service.
+  scenario("mock-worker");
   await call("Page.navigate",{url:new URL("/__webdev-worker?view=workers",url).href},sessionId);
   let workerInput;
   for(let i=0;i<200;i++) {
-    workerInput=await evaluate(`(() => {const e=document.querySelector('[aria-label="Worker composer"] textarea:not([disabled])'); if(!e)return null;const r=e.getBoundingClientRect();return r.width ? {x:r.x+r.width/2,y:r.y+r.height/2} : null})()`);
+    workerInput=await read(`(() => {const e=document.querySelector('[aria-label="Worker composer"] textarea:not([disabled])'); if(!e)return null;const r=e.getBoundingClientRect();return r.width ? {x:r.x+r.width/2,y:r.y+r.height/2} : null})()`);
     if(workerInput) break;
     await delay(100);
   }
@@ -359,8 +971,8 @@ try {
   await call("Input.insertText",{text:"Synthetic worker message"},sessionId);
   if(!await evaluate("document.querySelector('[aria-label=\\\"Worker composer\\\"] textarea')?.value === 'Synthetic worker message'"))
     throw Error("Mock worker composer did not retain input");
-  const workerShot=await call("Page.captureScreenshot",{format:"png"},sessionId);
-  await writeFile(resolve(out,"mock-worker.png"),Buffer.from(workerShot.data,"base64"),{mode:0o600});
+  const workerShot=await call("Page.captureScreenshot",{format:"png"},sessionId,1,"mock-worker",{readOnly:true});
+  await writeFile(capturePath("mock-worker.png"),Buffer.from(workerShot.data,"base64"),{mode:0o600});
   console.log("No-engine worker mock opened and accepted text; screenshot saved.");
   // Work details worker pane: only the worker's own activity scrolls (no range over the blank space under the composer), and
   // Latest shows only while newer content lies below the reader. Real wheel and pointer input on the scripted worker.
@@ -370,9 +982,10 @@ try {
       range:s.scrollHeight-s.clientHeight, gap:s.scrollHeight-s.clientHeight-s.scrollTop, composerBottom:dr.bottom, paneBottom:cr.bottom, streamBottom:sr.bottom,
       lastVisible:!!last && last.getBoundingClientRect().bottom<=sr.bottom+1, pill:pill?pill.textContent:null}})()`;
   const openWorker=async (query,width=1280,height=800) => {
+    scenario("worker-scroll");
     await call("Emulation.setDeviceMetricsOverride",{width,height,deviceScaleFactor:1,mobile:false},sessionId);
     await call("Page.navigate",{url:new URL("/__webdev-worker?view=workers&"+query,url).href},sessionId);
-    for(let i=0;i<200;i++){ if(await evaluate(`!!document.querySelector('[aria-label="Worker composer"] textarea') && !!document.querySelector('.work-dock .stream')`)) break; await delay(100); }
+    for(let i=0;i<200;i++){ if(await read(`!!document.querySelector('[aria-label="Worker composer"] textarea') && !!document.querySelector('.work-dock .stream')`)) break; await delay(100); }
     await delay(600);
     return evaluate(paneState);
   };
@@ -422,9 +1035,10 @@ try {
     if(pane.gap>1 || pane.pill!==null) throw Error("A resize lost the followed end: "+JSON.stringify(pane));
     workerChecks.push({case:`long ${w}x${h}`,range:pane.range,dockRange:pane.dockRange});
   }
-  const scrollShot=await call("Page.captureScreenshot",{format:"png"},sessionId);
-  await writeFile(resolve(out,"worker-scroll.png"),Buffer.from(scrollShot.data,"base64"),{mode:0o600});
+  const scrollShot=await call("Page.captureScreenshot",{format:"png"},sessionId,1,"worker-scroll",{readOnly:true});
+  await writeFile(capturePath("worker-scroll.png"),Buffer.from(scrollShot.data,"base64"),{mode:0o600});
   console.log("Worker pane scrolling observed: "+JSON.stringify(workerChecks)+"; Latest shown away from the end, gone at the end by wheel and by pressing it, counted for new activity; no dock scroll range.");
+  scenario("coordinator-auto");
   await call("Emulation.setDeviceMetricsOverride",{width:1280,height:800,deviceScaleFactor:1,mobile:false},sessionId);
   // Coordinator Auto on the real production UI and port, over scripted data: a test-only catalogue and a resolved route, no
   // engine, account or service. It proves the control and its rendering; the runtime is covered by the targeted source tests.
@@ -435,7 +1049,7 @@ try {
     let point=null;
     await evaluate(`(${expression})?.scrollIntoView({block:"nearest"})`);
     for(let i=0;i<100;i++) {
-      point=await evaluate(`(() => {const e=${expression};if(!e)return null;const r=e.getBoundingClientRect();return r.width && r.height ? {x:r.x+r.width/2,y:r.y+r.height/2}:null})()`);
+      point=await read(`(() => {const e=${expression};if(!e)return null;const r=e.getBoundingClientRect();return r.width && r.height ? {x:r.x+r.width/2,y:r.y+r.height/2}:null})()`);
       if(point) break;
       await delay(100);
     }
@@ -467,8 +1081,8 @@ try {
   await pressAt(itemExpr("Adaptive escalation"));
   await until("displayFixture.savedSettings().some(s=>s.coordinator?.strategy==='quality' && s.coordinator.adaptiveEscalation===false)","Turning adaptive escalation off was not saved");
   console.log("Coordinator Auto control observed over scripted data: section, strategy, escalation, classifier and pool shown; Quality and escalation-off saved.");
-  const autoShot=await call("Page.captureScreenshot",{format:"png"},sessionId);
-  await writeFile(resolve(out,"coordinator-auto.png"),Buffer.from(autoShot.data,"base64"),{mode:0o600});
+  const autoShot=await call("Page.captureScreenshot",{format:"png"},sessionId,1,"coordinator-auto",{readOnly:true});
+  await writeFile(capturePath("coordinator-auto.png"),Buffer.from(autoShot.data,"base64"),{mode:0o600});
   const closedToggle="document.querySelector('.titlebar button[aria-label=\"Work panel\"][aria-pressed=false]')";
   if(await evaluate(`Boolean(${closedToggle})`)) await pressAt(closedToggle);
   const runDetails = `[...document.querySelectorAll('.work-dock .work-fold > summary')].find(el=>el.textContent.includes('Run details'))`;
@@ -495,7 +1109,7 @@ try {
   let reached=false;
   for(let i=0;i<30 && !reached;i++) {
     await key("Tab","Tab",9);
-    reached=await evaluate(`document.activeElement===(${itemExpr("Balanced")})`);
+    reached=await read(`document.activeElement===(${itemExpr("Balanced")})`);
   }
   if(!reached) throw Error("Tab did not reach Balanced in the open route picker");
   await key("Enter","Enter",13);
@@ -505,6 +1119,7 @@ try {
   if(await evaluate(`document.querySelectorAll("[data-auto-resolved]").length`)!==0) throw Error("Duplicate resolved line after keyboard choice");
   console.log("Route picker operated by keyboard: opened with Enter, Balanced chosen with Tab and Enter and saved; full accessible name read back: Model and effort: Auto - Balanced - 6 Sol - Extra high.");
   // The sprint planner keeps its saved strategy; its materialized member has no pinned model.
+  scenario("planner");
   for (const [surface, strategy] of [["planning", "Balanced"], ["member", "Quality"]]) {
     for (const resolution of ["matched", "stale", "absent"]) {
       await call("Page.navigate",{url:new URL(`/__webdev-worker?view=coordinator&sprint=${surface}&resolution=${resolution}`,url).href},sessionId);
@@ -521,6 +1136,7 @@ try {
     }
   }
   console.log("Sprint planning and member pickers showed their Auto strategies, included the matching model and effort, and omitted stale and absent selections.");
+  scenario("narrow-composer");
   await call("Emulation.setDeviceMetricsOverride",{width:390,height:844,deviceScaleFactor:1,mobile:true},sessionId);
   await call("Page.navigate",{url:new URL("/__webdev-worker?view=coordinator&long=1",url).href},sessionId);
   await until(`document.querySelector(".c-route-combined button.sel")?.getAttribute("aria-label")?.includes("An exceptionally long model display name for responsive testing")`,"Long route label missing");
@@ -532,10 +1148,13 @@ try {
   console.log("Narrow long-label composer retained accessible label and usable route and send controls; Quality saved.");
   // The coordinator dock is one surface: a burst of workers, a long summary and a long queue must not move the field or the
   // send control, replace the draft or take focus, and the queue stays within its bound.
+  scenario("dock");
   await call("Emulation.setDeviceMetricsOverride",{width:1280,height:800,deviceScaleFactor:1,mobile:false},sessionId);
   await call("Page.navigate",{url:new URL("/__webdev-worker?view=coordinator&history=3&summary=Editing+the+header",url).href},sessionId);
-  const surfaceExpr="document.querySelector('.task-panel > .dock .dock-surface')";
-  await until(`!!${surfaceExpr}?.querySelector('.ws-team-lead') && !!${surfaceExpr}?.querySelector('textarea')`,"Coordinator dock surface did not render its worker status and field");
+  // The status capsule and the composer share the dock: the capsule is the surface's sibling, not its child.
+  const dockExpr="document.querySelector('.task-panel > .dock')";
+  const surfaceExpr=`${dockExpr}?.querySelector('.dock-surface')`;
+  await until(`(() => {const d=${dockExpr}; return !!d?.querySelector('.mc-status-lead .mc-status-who')?.textContent && !!d.querySelector('.mc-status-lead .mc-status-what')?.textContent && !!d.querySelector('.dock-surface textarea')})()`,"Coordinator dock did not render its worker status and field");
   const dockGeometry=()=>evaluate(`(() => {const s=${surfaceExpr}, r=e=>{const b=e.getBoundingClientRect();return [b.x,b.y,b.width,b.height].map(Math.round).join(",")}, t=s.querySelector("textarea"), q=s.querySelector(".queue");
     return {field:r(t), send:r(s.querySelector(".mc-send")), draft:t.value, caret:t.selectionStart, focus:document.activeElement===t, queue:q?{h:Math.round(q.getBoundingClientRect().height),rows:q.querySelectorAll(".qrow").length}:null,
       page:document.documentElement.scrollHeight<=document.documentElement.clientHeight, titles:document.querySelectorAll(".task-panel > .dock [title]").length};})()`);
@@ -544,7 +1163,7 @@ try {
   await evaluate(`${surfaceExpr}.querySelector('textarea').setSelectionRange(4,4)`);
   const dockBefore=await dockGeometry();
   await evaluate("displayFixture.dock({workers:35, summary:'A long worker summary that does not fit on one line of the dock '.repeat(4), queue:12})");
-  await until(`${surfaceExpr}.querySelectorAll('.queue .qrow').length===12 && /35/.test(${surfaceExpr}.querySelector('.ws-team-all')?.textContent ?? '')`,"Coordinator dock burst did not render");
+  await until(`${surfaceExpr}.querySelectorAll('.queue .qrow').length===12 && /35/.test(${dockExpr}.querySelector('.ws-team-all')?.textContent ?? '')`,"Coordinator dock burst did not render");
   await delay(300);
   const dockAfter=await dockGeometry();
   if(dockAfter.field!==dockBefore.field || dockAfter.send!==dockBefore.send || dockAfter.draft!=="Dock draft" || dockAfter.caret!==4 || !dockAfter.focus || !dockAfter.page || dockAfter.titles!==0 || dockAfter.queue.h>150)
@@ -553,6 +1172,7 @@ try {
   // A scripted machine, never the web bridge, answers confirmed project Push attempts.
   // These responses test rendering only; the service classifier is exercised separately.
   await call("Emulation.setDeviceMetricsOverride",{width:1280,height:800,deviceScaleFactor:1,mobile:false},sessionId);
+  scenario("git");
   for (const [kind, message] of [
     ["generic", "Git refused this operation. Inspect the checkout in Git; no automatic retry was made."],
     ["transport", "The remote could not be reached or does not exist. Nothing was pushed. Check the network and the remote's address in Git settings, then try again."],
@@ -572,9 +1192,6 @@ try {
     console.log("Scripted project Push confirmation rendered "+kind+" diagnosis; no Git operation performed.");
   }
 } finally {
-  eventsController.abort();
-  ws?.close();
-  browser.kill("SIGTERM");
-  await Promise.race([new Promise(ok=>browser.once("exit",ok)),delay(5000)]);
-  if(browser.exitCode === null) {browser.kill("SIGKILL");await new Promise(ok=>browser.once("exit",ok));}
+  await teardownTerminalEvidence({stallDiagnostics,stackProbe,eventsController,ws,browser,budgetMs:TEARDOWN_BUDGET_MS});
+}
 }

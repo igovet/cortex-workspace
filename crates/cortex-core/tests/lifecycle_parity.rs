@@ -3067,6 +3067,44 @@ fn descriptive_check_command_never_blocks_a_verified_pass_at_completion() {
         }
     }
 }
+
+#[test]
+fn expected_nonzero_worker_check_completes_after_reverification() {
+    use cortex_core::lifecycle::worker_checks;
+    let (_p, s, o) = setup();
+    let mut e = evidence('a');
+    let argv = json!(["test", "-e", "marker-that-must-not-exist"]);
+    let receipt = json!({"tool_call_ref":"expected","argv":argv,"cwd":"/fixture","profile":"development",
+        "complete":true,"exit_code":1,"failure":null,"revision_digest":"a".repeat(64),
+        "large_output_id":"expected","output":"","byte_count":0});
+    s.write(|db| {
+        db.execute("INSERT INTO runtime_requests VALUES ('t','expected','c','command_run','bound',?)", [receipt.to_string()])?;
+        db.execute("INSERT INTO large_outputs VALUES ('expected','t','c','terminal',?,'fixture',0,0,1,NULL,NULL,'now')",
+            ["b".repeat(64)])?;
+        Ok(())
+    }).unwrap();
+    e.artifacts.insert("expected".into(), "b".repeat(64));
+    let check = json!({"name":"marker absent","outcome":"passed","tool_call_ref":"expected",
+        "expected_exit_code":1});
+    let checks = s.read(|db| {
+        let mut runs = worker_checks::load_runs(db, "t", "c")?;
+        worker_checks::observe_outputs(db, "t", &mut runs, &e.artifacts)?;
+        worker_checks::evaluate(&[check], &runs, e.project_digest.as_deref())
+    }).unwrap();
+    assert_eq!(checks[0]["outcome"], "passed", "{}", checks[0]);
+    assert_eq!(checks[0]["evidence_strength"], "verified");
+    e.artifacts.insert("r".into(), "f".repeat(64));
+    s.write(|db| {
+        publish(db, "a", "r")?;
+        record_result_tx(db, "t", "a", &json!({"report_ref":"r","summary":"done","checks":checks}), &e)?;
+        add_review_tx(db, "t", &e)?;
+        Ok(())
+    }).unwrap();
+    verified(&s, &o, &e);
+    e.workers.insert("xa".into(), ProcessObservation::ConfirmedExited);
+    s.write(|db| complete_tx(db, "t", &e)).unwrap();
+    assert_eq!(state(&s), "COMPLETED");
+}
 // Ignored-file changes (or an unobservable ignored set) never take the no-change waiver.
 #[test]
 fn ignored_file_changes_or_unobserved_ignored_files_refuse_the_waiver() {

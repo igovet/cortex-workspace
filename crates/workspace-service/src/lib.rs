@@ -296,6 +296,8 @@ pub struct Service {
     state: Mutex<State>,
     native_activation: tokio::sync::RwLock<()>,
     stopping: AtomicBool,
+    /// Closes runtime admission at quiesce. `shutdown` signals completed drain.
+    runtime_shutdown: watch::Sender<bool>,
     shutdown: watch::Sender<bool>,
     events: broadcast::Sender<Value>,
     history_follows: tokio::sync::Semaphore,
@@ -421,6 +423,7 @@ impl Service {
             }),
             native_activation: tokio::sync::RwLock::new(()),
             stopping: AtomicBool::new(false),
+            runtime_shutdown: watch::channel(false).0,
             shutdown,
             events,
             history_follows: tokio::sync::Semaphore::new(8),
@@ -904,6 +907,7 @@ impl Service {
                     .clone()
                     .unwrap_or_else(|| Arc::new(native_runtime::UnqualifiedRoutes));
                 let maintenance_state = self.config.state_dir.clone();
+                let shutdown = self.runtime_shutdown.clone();
                 let observe = self.relocation_observer(id.clone());
                 tokio::task::spawn_blocking(move || {
                     let key = native_runtime::key(&root)?.observe_relocation(observe);
@@ -943,6 +947,7 @@ impl Service {
                         &id,
                         routes,
                         maintenance_state,
+                        shutdown,
                     )
                 })
                 .await
@@ -1265,8 +1270,9 @@ impl Service {
         const AFTER_RUNTIMES: Duration = Duration::from_secs(5);
         let progress = self.stop_progress.clone();
         progress.begin();
-        // Shutdown entry: no runtime admits a new driver, recovery job or follower, and
-        // the background passes (liveness, sprints, supervision) end at their next wake.
+        // Close admission for every runtime, even one whose activation has not yet
+        // inserted it in the runtime map. Existing receipts drain below.
+        self.runtime_shutdown.send_replace(true);
         let native: Vec<_> = self.state.lock().await.native.values().cloned().collect();
         for runtime in &native {
             runtime.begin_stop();
