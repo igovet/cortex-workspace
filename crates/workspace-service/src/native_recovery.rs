@@ -4100,6 +4100,92 @@ mod restart_tests {
     }
 
     #[test]
+    fn boot_replaces_the_old_runtime_recovery_card_with_a_coordinator_request() {
+        let (root, store) = empty_store();
+        store
+            .write(|db| {
+                db.execute(
+                    "UPDATE runtime_tasks SET state='WAITING_USER',revision=4,blocker='consultation_no_plan' WHERE task_id='t'",
+                    [],
+                )?;
+                let continuation = lifecycle::event_tx(
+                    db,
+                    "t",
+                    "AUTOMATIC_CONTINUATION",
+                    json!({
+                        "reason":"consultation_no_plan",
+                        "strategy":"repair",
+                        "owner_question":"coordinator-card",
+                        "loop_key":"consultation_no_plan::coordinator"
+                    }),
+                )?;
+                db.execute(
+                    "INSERT INTO pending_questions(id,task_id,dedup_key,text,options_json,status,created_at)
+                     VALUES ('coordinator-card','t','runtime:loop:coordinator-card','How should the task continue?',
+                       '[{\"action\":\"retry_now\",\"label\":\"Retry now\"},{\"action\":\"other_approach\",\"label\":\"Make a different plan\"},{\"action\":\"retry_later\",\"label\":\"Retry later\"}]','open','now')",
+                    [],
+                )?;
+                db.execute(
+                    "INSERT INTO runtime_events(task_id,type,actor,payload_json,created_at)
+                     VALUES ('t','USER_QUESTION_REQUESTED','runtime',?,'now')",
+                    [json!({
+                        "question_id":"coordinator-card",
+                        "question":"How should the task continue?",
+                        "description":"The coordinator did not return a plan.",
+                        "options":["Retry now","Make a different plan","Retry later"],
+                        "option_ids":["retry_now","other_approach","retry_later"],
+                        "asked_by":"runtime",
+                        "resume_state":"RECOVERING",
+                        "revision":4,
+                        "blocker":"consultation_no_plan",
+                        "runtime_loop":{
+                            "key":"consultation_no_plan::coordinator",
+                            "stop":"consultation_no_plan",
+                            "coordinator_recovery":true,
+                            "continuation_event":continuation
+                        }
+                    }).to_string()],
+                )?;
+                for boot in ["coordinator-card-boot", "coordinator-card-boot-again"] {
+                    recover_task_tx(
+                        db,
+                        "t",
+                        domain::task_tx(db, "t")?.0.as_str(),
+                        "owner".into(),
+                        1,
+                        false,
+                        false,
+                        Some(boot),
+                        false,
+                    )?;
+                    assert_eq!(domain::task_tx(db, "t")?.0, TaskState::Recovering);
+                }
+                assert_eq!(db.query_row(
+                    "SELECT count(*) FROM runtime_events WHERE task_id='t' AND type='USER_QUESTION_REQUESTED'",
+                    [], |r| r.get::<_, i64>(0),
+                )?, 1);
+                assert_eq!(db.query_row(
+                    "SELECT count(*) FROM runtime_events WHERE task_id='t' AND type='RUNTIME_QUESTION_SUPERSEDED_FOR_MEDIATION'",
+                    [], |r| r.get::<_, i64>(0),
+                )?, 1);
+                let old_status: String = db.query_row(
+                    "SELECT status FROM pending_questions WHERE id='coordinator-card'",
+                    [], |r| r.get(0),
+                )?;
+                assert_eq!(old_status, "superseded");
+                let pending = lifecycle::automatic::owed(db, "t")?.unwrap();
+                assert!(lifecycle::automatic::consultation_requires_question(&pending.evidence));
+                assert_eq!(pending.evidence["legacy_question"], "coordinator-card");
+                assert_eq!(pending.evidence["technical_stop"]["reason"], "consultation_no_plan");
+                assert_eq!(pending.evidence["technical_stop"]["text"], "The coordinator did not return a plan.");
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn interrupted_question_authoring_recovers_the_driver_without_requesting_owner_input() {
         use cortex_core::lifecycle::question_routing::{self, Request};
         let (root, store) = empty_store();
@@ -4460,7 +4546,7 @@ mod restart_tests {
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
-    fn the_sixth_coordinator_interruption_series_pauses_across_restart_and_resumes_once() {
+    fn the_sixth_coordinator_interruption_question_survives_restart_and_resumes_once() {
         use cortex_core::lifecycle::automatic;
 
         let (root, mut store) = empty_store();
@@ -4505,7 +4591,7 @@ mod restart_tests {
         assert_eq!(count(&store, "USER_QUESTION_REQUESTED"), 0);
         drop(store);
         store = reopen();
-        let owner_epoch = store
+        store
             .write(|db| {
                 // A newly interrupted turn's effect has no final receipt.
                 db.execute(
@@ -4547,7 +4633,7 @@ mod restart_tests {
                     &identity,
                     &credential.channel_id,
                     &json!({"decision":"ask_owner","reason":"Six series of identical interruptions made no progress.",
-                        "question":{"text":sixth,"description":"The retained evidence requires an owner decision.",
+                        "question":{"text":sixth,"description":"The retained evidence requires an owner decision.","recommended":"retry_now",
                             "options":automatic::consultation_question_actions(db, "t", &request)?
                                 .into_iter().map(|action| json!({"action":action,"label":format!("Choose {action}")}))
                                 .collect::<Vec<_>>()}}),
@@ -4558,30 +4644,38 @@ mod restart_tests {
                     [&credential.channel_id],
                 )?;
                 automatic::finish_consultation_tx(db, "t", owed.event, automatic::ConsultationDecision::AskOwner)?;
-                // A process matter: the runtime pauses the task itself with its report;
-                // the consultation's wording is part of that report, never a question.
-                assert_eq!(domain::task_tx(db, "t")?.0, TaskState::Paused);
+                // This is a coordinator decision, not a runtime-owned process matter:
+                // retain the coordinator-authored question and its scoped consultation
+                // request rather than silently pausing the task.
+                assert_eq!(domain::task_tx(db, "t")?.0, TaskState::WaitingUser);
                 assert!(automatic::owed(db, "t")?.is_none());
                 let report: Value = serde_json::from_str(&db.query_row(
-                    "SELECT payload_json FROM runtime_events WHERE task_id='t' AND type='TASK_PAUSED_BY_RUNTIME'",
+                    "SELECT payload_json FROM runtime_events WHERE task_id='t' AND type='USER_QUESTION_REQUESTED'",
                     [],
                     |r| r.get::<_, String>(0),
                 )?)?;
-                assert_eq!(report["reason"], reason);
-                assert_eq!(report["evidence"]["consultation"]["assessment"], sixth);
-                Ok(owner)
+                assert_eq!(report["asked_by"], "coordinator");
+                assert_eq!(report["blocker"], reason);
+                assert_eq!(report["consultation_request"], request);
+                let next_event: i64 = db.query_row(
+                    "SELECT max(id) FROM runtime_events WHERE task_id='t' AND type='AUTOMATIC_CONTINUATION'",
+                    [], |row| row.get(0),
+                )?;
+                assert_eq!(report["runtime_loop"]["continuation_event"], next_event);
+                assert_eq!(report["question"], sixth);
+                Ok(())
             })
             .unwrap();
         drop(store);
         store = reopen();
         store
             .write(|db| {
-                // The startup recovery path keeps the runtime's pause; an unresolved
-                // effect cannot turn it back into a retry.
+                // The startup recovery path keeps the coordinator-authored question;
+                // an unresolved effect cannot turn it back into a retry.
                 recover_task_tx(
                     db,
                     "t",
-                    "PAUSED",
+                    "WAITING_USER",
                     "owner".into(),
                     1,
                     false,
@@ -4589,12 +4683,17 @@ mod restart_tests {
                     Some("boot-after-interruption"),
                     false,
                 )?;
-                assert_eq!(domain::task_tx(db, "t")?, (TaskState::Paused, 4));
+                assert_eq!(domain::task_tx(db, "t")?, (TaskState::WaitingUser, 4));
                 assert!(automatic::owed(db, "t")?.is_none());
-                // The owner's Resume: a fresh repair continuation that settles the
-                // unknown effect for re-verification.
-                let version = domain::pause_version_tx(db, "t")?;
-                domain::owner_pause_tx(db, "t", &owner_epoch, "resume-runtime-pause", true, version)?;
+                let question: String = db.query_row(
+                    "SELECT id FROM pending_questions WHERE task_id='t' AND status='open'",
+                    [], |r| r.get(0),
+                )?;
+                assert!(lifecycle::waits::answer_tx(
+                    db, "t", &question, "Choose retry_now", "text", None,
+                )?);
+                // The answer starts a fresh repair continuation, but the retained
+                // unknown effect remains explicit and must be re-verified.
                 let event = automatic::owed(db, "t")?.unwrap().event;
                 let resumed = automatic::resume_tx(db, "t", event)?.unwrap();
                 assert_eq!(resumed["strategy"], "repair");
@@ -4619,7 +4718,7 @@ mod restart_tests {
             .unwrap();
         assert_eq!(count(&store, "AUTOMATIC_PAUSED"), 5);
         assert_eq!(count(&store, "AUTOMATIC_RESUMED"), 8);
-        assert_eq!(count(&store, "USER_QUESTION_REQUESTED"), 0);
+        assert_eq!(count(&store, "USER_QUESTION_REQUESTED"), 1);
         drop(store);
         std::fs::remove_dir_all(root).unwrap();
     }

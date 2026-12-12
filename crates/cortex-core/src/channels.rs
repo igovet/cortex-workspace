@@ -324,10 +324,9 @@ pub fn record_technical_recovery_tx(
             if decision == "ask_owner" && request.starts_with("checkout:") {
                 return refuse(crate::lifecycle::owner_gate::PROCESS_MATTER);
             }
-            if decision == "retry"
-                && request.starts_with("stop:")
-                && crate::lifecycle::automatic::owner_decision_required(db, task, &request)?
-            {
+            let question_required = request.starts_with("stop:")
+                && crate::lifecycle::automatic::owner_decision_required(db, task, &request)?;
+            if decision == "retry" && question_required {
                 return refuse("technical_recovery_owner_decision_required");
             }
             let question = if decision == "ask_owner" {
@@ -335,6 +334,9 @@ pub fn record_technical_recovery_tx(
                     serde_json::from_value(arguments["question"].clone())
                         .map_err(|_| CoreError::Refused("technical_recovery_question_required"))?;
                 question.validate(&technical_question_actions(db, task, &request)?)?;
+                if question_required && question.recommended.is_none() {
+                    return refuse("technical_recovery_question_recommended");
+                }
                 if request.starts_with("owner-routing:")
                     && crate::lifecycle::question_routing::required_literals(db, task, &request)?
                         .iter()

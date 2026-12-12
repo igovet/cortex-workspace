@@ -101,11 +101,9 @@ pub fn attempt_allowed(source: AssignmentState, target: AssignmentState) -> bool
     }
 }
 pub fn event_tx(db: &Connection, task: &str, kind: &str, mut payload: Value) -> CoreResult<i64> {
-    // Runtime-authored cards are limited to the defined recovery paths.
+    // Owner questions require an author. Older stored questions are read separately.
     if kind == "USER_QUESTION_REQUESTED"
         && matches!(payload["asked_by"].as_str(), Some("runtime" | "system"))
-        && !payload["runtime_infra"].is_object()
-        && !automatic::is_coordinator_question(&payload)
     {
         return refuse("owner_question_requires_model_author");
     }

@@ -306,8 +306,13 @@ fn ask(s: &Store, node_id: &str, class: &str) -> String {
              VALUES (?,'t',?,'Legacy question','[]','open','now')",
             (&id, format!("{INFRASTRUCTURE_QUESTION_PREFIX}{class}:{node_id}:{id}")),
         )?;
-        event_tx(db, "t", "USER_QUESTION_REQUESTED", json!({"question_id":id,"question":"Legacy question",
-            "revision":revision,"asked_by":"runtime","runtime_infra":{"node":node_id,"class":class}}))?;
+        let legacy = json!({"question_id":id,"question":"Legacy question",
+            "revision":revision,"asked_by":"runtime","runtime_infra":{"node":node_id,"class":class}});
+        db.execute(
+            "INSERT INTO runtime_events(task_id,type,actor,payload_json,created_at)
+             VALUES ('t','USER_QUESTION_REQUESTED','runtime',?,?)",
+            (legacy.to_string(), cortex_core::now()),
+        )?;
         Ok(())
     })
     .unwrap();

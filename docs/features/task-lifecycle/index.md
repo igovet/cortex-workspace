@@ -825,8 +825,11 @@ rung of the **strategy ladder**, enter RECOVERING
 (`automatic_continuation_pending`), and resume with a fresh plan
 (`AUTOMATIC_RESUMED`) once the host has settled the processes. Infrastructure
 interruptions use the same rung and the waits described below. When coordinator
-recovery is exhausted, Workspace enters WAITING_USER with a question naming the
-blocker and offering immediate retry, a different plan or retry after 30 minutes.
+recovery is exhausted, the runtime requires a scoped coordinator turn to submit
+an owner question. The coordinator names the blocker, explains the available
+actions and recommends one. Workspace enters WAITING_USER only after the
+submission. An empty or invalid turn leaves recovery pending for another turn,
+with a visible notice after the first failed attempt.
 Other exhausted loops can use [the runtime’s own pause](../failures-and-cancellation/index.md#the-runtimes-own-pause)
 with a recorded report. A driver that ends starts a follower for any owed continuation with
 backoff (0.2 s doubling to 30 s), without the Workspace scheduler tick; the scheduler's safety tick also follows owed
@@ -1359,8 +1362,8 @@ question or an owner action leaves the task waiting.
 ### Dead ends never loop
 
 The runtime never repeats an identical turn forever and never waits without someone who
-acts next. An exhausted coordinator recovery opens a question with the recorded
-blocker and a choice of next actions. The dependency and watchdog paths below
+acts next. An exhausted coordinator recovery requires the coordinator to submit
+a question with the recorded blocker, a choice of next actions and a recommendation. The dependency and watchdog paths below
 can use [the runtime’s own pause](../failures-and-cancellation/index.md#the-runtimes-own-pause).
 
 - **Empty dependency decisions.** Each dependency decision turn has a 10-minute budget of

@@ -292,8 +292,7 @@ Replacement requires evidence that superseded work has settled. The Rust recover
   `plan_superseded`, `node_not_in_plan` or `condition_cleared` (its node completed, or
   the task made progress after a task-wide stall question). The check runs on
   `PLAN_ACCEPTED`, on every `TASK_PROGRESS`, in the stall sweep and once per store at
-  service start. The guard `owner_question_requires_model_author` exempts exactly the
-  payloads that carry `runtime_infra`. A model that lost the same node lineage twice
+  service start. New questions require a coordinator or worker author. A model that lost the same node lineage twice
   is routed away from on the next dispatch (another model when one is usable,
   preferably another engine) without raising the tier. A quality retry
   (`result_refused`, `degenerate_turn`, `indeterminate`) escalates the node, and
@@ -624,7 +623,7 @@ state. The runtime's own bounds, in the order a stuck task meets them:
 | State or wait | What bounds it | Exit |
 | --- | --- | --- |
 | One coordinator or worker turn that acts without effect | `tool_loop`, `tool_calls` and `silence` above, and the text rules; every trip is a degenerate turn | the turn is cancelled and retried once in a fresh session, then on another model, then a continuation on an escalated rung |
-| PLANNING, RECONCILING, RECOVERING (coordinator turns) | 3 `NATIVE_COORDINATOR_CONTINUED` turns since the last `PLAN_ACCEPTED`, `VERIFICATION_*`, `REPLAN_REQUEST_ACCEPTED`, owner answer, owner steering, `AUTOMATIC_RESUMED` or `OWNER_TASK_RESUMED`; 128 runtime steps in all (`native_progress_limit`) | `coordinator_no_progress_limit`: the first sighting repairs, the second moves the coordinator to another model (`reassign`), exhausted coordinator recovery opens a question with the blocker and the next actions |
+| PLANNING, RECONCILING, RECOVERING (coordinator turns) | 3 `NATIVE_COORDINATOR_CONTINUED` turns since the last `PLAN_ACCEPTED`, `VERIFICATION_*`, `REPLAN_REQUEST_ACCEPTED`, owner answer, owner steering, `AUTOMATIC_RESUMED` or `OWNER_TASK_RESUMED`; 128 runtime steps in all (`native_progress_limit`) | `coordinator_no_progress_limit`: the first sighting repairs, the second moves the coordinator to another model (`reassign`), exhausted coordinator recovery requires an authenticated coordinator question with the blocker and next actions |
 | EXECUTING (waiting for workers) | each worker turn is bounded as above; a lost process ends the turn at once (transport close), a live but silent one after 20 minutes of silence; a slot or scope wait has the scheduler's 30-minute `scheduler_capacity_timeout` (not while the holder is observed alive) | the node is replaced on the lost-worker path (`ASSIGNMENT_RETRIED`), then the strategy ladder |
 | REVIEWING | reviewers are workers: the same bounds; a fix and review round ends on unchanged files or repeated findings (`review_no_progress`) | continuation on the next rung; the loop guard pauses the task with its report when every rung and the consultation were used |
 | VERIFYING | the runtime's own commands run until they exit (no time limit by design); an environment failure is rerun then waited; a timeout, memory-pressure or failing-test outcome is rerun once, alone on the host (a passing rerun of a test is a recorded flake); a command that fails identically on the task's base revision is a broken verifier and goes to the coordinator; a product failure in an owned file is a targeted repair, at most two per command | the owner's Stop ends a command; a check that fails the same way repeatedly reaches the loop guard |
@@ -644,10 +643,12 @@ stand in for it.
 
 ### The runtime's own pause
 
-When the runtime exhausts coordinator recovery, it enters WAITING_USER with the
-recorded reason and a choice to retry now, make a different plan or retry in
-30 minutes. The question and answer survive restart. The following situations
-can pause the task with a recorded report
+When coordinator recovery is exhausted, only a coordinator submission opens a
+question and moves the task to WAITING_USER. The coordinator explains the blocker,
+describes each offered action and recommends one. The runtime retries an empty
+or invalid recovery turn with backoff and reports that it is still waiting for
+the coordinator. The published question and its answer survive restart. The
+following situations can pause the task with a recorded report
 (`cortex_core::lifecycle::runtime_pause`). Before that it always tries its next
 strategy through the existing transitions, with bounded totals:
 

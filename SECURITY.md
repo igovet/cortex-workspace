@@ -1100,12 +1100,12 @@ recover capacity. Cancellation travels through an independent writer, process
 exit observation does not depend on free event slots, and transport closure has
 a reserved terminal slot. This does not make events durable across process loss.
 After the sixth series of identical interruptions to a running coordinator
-without progress, the runtime runs its bounded technical recovery consultation
-and opens a durable recovery question if auto-recovery is exhausted. It shows
-the recorded cause and offers immediate retry, a different plan or retry after
-30 minutes. The owner’s answer authorizes continuation. The runtime still
-reconciles uncertain effects and enforces verification and process-settlement
-checks.
+without progress, the runtime requires a question from the coordinator through
+the authenticated recovery channel for the current task and admission. Only a
+recorded submission can open the card. A turn that ends without a valid question
+leaves the request pending and schedules another coordinator turn. The owner’s
+answer authorizes continuation. The runtime reconciles uncertain effects and
+enforces verification and process-settlement checks.
 Installed desktop qualification remains a separate exact-archive gate.
 
 Native worker guidance binds one live assignment/attempt, persists before queuing,

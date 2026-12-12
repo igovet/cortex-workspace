@@ -275,7 +275,7 @@ fn russian_task_gets_a_russian_report_and_old_russian_labels_still_answer() {
 
 #[test]
 fn a_coordinator_turn_without_a_plan_after_consultation_asks_how_to_continue() {
-    use lifecycle::automatic::{consultation_dead_end_tx, mediate_legacy_stop_tx, owed, resume_tx};
+    use lifecycle::automatic::{self, consultation_dead_end_tx, mediate_legacy_stop_tx, owed, resume_tx, ConsultationAdmission, ConsultationDecision};
     let (_project, store, _owner) = setup();
     store
         .write(|db| {
@@ -286,6 +286,27 @@ fn a_coordinator_turn_without_a_plan_after_consultation_asks_how_to_continue() {
             event_tx(db, "t", "NATIVE_COORDINATOR_CONTINUED", json!({"state":"PLANNING"}))?;
 
             assert!(consultation_dead_end_tx(db, "t")?);
+            assert_eq!(open_questions(db)?, 0);
+            let request = owed(db, "t")?.unwrap();
+            assert!(automatic::consultation_requires_question(&request.evidence));
+            for attempt in 0..=automatic::CONSULTATION_ATTEMPT_LIMIT {
+                let ConsultationAdmission::Run(admission) = automatic::admit_consultation_tx(db, "t", request.event)? else {
+                    panic!("expected an authenticated recovery admission");
+                };
+                assert!(automatic::owner_decision_required(db, "t", &format!("stop:{}:{admission}", request.event))?);
+                let outcome = if attempt == 0 {
+                    ConsultationDecision::AskOwner  // Reported without an authenticated tool receipt.
+                } else {
+                    ConsultationDecision::Unavailable("consultation_no_decision")
+                };
+                automatic::finish_consultation_tx(db, "t", request.event, outcome)?;
+                assert!(matches!(automatic::admit_consultation_tx(db, "t", request.event)?, ConsultationAdmission::Waiting));
+                assert_eq!(domain::task_tx(db, "t")?.0, cortex_core::TaskState::Recovering);
+                assert_eq!(open_questions(db)?, 0);
+                db.execute("UPDATE runtime_events SET payload_json=json_set(payload_json,'$.not_before',0)
+                    WHERE task_id='t' AND type='AUTOMATIC_TECHNICAL_CONSULTATION_SETTLED'", [])?;
+            }
+            assert_eq!(support::coordinator_asks_for_recovery(db, "t")?, cortex_core::TaskState::WaitingUser);
             assert_eq!(open_questions(db)?, 1);
             assert_eq!(domain::task_tx(db, "t")?.0, cortex_core::TaskState::WaitingUser);
             assert!(reports(db)?.is_empty());
@@ -294,16 +315,18 @@ fn a_coordinator_turn_without_a_plan_after_consultation_asks_how_to_continue() {
                 [], |row| row.get(0),
             )?;
             let card: Value = serde_json::from_str(&raw)?;
-            assert!(card["description"].as_str().unwrap().contains("without an accepted plan"));
-            assert_eq!(card["asked_by"], "runtime");
+            assert!(card["question"].as_str().unwrap().contains("without an accepted plan"));
+            assert_eq!(card["description"], "The retained technical evidence requires an owner decision.");
+            assert_eq!(card["asked_by"], "coordinator");
+            assert!(card["consultation_request"].as_str().unwrap().starts_with("stop:"));
             assert_eq!(card["option_ids"], json!(["retry_now","other_approach","retry_later"]));
-            assert_eq!(card["recommended"], 2);
+            assert_eq!(card["recommended"], 1);
             let id = card["question_id"].as_str().unwrap();
             assert!(!consultation_dead_end_tx(db, "t")?);
             assert!(!mediate_legacy_stop_tx(db, "t")?);
             assert_eq!(open_questions(db)?, 1);
 
-            assert!(lifecycle::waits::answer_tx(db, "t", id, "Make a different plan", "text", None)?);
+            assert!(lifecycle::waits::answer_tx(db, "t", id, "other_approach", "text", None)?);
             assert_eq!(open_questions(db)?, 0);
             let next = owed(db, "t")?.unwrap();
             assert_eq!(next.evidence["owner_choice"], "other_approach");

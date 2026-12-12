@@ -3,7 +3,7 @@
 //! for infrastructure interruptions, or waits as recorded. The sixth series
 //! of identical coordinator turn interruptions without progress goes to the
 //! technical recovery consultation instead of another cooldown. Exhausted
-//! coordinator recovery opens a question. Other exhausted loops can pause with a report.
+//! coordinator recovery requires a question from the coordinator. Other exhausted loops can pause with a report.
 //! AUTOMATIC_POLICY_BOUND marks a task
 //! an Automatic sprint started (its finish and file-tool rules); the continuation
 //! itself applies to every task. Events are additive in format 12.
@@ -17,7 +17,8 @@ const PENDING: &str = "automatic_continuation_pending";
 const PAUSED: &str = "automatic_continuation_paused";
 pub const TECHNICAL_CONSULTATION: &str = "technical_consultation";
 mod technical;
-pub(super) use technical::{is_coordinator_question, technical_question_tx};
+pub(super) use technical::technical_question_tx;
+pub use technical::requires_question as consultation_requires_question;
 pub use technical::{
     admit_consultation_tx, consultation_admitted, consultation_question_actions,
     finish_consultation_tx, mediate_legacy_stop_tx, owner_decision_required, ConsultationAdmission,
@@ -48,7 +49,7 @@ pub const STRATEGIES: [&str; 4] = ["repair", "escalate_route", "consult", "reass
 /// `reassign`, which moves the coordinator to another model) before the owner is asked.
 pub const COORDINATOR_NO_PROGRESS_RUNGS: usize = 2;
 /// Model-facing note for every coordinator session.
-pub const COORDINATOR_NOTE: &str = "Runtime no-stop policy: the runtime owns recovery, cooldowns and any owner question about a repeated runtime failure. Do not ask the owner how to handle runtime failures, repairs, retries, limits or approvals. When work requires the owner’s decision, ask a structured question naming the blocker and the available actions. Keep working on everything the answer does not block. When the runtime reports effects with an unknown outcome, re-verify them from the files, Git state and receipts before redoing them. Keep using the normal permission and access routes. Never waive required review or verification.";
+pub const COORDINATOR_NOTE: &str = "Runtime no-stop policy: the runtime owns recovery and cooldowns. During ordinary work, do not stop to ask about recovery mechanics. In a recovery turn that requires an owner decision, you must submit the question yourself using the offered tool. When work requires the owner’s decision, ask a structured question naming the blocker and the available actions. Keep working on everything the answer does not block. When the runtime reports effects with an unknown outcome, re-verify them from the files, Git state and receipts before redoing them. Keep using the normal permission and access routes. Never waive required review or verification.";
 
 /// The rung of the strategy ladder for continuation `count` (1-based) of a stop
 /// without a fingerprint: the plain cycle over [`STRATEGIES`].
@@ -2002,8 +2003,8 @@ pub enum InitialPlanning {
 
 /// The dead end after the automatic senior consultation: the task resumed into PLANNING
 /// on the `consult` rung, and a coordinator turn since then ended with no plan, no
-/// consultation request, no owner input and no question. Open a recovery question
-/// with the recorded reason and the actions the runtime can take next.
+/// consultation request, no owner input and no question. Require the coordinator
+/// to produce a question in a scoped recovery turn.
 pub fn consultation_dead_end_tx(db: &Transaction<'_>, task: &str) -> CoreResult<bool> {
     if domain::task_tx(db, task)?.0 != TaskState::Planning {
         return Ok(false);
@@ -2038,7 +2039,14 @@ pub fn consultation_dead_end_tx(db: &Transaction<'_>, task: &str) -> CoreResult<
     let key = super::loop_guard::key(reason, "", "coordinator");
     let history = super::loop_guard::history(db, task, &key, false)?;
     event_tx(db, task, "CONSULTATION_NO_PLAN", evidence.clone())?;
-    technical::coordinator_question_tx(db, task, revision, reason, &history, evidence, None, None)?;
+    let ru = domain::task_language_tx(db, task)? == "ru";
+    let summary = if ru {
+        "Координатор завершил шаг восстановления с консультацией без принятого плана."
+    } else {
+        "The coordinator ended the consultation recovery step without an accepted plan."
+    };
+    let attempt = question_attempt(db, task, &key)?;
+    technical_question_tx(db, task, revision, reason, &history, &[], evidence, summary, attempt, ru)?;
     Ok(true)
 }
 
@@ -2159,8 +2167,7 @@ pub fn initial_planning_tx(db: &Transaction<'_>, task: &str) -> CoreResult<Initi
 }
 
 /// Break a coordinator replan loop through the same runtime-owned path the automatic
-/// loop guards use: the bounded consultation, then the runtime's own pause with its
-/// report; an ordinary coordinator question must not masquerade as a stop.
+/// loop guards use. The coordinator must submit a question on its scoped channel.
 pub(crate) fn replan_limit_question_tx(
     db: &Transaction<'_>,
     task: &str,

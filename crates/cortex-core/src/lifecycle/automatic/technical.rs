@@ -8,11 +8,10 @@ use rusqlite::{Connection, OptionalExtension};
 const STARTED: &str = "AUTOMATIC_TECHNICAL_CONSULTATION_STARTED";
 const SETTLED: &str = "AUTOMATIC_TECHNICAL_CONSULTATION_SETTLED";
 /// Retries the technical consultation may grant one loop (since its window started)
-/// before the next exhaustion of the same loop pauses the task without another
-/// consultation.
+/// before the next exhaustion of the same loop can pause non-coordinator work.
 pub const CONSULTATION_RETRY_LIMIT: i64 = 2;
 /// Consultation attempts of one stop that ended without a decision (`unavailable`)
-/// after which the runtime stops retrying it and pauses the task itself.
+/// after which the runtime can pause non-coordinator work. A required question remains owed.
 pub const CONSULTATION_ATTEMPT_LIMIT: i64 = 4;
 
 pub(super) fn coordinator_cannot_continue(reason: &str, details: &Value) -> bool {
@@ -28,73 +27,29 @@ pub(super) fn coordinator_cannot_continue(reason: &str, details: &Value) -> bool
         || super::interruption_question(details)
 }
 
-pub(in crate::lifecycle) fn is_coordinator_question(payload: &Value) -> bool {
-    let recovery = &payload["runtime_loop"];
-    payload["asked_by"] == "runtime"
-        && recovery["coordinator_recovery"] == true
-        && recovery["continuation_event"].as_i64().is_some()
-        && payload["resume_state"] == TaskState::Recovering.as_str()
-        && payload["option_ids"] == json!(super::INTERRUPTION_OPTIONS)
-}
-
 #[allow(clippy::too_many_arguments)]
-pub(super) fn coordinator_question_tx(
+fn coordinator_question_tx(
     db: &Transaction<'_>,
     task: &str,
     revision: i64,
     reason: &str,
     history: &History,
     mut evidence: Value,
-    explanation: Option<&str>,
-    authored: Option<crate::channels::TechnicalRecoveryQuestion>,
-) -> CoreResult<TaskState> {
-    if domain::task_tx(db, task)?.0 == TaskState::WaitingUser {
-        return Ok(TaskState::WaitingUser);
-    }
-    let ru = domain::task_language_tx(db, task)? == "ru";
-    let blocker = match reason {
-        "consultation_no_plan" if ru => "После шага консультации координатор завершил попытку без принятого плана.".to_owned(),
-        "consultation_no_plan" => "After the consultation step, the coordinator ended the attempt without an accepted plan.".to_owned(),
-        _ => domain::owner_readable_blocker(reason, ru),
-    };
-    let question = if ru { "Как продолжить задачу?" } else { "How should the task continue?" };
-    let mut description = if ru {
-        format!("Автоматическое восстановление не помогло. Причина — {blocker}")
-    } else {
-        format!("Automatic recovery could not continue. Reason — {blocker}")
-    };
-    for detail in explanation.into_iter().chain(authored.as_ref().map(|question| {
-        question.description.as_deref().unwrap_or(&question.text)
-    })) {
-        description.push_str("\n\n");
-        description.push_str(detail);
-    }
-    let details = if ru {
-        ["Сразу начать новую попытку с сохранённого состояния.",
-         "Подготовить другой план с учётом уже выполненной работы и вашего комментария.",
-         "Начать новую попытку через 30 минут."]
-    } else {
-        ["Start a new attempt now from the retained state.",
-         "Prepare a different plan using the retained work and any direction you add.",
-         "Start a new attempt in 30 minutes."]
-    };
-    let actions = super::INTERRUPTION_OPTIONS;
-    let options = authored.map_or_else(
-        || ["Retry now", "Make a different plan", "Retry in 30 minutes"]
-            .into_iter().zip(details).enumerate()
-            .map(|(index, (label, detail))| json!({"label":label,"detail":detail,"recommended":index==1}))
-            .collect::<Vec<_>>(),
-        |question| question.stored_options(),
-    );
+    authored: crate::channels::TechnicalRecoveryQuestion,
+    request: &str,
+    assessment: &str,
+) -> CoreResult<()> {
+    let options = authored.stored_options();
+    let actions = authored.action_ids();
     let labels: Vec<_> = options.iter().filter_map(super::waits::option_label).collect();
+    let description = authored.description.as_deref().unwrap_or(assessment);
     let id = format!("pq_{}", uuid::Uuid::new_v4().simple());
     db.execute(
         "INSERT INTO pending_questions(id,task_id,dedup_key,text,options_json,status,created_at)
          VALUES (?,?,?,?,?,'open',?)",
-        (&id, task, format!("runtime:loop:{id}"), question, json!(options).to_string(), crate::now()),
+        (&id, task, format!("runtime:loop:{id}"), &authored.text, json!(options).to_string(), crate::now()),
     )?;
     if let Some(fields) = evidence.as_object_mut() {
-        fields.remove("technical_stop");
         fields.remove("technical_consultation");
     }
     evidence["reason"] = json!(reason);
@@ -104,20 +59,25 @@ pub(super) fn coordinator_question_tx(
     evidence["owner_question"] = json!(id);
     evidence["authored_option_labels"] = json!(labels);
     evidence["authored_option_ids"] = json!(actions);
+    let legacy_question = evidence["legacy_question"].clone();
     let continuation = event_tx(db, task, "AUTOMATIC_CONTINUATION", evidence)?;
     loop_guard::broken_tx(db, task, history, "stop", "ask_owner", json!([]),
         json!({"stop":reason,"question_id":id,"continuation_event":continuation}))?;
-    super::waits::record_question_scope_tx(db, task, &id, None, Some(&description))?;
-    event_tx(db, task, "USER_QUESTION_REQUESTED", json!({
-        "question_id":id,"question":question,"description":description,
+    super::waits::record_question_scope_tx(db, task, &id, None, Some(description))?;
+    let mut opening = json!({
+        "question_id":id,"question":authored.text,"description":description,
         "options":labels,"option_ids":actions,
         "recommended":options.iter().position(|option| option["recommended"]==true).map(|i| i+1),
         "resume_state":TaskState::Recovering.as_str(),"revision":revision,"blocker":reason,
-        "asked_by":"runtime","runtime_loop":{"key":history.key,"stop":reason,
-            "coordinator_recovery":true,"continuation_event":continuation},
-    }))?;
+        "asked_by":"coordinator","consultation_request":request,
+        "runtime_loop":{"key":history.key,"stop":reason,"continuation_event":continuation},
+    });
+    if legacy_question.is_string() {
+        opening["supersedes"] = json!([legacy_question]);
+    }
+    event_tx(db, task, "USER_QUESTION_REQUESTED", opening)?;
     domain::state_tx(db, task, TaskState::WaitingUser, Some(reason))?;
-    Ok(TaskState::WaitingUser)
+    Ok(())
 }
 
 /// Every strategy for this loop is used up: the runtime pauses the task itself with a
@@ -171,10 +131,6 @@ fn exhausted_tx(
         .collect();
     if !detail.is_empty() {
         blocked.push_str(&format!(" ({})", detail.join("; ")));
-    }
-    if coordinator_cannot_continue(reason, &details) {
-        details["consultation"] = consultation;
-        return coordinator_question_tx(db, task, revision, reason, history, details, Some(stop_text), None);
     }
     let resume_state = details["resume_state"].clone();
     for key in ["owner_question", "technical_stop", "technical_consultation"] {
@@ -257,7 +213,8 @@ pub(in super::super) fn technical_question_tx(
     // The no-progress guard leaves the consultation nothing to retry, and a loop whose
     // consultation already granted its retries has no strategy left: the runtime pauses
     // the task itself instead of another consultation or an owner question.
-    if details["no_progress"].is_object() || retries >= CONSULTATION_RETRY_LIMIT {
+    let requires_question = coordinator_cannot_continue(reason, &details);
+    if !requires_question && (details["no_progress"].is_object() || retries >= CONSULTATION_RETRY_LIMIT) {
         return exhausted_tx(
             db,
             task,
@@ -276,11 +233,12 @@ pub(in super::super) fn technical_question_tx(
         details["verification_environment"]["reason"].as_str(),
         Some("program_not_found" | "not_executable" | "launch_unavailable")
     );
+    details["reason"] = json!(reason);
     details["strategy"] = json!(TECHNICAL_CONSULTATION);
     details["instruction"] = json!("Waiting for a technical recovery consultation");
     details["technical_stop"] = json!({"revision":revision,"reason":reason,"key":history.key,
         "items":items,"text":text,"attempt":attempt,"ru":ru,"original_state":state,"since":history.since,"loop_count":history.count,
-        "recheck_verifier":verifier_retry && !earlier_retry, "previous_recovery":earlier_retry});
+        "recheck_verifier":verifier_retry && !earlier_retry, "previous_recovery":earlier_retry, "requires_question":requires_question});
     event_tx(db, task, "AUTOMATIC_CONTINUATION", details)?;
     domain::state_tx(db, task, TaskState::Recovering, Some(PENDING))?;
     Ok(TaskState::Recovering)
@@ -327,11 +285,16 @@ pub fn admit_consultation_tx(
     Ok(ConsultationAdmission::Run(admission))
 }
 
-/// A stop whose only outcome is the owner's decision (the no-progress guard): the
-/// consultation may word the question but never retry the repeating work itself.
+/// A stop whose scoped coordinator turn must record a question instead of retrying the work.
 pub fn owner_decision_required(db: &Connection, task: &str, request: &str) -> CoreResult<bool> {
     Ok(consultation_admitted(db, task, request)?
-        && owed(db, task)?.is_some_and(|o| o.evidence["no_progress"].is_object()))
+        && owed(db, task)?.is_some_and(|o| requires_question(&o.evidence) || o.evidence["no_progress"].is_object()))
+}
+
+pub fn requires_question(evidence: &Value) -> bool {
+    let stop = &evidence["technical_stop"];
+    stop["requires_question"] == true
+        || stop["reason"].as_str().is_some_and(|reason| coordinator_cannot_continue(reason, evidence))
 }
 
 pub fn consultation_admitted(db: &Connection, task: &str, request: &str) -> CoreResult<bool> {
@@ -364,7 +327,6 @@ pub fn mediate_legacy_stop_tx(db: &Transaction<'_>, task: &str) -> CoreResult<bo
          WHERE q.task_id=?1 AND q.status='open' AND q.assignment_ref IS NULL
            AND json_extract(e.payload_json,'$.revision')=?2
            AND json_extract(e.payload_json,'$.consultation_request') IS NULL
-           AND coalesce(json_extract(e.payload_json,'$.runtime_loop.coordinator_recovery'),0)=0
            AND coalesce(json_extract(e.payload_json,'$.asked_by'),'runtime')='runtime'
            AND ((q.dedup_key='runtime:stop:'||q.id AND json_extract(e.payload_json,'$.runtime_stop')=1)
              OR (q.dedup_key LIKE 'runtime:loop:%' AND json_type(e.payload_json,'$.runtime_loop')='object'))
@@ -419,6 +381,7 @@ pub fn mediate_legacy_stop_tx(db: &Transaction<'_>, task: &str) -> CoreResult<bo
         "RUNTIME_QUESTION_SUPERSEDED_FOR_MEDIATION",
         json!({"question_id":question,"revision":revision}),
     )?;
+    let summary = opening["description"].as_str().unwrap_or(&former_text);
     technical_question_tx(
         db,
         task,
@@ -427,7 +390,7 @@ pub fn mediate_legacy_stop_tx(db: &Transaction<'_>, task: &str) -> CoreResult<bo
         &history,
         &[],
         details,
-        &former_text,
+        summary,
         attempt,
         ru,
     )?;
@@ -466,6 +429,7 @@ pub fn finish_consultation_tx(
     let Some(admission) = consultation["active"].as_i64() else {
         return Ok(());
     };
+    let requires_question = requires_question(&owed.evidence);
     let mut details = owed.evidence;
     let stop = details
         .as_object_mut()
@@ -506,7 +470,7 @@ pub fn finish_consultation_tx(
         {
             ConsultationDecision::Unavailable("consultation_decision_unconfirmed")
         }
-        ConsultationDecision::Retry if details["no_progress"].is_object() => {
+        ConsultationDecision::Retry if requires_question || details["no_progress"].is_object() => {
             ConsultationDecision::Unavailable("consultation_owner_decision_required")
         }
         ConsultationDecision::Retry if recorded_decision != Some("retry") => {
@@ -528,31 +492,44 @@ pub fn finish_consultation_tx(
         ConsultationDecision::AskOwner => ("ask_owner", None, None),
         ConsultationDecision::Retry => ("retry", None, None),
         ConsultationDecision::Unavailable(reason) => {
-            let delay = (60_i64 << (attempts - 1).clamp(0, 5)).min(1_800);
+            let delay = if requires_question && attempts == 1 {
+                5
+            } else {
+                (60_i64 << (attempts - 1).clamp(0, 5)).min(1_800)
+            };
             ("unavailable", Some(reason), Some(super::unix_now() + delay))
         }
     };
-    event_tx(
+    let settlement = event_tx(
         db,
         task,
         SETTLED,
         json!({"continuation_event":event,"admission":admission,
         "decision":decision,"loop_key":key,"reason":reason,"not_before":retry,"guidance_digest":guidance}),
     )?;
+    if requires_question && attempts == 1 && retry.is_some() {
+        let message = if stop["ru"] == true {
+            "Координатор не вернул вопрос по задаче. Cortex повторно запросит у него вопрос с причиной и вариантами действий."
+        } else {
+            "The coordinator did not return a question for this task. Cortex will ask the coordinator again for the blocker and the available options."
+        };
+        crate::workspace::record_conversation_update_tx(
+            db, task, &json!({"sessionUpdate":crate::lifecycle::runtime_pause::NOTICE,
+                "noticeEventId":settlement.to_string(),"text":message}), &crate::now(),
+        )?;
+    }
     match outcome {
         ConsultationDecision::AskOwner => {
-            // The consultation found nothing more to try. Its wording becomes part of
-            // the runtime's pause report; the owner is not asked a process question.
             let items = serde_json::from_value::<Vec<String>>(stop["items"].clone())?;
             let mut history = loop_guard::history(db, task, key, false)?;
             history.count = number("loop_count")?;
             let authored =
                 authored.ok_or(CoreError::Refused("technical_recovery_invalid_question"))?;
             details["consultation_event"] = json!(event);
-            if coordinator_cannot_continue(field("reason")?, &details) {
-                coordinator_question_tx(db, task, revision, field("reason")?, &history,
-                    details, Some(field("text")?), Some(authored))?;
-                return Ok(());
+            if requires_question {
+                let (_, assessment) = recorded.ok_or(CoreError::Refused("technical_recovery_not_current"))?;
+                return coordinator_question_tx(db, task, revision, field("reason")?, &history,
+                    details, authored, &request, &assessment);
             }
             exhausted_tx(
                 db,
@@ -579,7 +556,7 @@ pub fn finish_consultation_tx(
             details["consultation_event"] = json!(event);
             event_tx(db, task, "AUTOMATIC_CONTINUATION", details)?;
         }
-        ConsultationDecision::Unavailable(reason) if attempts >= CONSULTATION_ATTEMPT_LIMIT => {
+        ConsultationDecision::Unavailable(reason) if !requires_question && attempts >= CONSULTATION_ATTEMPT_LIMIT => {
             // The consultation could not decide after its bounded attempts: the
             // runtime stops retrying it and pauses the task with its report.
             let items = serde_json::from_value::<Vec<String>>(stop["items"].clone())?;

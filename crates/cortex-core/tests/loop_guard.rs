@@ -605,7 +605,7 @@ fn the_owner_sees_the_coordinator_interruption_reason_in_the_question() {
         .unwrap();
         let report = latest(&s, &task, "USER_QUESTION_REQUESTED");
         assert_eq!(report["blocker"], reason);
-        let message = report["description"].as_str().unwrap();
+        let message = report["question"].as_str().unwrap();
         if language == "ru" {
             assert!(message.contains("ход координатора был прерван"), "{message}");
         } else {

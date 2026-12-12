@@ -4938,7 +4938,12 @@ impl Runtime {
             ConsultationAdmission::Run(admission) => (admission, false),
         };
         let request = format!("stop:{event}:{admission}");
-        let action = "retry";
+        let required = automatic::consultation_requires_question(&owed.evidence);
+        let (action, guidance) = if required {
+            ("ask_owner", "Your only valid outcome is an owner question you record through runtime_recovery_decide. A chat message or an empty turn does not settle this request. State the specific blocker from the retained evidence, describe what each answer does, and recommend the next action. Use the no_progress record when it is present.")
+        } else {
+            ("retry", "Choose retry if a fresh observation would make the original action safe or you can give planning a different grounded approach. If there was a previous recovery, name what will change this time. Ask the owner only when the constraints require their input or leave no safe automatic route.")
+        };
         let action_request = request.clone();
         let action_task = task.to_owned();
         let actions = self
@@ -4953,8 +4958,9 @@ impl Runtime {
             "retained_events":owed.evidence["events"],"retained_reports":owed.evidence["reports"],
             "owner_question_actions":actions,"stop_summary":stop["text"],
             "verification":owed.evidence["verification_environment"]["reason"],"previous_recovery":stop["previous_recovery"],
-            "owner_decision_required":owed.evidence["no_progress"].is_object(),"no_progress":owed.evidence["no_progress"]});
-        let prompt = format!("Resolve this exact technical stop in the current task. Read the retained evidence and previous decisions in your task context. Choose retry if a specific fresh observation would make the original action safe or you can give the next planning turn a different grounded approach to assign. If there was a previous recovery, name what will change this time. Request the owner only when the recorded constraints require the owner's input or leave no safe automatic route; when owner_decision_required is true, retry is not available and you must ask the owner, stating the repeating commands and the unchanged project from the no_progress record. If asking the owner, write the question in the task language and its option labels in English. Explain the specific decision and consequences in your own words. Use the exact listed action IDs in order, and include only an authorized recommendation. Preserve plan obligations, settled effects and completed evidence. Never retry a command whose earlier effect is unsettled.\n\n{context}");
+            "owner_decision_required":required || owed.evidence["no_progress"].is_object(),"no_progress":owed.evidence["no_progress"],
+            "prior_consultation_failure":owed.evidence["technical_consultation"]["last_reason"]});
+        let prompt = format!("Resolve this exact technical stop in the current task. Read the retained evidence and previous decisions in your task context. {guidance} Write any question in the task language and its option labels in English. Use the exact action IDs offered. Preserve plan obligations, settled effects and completed evidence. Never retry a command whose earlier effect is unsettled.\n\n{context}");
         let recorded = if interrupted {
             let (t, request) = (task.to_owned(), request.clone());
             self.host
