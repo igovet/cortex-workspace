@@ -1,13 +1,19 @@
 # Settings assistant (Auto configuration)
 
 Source: `crates/workspace-service/src/machine/settings_assistant.rs` (state, tools, actions, undo),
+`settings_assistant_preset.rs` (the preset compiler and MCP usage narrowing),
+`settings_assistant_preview.rs` (preview, binding and confirmation),
+`crates/workspace-service/src/machine/routing_cleanup.rs` (stale-model cleanup),
 `crates/workspace-service/src/short_text_engine/assistant.rs` (the engine run and its verified tool channel),
-`crates/workspace-service/src/native_routes.rs` (`RouteResolver::assistant_route`),
+`crates/workspace-service/src/native_routes.rs` (`RouteResolver::assistant_route`, `manual_assistant_models`),
 `packages/workspace-ui/src/auto-config.tsx` and `packages/workspace-ui/src/port/settings-assistant.ts` (panel and port).
 
-**Auto configuration** lets the owner state a goal and have a model reconfigure the machine's model settings from the
-plans of the connected accounts, then refine the result in free text. It belongs to the machine: it is not a task, a
-sprint or a project, and it is never listed in a project, a sidebar or a project's history.
+**Auto configuration** lets the owner state a goal, or write what they want changed, and get a complete, validated model
+configuration built from the models they selected and the plans of the connected accounts, review it against the current
+settings and the saved `infinity` profile, and apply it only after an explicit confirmation. A first free-text message
+starts from Balanced when no goal is remembered; a later message refines the proposal with the help of a model. It belongs
+to the machine: it is not a task, a sprint or a project, and it is never listed in a project, a sidebar or a project's
+history.
 
 ## Window
 
@@ -20,113 +26,197 @@ the machine is offline, and absent where the port has no settings assistant.
 
 The chat starts in two steps. **Step 1** asks which models take part in orchestration: a checkbox list of every model
 switched on in Models, grouped by engine with the engine's connection status, all ticked by default (an engine without a
-connection, a sign-in or in use is shown with its reason and its models cannot be ticked). **Step 2** is the goal. The
-selection is a structured input of the start message (`models: [{engine, id}]`), validated against the switched-on models
-(`model_not_switched_on`, `invalid_models` for an empty or malformed list), stored on the chat and on each exchange, and
-shown in the history ("N models selected", expandable). **Change models** next to the goal chips reopens the list; the
-new selection applies with the next goal chip or message. The models' `enabled` lists in Models are never touched. On a
-phone the picker is part of the bottom sheet with larger tap targets.
+connection, a sign-in or in use is shown with its reason and its models cannot be ticked). Selected OpenCode models
+carry an extra **OpenCode in automatic routing** choice: by default they stay available for manual choice only. A tick
+is a request for automatic routing, fallbacks and pins; the goal decides the actual membership, and the preview reports
+what it automates. **Step 2** is the goal or a free-text message. The selection is a structured input of the start and
+message calls (`models: [{engine, id}]`, plus `automationModels` for the OpenCode opt-in), validated against the
+switched-on models (`model_not_switched_on`, `invalid_models` for an empty or malformed
+list; `invalid_automation_opt_in` for anything but a selected, enabled, not denied OpenCode model), stored on the chat
+and on each exchange, and shown in the history ("N models selected", expandable). **Change models** next to the goal
+chips reopens the list; the new selection applies with the next goal chip or message. The models' `enabled` lists in
+Models are never touched. On a phone the picker is part of the bottom sheet with larger tap targets.
 
-The goal is one of three:
+## Goals and presets
 
-| Goal | Automatic selection of the assistant's own model |
+The goal is one of three. Choosing a goal chip compiles the proposal locally and deterministically from the observed
+model catalogue; no model runs and nothing is spent.
+
+| Goal | Preset id | Intent |
+| --- | --- | --- |
+| Minimal spend first, but quality must stay above average | `saving` | Flagship models (Opus, astra) are left out of automation; terra, luna and haiku carry the work, Sonnet reviews and is the backup for Codex implementation only when the primary is unavailable or excluded; efforts stay low to medium; coordinator terra or sol on medium effort. |
+| Balance between quality and spend | `balanced` | Codex implements, Claude Sonnet reviews, analyses and plans, Opus and astra design and consult; coordinator Opus or sol on medium effort. |
+| Quality first, spend doesn't matter | `quality` | The strongest models plan, design and review (flagships get a higher effort floor and `max` effort is reserved for them); the light and standard models (haiku, luna, terra) are left out of automation and stay manual-only while at least two deep or flagship models remain; coordinator astra or Opus on high effort. |
+
+Every goal produces, from the selected models, one complete routing proposal covering:
+
+- **Providers and automatic lists.** A subscription engine (Claude or Codex) enters `providers` and gets an `auto` list
+  when the goal leaves at least one of its selected models automatic; an engine whose every selected model is left manual
+  does not enter `providers`. OpenCode models enter only through the explicit opt-in; otherwise they are
+  not given tiers, work or quota windows and stay manual-only. The goal also decides the membership: Spend first leaves
+  the flagships out, Quality first leaves the light and standard models out (unless fewer than two deep or flagship
+  models are selected, or a custom proposal names one as a primary), and Balanced keeps every eligible model. A model
+  left out gets no tiers, work or quota entry, and a quota window exists only while at least one automatic model is a
+  member of it (Quality first therefore has no `seven_day_haiku` window).
+- **Work distribution.** Each of the 14 work kinds (implementation and its backend, frontend and frontend-design forms,
+  operations, debugging, testing, investigation, review, design, writing, planning, analysis, consultation) gets an explicit
+  primary model and a backup. The backup is stored as a generated `preferred_when` condition on the backup model that names
+  the primary it covers, not as an equal preference. A kind with no eligible model is refused (`uncovered_work`,
+  `uncovered_backup`).
+- **Coordinator.** The default coordinator and the `coordinator_models` list, each with per-tier effort ranges
+  (`insufficient_coordinator_models` when the selection lacks a model that advertises the goal's effort).
+- **Tiers and efforts.** Each automatic model gets tiers by class (light, standard, deep, flagship), a tier effort range,
+  an effort ladder, an effort floor and a maximum effort inside its observed efforts. Light models never exceed the
+  second effort step; flagship models have no `low` floor; `max` effort is reserved for flagships
+  (`insufficient_model_efforts`, `model_not_in_catalog` when the catalogue does not observe a selected model).
+- **Quota windows.** One window per observed provider window, with separate windows where the provider has per-model
+  quotas (Claude `seven_day_opus`, `seven_day_sonnet`, `seven_day_haiku`). Mappings use observed windows, never inferred
+  plan entitlements.
+- **Auxiliary models and connection limits.** Auxiliary jobs use the lightest model of the goal's automatic pool, never a
+  selected model the goal leaves manual-only (Quality first therefore uses the lightest deep or flagship model, not
+  `haiku`, `luna` or `terra`), and the effort is that model's lowest generated effort. Connection session limits
+  are capped (1, 2 or 4 for spend, balance, quality) for qualified, connected connections of the engines in `providers`;
+  an existing lower limit is kept and a limit is never raised.
+- **MCP usage policy.** See [Configured MCP usage](#configured-mcp-usage).
+
+The runtime validates every generated section before it is shown. It refuses a proposal that names an unselected, switched
+off or missing model, that leaves a work kind without a provider, that gives a model outside `providers` tiers, work or
+quotas, or whose three goals are not meaningfully different for the chosen models (`presets_not_distinct`: fewer than
+three different primaries, or a different coordinator without two different primaries or two different automatic models).
+Pick more diverse subscription models in that case. A generated auxiliary job outside the automatic pool is refused as
+`invalid_generated_section` (`auxiliary_outside_automatic_pool`) before any preview is staged.
+
+### Choosing the assistant model
+
+The model that reads and answers free-text messages is independent of the routing the goal produces. The composer has an
+**Assistant model** menu in the style of the normal chat's model list: **Auto** (the default) or one exact Claude or Codex
+model offered by `model_choices` (`invalid_assistant_model` for anything else). **Auto** uses the existing automatic
+coordinator selection ([Auto routing](../routing-and-fallback/index.md#coordinator-auto-routing)) on the machine's own
+routing for the chat's remembered goal (balanced when none); an explicit model is used as chosen, or the message is refused
+with `assistant_explicit_model_unavailable` when it cannot run, never replaced by another model. When Auto finds no
+selectable model the chat says so (`assistant_no_route`) and nothing runs. The choice does not change which models the
+generated profile uses. Goal chips never run a model.
+
+## Preview, comparison and confirmation
+
+A goal, a first free-text message (which starts from Balanced when the chat remembers no goal), or an accepted model
+proposal produces a **Preview** card, not a change. It shows:
+
+- the generated work table (primary, backup, reason and backup condition per work kind), the coordinator and short reasons;
+- a table of sections (`routing`, `model_availability`, `auxiliary_models`, `user_defaults`, `mcp_policy`,
+  `connection_limits`) compared with the **current settings** (change counts, value-level differences, redacted for MCP
+  and connection details) and with the saved **`infinity`** profile (routing section by section, coordinator, MCP delta and
+  connection limits). Each section is `changed`, `unchanged`, `preserved` (configured MCP policy that the goal leaves
+  as it is) or `global_only_not_saved`. When `infinity` is absent the comparison reads `reference_absent`;
+- the target: the **active settings** (the default, saved into the active profile too), **Save as a new profile**, or
+  **Replace the saved profile** when it already exists.
+
+The preview is bound to the settings revisions, the profile revisions, the catalogue and the exact input. **Confirm**
+recomputes it first and applies only when everything is still identical; otherwise it is refused as `preview_stale`
+(or `preview_apply_refused` with the surface's own reason) and nothing is written. Generating a preview never writes
+settings or profiles. A new message, goal or **Clear** discards an unconfirmed preview without applying anything;
+the composer says a message replaces the pending preview. A preview is consumed by its first confirmation.
+
+Targets and their rules:
+
+- **Active settings.** Written through the Settings save paths in a fixed order under their own revision checks; if one
+  write is refused the surfaces already written are restored. Refused while `infinity` is the active profile
+  (`protected_reference`).
+- **Inactive named profile.** Creates or, with explicit replacement, replaces a profile (lowercase letters, digits and
+  dashes, up to 48 characters; at most 32 profiles) without activating it and without touching the active settings or
+  `infinity`. The name `infinity` is never accepted (`protected_reference`); the active profile cannot be replaced this way
+  (`profile_is_selected`); an existing name needs the replacement choice (`profile_exists`).
+- **Unsaved sections.** `model_availability` and `auxiliary_models` are machine-wide and are not part of a saved profile.
+  For a named profile they are reported as `global_only_not_saved` and are not written.
+
+### Configured MCP usage
+
+The generator may narrow existing MCP usage settings of already configured servers and nothing else. It starts from the
+validated, revision-checked MCP registry and changes only existing `allowed_tools`, `always_load_tools` and `network` values:
+
+| Goal | What changes |
 | --- | --- |
-| Minimal spend first, but quality must stay above average | `fast` strategy, normal-complexity work |
-| Balance between quality and spend | `balanced` strategy, normal-complexity work |
-| Quality first, spend doesn't matter | `quality` strategy, high-complexity work |
+| Minimal spend | Preloaded tools are cleared; an enabled network setting is turned off; grants are limited to the tools the owner already marked read-only, but only when that leaves a valid nonempty allowlist (otherwise the grants stay). |
+| Balance | Preloads are limited to existing read-only tools; grants and network are unchanged. |
+| Quality first | Grants, preloads and network are unchanged. |
 
-The model that runs the assistant is chosen by the existing automatic coordinator selection
-([Auto routing](../routing-and-fallback/index.md#coordinator-auto-routing)) on the machine's own routing, for that
-strategy: no project, task or per-task route is involved. When no model is selectable the chat says so (`assistant_no_route`)
-and nothing runs. The strategy is remembered for the chat: any later message the owner writes runs on it, and the three
-goal chips above the message field start the configuration again on another goal.
+It never adds a server, tool, permission, role, engine, launch command, argument, environment value, path, endpoint or
+credential, never enables a server or the network, and never touches `enabled`. A registry that cannot be validated, or a
+proposal that would expand a value, is refused with nothing written. An empty registry is reported as "not applicable:
+no configurable servers are registered" and is not counted as unchanged. Active applies keep every other registry value
+(launch configuration and unknown metadata) as it was; a named profile stores the existing launch-free portable form of the
+policy. Comparisons expose only counts of changed servers, never server names, tool names or launch data.
 
-Anything can be written at any time ("keep Opus for review only", "I dislike the new coordinator, use the other
-account"). The model reads the current settings again, changes what was asked and keeps everything else. Messages hold up
-to 4,000 characters; one reply is written at a time.
+### Undo
 
-## What the model can do
+The service keeps the previous values of the last 12 applies. **Undo** restores them, but only while every touched surface
+and profile still has the revision the apply wrote; if anything changed since, the undo is refused
+(`settings_changed_since`) and nothing is overwritten. Undoing an active apply restores the settings (and the active
+profile it saved into). Undoing a named create removes the created profile; undoing a replacement restores the previous
+profile content. Active settings and `infinity` are not changed by named-profile writes or their undo.
 
-The reply is written by a hardened ACP session with no shell, edit, network, delegation or project tool. Its only tools
-are the assistant's own, served over the same verified broker channel task sessions use (private socket, one-time token,
-peer-process check; `crates/cortex-engine/src/broker.rs`), advertised with schemas and property descriptions:
+## Free-text refinement
+
+A message can be written at any time ("keep Opus for review only", "use Codex for design"), including as the first
+thing after the model selection; without a remembered goal it starts from Balanced. A message sent while a preview is
+pending refines the proposal and discards that unconfirmed preview without applying it. Messages hold up to 4,000
+characters; one reply is written at a time. The reply is written by a hardened ACP session with no shell, edit,
+network, delegation or project tool. Its only tools are the assistant's own, served over the same verified broker channel
+task sessions use (private socket, one-time token, peer-process check; `crates/cortex-engine/src/broker.rs`), advertised
+with schemas and property descriptions:
 
 | Tool | Does |
 | --- | --- |
 | `read_settings` | The routing, model availability, auxiliary model and default surfaces, each surface's revision, the saved profiles and the chat's target. |
-| `read_models` | The models the owner switched on (Settings, Orchestration, Models) per engine: route ids, labels, efforts, context windows, observed models, and the providers availability rules can name. Models that are switched off are not listed; an engine with none on is reported as having no usable models. |
+| `read_models` | The models the owner selected per engine: route ids, labels, efforts, context windows and whether they were observed. Switched-off models are not listed. |
 | `read_plans` | Each connected account's engine, provider, plan tier where known, usage windows, weekly pace and slot use. |
-| `validate_configuration` | Checks a proposal against the Settings save rules without changing anything; each surface says valid, or the exact reason. |
-| `apply_configuration` | Applies a configuration through the Settings save path, or refuses with the exact reason. |
+| `propose_configuration` | Prepares a preview only: one of the three preset goals as the base plus optional exact `{engine, model}` primaries for named work kinds. It never changes Settings or profiles. |
 
-Only switched-on models are used, and of those only the owner's selection. The switch is each engine's `enabled` list in the routing surface (the Models page);
-an empty list means no model of that engine is on. Validate and apply refuse a routing value that changes any
-engine's `enabled` list (`enabled_models_are_the_owners`) and any auto list, tier, pin, coordinator model,
-auxiliary model, default coordinator or model availability rule that names a model that is off
-(`model_not_switched_on`, naming the models). Provider availability rules stay allowed.
+A routing or auxiliary value that reaches the owner's own validation (`model_outside_automatic_pool`,
+`auxiliary_outside_automatic_pool`) is refused, never silently rewritten, when it newly gives a model outside the
+automatic provider pool (not in its engine's `auto` list, or the engine is not in `providers`) tiers, preferred work, a
+`preferred_when` condition, tier efforts or a quota window, or newly assigns an auxiliary job to such a model. The error
+names each model and field; remove the entries to keep the model manual-only, or list the model under
+`models.<engine>.auto`. A legacy field a saved configuration already carries and the proposal leaves unchanged is not a new
+proposal: it is cleared on save, as before, and reported as normalized.
 
-### Coverage of the owner's selection
+`apply_configuration` is refused with `owner_confirmation_required`: only the owner's **Confirm** on the preview applies
+anything. The model cannot submit routing, MCP or connection values of its own; a work override must name an automatically
+eligible selected model (`invalid_work_override`). Custom proposals are validated like presets, except that the
+distinctness check between goals is skipped when the proposal really changes a primary. An omitted, `null`, empty or
+redundant `work` map (every named primary is already the goal's own primary) is the unmodified base preset and is checked
+like a plain goal. No tool output contains credentials, tokens, launch commands, environments,
+endpoints or absolute paths (a scrub removes secret-named fields and key-like text from every reply; like every filter it
+cannot recognize every secret).
 
-Validate and apply enforce, on every proposed `routing` value (the runtime, not the prompt):
+## Model cleanup
 
-- every selected model is Automatic (listed in its engine's auto list) with at least one tier, on an engine in
-  `providers` and not refused by a `deny` entry; otherwise `selected_models_not_engaged`, naming each model and the
-  field that fixes it (`models.<engine>.auto`, `models.<engine>.tiers.<id>`);
-- no switched-on model the owner left out is automatic, a coordinator model or pinned
-  (`unselected_model_engaged`); a model that is off is refused as before (`model_not_switched_on`);
-- what the models outside automatic routing still carry is normalized before the save: their tiers, preferred work,
-  preferred-when condition and tier efforts are cleared, so the saved file has no problem the Settings page would flag.
-  The apply reply lists it as `normalized`. Only assistant applies normalize; the regular Settings save refuses an
-  invalid shape.
+Turning a model off, or the provider no longer offering it, removes the references to it everywhere in the owner's model
+configuration; the generator and the assistant never see or keep a stale model.
 
-`read_models` lists only the selected models (and `selectedModels`); `read_settings` returns `selectedModels` too. The goals
-engage all selected models: spend first favours lighter and cheaper models and gives heavier ones the roles where they earn
-their cost, quality first gives the strongest models planning and review and the others routine work, balanced fits each
-model to its work.
-
-### Validation parity
-
-A model outside its engine's `auto` list (an omitted list means none is automatic) cannot carry `preferred_for` or
-`preferred_when`. Reading never refuses this shape; every routing save, the assistant's apply and profile save, create and
-activation clear both fields from such models before validating, and the Engines and models page shows the cleared view and
-clears them itself when Automatic is turned off (`normalizeRules`).
-
-Editable surfaces are `routing`, `model_availability`, `auxiliary_models`, `user_defaults`, `mcp_policy` (per MCP server:
-`allowedTools`, `readOnlyTools`, `coordinatorTools`, `alwaysLoadTools`, `roles`, `engines`, and `network`, which can
-only be turned off; saved through the registry save, so launch commands, arguments, environment, paths and `enabled`
-stay untouched) and `connection_limits` (`maxConcurrentSessions` per connection, 1 to 64, saved through the connection
-action). Within routing, each selected model's tiers, `tierEfforts`, `effortLadder`, `preferredFor` and `preferredWhen`
-(the per-model instruction text; there is no other free-form prompt field), the coordinator models, pins, quota windows,
-providers and deny entries are set. Accounts, credentials and MCP launch details cannot be changed, and no tool output contains credentials, tokens, launch commands,
-environments, endpoints or absolute paths (a scrub removes secret-named fields and key-like text from every reply; like
-every filter it cannot recognize every secret).
-
-### Apply semantics
-
-- `apply_configuration` takes the revisions `read_settings` returned (`based_on`). A surface that changed since is
-  refused with `settings_changed_since_read`; nothing is overwritten.
-- A run configures everything: previous values are reconsidered, not preserved. The first apply of a chat must name
-  every surface (`mcp_policy` and `connection_limits` when the machine has any). Every apply is also checked for
-  completeness against the owner's selection and refused with `configuration_incomplete` and an itemized list when a
-  selected model lacks a tier, `preferredFor` or an effort setting inside its advertised efforts, no selected model
-  coordinates, an auxiliary job names no selected model, or the default coordinator is neither Auto nor a selected model.
-  The reply carries a `configured` summary per model and per surface.
-- Every surface is checked first (`routing` through the save's own preparation, which writes nothing; the others
-  structurally). A refusal names the surface, its code and the reason.
-- Surfaces are written in a fixed order (routing, availability, auxiliary models, defaults) with `config.save`, the very
-  path the Settings screens use, under its own revision check. If one write is refused, the surfaces already written are
-  restored and the reply says so (`Nothing was changed.`).
-- The apply goes to the active settings and, when a profile is active, is saved into it. With **Save as a new profile**
-  ticked it creates that profile instead (lowercase letters, digits and dashes, unused name). A profile step that fails
-  is reported; the settings stay applied.
-- The chat shows each apply as a before and after table (leaf paths, up to 240 changes) with **Undo**.
-
-### Undo
-
-The service keeps the previous values of the last 12 applies. **Undo** restores them through the same save path, but only
-while every surface still has the revision the apply wrote; if the owner or anything else changed a surface since, the
-undo is refused (`settings_changed_since`) and nothing is overwritten. The profile the apply saved into is saved again;
-a profile it created is deleted (kept, and said so, if it is active).
+- **When.** In the same transaction as the Settings → Models save that removes the model from an engine's `enabled`
+  list; after a model catalogue refresh in which every known connection of the engine answered completely and the model is
+  gone; and once at the first start of a version that has this cleanup, for existing settings and saved profiles
+  (including `infinity`, whose only permitted change is this cleanup). At that first start a disable made before events
+  were recorded counts when the machine `routing.json` has an explicit `enabled` list that no longer names an exact id
+  that the applied profile still lists (see [evidence](../routing-and-fallback/index.md#auto-configuration) in the
+  routing page); a profile that merely selects fewer models, a missing list, a family or wildcard and an unobserved or
+  partial inventory delete nothing, and an old state without that distinction is kept as it is. Profile activation and
+  capture reconcile with that established evidence and never infer deletion from a local selection. Re-enabling a model does
+  not restore the removed references.
+- **Where.** The active routing and every saved profile: `enabled`, each engine's `auto`, `tiers` and `policy`
+  (including generated backup conditions that name the model), top-level `tiers`, `auto_allow`, `pin`, `deny` and
+  `engine_affinity` entries that name the exact model (families and `<engine>/*` are kept unless the whole family is gone),
+  `coordinator_models`, quota windows (the model is removed from a window and a window left empty is removed), and the
+  default coordinator. A removed default coordinator is replaced by the next valid, enabled, not denied entry of
+  `coordinator_models`, without inheriting the removed route's parameters; when none exists the default coordinator is
+  left unset.
+- **Visibility.** Each cleanup writes a short notice kept in `model-cleanup.json` and returned as `modelCleanupHistory`
+  by `config.read`; the panel lists it as "Removed N references to <model> (<engine>) in profiles ... and the active
+  settings."
+- **Safety.** The change of all files is journaled and recovered after a crash (`machine_outcome_unknown` is reported
+  if a committed cleanup could not be installed; do not retry). Pinned task snapshots under `profile-snapshots` are
+  immutable and are never rewritten.
 
 ## Storage
 
@@ -139,8 +229,14 @@ session's scratch and the broker's socket.
 
 ## Limits
 
-- OpenCode routes cannot run the assistant (they ask for every tool call and have no restricted mode): the reply fails with
-  `engine_unavailable` when automatic selection lands there. Claude and Codex routes run it.
+- OpenCode routes cannot run the assistant (they ask for every tool call and have no restricted mode): an OpenCode model is
+  not offered in the Assistant model menu, and automatic selection never lands there. OpenCode models can still be
+  selected for the generated profile, but only with the explicit opt-in.
+- Presets know the model families listed in the compiler (Claude Opus, Sonnet, Haiku; Codex astra, sol, terra, luna;
+  OpenCode only by opt-in). A selection without a classified model, without a second eligible model for a backup, or
+  without a model able to coordinate at the goal's effort is refused instead of guessed.
+- There is no preview of `model_availability` and `auxiliary_models` in a named profile because those sections are not
+  saved in profiles; they change only with an active apply.
 - Plan tiers appear only where the account's plan is observed (for example OpenKodo); the model is told nothing else.
-- Models propose; the service validates and saves. A model's description of what it did is only as true as its
-  `apply_configuration` reply, which is why the exact difference is shown beside it.
+- Models propose; the service validates, shows the difference and saves only on the owner's confirmation. A model's
+  description of what it did is only as true as the preview beside it.

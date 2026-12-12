@@ -278,11 +278,11 @@ async fn capture_with_shutdown(
     let mut child = {
         let _admitted = admit_launch(shutdown.as_ref())?;
         cmd.spawn().map_err(|e| {
-        if e.raw_os_error() == Some(libc::ENOTSUP) {
-            CoreError::Refused("native_verification_sandbox_unavailable")
-        } else {
-            refused()
-        }
+            if e.raw_os_error() == Some(libc::ENOTSUP) {
+                CoreError::Refused("native_verification_sandbox_unavailable")
+            } else {
+                refused()
+            }
         })?
     };
     let pid = child.id().ok_or_else(refused)?;

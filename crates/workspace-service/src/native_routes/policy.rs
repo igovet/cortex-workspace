@@ -1667,11 +1667,18 @@ impl RouteResolver {
         escalated: bool,
         kind: &str,
     ) -> CoreResult<SelectedRoute> {
-        let permitted = if effort.is_some() {
+        let mut permitted = if effort.is_some() {
             self.efforts_any(c)?
         } else {
             self.permitted(c, tier)?
         };
+        if self.policy(c)["preferred_when"]
+            .as_str()
+            .is_some_and(|s| s.starts_with(super::GENERATED_BACKUP))
+            && (tier != "flagship" || !matches!(kind, "planning" | "design" | "consultation"))
+        {
+            permitted.retain(|e| e != "max");
+        }
         if effort.is_some_and(|e| !permitted.iter().any(|v| v == e)) {
             return refuse(if basis == "auto:user_request" {
                 "user_requested_effort_unavailable"
@@ -2135,6 +2142,16 @@ impl RouteResolver {
                 usable.push((c, usage));
             }
         }
+        // A generated policy names the exact primary for each backup work kind.
+        // Evaluate against the actual candidate set, after availability, holds,
+        // supported tiers and the retry evidence have been evaluated.
+        let generated = |c: &Candidate| {
+            let policy = self.policy(c);
+            policy["preferred_when"]
+                .as_str()
+                .and_then(|s| s.strip_prefix(super::GENERATED_BACKUP))
+                .map(str::to_owned)
+        };
         if escalated
             && usable
                 .iter()
@@ -2225,7 +2242,10 @@ impl RouteResolver {
         }
         let purpose = |c: &Candidate| {
             let p = self.policy(c);
-            if p["preferred_when"].is_null() || kind == "implementation_frontend_design" {
+            if p["preferred_when"].is_null()
+                || generated(c).is_some()
+                || kind == "implementation_frontend_design"
+            {
                 kind_in(&p["preferred_for"], kind)
             } else {
                 !escalated
@@ -2272,6 +2292,17 @@ impl RouteResolver {
                 }
             }
         }
+        // Independence constraints above can rule out a healthy primary. Do
+        // not hide its backup before the runtime has evaluated those constraints.
+        let available: BTreeSet<_> = usable.iter().map(|(c, _)| label(c)).collect();
+        usable.retain(|(c, _)| {
+            generated(c).is_none_or(|entries| {
+                !entries
+                    .split(';')
+                    .filter_map(|row| row.split_once('='))
+                    .any(|(work, primary)| work == kind && available.contains(primary))
+            })
+        });
         let meaningfully_worse =
             |preferred: &Vec<(&Candidate, Option<f64>)>, all: &Vec<(&Candidate, Option<f64>)>| {
                 let p = preferred
@@ -2315,7 +2346,12 @@ impl RouteResolver {
                 .collect()
         };
         let plan_at = |c: &Candidate, tier: &str| -> Option<Planned> {
-            let permitted = self.permitted(c, tier).ok()?;
+            let mut permitted = self.permitted(c, tier).ok()?;
+            if generated(c).is_some()
+                && (tier != "flagship" || !matches!(kind, "planning" | "design" | "consultation"))
+            {
+                permitted.retain(|e| e != "max");
+            }
             Some(self.planned_effort(c, tier, &permitted, &decision, escalated, kind))
         };
         // The first tier of the owner's order that holds a sufficient pair; when no
@@ -2485,6 +2521,9 @@ impl RouteResolver {
                                 tiers(ts).iter().any(|t| option_tiers.contains(t))
                                     && (!strict || kind_in(&p["preferred_for"], kind))
                                     && if p["preferred_when"].is_null()
+                                        || p["preferred_when"]
+                                            .as_str()
+                                            .is_some_and(|s| s.starts_with(super::GENERATED_BACKUP))
                                         || kind == "implementation_frontend_design"
                                     {
                                         kind_in(&p["preferred_for"], kind)

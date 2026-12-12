@@ -669,7 +669,7 @@ impl RouteResolver {
         if !root.is_absolute() || !store_directory.is_absolute() {
             return refuse("relative_storage_root");
         }
-        Self::load_with_rules(Some(store_directory), environment, None)
+        Self::load_with_rules(Some(store_directory), environment, None, true)
     }
 
     /// The same load for a task, sprint or project that names a settings profile: the
@@ -684,7 +684,7 @@ impl RouteResolver {
         if !root.is_absolute() || !store_directory.is_absolute() {
             return refuse("relative_storage_root");
         }
-        Self::load_with_rules(Some(store_directory), environment, profile)
+        Self::load_with_rules(Some(store_directory), environment, profile, true)
     }
 
     /// Machine Settings projects eligible routes without taking a client-provided project
@@ -692,7 +692,11 @@ impl RouteResolver {
     /// owner-configuration lock). Like every load it only asks for the background
     /// renewal and shows what the cache holds.
     pub(crate) fn load_machine(environment: RouteEnvironment) -> CoreResult<Self> {
-        Self::load_with_rules(None, environment, None)
+        Self::load_with_rules(None, environment, None, true)
+    }
+
+    pub(crate) fn load_machine_passive(environment: RouteEnvironment) -> CoreResult<Self> {
+        Self::load_with_rules(None, environment, None, false)
     }
 
     /// A load never waits for a provider and never reads one: it asks for the
@@ -702,6 +706,7 @@ impl RouteResolver {
         store_directory: Option<&Path>,
         environment: RouteEnvironment,
         profile: Option<&Value>,
+        renew: bool,
     ) -> CoreResult<Self> {
         environment.validate()?;
         let mut paths: Vec<_> = store_directory
@@ -862,7 +867,9 @@ impl RouteResolver {
         // for the background pass that renews the authenticated plan and credit
         // evidence that is due. Nothing is waited for: the selection that follows reads
         // the cache as it is.
-        credit_renewal::request(&resolver.environment.state);
+        if renew {
+            credit_renewal::request(&resolver.environment.state);
+        }
         Ok(resolver)
     }
     /// The same resolver reading routing history from `table`.
@@ -1067,6 +1074,44 @@ impl RouteResolver {
         let selected = self.task_coordinator(settings)?;
         Ok(json!({"route_id":selected.route_id(),"parameters":selected.parameters}))
     }
+    /// An exact manual assistant choice, never substituted with another model.
+    /// Worker providers and tiers do not restrict manually selectable models.
+    pub(crate) fn manual_assistant_route(
+        &self,
+        engine: &str,
+        model: &str,
+    ) -> CoreResult<SelectedRoute> {
+        if !matches!(engine, "codex-acp" | "claude-agent-acp") {
+            return refuse("assistant_engine_unsupported");
+        }
+        let matches: Vec<_> = self
+            .candidates
+            .iter()
+            .filter(|c| c.engine() == engine && c.model() == model && self.allowed(c, false))
+            .collect();
+        let [c] = matches.as_slice() else {
+            return refuse(if matches.is_empty() {
+                "assistant_model_unavailable"
+            } else {
+                "assistant_model_ambiguous"
+            });
+        };
+        if !self.window_open(c) || self.usage_view(c)?.exhausted {
+            return refuse("assistant_model_unavailable");
+        }
+        self.selected(c, json!({}), "settings_assistant_manual")
+    }
+
+    pub(crate) fn manual_assistant_models(&self) -> Vec<Value> {
+        self.candidates
+            .iter()
+            .filter_map(|c| {
+                self.manual_assistant_route(c.engine(), c.model()).ok()?;
+                Some(json!({"engine":c.engine(),"id":c.model(),"label":c.entry["model_name"]}))
+            })
+            .collect()
+    }
+
     /// The route the machine-level settings assistant runs on: the existing
     /// automatic coordinator selection for `strategy` on a machine resolver, asked
     /// for work of the given declared complexity (`low|normal|high`). Nothing here

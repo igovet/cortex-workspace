@@ -3399,25 +3399,35 @@ The Cortex Workspace desktop slice has a user-level machine service that owns th
   never in the project; `short-text.log` gets route and outcome codes only. Paired phones may use the
   side-chat actions for a named task, like task drafts.
 - The settings assistant (`machine.call` `settings.assistant`, "Auto configuration", see
-  [settings assistant](docs/features/settings-assistant/index.md)) is the one model session that may change
-  machine settings, and only through its own tool channel. It runs in the hardened engine session of the
+  [settings assistant](docs/features/settings-assistant/index.md)) never changes settings by itself. Goal presets are
+  compiled locally by the service without a model. A free-text message runs in the hardened engine session of the
   drafts above (no shell, edit, network or delegation tool, a private machine-level working folder, never a
   project) with exactly one MCP server served in-process over the verified broker (private socket, one-time
-  token, caller must descend from the engine process this run started). Its five tools (`read_settings`,
-  `read_models`, `read_plans`, `validate_configuration`, `apply_configuration`) are advertised with schemas;
-  `read_models` lists only the models the owner switched on, and validate and apply refuse any change to the
-  `enabled` lists and any reference to a switched-off model;
-  a permission request or tool call outside them rejects the reply. Every tool reply passes a scrub that
+  token, caller must descend from the engine process this run started). Its tools (`read_settings`,
+  `read_models`, `read_plans`, `propose_configuration`) are advertised with schemas; `apply_configuration` is
+  refused (`owner_confirmation_required`). `propose_configuration` only stages a preview of a preset plus exact work
+  primaries, which the service validates; a model cannot submit routing, MCP or connection values. Only the owner's
+  separate confirm action applies a preview, and it recomputes and compares the revision-bound preview first
+  (`preview_stale`). Models that are switched off, unselected or missing are refused, and the `enabled` lists are never
+  changed. A model outside the automatic provider pool is never given tiers, preferred work, tier efforts, quota windows
+  or auxiliary jobs by a generated preview or a proposal: a generated auxiliary job outside the pool is refused before
+  staging, and a proposal that newly does so is refused with the fields named, never rewritten into another proposal. A tool call outside the channel rejects the reply. Every tool reply passes a scrub that
   removes secret-named fields, credential-like texts, launch commands, environments, endpoints and absolute
   paths; read tools send the models and plan facts of the owner's own settings to the provider of the
-  chosen route. Writes only reach the `routing`, `model_availability`, `auxiliary_models` and
-  `user_defaults` surfaces through `config.save` (the Settings screens' own validated, revision-checked
-  save, owner lock held), never accounts, connections, credentials or MCP servers; a stale base revision is
-  refused, a part-way failure restores the written surfaces, and each apply keeps its previous values for a
-  revision-checked Undo. The chat is kept only in the service state directory
-  (`settings-assistant/chat.json`, 0600, 60 exchanges, 12 applies), is not a task, writes to no project
-  store and is not in the remote-device allowlist. Which engine runs it is the automatic coordinator
-  selection for the owner's chosen goal; no paid call is made without the owner opening the chat.
+  chosen route. A confirmed preview writes only the `routing`, `model_availability`, `auxiliary_models`, `user_defaults`
+  and `connection_limits` surfaces and the MCP usage policy of already configured servers, through the Settings
+  screens' own validated, revision-checked saves (owner lock held), or into an inactive named profile (never
+  `infinity`, never the active settings). The MCP policy change can only narrow existing `allowed_tools`,
+  `always_load_tools` and `network` values; it never adds a server, tool, permission, launch field, credential
+  or endpoint, and never touches accounts or connections. A stale base revision is refused, a part-way failure
+  restores the written surfaces, and each apply keeps its previous values for a revision-checked Undo. Turning a
+  model off or removing it from the catalogue removes its exact references from the active routing and every saved
+  profile in one journaled transaction (`routing_cleanup.rs`); it only deletes references and never adds access.
+  The chat is kept only in the service state directory (`settings-assistant/chat.json`, 0600, 60 exchanges,
+  12 applies), is not a task, writes to no project store and is not in the remote-device allowlist. For a custom message, the owner can explicitly choose
+  a Claude or Codex assistant model; Auto instead selects the coordinator for the chat's remembered goal (Balanced when
+  none). This choice runs only free-text replies and is independent of the generated routing. Choosing a preset compiles
+  locally and makes no paid call.
 - Remote access (built, no-paid tests only, not qualified; nothing verified on a physical Android device
   or through a relay): off by default; when the owner turns it on, the service binds an iroh UDP endpoint
   that uses no n0 public relay and no n0 address lookup. Each remote stream goes to a fresh local-socket

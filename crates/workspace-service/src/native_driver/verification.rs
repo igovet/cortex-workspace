@@ -777,11 +777,7 @@ impl NativeHost {
             Verified::Replanned
         })
     }
-    /// One run of one verification command under the run's intent: the receipt (its
-    /// output retained under `key` as the runtime's own diagnostic) and whether its
-    /// outcome was environmental (`completion::verifier_environment`), judged against
-    /// the task's own worker runs of the same command on the same checkout.
-    #[allow(clippy::too_many_arguments)]
+
     async fn record_verification_interruption(
         &self,
         task: &str,
@@ -801,6 +797,11 @@ impl NativeHost {
         .await
     }
 
+    /// One run of one verification command under the run's intent: the receipt (its
+    /// output retained under `key` as the runtime's own diagnostic) and whether its
+    /// outcome was environmental (`completion::verifier_environment`), judged against
+    /// the task's own worker runs of the same command on the same checkout.
+    #[allow(clippy::too_many_arguments)]
     async fn verification_run(
         &self,
         task: &str,
