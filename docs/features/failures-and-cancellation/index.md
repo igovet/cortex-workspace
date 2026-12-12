@@ -624,14 +624,14 @@ state. The runtime's own bounds, in the order a stuck task meets them:
 | State or wait | What bounds it | Exit |
 | --- | --- | --- |
 | One coordinator or worker turn that acts without effect | `tool_loop`, `tool_calls` and `silence` above, and the text rules; every trip is a degenerate turn | the turn is cancelled and retried once in a fresh session, then on another model, then a continuation on an escalated rung |
-| PLANNING, RECONCILING, RECOVERING (coordinator turns) | 3 `NATIVE_COORDINATOR_CONTINUED` turns since the last `PLAN_ACCEPTED`, `VERIFICATION_*`, `REPLAN_REQUEST_ACCEPTED`, owner answer, owner steering, `AUTOMATIC_RESUMED` or `OWNER_TASK_RESUMED`; 128 runtime steps in all (`native_progress_limit`) | `coordinator_no_progress_limit`: the first sighting repairs, the second moves the coordinator to another model (`reassign`), the third goes to the bounded technical recovery consultation and then the runtime's own pause (`LOOP_BROKEN` `runtime_pause`, no owner question). `native_progress_limit` is an owner stop question |
+| PLANNING, RECONCILING, RECOVERING (coordinator turns) | 3 `NATIVE_COORDINATOR_CONTINUED` turns since the last `PLAN_ACCEPTED`, `VERIFICATION_*`, `REPLAN_REQUEST_ACCEPTED`, owner answer, owner steering, `AUTOMATIC_RESUMED` or `OWNER_TASK_RESUMED`; 128 runtime steps in all (`native_progress_limit`) | `coordinator_no_progress_limit`: the first sighting repairs, the second moves the coordinator to another model (`reassign`), exhausted coordinator recovery opens a question with the blocker and the next actions |
 | EXECUTING (waiting for workers) | each worker turn is bounded as above; a lost process ends the turn at once (transport close), a live but silent one after 20 minutes of silence; a slot or scope wait has the scheduler's 30-minute `scheduler_capacity_timeout` (not while the holder is observed alive) | the node is replaced on the lost-worker path (`ASSIGNMENT_RETRIED`), then the strategy ladder |
 | REVIEWING | reviewers are workers: the same bounds; a fix and review round ends on unchanged files or repeated findings (`review_no_progress`) | continuation on the next rung; the loop guard pauses the task with its report when every rung and the consultation were used |
 | VERIFYING | the runtime's own commands run until they exit (no time limit by design); an environment failure is rerun then waited; a timeout, memory-pressure or failing-test outcome is rerun once, alone on the host (a passing rerun of a test is a recorded flake); a command that fails identically on the task's base revision is a broken verifier and goes to the coordinator; a product failure in an owned file is a targeted repair, at most two per command | the owner's Stop ends a command; a check that fails the same way repeatedly reaches the loop guard |
 | WAITING_USER | the owner's question (its card and notification are the visible state); no model call while it is open | the owner's answer, Continue, close as is, or Stop |
 | Obstacle holds (access, external outage) | an owner action card or the runtime's recheck at 1, 2, 5, 10 and then every 30 minutes, without model calls | resolved by the owner or the recheck; the owner can dismiss |
 | Provider route, capacity and quota holds | a recorded hold with its own expiry or probe; a waiting worker shows `waiting_for_engine_capacity` | the hold ends by itself or the owner changes the route |
-| Infrastructure interruptions | 3 identical interruptions pause with back-off; a sixth coordinator-turn series goes to the consultation, then the runtime's own pause | resume after 5, 15, 30, then 60 minutes; the owner's Resume or message |
+| Infrastructure interruptions | 3 identical interruptions pause with back-off; a sixth coordinator-turn series goes to the consultation | timed retries after 5, 15, 30, then 60 minutes. Exhausted coordinator recovery waits for the owner's answer |
 | The runtime's own pause | bounded series of strategies used up (see below) | the owner's Resume or message; no model call while paused |
 | Sprint impact check, revision review | a coordinator turn (bounded as above) and a mandatory independent review | the owner's Apply or Reject in Hybrid and Manual sprints |
 
@@ -644,19 +644,20 @@ stand in for it.
 
 ### The runtime's own pause
 
-A process matter is never an owner question. When the runtime's strategies for one
-situation are used up, it pauses the task itself with a recorded report
+When the runtime exhausts coordinator recovery, it enters WAITING_USER with the
+recorded reason and a choice to retry now, make a different plan or retry in
+30 minutes. The question and answer survive restart. The following situations
+can pause the task with a recorded report
 (`cortex_core::lifecycle::runtime_pause`). Before that it always tries its next
 strategy through the existing transitions, with bounded totals:
 
 | Situation | Strategies tried first | Pause |
 | --- | --- | --- |
-| A stop that took every rung of the strategy ladder (verification, review, goal, worker, coordinator no-progress) | repair, escalated route, senior consultation, reassignment; then the technical recovery consultation, which may grant at most 2 retries with new guidance per loop (`CONSULTATION_RETRY_LIMIT`) | the consultation's `ask_owner`, its 4th attempt without a decision (`CONSULTATION_ATTEMPT_LIMIT`), or the next exhaustion after 2 granted retries |
+| A stop that took every rung of the strategy ladder (verification, review, goal, worker) | repair, escalated route, senior consultation, reassignment; then the technical recovery consultation, which may grant at most 2 retries with new guidance per loop (`CONSULTATION_RETRY_LIMIT`) | the consultation's `ask_owner`, its 4th attempt without a decision (`CONSULTATION_ATTEMPT_LIMIT`), or the next exhaustion after 2 granted retries |
 | The no-progress verification guard (`verification_no_progress`) | the repair cycles the guard counted | at once, without a consultation |
-| The sixth series of identical coordinator interruptions, the path limit, the replan limit, two coordinator turns without a first plan, a verifier environment that keeps failing | the waits and retries described above, then the technical recovery consultation | as for the ladder |
+| The path limit or a verifier environment that keeps failing | the waits and retries described above, then the technical recovery consultation | as for the ladder |
 | A persistent infrastructure failure of a worker node | the retry budget, then 3 growing waits (2 for restarts) | the next loss |
 | A dependency decision without progress | two coordinator decision turns, then one replan of the step | the next dead end of the same node |
-| A coordinator planning turn without a plan after the ladder's consultation | the ladder up to the consultation | at once |
 | A stall (no driver, no recorded wait, nothing recorded for 10 minutes) | one technical stop (`task_stalled`) that hands the task to its coordinator | the next stall |
 
 The pause records:

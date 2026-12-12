@@ -2,9 +2,9 @@
 //! records a continuation on the strategy ladder, continues on the same rung
 //! for infrastructure interruptions, or waits as recorded. The sixth series
 //! of identical coordinator turn interruptions without progress goes to the
-//! technical recovery consultation instead of another cooldown, and a loop whose
-//! strategies are used up is paused by the runtime itself with its report
-//! ([`super::runtime_pause`]); a process matter is never an owner question. `AUTOMATIC_POLICY_BOUND` marks a task
+//! technical recovery consultation instead of another cooldown. Exhausted
+//! coordinator recovery opens a question. Other exhausted loops can pause with a report.
+//! AUTOMATIC_POLICY_BOUND marks a task
 //! an Automatic sprint started (its finish and file-tool rules); the continuation
 //! itself applies to every task. Events are additive in format 12.
 use super::{domain, event_tx, obstacles, plan, waits};
@@ -17,7 +17,7 @@ const PENDING: &str = "automatic_continuation_pending";
 const PAUSED: &str = "automatic_continuation_paused";
 pub const TECHNICAL_CONSULTATION: &str = "technical_consultation";
 mod technical;
-pub(super) use technical::technical_question_tx;
+pub(super) use technical::{is_coordinator_question, technical_question_tx};
 pub use technical::{
     admit_consultation_tx, consultation_admitted, consultation_question_actions,
     finish_consultation_tx, mediate_legacy_stop_tx, owner_decision_required, ConsultationAdmission,
@@ -48,7 +48,7 @@ pub const STRATEGIES: [&str; 4] = ["repair", "escalate_route", "consult", "reass
 /// `reassign`, which moves the coordinator to another model) before the owner is asked.
 pub const COORDINATOR_NO_PROGRESS_RUNGS: usize = 2;
 /// Model-facing note for every coordinator session.
-pub const COORDINATOR_NOTE: &str = "Runtime no-stop policy: the runtime owns recovery, cooldowns and any owner question about a repeated runtime failure. Do not ask the owner how to handle runtime failures, repairs, retries, limits or approvals. Ask only for decisions about the work itself, and keep working on everything the answer does not block. When the runtime reports effects with an unknown outcome, re-verify them from the files, Git state and receipts before redoing them. Keep using the normal permission and access routes. Never waive required review or verification.";
+pub const COORDINATOR_NOTE: &str = "Runtime no-stop policy: the runtime owns recovery, cooldowns and any owner question about a repeated runtime failure. Do not ask the owner how to handle runtime failures, repairs, retries, limits or approvals. When work requires the owner’s decision, ask a structured question naming the blocker and the available actions. Keep working on everything the answer does not block. When the runtime reports effects with an unknown outcome, re-verify them from the files, Git state and receipts before redoing them. Keep using the normal permission and access routes. Never waive required review or verification.";
 
 /// The rung of the strategy ladder for continuation `count` (1-based) of a stop
 /// without a fingerprint: the plain cycle over [`STRATEGIES`].
@@ -2002,10 +2002,8 @@ pub enum InitialPlanning {
 
 /// The dead end after the automatic senior consultation: the task resumed into PLANNING
 /// on the `consult` rung, and a coordinator turn since then ended with no plan, no
-/// consultation request, no owner input and no question. The coordinator is never
-/// asked again in a loop; the runtime pauses the task itself with its report
-/// (`retry::stall_pause_tx`) and the driver ends. Returns whether the driver must end
-/// here (the task was paused now or is paused, or a question is open).
+/// consultation request, no owner input and no question. Open a recovery question
+/// with the recorded reason and the actions the runtime can take next.
 pub fn consultation_dead_end_tx(db: &Transaction<'_>, task: &str) -> CoreResult<bool> {
     if domain::task_tx(db, task)?.0 != TaskState::Planning {
         return Ok(false);
@@ -2034,26 +2032,14 @@ pub fn consultation_dead_end_tx(db: &Transaction<'_>, task: &str) -> CoreResult<
     if progressed || turns < 1 {
         return Ok(false);
     }
-    let asked = crate::scheduler::retry::stall_pause_tx(
-        db,
-        task,
-        "",
-        crate::scheduler::retry::NO_PLAN_CLASS,
-    )?;
-    if asked {
-        event_tx(
-            db,
-            task,
-            "CONSULTATION_NO_PLAN",
-            json!({"resumed_event":resumed,"coordinator_turns":turns}),
-        )?;
-    }
-    let open: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pending_questions WHERE task_id=? AND status='open')",
-        [task],
-        |r| r.get(0),
-    )?;
-    Ok(asked || open || domain::task_tx(db, task)?.0 == TaskState::Paused)
+    let reason = crate::scheduler::retry::NO_PLAN_CLASS;
+    let revision = domain::task_tx(db, task)?.1;
+    let evidence = json!({"resumed_event":resumed,"coordinator_turns":turns});
+    let key = super::loop_guard::key(reason, "", "coordinator");
+    let history = super::loop_guard::history(db, task, &key, false)?;
+    event_tx(db, task, "CONSULTATION_NO_PLAN", evidence.clone())?;
+    technical::coordinator_question_tx(db, task, revision, reason, &history, evidence, None, None)?;
+    Ok(true)
 }
 
 /// Count continuation turns since the last durable planning advance. A sprint
@@ -2234,6 +2220,8 @@ fn loop_question_actions(details: &Value, reason: &str) -> &'static [&'static st
         &super::no_progress::ACTIONS
     } else if details["path_observation"].is_object() {
         &PATH_OPTIONS
+    } else if technical::coordinator_cannot_continue(reason, details) {
+        &INTERRUPTION_OPTIONS
     } else {
         question_options(
             interruption_question(details) || details["initial_planning"] == true,

@@ -580,7 +580,7 @@ fn real_progress_resets_the_coordinator_interruption_series_but_plan_acceptance_
 }
 
 #[test]
-fn the_owner_sees_the_coordinator_reason_in_the_runtime_pause_report() {
+fn the_owner_sees_the_coordinator_interruption_reason_in_the_question() {
     for language in ["ru", "en"] {
         let (_p, s, task) = start();
         let reason = "native_turn_outcome_unknown";
@@ -598,20 +598,20 @@ fn the_owner_sees_the_coordinator_reason_in_the_runtime_pause_report() {
             assert_eq!(domain::stop_tx(db, &task, reason)?, TaskState::Recovering);
             assert_eq!(
                 support::coordinator_asks_for_recovery(db, &task)?,
-                TaskState::Paused
+                TaskState::WaitingUser
             );
             Ok(())
         })
         .unwrap();
-        let report = latest(&s, &task, "TASK_PAUSED_BY_RUNTIME");
-        assert_eq!(report["reason"], reason);
-        let message = report["message"].as_str().unwrap();
+        let report = latest(&s, &task, "USER_QUESTION_REQUESTED");
+        assert_eq!(report["blocker"], reason);
+        let message = report["description"].as_str().unwrap();
         if language == "ru" {
             assert!(message.contains("ход координатора был прерван"), "{message}");
         } else {
             assert!(message.contains("the coordinator's turn was interrupted"), "{message}");
         }
-        assert_eq!(count(&s, &task, "USER_QUESTION_REQUESTED"), 0);
+        assert_eq!(count(&s, &task, "USER_QUESTION_REQUESTED"), 1);
         assert!(s
             .read(|db| automatic::owner_accepted_commands(db, &task))
             .unwrap()
@@ -1006,16 +1006,15 @@ fn repeated_replans_for_one_handoff_require_new_evidence_or_owner_input() {
         )?;
         assert_eq!(waiting["state"], "RECOVERING");
         assert_eq!(waiting["decision"], "technical_consultation");
-        assert_eq!(support::coordinator_asks_for_recovery(db, &task)?, TaskState::Paused);
+        assert_eq!(support::coordinator_asks_for_recovery(db, &task)?, TaskState::WaitingUser);
         assert!(waiting["question_id"].is_null());
 
-        // The owner's Resume of the runtime pause is new owner input: it resets the
-        // no-progress window and the fresh repair continuation resumes planning.
-        let owner = db.query_row("SELECT owner_ref,epoch FROM task_owners WHERE task_id=?", [&task], |r| {
-            Ok(cortex_core::ownership::OwnerEpoch { owner: r.get(0)?, epoch: r.get(1)? })
-        })?;
-        let version = domain::pause_version_tx(db, &task)?;
-        domain::owner_pause_tx(db, &task, &owner, "resume-handoff", true, version)?;
+        // The answer is new owner input and resets the no-progress window.
+        let id: String = db.query_row(
+            "SELECT id FROM pending_questions WHERE task_id=? AND status='open'",
+            [&task], |row| row.get(0),
+        )?;
+        assert!(lifecycle::waits::answer_tx(db, &task, &id, "retry_now", "text", None)?);
         let owed = automatic::owed(db, &task)?.expect("resume must owe a continuation");
         automatic::resume_tx(db, &task, owed.event)?.expect("resume must continue");
         assert_eq!(domain::task_tx(db, &task)?.0, TaskState::Planning);
@@ -1147,7 +1146,7 @@ fn replan_budget_counts_legacy_events_and_ignores_unrelated_progress() {
         )?;
         assert_eq!(waiting["state"], "RECOVERING");
         assert_eq!(waiting["decision"], "technical_consultation");
-        assert_eq!(support::coordinator_asks_for_recovery(db, &task)?, TaskState::Paused);
+        assert_eq!(support::coordinator_asks_for_recovery(db, &task)?, TaskState::WaitingUser);
         Ok(())
     })
     .unwrap();

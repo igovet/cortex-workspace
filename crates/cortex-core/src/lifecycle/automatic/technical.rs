@@ -15,6 +15,111 @@ pub const CONSULTATION_RETRY_LIMIT: i64 = 2;
 /// after which the runtime stops retrying it and pauses the task itself.
 pub const CONSULTATION_ATTEMPT_LIMIT: i64 = 4;
 
+pub(super) fn coordinator_cannot_continue(reason: &str, details: &Value) -> bool {
+    matches!(
+        reason,
+        "consultation_no_plan"
+            | "coordinator_no_progress_limit"
+            | "coordinator_session_start_failed"
+            | "native_progress_limit"
+            | "native_turn_degenerate"
+            | "replan_limit_requires_user_input"
+    ) || details["initial_planning"] == true
+        || super::interruption_question(details)
+}
+
+pub(in crate::lifecycle) fn is_coordinator_question(payload: &Value) -> bool {
+    let recovery = &payload["runtime_loop"];
+    payload["asked_by"] == "runtime"
+        && recovery["coordinator_recovery"] == true
+        && recovery["continuation_event"].as_i64().is_some()
+        && payload["resume_state"] == TaskState::Recovering.as_str()
+        && payload["option_ids"] == json!(super::INTERRUPTION_OPTIONS)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn coordinator_question_tx(
+    db: &Transaction<'_>,
+    task: &str,
+    revision: i64,
+    reason: &str,
+    history: &History,
+    mut evidence: Value,
+    explanation: Option<&str>,
+    authored: Option<crate::channels::TechnicalRecoveryQuestion>,
+) -> CoreResult<TaskState> {
+    if domain::task_tx(db, task)?.0 == TaskState::WaitingUser {
+        return Ok(TaskState::WaitingUser);
+    }
+    let ru = domain::task_language_tx(db, task)? == "ru";
+    let blocker = match reason {
+        "consultation_no_plan" if ru => "После шага консультации координатор завершил попытку без принятого плана.".to_owned(),
+        "consultation_no_plan" => "After the consultation step, the coordinator ended the attempt without an accepted plan.".to_owned(),
+        _ => domain::owner_readable_blocker(reason, ru),
+    };
+    let question = if ru { "Как продолжить задачу?" } else { "How should the task continue?" };
+    let mut description = if ru {
+        format!("Автоматическое восстановление не помогло. Причина — {blocker}")
+    } else {
+        format!("Automatic recovery could not continue. Reason — {blocker}")
+    };
+    for detail in explanation.into_iter().chain(authored.as_ref().map(|question| {
+        question.description.as_deref().unwrap_or(&question.text)
+    })) {
+        description.push_str("\n\n");
+        description.push_str(detail);
+    }
+    let details = if ru {
+        ["Сразу начать новую попытку с сохранённого состояния.",
+         "Подготовить другой план с учётом уже выполненной работы и вашего комментария.",
+         "Начать новую попытку через 30 минут."]
+    } else {
+        ["Start a new attempt now from the retained state.",
+         "Prepare a different plan using the retained work and any direction you add.",
+         "Start a new attempt in 30 minutes."]
+    };
+    let actions = super::INTERRUPTION_OPTIONS;
+    let options = authored.map_or_else(
+        || ["Retry now", "Make a different plan", "Retry in 30 minutes"]
+            .into_iter().zip(details).enumerate()
+            .map(|(index, (label, detail))| json!({"label":label,"detail":detail,"recommended":index==1}))
+            .collect::<Vec<_>>(),
+        |question| question.stored_options(),
+    );
+    let labels: Vec<_> = options.iter().filter_map(super::waits::option_label).collect();
+    let id = format!("pq_{}", uuid::Uuid::new_v4().simple());
+    db.execute(
+        "INSERT INTO pending_questions(id,task_id,dedup_key,text,options_json,status,created_at)
+         VALUES (?,?,?,?,?,'open',?)",
+        (&id, task, format!("runtime:loop:{id}"), question, json!(options).to_string(), crate::now()),
+    )?;
+    if let Some(fields) = evidence.as_object_mut() {
+        fields.remove("technical_stop");
+        fields.remove("technical_consultation");
+    }
+    evidence["reason"] = json!(reason);
+    evidence["strategy"] = json!("repair");
+    evidence["instruction"] = json!(super::strategy_instruction("repair"));
+    evidence["switch_coordinator"] = json!(false);
+    evidence["owner_question"] = json!(id);
+    evidence["authored_option_labels"] = json!(labels);
+    evidence["authored_option_ids"] = json!(actions);
+    let continuation = event_tx(db, task, "AUTOMATIC_CONTINUATION", evidence)?;
+    loop_guard::broken_tx(db, task, history, "stop", "ask_owner", json!([]),
+        json!({"stop":reason,"question_id":id,"continuation_event":continuation}))?;
+    super::waits::record_question_scope_tx(db, task, &id, None, Some(&description))?;
+    event_tx(db, task, "USER_QUESTION_REQUESTED", json!({
+        "question_id":id,"question":question,"description":description,
+        "options":labels,"option_ids":actions,
+        "recommended":options.iter().position(|option| option["recommended"]==true).map(|i| i+1),
+        "resume_state":TaskState::Recovering.as_str(),"revision":revision,"blocker":reason,
+        "asked_by":"runtime","runtime_loop":{"key":history.key,"stop":reason,
+            "coordinator_recovery":true,"continuation_event":continuation},
+    }))?;
+    domain::state_tx(db, task, TaskState::WaitingUser, Some(reason))?;
+    Ok(TaskState::WaitingUser)
+}
+
 /// Every strategy for this loop is used up: the runtime pauses the task itself with a
 /// recorded report ([`crate::lifecycle::runtime_pause`]) instead of asking the owner.
 /// A fresh `repair` continuation is recorded first, so the owner's Resume (or message)
@@ -66,6 +171,10 @@ fn exhausted_tx(
         .collect();
     if !detail.is_empty() {
         blocked.push_str(&format!(" ({})", detail.join("; ")));
+    }
+    if coordinator_cannot_continue(reason, &details) {
+        details["consultation"] = consultation;
+        return coordinator_question_tx(db, task, revision, reason, history, details, Some(stop_text), None);
     }
     let resume_state = details["resume_state"].clone();
     for key in ["owner_question", "technical_stop", "technical_consultation"] {
@@ -255,6 +364,7 @@ pub fn mediate_legacy_stop_tx(db: &Transaction<'_>, task: &str) -> CoreResult<bo
          WHERE q.task_id=?1 AND q.status='open' AND q.assignment_ref IS NULL
            AND json_extract(e.payload_json,'$.revision')=?2
            AND json_extract(e.payload_json,'$.consultation_request') IS NULL
+           AND coalesce(json_extract(e.payload_json,'$.runtime_loop.coordinator_recovery'),0)=0
            AND coalesce(json_extract(e.payload_json,'$.asked_by'),'runtime')='runtime'
            AND ((q.dedup_key='runtime:stop:'||q.id AND json_extract(e.payload_json,'$.runtime_stop')=1)
              OR (q.dedup_key LIKE 'runtime:loop:%' AND json_type(e.payload_json,'$.runtime_loop')='object'))
@@ -439,6 +549,11 @@ pub fn finish_consultation_tx(
             let authored =
                 authored.ok_or(CoreError::Refused("technical_recovery_invalid_question"))?;
             details["consultation_event"] = json!(event);
+            if coordinator_cannot_continue(field("reason")?, &details) {
+                coordinator_question_tx(db, task, revision, field("reason")?, &history,
+                    details, Some(field("text")?), Some(authored))?;
+                return Ok(());
+            }
             exhausted_tx(
                 db,
                 task,

@@ -2,7 +2,7 @@
   <img src="./assets/logo.png" alt="Cortex logo" width="120" />
 </p>
 
-When automatic recovery reaches a technical stop, the task's coordinator reviews its retained evidence and chooses an available recovery action. Workspace opens a decision for the owner when the coordinator explicitly requests one. [Technical recovery](docs/features/task-lifecycle/index.md#technical-recovery-decisions)
+When automatic recovery reaches a technical stop, the task's coordinator reviews its retained evidence and chooses an available recovery action. If the coordinator cannot continue after recovery, Workspace asks how to proceed. The question shows the blocker and the available next steps. [Technical recovery](docs/features/task-lifecycle/index.md#technical-recovery-decisions)
 
 Workspace can leave locally installed dependencies and build caches in a worker checkout when it transfers source changes back to the project. This also works when the destination has no copy of that cache. [Retained checkout decisions](docs/features/workspaces-and-integration/index.md#retained-checkout-decisions)
 

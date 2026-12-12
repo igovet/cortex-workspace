@@ -3,7 +3,7 @@
 //! replan; a second such dead end of the same node pauses the task with the runtime's
 //! report; a task with no next action is found by the stall watchdog, handed to the
 //! technical stop once and then paused; a resume never restarts the same loop. None of
-//! these is an owner question.
+//! these requires owner input. An exhausted coordinator planning attempt opens a question.
 mod support;
 use cortex_core::{
     channels::{self, Principal},
@@ -274,27 +274,42 @@ fn russian_task_gets_a_russian_report_and_old_russian_labels_still_answer() {
 }
 
 #[test]
-fn a_coordinator_turn_without_a_plan_after_the_consultation_is_paused_by_the_runtime() {
-    use lifecycle::automatic::consultation_dead_end_tx;
+fn a_coordinator_turn_without_a_plan_after_consultation_asks_how_to_continue() {
+    use lifecycle::automatic::{consultation_dead_end_tx, mediate_legacy_stop_tx, owed, resume_tx};
     let (_project, store, _owner) = setup();
     store
         .write(|db| {
             db.execute("UPDATE runtime_tasks SET state='PLANNING'", [])?;
-            // Not after a consultation: nothing to guard.
             assert!(!consultation_dead_end_tx(db, "t")?);
             event_tx(db, "t", "AUTOMATIC_RESUMED", json!({"stop_event":1,"evidence":{"strategy":"consult"}}))?;
-            // No coordinator turn has ended since the resume.
             assert!(!consultation_dead_end_tx(db, "t")?);
             event_tx(db, "t", "NATIVE_COORDINATOR_CONTINUED", json!({"state":"PLANNING"}))?;
-            assert!(consultation_dead_end_tx(db, "t")?, "the runtime pauses the task");
-            assert_eq!(open_questions(db)?, 0);
-            assert_eq!(domain::task_tx(db, "t")?.0, cortex_core::TaskState::Paused);
-            let report = reports(db)?;
-            assert_eq!(report.len(), 1);
-            assert_eq!(report[0]["situation"], "consultation_no_plan");
-            // Paused once: a paused task is not planning, nothing more is recorded.
+
+            assert!(consultation_dead_end_tx(db, "t")?);
+            assert_eq!(open_questions(db)?, 1);
+            assert_eq!(domain::task_tx(db, "t")?.0, cortex_core::TaskState::WaitingUser);
+            assert!(reports(db)?.is_empty());
+            let raw: String = db.query_row(
+                "SELECT payload_json FROM runtime_events WHERE task_id='t' AND type='USER_QUESTION_REQUESTED'",
+                [], |row| row.get(0),
+            )?;
+            let card: Value = serde_json::from_str(&raw)?;
+            assert!(card["description"].as_str().unwrap().contains("without an accepted plan"));
+            assert_eq!(card["asked_by"], "runtime");
+            assert_eq!(card["option_ids"], json!(["retry_now","other_approach","retry_later"]));
+            assert_eq!(card["recommended"], 2);
+            let id = card["question_id"].as_str().unwrap();
             assert!(!consultation_dead_end_tx(db, "t")?);
-            assert_eq!(reports(db)?.len(), 1);
+            assert!(!mediate_legacy_stop_tx(db, "t")?);
+            assert_eq!(open_questions(db)?, 1);
+
+            assert!(lifecycle::waits::answer_tx(db, "t", id, "Make a different plan", "text", None)?);
+            assert_eq!(open_questions(db)?, 0);
+            let next = owed(db, "t")?.unwrap();
+            assert_eq!(next.evidence["owner_choice"], "other_approach");
+            assert!(resume_tx(db, "t", next.event)?.is_some());
+            assert_eq!(domain::task_tx(db, "t")?.0, cortex_core::TaskState::Planning);
+            assert!(!consultation_dead_end_tx(db, "t")?);
             Ok(())
         })
         .unwrap();

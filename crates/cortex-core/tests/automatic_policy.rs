@@ -591,11 +591,9 @@ fn a_resumed_runtime_pause_waits_for_live_workers_and_never_asks() {
 /// A degenerate model turn never runs on the same model again: its continuation is at
 /// least an escalated rung and moves the coordinator to another model.
 /// A coordinator that keeps ending turns without a plan, a result or a question has
-/// already burned its turns on every rung: the first sighting runs the senior consultation, the second moves
-/// the coordinator to another model (`reassign`), and the third is the runtime's own
-/// pause (`LOOP_BROKEN` action `runtime_pause`), never the two further rungs of the full ladder.
+/// exhausted its retries after consultation and reassignment. The owner chooses how to proceed.
 #[test]
-fn a_silent_coordinator_is_consulted_first_then_reassigned_and_only_then_paused() {
+fn a_silent_coordinator_is_consulted_then_reassigned_then_asks_the_owner() {
     let (_p, s, task, _) = start(true);
     for (n, strategy) in [(1i64, "consult"), (2, "reassign")] {
         s.write(|db| {
@@ -622,25 +620,26 @@ fn a_silent_coordinator_is_consulted_first_then_reassigned_and_only_then_paused(
         );
         assert_eq!(
             support::coordinator_asks_for_recovery(db, &task)?,
-            TaskState::Paused
+            TaskState::WaitingUser
         );
         assert!(automatic::owed(db, &task)?.is_none());
         Ok(())
     })
     .unwrap();
     assert_eq!(event_count(&s, &task, "LOOP_BROKEN"), 1);
-    assert_eq!(support::count(&s, "pending_questions"), 0);
+    assert_eq!(support::count(&s, "pending_questions"), 1);
     let report: Value = s
         .read(|db| {
             Ok(serde_json::from_str(&db.query_row(
-                "SELECT payload_json FROM runtime_events WHERE task_id=? AND type='TASK_PAUSED_BY_RUNTIME'",
+                "SELECT payload_json FROM runtime_events WHERE task_id=? AND type='USER_QUESTION_REQUESTED'",
                 [&task],
                 |row| row.get::<_, String>(0),
             )?)?)
         })
         .unwrap();
-    let message = report["message"].as_str().unwrap();
-    assert!(message.contains("senior consultation; reassignment"), "{message}");
+    assert_eq!(report["blocker"], "coordinator_no_progress_limit");
+    assert_eq!(report["option_ids"], json!(["retry_now","other_approach","retry_later"]));
+    assert_eq!(event_count(&s, &task, "TASK_PAUSED_BY_RUNTIME"), 0);
 }
 
 #[test]

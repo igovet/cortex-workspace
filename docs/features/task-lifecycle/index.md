@@ -824,12 +824,11 @@ normally become an `AUTOMATIC_CONTINUATION` with recorded evidence and the next
 rung of the **strategy ladder**, enter RECOVERING
 (`automatic_continuation_pending`), and resume with a fresh plan
 (`AUTOMATIC_RESUMED`) once the host has settled the processes. Infrastructure
-interruptions use the same rung and the waits described below. When the runtime
-cannot disclose a work failure that exhausted every strategy, or a coordinator
-interruption reaches the sixth series without progress, it runs the bounded
-technical recovery consultation and then
-[pauses the task itself](../failures-and-cancellation/index.md#the-runtimes-own-pause)
-with a recorded report; it never asks the owner about a process matter. A driver that ends starts a follower for any owed continuation with
+interruptions use the same rung and the waits described below. When coordinator
+recovery is exhausted, Workspace enters WAITING_USER with a question naming the
+blocker and offering immediate retry, a different plan or retry after 30 minutes.
+Other exhausted loops can use [the runtime’s own pause](../failures-and-cancellation/index.md#the-runtimes-own-pause)
+with a recorded report. A driver that ends starts a follower for any owed continuation with
 backoff (0.2 s doubling to 30 s), without the Workspace scheduler tick; the scheduler's safety tick also follows owed
 continuations.
 
@@ -863,8 +862,8 @@ action `infrastructure_wait`, then resumes on the same approach after 5, 15, 30
 and then 60 minutes per recurrence. For an already-running coordinator turn
 interrupted with an unknown outcome, the sixth series instead records
 a recovery consultation for the same coordinator with the recorded reason. If
-the coordinator asks the owner, the owner can retry immediately, retry after
-30 minutes, or give new direction. Verification is still required. The series
+recovery is exhausted, the owner chooses immediate retry, a different plan or
+retry after 30 minutes. Verification is still required. The series
 survives restart and resets on real progress, not on a newly accepted plan.
 Worker retry and service restart policies are unchanged. See
 [transient engine failures](../failures-and-cancellation/index.md#transient-engine-failures).
@@ -1360,9 +1359,9 @@ question or an owner action leaves the task waiting.
 ### Dead ends never loop
 
 The runtime never repeats an identical turn forever and never waits without someone who
-acts next. When its bounded strategies are used up it
-[pauses the task itself](../failures-and-cancellation/index.md#the-runtimes-own-pause)
-with a report; it never asks the owner about a process matter.
+acts next. An exhausted coordinator recovery opens a question with the recorded
+blocker and a choice of next actions. The dependency and watchdog paths below
+can use [the runtime’s own pause](../failures-and-cancellation/index.md#the-runtimes-own-pause).
 
 - **Empty dependency decisions.** Each dependency decision turn has a 10-minute budget of
   its own, counted from prompt delivery and shown to the coordinator in the turn's `limits`
