@@ -367,7 +367,7 @@ export function NewPage(props: { route: Extract<Route, { name: "new" }> }) {
           <Show when={titleState() === "empty"}><dd><span class="muted">Written from your description. Click the title to change it.</span></dd></Show>
           <Show when={titleState() === "naming"}><dd><span class="shimmer">{draftTitle()}</span> <span class="faint">Naming…</span></dd></Show>
           <Show when={titleState() === "named"}><dd><FieldEdit label="Task title" value={title()} save={saveTitle} closed={{ class: "tt ws-edit", text: saved => saved }} /></dd></Show>
-          <Show when={titleState() === "failed"}><dd><FieldEdit label="Task title" value={draftTitle()} save={saveTitle} closed={{ class: "tt muted ws-edit", text: saved => saved }} /></dd><dd class="row"><span class="cap st-warn">Title not generated</span><button class="btn btn-sm" onClick={generate}>Retry</button></dd></Show>
+          <Show when={titleState() === "failed"}><dd><FieldEdit label="Task title" value={draftTitle()} save={saveTitle} closed={{ class: "tt muted ws-edit", text: saved => saved }} /></dd><dd class="row"><span class="cap st-warn">Title not generated</span></dd></Show>
         </dl></Show>
         <Show when={hasTaskPanel()} fallback={<Show when={!noGit()}><TaskCheckout /><Target hint={`Git default branch. The task stops at ${step()} for your confirmation.`} /></Show>}>
           <Show when={docked()} fallback={<div class="task-workspace__inline"><TaskWorkspace /></div>}>{mount =>

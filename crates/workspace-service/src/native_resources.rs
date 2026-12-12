@@ -794,6 +794,11 @@ impl From<&crate::native_command_scope::Placement> for Destination {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HardLimit {
+    Missing,
+    Malformed,
+    Unbounded,
+    Finite { bytes: u64, current: Option<u64> },
+}
 
 /// [`COMMAND_ADMISSION_BOUND`], or a test's shorter bound: how long a parked command
 /// (one whose call already answered "queued") may still wait for launch admission.
@@ -804,11 +809,6 @@ pub(super) fn command_admission_bound() -> Duration {
         .unwrap_or(COMMAND_ADMISSION_BOUND);
     #[cfg(not(test))]
     COMMAND_ADMISSION_BOUND
-}
-    Missing,
-    Malformed,
-    Unbounded,
-    Finite { bytes: u64, current: Option<u64> },
 }
 
 impl HardLimit {
@@ -1706,10 +1706,6 @@ async fn wait_cancellation(mut cancel: Option<tokio::sync::watch::Receiver<bool>
     std::future::pending::<()>().await;
 }
 
-pub(super) async fn command_channel<F>(
-    executor: &Arc<StoreExecutor>,
-    identity: &channels::Identity,
-    argv: &[String],
 /// Keeps a test's admission fixtures for a launch the caller moves onto its own task.
 #[cfg(test)]
 pub(super) fn carry_fixtures<F>(
@@ -1730,6 +1726,10 @@ where
     }
 }
 
+pub(super) async fn command_channel<F>(
+    executor: &Arc<StoreExecutor>,
+    identity: &channels::Identity,
+    argv: &[String],
     placement: &crate::native_command_scope::Placement,
     payload_pid: Option<u32>,
     wire_cancel: Option<cortex_engine::broker::CommandRequest>,

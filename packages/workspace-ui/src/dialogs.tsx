@@ -11,6 +11,7 @@ import { I, MenuItem, Modal, Pop, useWantOverview } from "./kit";
 import { ActionBar, Row, Whole } from "./layout";
 import { behindTarget, checksLine, conflictFacts, fileName, mergeControls, finishBlocked, noCommitReason, needsOverride, repoOf, targetOptions, taskCheckout, worktreeWork } from "./review-model";
 import { automaticFinishTarget, automaticFinishOffer, clock, finishUpdateState, ownerHold, queuedSquash, sameBranch } from "./selectors";
+import { queuedMergeText } from "./queued-copy";
 import { same as sameData } from "./stable";
 import { acceptBlocked } from "./review-model";
 import { CHECK_ICON } from "./worker";
@@ -200,11 +201,11 @@ function Merge(props: { d: Of<"merge">; onClose: () => void }) {
   // A squash of the task's own worktree whose target moved on brings the target in first; Cortex then re-verifies.
   const updatesFirst = () => !same() && how() === "squash" && isBound() && !!behind();
   // Cortex is updating the task after a Finish: nothing to confirm until the new result is ready.
-  const [started, setStarted] = createSignal<string>();
+  const [mergesByItself, setMergesByItself] = createSignal<boolean>();
   const [queuedNote, setQueuedNote] = createSignal<string>();
   const queued = () => queuedSquash(t())?.text ?? queuedNote();
-  const updating = () => finishUpdateState(t()) ?? (started() ? { kind: "updating" as const, target: target(), merges: started()!.includes("by itself"),
-    text: started()!.includes("by itself") ? `Updating from ${target()}… then merging automatically when checks pass` : `Updating from ${target()}…` } : null);
+  const updating = () => finishUpdateState(t()) ?? (mergesByItself() === undefined ? null : { kind: "updating" as const, target: target(), merges: mergesByItself()!,
+    text: mergesByItself()! ? `Updating from ${target()}… then merging automatically when checks pass` : `Updating from ${target()}…` });
   // Its own confirmation: the update changes the reviewed tree and withdraws an acceptance, so it is never one press here.
   const update = () => ws.open({ kind: "update", taskId: t().id });
   // A result without acceptance is accepted for exactly this version on confirmation, then merged;
@@ -264,8 +265,12 @@ function Merge(props: { d: Of<"merge">; onClose: () => void }) {
         setRefusal({ outcome: done.outcome, message: done.message, digest: result.digest, version: result.version, target: destination });
         if (ws.store.receipt()?.requestId === done.requestId) ws.store.clearReceipt();
       }
-      if (done.ok && done.outcome === "queued_for_release") { setQueuedNote(done.message || "Cortex will merge as soon as the other task releases its files"); return; }
-      if (done.ok && done.outcome === "updating_from_target") { setStarted(done.message || "Updating"); return; }
+      if (done.ok && done.outcome === "queued_for_release") {
+        const q = done.queuedSquash;
+        setQueuedNote(q ? queuedMergeText(q.target || target(), q.holderTitle || q.holder, q.files) : "The merge will run as soon as the other task releases its files");
+        return;
+      }
+      if (done.ok && done.outcome === "updating_from_target") { setMergesByItself(!!done.updatingTarget?.merges); return; }
       if (done.ok) props.onClose();
     })().finally(() => { working = false; }), control);
   };

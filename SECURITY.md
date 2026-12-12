@@ -3399,29 +3399,39 @@ The Cortex Workspace desktop slice has a user-level machine service that owns th
   never in the project; `short-text.log` gets route and outcome codes only. Paired phones may use the
   side-chat actions for a named task, like task drafts.
 - The settings assistant (`machine.call` `settings.assistant`, "Auto configuration", see
-  [settings assistant](docs/features/settings-assistant/index.md)) is the one model session that may change
-  machine settings, and only through its own tool channel. It runs in the hardened engine session of the
+  [settings assistant](docs/features/settings-assistant/index.md)) never changes settings by itself. Goal presets are
+  compiled locally by the service without a model. A free-text message runs in the hardened engine session of the
   drafts above (no shell, edit, network or delegation tool, a private machine-level working folder, never a
   project) with exactly one MCP server served in-process over the verified broker (private socket, one-time
-  token, caller must descend from the engine process this run started). Its five tools (`read_settings`,
-  `read_models`, `read_plans`, `validate_configuration`, `apply_configuration`) are advertised with schemas;
-  `read_models` lists only the models the owner switched on, and validate and apply refuse any change to the
-  `enabled` lists and any reference to a switched-off model;
-  a permission request or tool call outside them rejects the reply. Every tool reply passes a scrub that
+  token, caller must descend from the engine process this run started). Its tools (`read_settings`,
+  `read_models`, `read_plans`, `propose_configuration`) are advertised with schemas; `apply_configuration` is
+  refused (`owner_confirmation_required`). `propose_configuration` only stages a preview of a preset plus exact work
+  primaries, which the service validates; a model cannot submit routing, MCP or connection values. Only the owner's
+  separate confirm action applies a preview, and it recomputes and compares the revision-bound preview first
+  (`preview_stale`). Models that are switched off, unselected or missing are refused, and the `enabled` lists are never
+  changed. A model outside the automatic provider pool is never given tiers, preferred work, tier efforts, quota windows
+  or auxiliary jobs by a generated preview or a proposal: a generated auxiliary job outside the pool is refused before
+  staging, and a proposal that newly does so is refused with the fields named, never rewritten into another proposal. A tool call outside the channel rejects the reply. Every tool reply passes a scrub that
   removes secret-named fields, credential-like texts, launch commands, environments, endpoints and absolute
   paths; read tools send the models and plan facts of the owner's own settings to the provider of the
-  chosen route. Writes only reach the `routing`, `model_availability`, `auxiliary_models` and
-  `user_defaults` surfaces through `config.save` (the Settings screens' own validated, revision-checked
-  save, owner lock held), never accounts, connections, credentials or MCP servers; a stale base revision is
-  refused, a part-way failure restores the written surfaces, and each apply keeps its previous values for a
-  revision-checked Undo. The chat is kept only in the service state directory
-  (`settings-assistant/chat.json`, 0600, 60 exchanges, 12 applies), is not a task, writes to no project
-  store and is not in the remote-device allowlist. Which engine runs it is the automatic coordinator
-  selection for the owner's chosen goal; no paid call is made without the owner opening the chat.
+  chosen route. A confirmed preview writes only the `routing`, `model_availability`, `auxiliary_models`, `user_defaults`
+  and `connection_limits` surfaces and the MCP usage policy of already configured servers, through the Settings
+  screens' own validated, revision-checked saves (owner lock held), or into an inactive named profile (never
+  `infinity`, never the active settings). The MCP policy change can only narrow existing `allowed_tools`,
+  `always_load_tools` and `network` values; it never adds a server, tool, permission, launch field, credential
+  or endpoint, and never touches accounts or connections. A stale base revision is refused, a part-way failure
+  restores the written surfaces, and each apply keeps its previous values for a revision-checked Undo. Turning a
+  model off or removing it from the catalogue removes its exact references from the active routing and every saved
+  profile in one journaled transaction (`routing_cleanup.rs`); it only deletes references and never adds access.
+  The chat is kept only in the service state directory (`settings-assistant/chat.json`, 0600, 60 exchanges,
+  12 applies), is not a task, writes to no project store and is not in the remote-device allowlist. For a custom message, the owner can explicitly choose
+  a Claude or Codex assistant model; Auto instead selects the coordinator for the chat's remembered goal (Balanced when
+  none). This choice runs only free-text replies and is independent of the generated routing. Choosing a preset compiles
+  locally and makes no paid call.
 - Remote access (built, no-paid tests only, not qualified; nothing verified on a physical Android device
   or through a relay): off by default; when the owner turns it on, the service binds an iroh UDP endpoint
-  that uses no n0 public relay and no n0 address lookup. Each remote stream goes to a fresh local-socket
-  connection, and every request first passes a closed, fail-closed allowlist
+  that uses no n0 public relay and no n0 address lookup. Each remote stream uses a private socket pair with a service-assigned phone origin.
+  Every request first passes a closed, fail-closed allowlist
   (`crates/workspace-service/src/remote_policy.rs`): every `remote.*` method, `service.stop`,
   `terminal.*`, `voice.*`, file saves, all Git write actions, native login, package install and rollback,
   and unknown methods are refused. A paired phone can still start and steer work and change machine and
@@ -4316,6 +4326,8 @@ Unconfined ACP engine launches use a transient user scope when the full property
 
 Both Workspace service units set `MemoryHigh=80%`. Brokered command admission considers known hard-limit headroom at the selected destination and relevant ancestors, rather than treating a sibling scope as the service leaf. Kernel throttling remains separate from admission.
 
+The Linux service units set `ManagedOOMPreference=omit` for the controller cgroup. The memory-pressure preference applies where `systemd-oomd` honors its cgroup ownership and extended attributes. Engine and command scopes and verification slices remain eligible under the monitored ancestor.
+
 Each supervised command also runs in its own transient systemd user scope (`systemd-run --user --scope`, bound to the service unit), a sibling of the service cgroup, with `MemoryHigh` at 60% and `MemoryMax` at 75% of RAM and `OOMPolicy=continue`. A runaway command is throttled or OOM-killed alone and cannot stall the service; the command settles as a normal failed command (`failure: out_of_memory`, with an "out of memory (N GB)" line in its output) and the task continues. The Landlock ruleset is unchanged. Without a usable `systemd-run` (no user bus) commands launch directly in the service cgroup as before. A runtime-run verification command cannot be wrapped by `systemd-run` (its Landlock ruleset is entered in its own `pre_exec`), so both shipped user units set `OOMPolicy=continue` (a kernel OOM kill of one such child no longer stops the service) and the command gets a budgeted transient user slice instead: the runtime asks the user manager for `cortexverify<pid>x<n>.slice` (`MemoryMax` 70% of RAM, `MemoryHigh`, no swap, low CPU weight, bound to the service unit), opens that slice's `cgroup.procs` before the fork, and the child writes `0` to the already open descriptor in `pre_exec`, after which a write to an open descriptor is not subject to its ruleset. The slice is a resource-accounting boundary only: the child's Landlock confinement, environment and credentials are unchanged and no new path is granted. All active slices together are budgeted 80% of RAM. A kernel OOM kill inside a slice settles that command alone (`failure: command_out_of_memory`, an incomplete observation that the runtime reruns once and then waits on, never replans), the slice is killed (`cgroup.kill`) and stopped when the command ends or the service receives SIGTERM, and slices left by a killed service are swept at the next start. Without a user manager or a delegated memory cgroup the command runs unbudgeted. On Linux the runtime attempts to set its `oom_score_adj` to at least 800 and above the service's adjustment where the 1000 ceiling permits, without lowering the child's existing value or changing the service. Missing procfs or denied adjustment leaves launch best effort; the preference does not guarantee the kernel's victim choice and grants no access. A service stop on SIGTERM is bounded to 20 seconds so it completes inside `TimeoutStopSec=30s`; unfinished steps are recovered from the store at the next start.
 
 The owner's `Set up Git` answer to a project-observation path-limit question authorizes exactly one runtime-owned action per stop: `git init` in the verified project folder when it is in no repository, local ignore rules for generated folders in that repository's `info/exclude`, and one repeated observation. It writes no tracked file, never touches a repository other than the folder's own, and is recorded as `PROJECT_GIT_SETUP`. The ignore set is decided by rule, without another question: the well-known generated folders, directories the project's own `.gitignore` already matches (Git decides; no rule is written for them and they do not count toward a parent's size), and any other untracked directory that holds no tracked file and no nested checkout and at least 20,000 entries over all levels (the smallest such directory; the project folder itself is never ignored). Rules go only into `info/exclude`; the recorded `PROJECT_GIT_SETUP` lists the size-based ones (`heavy`) and how many directories the `.gitignore` already matched (`gitignored`). Ignore rules are not access controls and grant nothing.
@@ -4360,7 +4372,7 @@ effective uid 0 for this user with the name `sudo`; the helper then makes itself
 undumpable and refuses a stdout pipe that another readable process of the owner
 holds, so the answer reaches only sudo's own pipe. Then the service opens the
 prompt "Password for sudo", naming sudo's command line, cwd, project, task and
-worker, on the desktop and on paired phones (`askpass.list`/`askpass.answer`).
+worker, on the desktop and on paired phones. When available, the card displays the helper's challenge as text, not as verified evidence of the account or factor.
 Only the waiting command waits; the task's other work goes on.
 
 The password is sent once in `askpass.answer`, moved into the waiting helper and
@@ -4375,16 +4387,17 @@ receipt's `sudo_prompts` lists how each prompt ended (`answered`, `cancelled`,
 and sudo's own credential cache applies after a correct password. `pkexec` uses
 the desktop's polkit agent on the machine's own screen, not this prompt.
 
-**Phone.** A paired phone may list prompts and send a cancel; it may send a
-password only while Settings, Remote access, "Passwords and tokens from phones"
+**Phone.** A paired phone may list prompts and send a cancel; it may send, remember or explicitly reuse a password only while Settings, Remote access, "Passwords and tokens from phones"
 (formerly "Sudo passwords from phones"; the stored setting is unchanged) is on
 (the default, by owner decision). The password then crosses the paired,
 end-to-end encrypted remote channel and, if one is used, the relay as ciphertext.
 The setting is kept in `askpass.json` (0600) in the service's state directory and
 changed only by the owner-only `remote.sudo.set`, which the remote policy refuses
-to a phone like every `remote.*` method.
+to a phone like every `remote.*` method. Turning that setting off, turning remote access off, or revoking a device clears phone-origin entries; re-enabling does not restore them. `askpass.forget {}` clears all saved entries and is allowed from either authenticated surface, even with phone answers off. It does not clear sudo's own cache.
 
-**Limits.** This is a same-user boundary. Code already running as the owner with
+**Timed reuse.** The default answer is not saved. An explicit remember action holds an AES-256-GCM ciphertext and a separate ephemeral key in service memory, scoped to the current machine user, project and task. The fixed monotonic 1-, 3-, 8- or 24-hour deadline does not slide. At explicit saved use, the service rechecks the exact pending prompt and helper, caller, task and ordinary command authority before writing once. Expiry, task stop or settlement, project removal and service shutdown or restart make saved use unavailable. A later challenge in the same invocation after saved use evicts the entry used and requires manual input. It is not proof of an incorrect password: sudo may be asking for a different account or factor. Cortex does not retry the answer or rerun the command.
+
+**Limits.** Encryption protects against exposure of the cached ciphertext alone, not compromise of the live service, OS memory capture, or copies outside the controlled buffers. This is a same-user boundary. Code already running as the owner with
 the host command's environment can start its own `sudo -A` (and so a genuine
 prompt naming that command), and hostile same-user code can still observe input
 through other means (for example an X11 keylogger, or a reader it hides from the

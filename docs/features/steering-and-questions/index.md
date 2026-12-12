@@ -352,7 +352,10 @@ is bound to the recorded message and plan revision. A replacement plan removes
 the confirmed exclusions and their execution dependencies. The runtime keeps
 shared checks, checks whose applicability is unspecified, and independently owed
 peer checks. Per-command outcome bindings are declared before any scope reduction
-and stay bound to the exact command. Applicable results can be carried forward
+and stay bound to the exact command. A conflicting replacement names the zero-based
+verification command index and the inherited outcome IDs. When the replacement
+omits that explicit binding, the runtime applies the retained binding. Applicable
+results can be carried forward
 from the approved independent review. The remaining action still needs evidence
 of delivery and passing verification. An explicit exclusion that names an exact
 outcome ID, quotes its exact statement, or quotes an action that delivers
@@ -393,7 +396,14 @@ until it observes the process exit and releases capacity, or durably records
 that exit could not be confirmed. After the last worker ends, review does not
 wait for another steering reply after expiry; it still waits for the owned
 settlement. A full guidance reader queue delays delivery rather than ending
-a worker's active prompt or assignment-local question wait.
+a worker's active prompt or assignment-local question wait. Cortex records the
+original prompt's disposition when guidance needs an ACP cancel. If the
+cancel or reply remains unconfirmed and the process is observed to exit,
+recovery retries that worker assignment. Other workers continue.
+
+For a worker's question, the coordinator's reply interval starts when the
+service observes the ACP prompt write for that exact consultation. Waiting
+for coordinator admission and preparing its prompt use a separate interval.
 
 Queued (Queue) messages and messages during review or
 verification still wait for their boundary, and the ordinary replan (which revokes

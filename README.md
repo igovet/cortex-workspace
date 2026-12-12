@@ -77,7 +77,7 @@ manual copying. Coordinators and workers can select and read [published Workspac
 Coordinators and workers can also [propose a draft change](docs/cortex-workspace/local-task-execution.md#agent-proposals-for-saved-tasks) in their current project.
 A change that starts no work is saved without a question and shown in the task conversation. Adding a task to a sprint, whose queue may start it, waits until you allow the exact proposal, even in Auto mode.
 
-When you use **Send now** to ask for a replan while work is running, the coordinator can [stop the affected worker](docs/features/steering-and-questions/index.md#stop-a-worker-to-replan) without interrupting unrelated workers. Workspace shows the stop and its reason. Stopping does not undo changes or accept unfinished work. If the steering session waits for an engine startup slot, its reply timer starts after setup. During sustained host or cgroup memory pressure, new engine starts and brokered command launches can wait for recovery. Running commands continue. The Linux Workspace service uses a systemd memory pressure threshold of 80% of host RAM. On supported Linux user managers, ordinary native engines run in separate resource scopes.
+When you use **Send now** to ask for a replan while work is running, the coordinator can [stop the affected worker](docs/features/steering-and-questions/index.md#stop-a-worker-to-replan) without interrupting unrelated workers. Workspace shows the stop and its reason. Stopping does not undo changes or accept unfinished work. If the steering session waits for an engine startup slot, its reply timer starts after setup. During sustained host or cgroup memory pressure, new engine starts and brokered command launches can wait for recovery. Running commands continue. The Linux Workspace service sets its systemd memory reclaim threshold to 80% of host RAM and excludes the controller cgroup from eligible `systemd-oomd` memory-pressure candidates where the user manager supports that preference. Native engines and supervised commands use separate resource scopes on supported user managers.
 
 When an owner message removes work, the coordinator can ask the owner to confirm
 the affected outcomes and checks. The replacement plan keeps applicable evidence,
@@ -1767,8 +1767,7 @@ can be retried once through that route only if the supervisor proves the payload
 never started. Started or uncertain commands are not replayed. Auto answers an
 eligible host decision automatically; Guarded and Development ask you. If an approved host command needs
 a sudo password, the desktop or a paired phone shows a "Password for sudo"
-card. A failed passwordless sudo check still allows this prompt for an authorized host operation. The password goes to sudo once and is never stored or shown to a model;
-Settings, Remote access can turn off phone answers. See [outside commands and
+card. A failed passwordless sudo check still allows this prompt for an authorized host operation. **This time only** is the default. You can instead remember the password for 1, 3, 8 or 24 hours in encrypted service memory, then choose **Use saved password** on each eligible prompt in that task. Cortex never submits it automatically or shows it to a model. Settings, Remote access controls whether phones can send or remember it. See [outside commands and
 the sudo password prompt](docs/features/permissions-and-containment/index.md#outside-commands-and-the-sudo-password-prompt).
 
 A missing GitHub, Codex or Claude login, or sudo access, can become an owner

@@ -28,3 +28,12 @@
 .autocfg-change { display: flex; flex-direction: column; gap: 6px; }
 .autocfg-picked { margin: 0; }
 @media (max-width: 640px) { .autocfg-eng .ws-check { min-height: 44px; } .autocfg-eng .btn { min-height: 44px; } }
+/* On the phone sheet the tables flow in the sheet's one scroller: a second inner scroller inside the short feed hid its
+   bottom rows under the floating Latest pill. Each row's label takes the full width, its two values sit side by side below. */
+.autocfg.sidechat-sheet .autocfg-rows { max-height: none; overflow: visible; gap: 6px; }
+.autocfg.sidechat-sheet .autocfg-row { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); row-gap: 2px; }
+.autocfg.sidechat-sheet .autocfg-row > :first-child { grid-column: 1 / -1; }
+.autocfg.sidechat-sheet .autocfg-row[role="row"]:not(.cap) > :first-child { font-weight: 500; }
+/* Here the follow control stands in its own row below the feed, at the end of the line, instead of floating over the feed's
+   bottom edge: wide preview rows reach the panel's full width, so a floating Latest covered model names in them. */
+.autocfg .sidechat-follow > .pill-band { position: static; justify-content: flex-end; padding: 4px 12px; border-top: 1px solid var(--line); }

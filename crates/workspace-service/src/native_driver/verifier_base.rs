@@ -1,7 +1,7 @@
 //! The one run of a failed plan-supplied verification command against the task's base
 //! revision: a command that fails identically there fails before any change of the task,
 //! so the verifier is broken, not the product.
-use super::verification::VerificationIntent;
+use super::verification::{self, VerificationIntent};
 use super::*;
 use cortex_core::lifecycle::verification_repair as repair;
 
@@ -50,10 +50,14 @@ impl NativeHost {
         let base = checkout.worktree.as_ref().map(|w| w.base_sha.clone());
         let outcome = match &base {
             None => Base::NotChecked("no_recorded_base"),
-            Some(base) => self
+            Some(base) => match self
                 .run_on_base(task, owner, intent, checkout, base, argv, observation)
                 .await
-                .unwrap_or_else(|error| Base::NotChecked(error.code())),
+            {
+                Ok(outcome) => outcome,
+                Err(error) if error.code() == verification::SERVICE_STOPPED => return Err(error),
+                Err(error) => Base::NotChecked(error.code()),
+            },
         };
         let (verdict, reason, signature, receipt) = match outcome {
             Base::Ran(result) => (
@@ -129,6 +133,7 @@ impl NativeHost {
             crate::native_resources::Work::command(argv),
             false,
             || async {
+                verification::check_shutdown()?;
                 let (t, o, checking) = (t.clone(), o.clone(), checking.clone());
                 recv(self.executor.read(move |db| checking.check(db, &t, &o))?).await
             },
@@ -151,6 +156,9 @@ impl NativeHost {
         };
         drop(permit);
         let receipt = receipt?;
+        if receipt["observation"]["exit_code"].is_null() {
+            verification::check_shutdown()?;
+        }
         let roots = |path: &std::path::Path| {
             let mut roots = vec![path.to_string_lossy().into_owned()];
             roots.extend(path.canonicalize().map(|p| p.to_string_lossy().into_owned()));

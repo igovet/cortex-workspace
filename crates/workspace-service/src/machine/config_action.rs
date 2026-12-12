@@ -533,6 +533,63 @@ fn validation(field: &str, message: &str) -> Refused {
         json!({"field":field,"errors":[{"field":field,"code":"invalid_value","message":message}]}),
     )
 }
+/// Atomic slot-only update for a confirmed assistant proposal. Losing the
+/// revision check cannot leave a partial update across several connections.
+pub(super) fn assistant_limits(
+    config: &crate::Config,
+    value: &Value,
+    expected: &str,
+) -> Result<Value> {
+    let limits = value["maxConcurrentSessions"].as_object().ok_or_else(|| {
+        validation(
+            "connection_limits",
+            "needs a map of connection ids to slot counts",
+        )
+    })?;
+    let folder = reader::owner_folder(config)?;
+    let _lock = write::owner_lock(&folder)?;
+    let path = folder.join("connections.json");
+    let before = reader::read_plain(&path, true)?;
+    write::check("connections", expected, &write::token(before.as_deref()))?;
+    let input = registry_json::RegistryJson::parse(before.as_deref())?;
+    let mut registry = registry::normalize(&input.value)?;
+    let mut changed = 0;
+    let now = cortex_core::now();
+    for (id, cap) in limits {
+        let record = registry["connections"]
+            .get_mut(id)
+            .ok_or_else(|| validation("connection_limits", "names no registered connection"))?;
+        if !cap.as_u64().is_some_and(|n| (1..=64).contains(&n)) {
+            return Err(validation(
+                "maxConcurrentSessions",
+                "must be an integer from 1 through 64",
+            ));
+        }
+        if record["max_concurrent_sessions"] != *cap {
+            record["max_concurrent_sessions"] = cap.clone();
+            record["updated_at"] = json!(now);
+            changed += 1;
+        }
+    }
+    if changed == 0 {
+        return Ok(json!({"changed":0,"revision":expected}));
+    }
+    let body = input.bytes(&registry);
+    if body.len() > FRAME_BUDGET {
+        return Err(refuse(
+            "machine_reply_too_large",
+            "Connections exceed the native write limit.",
+        ));
+    }
+    write::check(
+        "connections",
+        expected,
+        &write::token(reader::read_plain(&path, true)?.as_deref()),
+    )?;
+    write::replace(&path, &body)?;
+    Ok(json!({"changed":changed,"revision":write::token(Some(&body))}))
+}
+
 fn update(
     config: &crate::Config,
     p: &Value,

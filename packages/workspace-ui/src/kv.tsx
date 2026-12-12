@@ -22,6 +22,6 @@ export function Kv(props: { rows: KvRow[] }) {
   };
   return <dl class="kv kv-split"><Keyed each={rows()} by={x => x.key}>{x =>
     <div class="kv-row" data-stack={kvStacks(x().r[1]) ? "" : undefined}>
-      <dt>{x().r[0]}</dt><dd class={x().r[2] ? "mono" : undefined} title={x().r[2] ? x().r[1] : undefined}>{x().r[1]}</dd>
+      <dt>{x().r[0]}</dt><dd class={x().r[2] ? "mono" : undefined} data-whole={x().r[2] ? x().r[1] : undefined}>{x().r[1]}</dd>
     </div>}</Keyed></dl>;
 }

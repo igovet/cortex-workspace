@@ -791,6 +791,495 @@ fn view(path: &Path, bytes: Option<&[u8]>, parsed: &Value, items: Vec<Section>) 
     // wider host-only reader environment.
     projection::profile_view(path, bytes, parsed, &current, Value::Null)["result"].clone()
 }
+// The generator only toggles existing values of these fields. Keep registry
+// launch data and the other portable policy fields out of its editable input.
+const ASSISTANT_MCP_FIELDS: [&str; 3] = ["allowed_tools", "always_load_tools", "network"];
+
+pub(in crate::machine) struct AssistantMcp {
+    raw: O,
+    key: &'static str,
+    saved: O,
+}
+
+fn invalid_assistant_mcp() -> Refused {
+    refuse(
+        "invalid_mcp_policy",
+        "The MCP registry or usage policy is invalid or unsupported. Check it in Settings; nothing was applied.",
+    )
+}
+
+impl AssistantMcp {
+    fn read(path: &Path, bytes: Option<&[u8]>) -> Result<Self> {
+        if let Some(b) = bytes {
+            write::user_defaults::exact_numbers(b)?;
+        }
+        let raw: O = serde_json::from_slice(bytes.unwrap_or(b"{\"servers\":{}}"))
+            .map_err(|_| invalid_assistant_mcp())?;
+        let document = value(&raw);
+        let key = if document.get("servers").is_some() {
+            "servers"
+        } else {
+            "mcpServers"
+        };
+        if document.get("version").is_some_and(|v| *v != 1)
+            || (key == "servers" && document.get("mcpServers").is_some())
+        {
+            return Err(invalid_assistant_mcp());
+        }
+        let observed = model::mcp::observation(path, bytes).map_err(|_| invalid_assistant_mcp())?;
+        if observed["ok"] != true
+            || observed["result"]["servers"]
+                .as_array()
+                .is_none_or(|rows| rows.iter().any(|row| row["valid"] != true))
+        {
+            return Err(invalid_assistant_mcp());
+        }
+        let item = Section {
+            bytes: bytes.map(<[u8]>::to_vec),
+            read_error: None,
+            observation: projection::Snapshot {
+                revision: json!(write::token(bytes)),
+                capture: capture_diagnostics("mcp_servers", bytes),
+            },
+        };
+        let saved = ordered_capture("mcp_servers", &item)?;
+        Ok(Self { raw, key, saved })
+    }
+
+    pub(in crate::machine) fn current(&self) -> Value {
+        let saved = value(&self.saved);
+        let policies = saved
+            .as_object()
+            .unwrap()
+            .iter()
+            .filter_map(|(name, spec)| {
+                if crate::native_mcp::installed_builtin(name) {
+                    return None;
+                }
+                let fields: serde_json::Map<_, _> = ASSISTANT_MCP_FIELDS
+                    .into_iter()
+                    .chain(["read_only_tools"])
+                    .filter_map(|key| spec.get(key).map(|v| (key.to_owned(), v.clone())))
+                    .collect();
+                Some((name.clone(), Value::Object(fields)))
+            })
+            .collect::<serde_json::Map<_, _>>();
+        Value::Object(policies)
+    }
+
+    // One validation and overlay for preview, named save and active save.
+    // Restoration is used only with a previous value from the guarded undo
+    // record (or from the same apply during rollback).
+    fn overlay(&mut self, path: &Path, next: &Value, restoring: bool) -> Result<()> {
+        let current = self.current();
+        let before = current.as_object().unwrap();
+        let after = next.as_object().ok_or_else(invalid_assistant_mcp)?;
+        if !before.keys().eq(after.keys()) {
+            return Err(invalid_assistant_mcp());
+        }
+        let mut registry = get(&self.raw, self.key).clone();
+        for (name, old) in before {
+            let old = old.as_object().unwrap();
+            let new = after[name].as_object().ok_or_else(invalid_assistant_mcp)?;
+            if !old.keys().eq(new.keys()) {
+                return Err(invalid_assistant_mcp());
+            }
+            let mut raw = get(&registry, name).clone();
+            let mut saved = get(&self.saved, name).clone();
+            for (key, wanted) in new {
+                let prior = &old[key];
+                if prior == wanted {
+                    continue;
+                }
+                let allowed = match key.as_str() {
+                    "network" => wanted.is_boolean() && (restoring || wanted == false),
+                    "allowed_tools" | "always_load_tools" => {
+                        wanted.as_array().is_some_and(|list| {
+                            list.iter().all(|v| {
+                                v.is_string()
+                                    && (restoring
+                                        || prior
+                                            .as_array()
+                                            .is_some_and(|existing| existing.contains(v)))
+                            })
+                        })
+                    }
+                    _ => false,
+                };
+                if !allowed {
+                    return Err(invalid_assistant_mcp());
+                }
+                set(&mut raw, key, O::from_value(wanted));
+                set(&mut saved, key, O::from_value(wanted));
+            }
+            if model::mcp::problem(name, &value(&raw), path).is_some() {
+                return Err(invalid_assistant_mcp());
+            }
+            set(&mut registry, name, raw);
+            set(&mut self.saved, name, saved);
+        }
+        set(&mut self.raw, self.key, registry);
+        Ok(())
+    }
+
+    pub(in crate::machine) fn project(mut self, next: &Value) -> Result<Value> {
+        let changed = self.current() != *next;
+        self.overlay(Path::new("mcp-servers.json"), next, false)?;
+        if changed {
+            self.body()?;
+        }
+        Ok(value(&self.saved))
+    }
+
+    fn body(&self) -> Result<Vec<u8>> {
+        let body = pretty(&self.raw);
+        if body.len() > FRAME_BUDGET {
+            return Err(refuse(
+                "machine_reply_too_large",
+                "MCP settings exceed the native write limit.",
+            ));
+        }
+        Ok(body)
+    }
+}
+
+pub(in crate::machine) fn assistant_mcp(
+    config: &crate::Config,
+    expected: &Value,
+) -> Result<AssistantMcp> {
+    let path = reader::owner_folder(config)?.join("mcp-servers.json");
+    let bytes = reader::read_plain(&path, true)?;
+    write::check(
+        "mcp_servers",
+        expected.as_str().unwrap_or(""),
+        &write::token(bytes.as_deref()),
+    )?;
+    AssistantMcp::read(&path, bytes.as_deref())
+}
+
+pub(in crate::machine) fn assistant_mcp_save(
+    config: &crate::Config,
+    expected: &Value,
+    next: &Value,
+    restoring: bool,
+) -> Result<Value> {
+    let folder = reader::owner_folder(config)?;
+    let path = folder.join("mcp-servers.json");
+    let _lock = write::owner_lock(&folder)?;
+    let mut mcp = assistant_mcp(config, expected)?;
+    if mcp.current() == *next {
+        return Ok(json!({"changed":false,"revision":expected}));
+    }
+    mcp.overlay(&path, next, restoring)?;
+    let body = mcp.body()?;
+    write::check(
+        "mcp_servers",
+        expected.as_str().unwrap_or(""),
+        &write::token(reader::read_plain(&path, true)?.as_deref()),
+    )?;
+    write::replace(&path, &body)?;
+    Ok(json!({"changed":true,"revision":write::token(Some(&body))}))
+}
+
+pub(in crate::machine) fn assistant_mcp_delta(saved: Option<&Value>, proposed: &Value) -> Value {
+    let Some(saved) = saved.and_then(Value::as_object) else {
+        return json!({"status":"section_absent"});
+    };
+    let current = proposed.as_object().unwrap();
+    let changed = saved
+        .iter()
+        .filter(|(name, policy)| current.get(*name).is_some_and(|value| value != *policy))
+        .count();
+    let reference_only = saved
+        .keys()
+        .filter(|name| !current.contains_key(*name))
+        .count();
+    let proposal_only = current
+        .keys()
+        .filter(|name| !saved.contains_key(*name))
+        .count();
+    json!({"status":"compared","count":changed + reference_only + proposal_only,
+        "changed":changed,"referenceOnly":reference_only,"proposalOnly":proposal_only})
+}
+
+/// Compare portable routing/default fields and summarize private registry sections.
+pub(in crate::machine) fn assistant_reference(
+    config: &crate::Config,
+    tokens: &Value,
+    proposed_mcp: &Value,
+) -> Result<Option<Value>> {
+    let folder = reader::owner_folder(config)?;
+    let bytes = reader::read_plain(&folder.join("routing-profiles.json"), true)?;
+    write::check(
+        "routing_profiles",
+        tokens["routing_profiles"].as_str().unwrap_or(""),
+        &write::token(bytes.as_deref()),
+    )?;
+    let Some(bytes) = bytes else {
+        return Ok(None);
+    };
+    let (_, parsed) = parse(Some(&bytes))?;
+    let Some(entry) = parsed["document"]["profiles"].get("infinity") else {
+        return Ok(None);
+    };
+    let settings = &entry["settings"];
+    let mut routing = json!({});
+    for k in [
+        "providers",
+        "enabled",
+        "models",
+        "auto_allow",
+        "pin",
+        "deny",
+        "tiers",
+        "quota_windows",
+        "coordinator_models",
+        "engine_affinity",
+    ] {
+        if let Some(v) = settings["routing"].get(k) {
+            routing[k] = v.clone();
+        }
+    }
+    // Historical per-model prompt text is not part of the sanitized baseline.
+    if let Some(engines) = routing["models"].as_object_mut() {
+        for engine in engines.values_mut() {
+            if let Some(policies) = engine["policy"].as_object_mut() {
+                for p in policies.values_mut() {
+                    if let Some(p) = p.as_object_mut() {
+                        p.remove("preferred_when");
+                    }
+                }
+            }
+        }
+    }
+    Ok(Some(json!({"routing":routing,
+    "coordinator":settings["user_defaults"]["defaults"]["coordinator"],
+    "mcpDelta":assistant_mcp_delta(settings.get("mcp_servers"), proposed_mcp),
+    "connectionLimits":settings["connections"].as_object().map(|saved| {
+        saved.iter().map(|(id, rule)| (id.clone(), rule["max_concurrent_sessions"].clone()))
+            .collect::<serde_json::Map<_, _>>()
+    })})))
+}
+
+/// Capture a validated candidate without first installing it on the machine.
+pub(in crate::machine) fn assistant_store(
+    config: &crate::Config,
+    request: &Value,
+    proposal: &Value,
+) -> Result<Value> {
+    let folder = reader::owner_folder(config)?;
+    let path = folder.join("routing-profiles.json");
+    let n = name(&request["name"])?;
+    if n == "infinity" {
+        return Err(refuse(
+            "protected_reference",
+            "Auto configuration does not replace infinity.",
+        ));
+    }
+    if unrepresentable_file(config).is_some() {
+        return Err(refuse(
+            "invalid_settings",
+            "Repair invalid settings before saving a generated profile.",
+        ));
+    }
+    let _lock = write::owner_lock(&folder)?;
+    let before = reader::read_plain(&path, true)?;
+    write::check(
+        "routing_profiles",
+        expected(request)?,
+        &write::token(before.as_deref()),
+    )?;
+    let (mut doc, parsed) = parse(before.as_deref())?;
+    if parsed["migrated_from"] == 1 {
+        return Err(refuse(
+            "profile_migration_required",
+            "Use Profiles to migrate the legacy profile file before generating a saved profile.",
+        ));
+    }
+    let dv = value(&doc);
+    if dv["active"] == n || dv["pending"]["profile"] == n {
+        return Err(refuse(
+            "profile_is_selected",
+            "Select a different profile before replacing this named profile without activation.",
+        ));
+    }
+    let exists = dv["profiles"].get(n).is_some();
+    if exists && request["replace"] != true {
+        return Err(refuse(
+            "profile_exists",
+            "That profile already exists. Preview again with replacement selected.",
+        ));
+    }
+    if !exists && dv["profiles"].as_object().unwrap().len() >= 32 {
+        return Err(refuse(
+            "too_many_profiles",
+            "At most 32 profiles are supported.",
+        ));
+    }
+    let items = snapshot(&folder);
+    for (s, item) in SECTIONS.iter().zip(&items) {
+        if let Some(e) = &item.read_error {
+            return Err(refuse(&e.code, &e.message));
+        }
+        write::check(
+            s,
+            request["expected_revisions"][*s].as_str().unwrap_or(""),
+            item.observation.revision.as_str().unwrap_or(""),
+        )?;
+    }
+    let mut captured = O::Object(
+        SECTIONS
+            .iter()
+            .zip(&items)
+            .map(|(s, i)| Ok(((*s).into(), ordered_capture(s, i)?)))
+            .collect::<Result<_>>()?,
+    );
+    set(
+        &mut captured,
+        "routing",
+        O::from_value(&write::assistant_routing(&proposal["routing"])?),
+    );
+    let mut defaults = get(&captured, "user_defaults").clone();
+    let mut d = get(&defaults, "defaults").clone();
+    for k in [
+        "route_id",
+        "route_connection_id",
+        "route_model",
+        "parameters",
+    ] {
+        remove(&mut d, k);
+    }
+    let c = &proposal["user_defaults"]["coordinator"];
+    set(
+        &mut d,
+        "coordinator",
+        O::from_value(&json!({"engine":c["engine"],"model":c["model"],
+        "parameters":c["parameters"]})),
+    );
+    set(&mut defaults, "defaults", d);
+    set(&mut captured, "user_defaults", defaults);
+    let mut slots = get(&captured, "connections").clone();
+    for (id, count) in proposal["connection_limits"]["maxConcurrentSessions"]
+        .as_object()
+        .into_iter()
+        .flatten()
+    {
+        if get(&slots, id).is_object() {
+            set(
+                &mut slots,
+                id,
+                O::from_value(&json!({"max_concurrent_sessions":count})),
+            );
+        }
+    }
+    set(&mut captured, "connections", slots);
+    let mcp_path = folder.join("mcp-servers.json");
+    let mut mcp = AssistantMcp::read(&mcp_path, items[2].bytes.as_deref())?;
+    mcp.overlay(&mcp_path, &proposal["mcp_policy"], false)?;
+    let mut saved_sections = SECTIONS.to_vec();
+    if matches!(&mcp.saved, O::Object(entries) if entries.is_empty()) {
+        saved_sections.retain(|section| *section != "mcp_servers");
+        remove(&mut captured, "mcp_servers");
+    } else {
+        set(&mut captured, "mcp_servers", mcp.saved);
+    }
+    let now = cortex_core::now();
+    let mut entries = get(&doc, "profiles").clone();
+    let previous = get(&entries, n).clone();
+    let mut entry = if exists {
+        previous.clone()
+    } else {
+        object(vec![
+            ("description", scalar("Generated by Auto configuration")),
+            ("created_at", scalar(now.as_str())),
+        ])
+    };
+    set(&mut entry, "updated_at", scalar(now.as_str()));
+    set(
+        &mut entry,
+        "sections",
+        O::from_value(&json!(saved_sections)),
+    );
+    set(&mut entry, "settings", captured);
+    set(&mut entries, n, entry);
+    set(&mut doc, "profiles", entries);
+    let body = pretty(&doc);
+    parse(Some(&body))?;
+    if body.len() > FRAME_BUDGET {
+        return Err(refuse(
+            "machine_reply_too_large",
+            "Profiles exceed the native write limit.",
+        ));
+    }
+    write::check(
+        "routing_profiles",
+        expected(request)?,
+        &write::token(reader::read_plain(&path, true)?.as_deref()),
+    )?;
+    write::check(
+        "mcp_servers",
+        request["expected_revisions"]["mcp_servers"]
+            .as_str()
+            .unwrap_or(""),
+        &write::token(reader::read_plain(&mcp_path, true)?.as_deref()),
+    )?;
+    write::replace(&path, &body)?;
+    Ok(
+        json!({"profile":{"kind":if exists {"replaced"} else {"created_inactive"},"name":n,"activated":false},
+        "previous":value(&previous),"revision":write::token(Some(&body))}),
+    )
+}
+
+pub(in crate::machine) fn assistant_restore(
+    config: &crate::Config,
+    profile: &Value,
+    before_entry: &Value,
+    expected_revision: &Value,
+) -> Result<Value> {
+    let n = name(&profile["name"])?;
+    if n == "infinity" {
+        return Err(refuse(
+            "protected_reference",
+            "Auto configuration does not replace infinity.",
+        ));
+    }
+    let folder = reader::owner_folder(config)?;
+    let path = folder.join("routing-profiles.json");
+    let _lock = write::owner_lock(&folder)?;
+    let before = reader::read_plain(&path, true)?;
+    let expected = expected_revision.as_str().unwrap_or("");
+    if expected != write::token(before.as_deref()) {
+        return Err(refuse(
+            "settings_changed_since",
+            "Saved profiles changed since confirmation. Nothing was undone.",
+        ));
+    }
+    let (mut doc, _) = parse(before.as_deref())?;
+    let dv = value(&doc);
+    if dv["active"] == n || dv["pending"]["profile"] == n {
+        return Err(refuse(
+            "profile_is_selected",
+            "Select a different profile before undoing this change.",
+        ));
+    }
+    let mut entries = get(&doc, "profiles").clone();
+    if before_entry.is_null() {
+        remove(&mut entries, n);
+    } else {
+        set(&mut entries, n, O::from_value(before_entry));
+    }
+    set(&mut doc, "profiles", entries);
+    let body = pretty(&doc);
+    parse(Some(&body))?;
+    write::check(
+        "routing_profiles",
+        expected,
+        &write::token(reader::read_plain(&path, true)?.as_deref()),
+    )?;
+    write::replace(&path, &body)?;
+    Ok(json!({"kind":if before_entry.is_null() {"removed"} else {"restored"},"name":n}))
+}
+
 pub(super) fn action(config: &crate::Config, p: &Value) -> Result<Value> {
     if let Some(file) = unrepresentable_file(config) {
         return Err(refuse(

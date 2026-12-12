@@ -3426,7 +3426,8 @@ async fn sudo_prompts_and_host_reroute() {
         bin.join("sudo"),
         "#!/bin/sh\n[ \"$1\" = \"-A\" ] || { echo missing-askpass-flag; exit 3; }\n\
          pw=$(\"$SUDO_ASKPASS\" '[sudo] password for fixture: ') || { echo askpass-failed; exit 1; }\n\
-         printf 'hash=%s\\n' \"$(printf %s \"$pw\" | sha256sum | cut -c1-64)\"\n",
+         printf 'hash=%s\\n' \"$(printf %s \"$pw\" | sha256sum | cut -c1-64)\"\n\
+         if [ \"$2\" = repeat-fixture ]; then \"$SUDO_ASKPASS\" 'Another factor:' >/dev/null || exit 2; fi\n",
     )
     .unwrap();
     std::fs::set_permissions(bin.join("sudo"), std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -3463,6 +3464,17 @@ async fn sudo_prompts_and_host_reroute() {
     }
 
     let p = Project::new();
+    let machine = Project::new();
+    let service = workspace_service::Service::bind(workspace_service::Config {
+        runtime_dir: machine.0.join("socket"),
+        state_dir: machine.0.join("state"),
+        allowed_root: p.0.parent().unwrap().to_path_buf(),
+        launch: workspace_service::LaunchSpec::bare(),
+        request_timeout: Duration::from_secs(3),
+        shutdown_timeout: Duration::from_secs(2),
+        event_capacity: 32,
+    }).await.unwrap();
+    let project = service.register(&p.0, "Sudo fixture").await.unwrap();
     let h = p.host().await;
     let o = h
         .create("t".into(), "Install the build tools".into(), "owner".into())
@@ -3603,6 +3615,94 @@ async fn sudo_prompts_and_host_reroute() {
         .unwrap();
     assert_eq!(outside_runs, 3);
     println!("auto host routing verified: one unsandboxed run, receipt not replayed");
+
+    // Exercise the new owner RPCs against the exact runtime command and its helper.
+    let runner = tokio::spawn(service.clone().serve());
+
+    async fn owner(service: &workspace_service::Service, method: &str, params: Value) -> Value {
+        use tokio::io::AsyncWriteExt;
+        let mut socket = workspace_service::connect(service.socket_path()).await.unwrap();
+        socket.write_all(&workspace_protocol::encode_frame(
+            &json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}),
+        ).unwrap()).await.unwrap();
+        workspace_service::read_frame(&mut socket).await.unwrap()
+    }
+    async fn next(service: &workspace_service::Service, previous: Option<&Value>) -> Value {
+        for _ in 0..500 {
+            let response = owner(service, "askpass.list", json!({})).await;
+            if let Some(prompt) = response["result"]["prompts"].as_array().unwrap().iter()
+                .find(|p| p["taskId"] == "t" && previous != Some(&p["promptId"]))
+            {
+                return prompt.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("no sudo prompt opened on the owner socket");
+    }
+
+    let remember = async {
+        let prompt = next(&service, None).await;
+        let id = &prompt["promptId"];
+        assert_eq!(prompt["projectId"], project["projectId"]);
+        assert_eq!(prompt["savedAvailable"], false);
+        assert!(prompt.get("savedExpiresAt").is_none());
+        assert_eq!(owner(&service, "askpass.remember", json!({"promptId":id,"password":SECRET})).await["error"]["message"], "invalid_params");
+        assert_eq!(owner(&service, "askpass.remember", json!({"promptId":id,"password":SECRET,"hours":3})).await["result"], json!({"outcome":"answered"}));
+        assert_eq!(owner(&service, "askpass.useSaved", json!({"promptId":id})).await["error"]["message"], "unknown_sudo_prompt");
+    };
+    let expected_hash = format!("hash={}\n", digest(SECRET));
+    tokio::join!(remember, checked(&d, "outside_command",
+        json!({"argv":[fake,"remember-fixture"],"request_key":"sudo-remember"}),
+        json!({"/result/structuredContent/exit_code":0,
+            "/result/structuredContent/output":expected_hash,
+            "/result/structuredContent/sudo_prompts":["answered"]})));
+
+    let use_saved = async {
+        let prompt = next(&service, None).await;
+        let id = &prompt["promptId"];
+        assert_eq!(prompt["savedAvailable"], true);
+        assert_eq!(&next(&service, None).await["promptId"], id);
+        assert!(prompt["savedExpiresAt"].as_u64().unwrap() > prompt["openedAt"].as_u64().unwrap());
+        assert!(!prompt.to_string().contains(SECRET));
+        assert_eq!(owner(&service, "askpass.useSaved", json!({"promptId":"abcd"})).await["error"]["message"], "unknown_sudo_prompt");
+        assert_eq!(owner(&service, "askpass.useSaved", json!({"promptId":id,"hours":3})).await["error"]["message"], "invalid_params");
+        let (a, b) = tokio::join!(
+            owner(&service, "askpass.useSaved", json!({"promptId":id})),
+            owner(&service, "askpass.useSaved", json!({"promptId":id})),
+        );
+        let both = [a, b];
+        assert_eq!(both.iter().filter(|r| r["result"] == json!({"outcome":"answered"})).count(), 1);
+        assert_eq!(both.iter().filter(|r| r["error"]["message"] == "unknown_sudo_prompt").count(), 1);
+        let repeat = next(&service, Some(id)).await;
+        assert_eq!(repeat["prompt"], "Another factor:");
+        assert_eq!(repeat["savedAvailable"], false);
+        let id = &repeat["promptId"];
+        assert_eq!(owner(&service, "askpass.useSaved", json!({"promptId":id})).await["error"]["message"], "saved_unavailable");
+        assert_eq!(owner(&service, "askpass.answer", json!({"promptId":id,"cancel":true})).await["result"], json!({"outcome":"cancelled"}));
+    };
+    let repeat = json!({"argv":[fake,"repeat-fixture"],"request_key":"sudo-use-saved"});
+    tokio::join!(use_saved, checked(&d, "outside_command", repeat.clone(),
+        json!({"/result/structuredContent/exit_code":2,
+            "/result/structuredContent/output":format!("{expected_hash}sudo password prompt: cancelled\n"),
+            "/result/structuredContent/sudo_prompts":["answered","cancelled"]})));
+    checked(&d, "outside_command", repeat,
+        json!({"/result/structuredContent/exit_code":2,
+            "/result/structuredContent/sudo_prompts":["answered","cancelled"]})).await;
+
+    let after_repeat = async {
+        let prompt = next(&service, None).await;
+        let id = &prompt["promptId"];
+        assert_eq!(prompt["savedAvailable"], false);
+        assert_eq!(owner(&service, "askpass.forget", json!({})).await["result"], json!({"forgotten":false}));
+        assert_eq!(owner(&service, "askpass.answer", json!({"promptId":id,"cancel":true})).await["result"], json!({"outcome":"cancelled"}));
+    };
+    tokio::join!(after_repeat, checked(&d, "outside_command",
+        json!({"argv":[fake,"after-repeat"],"request_key":"sudo-after-repeat"}),
+        json!({"/result/structuredContent/exit_code":1,
+            "/result/structuredContent/sudo_prompts":["cancelled"]})));
+
+    service.stop().await.unwrap();
+    runner.await.unwrap().unwrap();
     d.shutdown().await.unwrap();
     drop(s);
     close(h).await;

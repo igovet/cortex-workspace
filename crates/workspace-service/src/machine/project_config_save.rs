@@ -2,6 +2,12 @@
 mod ceiling;
 pub(in crate::machine) mod management;
 mod routing;
+
+pub(super) fn assistant_routing(value: &Value) -> Result<Value> {
+    let rules = routing::document(value, &json!({}))?;
+    routing::validate_rules(&rules)?;
+    Ok(rules)
+}
 pub(in crate::machine) use routing::view::Ordered;
 // Machine-wide sections share the same persistence and revision fences.
 pub(super) mod auxiliary_models;

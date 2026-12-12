@@ -262,6 +262,7 @@ pub(super) fn refresh_with(
     crate::machine::routing_cleanup::recover(&folder)?;
     let mut inventory =
         std::collections::BTreeMap::<String, std::collections::BTreeSet<String>>::new();
+    let mut exposure = crate::machine::routing_cleanup::Exposure::new();
     let mut incomplete = std::collections::BTreeSet::<String>::new();
     let mut rows: Vec<_> = records["connections"]
         .as_object()
@@ -287,6 +288,12 @@ pub(super) fn refresh_with(
                 Ok(unlaunched(&env, r))
             };
             if let Some(models) = observed {
+                let seen = exposure.entry(engine.to_owned()).or_default();
+                for model in &models.models {
+                    seen.entry(model.clone())
+                        .or_default()
+                        .insert(r["id"].as_str().unwrap().to_owned());
+                }
                 inventory.entry(engine.into()).or_default().extend(models.models);
             } else {
                 incomplete.insert(engine.into());
@@ -322,6 +329,7 @@ pub(super) fn refresh_with(
         &write::token(after.as_deref()),
     )?;
     inventory.retain(|engine, _| !incomplete.contains(engine));
-    crate::machine::routing_cleanup::finish_refresh(&folder, inventory, &mut reply)?;
+    exposure.retain(|engine, _| !incomplete.contains(engine));
+    crate::machine::routing_cleanup::finish_refresh(&folder, inventory, exposure, &mut reply)?;
     Ok(reply)
 }

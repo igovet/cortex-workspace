@@ -2909,7 +2909,7 @@ async fn a_squash_beside_a_writer_never_overwrites_its_changed_file() {
         "message":"Owner squash","deleteWorktree":false});
     let verified = json!({"resultId":"r1","version":2});
     // Even if the overlap were missed, Git refuses to overwrite the writer's file.
-    let missed = beside::Beside { files: vec![], dirty: String::new() };
+    let missed = beside::Beside { files: vec![] };
     let plan = beside_plan(&env, &wt, &params, &verified, Some(missed));
     let error = effects::apply(&plan, &mut product, &mut Git::new())
         .await

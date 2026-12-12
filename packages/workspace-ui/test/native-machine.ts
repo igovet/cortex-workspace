@@ -11,11 +11,25 @@ const BINARY = process.env.WORKSPACE_TEST_SERVICE_BINARY ?? resolve(ROOT, "targe
 
 const SOCKET = "cortex-workspace-dev/service.sock";
 
+/** Services still running; a worker that exits without running its teardown must not leave them behind. */
+const running = new Set<ChildProcess>();
+let exitHook = false;
+function track(child: ChildProcess) {
+  running.add(child);
+  child.once("exit", () => { running.delete(child); });
+  if (exitHook) return;
+  exitHook = true;
+  process.once("exit", () => { for (const live of running) if (live.exitCode === null && live.signalCode === null) live.kill("SIGKILL"); });
+}
+
 export function nativeServiceHome(): string {
   return mkdtempSync(resolve(tmpdir(), "cw-"));
 }
 
 export type Reply = { ok?: boolean; result?: unknown; code?: string; message?: string; [key: string]: unknown };
+
+/** Bound on the socket connect: a connect that never settles would hold a test and its worker past every stage deadline. */
+const CONNECT_MS = 10000;
 
 /** Frames are a 4-byte big-endian length and a JSON body, as the desktop and the ACP bridge speak them. */
 class Client {
@@ -23,14 +37,29 @@ class Client {
   private buffer = Buffer.alloc(0);
   private waiting = new Map<number, { resolve(value: unknown): void; reject(error: Error): void }>();
   private socket: Socket;
+  private failure: Error | undefined;
+  private opening = { reject: (_error: Error) => {}, timer: undefined as ReturnType<typeof setTimeout> | undefined };
   ready: Promise<void>;
   constructor(path: string) {
     this.socket = createConnection(path);
-    this.ready = new Promise((resolveReady, reject) => { this.socket.once("connect", () => resolveReady()); this.socket.once("error", reject); });
+    this.ready = new Promise((resolveReady, reject) => {
+      this.opening.reject = reject;
+      this.opening.timer = setTimeout(() => this.fail(new Error(`service socket did not accept the connection within ${CONNECT_MS} ms: ${path}`)), CONNECT_MS);
+      this.socket.once("connect", () => { clearTimeout(this.opening.timer); resolveReady(); });
+    });
+    // One permanent handler: a later socket error (a write after the service died) must reject the
+    // calls that observe it, never become an unhandled "error" event that takes the worker down.
+    this.socket.on("error", error => this.fail(error));
     this.socket.on("data", chunk => { this.buffer = Buffer.concat([this.buffer, chunk]); this.pump(); });
     this.socket.on("close", () => this.fail(new Error("service closed the connection")));
   }
-  private fail(error: Error) { for (const waiter of this.waiting.values()) waiter.reject(error); this.waiting.clear(); }
+  private fail(error: Error) {
+    this.failure ??= error;
+    clearTimeout(this.opening.timer);
+    this.opening.reject(error);
+    for (const waiter of this.waiting.values()) waiter.reject(error);
+    this.waiting.clear();
+  }
   private pump() {
     while (this.buffer.length >= 4) {
       const size = this.buffer.readUInt32BE(0);
@@ -47,6 +76,7 @@ class Client {
   }
   async call(method: string, params: unknown, timeout = 30000): Promise<unknown> {
     await this.ready;
+    if (this.failure) throw this.failure;
     const id = ++this.number;
     const body = Buffer.from(JSON.stringify({ jsonrpc: "2.0", id, method, params }));
     const header = Buffer.alloc(4); header.writeUInt32BE(body.length);
@@ -79,28 +109,45 @@ export class NativeService {
     const isolation = { CORTEX_RESOURCE_NAMESPACE: `ui-test.${process.pid}`, CORTEX_RESOURCE_MEASUREMENTS: "fixed-quiet" };
     Object.assign(clean, { HOME: home, TMPDIR: home, XDG_CONFIG_HOME: dirs.config, XDG_STATE_HOME: dirs.state, XDG_CACHE_HOME: dirs.cache, XDG_RUNTIME_DIR: dirs.runtime }, isolation, env);
     const child = spawn(BINARY, [projects, ROOT], { env: clean, stdio: "ignore" });
+    track(child);
+    // A failed spawn raises "error" on the child; without a listener that event would crash the worker
+    // with no test name, so it is recorded and reported by the wait below instead.
+    let spawnError: Error | undefined;
+    child.on("error", error => { spawnError = error; });
     const exited = new Promise<number>(resolveExit => child.on("exit", (code, signal) => resolveExit(code ?? (signal ? 1 : 0))));
     // The service socket lives under the channel's runtime namespace; the debug build is the dev channel.
     const socket = resolve(dirs.runtime, SOCKET);
     const deadline = Date.now() + 15000;
     while (!existsSync(socket) && Date.now() < deadline) {
+      if (spawnError) { child.kill("SIGKILL"); throw spawnError; }
       if (child.exitCode !== null) throw new Error("service exited");
       await new Promise(r => setTimeout(r, 20));
     }
-    if (!existsSync(socket)) { child.kill("SIGKILL"); throw new Error("service socket did not appear"); }
+    if (!existsSync(socket)) {
+      child.kill("SIGKILL");
+      throw new Error(`service socket did not appear within 15000 ms: ${socket}` + (spawnError ? `: ${spawnError.message}` : ""));
+    }
     // The service binds through a directory FD on Linux. Use the same method
     // to connect when TMPDIR makes the full pathname too long for sun_path.
-    if (Buffer.byteLength(socket) < 108) return new NativeService(child, new Client(socket), exited);
-    const dir = openSync(dirname(socket), "r");
+    let dir: number | undefined;
+    let client: Client | undefined;
     try {
-      const client = new Client(`/proc/self/fd/${dir}/${basename(socket)}`);
+      if (Buffer.byteLength(socket) < 108) {
+        client = new Client(socket);
+      } else {
+        dir = openSync(dirname(socket), "r");
+        client = new Client(`/proc/self/fd/${dir}/${basename(socket)}`);
+      }
+      // Both paths wait for the connect: a socket that cannot be reached must fail this test by name
+      // instead of holding the worker until the stage deadline.
       await client.ready;
       return new NativeService(child, client, exited);
     } catch (error) {
       child.kill("SIGKILL");
+      client?.close();
       throw error;
     } finally {
-      closeSync(dir);
+      if (dir !== undefined) closeSync(dir);
     }
   }
 

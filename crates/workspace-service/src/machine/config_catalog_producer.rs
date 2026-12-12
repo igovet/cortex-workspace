@@ -25,6 +25,10 @@ use crate::machine::mcp_redact as redaction;
 #[cfg(test)]
 pub(in crate::machine) use v2::tests::FakeApi;
 
+#[cfg(test)]
+#[path = "../../tests/support/scratch.rs"]
+mod scratch;
+
 // Unqualified package candidates retain Python before effects (`codex::retained` names
 // why). Unresolved two-argument launches, including Codex packages Python certainly
 // cannot resolve (`codex::unverified`), behave like direct launches in the Python oracle.
@@ -875,7 +879,9 @@ mod tests {
     }
     impl Fixture {
         fn new() -> Self {
-            let root = std::env::temp_dir().join(format!("cw-publish-{}", random_id().unwrap()));
+            // Admission rejects configuration and state roots inside Git.
+            let root =
+                scratch::scratch_parent().join(format!("cw-publish-{}", random_id().unwrap()));
             fs::create_dir(&root).unwrap();
             let env = RouteEnvironment {
                 home: root.join("home"),

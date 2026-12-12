@@ -171,6 +171,7 @@ impl Breakdown {
     pub(crate) fn wall_ms(&self) -> i64 {
         self.ms.iter().sum()
     }
+    #[cfg(test)]
     pub(crate) fn ms_of(&self, c: Cat) -> i64 {
         self.ms[c.ix()]
     }

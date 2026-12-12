@@ -45,7 +45,7 @@ describe("status text", () => {
 
 describe("resource wait labels", () => {
   it("names a start waiting out the package upgrade hold", () => {
-    expect(resourceWaitLabel("service_upgrade_hold")).toBe("Waiting for the Cortex update to finish");
-    expect(resourceWaitLabel("waiting_for_service_upgrade")).toBe("Waiting for the Cortex update to finish");
+    expect(resourceWaitLabel("service_upgrade_hold")).toBe("Waiting for the app update to finish");
+    expect(resourceWaitLabel("waiting_for_service_upgrade")).toBe("Waiting for the app update to finish");
   });
 });

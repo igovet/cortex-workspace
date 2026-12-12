@@ -135,17 +135,39 @@ pub fn infrastructure_failure(observation: &Value) -> Option<&'static str> {
     }
 }
 
-/// Output markers of a command that ran out of memory (matched on lower-cased text).
+/// Diagnostic output markers of a command that ran out of memory. Structured process
+/// termination evidence is handled separately by the native verifier. Keep this list to
+/// messages a tool emits when it asserts an allocation or OOM failure. In particular,
+/// do not include `oom_kill`: that is also a valid test identifier.
 const MEMORY_MARKERS: &[&str] = &[
     "out of memory",
     "memory allocation of",
     "cannot allocate memory",
     "oom-kill",
-    "oom_kill",
     "oom killer",
     "std::bad_alloc",
     "signal: 9, sigkill",
 ];
+
+/// Whether one output line is a test runner's identifier or status line. Test names are
+/// user-controlled and may contain words such as `oom_kill`, so they cannot provide
+/// memory-pressure evidence.
+fn is_test_status_line(line: &str) -> bool {
+    let line = line.trim_start();
+    line.starts_with("test ")
+        || line.starts_with("running ")
+        || line.starts_with("fail ")
+        || line.starts_with("pass ")
+        || line.starts_with("----")
+}
+
+fn has_memory_pressure_diagnostic(text: &str) -> bool {
+    text.lines().any(|line| {
+        let line = line.trim().to_ascii_lowercase();
+        !is_test_status_line(&line)
+            && MEMORY_MARKERS.iter().any(|marker| line.contains(marker))
+    })
+}
 
 /// The class of a failed verification command, judged from its retained observation:
 ///
@@ -178,7 +200,7 @@ pub fn classify(observation: &Value) -> Option<&'static str> {
     }
     let text = output(observation);
     let lower = text.to_lowercase();
-    if MEMORY_MARKERS.iter().any(|m| lower.contains(m)) {
+    if has_memory_pressure_diagnostic(&text) {
         return Some("memory_pressure");
     }
     match infrastructure_failure(observation) {
@@ -1007,6 +1029,16 @@ mod tests {
         ] {
             assert_eq!(classify(&observed(134, marker)), Some("memory_pressure"), "{marker}");
         }
+        // A passing test may contain an OOM-looking identifier. Its name and status are
+        // not host evidence, so a separate failed assertion remains a test failure.
+        let named_marker = concat!(
+            "running 2 tests\n",
+            "test oom_kill ... ok\n",
+            "test unrelated_failure ... FAILED\n",
+            "thread 'unrelated_failure' panicked at src/a.rs:1:1:\n",
+            "assertion `left == right` failed\n",
+        );
+        assert_eq!(classify(&observed(101, named_marker)), Some("test_failure"));
         // Passes, truncated output and environmental failures are not classified.
         assert_eq!(classify(&observed(0, "")), None);
         let mut truncated = observed(101, test);

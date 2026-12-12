@@ -674,8 +674,13 @@ fn codebase_index_abort(update: &Value, title: Option<&str>) -> Option<Value> {
     {
         return None;
     }
+    let reason = match status {
+        "index_bootstrap_aborted" => "code_index_bootstrap_aborted_before_publication",
+        "index_refresh_aborted" => "code_index_refresh_aborted_before_publication",
+        _ => "code_index_aborted_before_publication",
+    };
     Some(json!({
-        "code": status,"reason":"indexer_reported_abort","stage":"before_publication",
+        "code": status,"reason":reason,"stage":"before_publication",
         "tool":"index_repository","previous_index_available":available,
     }))
 }
@@ -2107,7 +2112,7 @@ mod tests {
         assert_eq!(
             codebase_index_abort(&update, Some("mcp.codebase-memory-mcp.index_repository"))
                 .unwrap(),
-            json!({"code":"index_bootstrap_aborted","reason":"indexer_reported_abort",
+            json!({"code":"index_bootstrap_aborted","reason":"code_index_bootstrap_aborted_before_publication",
                 "stage":"before_publication","tool":"index_repository",
                 "previous_index_available":false}),
         );

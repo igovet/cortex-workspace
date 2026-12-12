@@ -139,10 +139,21 @@ if ((seed)); then
   rm -f -- "$WEBDEV_SOCKET"
   node "$root/scripts/web-dev-seed.mjs" store
   start_service
+  if [[ ${WEBDEV_SEED_PROFILE:-default} == slice ]]; then
+    node "$root/scripts/web-dev-seed.mjs" observe
+    stop_owned_test "$service_slot"
+    service_slot=service-final
+    service_pid=
+    rm -f -- "$WEBDEV_SOCKET"
+    node "$root/scripts/web-dev-seed.mjs" finalize
+    start_service
+  fi
 fi
 if ((${#service_args[@]})); then
   echo "Private run: $scratch"
-  env -i HOME="$HOME" PATH="$PATH" TMPDIR="$TMPDIR" WEBDEV_SCRATCH="$WEBDEV_SCRATCH" WEBDEV_SOCKET="$WEBDEV_SOCKET" "${live_env[@]}" "$@"
+  env -i HOME="$HOME" PATH="$PATH" TMPDIR="$TMPDIR" WEBDEV_SCRATCH="$WEBDEV_SCRATCH" WEBDEV_SOCKET="$WEBDEV_SOCKET" \
+    XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" XDG_CONFIG_HOME="$XDG_CONFIG_HOME" XDG_STATE_HOME="$XDG_STATE_HOME" \
+    XDG_CACHE_HOME="$XDG_CACHE_HOME" XDG_DATA_HOME="$XDG_DATA_HOME" "$@"
   exit
 fi
 start_owned_test web "$scratch/web.out" "$scratch/web.err" env -i HOME="$HOME" PATH="$PATH" TMPDIR="$TMPDIR" WEBDEV_SCRATCH="$WEBDEV_SCRATCH" WEBDEV_SOCKET="$WEBDEV_SOCKET" "${live_env[@]}" node "$root/scripts/web-dev-server.mjs"

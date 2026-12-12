@@ -4,6 +4,61 @@ use crate::native_cargo::Mode as CargoMode;
 use cortex_core::lifecycle::verification_repair;
 use cortex_core::ports::CommandObservation;
 use sha2::{Digest, Sha256};
+use tokio::sync::watch;
+
+pub(crate) const SERVICE_STOPPED: &str = "native_service_stopped";
+
+tokio::task_local! {
+    static SHUTDOWN: watch::Receiver<bool>;
+}
+
+pub(crate) fn shutdown_fence() -> Option<watch::Receiver<bool>> {
+    SHUTDOWN.try_with(Clone::clone).ok()
+}
+
+pub(crate) fn admit_launch(
+    stop: Option<&watch::Receiver<bool>>,
+) -> CoreResult<Option<watch::Ref<'_, bool>>> {
+    let guard = stop.map(watch::Receiver::borrow);
+    if guard.as_ref().is_some_and(|stopping| **stopping) {
+        return Err(CoreError::Refused(SERVICE_STOPPED));
+    }
+    Ok(guard)
+}
+
+pub(crate) fn check_shutdown() -> CoreResult<()> {
+    admit_launch(shutdown_fence().as_ref()).map(drop)
+}
+
+pub(crate) async fn with_shutdown<F: std::future::Future>(
+    stop: Option<watch::Receiver<bool>>,
+    future: F,
+) -> F::Output {
+    match stop {
+        Some(stop) => SHUTDOWN.scope(stop, future).await,
+        None => future.await,
+    }
+}
+
+#[cfg(test)]
+mod shutdown_admission_regressions {
+    use super::*;
+
+    #[test]
+    fn shutdown_fence_rejects_launch_after_service_stop() {
+        let (stop, _) = watch::channel(true);
+        let receiver = stop.subscribe();
+        let error = admit_launch(Some(&receiver)).expect_err("stopped service admitted launch");
+        assert_eq!(error.code(), SERVICE_STOPPED);
+    }
+
+    #[test]
+    fn shutdown_fence_allows_launch_before_service_stop() {
+        let (stop, _) = watch::channel(false);
+        let receiver = stop.subscribe();
+        assert!(admit_launch(Some(&receiver)).is_ok());
+    }
+}
 
 fn deterministic_write_denial(
     receipt: &Value,
@@ -145,6 +200,8 @@ impl NativeHost {
         owner: &OwnerEpoch,
         revision: i64,
     ) -> CoreResult<Verified> {
+        let stop = self.shutdown.subscribe();
+        admit_launch(Some(&stop)).map(drop)?;
         // A verification waiting for its environment is not run, nor the project
         // observed, before its recheck is due.
         let (t, o) = (task.to_owned(), owner.clone());
@@ -173,9 +230,11 @@ impl NativeHost {
             None => false,
         };
         let started = std::time::Instant::now();
-        let result = self
-            .run_verification(task, owner, revision, rechecking)
-            .await;
+        let result = with_shutdown(
+            Some(stop),
+            self.run_verification(task, owner, revision, rechecking),
+        )
+        .await;
         let outcome = match &result {
             Ok(Verified::Waiting(_) | Verified::CheckoutBlocked | Verified::Replanned) => {
                 cortex_core::observability::Outcome::Waiting
@@ -201,6 +260,7 @@ impl NativeHost {
         revision: i64,
         rechecking: bool,
     ) -> CoreResult<Verified> {
+        check_shutdown()?;
         let started = std::time::Instant::now();
         // One observation anchors preflight, the recorded intent, every post-command
         // drift check and the final record. The binding is either reviewed content or
@@ -222,7 +282,9 @@ impl NativeHost {
         let preflight = std::sync::Arc::clone(&e);
         let intent_checkout = checkout.clone();
         let run = format!("verify-{}", native_effects::identity()?);
+        let shutdown = shutdown_fence();
         let intent = recv(self.executor.write(move |db| {
+            let _admitted = admit_launch(shutdown.as_ref())?;
             ownership::check_tx(db, &t, &o)?;
             if domain::task_tx(db, &t)? != (TaskState::Verifying, revision)
                 || lifecycle::automatic::held(db, &t)?
@@ -715,6 +777,26 @@ impl NativeHost {
             Verified::Replanned
         })
     }
+
+    async fn record_verification_interruption(
+        &self,
+        task: &str,
+        run: &str,
+        index: usize,
+    ) -> CoreResult<()> {
+        let (task, run) = (task.to_owned(), run.to_owned());
+        recv(self.executor.write(move |db| {
+            lifecycle::event_tx(
+                db,
+                &task,
+                "NATIVE_VERIFICATION_INTERRUPTED",
+                json!({"run":run,"index":index,"reason":SERVICE_STOPPED}),
+            )?;
+            Ok(())
+        })?)
+        .await
+    }
+
     /// One run of one verification command under the run's intent: the receipt (its
     /// output retained under `key` as the runtime's own diagnostic) and whether its
     /// outcome was environmental (`completion::verifier_environment`), judged against
@@ -734,6 +816,10 @@ impl NativeHost {
         exclusive: bool,
     ) -> CoreResult<(Value, Option<&'static str>, Option<String>)> {
         let run = &intent.run;
+        if let Err(stopped) = check_shutdown() {
+            self.record_verification_interruption(task, run, index).await?;
+            return Err(stopped);
+        }
         let mut receipt = match self
             .owner_verify_mode(
                 task,
@@ -752,6 +838,10 @@ impl NativeHost {
                 "observation":{"complete":false,"failure":err.code(),"exit_code":null}})
             }
         };
+        if receipt["observation"]["failure"] == SERVICE_STOPPED {
+            self.record_verification_interruption(task, run, index).await?;
+            return Err(CoreError::Refused(SERVICE_STOPPED));
+        }
         // An immutable snapshot must match the complete preflight checkout
         // witness. The review may bind a narrower set of files.
         let container = argv.first().map(String::as_str) == Some("cortex-verify-container");
@@ -853,9 +943,22 @@ impl NativeHost {
             } else {
                 completion::verifier_environment(observation, worker_passed)
             };
-            if environment == Some("verification_output_write_denied") {
-                let diagnostic = completion::verifier_output_write_diagnostic(observation)
-                    .map(|line| crate::machine::redact_display_text(&line.chars().take(1000).collect::<String>()));
+            if matches!(
+                environment,
+                Some("verification_output_write_denied" | "verification_setup_permission_denied")
+            ) {
+                let diagnostic = match environment {
+                    Some("verification_output_write_denied") => {
+                        completion::verifier_output_write_diagnostic(observation)
+                    }
+                    Some("verification_setup_permission_denied") => {
+                        completion::verifier_setup_permission_diagnostic(observation)
+                    }
+                    _ => None,
+                }
+                .map(|line| {
+                    crate::machine::redact_display_text(&line.chars().take(1000).collect::<String>())
+                });
                 raw["verifier_environment"] = json!({"reason":environment,"diagnostic":diagnostic});
             }
             lifecycle::request_tx(db,&t,"native-verifier-output",&output_key,"native_command_output",&raw,||Ok(raw.clone()))?;

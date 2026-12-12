@@ -47,8 +47,12 @@ pub(super) fn document(v: &Value, previous: &Value) -> Result<Value> {
         return Err(object_error());
     }
     let mut d = json!({"model_policy_version":v.get("version").cloned().unwrap_or(json!(2))});
-    if let Some(t) = previous.get("tiers") {
-        d["tiers"] = t.clone();
+    // The Settings editor displays legacyTiers but never sends null. A
+    // complete assistant proposal does not carry a legacy placement map.
+    if v.get("legacyTiers") != Some(&Value::Null) {
+        if let Some(t) = previous.get("tiers") {
+            d["tiers"] = t.clone();
+        }
     }
     for (k, w) in [
         ("deny", "deny"),

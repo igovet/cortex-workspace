@@ -3,6 +3,7 @@ import type { Decision as TaskDecision, Check, CheckOutcome, EngineWeeklyUsage, 
 import type { Scope } from "./router";
 import { share } from "./stable";
 import { plainPhase, plainReason, plainStop, resourceWaitLabel } from "./status-text";
+import { queuedMergeText } from "./queued-copy";
 
 /** What the owner reads for a task that delivered its answer and stays open. */
 export const ANSWERED_TEXT = "Answered, waiting for your reply";
@@ -414,11 +415,12 @@ export function finishUpdateState(task: Task): { kind: "question" | "updating"; 
 export function queuedSquash(task: Task): { text: string; holder: string; holderTitle: string; files: number; target: string } | null {
   const q = task.merge?.queuedSquash;
   if (!q || q.state !== "waiting" || task.status === "done" || task.status === "closed_unverified") return null;
-  return { text: q.text || `Cortex will merge into ${q.targetBranch} as soon as «${q.holderTitle}» finishes writing ${q.files} file${q.files === 1 ? "" : "s"}`, holder: q.holder, holderTitle: q.holderTitle, files: q.files, target: q.targetBranch };
+  // Older records hold the service's own sentence; the screens read the fields and never that text.
+  return { text: queuedMergeText(q.targetBranch, q.holderTitle, q.files), holder: q.holder, holderTitle: q.holderTitle, files: q.files, target: q.targetBranch };
 }
 /** The words under the queued merge block: what it waits for and that nothing else is needed. */
 export const queuedSquashLine = (q: NonNullable<ReturnType<typeof queuedSquash>>) =>
-  `Merge into ${q.target} is queued. Cortex merges it as soon as «${q.holderTitle}» finishes writing ${q.files} file${q.files === 1 ? "" : "s"}. Nothing else is needed from you.`;
+  `Merge into ${q.target} is queued. It runs as soon as «${q.holderTitle}» finishes writing ${q.files} file${q.files === 1 ? "" : "s"}. Nothing else is needed from you.`;
 /** A queued merge the runtime released (or the owner cancelled) without merging: why, in plain words. The merge entry points are back. */
 export function releasedSquash(task: Task): string | null {
   const q = task.merge?.queuedSquash;

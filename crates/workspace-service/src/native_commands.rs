@@ -1459,6 +1459,7 @@ pub(super) async fn outside_capture(
     } else {
         None
     };
+    let prompt_fence = fence.clone();
     recv(executor.publication(move |store| {
         if bound.get("checkout").is_some()
             && crate::native_project::checkout_binding(store, &identity)?.as_ref()
@@ -1493,6 +1494,26 @@ pub(super) async fn outside_capture(
     output_path.retain();
     late_path.retain();
     let (stop, mut stopped) = watch::channel(false);
+    if let Some(channel) = &askpass {
+        let (c, task, key, reference, mode) = (
+            credential.clone(), task.clone(), key.clone(), reference.clone(), confirmed_mode.to_owned(),
+        );
+        channel.authorize_saved(executor.clone(), cancel.clone(), stopped.clone(), move |db| {
+            prompt_fence.check_tx(db, &c)?;
+            crate::native_access::still_confirmed_running(db, &c, &mode, Some(&reference))?;
+            let live: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM runtime_requests WHERE task_id=? AND actor=? AND request_key=?
+                 AND operation='outside_command' AND json_extract(result_json,'$.tool_call_ref')=?
+                 AND json_extract(result_json,'$.launch_phase')='registered'
+                 AND json_extract(result_json,'$.settled') IS NOT 1)",
+                (&task, &c.channel_id, &key, &reference), |row| row.get(0),
+            )?;
+            if !live {
+                return Err(CoreError::Refused("command_outcome_unknown"));
+            }
+            Ok(())
+        });
+    }
     let (done, finished) = watch::channel(false);
     let stop_origin = crate::native_owner_controls::StopOrigin::default();
     running.lock().await.insert(
@@ -1542,6 +1563,9 @@ pub(super) async fn outside_capture(
             }
             poll = (poll * 2).min(Duration::from_millis(25));
         };
+        if let Some(channel) = &askpass {
+            channel.close();
+        }
         outside_phases.insert("process_wait_ms".into(), json!(process_started.elapsed().as_millis() as u64));
         let shared_write = shared_capture.as_ref().and_then(|capture| capture.settle());
         let observed = before.finish().await;

@@ -334,7 +334,11 @@ fn subscribe(key: &str) -> CoreResult<(Consumer, bool)> {
     Ok((Consumer(flight), true))
 }
 async fn execute(mut input: Inputs, spec: Spec, flight: Arc<Flight>) -> CoreResult<Value> {
+    use crate::native_driver::verification;
+
+    verification::check_shutdown()?;
     let _permit = crate::native_resources::shared_command(flight.cancel.subscribe()).await?;
+    verification::check_shutdown()?;
     image_available(&spec, &input.scratch.path).await?;
     if *flight.cancel.borrow() {
         return Err(CoreError::Refused("owner_stopped"));
@@ -406,6 +410,11 @@ async fn execute(mut input: Inputs, spec: Spec, flight: Arc<Flight>) -> CoreResu
         Duration::from_secs(1210),
     )
     .await;
+    if matches!(&result, Err(error) if error.code() == verification::SERVICE_STOPPED) {
+        // Launch itself refused; no daemon request could have mounted this snapshot.
+        input.scratch.removable = true;
+        return result;
+    }
     let container = match std::fs::read_to_string(&cidfile) {
         Ok(id) => id,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -498,11 +507,18 @@ pub(super) async fn verify_bound(
     if *cancel.borrow() {
         return Err(CoreError::Refused("owner_stopped"));
     }
-    let (consumer, leader) = subscribe(&input.key)?;
+    use crate::native_driver::verification;
+
+    let shutdown = verification::shutdown_fence();
+    let (consumer, leader) = {
+        let _admitted = verification::admit_launch(shutdown.as_ref())?;
+        subscribe(&input.key)?
+    };
     if leader {
         let flight = consumer.0.clone();
         tokio::spawn(async move {
-            let result = execute(input, spec, flight.clone()).await.unwrap_or_else(
+            let result = verification::with_shutdown(shutdown, execute(input, spec, flight.clone()))
+                .await.unwrap_or_else(
                 |e| json!({"observation":{"complete":false,"exit_code":null,"failure":e.code()}}),
             );
             flight.result.send_replace(Some(result));

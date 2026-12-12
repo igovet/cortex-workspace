@@ -296,6 +296,8 @@ pub struct Service {
     state: Mutex<State>,
     native_activation: tokio::sync::RwLock<()>,
     stopping: AtomicBool,
+    /// Closes runtime admission at quiesce. `shutdown` signals completed drain.
+    runtime_shutdown: watch::Sender<bool>,
     shutdown: watch::Sender<bool>,
     events: broadcast::Sender<Value>,
     history_follows: tokio::sync::Semaphore,
@@ -312,6 +314,12 @@ pub struct Service {
     voice: Mutex<voice::Manager>,
     /// The embedded remote-access host, once the real service started it.
     remote: std::sync::OnceLock<remote::Remote>,
+    remote_connections: (
+        tokio::sync::mpsc::Sender<remote::Connection>,
+        Mutex<tokio::sync::mpsc::Receiver<remote::Connection>>,
+    ),
+    /// Serialize protected phone delivery against disabling remote access and revoking a device.
+    remote_authority: Arc<tokio::sync::RwLock<()>>,
     /// Desktop notifications for owner moments, raised by the service itself (see `notifier`).
     notifier: notifier::Notifier,
     /// Stage log and bounds of the orderly stop (`shutdown_progress`).
@@ -409,6 +417,7 @@ impl Service {
         }
         let (shutdown, _) = watch::channel(false);
         let (events, _) = broadcast::channel(config.event_capacity);
+        let (remote_tx, remote_rx) = tokio::sync::mpsc::channel(CONNECTION_LIMIT);
         let service = Arc::new(Self {
             endpoint,
             seeded_native,
@@ -421,6 +430,7 @@ impl Service {
             }),
             native_activation: tokio::sync::RwLock::new(()),
             stopping: AtomicBool::new(false),
+            runtime_shutdown: watch::channel(false).0,
             shutdown,
             events,
             history_follows: tokio::sync::Semaphore::new(8),
@@ -435,6 +445,8 @@ impl Service {
             terminals: Mutex::new(terminal::Manager::default()),
             voice: Mutex::new(voice::Manager::default()),
             remote: std::sync::OnceLock::new(),
+            remote_connections: (remote_tx, Mutex::new(remote_rx)),
+            remote_authority: Arc::default(),
             notifier: Default::default(),
             stop_progress: Arc::default(),
         });
@@ -473,7 +485,7 @@ impl Service {
         }
         let started = remote::start(
             &self.config.state_dir,
-            &self.endpoint.path,
+            self.remote_connections.0.clone(),
             bind_addrs,
             default_relay,
         )
@@ -494,8 +506,9 @@ impl Service {
     /// folder, and whether a paired phone may answer one with a password.
     async fn sudo_prompts(&self) -> Value {
         let state = self.state.lock().await;
-        let prompts: Vec<Value> = native_askpass::pending()
-            .into_iter()
+        let prompts: Vec<Value> = native_askpass::pending_with_projects(|root| {
+            state.projects.iter().find(|p| p.canonical_root == root).map(|p| p.project_id.clone())
+        }).into_iter()
             .map(|mut prompt| {
                 let root = prompt
                     .as_object_mut()
@@ -788,6 +801,7 @@ impl Service {
                 .collect();
             local::save_registry(&self.config.state_dir.join("projects.json"), &updated)?;
             state.projects = updated;
+            native_askpass::saved::revoke_project(id);
             state.failures.remove(id);
             self.core.remove(id)
         };
@@ -904,6 +918,7 @@ impl Service {
                     .clone()
                     .unwrap_or_else(|| Arc::new(native_runtime::UnqualifiedRoutes));
                 let maintenance_state = self.config.state_dir.clone();
+                let shutdown = self.runtime_shutdown.clone();
                 let observe = self.relocation_observer(id.clone());
                 tokio::task::spawn_blocking(move || {
                     let key = native_runtime::key(&root)?.observe_relocation(observe);
@@ -943,6 +958,7 @@ impl Service {
                         &id,
                         routes,
                         maintenance_state,
+                        shutdown,
                     )
                 })
                 .await
@@ -1265,8 +1281,10 @@ impl Service {
         const AFTER_RUNTIMES: Duration = Duration::from_secs(5);
         let progress = self.stop_progress.clone();
         progress.begin();
-        // Shutdown entry: no runtime admits a new driver, recovery job or follower, and
-        // the background passes (liveness, sprints, supervision) end at their next wake.
+        // Close admission for every runtime, even one whose activation has not yet
+        // inserted it in the runtime map. Existing receipts drain below.
+        self.runtime_shutdown.send_replace(true);
+        native_askpass::saved::close();
         let native: Vec<_> = self.state.lock().await.native.values().cloned().collect();
         for runtime in &native {
             runtime.begin_stop();
@@ -1374,6 +1392,13 @@ impl Service {
         }
         let mut shutdown = self.shutdown.subscribe();
         let mut connections = JoinSet::new();
+        let mut remote_connections = self.remote_connections.1.lock().await;
+        let saved_sweep = tokio::spawn(async {
+            loop {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                let _ = timeout(Duration::from_secs(5), native_askpass::saved::sweep()).await;
+            }
+        });
         let supervisor = tokio::spawn(self.clone().supervise());
         // Native projects have no child queue loop; this plans and runs their sprints.
         let native_sprints =
@@ -1401,12 +1426,21 @@ impl Service {
                     };
                     if local::authorize(&stream).is_err() { continue; }
                     let service=self.clone();
-                    connections.spawn(async move { let _=service.client(stream).await; });
+                    connections.spawn(async move {
+                        let _ = service.client(stream).await;
+                    });
+                }
+                Some((stream, origin)) = remote_connections.recv(), if connections.len() < CONNECTION_LIMIT => {
+                    let service = self.clone();
+                    connections.spawn(async move { let _ = service.client_from(stream, origin).await; });
                 }
                 _=connections.join_next(),if !connections.is_empty()=>(),
             }
         };
         drop(retention_stop);
+        saved_sweep.abort();
+        let _ = saved_sweep.await;
+        native_askpass::saved::close();
         supervisor.abort();
         technical_timeouts.abort();
         if let Some(native_sprints) = &native_sprints {
@@ -1433,6 +1467,14 @@ impl Service {
         result
     }
     async fn client(self: Arc<Self>, stream: UnixStream) -> io::Result<()> {
+        self.client_from(stream, native_askpass::saved::Origin::Desktop).await
+    }
+
+    async fn client_from(
+        self: Arc<Self>,
+        stream: UnixStream,
+        origin: native_askpass::saved::Origin,
+    ) -> io::Result<()> {
         local::authorize(&stream)?;
         let (mut reader, mut writer) = stream.into_split();
         let mut subscription = None;
@@ -1523,6 +1565,25 @@ impl Service {
                     self.accepting()?;
                     subscription = Some(self.subscribe());
                     Ok(json!({"subscribed":true}))
+                }
+                "askpass.answer"
+                    if !self.seeded_native
+                        && matches!(origin, native_askpass::saved::Origin::Phone(_)) =>
+                {
+                    self.accepting()?;
+                    native_askpass::answer_request_from(request.params, origin)
+                }
+                "askpass.remember" | "askpass.useSaved" | "askpass.forget" => {
+                    self.accepting()?;
+                    if self.seeded_native {
+                        Err(failure("seeded_native_operation_unavailable"))
+                    } else {
+                        use std::os::fd::AsFd;
+                        let caller = reader.as_ref().as_fd().try_clone_to_owned()?;
+                        native_askpass::saved::request(
+                            self.clone(), &request.method, request.params, origin, caller,
+                        ).await
+                    }
                 }
                 _ if probe
                     || workspace_protocol::read::owner_accept_request(
@@ -1635,7 +1696,7 @@ impl Service {
             }
             "service.stop" if params == json!({}) => Ok(json!({"outcome":"stop_requested"})),
             "service.capabilities" if params == json!({}) => Ok(
-                json!({"channel":workspace_protocol::channel::current().name,"application":workspace_protocol::channel::current().title,"methods":["native.query","native.board","native.board.snapshot","native.history.follow","service.status","service.capabilities","service.subscribe","service.subscribe.code","sidebar.read","sidebar.markSeen","projectRelease.propose","projectRelease.show","projectRelease.approve","projectRelease.run","projectRelease.status","service.stop","projects.list","projects.register","projects.rename","projects.remove","projects.activate","projects.status","workspace","executions.cancel","executions.prompt","executions.control","machine.call","directories.search","directories.cancel","terminal.open","terminal.read","terminal.write","terminal.resize","terminal.close","voice.settings","voice.setLanguage","voice.start","voice.download","voice.read","voice.stop","voice.cancel","remote.status","remote.enable","remote.pairing.start","remote.pairing.cancel","remote.pairing.decide","remote.devices.revoke","remote.relay.set","remote.sudo.set","askpass.list","askpass.answer","owner_actions.list","owner_actions.act","notifications.report","notifications.opened","notifications.take","releaseQualification.run","releaseQualification.status","releaseQualification.artifact","releaseQualification.log"],"releaseQualificationProfiles":[cortex_core::lifecycle::release_qualification::PROFILE_ID],"machine":true,"nativeTaskDeltas":true,"permissions":false,"sessionOptions":false,
+                json!({"channel":workspace_protocol::channel::current().name,"application":workspace_protocol::channel::current().title,"methods":["native.query","native.board","native.board.snapshot","native.history.follow","service.status","service.capabilities","service.subscribe","service.subscribe.code","sidebar.read","sidebar.markSeen","projectRelease.propose","projectRelease.show","projectRelease.approve","projectRelease.run","projectRelease.status","service.stop","projects.list","projects.register","projects.rename","projects.remove","projects.activate","projects.status","workspace","executions.cancel","executions.prompt","executions.control","machine.call","directories.search","directories.cancel","terminal.open","terminal.read","terminal.write","terminal.resize","terminal.close","voice.settings","voice.setLanguage","voice.start","voice.download","voice.read","voice.stop","voice.cancel","remote.status","remote.enable","remote.pairing.start","remote.pairing.cancel","remote.pairing.decide","remote.devices.revoke","remote.relay.set","remote.sudo.set","askpass.list","askpass.answer","askpass.remember","askpass.useSaved","askpass.forget","owner_actions.list","owner_actions.act","notifications.report","notifications.opened","notifications.take","releaseQualification.run","releaseQualification.status","releaseQualification.artifact","releaseQualification.log"],"releaseQualificationProfiles":[cortex_core::lifecycle::release_qualification::PROFILE_ID],"machine":true,"nativeTaskDeltas":true,"permissions":false,"sessionOptions":false,
                     "taskWorktrees":true,"resultQa":true,"backgroundGitFetch":true,"codeLsp":true,"pasteProjectFile":true,"codeLspDevOverrides":workspace_protocol::channel::current().is_dev()}),
             ),
             "sidebar.read" | "sidebar.markSeen" => self.sidebar(method, params).await,
@@ -1690,6 +1751,11 @@ impl Service {
             }
             // Owner-only: the remote tunnel's policy refuses every `remote.*` method.
             method if method.starts_with("remote.") => {
+                let _authority = if matches!(method, "remote.enable" | "remote.devices.revoke" | "remote.sudo.set") {
+                    Some(self.remote_authority.write().await)
+                } else {
+                    None
+                };
                 remote::call(self.remote.get(), method, params).await
             }
             method if method.starts_with("voice.") => {

@@ -9,8 +9,25 @@ const MEDIATION_TURN_BUDGET: Duration = Duration::from_secs(30);
 // Includes route launch and shutdown overhead within the broker caller's observed
 // 300-second timeout, even when every auxiliary attempt hits its deadline.
 const MEDIATION_ATTEMPT_DEADLINE: Duration = Duration::from_secs(45);
-const CONSULTATION_DEADLINE: Duration = Duration::from_secs(90);
+// Admission covers coordinator launch and delivery of the consultation packet. Once
+// the runtime observes the consultation prompt write, the
+// coordinator receives a fresh response interval below. Keeping these bounds separate
+// prevents session startup from consuming the answerer's entire window.
+const CONSULTATION_ADMISSION_DEADLINE: Duration = Duration::from_secs(90);
+pub(crate) const CONSULTATION_DEADLINE: Duration = Duration::from_secs(90);
 const MEDIATION_CORRECTION: &str = "A prior attempt did not produce usable owner copy. Check the JSON shape, field presence, Russian prose, literal text and link preservation, value lengths, and the original question and option order. Use the supplied original as the sole source and return a complete JSON array.";
+
+fn consultation_response_deadline(
+    now: tokio::time::Instant,
+    current: Option<tokio::time::Instant>,
+    delivered: bool,
+) -> Option<tokio::time::Instant> {
+    if delivered {
+        Some(current.unwrap_or(now + CONSULTATION_DEADLINE))
+    } else {
+        current
+    }
+}
 
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -258,9 +275,11 @@ impl RouteSelection {
     ) -> CoreResult<SessionRoute> {
         let auto = self.settings["coordinator"]["mode"] == "auto";
         if self.escalation.is_object() {
-            if let Ok(route) = crate::native_routes::profile_scope::scoped(&self.settings["profile"], || {
-                routes.pinned_route(root, &self.escalation, None)
-            }) {
+            if let Ok(route) =
+                crate::native_routes::profile_scope::scoped(&self.settings["profile"], || {
+                    routes.pinned_route(root, &self.escalation, None)
+                })
+            {
                 return Ok(route);
             }
             // The route the runtime moved an Auto task to is gone: the shared
@@ -733,44 +752,22 @@ impl CorePolicy {
         task: &str,
         proposal: &str,
     ) -> cortex_engine::Result<Value> {
-        let deadline = tokio::time::Instant::now() + CONSULTATION_DEADLINE;
+        let admission_deadline = tokio::time::Instant::now() + CONSULTATION_ADMISSION_DEADLINE;
+        let mut response_deadline = None;
         loop {
-            let (task, proposal) = (task.to_owned(), proposal.to_owned());
-            if tokio::time::Instant::now() >= deadline {
-                return receive(
-                    self.executor
-                        .write(move |db| {
-                            waits::question_consultation::unresolved(
-                                db,
-                                &task,
-                                &proposal,
-                                "consultation_timeout",
-                            )?;
-                            waits::question_consultation::outcome(db, &task, &proposal)?.ok_or(
-                                CoreError::Refused("worker_question_consultation_not_current"),
-                            )
-                        })
-                        .map_err(tool_error)?,
-                )
-                .await
-                .map_err(tool_error);
-            }
-            let decision = receive(
+            let (read_task, read_proposal) = (task.to_owned(), proposal.to_owned());
+            let (decision, delivered) = receive(
                 self.executor
                     .read(move |db| {
                         if let Some(decision) =
-                            waits::question_consultation::outcome(db, &task, &proposal)?
+                            waits::question_consultation::outcome(db, &read_task, &read_proposal)?
                         {
-                            return Ok(Some(decision));
+                            return Ok((Some(decision), false));
                         }
-                        if waits::question_consultation::pending(db, &task, Some(&proposal))?
-                            .is_none()
-                        {
-                            return Err(CoreError::Refused(
-                                "worker_question_consultation_not_current",
-                            ));
-                        }
-                        Ok(None)
+                        waits::question_consultation::pending(db, &read_task, Some(&read_proposal))?.ok_or(
+                            CoreError::Refused("worker_question_consultation_not_current"),
+                        )?;
+                        Ok((None, waits::question_consultation::delivered(db, &read_task, &read_proposal)?))
                     })
                     .map_err(tool_error)?,
             )
@@ -778,6 +775,52 @@ impl CorePolicy {
             .map_err(tool_error)?;
             if let Some(decision) = decision {
                 return Ok(decision);
+            }
+            response_deadline = consultation_response_deadline(
+                tokio::time::Instant::now(),
+                response_deadline,
+                delivered,
+            );
+            let now = tokio::time::Instant::now();
+            let deadline = response_deadline.unwrap_or(admission_deadline);
+            if now >= deadline {
+                let waiting_for_delivery = response_deadline.is_none();
+                let reason = if waiting_for_delivery {
+                    "consultation_admission_timeout"
+                } else {
+                    "consultation_timeout"
+                };
+                let (task, proposal) = (task.to_owned(), proposal.to_owned());
+                let result = receive(
+                    self.executor
+                        .write(move |db| {
+                            if let Some(decision) =
+                                waits::question_consultation::outcome(db, &task, &proposal)?
+                            {
+                                return Ok(Some(decision));
+                            }
+                            if waiting_for_delivery
+                                && waits::question_consultation::delivered(db, &task, &proposal)?
+                            {
+                                return Ok(None);
+                            }
+                            waits::question_consultation::unresolved(db, &task, &proposal, reason)?;
+                            waits::question_consultation::outcome(db, &task, &proposal)?
+                                .map(Some)
+                                .ok_or(CoreError::Refused("worker_question_consultation_not_current"))
+                        })
+                        .map_err(tool_error)?,
+                )
+                .await
+                .map_err(tool_error);
+                if let Some(decision) = result? {
+                    return Ok(decision);
+                }
+                response_deadline = consultation_response_deadline(
+                    tokio::time::Instant::now(),
+                    response_deadline,
+                    true,
+                );
             }
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
@@ -787,6 +830,28 @@ impl CorePolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn consultation_delivery_gets_a_fresh_response_window() {
+        let base = tokio::time::Instant::now();
+        let admission = base + CONSULTATION_ADMISSION_DEADLINE;
+        let delivered_near_admission = admission - Duration::from_millis(1);
+        let response = consultation_response_deadline(delivered_near_admission, None, true)
+            .expect("delivery starts the response window");
+        assert!(response > admission);
+        assert_eq!(
+            consultation_response_deadline(
+                delivered_near_admission + Duration::from_secs(1),
+                Some(response),
+                true,
+            ),
+            Some(response)
+        );
+        assert_eq!(
+            consultation_response_deadline(delivered_near_admission, None, false),
+            None
+        );
+    }
 
     #[tokio::test]
     async fn translation_retries_transport_and_validation_failures() {

@@ -3,14 +3,16 @@
 //!
 //! The host runs inside this process when the real service starts it
 //! ([`crate::Service::start_remote`]). Every tunnelled stream becomes one fresh connection
-//! to this service's own socket, and every tunnelled request is first checked by
+//! accepted by the service with a host-assigned phone origin, and every tunnelled request is first checked by
 //! [`crate::remote_policy::allowed`], which refuses every `remote.*` method: only the
 //! local owner pairs, decides, revokes and configures remote access.
-use crate::local::{connect, failure};
+use crate::{local::failure, native_askpass::saved};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{io, net::SocketAddr, path::Path, sync::Arc};
 use workspace_remote::{Host, HostConfig, HostStatus, LocalStream, RelaySource, RemoteError};
+
+pub(crate) type Connection = (tokio::net::UnixStream, saved::Origin);
 
 /// Bound on an id the owner's window sends back (request and device ids are 64 hex).
 const ID_BYTES: usize = 128;
@@ -212,17 +214,23 @@ fn start_reason(error: &RemoteError) -> &'static str {
 /// allowlist as its policy. `bind_addrs` empty binds the default addresses.
 pub(crate) async fn start(
     state: &Path,
-    socket: &Path,
+    connections: tokio::sync::mpsc::Sender<Connection>,
     bind_addrs: Vec<SocketAddr>,
     default_relay: Option<String>,
 ) -> Remote {
-    let socket = socket.to_path_buf();
     let mut config = HostConfig::new(
         state.join("remote"),
         machine_name(),
         move || {
-            let socket = socket.clone();
-            async move { Ok(Box::new(connect(&socket).await?) as LocalStream) }
+            let connections = connections.clone();
+            async move {
+                // Out of band: RPC bytes cannot claim a desktop or phone origin.
+                let origin = saved::phone_origin();
+                let (tunnel, service) = tokio::net::UnixStream::pair()?;
+                connections.send((service, origin)).await
+                    .map_err(|_| failure("service_stopping"))?;
+                Ok(Box::new(tunnel) as LocalStream)
+            }
         },
         crate::remote_policy::allowed,
     );
@@ -271,13 +279,27 @@ async fn answer(remote: Option<&Remote>, request: Request) -> io::Result<Value> 
     };
     match request {
         Request::Status | Request::SudoFromPhone(_) => (),
-        Request::Enable(enabled) => host.set_enabled(enabled).await.map_err(code)?,
+        Request::Enable(enabled) => {
+            let result = host.set_enabled(enabled).await;
+            if !enabled {
+                // The live endpoint closes before the setting is persisted.
+                saved::revoke_phones();
+            }
+            result.map_err(code)?;
+        }
         Request::PairingStart => {
             host.pairing_start().await.map_err(code)?;
         }
         Request::PairingCancel => host.pairing_cancel(),
         Request::Decide { request_id, allow } => host.decide(&request_id, allow).map_err(code)?,
-        Request::Revoke(device) => host.revoke(&device).map_err(code)?,
+        Request::Revoke(device) => {
+            let result = host.revoke(&device);
+            if !matches!(&result, Err(RemoteError::UnknownDevice)) {
+                // A failed registry write does not restore the live grant.
+                saved::revoke_phones();
+            }
+            result.map_err(code)?;
+        }
         Request::Relay(url) => host.set_relay(url.as_deref()).await.map_err(code)?,
     }
     Ok(status_json(host.status()))

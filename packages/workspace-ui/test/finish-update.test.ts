@@ -41,11 +41,11 @@ describe("Finish update from the target", () => {
   it("says Cortex merges by itself while the owner's Finish confirmation is armed", () => {
     const armed = (patch: Partial<Task>): Partial<Task> => ({ ...checking, ...patch,
       merge: { ...checking.merge!, finishUpdate: { target: "dev", confirmation: { ref: "fc-1", state: "armed", cycle: 1 } } } });
-    expect(view(state(armed({}))).fact.text).toBe("Updating from dev… Cortex will merge when checks pass");
+    expect(view(state(armed({}))).fact.text).toBe("Updating from dev… then merging automatically when checks pass");
     expect(finishUpdateState(state(armed({})).tasks[0])?.merges).toBe(true);
     // The fresh result is in review: Cortex accepts it under the confirmation, so the task still says so.
     const ready = { status: "review" as const, reviewActions: { accept: true, reason: null, unblockAction: null } };
-    expect(view(state(armed(ready))).fact.text).toBe("Updating from dev… Cortex will merge when checks pass");
+    expect(view(state(armed(ready))).fact.text).toBe("Updating from dev… then merging automatically when checks pass");
     // A result whose checks did not pass goes to the owner's ordinary review.
     expect(finishUpdateState(state(armed({ ...ready, reviewActions: { accept: false, reason: "A check failed", unblockAction: "request_changes" } })).tasks[0])).toBeNull();
     expect(finishUpdateState(state(armed({ ...ready, reviewActions: { accept: true, reason: null, unblockAction: null, acknowledgeOpenChecks: true } })).tasks[0])).toBeNull();
@@ -57,7 +57,7 @@ describe("Finish update from the target", () => {
     const files = ["a.txt", "b.txt"].map(path => ({ path, blocks: [] }));
     const stopped = (patch: Partial<NonNullable<Task["merge"]>>): Task => state({ status: "ready_to_merge", conflict: "conflict", executionId: "e",
       merge: { ...stoppedMerge(), files, finishUpdate: { target: "dev", origin: "update" }, handoff: null, ...patch } }).tasks[0];
-    const says = "Cortex is resolving 2 conflicts from updating with dev. Nothing is needed from you.";
+    const says = "Resolving 2 conflicts from updating with dev automatically. Nothing is needed from you.";
     // Before the runtime's handoff lands, while it is with the coordinator, and while its delivery is reconciled.
     for (const task of [stopped({}), { ...stopped({ handoff: { ...handoff, state: "active" } }), conflict: "resolving" as const }, stopped({ handoff: { ...handoff, state: "dispatch_unknown" } })]) {
       expect(finishHandoff(task)?.text).toBe(says);
@@ -72,10 +72,10 @@ describe("Finish update from the target", () => {
   });
   it("reads the runtime's own merge prompts as runtime lines, never as the owner's words", () => {
     expect(runtimeMergeNotice("The owner requested help with a task merge. Only act on a merge handoff if this turn contains its bound manifest; do not replay a prior merge action.", "workspace-merge-1"))
-      .toBe("Cortex handed the merge conflicts to the coordinator");
+      .toBe("Merge conflicts handed to the coordinator for automatic resolution");
     expect(runtimeMergeNotice("Run a fresh independent review and runtime verification for the resolved task merge at Git commit abc.", "workspace-merge-2"))
-      .toBe("Cortex asked for fresh review and verification of the merged result");
-    expect(runtimeMergeNotice("anything", "workspace-merge-3")).toBe("Cortex sent the coordinator the next step of the merge");
+      .toBe("Fresh review and verification of the merged result requested");
+    expect(runtimeMergeNotice("anything", "workspace-merge-3")).toBe("Next step of the merge sent to the coordinator");
     expect(runtimeMergeNotice("Please keep the old API", "m-1")).toBeNull();
   });
 });

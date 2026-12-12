@@ -328,11 +328,11 @@ pub async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Valu
     if n == 0 || n > FRAME_BYTES {
         return Err(failure("frame_too_large"));
     }
-    let mut bytes = vec![0; n];
-    reader.read_exact(&mut bytes).await?;
-    let mut frame = (n as u32).to_be_bytes().to_vec();
-    frame.extend(bytes);
-    workspace_protocol::decode_frame(&frame).map_err(|_| failure("invalid_json"))
+    // The local owner socket can carry a password. Keep one zeroized decode buffer.
+    let mut frame = crate::native_askpass::Secret::zeroed(n + 4);
+    frame.bytes_mut()[..4].copy_from_slice(&(n as u32).to_be_bytes());
+    reader.read_exact(&mut frame.bytes_mut()[4..]).await?;
+    workspace_protocol::decode_frame(frame.bytes()).map_err(|_| failure("invalid_json"))
 }
 pub async fn write_frame<W: AsyncWrite + Unpin>(writer: &mut W, value: &Value) -> io::Result<()> {
     let frame = workspace_protocol::encode_frame(value).map_err(|_| failure("invalid_frame"))?;

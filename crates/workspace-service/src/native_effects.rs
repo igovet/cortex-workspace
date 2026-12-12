@@ -251,24 +251,40 @@ tokio::task_local! {
 /// `capture` keeping at most `limit` bytes of each stream (the rest is drained and
 /// the output marked truncated, so incomplete).
 pub(super) async fn capture_limited(
+    cmd: Command,
+    deadline: Duration,
+    cancel: tokio::sync::watch::Receiver<bool>,
+    limit: usize,
+    retain_test_fast_failures: bool,
+) -> CoreResult<Output> {
+    capture_with_shutdown(cmd, deadline, cancel, limit, retain_test_fast_failures, None).await
+}
+
+async fn capture_with_shutdown(
     mut cmd: Command,
     deadline: Duration,
     mut cancel: tokio::sync::watch::Receiver<bool>,
     limit: usize,
     retain_test_fast_failures: bool,
+    mut shutdown: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> CoreResult<Output> {
+    use crate::native_driver::verification::{admit_launch, SERVICE_STOPPED};
+
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     cmd.process_group(0);
-    let mut child = cmd.spawn().map_err(|e| {
-        if e.raw_os_error() == Some(libc::ENOTSUP) {
-            CoreError::Refused("native_verification_sandbox_unavailable")
-        } else {
-            refused()
-        }
-    })?;
+    let mut child = {
+        let _admitted = admit_launch(shutdown.as_ref())?;
+        cmd.spawn().map_err(|e| {
+            if e.raw_os_error() == Some(libc::ENOTSUP) {
+                CoreError::Refused("native_verification_sandbox_unavailable")
+            } else {
+                refused()
+            }
+        })?
+    };
     let pid = child.id().ok_or_else(refused)?;
     // Prefer this runtime-run command as an OOM victim, best effort; the kernel's
     // actual choice is not guaranteed. Failure does not prevent launch.
@@ -294,12 +310,20 @@ pub(super) async fn capture_limited(
         },
     ));
     let status = tokio::select! {
+        biased;
         s = tokio::time::timeout(deadline, child.wait()) => match s {
             Ok(Ok(status)) => Ok(status),
             Ok(Err(_)) => Err("command_wait_failed"),
             Err(_) => Err("command_timeout"),
         },
         _ = async { while !*cancel.borrow_and_update() { if cancel.changed().await.is_err() { std::future::pending::<()>().await; } } } => Err("owner_stopped"),
+        _ = async {
+            if let Some(stop) = &mut shutdown {
+                let _ = stop.wait_for(|stopping| *stopping).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        } => child.try_wait().ok().flatten().ok_or(SERVICE_STOPPED),
     };
     let (code, failure) = match status {
         Ok(status) => match status.code() {
@@ -670,12 +694,25 @@ pub(super) async fn run_verifier(
     cancel: tokio::sync::watch::Receiver<bool>,
     deadline: Duration,
 ) -> CoreResult<Value> {
+    use crate::native_driver::verification::{shutdown_fence, SERVICE_STOPPED};
+
     // The command runs in its own budgeted slice when the host offers one, so a runaway
     // build is OOM-killed there alone and its receipt says so (see
     // `native_command_budget`). Without one it runs as before.
     // A new slice is not started on a host that already reports memory pressure: wait
     // for headroom, bounded (`native_resources::SLICE_HEADROOM_WAIT`), then start anyway.
-    let headroom = crate::native_resources::slice_headroom(&cancel).await;
+    let mut shutdown = shutdown_fence();
+    let headroom = tokio::select! {
+        biased;
+        _ = async {
+            if let Some(stop) = &mut shutdown {
+                let _ = stop.wait_for(|stopping| *stopping).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        } => return Err(CoreError::Refused(SERVICE_STOPPED)),
+        headroom = crate::native_resources::slice_headroom(&cancel) => headroom,
+    };
     let budget = tokio::task::spawn_blocking(crate::native_command_budget::acquire)
         .await
         .ok()
@@ -684,7 +721,15 @@ pub(super) async fn run_verifier(
         budget.join_on_exec(&mut command);
     }
     let limit = budget.as_ref().map(|budget| budget.limit());
-    let result = capture_limited(command, deadline, cancel, OUTPUT, is_test_fast(argv)).await;
+    let result = capture_with_shutdown(
+        command,
+        deadline,
+        cancel,
+        OUTPUT,
+        is_test_fast(argv),
+        shutdown,
+    )
+    .await;
     let oom = match budget {
         Some(budget) => tokio::task::spawn_blocking(move || budget.finish())
             .await
@@ -720,6 +765,7 @@ pub(super) async fn run_verifier(
             }
             observation
         }
+        Err(e) if e.code() == SERVICE_STOPPED => return Err(e),
         Err(e) => {
             json!({"complete":false,"exit_code":null,"output_truncated":false,"failure":e.code()})
         }
@@ -3671,6 +3717,34 @@ mod tests {
             let excerpt = diagnostic_excerpt(&receipt, &argv);
             assert_eq!(excerpt, "error: boom\n", "{argv:?}: {excerpt}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_closed_verifier_fence_prevents_the_next_process_from_starting() {
+        let fixture = Fixture::new();
+        let marker = fixture.0.join("next-verification-started");
+        let command = command(
+            &fixture.0,
+            &["/usr/bin/touch".into(), marker.to_str().unwrap().into()],
+        );
+        let (_cancel, cancelled) = tokio::sync::watch::channel(false);
+        let (shutdown, stopped) = tokio::sync::watch::channel(false);
+        shutdown.send_replace(true);
+
+        let result = capture_with_shutdown(
+            command,
+            Duration::from_secs(2),
+            cancelled,
+            OUTPUT,
+            false,
+            Some(stopped),
+        )
+        .await;
+        let Err(error) = result else {
+            panic!("a verification process ran after quiesce");
+        };
+        assert_eq!(error.code(), crate::native_driver::verification::SERVICE_STOPPED);
+        assert!(!marker.exists());
     }
 
     #[tokio::test]

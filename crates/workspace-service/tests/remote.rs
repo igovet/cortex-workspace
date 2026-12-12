@@ -17,6 +17,8 @@ use workspace_service::{connect, read_frame, Config, LaunchSpec, Service};
 
 const LIMIT: Duration = Duration::from_secs(90);
 const STEP: Duration = Duration::from_secs(15);
+// Both fixtures bind the process-wide owner service settings.
+static SERVICE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 struct Fixture(PathBuf);
 impl Fixture {
@@ -137,6 +139,7 @@ async fn assert_owner_sees_failed_approval(
 
 #[tokio::test]
 async fn damaged_remote_state_keeps_the_endpoint_closed_and_the_file_intact() {
+    let _service = SERVICE.lock().await;
     tokio::time::timeout(LIMIT, async {
         for (file, contents) in [
             ("remote-devices.json", b"not JSON".as_slice()),
@@ -174,6 +177,7 @@ async fn damaged_remote_state_keeps_the_endpoint_closed_and_the_file_intact() {
 }
 
 async fn scenario() {
+    let _service = SERVICE.lock().await;
     let f = Fixture::new();
     let address = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     let bind_address = address.local_addr().unwrap();
@@ -192,6 +196,9 @@ async fn scenario() {
         "remote.pairing.decide",
         "remote.devices.revoke",
         "remote.relay.set",
+        "askpass.remember",
+        "askpass.useSaved",
+        "askpass.forget",
     ] {
         assert!(
             methods.as_array().unwrap().iter().any(|m| m == method),
@@ -255,6 +262,40 @@ async fn scenario() {
         status["result"]["protocol"]["minor"],
         workspace_protocol::WIRE_MINOR
     );
+    // The tunnel and the service both gate new saved-password sends. An old
+    // stream cannot acquire the re-enabled authority by keeping a request buffered.
+    let use_saved = json!({"promptId":"abcd"});
+    let err = |reply: Value| reply["error"]["message"].clone();
+    assert_eq!(
+        err(call(&mut stream, "askpass.useSaved", use_saved.clone()).await),
+        "unknown_sudo_prompt"
+    );
+    let off = owner(&service, "remote.sudo.set", json!({"allowed":false})).await;
+    assert_eq!(off["sudoFromPhone"], false);
+    assert_eq!(
+        err(call(&mut stream, "askpass.useSaved", use_saved.clone()).await),
+        "remote_operation_refused"
+    );
+    assert_eq!(
+        err(call(&mut stream, "askpass.remember", json!({
+            "promptId":"abcd","password":"fixture","hours":8,
+        })).await),
+        "remote_operation_refused"
+    );
+    assert_eq!(call(&mut stream, "askpass.forget", json!({})).await["result"], json!({"forgotten":false}));
+    let on = owner(&service, "remote.sudo.set", json!({"allowed":true})).await;
+    assert_eq!(on["sudoFromPhone"], true);
+    assert_eq!(
+        err(call(&mut stream, "askpass.useSaved", use_saved.clone()).await),
+        "remote_operation_refused"
+    );
+    let mut fresh = connection.open().await.unwrap();
+    assert_eq!(
+        err(call(&mut fresh, "askpass.useSaved", use_saved).await),
+        "unknown_sudo_prompt"
+    );
+    drop(fresh);
+
     // Use requests that fail validation before catalog I/O or package execution so
     // this tests the real dispatch and tunnel gate without reaching either.
     for (op, params, remote) in [

@@ -5,7 +5,7 @@ mod support;
 use cortex_core::{
     lifecycle::{completion, domain, plan, steering},
     workspace::{control, create_draft, start_native_input_with_policy, NativeExecutionPolicy},
-    CoreResult, Store,
+    CoreError, CoreResult, Store,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -285,6 +285,58 @@ fn owner_scope_selection_recalculates_actions_and_exclusively_bound_checks() {
     assert!(owed.iter().any(|entry| entry["argv"] == keep_check));
     assert!(owed.iter().any(|entry| entry["argv"] == independently_owed));
     assert!(owed.iter().all(|entry| entry["argv"] != old_check));
+}
+
+#[test]
+fn conflicting_inherited_binding_reports_the_command_and_retry_inherits_it() {
+    let (_project, s) = setup();
+    let (task, _execution) = started(&s, 305);
+    let first = json!(["test", "-f", "src/first"]);
+    let second = json!(["test", "-f", "src/second"]);
+    let mut work = node("work", "general", &[]);
+    work["delivers"] = json!(["goal", "other"]);
+    let initial = json!({
+        "tasks":[work.clone()],
+        "outcomes":[{"id":"goal","statement":"Complete the goal."},{"id":"other","statement":"Complete the other result."}],
+        "verification":[first.clone(),second.clone()],
+        "verification_outcomes_by_command":[
+            {"argv":first.clone(),"outcomes":["goal"]},
+            {"argv":second.clone(),"outcomes":["goal"]}
+        ]
+    });
+    begin_plan(&s, &task, &initial);
+    s.write(|db| {
+        db.execute("UPDATE runtime_tasks SET state='PLANNING' WHERE task_id=?", [&task])?;
+        db.execute("UPDATE runtime_nodes SET status='completed',result_json=? WHERE task_id=?",
+            [json!({"report_ref":"retained","report_digest":"f".repeat(64),"checks":[]}).to_string(), task.clone()])?;
+        Ok(())
+    }).unwrap();
+
+    let mut conflicting = initial.clone();
+    conflicting["verification_outcomes_by_command"] =
+        json!([{"argv":second.clone(),"outcomes":["other"]}]);
+    let error = s.write(|db| plan::accept_tx(db, &task, "coordinator", "conflict", &support::with_goal(&conflicting))).unwrap_err();
+    match error {
+        CoreError::VerificationOutcomeBindingChanged { command_index, submitted, inherited } => {
+            assert_eq!(command_index, 1);
+            assert_eq!(submitted, json!(["other"]));
+            assert_eq!(inherited, json!(["goal"]));
+        }
+        other => panic!("unexpected refusal: {}", other.code()),
+    }
+
+    let mut retry = initial;
+    retry["verification_outcomes_by_command"] = json!([{"argv":first.clone(),"outcomes":["goal"]}]);
+    let accepted = s.write(|db| plan::accept_tx(db, &task, "coordinator", "inherit", &support::with_goal(&retry))).unwrap();
+    assert_eq!(accepted["state"], "PLAN_READY");
+    let stored: Value = s.read(|db| {
+        let raw: String = db.query_row("SELECT plan_json FROM runtime_tasks WHERE task_id=?", [&task], |r| r.get(0))?;
+        Ok(serde_json::from_str(&raw).unwrap())
+    }).unwrap();
+    assert_eq!(stored["verification_outcomes_by_command"], json!([
+        {"argv":first,"outcomes":["goal"]},
+        {"argv":second,"outcomes":["goal"]}
+    ]));
 }
 
 #[test]

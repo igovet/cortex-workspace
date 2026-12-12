@@ -19,6 +19,7 @@ mod result_scope;
 
 pub(super) enum TurnInput<'a> {
     Prompt(Cow<'a, str>),
+    Guidance(Value),
     Settled(Turn),
 }
 
@@ -225,27 +226,66 @@ pub(super) fn guidance_prompt(message: &Value) -> String {
 }
 /// ACP has a cancel notification followed by a reply to the old prompt, not a
 /// portable inline-message API. Never overlap two prompts on a worker session.
+pub(super) const GUIDANCE_PREEMPTION_UNCONFIRMED: &str = "native_guidance_preemption_unconfirmed";
+
+#[derive(Default)]
+pub(super) struct GuidancePreemption {
+    pub(super) cancel_initiated: bool,
+    pub(super) cancel_sent: bool,
+    pub(super) original_prompt: Option<&'static str>,
+}
+
+impl GuidancePreemption {
+    fn observe(&mut self, result: &CoreResult<crate::native_sessions::Turn>) {
+        self.original_prompt = Some(match result {
+            Ok(_) => "turn_returned",
+            Err(_) => "turn_error",
+        });
+    }
+}
+
 async fn preempt_guidance(
     driver: &SessionDriver,
     mut pending: std::pin::Pin<
         &mut impl std::future::Future<Output = CoreResult<crate::native_sessions::Turn>>,
     >,
-) -> (CoreResult<()>, bool) {
-    let reached = std::sync::atomic::AtomicBool::new(false);
-    let result = tokio::time::timeout(Duration::from_secs(3), async {
-        let cancel = async {
-            while !driver.prompt_active() { tokio::time::sleep(Duration::from_millis(1)).await; }
-            reached.store(true, std::sync::atomic::Ordering::SeqCst);
-            driver.cancel().await
-        };
-        tokio::pin!(cancel);
-        tokio::select! {
-            result=&mut pending => { reached.store(true,std::sync::atomic::Ordering::SeqCst); result?; },
-            result=&mut cancel => { result?; (&mut pending).await?; },
+) -> (CoreResult<crate::native_sessions::Turn>, GuidancePreemption) {
+    let mut observation = GuidancePreemption::default();
+    tokio::select! {
+        biased;
+        reply = &mut pending => {
+            observation.observe(&reply);
+            return (reply, observation);
         }
-        Ok(())
-    }).await.unwrap_or(Err(CoreError::Refused("native_guidance_delivery_unknown")));
-    (result, reached.load(std::sync::atomic::Ordering::SeqCst))
+        _ = async {
+            while !driver.prompt_active() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        } => {}
+    }
+    let result = tokio::time::timeout(Duration::from_secs(3), async {
+        let send = async {
+            observation.cancel_initiated = true;
+            let result = driver.cancel().await;
+            observation.cancel_sent = result.is_ok();
+            result
+        };
+        let settle = async {
+            let result = pending.await;
+            observation.original_prompt = Some(if result.is_ok() {
+                "turn_returned"
+            } else {
+                "turn_error"
+            });
+            result
+        };
+        let (sent, reply) = tokio::join!(send, settle);
+        sent.map_err(|_| CoreError::Refused(GUIDANCE_PREEMPTION_UNCONFIRMED))?;
+        reply
+    })
+    .await
+    .unwrap_or(Err(CoreError::Refused(GUIDANCE_PREEMPTION_UNCONFIRMED)));
+    (result, observation)
 }
 
 const RUNTIME_SETTINGS: &str = "SELECT payload_json FROM runtime_events WHERE task_id=? AND type='NATIVE_TASK_SETTINGS' ORDER BY id DESC LIMIT 1";
@@ -278,67 +318,47 @@ impl Runtime {
         guidance: &mut tokio::sync::mpsc::Receiver<Value>,
         execution_worker: bool,
     ) -> CoreResult<()> {
-        let mut delivery = None;
         loop {
-            let turn = match input {
-                TurnInput::Settled(turn) => turn,
-                TurnInput::Prompt(prompt) => {
-                    let pending = driver.prompt(&prompt);
-                    tokio::pin!(pending);
-                    tokio::select! {
-                        result = &mut pending => {
-                            if let Some(message) = delivery.take() {
-                                driver.guidance_delivery(message, result.is_ok(), false).await?;
-                            }
-                            result?
-                        },
-                        Some(text) = guidance.recv() => {
-                            let (settled, reached) = preempt_guidance(driver, pending.as_mut()).await;
-                            if let Some(message) = delivery.take() {
-                                driver.guidance_delivery(message, reached, true).await?;
-                            }
-                            settled?;
-                            if driver.worker_refused() {
-                                driver.guidance_delivery(text, false, false).await?;
-                                return Ok(());
-                            }
-                            input = TurnInput::Prompt(guidance_prompt(&text).into());
-                            delivery = Some(text);
-                            continue;
-                        },
-                        next = driver.coordinator_guidance(true), if execution_worker => {
-                            let next = next?;
-                            let (settled, reached) = preempt_guidance(driver, pending.as_mut()).await;
-                            if let Some(message) = delivery.take() {
-                                driver.guidance_delivery(message, reached, true).await?;
-                            }
-                            if let Err(error) = settled {
-                                // An unconfirmed cancel follows the ordinary
-                                // lost-worker path without stopping other workers.
-                                return Err(if error.code() == "native_guidance_delivery_unknown" {
-                                    CoreError::Refused("native_turn_outcome_unknown")
-                                } else { error });
-                            }
-                            if driver.worker_refused() {
-                                return Ok(());
-                            }
-                            return driver.forward_coordinator_guidance(next).await;
-                        }
+            let (prompt, delivery) = match input {
+                TurnInput::Settled(turn) => {
+                    if driver.worker_refused() { return Ok(()); }
+                    if execution_worker {
+                        driver.forward_coordinator_guidance(driver.coordinator_guidance(false).await?).await?;
                     }
+                    let Some(prompt) = driver.compaction_continuation(&turn).await? else { return Ok(()); };
+                    input = TurnInput::Prompt(prompt.into());
+                    continue;
+                }
+                TurnInput::Prompt(prompt) => (prompt, None),
+                TurnInput::Guidance(message) => (guidance_prompt(&message).into(), Some(message)),
+            };
+            let pending = async {
+                match &delivery {
+                    Some(message) => driver.prompt_owner_guidance(&prompt, message).await,
+                    None => driver.prompt(&prompt).await,
                 }
             };
-            if driver.worker_refused() {
-                return Ok(());
-            }
-            if execution_worker {
-                driver
-                    .forward_coordinator_guidance(driver.coordinator_guidance(false).await?)
-                    .await?;
-            }
-            let Some(prompt) = driver.compaction_continuation(&turn).await? else {
-                return Ok(());
+            tokio::pin!(pending);
+            let result = tokio::select! {
+                result = &mut pending => result,
+                Some(message) = guidance.recv() => {
+                    let (result, observed) = preempt_guidance(driver, pending.as_mut()).await;
+                    driver.guidance_preemption(Some(&message), &[], observed).await?;
+                    result?;
+                    if driver.worker_refused() { return Ok(()); }
+                    input = TurnInput::Guidance(message);
+                    continue;
+                },
+                next = driver.coordinator_guidance(true), if execution_worker => {
+                    let next = next?;
+                    let (result, observed) = preempt_guidance(driver, pending.as_mut()).await;
+                    driver.guidance_preemption(None, &next, observed).await?;
+                    result?;
+                    if driver.worker_refused() { return Ok(()); }
+                    return driver.forward_coordinator_guidance(next).await;
+                }
             };
-            input = TurnInput::Prompt(prompt.into());
+            input = TurnInput::Settled(result?);
         }
     }
     /// Settings have no external effect to settle. Keep the historical request
@@ -3577,14 +3597,17 @@ impl NativeHost {
         source_digest: &str,
         receipt_version: Value,
     ) -> CoreResult<Value> {
-        self.owner_verify_mode(
-            task,
-            owner,
-            argv,
-            crate::native_cargo::Mode::Ordinary,
-            None,
-            Some((source_digest, receipt_version)),
-            false,
+        crate::native_driver::verification::with_shutdown(
+            Some(self.shutdown.subscribe()),
+            self.owner_verify_mode(
+                task,
+                owner,
+                argv,
+                crate::native_cargo::Mode::Ordinary,
+                None,
+                Some((source_digest, receipt_version)),
+                false,
+            ),
         )
         .await
     }
@@ -3603,6 +3626,9 @@ impl NativeHost {
         rerun_source: Option<(&str, Value)>,
         exclusive: bool,
     ) -> CoreResult<Value> {
+        use crate::native_driver::verification;
+
+        verification::check_shutdown()?;
         let intent = run.as_ref().map(|(intent, _)| intent.clone());
         let shared = crate::native_shared_verification::selection(argv)?;
         let live_checkout = shared.is_none();
@@ -3641,6 +3667,7 @@ impl NativeHost {
                 else { crate::native_resources::Work::command(argv) },
                 exclusive,
                 || async {
+                    verification::check_shutdown()?;
                     if *cancel.borrow() {
                         return Err(CoreError::Refused("owner_stopped"));
                     }
@@ -3683,30 +3710,34 @@ impl NativeHost {
                 return Err(CoreError::Refused("owner_stopped"));
             }
             let rerun_version = rerun_source.map(|(_, version)| version);
-            let (revision, expected_paths) = recv(self.executor.write(move |db| {
-                if let Some((intent, _)) = &run {
-                    intent.check(db, &t, &o)?;
-                    intent.check_observation(db, &t, binding.as_ref().ok_or(CoreError::Refused("verification_intent_missing"))?)?;
-                }
-                ownership::check_tx(db, &t, &o)?;
-                let (state, revision) = domain::task_tx(db, &t)?;
-                if (state, revision) != initial {
-                    return Err(CoreError::Refused("verification_intent_missing"));
-                }
-                // The receipt version also fences a reopen or a replacement of
-                // the selected argv while this command waited for admission.
-                if let Some(version) = rerun_version {
-                    if checks(db, &t)?["sourceVersion"] != version {
-                        return refused("stale_result");
+            let shutdown = verification::shutdown_fence();
+            let (revision, expected_paths) = recv(self.executor.publication(move |store| {
+                let _admitted = verification::admit_launch(shutdown.as_ref())?;
+                store.write(|db| {
+                    if let Some((intent, _)) = &run {
+                        intent.check(db, &t, &o)?;
+                        intent.check_observation(db, &t, binding.as_ref().ok_or(CoreError::Refused("verification_intent_missing"))?)?;
                     }
-                }
-                lifecycle::event_tx(
-                    db,
-                    &t,
-                    "NATIVE_COMMAND_STARTED",
-                    json!({"ref":reference_copy,"argv":a,"revision":revision,"verificationRun":run.as_ref().map(|r| &r.0.run),"verificationIndex":run.as_ref().map(|r| r.1)}),
-                )?;
-                Ok((revision, binding.map(|snapshot| snapshot.task_files).unwrap_or_default()))
+                    ownership::check_tx(db, &t, &o)?;
+                    let (state, revision) = domain::task_tx(db, &t)?;
+                    if (state, revision) != initial {
+                        return Err(CoreError::Refused("verification_intent_missing"));
+                    }
+                    // The receipt version also fences a reopen or a replacement of
+                    // the selected argv while this command waited for admission.
+                    if let Some(version) = rerun_version {
+                        if checks(db, &t)?["sourceVersion"] != version {
+                            return refused("stale_result");
+                        }
+                    }
+                    lifecycle::event_tx(
+                        db,
+                        &t,
+                        "NATIVE_COMMAND_STARTED",
+                        json!({"ref":reference_copy,"argv":a,"revision":revision,"verificationRun":run.as_ref().map(|r| &r.0.run),"verificationIndex":run.as_ref().map(|r| r.1)}),
+                    )?;
+                    Ok((revision, binding.map(|snapshot| snapshot.task_files).unwrap_or_default()))
+                })
             })?).await?;
             Ok::<_, CoreError>((revision, permit, before, expected_paths))
         }

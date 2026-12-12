@@ -573,12 +573,12 @@ pub(super) fn retain_bindings(db: &Connection, task: &str, next: &mut Value) -> 
     let scope = current(db, task)?;
     let mut bindings = next[CHECK_BINDINGS].as_array().cloned().unwrap_or_default();
     for stored in previous[CHECK_BINDINGS].as_array().into_iter().flatten() {
-        if !next["verification"]
+        let Some(command_index) = next["verification"]
             .as_array()
-            .is_some_and(|checks| checks.contains(&stored["argv"]))
-        {
+            .and_then(|checks| checks.iter().position(|argv| argv == &stored["argv"]))
+        else {
             continue;
-        }
+        };
         let mut inherited = stored.clone();
         if let Some(scope) = &scope {
             inherited["outcomes"]
@@ -602,7 +602,11 @@ pub(super) fn retain_bindings(db: &Connection, task: &str, next: &mut Value) -> 
                     .collect::<BTreeSet<_>>()
             };
             if ids(submitted) != ids(&inherited) {
-                return refuse("verification_outcome_binding_changed");
+                return Err(CoreError::VerificationOutcomeBindingChanged {
+                    command_index,
+                    submitted: submitted["outcomes"].clone(),
+                    inherited: inherited["outcomes"].clone(),
+                });
             }
         } else {
             bindings.push(inherited);

@@ -118,6 +118,18 @@ fn codebase_memory_runtime_budget(uid: libc::uid_t) -> usize {
     UNIX_SOCKET_PATH_MAX - suffix
 }
 
+fn trusted_codebase_runtime_ancestors(dir: &Path, uid: libc::uid_t) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    dir.ancestors().all(|ancestor| {
+        ancestor.symlink_metadata().is_ok_and(|metadata| {
+            metadata.is_dir()
+                && (metadata.uid() == 0 || metadata.uid() == uid)
+                && metadata.mode() & 0o022 == 0
+        })
+    })
+}
+
 fn private_runtime_parent(dir: &Path, uid: libc::uid_t) -> bool {
     use std::os::unix::fs::MetadataExt;
 
@@ -140,12 +152,25 @@ fn codebase_memory_runtime(
         .filter(|root| !cortex_core::project_tmp::is_system_temp(root))
         .ok_or("runtime_directory_unavailable")?;
     let uid = unsafe { libc::geteuid() };
-    short_runtime_in(
-        &root,
-        user_runtime.filter(|dir| private_runtime_parent(dir, uid)),
-        name,
-        codebase_memory_runtime_budget(uid),
-    )
+    let budget = codebase_memory_runtime_budget(uid);
+    // CBM validates every ancestor of its daemon socket.  A project checkout
+    // can be private while an outer mount (for example a shared build mount)
+    // is group-writable, so prefer the verified per-user runtime even when
+    // the project path is short enough.  Playwright retains its project-first
+    // policy below; this ordering is specific to CBM's stricter daemon check.
+    if let Some(runtime) = user_runtime
+        .filter(|dir| private_runtime_parent(dir, uid))
+        .filter(|dir| trusted_codebase_runtime_ancestors(dir, uid))
+        .and_then(|dir| runtime_candidate(&dir, &format!("cortex-{name}"), budget))
+    {
+        return Ok(runtime);
+    }
+    if !trusted_codebase_runtime_ancestors(&root, uid) {
+        return Err("runtime_directory_unavailable");
+    }
+    let project = cortex_core::project_tmp::ensure(&root)
+        .map_err(|_| "runtime_directory_unavailable")?;
+    runtime_candidate(&project, name, budget).ok_or("runtime_endpoint_path_too_long")
 }
 
 fn runtime_candidate(parent: &Path, name: &str, budget: usize) -> Option<PathBuf> {
@@ -783,7 +808,7 @@ impl Registry {
         let project = code_payload(&results[0])
             .filter(|p| p["status"] == "indexed")
             .and_then(|p| p["project"].as_str().map(str::to_owned))
-            .ok_or("code_index_unavailable")?;
+            .ok_or_else(|| code_index_abort_reason(&results[0]).unwrap_or("code_index_unavailable"))?;
         results.remove(0);
         Ok((project, results))
     }
@@ -1109,6 +1134,10 @@ pub(crate) fn code_payload(result: &Value) -> Option<Value> {
     if result["isError"] == true {
         return None;
     }
+    code_payload_any(result)
+}
+
+fn code_payload_any(result: &Value) -> Option<Value> {
     if result["structuredContent"].is_object() {
         return Some(result["structuredContent"].clone());
     }
@@ -1132,7 +1161,24 @@ async fn prepare_code_index(
     code_payload(&results[0])
         .filter(|p| p["status"] == "indexed")
         .and_then(|p| p["project"].as_str().map(str::to_owned))
-        .ok_or("code_index_unavailable")
+        .ok_or_else(|| code_index_abort_reason(&results[0]).unwrap_or("code_index_unavailable"))
+}
+
+/// Preserve only the indexer's bounded status and stage when bootstrap aborts.
+/// Raw diagnostics can contain paths or credentials and are intentionally not
+/// carried into the runtime event or worker capsule.
+fn code_index_abort_reason(result: &Value) -> Option<&'static str> {
+    let payload = code_payload_any(result)?;
+    let status = payload["status"].as_str()?;
+    match (status, payload["stage"].as_str()) {
+        ("index_bootstrap_aborted", Some("before_publication")) =>
+            Some("code_index_bootstrap_aborted_before_publication"),
+        ("index_refresh_aborted", Some("before_publication")) =>
+            Some("code_index_refresh_aborted_before_publication"),
+        ("index_aborted", None | Some("before_publication")) =>
+            Some("code_index_aborted_before_publication"),
+        _ => None,
+    }
 }
 
 /// An eligible server this session runs without, and a stable, secret-free reason.
@@ -1734,6 +1780,38 @@ mod tests {
         std::fs::remove_dir_all(&base).unwrap();
     }
 
+    #[test]
+    fn codebase_memory_prefers_private_runtime_over_short_project_path() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = scratch("cbm-runtime-order");
+        let root = base.join("project");
+        let xdg = base.join("xdg");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o775)).unwrap();
+        std::fs::create_dir(&xdg).unwrap();
+        std::fs::set_permissions(&xdg, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let name = "m";
+        let uid = unsafe { libc::geteuid() };
+        let expected = trusted_codebase_runtime_ancestors(&xdg, uid)
+            .then(|| runtime_candidate(&xdg, "cortex-m", codebase_memory_runtime_budget(uid)))
+            .flatten()
+            .ok_or("runtime_directory_unavailable");
+        assert_eq!(codebase_memory_runtime(&root, Some(xdg), name), expected);
+        // The short project candidate is intentionally not created: using it
+        // would expose CBM to insecure ancestors of the checkout.
+        assert!(!root.join(".tmp").exists());
+
+        let unsafe_xdg = root.join("xdg");
+        std::fs::create_dir(&unsafe_xdg).unwrap();
+        std::fs::set_permissions(&unsafe_xdg, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            codebase_memory_runtime(&root, Some(unsafe_xdg), name),
+            Err("runtime_directory_unavailable")
+        );
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
     pub(super) static FAIL_INDEX: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
     fn attachment(index: Option<Result<String, &'static str>>) -> Attachment {
@@ -1781,6 +1859,19 @@ mod tests {
         );
         assert!(code_payload(&json!({"isError":true,"structuredContent":{"a":1}})).is_none());
         assert!(code_payload(&json!({"content":[{"type":"text","text":"not json"}]})).is_none());
+    }
+
+    #[test]
+    fn code_index_abort_reason_is_bounded_and_secret_free() {
+        let result = json!({"isError":true,"structuredContent":{
+            "status":"index_bootstrap_aborted","stage":"before_publication",
+            "detail":"private path and stderr"
+        }});
+        assert_eq!(
+            code_index_abort_reason(&result),
+            Some("code_index_bootstrap_aborted_before_publication")
+        );
+        assert_eq!(code_index_abort_reason(&json!({"status":"indexed"})), None);
     }
 
     #[test]

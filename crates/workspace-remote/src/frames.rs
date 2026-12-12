@@ -10,12 +10,36 @@ fn invalid(why: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, why)
 }
 
+/// An owned frame can contain a password. Wipe it on forwarding, refusal,
+/// truncation, or cancellation of the read.
+pub(crate) struct RawFrame(Vec<u8>);
+
+impl RawFrame {
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl Drop for RawFrame {
+    fn drop(&mut self) {
+        wipe(&mut self.0);
+    }
+}
+
+pub(crate) fn wipe(bytes: &mut [u8]) {
+    for byte in bytes {
+        // SAFETY: an exclusively borrowed initialized byte.
+        unsafe { std::ptr::write_volatile(byte, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
 /// Reads one raw frame (prefix included). `Ok(None)` on a clean end of stream before
 /// the first prefix byte. A zero or larger-than-`limit` length is an error.
-pub async fn read_raw<R: AsyncRead + Unpin>(
+pub(crate) async fn read_raw<R: AsyncRead + Unpin>(
     reader: &mut R,
     limit: usize,
-) -> io::Result<Option<Vec<u8>>> {
+) -> io::Result<Option<RawFrame>> {
     let mut prefix = [0u8; 4];
     let mut filled = 0;
     while filled < 4 {
@@ -35,9 +59,9 @@ pub async fn read_raw<R: AsyncRead + Unpin>(
     if size == 0 || size > limit {
         return Err(invalid("frame_too_large"));
     }
-    let mut frame = vec![0u8; 4 + size];
-    frame[..4].copy_from_slice(&prefix);
-    reader.read_exact(&mut frame[4..]).await?;
+    let mut frame = RawFrame(vec![0u8; 4 + size]);
+    frame.0[..4].copy_from_slice(&prefix);
+    reader.read_exact(&mut frame.0[4..]).await?;
     Ok(Some(frame))
 }
 
@@ -48,7 +72,7 @@ pub async fn read_json<R: AsyncRead + Unpin>(
 ) -> io::Result<Option<Value>> {
     match read_raw(reader, limit).await? {
         None => Ok(None),
-        Some(frame) => workspace_protocol::decode_frame(&frame)
+        Some(frame) => workspace_protocol::decode_frame(frame.as_slice())
             .map(Some)
             .map_err(|_| invalid("invalid_json")),
     }

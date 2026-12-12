@@ -86,8 +86,11 @@ private one.
 ### Host memory and heavy commands
 
 A kernel OOM kill of a child must not stop the service: both shipped user units set
-`OOMPolicy=continue`. Supervised commands and engines run in their own transient scopes
-(see below). A runtime-run verification command is confined by Landlock in its own
+`OOMPolicy=continue`. Both units also set `ManagedOOMPreference=omit` on
+the controller cgroup. For ancestor memory-pressure monitoring, `systemd-oomd`
+honors the setting when cgroup ownership and extended attributes allow it.
+Supervised commands and supported engine launches use sibling transient scopes,
+and the omission leaves those scopes eligible for eviction. A runtime-run verification command is confined by Landlock in its own
 `pre_exec`, which `systemd-run` cannot wrap, so it gets a budgeted transient *slice*
 instead: the runtime asks the user manager for `cortexverify<service pid>x<n>.slice` with
 `MemoryMax` (70% of RAM), `MemoryHigh`, no swap and a low CPU weight, and the child moves
@@ -110,7 +113,11 @@ is a preference, not a guarantee of the kernel's victim choice.
 On SIGTERM or Ctrl-C the service first kills every budgeted slice (kernel writes only),
 then runs the orderly stop under a 20-second bound (the units use `TimeoutStopSec=30s`);
 what the bound does not finish is recovered from the store at the next start, so a slow
-step can no longer hold the service until SIGKILL. At stop entry every live runtime stops
+step can no longer hold the service until SIGKILL. The verification fence closes before
+quiesce is acknowledged. A verification sequence checks the fence before recording
+each command start and before spawning it. The service keeps observed receipts and
+records an interruption for the exact run so recovery can reconcile it. At stop entry
+every live runtime stops
 admitting drivers, recovery jobs and followers, and the liveness, sprint and supervision
 passes end; an activation that finishes opening during the stop starts no recovery. The
 stop then runs bounded stages in order: remote tunnel, waiting activations (3 s), the
@@ -985,7 +992,9 @@ command left an empty procedure is refused (`verification_required`). The same
 question is asked again only after the chosen answer was tried and its rechecks failed the same way; it
 names its attempt number. Exceeding the verifier's own deadline
 (`command_timeout`), output past the retained limit, a signal, an owner stop and a
-nonzero exit with complete output stay real failures, not environment waits. A
+nonzero exits with complete check results stay failures. A fatal configuration
+open refusal with a complete diagnostic enters the environment rerun and wait
+flow, keeps the check unresolved and retains a redacted diagnostic. A
 wall-clock limit (exit 124 or 137, the verifier's deadline, a `test-fast` stage at
 its limit) or a test that failed only on a timing deadline is rerun once by itself
 first. Only a repeat failure is recorded. A recorded product failure in files a

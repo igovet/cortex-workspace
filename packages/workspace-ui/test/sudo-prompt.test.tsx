@@ -60,6 +60,7 @@ describe("sudo password prompt", () => {
     expect(card()!.textContent).toContain("sudo -A apt-get install make");
     expect(card()!.textContent).toContain("Cedar · Install the build tools · worker-backend-dev");
     expect(card()!.textContent).toContain("not saved or shown to the model");
+    expect(card()!.querySelector("samp")?.textContent).toBe(PROMPT.prompt);
     expect(field()!.type).toBe("password");
     expect(field()!.autocomplete).toBe("off");
     field()!.value = SECRET;
@@ -70,6 +71,41 @@ describe("sudo password prompt", () => {
     expect(JSON.stringify({ ...localStorage })).not.toContain(SECRET);
     expect(JSON.stringify({ ...sessionStorage })).not.toContain(SECRET);
   });
+
+  for (const mount of [desktop, phone]) {
+    it(`requires separate explicit enrollment and saved use on ${mount.name}`, async () => {
+      const s = machine();
+      let permitted = true, enrolled = false;
+      s.answers["service.capabilities"] = () => ({ methods: ["projects.list", "askpass.list", "askpass.answer", "askpass.remember", "askpass.useSaved"] });
+      s.answers["askpass.list"] = () => ({ prompts: [{ ...PROMPT, promptId: enrolled ? "b2" : PROMPT.promptId, savedAvailable: enrolled, savedExpiresAt: Date.now() + 60000 }], phoneAnswers: permitted });
+      s.answers["askpass.remember"] = () => { enrolled = true; return { outcome: "answered" }; };
+      s.answers["askpass.useSaved"] = () => ({ outcome: "answered" });
+      await mount(s);
+      const select = card()!.querySelector("select")!;
+      expect(select.value).toBe("0");
+      expect([...select.options].map(o => o.text)).toEqual(["This time only", "1 hour", "3 hours", "8 hours", "24 hours"]);
+      expect(field()!.value).toBe("");
+      button("Submit")!.click(); await settle();
+      expect(s.calls.some(c => c.operation === "askpass.useSaved")).toBe(false);
+      expect(button("Use saved password")).toBeUndefined();
+      select.value = "3"; field()!.value = SECRET;
+      button("Submit")!.click(); await settle();
+      expect(s.calls.filter(c => c.operation === "askpass.remember").map(c => c.message)).toEqual([{ promptId: PROMPT.promptId, password: SECRET, hours: 3 }]);
+      const saved = button("Use saved password")!;
+      expect(saved.type).toBe("button");
+      button("Submit")!.click(); await settle();
+      expect(s.calls.some(c => c.operation === "askpass.useSaved")).toBe(false);
+      if (mount === phone) {
+        permitted = false; s.send({type:"owner_state"}); await settle();
+        expect(button("Use saved password")).toBeUndefined();
+        saved.click(); await settle();
+        expect(s.calls.some(c => c.operation === "askpass.useSaved")).toBe(false);
+        permitted = true; s.send({type:"owner_state"}); await settle();
+      }
+      button("Use saved password")!.click(); await settle();
+      expect(s.calls.filter(c => c.operation === "askpass.useSaved").map(c => c.message)).toEqual([{ promptId: "b2" }]);
+    });
+  }
 
   it("keeps the password field and its focus while polling the same prompt", async () => {
     const s = machine();

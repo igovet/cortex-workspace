@@ -40,6 +40,24 @@ fn installed(db: &Connection) -> CoreResult<bool> {
     )?)
 }
 
+pub(super) fn assignment_for_receipt(
+    db: &Connection,
+    task: &str,
+    checkout: &serde_json::Value,
+) -> CoreResult<Option<String>> {
+    if !installed(db)? {
+        return Ok(None);
+    }
+    Ok(db
+        .query_row(
+            "SELECT assignment_ref FROM review_worktrees
+         WHERE task_id=? AND json_extract(plan_json,'$.id')=?",
+            (task, checkout["id"].as_str()),
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
 pub fn review_selected(db: &Connection, task: &str, assignment: &str) -> CoreResult<bool> {
     Ok(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM runtime_tasks t JOIN runtime_nodes n

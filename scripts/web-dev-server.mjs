@@ -1,7 +1,7 @@
 // Private test-only Vite-to-UDS adapter. Never shipped as a product transport.
 import { createConnection } from "node:net";
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { writeFileSync } from "node:fs";
+import { copyFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -51,7 +51,18 @@ function rpc(method, params) {
   });
 }
 let origin;
-const plugin = {name:"private-webdev-bridge", configureServer(server) {
+// The hot-update probe module lives in run-owned scratch, so the smoke can edit it while the
+// reviewed checkout stays read-only. Only the one import of it from the Dev entry is redirected;
+// Vite serves it as an ordinary module outside the root and watches and updates it normally.
+const hotProbeSource = resolve(root, "packages/workspace-ui/production/web-dev-hmr.ts");
+const hotProbeEntry = resolve(root, "packages/workspace-ui/production/web-dev.tsx");
+const hotProbe = resolve(scratch, "web-dev-hmr.ts");
+copyFileSync(hotProbeSource, hotProbe);
+const plugin = {name:"private-webdev-bridge", enforce:"pre",
+  resolveId(source, importer) {
+    if (source === "./web-dev-hmr" && importer && resolve(importer.split("?")[0]) === hotProbeEntry) return hotProbe;
+  },
+  configureServer(server) {
   server.middlewares.use((req, _res, next) => {
     const path = req.url?.split("?")[0];
     if (req.method === "GET" && req.headers.accept?.includes("text/html")

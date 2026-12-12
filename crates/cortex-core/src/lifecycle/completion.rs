@@ -4717,6 +4717,12 @@ pub fn verifier_environment(observation: &Value, worker_passed: bool) -> Option<
     {
         return Some("verification_output_write_denied");
     }
+    if observation["output_truncated"] != true
+        && verifier_setup_permission_diagnostic(observation).is_some()
+        && super::verification_repair::classify(observation) != Some("test_failure")
+    {
+        return Some("verification_setup_permission_denied");
+    }
     if worker_passed {
         let loopback = ["127.0.0.1", "localhost", "::1"]
             .iter()
@@ -4757,6 +4763,42 @@ pub fn verifier_output_write_diagnostic(observation: &Value) -> Option<&str> {
         first.get_or_insert(line);
     }
     first
+}
+
+/// A command that cannot open its configuration never reaches the intended
+/// check. Keep this narrow so a test assertion mentioning permissions remains a
+/// product failure. The returned line is bounded by the retained command output
+/// and is used only as a redacted diagnostic by the caller. Configuration
+/// warnings may precede a real check, so they never prove that setup failed.
+pub fn verifier_setup_permission_diagnostic(observation: &Value) -> Option<&str> {
+    let permission = [
+        "permission denied",
+        "eacces",
+        "operation not permitted",
+        "read-only file system",
+        "erofs",
+    ];
+    let setup_errors = [
+        "error loading",
+        "failed to load",
+        "failed to open",
+        "cannot open",
+        "could not open",
+    ];
+    ["stderr", "stdout"]
+        .into_iter()
+        .filter_map(|field| observation[field].as_str())
+        .flat_map(str::lines)
+        .find(|line| {
+            let lower = line.trim_start().to_ascii_lowercase();
+            let config = lower.contains("config") || lower.contains(".env");
+            let failed_open = lower.starts_with("open ")
+                || (lower.starts_with("error:") && lower.contains(", open "));
+            !lower.starts_with("warning")
+                && config
+                && (failed_open || setup_errors.iter().any(|marker| lower.starts_with(marker)))
+                && permission.iter().any(|marker| lower.contains(marker))
+        })
 }
 /// Whether a worker of the task ran exactly `argv` and it passed (complete, exit 0,
 /// no failure) with an observation matching one of the checkout or review
@@ -7614,7 +7656,7 @@ pub fn complete_tx(
                     let work_set = now["revision_binding"]["kind"] == "work_set"
                         && now["revision_binding"] == check["revision_binding"];
                     if receipt["complete"] != true
-                        || receipt["exit_code"] != 0
+                        || receipt["exit_code"] != super::worker_checks::expected_exit(check)
                         || !receipt["failure"].is_null()
                         || (check["evidence_strength"] == "verified"
                             && (receipt["revision_digest"] != check["revision_digest"]
@@ -7806,4 +7848,42 @@ pub fn complete_tx(
         }
     }
     domain::state_tx(db, task, TaskState::Completed, None)
+}
+
+#[cfg(test)]
+mod verifier_setup_permission_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn config_open_permission_refusal_is_environmental() {
+        let warning = "WARNING: Error loading config file: open /fixture/.docker/config.json: permission denied";
+        let line = "open /fixture/project/.env: permission denied";
+        let observation = json!({
+            "complete": true,
+            "exit_code": 1,
+            "failure": null,
+            "output_truncated": false,
+            "stdout": "",
+            "stderr": format!("{warning}\n{line}")
+        });
+        assert_eq!(
+            verifier_environment(&observation, false),
+            Some("verification_setup_permission_denied")
+        );
+        assert_eq!(verifier_setup_permission_diagnostic(&observation), Some(line));
+    }
+
+    #[test]
+    fn a_named_test_failure_with_config_permission_text_remains_a_test_failure() {
+        let observation = json!({
+            "complete": true,
+            "exit_code": 1,
+            "failure": null,
+            "output_truncated": false,
+            "stdout": "test config_read_protects_owner_data ... FAILED",
+            "stderr": "open /fixture/project/.env: permission denied"
+        });
+        assert_eq!(verifier_environment(&observation, false), None);
+    }
 }
