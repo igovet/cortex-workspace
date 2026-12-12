@@ -26,10 +26,6 @@ pub(super) fn is_search(name: &str) -> bool {
     matches!(name, "project_search" | "project_glob")
 }
 
-fn invalid<T>() -> CoreResult<T> {
-    Err(CoreError::Refused("invalid_arguments"))
-}
-
 /// The directory or file searched: project-relative or absolute.
 fn base_of(root: &Path, args: &Value) -> CoreResult<PathBuf> {
     let path = args["path"].as_str().unwrap_or(".");

@@ -27,10 +27,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// Where the tier table comes from and when it was last read.
-pub(crate) const PLAN_TIERS_SOURCE: &str = "https://openkodo.ai/pricing";
-pub(crate) const PLAN_TIERS_CHECKED: &str = "2026-12-10";
-/// Concurrent requests per OpenKodo plan, as the pricing page lists them.
+/// Concurrent requests per OpenKodo plan from https://openkodo.ai/pricing, checked 2026-12-10.
 pub(crate) const PLAN_TIERS: [(&str, u32); 4] = [("lite", 5), ("go", 20), ("pro", 40), ("max", 200)];
 
 /// Concurrent-request limit of a plan name from the usage response.

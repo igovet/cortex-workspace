@@ -1813,6 +1813,7 @@ fn tail_assemble(rows: Vec<HistoryRow>, breaks: &[i64]) -> CoreResult<Vec<Histor
 /// one reply are joined into one row, so a reply stored as hundreds of fragments, or a tail of service updates, is one
 /// short page. A page reads whole replies (it stops inside one only at the byte or scan bound) and never more than
 /// `TAIL_SCAN_ROWS` source rows, through the same indexed seeks as `history.earlier`.
+#[cfg(test)]
 pub(super) fn tail(
     db: &Connection,
     project: &str,

@@ -12,8 +12,6 @@ use std::{collections::BTreeSet, path::Path};
 pub(in crate::machine) struct Beside {
     /// The files the squash changes.
     pub files: Vec<String>,
-    /// The checkout's `git status` before the squash; it must read the same after.
-    pub dirty: String,
 }
 
 pub(in crate::machine) enum Admission {
@@ -40,8 +38,8 @@ fn names(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// The status of a checkout, and the paths it lists.
-pub(super) async fn status(tree: &Path, git: &mut Git) -> Result<(String, Vec<String>)> {
+/// Paths with uncommitted changes in the checkout.
+async fn status_paths(tree: &Path, git: &mut Git) -> Result<Vec<String>> {
     let text = git
         .out(
             tree,
@@ -58,7 +56,7 @@ pub(super) async fn status(tree: &Path, git: &mut Git) -> Result<(String, Vec<St
         .into_iter()
         .filter_map(|entry| entry.get(3..).map(str::to_owned))
         .collect();
-    Ok((text, paths))
+    Ok(paths)
 }
 
 /// Admit a squash of `source` into `tree`, which `holder` is still using.
@@ -72,19 +70,19 @@ pub(super) async fn admit(t: &Target<'_>, holder: &str, git: &mut Git) -> Result
         .await?,
     );
     // The accepted result a confirmation still has to commit on the task branch.
-    for file in status(t.path, git).await?.1 {
+    for file in status_paths(t.path, git).await? {
         if !files.contains(&file) {
             files.push(file);
         }
     }
-    let (text, dirty) = status(t.tree, git).await?;
+    let dirty_paths = status_paths(t.tree, git).await?;
     let mut held: BTreeSet<String> = context::file_holders(t.root, t.tree, &files)?
         .into_keys()
         .collect();
-    held.extend(dirty.into_iter());
+    held.extend(dirty_paths);
     let overlap: Vec<String> = files.iter().filter(|f| held.contains(*f)).cloned().collect();
     if overlap.is_empty() {
-        return Ok(Admission::Beside(Beside { files, dirty: text }));
+        return Ok(Admission::Beside(Beside { files }));
     }
     queue(t, holder, &overlap).map(Admission::Queued)
 }

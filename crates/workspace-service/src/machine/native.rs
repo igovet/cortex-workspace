@@ -348,7 +348,7 @@ pub fn supported(op: &str) -> bool {
         "product.integrate"
             | "config.read"
             | "config.save"
-            | "settings.assistant"
+            | super::settings_assistant::OP
             | "config.mcp.discover"
             | "config.mcp.marketplace.search"
             | "config.mcp.marketplace.card"
@@ -401,7 +401,7 @@ pub async fn run(
         "engine.connection" => super::engine_connection::action(config, params),
         "config.read" => super::config_read::read(config),
         "config.save" => super::config_save::save(config, params),
-        "settings.assistant" => super::settings_assistant::run(config, params),
+        super::settings_assistant::OP => super::settings_assistant::run(config, params),
         "config.mcp.marketplace.search" => super::mcp_marketplace::search(params, deadline).await,
         "config.mcp.marketplace.card" => super::mcp_marketplace::card(params, deadline).await,
         "config.mcp.discover" => Ok(match root {
