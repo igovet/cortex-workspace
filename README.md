@@ -1765,8 +1765,7 @@ can be retried once through that route only if the supervisor proves the payload
 never started. Started or uncertain commands are not replayed. Auto answers an
 eligible host decision automatically; Guarded and Development ask you. If an approved host command needs
 a sudo password, the desktop or a paired phone shows a "Password for sudo"
-card. A failed passwordless sudo check still allows this prompt for an authorized host operation. The password goes to sudo once and is never stored or shown to a model;
-Settings, Remote access can turn off phone answers. See [outside commands and
+card. A failed passwordless sudo check still allows this prompt for an authorized host operation. **This time only** is the default. You can instead remember the password for 1, 3, 8 or 24 hours in encrypted service memory, then choose **Use saved password** on each eligible prompt in that task. Cortex never submits it automatically or shows it to a model. Settings, Remote access controls whether phones can send or remember it. See [outside commands and
 the sudo password prompt](docs/features/permissions-and-containment/index.md#outside-commands-and-the-sudo-password-prompt).
 
 A missing GitHub, Codex or Claude login, or sudo access, can become an owner

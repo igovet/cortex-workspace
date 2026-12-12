@@ -743,12 +743,9 @@ on a particular operation stays attached to that operation.
 token). The service accepts only its own helper started by a root `sudo` and opens a
 "Password for sudo" prompt naming sudo's command line, cwd, project, task and worker on
 the desktop and on paired phones ([screens](../../cortex-workspace/SCREENS.md#sudo-password-prompt)).
-Only that command waits. The password goes to sudo's pipe once and is never stored,
-logged, put in an event, receipt or output, or shown to a model; a cancel, 10 minutes
-without an answer, or the command ending makes sudo fail normally, and the receipt's
-`sudo_prompts` lists each prompt's outcome. `sudo -n` never asks. A phone may send a
-password only while the owner's "Passwords and tokens from phones" setting (formerly
-"Sudo passwords from phones") is on (default on).
+Only that command waits. A cancel, 10 minutes without an answer, or the command ending makes sudo fail normally. The receipt's `sudo_prompts` lists outcomes, not passwords. `sudo -n` never asks.
+
+**This time only** sends the password to that prompt without saving it. Choosing 1, 3, 8 or 24 hours also remembers it in encrypted service memory for this task, with a fixed deadline. On a later eligible prompt, check the command and challenge and select **Use saved password** to send it once; nothing is sent when the card opens. If that invocation asks again after saved use, Cortex forgets the used entry and offers manual input without diagnosing the reason or retrying the command. Passwords never enter the store, events, receipts, output, or model context. A paired phone may send, remember or use a saved password only while **Passwords and tokens from phones** is on (default on).
 See [SECURITY.md](../../../SECURITY.md#owner-password-for-sudo-askpass-and-outside-commands)
 for the trust boundary (`native_askpass.rs`, `native_commands.rs`). When the task lacks
 access instead (a GitHub, Codex or Claude login, or sudo), the owner gets an owner action

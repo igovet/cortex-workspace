@@ -130,7 +130,7 @@ pub(super) fn still_confirmed(
     still_confirmed_running(db, credential, expected_mode, None)
 }
 
-fn still_confirmed_running(
+pub(super) fn still_confirmed_running(
     db: &rusqlite::Transaction<'_>,
     credential: &Credential,
     expected_mode: &str,

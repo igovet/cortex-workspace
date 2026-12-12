@@ -1199,7 +1199,7 @@ async fn upstream(
             }
             Err(_) => return Err(STREAM_INVALID_FRAME),
         };
-        let Ok(value) = workspace_protocol::decode_frame(&frame) else {
+        let Ok(mut value) = workspace_protocol::decode_frame(frame.as_slice()) else {
             let _ = recv.stop(code(STREAM_INVALID_FRAME));
             return Err(STREAM_INVALID_FRAME);
         };
@@ -1208,7 +1208,17 @@ async fn upstream(
             return Err(STREAM_INVALID_FRAME);
         };
         let params = value.get("params").unwrap_or(&Value::Null);
-        if (inner.policy)(method, params) {
+        let allowed = (inner.policy)(method, params);
+        // Only the raw frame is needed for forwarding. Erase the decoded copy
+        // synchronously, including a refused request.
+        if matches!(method, "askpass.answer" | "askpass.remember") {
+            if let Some(Value::String(text)) = value.get_mut("params")
+                .and_then(|params| params.get_mut("password"))
+            {
+                frames::wipe(&mut std::mem::take(text).into_bytes());
+            }
+        }
+        if allowed {
             // Revoke and each actual write poll share the authorization lock. A
             // frame buffered before revoke cannot start (or resume) writing after it.
             let (device, id) = connection;
@@ -1253,7 +1263,7 @@ async fn downstream(
         match frames::read_raw(&mut local, FRAME_BYTES).await {
             Ok(Some(frame)) => {
                 let mut send = send.lock().await;
-                send.write_all(&frame).await.map_err(|_| ())?;
+                send.write_all(frame.as_slice()).await.map_err(|_| ())?;
             }
             Ok(None) => return Ok(()),
             Err(_) => return Err(()),

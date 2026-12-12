@@ -3430,8 +3430,8 @@ The Cortex Workspace desktop slice has a user-level machine service that owns th
   locally and makes no paid call.
 - Remote access (built, no-paid tests only, not qualified; nothing verified on a physical Android device
   or through a relay): off by default; when the owner turns it on, the service binds an iroh UDP endpoint
-  that uses no n0 public relay and no n0 address lookup. Each remote stream goes to a fresh local-socket
-  connection, and every request first passes a closed, fail-closed allowlist
+  that uses no n0 public relay and no n0 address lookup. Each remote stream uses a private socket pair with a service-assigned phone origin.
+  Every request first passes a closed, fail-closed allowlist
   (`crates/workspace-service/src/remote_policy.rs`): every `remote.*` method, `service.stop`,
   `terminal.*`, `voice.*`, file saves, all Git write actions, native login, package install and rollback,
   and unknown methods are refused. A paired phone can still start and steer work and change machine and
@@ -4372,7 +4372,7 @@ effective uid 0 for this user with the name `sudo`; the helper then makes itself
 undumpable and refuses a stdout pipe that another readable process of the owner
 holds, so the answer reaches only sudo's own pipe. Then the service opens the
 prompt "Password for sudo", naming sudo's command line, cwd, project, task and
-worker, on the desktop and on paired phones (`askpass.list`/`askpass.answer`).
+worker, on the desktop and on paired phones. When available, the card displays the helper's challenge as text, not as verified evidence of the account or factor.
 Only the waiting command waits; the task's other work goes on.
 
 The password is sent once in `askpass.answer`, moved into the waiting helper and
@@ -4387,16 +4387,17 @@ receipt's `sudo_prompts` lists how each prompt ended (`answered`, `cancelled`,
 and sudo's own credential cache applies after a correct password. `pkexec` uses
 the desktop's polkit agent on the machine's own screen, not this prompt.
 
-**Phone.** A paired phone may list prompts and send a cancel; it may send a
-password only while Settings, Remote access, "Passwords and tokens from phones"
+**Phone.** A paired phone may list prompts and send a cancel; it may send, remember or explicitly reuse a password only while Settings, Remote access, "Passwords and tokens from phones"
 (formerly "Sudo passwords from phones"; the stored setting is unchanged) is on
 (the default, by owner decision). The password then crosses the paired,
 end-to-end encrypted remote channel and, if one is used, the relay as ciphertext.
 The setting is kept in `askpass.json` (0600) in the service's state directory and
 changed only by the owner-only `remote.sudo.set`, which the remote policy refuses
-to a phone like every `remote.*` method.
+to a phone like every `remote.*` method. Turning that setting off, turning remote access off, or revoking a device clears phone-origin entries; re-enabling does not restore them. `askpass.forget {}` clears all saved entries and is allowed from either authenticated surface, even with phone answers off. It does not clear sudo's own cache.
 
-**Limits.** This is a same-user boundary. Code already running as the owner with
+**Timed reuse.** The default answer is not saved. An explicit remember action holds an AES-256-GCM ciphertext and a separate ephemeral key in service memory, scoped to the current machine user, project and task. The fixed monotonic 1-, 3-, 8- or 24-hour deadline does not slide. At explicit saved use, the service rechecks the exact pending prompt and helper, caller, task and ordinary command authority before writing once. Expiry, task stop or settlement, project removal and service shutdown or restart make saved use unavailable. A later challenge in the same invocation after saved use evicts the entry used and requires manual input. It is not proof of an incorrect password: sudo may be asking for a different account or factor. Cortex does not retry the answer or rerun the command.
+
+**Limits.** Encryption protects against exposure of the cached ciphertext alone, not compromise of the live service, OS memory capture, or copies outside the controlled buffers. This is a same-user boundary. Code already running as the owner with
 the host command's environment can start its own `sudo -A` (and so a genuine
 prompt naming that command), and hostile same-user code can still observe input
 through other means (for example an X11 keylogger, or a reader it hides from the

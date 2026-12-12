@@ -12,25 +12,28 @@
 //! owner turned it off, on a paired phone. The answer goes to the helper only, which
 //! writes it to `sudo` through its private pipe and exits.
 //!
-//! The password is never stored, logged, put in an event, a receipt or command
-//! output, and never shown to a model. It is bound to one prompt, held in memory only
-//! while that prompt is answered, and overwritten with zeros once written. A prompt
+//! By default the password is used once. An explicit remember action can keep it
+//! encrypted in RAM for this task; a separate confirmation is required to send it
+//! to another prompt. No password is logged, recorded or shown to a model. A prompt
 //! ends when it is answered, cancelled, expires ([`TTL`]), its helper goes away or its
 //! command ends; then the helper exits non-zero and `sudo` fails as it would without
 //! a password. `sudo -n` never asks. This is a same-user boundary: hostile code
 //! already running as the owner is not contained by it (see SECURITY.md).
+pub(crate) mod saved;
+
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
     ffi::OsString,
     io::{self, Read, Write},
+    os::fd::AsFd,
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -55,11 +58,14 @@ impl Secret {
     pub fn new(text: String) -> Self {
         Self(text.into_bytes())
     }
-    fn zeroed(len: usize) -> Self {
+    pub(crate) fn zeroed(len: usize) -> Self {
         Self(vec![0; len])
     }
     pub fn bytes(&self) -> &[u8] {
         &self.0
+    }
+    pub(crate) fn bytes_mut(&mut self) -> &mut [u8] {
+        &mut self.0
     }
 }
 impl Drop for Secret {
@@ -81,13 +87,37 @@ impl std::fmt::Debug for Secret {
 pub enum Answer {
     Password(Secret),
     Cancel,
+    /// A protected answer was sent directly under the authority locks.
+    Delivered,
+    DeliveryFailed,
 }
 
 struct Open {
     channel: String,
     view: Value,
-    expires: u128,
+    expires: Instant,
+    stream: Arc<tokio::net::UnixStream>,
+    helper: Option<(u32, PathBuf)>,
+    command: Option<Arc<saved::Command>>,
+    root: PathBuf,
+    task: String,
+    invocation: Arc<Mutex<Invocation>>,
     answer: tokio::sync::oneshot::Sender<Answer>,
+}
+#[derive(Default)]
+struct Invocation {
+    answered: bool,
+    saved: Option<saved::ScopeUse>,
+}
+
+impl Open {
+    fn helper_current(&self) -> bool {
+        saved::connected(self.stream.as_fd())
+            && self
+                .helper
+                .as_ref()
+                .is_none_or(|(pid, exe)| verify_caller(*pid, exe).is_ok())
+    }
 }
 /// Open prompts of this process: their public view and the way to answer them. Never
 /// their answers.
@@ -150,6 +180,7 @@ pub(crate) fn configure(state: &Path) {
         .and_then(|v| v["phoneAnswers"].as_bool())
         .unwrap_or(true);
     PHONE.store(allowed, Ordering::SeqCst);
+    saved::configure();
     *SETTINGS.lock().unwrap_or_else(|e| e.into_inner()) = Some(path);
 }
 /// Whether a paired phone may answer a prompt with a password, or send a sign-in
@@ -172,72 +203,114 @@ pub(crate) fn set_phone_allowed(allowed: bool) -> io::Result<()> {
         file.sync_all()?;
         std::fs::rename(&temp, &path)?;
     }
-    PHONE.store(allowed, Ordering::SeqCst);
+    saved::set_phone_allowed(allowed);
     Ok(())
 }
 
-/// Every open prompt, newest last, without anything secret.
+/// Every open prompt without anything secret.
 pub fn pending() -> Vec<Value> {
-    let now = now_ms();
+    pending_with_projects(|_| None)
+}
+pub(crate) fn pending_with_projects(
+    project_for_root: impl Fn(&Path) -> Option<String>,
+) -> Vec<Value> {
+    let now = Instant::now();
     open_prompts()
         .values()
         .filter(|o| o.expires > now)
-        .map(|o| o.view.clone())
+        .map(|o| {
+            let mut view = o.view.clone();
+            let expiry = if o.command.is_some()
+                && !o
+                    .invocation
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .answered
+            {
+                project_for_root(&o.root).and_then(|project| saved::availability(&project, &o.task))
+            } else {
+                None
+            };
+            view["savedAvailable"] = json!(expiry.is_some());
+            if let Some(expiry) = expiry {
+                view["savedExpiresAt"] = json!(expiry);
+            }
+            view
+        })
         .collect()
 }
 /// Answers one open prompt. The prompt closes whatever happens next.
 pub fn answer(prompt: &str, answer: Answer) -> Result<(), &'static str> {
-    let open = open_prompts().remove(prompt).ok_or("unknown_sudo_prompt")?;
-    CHANGED.notify_one();
-    if open.expires <= now_ms() {
-        return Err("unknown_sudo_prompt");
-    }
-    open.answer
-        .send(answer)
-        .map_err(|_| "unknown_sudo_prompt")?;
-    // Answering the prompt only delivers the secret to sudo. It never resolves a
-    // task access action because the prompt has no binding to the specific blocked
-    // operation and the password may be wrong or rejected by the command.
-    Ok(())
+    answer_from(prompt, answer, saved::Origin::Desktop).map_err(|_| "unknown_sudo_prompt")
 }
-/// `askpass.answer` on the service socket: `{promptId, password}` or
-/// `{promptId, cancel: true}`, nothing else. The password string is moved, never
-/// copied, into the answer.
-pub(crate) fn answer_request(mut params: Value) -> io::Result<Value> {
+fn answer_from(id: &str, answer: Answer, origin: saved::Origin) -> io::Result<()> {
+    let invalid = || crate::local::failure("unknown_sudo_prompt");
+    let mut prompts = open_prompts();
+    let is_password = matches!(answer, Answer::Password(_));
+    let send = || {
+        let open = prompts.remove(id).ok_or_else(invalid)?;
+        CHANGED.notify_one();
+        if open.expires <= Instant::now() {
+            return Err(invalid());
+        }
+        open.answer.send(answer).map_err(|_| invalid())?;
+        if is_password {
+            open.invocation
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .answered = true;
+        }
+        Ok(())
+    };
+    if is_password && matches!(origin, saved::Origin::Phone(_)) {
+        saved::with_phone_permission(origin, send)?
+    } else {
+        send()
+    }
+}
+/// Closed shape: one password or one cancellation. Never retain by default.
+pub(crate) fn answer_request(params: Value) -> io::Result<Value> {
+    answer_request_from(params, saved::Origin::Desktop)
+}
+pub(crate) fn answer_request_from(mut params: Value, origin: saved::Origin) -> io::Result<Value> {
     let invalid = || crate::local::failure("invalid_params");
     let map = params.as_object_mut().ok_or_else(invalid)?;
-    let id = map
-        .get("promptId")
-        .and_then(Value::as_str)
-        .filter(|id| !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_hexdigit()))
-        .ok_or_else(invalid)?
-        .to_owned();
-    let (len, cancel) = (map.len(), map.get("cancel").cloned());
-    let reply = match (len, cancel, map.get_mut("password")) {
-        (2, Some(Value::Bool(true)), None) => {
-            answer(&id, Answer::Cancel).map_err(crate::local::failure)?;
-            json!({"outcome":"cancelled"})
-        }
-        (2, None, Some(password)) => {
-            let Value::String(text) = password.take() else {
-                return Err(invalid());
-            };
-            let secret = Secret::new(text);
-            if secret.bytes().is_empty()
-                || secret.bytes().len() > PASSWORD_BYTES
-                || secret
-                    .bytes()
-                    .iter()
-                    .any(|b| matches!(b, b'\n' | b'\r' | 0))
-            {
-                return Err(crate::local::failure("invalid_sudo_password"));
-            }
-            answer(&id, Answer::Password(secret)).map_err(crate::local::failure)?;
-            json!({"outcome":"answered"})
-        }
+    let len = map.len();
+    let typed = match map.remove("password") {
+        Some(Value::String(text)) => Some(Secret::new(text)),
+        Some(_) => return Err(invalid()),
+        None => None,
+    };
+    let id = saved::prompt_id(&params).ok_or_else(invalid)?;
+    let (answer, outcome) = match (len, params.get("cancel"), typed) {
+        (2, Some(Value::Bool(true)), None) => (Answer::Cancel, "cancelled"),
+        (2, None, Some(typed)) => (Answer::Password(password(typed)?), "answered"),
         _ => return Err(invalid()),
     };
-    Ok(reply)
+    answer_from(id, answer, origin)?;
+    Ok(json!({"outcome":outcome}))
+}
+
+fn password(secret: Secret) -> io::Result<Secret> {
+    if secret.bytes().is_empty()
+        || secret.bytes().len() > PASSWORD_BYTES
+        || secret
+            .bytes()
+            .iter()
+            .any(|b| matches!(b, b'\n' | b'\r' | 0))
+    {
+        return Err(crate::local::failure("invalid_sudo_password"));
+    }
+    Ok(secret)
+}
+
+fn password_frame(secret: Secret) -> Secret {
+    let len = secret.bytes().len() as u16;
+    let mut frame = Secret::zeroed(3 + secret.bytes().len());
+    frame.0[0] = b'P';
+    frame.0[1..3].copy_from_slice(&len.to_be_bytes());
+    frame.0[3..].copy_from_slice(secret.bytes());
+    frame
 }
 
 /// What a prompt names: the task, worker and command it belongs to.
@@ -258,6 +331,9 @@ struct State {
     ttl: Duration,
     trusted: bool,
     meta: Meta,
+    closed: AtomicBool,
+    command: OnceLock<Arc<saved::Command>>,
+    invocation: Arc<Mutex<Invocation>>,
     outcomes: Mutex<Vec<&'static str>>,
 }
 impl State {
@@ -334,6 +410,9 @@ impl Channel {
             ttl,
             trusted,
             meta,
+            closed: AtomicBool::new(false),
+            command: OnceLock::new(),
+            invocation: Arc::default(),
             outcomes: Mutex::new(Vec::new()),
         });
         let serving = state.clone();
@@ -348,6 +427,24 @@ impl Channel {
         });
         Ok(Self { dir, state, accept })
     }
+    pub(crate) fn authorize_saved(
+        &self,
+        executor: Arc<cortex_core::store::executor::StoreExecutor>,
+        cancelled: tokio::sync::watch::Receiver<bool>,
+        stopped: tokio::sync::watch::Receiver<bool>,
+        check: impl Fn(&rusqlite::Transaction<'_>) -> cortex_core::CoreResult<()>
+            + Send
+            + Sync
+            + 'static,
+    ) {
+        let _ = self.state.command.set(Arc::new(saved::Command {
+            executor,
+            cancelled,
+            stopped,
+            check: Box::new(check),
+        }));
+    }
+
     /// The environment that routes `sudo` in the command through this channel.
     pub(crate) fn env(&self, tool_path: &std::ffi::OsStr) -> Vec<(&'static str, OsString)> {
         let mut path = OsString::from(self.dir.as_os_str());
@@ -370,11 +467,18 @@ impl Channel {
             .clone()
     }
 }
+impl Channel {
+    pub(crate) fn close(&self) {
+        self.accept.abort();
+        let mut open = open_prompts();
+        self.state.closed.store(true, Ordering::SeqCst);
+        open.retain(|_, o| o.channel != self.state.id);
+        CHANGED.notify_one();
+    }
+}
 impl Drop for Channel {
     fn drop(&mut self) {
-        self.accept.abort();
-        open_prompts().retain(|_, o| o.channel != self.state.id);
-        CHANGED.notify_one();
+        self.close();
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
@@ -714,47 +818,86 @@ async fn serve(mut stream: tokio::net::UnixStream, state: &State) -> &'static st
         "openedAt": opened as u64,
         "expiresAt": expires as u64,
     });
-    let (sender, receiver) = tokio::sync::oneshot::channel();
-    open_prompts().insert(
-        id.clone(),
-        Open {
-            channel: state.id.clone(),
-            view,
-            expires,
-            answer: sender,
-        },
-    );
+    let (sender, mut receiver) = tokio::sync::oneshot::channel();
+    let stream = Arc::new(stream);
+    let deadline = Instant::now() + state.ttl;
+    {
+        let mut open = open_prompts();
+        if state.closed.load(Ordering::SeqCst) {
+            return "withdrawn";
+        }
+        // No prompt text is used to classify a repeat or an authentication result.
+        if let Some(used) = &state
+            .invocation
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .saved
+        {
+            saved::repeat(used);
+        }
+        open.insert(
+            id.clone(),
+            Open {
+                channel: state.id.clone(),
+                view,
+                expires: deadline,
+                helper: (!trusted).then(|| (pid, state.exe.clone())),
+                command: state.command.get().cloned(),
+                root: meta.project_root.clone(),
+                task: meta.task.clone(),
+                invocation: state.invocation.clone(),
+                stream: stream.clone(),
+                answer: sender,
+            },
+        );
+    }
     CHANGED.notify_one();
-    struct Close(String);
-    impl Drop for Close {
-        fn drop(&mut self) {
-            open_prompts().remove(&self.0);
-            CHANGED.notify_one();
+    let (received, fallback) = tokio::select! {
+        biased;
+        answer = &mut receiver => (answer.ok(), "withdrawn"),
+        _ = tokio::time::sleep_until(deadline.into()) => (None, "expired"),
+        _ = helper_readable(&stream) => (None, "withdrawn"),
+    };
+    let received = {
+        let mut open = open_prompts();
+        // Synchronize EOF/expiry with direct delivery under the open-prompt lock.
+        let received = received.or_else(|| receiver.try_recv().ok());
+        open.remove(&id);
+        CHANGED.notify_one();
+        received
+    };
+    let (frame, outcome) = match received {
+        Some(Answer::Delivered) => return "answered",
+        Some(Answer::DeliveryFailed) => return "withdrawn",
+        Some(Answer::Password(secret)) => (password_frame(secret), "answered"),
+        Some(Answer::Cancel) => (closed("cancelled"), "cancelled"),
+        None => (closed(fallback), fallback),
+    };
+    let mut remaining = frame.bytes();
+    while !remaining.is_empty() {
+        if stream.writable().await.is_err() {
+            return "withdrawn";
+        }
+        match stream.try_write(remaining) {
+            Ok(0) => return "withdrawn",
+            Ok(written) => remaining = &remaining[written..],
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+            Err(_) => return "withdrawn",
         }
     }
-    let _close = Close(id);
-    let mut probe = [0u8; 1];
-    let (frame, outcome) = tokio::select! {
-        answer = receiver => match answer {
-            Ok(Answer::Password(secret)) => {
-                let len = secret.bytes().len() as u16;
-                let mut frame = Secret::zeroed(3 + secret.bytes().len());
-                frame.0[0] = b'P';
-                frame.0[1..3].copy_from_slice(&len.to_be_bytes());
-                frame.0[3..].copy_from_slice(secret.bytes());
-                (frame, "answered")
-            }
-            Ok(Answer::Cancel) => (closed("cancelled"), "cancelled"),
-            Err(_) => (closed("withdrawn"), "withdrawn"),
-        },
-        _ = tokio::time::sleep(state.ttl) => (closed("expired"), "expired"),
-        _ = stream.read(&mut probe) => return "withdrawn",
-    };
-    if stream.write_all(frame.bytes()).await.is_err() {
-        return "withdrawn";
-    }
-    let _ = stream.shutdown().await;
     outcome
+}
+
+async fn helper_readable(stream: &tokio::net::UnixStream) {
+    loop {
+        if stream.readable().await.is_err() {
+            return;
+        }
+        match stream.try_read(&mut [0u8; 1]) {
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+            _ => return,
+        }
+    }
 }
 fn closed(reason: &str) -> Secret {
     let mut frame = Secret::zeroed(3 + reason.len());

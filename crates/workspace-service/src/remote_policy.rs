@@ -1,19 +1,17 @@
 //! What a paired remote device (the phone) may call through the remote-access tunnel.
 //!
-//! The tunnel's connections reach the same local socket as the owner's own windows and
-//! carry the same account's credentials, so this allowlist is the only place a remote
-//! request is refused. It is closed: a method or machine operation that is not listed
-//! here is refused, including every method added to the service later until it is
-//! classified on purpose.
+//! The tunnel forwards only allowlisted methods to the service. This list is closed:
+//! new methods and machine operations are refused until explicitly classified. The
+//! service also rechecks the phone's authority when a saved sudo answer is delivered.
 //!
 //! Refused for remote devices: every `remote.*` method (pairing and device control stay
 //! with the owner at the machine), `service.stop`, every `terminal.*` and `voice.*`
 //! method, anything that opens a native login, privilege prompt or desktop program on
 //! the machine, and every write into a checkout's files or Git state (Code is read-only
-//! from the phone in this version). The one privilege-related answer a phone may send is
-//! the owner's `sudo` password for an open prompt (`askpass.answer`), and only while the
-//! owner allows it; the same setting gates a sign-in token pasted for an owner action
-//! (`owner_actions.act` with `token`). `remote.sudo.set`, which changes that setting, is
+//! from the phone in this version). A phone may answer an open sudo prompt with a
+//! typed, remembered-at-submit or service-held password only while the owner allows it.
+//! Cancellation and forgetting release no password. The same setting gates a sign-in
+//! token pasted for an owner action (`owner_actions.act` with `token`). `remote.sudo.set`, which changes that setting, is
 //! owner-only like every `remote.*` method. The one `notifications.*` method a phone may call is its
 //! read-only owner-moment subscription (`notifications.subscribe`, no parameters).
 use serde_json::Value;
@@ -108,6 +106,11 @@ pub fn allowed(method: &str, params: &Value) -> bool {
     }
     if method == "askpass.answer" {
         return sudo_answer_allowed(params, crate::native_askpass::phone_allowed());
+    }
+    if matches!(method, "askpass.remember" | "askpass.useSaved" | "askpass.forget") {
+        return crate::native_askpass::saved::phone_shape(
+            method, params, crate::native_askpass::phone_allowed(),
+        );
     }
     if method == "owner_actions.act" {
         return owner_action_allowed(params, crate::native_askpass::phone_allowed());
