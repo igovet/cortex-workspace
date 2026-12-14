@@ -5710,6 +5710,7 @@ fn is_restart_journey(scenario: &str) -> bool {
     matches!(
         scenario,
         "question"
+            | "question-batch"
             | "question-term"
             | "question-delayed-exit"
             | "question-fence"
@@ -7434,7 +7435,7 @@ async fn binary_journey(scenario: &str) {
     // candidates from that file alone. No process the journey did not register is ever
     // looked at, so nothing else on a shared host can hold or clear the decision. A build
     // without the registry cannot run them (never a pass without it).
-    let registry_journey = matches!(scenario, "question" | "question-term");
+    let registry_journey = matches!(scenario, "question" | "question-term" | "question-batch");
     if registry_journey {
         assert!(
             cfg!(feature = "restart-census"),
@@ -7500,7 +7501,12 @@ async fn binary_journey(scenario: &str) {
         || scenario.starts_with("command-restart-")
         || matches!(
             scenario,
-            "question" | "question-term" | "hold" | "hold-ambiguous" | "hold-term"
+            "question"
+                | "question-term"
+                | "question-batch"
+                | "hold"
+                | "hold-ambiguous"
+                | "hold-term"
         ) {
         " codex-acp-fixture-restart"
     } else {
@@ -7609,6 +7615,8 @@ async fn binary_journey(scenario: &str) {
             f.0.join("project/scenario.txt"),
             if matches!(scenario, "paused" | "hold-ambiguous" | "hold-term") {
                 "hold"
+            } else if scenario == "question-batch" {
+                "batch"
             } else if checkpoint_pause {
                 // The first and dependent third workers publish results; the
                 // independent second worker holds execution open until Resume.
@@ -7829,6 +7837,175 @@ async fn binary_journey(scenario: &str) {
     )
     .await;
     let store = open_store();
+    if scenario == "question-batch" {
+        restart_signal(
+            &store,
+            "SELECT count(*)=2 FROM pending_questions WHERE status='open'",
+        )
+        .await;
+        // Desktop submits all pending cards together. Persist a partial batch
+        // through the lifecycle API, then use the real service for the remainder.
+        let (execution, first, second, old, wait): (String, String, String, String, String) =
+            store.write(|db| {
+                let (execution, task, first, second, old, wait): (String, String, String, String, String, String) =
+                    db.query_row("SELECT x.execution_id,a.task_id,a.id,b.id,a.assignment_ref,
+                        json_extract(e.payload_json,'$.wait_id')
+                        FROM workspace_executions x JOIN pending_questions a ON a.task_id=x.runtime_task_id
+                        JOIN pending_questions b ON a.task_id=b.task_id AND a.assignment_ref=b.assignment_ref
+                        JOIN runtime_events e ON e.task_id=a.task_id AND e.type='WORKER_WAIT_CHANGED'
+                        AND json_extract(e.payload_json,'$.assignment_ref')=a.assignment_ref
+                        WHERE a.text='Which output?' AND b.text='Which language?'
+                        AND json_extract(e.payload_json,'$.questions[0].question_id')=a.id
+                        AND json_extract(e.payload_json,'$.questions[1].question_id')=b.id",
+                        [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?)))?;
+                assert!(cortex_core::lifecycle::waits::answer_selected_tx(
+                    db, &task, &first, "Detailed", "text", None, Some(0),
+                )?);
+                Ok((execution, first, second, old, wait))
+            }).unwrap();
+        let list = json!({"protocol":{"major":1,"minor":8},"projectId":id,
+            "requestId":"restart-batch-list","operation":"decisions.list",
+            "target":execution,"cursor":null,"limit":100});
+        let replacement_result = || {
+            store.read(|db| {
+                Ok(db.query_row(
+                    "SELECT assignment_ref,result_json FROM runtime_nodes
+                     WHERE node_id='work' AND status='completed' AND assignment_ref<>?",
+                    [&old],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                )?)
+            }).unwrap()
+        };
+        for restart in 1..=2 {
+            child.kill().await.unwrap();
+            assert!(!child.wait().await.unwrap().success());
+            // Read only after the old process has exited so its last event
+            // cannot satisfy the recovery predicate for the new process.
+            let cursor: i64 = store
+                .read(|db| Ok(db.query_row("SELECT max(id) FROM runtime_events", [], |r| r.get(0))?))
+                .unwrap();
+            let committed = (restart == 2).then(replacement_result);
+            child = spawn_service();
+            within_journey("batch_service_ready", async {
+                loop {
+                    assert!(child.try_wait().unwrap().is_none());
+                    if workspace_service::connect(&socket).await.is_ok()
+                        && rpc(&socket, "projects.status", json!({"projectId":id})).await["ready"]
+                            == true
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await;
+            if let Some(result) = committed {
+                // A task already finished at shutdown has no relaunch event.
+                // The new service must still expose the same completed work.
+                restart_signal(&store, "SELECT state='COMPLETED' FROM runtime_tasks").await;
+                assert_eq!(replacement_result(), result);
+            } else {
+                let recovered = format!(
+                    "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE id>{cursor}
+                     AND (type IN ('NATIVE_RECOVERY_REQUIRED','AUTOMATIC_CONTINUATION')
+                       OR (type='NATIVE_RECOVERY_RESUMED' AND json_extract(payload_json,'$.restart_resume')=1)))"
+                );
+                restart_signal(&store, &recovered).await;
+            }
+            loop {
+                let page = rpc(&socket, "workspace", list.clone()).await;
+                let cards = page["items"].as_array().unwrap();
+                assert_eq!(cards.len(), 2, "{page}");
+                let a = cards.iter().find(|q| q["questionId"] == first).unwrap();
+                let b = cards.iter().find(|q| q["questionId"] == second).unwrap();
+                assert!(a["batchId"].is_string());
+                assert_eq!(a["batchId"], b["batchId"]);
+                assert_eq!(a["status"], "answered");
+                assert_eq!(a["answerText"], "Detailed");
+                if restart == 2 {
+                    assert_eq!(b["status"], "answered");
+                    assert_eq!(b["answerText"], "English");
+                    break;
+                }
+                assert_eq!(b["status"], "pending");
+                assert_eq!(b["allowedOperations"], json!(["decisions.answer"]));
+                assert_eq!(b["options"][0]["label"], "English");
+                store
+                    .read(|db| {
+                        assert_eq!(
+                            db.query_row(
+                                "SELECT count(*) FROM delegation_provisioning
+                        WHERE role_id='worker-general'",
+                                [],
+                                |r| r.get::<_, i64>(0)
+                            )?,
+                            1
+                        );
+                        assert_eq!(
+                            db.query_row(
+                                "SELECT count(*) FROM runtime_events
+                        WHERE type='ASSIGNMENT_RETRIED'",
+                                [],
+                                |r| r.get::<_, i64>(0)
+                            )?,
+                            0
+                        );
+                        Ok(())
+                    })
+                    .unwrap();
+                let mut answer = command(
+                    id,
+                    "decisions.answer",
+                    b["batchId"].clone(),
+                    "restart-batch-answer",
+                    json!({"executionId":execution,
+                    "acpSessionId":b["acpSessionId"],"batchId":b["batchId"],
+                    "answers":[{"decisionId":b["decisionId"],"questionId":second,
+                        "expectedVersion":b["version"],"optionId":b["options"][0]["optionId"],
+                        "text":"English"}]}),
+                );
+                answer["expectedVersion"] = b["version"].clone();
+                answer["ownerEpoch"] = b["ownerEpoch"].clone();
+                let reply = rpc_allow_error(&socket, "workspace", answer).await;
+                if reply["error"]["message"] == "stale_version" {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+                assert!(reply.get("error").is_none(), "{reply}");
+                // Interrupt only once the replacement has committed its result.
+                restart_signal(
+                    &store,
+                    "SELECT EXISTS(SELECT 1 FROM runtime_nodes
+                    WHERE status='completed' AND node_id='work' AND result_json IS NOT NULL)
+                    AND EXISTS(SELECT 1 FROM runtime_events WHERE type='WORKER_WAIT_CHANGED'
+                    AND json_extract(payload_json,'$.status')='resumed')",
+                )
+                .await;
+                break;
+            }
+        }
+        store.read(|db| {
+            assert_eq!(db.query_row("SELECT count(*) FROM delegation_provisioning
+                WHERE role_id='worker-general'", [], |r| r.get::<_, i64>(0))?, 2);
+            assert_eq!(db.query_row("SELECT count(*) FROM runtime_events WHERE type='ASSIGNMENT_RETRIED'
+                AND json_extract(payload_json,'$.previous_assignment')=?", [&old], |r| r.get::<_, i64>(0))?, 1);
+            assert_eq!(db.query_row("SELECT count(*) FROM runtime_events
+                WHERE type='WORKER_CONTINUATION_STARTED' AND json_extract(payload_json,'$.wait_id')=?",
+                [&wait], |r| r.get::<_, i64>(0))?, 1);
+            assert_eq!(db.query_row("SELECT count(*) FROM runtime_events e
+                JOIN delegation_provisioning p ON p.idempotency_key=json_extract(e.payload_json,'$.assignment_ref')
+                AND p.attempt_id=json_extract(e.payload_json,'$.attempt_id')
+                JOIN runtime_nodes n ON n.assignment_ref=p.idempotency_key
+                WHERE e.type='WORKER_WAIT_CHANGED' AND json_extract(e.payload_json,'$.status')='resumed'
+                AND json_extract(e.payload_json,'$.wait_id')=? AND p.idempotency_key<>?
+                AND n.node_id='work' AND n.status='completed'", (&wait,&old), |r| r.get::<_, i64>(0))?, 1);
+            Ok(())
+        }).unwrap();
+        assert_registry_boundary(&f.0);
+        child.kill().await.unwrap();
+        println!("Two service restarts retained the partial batch and one settled replacement");
+        return;
+    }
     if scenario == "external-job-wait-restart" {
         let wait = external_job_wait::wait_open(&store).await;
         let wait = external_job_wait::running_checkpoint(&store, &wait).await;
@@ -10589,8 +10766,9 @@ fn main() {
     // and the summary names only the journeys that ran. The last name is the negative
     // control (an owned blocker that is never released): it must fail, naming that
     // blocker, so it is selectable only by name and never part of the run-all mode.
-    const RESTART_JOURNEYS: [&str; 4] = [
+    const RESTART_JOURNEYS: [&str; 5] = [
         "question",
+        "question-batch",
         "question-term",
         "question-delayed-exit",
         "question-fence",
@@ -10781,7 +10959,7 @@ fn main() {
             }
         });
         println!(
-            "worker question restart journeys passed (each delivered one exact answer): {}",
+            "worker question restart journeys passed: {}",
             selected.join(", ")
         );
         return;
@@ -11484,6 +11662,7 @@ fn main() {
             "review-hold",
             "verify-slow",
             "question",
+            "question-batch",
             "question-term",
             "question-delayed-exit",
             "question-fence",

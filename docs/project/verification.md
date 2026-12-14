@@ -136,8 +136,10 @@ the step.
   prohibit a second launch after duplicate recovery. A stored delivery pause
   must wait for the owner and relaunch once after the answer. Manual pauses
   and uncertain command effects retain their barriers.
-* The four worker-question restart journeys use the test peer registry and
-  require one exact answer each. The command crash harness exercises dispatch,
+* The five worker-question restart journeys use the test peer registry.
+  Four require delivery of one exact answer each. The batch case checks two
+  answers and one replacement across two service restarts.
+  The command crash harness exercises dispatch,
   intent, process registration, settlement, response and confirmation using
   test-only observations. It verifies recovery through two restarts, including
   redelivery of the recorded response for the same request. Neither feature
@@ -414,11 +416,20 @@ these cases with real namespaces (see above) with:
 umask 022 && CORTEX_REQUIRE_NAMESPACE_FIXTURES=1 timeout 1500 cargo test --locked --offline -p workspace-service --test native_desktop -- command-restart-probe
 ```
 
-The worker-question restart journeys kill and restart the real service the same way
-and are strict: every SIGKILL journey (immediate and delayed peer exit) must deliver
-one matching exact answer to the replacement worker and one corresponding resumed
-settlement, with no duplicate, and the SIGTERM journey stays the exact-delivery
-control. No host condition turns a missing delivery into a pass.
+The worker-question restart journeys kill and restart the real service.
+Each single-question journey requires one exact answer at the replacement
+worker and one corresponding resumed settlement. The SIGTERM journey serves
+as the control for the SIGKILL journeys. No host condition turns a missing
+delivery into a pass.
+
+The `question-batch` journey records the first of two answers through the
+lifecycle API and kills the service with SIGKILL. After recovery,
+`decisions.list` must show that answer and the other original question still
+pending, with no replacement yet. The journey submits the remaining answer
+through `decisions.answer` and waits for the replacement to commit its result
+and settle the original wait. A second SIGKILL and restart must preserve both
+answers and the completed node. The task must finish with just one replacement
+and one continuation of the original wait.
 
 *Boundary.* The production recovery fence counts every engine-like process of the
 user on the machine and is not changed by tests. These journeys do not depend on a
@@ -444,7 +455,7 @@ registry file outlives the service, so the restarted service reads the same reco
 `test-fast` cargo step passes `--features workspace-service/restart-census` and sets
 `CORTEX_REQUIRE_RESTART_JOURNEYS=1`; a focused run needs `--features restart-census`.
 Without the feature the ordinary `native_desktop` run still works: it runs everything
-else and prints `NOT RUN: restart journey ...` for each of these four (never a pass), the
+else and prints `NOT RUN: restart journey ...` for each of these five (never a pass), the
 explicit probes below exit 2 before anything starts, and with
 `CORTEX_REQUIRE_RESTART_JOURNEYS` set the run fails at once, so a gate cannot go green
 without them. The optional container test run (`packaging/container/build.sh ... test`)
@@ -459,10 +470,9 @@ in `native_controls`).
 
 Run them with `worker-question-restart-probe` (every journey, including the hold case
 `question-fence`) or `worker-question-restart-probe=<journey>` for exactly one of
-`question`, `question-term`, `question-delayed-exit`, `question-fence`; an empty or
-unknown name exits 2 before anything starts, and the summary names only what ran.
-Immediate and delayed SIGKILL and SIGTERM must each deliver the exact answer once to the
-replacement, with one matching resumed settlement. `question-fence` holds one real,
+`question`, `question-batch`, `question-term`, `question-delayed-exit`, `question-fence`.
+An empty or unknown name exits 2 before anything starts, and the summary names only
+what ran. `question-fence` holds one real,
 readable, engine-like peer of the fixture checkout (its command line names `codex-acp`,
 its working directory is the project root; nothing is hidden and no opaque host process
 is launched) through the restart and registers it by its exact identity. It is under a
@@ -1878,7 +1888,7 @@ successful pieces of different runs, retry away an unexplained failure, or treat
 the presence of this harness as package qualification.
 The Linux task window leaves WebKit compositing available; it no longer forces
 `WEBKIT_DISABLE_COMPOSITING_MODE`. After the unsaved-file guard and outstanding
-service-request acknowledgements, the native close route calls WebKit’s public
+write acknowledgements, the native close route calls WebKit’s public
 [`terminate_web_process`](https://webkitgtk.org/reference/webkit2gtk/stable/method.WebView.terminate_web_process.html)
 for this view and waits for `TerminatedByApi` before destroying the window. This
 bypasses the child’s EGL/Skia exit-handler race

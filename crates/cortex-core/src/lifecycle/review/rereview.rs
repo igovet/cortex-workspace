@@ -136,6 +136,8 @@ pub fn annotate(
             let previous = reviewed_bytes.get(&path).cloned().unwrap_or(Value::Null);
             let reason = if file["previous_finding"] == true {
                 "previous_finding"
+            } else if file["dependency_changed"] == true {
+                "dependency_changed"
             } else if previous.is_string() && previous != file["current_sha256"] {
                 "changed_since_review"
             } else {
@@ -160,7 +162,7 @@ pub fn annotate(
         "prior_findings":prior_findings,
         "delta":{"paths":delta,"digest":crate::digest(json!(identity).to_string().as_bytes()),
             "complete":complete,"reviewed_unchanged_files":unchanged},
-        "guidance":"This is a re-review after a repair cycle. Confirm each prior finding by id is resolved at the current bytes. Review the files in delta.paths (marked repair_delta) and the code they affect: callers, interfaces, tests and documentation of what changed. Skip reviewed_before files at the same bytes and current_read=true entries. Use read_capsule coverage through the last page to identify outstanding reads and limits. A new finding whose files are all reviewed_before is late: the runtime records it as a follow-up note for the coordinator and it does not block, unless it sets blocking_defect for a confirmed correctness or security defect with its evidence, for example one the delta exposes in unchanged code."
+        "guidance":"This is a re-review after a repair cycle. Check reports of consumers listed in previous_review.changed_inputs against the changed paths. Treat their earlier checks as historical unless bound to current inputs. Request evidence for any unconfirmed required result. Confirm each prior finding by id is resolved at the current bytes. Review the files in delta.paths (marked repair_delta) and the code they affect: callers, interfaces, tests and documentation of what changed. Skip reviewed_before files at the same bytes and current_read=true entries. Use read_capsule coverage through the last page to identify outstanding reads and limits. A new finding whose files are all reviewed_before is late: the runtime records it as a follow-up note for the coordinator and it does not block, unless it sets blocking_defect for a confirmed correctness or security defect with its evidence, for example one the delta exposes in unchanged code."
     });
     Ok(())
 }

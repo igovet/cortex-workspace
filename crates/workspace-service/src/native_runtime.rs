@@ -6,7 +6,11 @@ use crate::{
     },
     Service,
 };
-use cortex_core::{ownership::OwnerEpoch, CoreError, CoreResult, ProjectKey};
+use cortex_core::{
+    lifecycle::driver_step::{self, Continuation, DriverStep, WaitReason},
+    ownership::OwnerEpoch,
+    CoreError, CoreResult, ProjectKey, TaskState,
+};
 use futures::{stream::FuturesUnordered, StreamExt};
 use serde_json::{json, Value};
 use std::{
@@ -78,197 +82,189 @@ enum TurnOutcome {
     SteeringUnconfirmed,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum IdleWakeKind {
-    JobWatch,
-    DependencyDecision,
-    Preserved,
-    Verification,
-    PeerYield,
-    PeerTask,
-    Checkout,
-    Obstacle,
-    Retry,
-    WriteConflict,
-}
-
-/// A parked step's wake contract. Keeping the condition,
-/// deadline and external signals together prevents a newly-added wait flag from
-/// accidentally missing steering or falling into an unbounded technical idle.
+/// Convert a single Core wait into local timers and signal subscriptions.
+/// Re-read the execution revision before handing live input to a coordinator.
 #[derive(Clone, Copy, Debug)]
 struct IdleWakePlan {
-    kind: IdleWakeKind,
+    wake: driver_step::Wake,
+    reason: WaitReason,
     poll: Duration,
     deadline: Option<tokio::time::Instant>,
     capacity: bool,
-    steering: bool,
+    steering_revision: Option<i64>,
 }
 
 impl IdleWakePlan {
-    fn from_step(step: &Value) -> Option<Self> {
-        if !step["assignments"].as_array().is_some_and(|a| a.is_empty()) {
-            return None;
-        }
-        let kind = if step["jobWatchWait"] == true {
-            IdleWakeKind::JobWatch
-        } else if step["dependencyDecisionWait"] == true {
-            IdleWakeKind::DependencyDecision
-        } else if step["preservedWait"] == true {
-            IdleWakeKind::Preserved
-        } else if step["verificationRunning"] == true {
-            IdleWakeKind::Verification
-        } else if step["peerYieldHold"] == true {
-            IdleWakeKind::PeerYield
-        } else if step["peerTaskWait"] == true {
-            IdleWakeKind::PeerTask
-        } else if step["checkoutWait"] == true {
-            IdleWakeKind::Checkout
-        } else if step["obstacleWait"] == true {
-            IdleWakeKind::Obstacle
-        } else if step["retryNotBefore"].is_number() {
-            IdleWakeKind::Retry
-        } else if step["writeConflict"] == true {
-            IdleWakeKind::WriteConflict
-        } else {
-            return None;
-        };
-        // A stopped reviewer may still owe a timed replacement. A concurrent
-        // verifier retains its lease until it finishes. Neither phase admits
-        // execution steering while the driver waits.
-        let steering = match (step["state"].as_str(), kind) {
-            (Some("EXECUTING"), _) => true,
-            (
-                Some("REVIEWING"),
-                IdleWakeKind::Retry
-                | IdleWakeKind::Preserved
-                | IdleWakeKind::Obstacle
-                | IdleWakeKind::WriteConflict,
-            )
-            | (Some("VERIFYING"), IdleWakeKind::Verification | IdleWakeKind::WriteConflict) => {
-                false
+    #[cfg(test)]
+    fn new(
+        state: TaskState,
+        revision: Option<i64>,
+        reason: WaitReason,
+        retry_at: Option<f64>,
+    ) -> Self {
+        Self::from_step(state, reason, reason.wake(revision), retry_at)
+    }
+
+    fn from_step(
+        state: TaskState,
+        reason: WaitReason,
+        wake: driver_step::Wake,
+        retry_at: Option<f64>,
+    ) -> Self {
+        use WaitReason::*;
+        let poll = match reason {
+            JobWatch | ReleaseQualification => Duration::from_secs(5),
+            VerificationEnvironment { remaining, .. } => {
+                remaining.clamp(Duration::from_millis(1), Duration::from_secs(5))
             }
-            _ => return None,
+            Steering | Preserved | Verification | PeerYield | PeerTask => Duration::from_secs(1),
+            Checkout { decision } => Duration::from_secs(if decision { 30 } else { 1 }),
+            // A dependency handoff can settle only after the last reservation clears.
+            DependencyDecision | Obstacle | SharedConflictSettled => Duration::from_secs(1),
+            Retry => Duration::from_secs(3600),
+            WriteConflict => Duration::from_millis(100),
         };
-        let (poll, capacity) = match kind {
-            IdleWakeKind::JobWatch => (Duration::from_secs(5), false),
-            IdleWakeKind::DependencyDecision
-            | IdleWakeKind::Preserved
-            | IdleWakeKind::Verification
-            | IdleWakeKind::PeerYield
-            | IdleWakeKind::PeerTask => (Duration::from_secs(1), false),
-            IdleWakeKind::Checkout => (
-                Duration::from_secs(if step["checkoutDecisionWait"] == true {
-                    30
-                } else {
-                    1
-                }),
-                true,
-            ),
-            IdleWakeKind::Obstacle => (Duration::from_secs(1), true),
-            IdleWakeKind::Retry => (Duration::from_secs(3600), true),
-            IdleWakeKind::WriteConflict => (Duration::from_millis(100), true),
-        };
-        let deadline = step["retryNotBefore"].as_f64().map(|deadline| {
+        let deadline = retry_at.map(|deadline| {
             let now = cortex_core::scheduler::policy::NativePolicy::default().now_seconds;
             tokio::time::Instant::now()
                 + Duration::from_secs_f64((deadline - now).clamp(0.0, 3600.0))
         });
-        Some(Self {
-            kind,
+        Self {
+            wake,
+            reason,
             poll,
             deadline,
-            capacity,
-            steering,
-        })
+            capacity: wake.signal != driver_step::WakeSignal::Task,
+            steering_revision: match wake.scope {
+                driver_step::WaitScope::Revision(revision) if state == TaskState::Executing => {
+                    Some(revision)
+                }
+                _ => None,
+            },
+        }
     }
+}
 
-    fn steering_eligible(self) -> bool {
-        self.steering
+enum HoldingCheck {
+    Observe(TaskState, i64),
+    Wait(IdleWakePlan),
+}
+
+enum HoldingObservation {
+    Changed,
+    Free,
+    Blocked(Option<u64>),
+}
+
+struct IdleSignals<'a> {
+    wake: std::pin::Pin<Box<tokio::sync::futures::Notified<'a>>>,
+    capacity: std::pin::Pin<Box<tokio::sync::futures::Notified<'a>>>,
+    dependency: std::pin::Pin<Box<tokio::sync::futures::Notified<'a>>>,
+    stopped: watch::Receiver<bool>,
+    cancelled: watch::Receiver<bool>,
+}
+
+impl Runtime {
+    fn idle_signals<'a>(&'a self, cancelled: &watch::Receiver<bool>) -> IdleSignals<'a> {
+        let mut wake = Box::pin(self.wake.notified());
+        let mut capacity = Box::pin(self.host.capacity_changed.notified());
+        let mut dependency = Box::pin(self.host.dependency_changed.notified());
+        wake.as_mut().enable();
+        capacity.as_mut().enable();
+        dependency.as_mut().enable();
+        IdleSignals {
+            wake,
+            capacity,
+            dependency,
+            stopped: self.stop.subscribe(),
+            cancelled: cancelled.clone(),
+        }
+    }
+}
+
+impl IdleSignals<'_> {
+    async fn wait(mut self, poll: Duration, plan: Option<IdleWakePlan>, capacity: bool) {
+        let poll_at = tokio::time::Instant::now() + poll;
+        let retry = plan.and_then(|plan| plan.deadline);
+        let deadline = retry.map_or(poll_at, |retry| retry.min(poll_at));
+        tokio::select! {
+            _ = self.wake => {},
+            _ = self.capacity, if capacity => {},
+            // Dependency tools and worker submissions signal this channel directly.
+            _ = self.dependency, if plan.is_some_and(|p| p.wake.signal == driver_step::WakeSignal::TaskCapacityOrDependency) => {},
+            Ok(_) = self.cancelled.wait_for(|v| *v) => {},
+            Ok(_) = self.stopped.wait_for(|v| *v) => {},
+            _ = tokio::time::sleep_until(deadline) => {},
+        }
     }
 }
 
 #[cfg(test)]
 mod idle_wake_plan_tests {
     use super::*;
+    use WaitReason::*;
 
-    fn step(extra: Value) -> Value {
-        let mut base = json!({"state":"EXECUTING", "assignments":[]});
-        if let (Some(dst), Some(src)) = (base.as_object_mut(), extra.as_object()) {
-            dst.extend(src.clone());
+    #[test]
+    fn only_execution_can_steer_and_every_wait_keeps_an_earlier_retry() {
+        for reason in [
+            Steering,
+            JobWatch,
+            DependencyDecision,
+            Preserved,
+            PeerYield,
+            PeerTask,
+            Checkout { decision: true },
+            Checkout { decision: false },
+            Obstacle,
+            SharedConflictSettled,
+            Retry,
+            WriteConflict,
+        ] {
+            let plan = IdleWakePlan::new(TaskState::Executing, Some(9), reason, Some(0.0));
+            assert_eq!(plan.steering_revision, Some(9));
+            assert!(plan.deadline.unwrap() <= tokio::time::Instant::now());
         }
-        base
+        for (state, reason) in [
+            (TaskState::Reviewing, Retry),
+            (TaskState::Verifying, Verification),
+            (TaskState::Planning, Checkout { decision: false }),
+            (TaskState::Reconciling, ReleaseQualification),
+            (TaskState::Reconciling, Obstacle),
+            (TaskState::AnswerReady, WriteConflict),
+        ] {
+            let plan = IdleWakePlan::new(state, Some(9), reason, None);
+            assert_eq!(plan.steering_revision, None);
+            assert!(plan.deadline.is_none());
+        }
     }
 
     #[test]
-    fn classifies_all_flag_waits_and_retry() {
-        for (flag, expected) in [
-            ("jobWatchWait", IdleWakeKind::JobWatch),
-            ("dependencyDecisionWait", IdleWakeKind::DependencyDecision),
-            ("preservedWait", IdleWakeKind::Preserved),
-            ("verificationRunning", IdleWakeKind::Verification),
-            ("peerYieldHold", IdleWakeKind::PeerYield),
-            ("peerTaskWait", IdleWakeKind::PeerTask),
-            ("checkoutWait", IdleWakeKind::Checkout),
-            ("obstacleWait", IdleWakeKind::Obstacle),
-            ("writeConflict", IdleWakeKind::WriteConflict),
-        ] {
+    fn host_waits_have_bounded_deadlines_and_retain_signal_sources() {
+        let retry = IdleWakePlan::new(TaskState::Reviewing, Some(1), Retry, Some(1e30));
+        assert!(retry.capacity);
+        assert!(retry.deadline.unwrap() <= tokio::time::Instant::now() + Duration::from_secs(3601));
+        for remaining in [Duration::from_millis(70), Duration::from_secs(80)] {
+            let verifier = IdleWakePlan::new(
+                TaskState::Verifying,
+                None,
+                VerificationEnvironment {
+                    remaining,
+                    recheck: true,
+                },
+                None,
+            );
+            assert_eq!(verifier.poll, remaining.min(Duration::from_secs(5)));
+            assert!(!verifier.capacity);
+        }
+        for decision in [false, true] {
+            let plan =
+                IdleWakePlan::new(TaskState::Executing, Some(4), Checkout { decision }, None);
+            assert!(plan.capacity);
             assert_eq!(
-                IdleWakePlan::from_step(&step(json!({flag:true})))
-                    .unwrap()
-                    .kind,
-                expected
+                plan.poll,
+                Duration::from_secs(if decision { 30 } else { 1 })
             );
         }
-        assert_eq!(
-            IdleWakePlan::from_step(&step(json!({"retryNotBefore": 123.0})))
-                .unwrap()
-                .kind,
-            IdleWakeKind::Retry
-        );
-    }
-
-    #[test]
-    fn reviewer_backoff_and_verifier_lease_wake_without_execution_steering() {
-        let retry = IdleWakePlan::from_step(&step(json!({
-            "state":"REVIEWING", "retryNotBefore":123.0
-        })))
-        .unwrap();
-        assert_eq!(retry.kind, IdleWakeKind::Retry);
-        assert!(retry.capacity && retry.deadline.is_some());
-        assert!(!retry.steering_eligible());
-        let verifier = IdleWakePlan::from_step(&step(json!({
-            "state":"VERIFYING", "verificationRunning":true
-        })))
-        .unwrap();
-        assert_eq!(verifier.kind, IdleWakeKind::Verification);
-        assert!(!verifier.steering_eligible());
-        for state in [
-            "PAUSED",
-            "CANCELLED",
-            "WAITING_USER",
-            "COMPLETED",
-            "VERIFYING",
-        ] {
-            assert!(IdleWakePlan::from_step(&step(json!({
-                "state":state, "retryNotBefore":123.0
-            })))
-            .is_none());
-        }
-        assert!(
-            IdleWakePlan::from_step(&step(json!({"retryNotBefore":123.0})))
-                .unwrap()
-                .steering_eligible()
-        );
-    }
-
-    #[test]
-    fn ignores_non_idle_steps_and_bounds_retry_deadline() {
-        assert!(IdleWakePlan::from_step(
-            &json!({"state":"EXECUTING", "assignments":[{}], "jobWatchWait":true})
-        )
-        .is_none());
-        let plan = IdleWakePlan::from_step(&step(json!({"retryNotBefore": 1e30}))).unwrap();
-        assert!(plan.deadline.unwrap() <= tokio::time::Instant::now() + Duration::from_secs(3601));
     }
 }
 
@@ -1698,6 +1694,7 @@ impl Runtime {
                 if *self.stop.borrow() || *cancelled.borrow() {
                     return Err(CoreError::Refused("native_service_stopped"));
                 }
+                let signals = self.idle_signals(&cancelled);
                 self.serve_checkout_consultation(task, owner, cancelled.clone())
                     .await?;
                 if self
@@ -1763,22 +1760,16 @@ impl Runtime {
                         return Err(error);
                     }
                 }
-                tokio::select! {
-                    _ = self.wake.notified() => {},
-                    _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {},
-                }
+                signals.wait(Duration::from_millis(500), None, false).await;
             }
+            let mut last_recheck = None;
             let step = loop {
                 if *self.stop.borrow() || *cancelled.borrow() {
                     return Err(CoreError::Refused("native_service_stopped"));
                 }
                 // Register before reading the graph, so a change that races the
                 // retry decision can wake the driver immediately.
-                let wake = self.wake.notified();
-                let capacity = self.host.capacity_changed.notified();
-                tokio::pin!(wake, capacity);
-                wake.as_mut().enable();
-                capacity.as_mut().enable();
+                let signals = self.idle_signals(&cancelled);
                 // Messages the owner queued are taken at a boundary, before the step
                 // that could otherwise start a plan or complete past them.
                 self.take_queued(task).await?;
@@ -1786,109 +1777,162 @@ impl Runtime {
                     .await;
                 self.serve_dependency_handoff(task, owner, cancelled.clone())
                     .await?;
+                // A handoff can outlive a stop request. Do not start a fresh claim
+                // after the cancelled turn has settled.
+                if *self.stop.borrow() || *cancelled.borrow() {
+                    return Err(CoreError::Refused("native_service_stopped"));
+                }
                 let step = self
                     .host
-                    .advance_step(task.into(), owner.clone(), true)
+                    .advance_after_steering(task.into(), owner.clone(), true, failed_through)
                     .await?;
-                if let Some(conflict) = step["sharedConflict"]["conflict_id"].as_str() {
-                    let route = self.coordinator_route(task, None).await?;
-                    let prompt = format!(
-                        "Assign one scoped resolver to this preserved shared-file conflict using the advertised coordinator tool. Both prior versions are retained. The runtime will independently review and verify the applied result. End the turn after the assignment is recorded.\n\n{}",
-                        step["sharedConflict"]
-                    );
-                    let turn = self
-                        .turn_once(
+                if *self.stop.borrow() || *cancelled.borrow() {
+                    return Err(CoreError::Refused("native_service_stopped"));
+                }
+                // Only consecutive immediate rechecks share a guard. A wait or
+                // another decision starts a new chain with its own inputs.
+                let previous = last_recheck.take();
+                let idle_plan = match step {
+                    DriverStep::Hold { .. } => return Ok(()),
+                    DriverStep::Recheck { reason, revision } => {
+                        // A revision can have several verification results. Compare
+                        // the committed task and its event cursor in one snapshot.
+                        let t = task.to_owned();
+                        let marker = self
+                            .host
+                            .executor
+                            .read(move |db| {
+                                Ok(db.query_row(
+                                    "SELECT state,revision,
+                                        (SELECT max(id) FROM runtime_events WHERE task_id=?1)
+                                     FROM runtime_tasks WHERE task_id=?1",
+                                    [&t],
+                                    |row| {
+                                        Ok((
+                                            row.get::<_, String>(0)?,
+                                            row.get::<_, i64>(1)?,
+                                            row.get::<_, Option<i64>>(2)?,
+                                        ))
+                                    },
+                                )?)
+                            })?
+                            .await
+                            .map_err(|_| CoreError::Refused("native_host_closed"))??;
+                        if *self.stop.borrow() || *cancelled.borrow() {
+                            return Err(CoreError::Refused("native_service_stopped"));
+                        }
+                        last_recheck = Some((reason, revision, marker));
+                        if previous == last_recheck {
+                            return Err(CoreError::Refused("native_driver_progress_limit"));
+                        }
+                        continue;
+                    }
+                    DriverStep::Dispatch { .. }
+                    | DriverStep::Continue { .. }
+                    | DriverStep::Stop { .. } => {
+                        // Retire this pass's wake registrations before publishing or exiting.
+                        drop(signals);
+                        break step;
+                    }
+                    DriverStep::Wait {
+                        state,
+                        wake,
+                        reason,
+                        retry_at,
+                        ..
+                    } => IdleWakePlan::from_step(state, reason, wake, retry_at),
+                    DriverStep::Observe(driver_step::Observation::WriteBlocker {
+                        task: target,
+                        state,
+                        revision,
+                    }) => {
+                        if target != task {
+                            return Err(CoreError::Refused("native_state_changed"));
+                        }
+                        self.serve_write_holding(
                             task,
                             owner,
-                            SessionRole::SharedConflict {
-                                conflict: conflict.to_owned(),
-                            },
-                            route,
-                            &prompt,
-                            cancelled.clone(),
-                            None,
+                            signals,
+                            HoldingCheck::Observe(state, revision),
                         )
-                        .await;
-                    let task = task.to_owned();
-                    let conflict = conflict.to_owned();
-                    let accepted = self
-                        .host
-                        .executor
-                        .read(move |db| {
-                            cortex_core::lifecycle::shared_conflict::designated_node(
-                                db, &task, &conflict,
+                        .await?;
+                        continue;
+                    }
+                    DriverStep::SharedConflict {
+                        conflict: detail, ..
+                    } => {
+                        let conflict = detail["conflict_id"]
+                            .as_str()
+                            .ok_or(CoreError::Refused("shared_conflict_assignment_missing"))?
+                            .to_owned();
+                        let route = self.coordinator_route(task, None).await?;
+                        let prompt = format!(
+                            "Assign one scoped resolver to this preserved shared-file conflict using the advertised coordinator tool. Both prior versions are retained. The runtime will independently review and verify the applied result. End the turn after the assignment is recorded.\n\n{}",
+                            detail
+                        );
+                        let turn = self
+                            .turn_once(
+                                task,
+                                owner,
+                                SessionRole::SharedConflict {
+                                    conflict: conflict.to_owned(),
+                                },
+                                route,
+                                &prompt,
+                                cancelled.clone(),
+                                None,
                             )
-                        })?
+                            .await;
+                        let task = task.to_owned();
+                        let accepted = self
+                            .host
+                            .executor
+                            .read(move |db| {
+                                cortex_core::lifecycle::shared_conflict::designated_node(
+                                    db, &task, &conflict,
+                                )
+                            })?
+                            .await
+                            .map_err(|_| CoreError::Refused("native_host_closed"))??;
+                        if accepted.is_none() {
+                            turn?;
+                            return Err(CoreError::Refused("shared_conflict_assignment_missing"));
+                        }
+                        continue;
+                    }
+                };
+                if let Some(revision) = idle_plan.steering_revision {
+                    let watermark = match self
+                        .active_steering_watermark(task, revision, failed_through)
                         .await
-                        .map_err(|_| CoreError::Refused("native_host_closed"))??;
-                    if accepted.is_none() {
-                        turn?;
-                        return Err(CoreError::Refused("shared_conflict_assignment_missing"));
-                    }
-                    continue;
-                }
-                // Verification just passed: take queued messages before reconciling.
-                if step["automaticHold"] == true {
-                    return Ok(());
-                }
-                if step["recheck"] == true {
-                    continue;
-                }
-                if step["releaseQualificationWait"] == true {
-                    let mut cancelled = cancelled.clone();
-                    tokio::select! {
-                        _ = self.wake.notified() => {},
-                        _ = cancelled.changed() => {},
-                        _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {},
-                    }
-                    continue;
-                }
-                // An idle execution step (every node parked on a watch, a dependency
-                // decision, an outage, a preserved wait, a retry, a peer task, a checkout
-                // or a write holding) runs no worker turn, so the boundary that would
-                // carry an owner message never comes. Serve the owner's pending messages
-                // with the dedicated steering turn first, on every idle kind alike.
-                let idle_plan = IdleWakePlan::from_step(&step);
-                if idle_plan.is_some_and(IdleWakePlan::steering_eligible) {
-                    if let Some(revision) = step["revision"].as_i64() {
-                        let watermark = match self
-                            .active_steering_watermark(task, revision, failed_through)
+                    {
+                        Err(error) if error.code() == "busy" => None,
+                        result => result?,
+                    };
+                    if let Some(through) = watermark {
+                        match self
+                            .steer_running(task, owner, cancelled.clone(), failed_through, through)
                             .await
                         {
-                            Err(error) if error.code() == "busy" => None,
-                            result => result?,
-                        };
-                        if let Some(through) = watermark {
-                            match self
-                                .steer_running(
-                                    task,
-                                    owner,
-                                    cancelled.clone(),
-                                    failed_through,
-                                    through,
-                                )
-                                .await
-                            {
-                                Ok(TurnOutcome::SteeringConfirmed) => {}
-                                Ok(TurnOutcome::SteeringUnconfirmed | TurnOutcome::Ordinary) => {
-                                    failed_through = through
-                                }
-                                Err(error) => {
-                                    failed_through = through;
-                                    eprintln!(
-                                        "workspace-service: idle steering did not settle ({})",
-                                        error.code()
-                                    );
-                                }
+                            Ok(TurnOutcome::SteeringConfirmed) => {}
+                            Ok(TurnOutcome::SteeringUnconfirmed | TurnOutcome::Ordinary) => {
+                                failed_through = through
                             }
-                            continue;
+                            Err(error) => {
+                                failed_through = through;
+                                eprintln!(
+                                    "workspace-service: idle steering did not settle ({})",
+                                    error.code()
+                                );
+                            }
                         }
+                        continue;
                     }
                 }
                 // A turn may have exhausted its snapshot before the last
                 // process or reservation settled. A live driver owns this
                 // recheck: the driverless watchdog cannot perform it.
-                if idle_plan.is_some_and(|plan| plan.kind == IdleWakeKind::DependencyDecision)
+                if idle_plan.wake.next == driver_step::NextActor::DependencyHandler
                     && !*cancelled.borrow()
                     && !*self.stop.borrow()
                 {
@@ -1909,119 +1953,46 @@ impl Runtime {
                         }
                     }
                 }
-                let retry_at = idle_plan.and_then(|plan| plan.deadline);
-                if step["checkoutWait"] == true {
-                    if self
-                        .serve_checkout_consultation(task, owner, cancelled.clone())
-                        .await?
-                    {
-                        continue;
-                    }
-                    // The owner answer and capacity release are immediate wakes. A
-                    // repository lock can also be released by a process outside
-                    // this driver, so recheck transient settlement on a timer.
-                    let mut cancelled = cancelled.clone();
-                    let mut stopped = self.stop.subscribe();
-                    let interval = if step["checkoutDecisionWait"] == true {
-                        30
-                    } else {
-                        1
-                    };
-                    let poll_at = tokio::time::Instant::now() + Duration::from_secs(interval);
-                    tokio::select! {
-                        _ = &mut wake => {},
-                        _ = &mut capacity => {},
-                        Ok(_) = cancelled.wait_for(|cancelled| *cancelled) => {},
-                        Ok(_) = stopped.wait_for(|stopped| *stopped) => {},
-                        _ = tokio::time::sleep_until(retry_at.map_or(poll_at, |retry| retry.min(poll_at))) => {},
-                    }
-                    continue;
-                }
-                if step["obstacleWait"] == true {
-                    if self
-                        .serve_owner_decision(task, owner, cancelled.clone())
-                        .await?
-                    {
-                        continue;
-                    }
-                    self.recheck_obstacles(task).await?;
-                    let mut cancelled = cancelled.clone();
-                    let mut stopped = self.stop.subscribe();
-                    let poll_at = tokio::time::Instant::now() + Duration::from_secs(1);
-                    tokio::select! {
-                        _ = &mut wake => {},
-                        _ = &mut capacity => {},
-                        Ok(_) = cancelled.wait_for(|cancelled| *cancelled) => {},
-                        Ok(_) = stopped.wait_for(|stopped| *stopped) => {},
-                        _ = tokio::time::sleep_until(retry_at.map_or(poll_at, |retry| retry.min(poll_at))) => {},
-                    }
-                    continue;
-                }
-                if let Some(plan) = idle_plan.filter(|plan| {
-                    !matches!(
-                        plan.kind,
-                        IdleWakeKind::Checkout
-                            | IdleWakeKind::Obstacle
-                            | IdleWakeKind::WriteConflict
-                    )
-                }) {
-                    // Every flag-only idle condition shares this one wake contract.
-                    // `wake` and `capacity` were armed before advance_step, so a
-                    // transition racing the classification cannot be lost.
-                    let mut cancelled = cancelled.clone();
-                    let mut stopped = self.stop.subscribe();
-                    let poll_at = tokio::time::Instant::now() + plan.poll;
-                    let deadline = plan.deadline.map_or(poll_at, |retry| retry.min(poll_at));
-                    tokio::select! {
-                        _ = &mut wake => {},
-                        _ = &mut capacity, if plan.capacity => {},
-                        Ok(_) = cancelled.wait_for(|cancelled| *cancelled) => {},
-                        Ok(_) = stopped.wait_for(|stopped| *stopped) => {},
-                        _ = tokio::time::sleep_until(deadline) => {},
-                    }
-                    continue;
-                }
-                if !step["assignments"].as_array().is_some_and(|a| a.is_empty()) {
-                    break step;
-                }
-                if self.serve_handoff(task, owner, cancelled.clone()).await? {
-                    continue;
-                }
-                if let Some(deadline) = retry_at {
-                    // Idle retries consume neither a dispatch slot nor the progress budget.
-                    let mut cancelled = cancelled.clone();
-                    let mut stopped = self.stop.subscribe();
-                    tokio::select! {
-                        _ = &mut wake => {},
-                        _ = &mut capacity => {},
-                        Ok(_) = cancelled.wait_for(|cancelled| *cancelled) => {},
-                        Ok(_) = stopped.wait_for(|stopped| *stopped) => {},
-                        _ = tokio::time::sleep_until(deadline) => {},
-                    }
-                } else {
-                    // A ready step whose files another task's worker still holds is
-                    // queued behind that holding, never stopped as a dead end. The wait is
-                    // recorded once per holder; it ends when the holding is released.
-                    let waited = self.wait_for_write_holding(task, owner, &cancelled).await?;
-                    // The holder may finish between the failed claim and this lookup.
-                    if !waited {
-                        if step["writeConflict"] != true {
-                            break step;
-                        }
-                        // A conflict reported by admission may have no corresponding
-                        // holding by the time the lookup runs. Avoid a tight recheck
-                        // when the admission and holding sources differ.
-                        let mut cancelled = cancelled.clone();
-                        let mut stopped = self.stop.subscribe();
-                        tokio::select! {
-                            _ = &mut wake => {},
-                            _ = &mut capacity => {},
-                            Ok(_) = cancelled.wait_for(|cancelled| *cancelled) => {},
-                            Ok(_) = stopped.wait_for(|stopped| *stopped) => {},
-                            _ = tokio::time::sleep(Duration::from_millis(100)) => {},
+                let plan = idle_plan;
+                match plan.wake.next {
+                    driver_step::NextActor::Checkout => {
+                        if self
+                            .serve_checkout_consultation(task, owner, cancelled.clone())
+                            .await?
+                        {
+                            continue;
                         }
                     }
+                    driver_step::NextActor::ObstacleHandler => {
+                        if self
+                            .serve_owner_decision(task, owner, cancelled.clone())
+                            .await?
+                        {
+                            continue;
+                        }
+                        self.recheck_obstacles(task).await?;
+                    }
+                    driver_step::NextActor::WriteHolder => {
+                        self.serve_write_holding(task, owner, signals, HoldingCheck::Wait(plan))
+                            .await?;
+                        continue;
+                    }
+                    // An exact failed assignment can owe a localized handoff while
+                    // the only reason nothing dispatches is an independent sibling's
+                    // future retry deadline. The retry-only wait would sleep past
+                    // that handoff; serve it first and, when none is owed, fall
+                    // through to the unchanged wake contract (no early claim of the
+                    // retry, no changed subscriptions, capacity or deadline).
+                    driver_step::NextActor::Scheduler
+                        if matches!(plan.reason, WaitReason::Retry) =>
+                    {
+                        if self.serve_handoff(task, owner, cancelled.clone()).await? {
+                            continue;
+                        }
+                    }
+                    _ => {}
                 }
+                signals.wait(plan.poll, Some(plan), plan.capacity).await;
             };
             // Each boundary publishes the pipeline edition its durable state calls for.
             crate::native_pipeline::publish(&self.host.executor, task, None).await;
@@ -2030,120 +2001,120 @@ impl Runtime {
             // the stop, and its answer relaunches the coordinator (`continue_owed_tasks`).
             // This driver ends here; it is not a step that could not continue, and it
             // never replaces the owner's question with a second, different stop.
-            if step["state"] == "WAITING_USER" {
-                let t = task.to_owned();
-                let pending = self
-                    .host
-                    .executor
-                    .read(move |db| cortex_core::lifecycle::question_routing::pending(db, &t))?
-                    .await
-                    .map_err(|_| CoreError::Refused("native_host_closed"))??;
-                if pending {
-                    continue;
-                }
-            }
-            if matches!(
-                step["state"].as_str(),
-                Some("COMPLETED" | "FAILED" | "CANCELLED" | "WAITING_USER")
-            ) {
-                return Ok(());
-            }
-            if matches!(
-                step["state"].as_str(),
-                Some("RECOVERING" | "PLANNING" | "RECONCILING")
-            ) {
-                // Attempts cancelled for recovery or replanning leave no command running.
-                if step["state"] == "RECOVERING" {
-                    self.stop_task_commands(task).await;
-                    if !*cancelled.borrow() {
-                        self.verified_merge_boundary(task, owner).await?;
+            let (execution, revision, assignments) = match step {
+                DriverStep::Stop { reason, .. } => {
+                    if matches!(reason, driver_step::StopReason::WaitingForOwner) {
+                        let t = task.to_owned();
+                        let pending = self
+                            .host
+                            .executor
+                            .read(move |db| {
+                                cortex_core::lifecycle::question_routing::pending(db, &t)
+                            })?
+                            .await
+                            .map_err(|_| CoreError::Refused("native_host_closed"))??;
+                        if pending {
+                            continue;
+                        }
                     }
+                    if !matches!(reason, driver_step::StopReason::NoContinuation) {
+                        return Ok(());
+                    }
+                    return Err(CoreError::Refused("native_continuation_unavailable"));
                 }
-                // Continue on the task's coordinator regardless of mode or steering.
-                // Resolve it before recording delivery of any owner messages.
-                self.take_queued(task).await?;
-                let route = self.coordinator_route(task, None).await?;
-                let t = task.to_owned();
-                let o = owner.clone();
-                let messages = self
-                    .host
-                    .executor
-                    .write(move |db| {
-                        cortex_core::ownership::check_tx(db, &t, &o)?;
-                        if cortex_core::lifecycle::domain::task_tx(db, &t)?.0
-                            == cortex_core::TaskState::Recovering
-                        {
-                            cortex_core::lifecycle::domain::settle_recovery_tx(
+                DriverStep::Continue {
+                    state,
+                    revision,
+                    recipient,
+                    purpose,
+                    input,
+                    ..
+                } => {
+                    if purpose == driver_step::Purpose::Recovery {
+                        self.stop_task_commands(task).await;
+                        if !*cancelled.borrow() {
+                            self.verified_merge_boundary(task, owner).await?;
+                        }
+                    }
+                    // Continue on the task's coordinator regardless of mode or steering.
+                    // Resolve it before recording delivery of any owner messages.
+                    self.take_queued(task).await?;
+                    let (role, route) = match recipient {
+                        driver_step::Recipient::Coordinator => (
+                            SessionRole::Coordinator,
+                            self.coordinator_route(task, None).await?,
+                        ),
+                    };
+                    let t = task.to_owned();
+                    let o = owner.clone();
+                    let stopped = self.stop.subscribe();
+                    let interrupted = cancelled.clone();
+                    let decision = self
+                        .host
+                        .executor
+                        .write(move |db| {
+                            // The pump can be retired during route lookup or while
+                            // queued on the writer, before any input is delivered.
+                            if *stopped.borrow() || *interrupted.borrow() {
+                                return Err(CoreError::Refused("native_service_stopped"));
+                            }
+                            driver_step::prepare_continuation_tx(
                                 db,
                                 &t,
-                                cortex_core::TaskState::Planning,
-                            )?;
+                                &o,
+                                (state, revision),
+                                input.as_ref(),
+                            )
+                        })?
+                        .await
+                        .map_err(|_| CoreError::Refused("native_host_closed"))??;
+                    let (continuation_state, initial) = match decision {
+                        Continuation::Recheck {
+                            state: current,
+                            revision: current_revision,
+                        } => {
+                            if (current, current_revision) == (state, revision) {
+                                return Err(CoreError::Refused("native_driver_progress_limit"));
+                            }
+                            continue;
                         }
-                        use cortex_core::lifecycle::automatic::{
-                            coordinator_continuations, initial_planning_tx, InitialPlanning,
-                        };
-                        let initial = initial_planning_tx(db, &t)?;
-                        if initial == InitialPlanning::WaitingForOwner {
-                            return Ok(None);
+                        Continuation::Stop => {
+                            crate::native_pipeline::publish(&self.host.executor, task, None).await;
+                            return Ok(());
                         }
-                        if cortex_core::lifecycle::automatic::consultation_dead_end_tx(db, &t)? {
-                            return Ok(None);
-                        }
-                        if coordinator_continuations(db, &t)? >= 3 {
-                            return Err(CoreError::Refused("coordinator_no_progress_limit"));
-                        }
-                        cortex_core::lifecycle::steering::apply_pending_tx(db, &t)?;
-                        let state = cortex_core::lifecycle::domain::task_tx(db, &t)?.0;
-                        cortex_core::lifecycle::event_tx(
-                            db,
-                            &t,
-                            "NATIVE_COORDINATOR_CONTINUED",
-                            json!({"state":state}),
-                        )?;
-                        Ok(Some((state, initial)))
-                    })?
-                    .await
-                    .map_err(|_| CoreError::Refused("native_host_closed"))??;
-                let Some((continuation_state, initial)) = messages else {
-                    crate::native_pipeline::publish(&self.host.executor, task, None).await;
-                    return Ok(());
-                };
-                let continuation_state = continuation_state.as_str();
-                let mut prompt = if initial
-                    == cortex_core::lifecycle::automatic::InitialPlanning::CorrectOnce
-                {
-                    format!("Continue from the retained-state capsule. {CORRECT_INITIAL_PLANNING}")
-                } else {
-                    coordinator_continuation_prompt(continuation_state)
-                };
-                if continuation_state != "RECONCILING" {
-                    prompt.push_str(&self.recovery_failure_guidance(task).await?);
+                        Continuation::Prompt { state, initial } => (state, initial),
+                    };
+                    let continuation_state = continuation_state.as_str();
+                    let mut prompt = if initial
+                        == cortex_core::lifecycle::automatic::InitialPlanning::CorrectOnce
+                    {
+                        format!(
+                            "Continue from the retained-state capsule. {CORRECT_INITIAL_PLANNING}"
+                        )
+                    } else {
+                        coordinator_continuation_prompt(continuation_state)
+                    };
+                    if continuation_state != "RECONCILING" {
+                        prompt.push_str(&self.recovery_failure_guidance(task).await?);
+                    }
+                    let turn = self
+                        .turn(task, owner, role, route, &prompt, cancelled.clone())
+                        .await;
+                    turn?;
+                    continue;
                 }
-                let turn = self
-                    .turn(
-                        task,
-                        owner,
-                        SessionRole::Coordinator,
-                        route,
-                        &prompt,
-                        cancelled.clone(),
-                    )
-                    .await;
-                turn?;
-                continue;
-            }
-            let assignments = step["assignments"]
-                .as_array()
-                .filter(|a| !a.is_empty())
-                .ok_or(CoreError::Refused("native_continuation_unavailable"))?;
+                DriverStep::Dispatch {
+                    state,
+                    revision,
+                    assignments,
+                } => (state == TaskState::Executing, revision, assignments),
+                _ => unreachable!("idle decisions are consumed before publication"),
+            };
             // Claimed workers of one batch run their turns concurrently, each with its own
             // session, channel, write reservation and result. Local failures settle on
             // their claim. System errors, a stale plan and cancellation stop the batch.
             let (batch, batch_cancelled) = watch::channel(false);
             let stale = std::sync::atomic::AtomicBool::new(false);
-            let revision = step["revision"]
-                .as_i64()
-                .ok_or(CoreError::Refused("native_revision_missing"))?;
             let order = Arc::new(WorkerLaunchOrder::default());
             let turn = |assignment: Value| {
                 let ticket = order.push(
@@ -2164,10 +2135,9 @@ impl Runtime {
                         .await
                 }
             };
-            let mut turns: FuturesUnordered<_> = assignments.iter().cloned().map(turn).collect();
+            let mut turns: FuturesUnordered<_> = assignments.into_iter().map(turn).collect();
             let mut parent = cancelled.clone();
             let mut first: Option<CoreError> = None;
-            let execution = step["state"] == "EXECUTING";
             let mut check_steering = execution;
             let mut steering_read_busy = false;
             let mut started_through = 0;
@@ -2961,41 +2931,62 @@ impl Runtime {
             .await
             .map_err(|_| CoreError::Refused("native_host_closed"))?
     }
+    async fn serve_write_holding(
+        &self,
+        task: &str,
+        owner: &OwnerEpoch,
+        signals: IdleSignals<'_>,
+        check: HoldingCheck,
+    ) -> CoreResult<()> {
+        if self
+            .serve_handoff(task, owner, signals.cancelled.clone())
+            .await?
+            || self
+                .wait_for_write_holding(task, owner, signals, Some(check))
+                .await?
+        {
+            return Ok(());
+        }
+        Err(CoreError::Refused("native_continuation_unavailable"))
+    }
+
     /// Whether a ready step of the task waited for another task's write holding
-    /// (`cortex_core::scheduler::policy::write_conflict_tx`). Returns `false` at once
+    /// (`cortex_core::lifecycle::admission::write_blocker_tx`). Returns `false` at once
     /// when nothing is held; otherwise records `NATIVE_WRITE_CONFLICT_WAITING` once for
     /// the holder, and returns `true` to recheck admission after a release or
-    /// when Workspace may now be able to isolate the waiting writer. Waiting
+    /// when input, capacity or the admission timer wakes the pump. Waiting
     /// spends no progress budget.
     async fn wait_for_write_holding(
         &self,
         task: &str,
         owner: &OwnerEpoch,
-        cancelled: &watch::Receiver<bool>,
+        signals: IdleSignals<'_>,
+        check: Option<HoldingCheck>,
     ) -> CoreResult<bool> {
-        let mut waited = false;
+        let (plan, expected) = match check {
+            Some(HoldingCheck::Wait(plan)) => (Some(plan), None),
+            Some(HoldingCheck::Observe(state, revision)) => (None, Some((state, revision))),
+            None => (None, None),
+        };
+        let cancelled = signals.cancelled.clone();
+        let mut signals = Some(signals);
         loop {
             if *self.stop.borrow() || *cancelled.borrow() {
                 return Err(CoreError::Refused("native_service_stopped"));
             }
             let (t, o) = (task.to_owned(), owner.clone());
-            let was_waiting = waited;
+            let was_waiting = signals.is_none();
             let conflict = self
                 .host
                 .executor
                 .write(move |db| {
                     cortex_core::ownership::check_tx(db, &t, &o)?;
-                    // Another task's open request for these files is queued ahead of this
-                    // step the same way: it waits for that request, never stops.
-                    let queued = || -> CoreResult<Option<Value>> {
-                        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-                            .map_err(|_| CoreError::Refused("clock_unavailable"))?.as_secs_f64();
-                        Ok(cortex_core::scheduler::policy::claim_obstacles_tx(db, &t, now)?.into_iter()
-                            .find(|o| o["reason"] == "access_wait" && o["holder_task"].as_str().is_some_and(|h| h != t))
-                            .map(|o| json!({"node":o["node"],"holder_task":o["holder_task"],
-                                "holder_assignment":o["holder_assignment"],"paths":o["scope"],"access_request":true})))
-                    };
-                    let Some(conflict) = cortex_core::scheduler::policy::write_conflict_tx(db, &t)?.map(Ok).or_else(|| queued().transpose()).transpose()? else {
+                    if let Some(expected) = expected {
+                        if cortex_core::lifecycle::domain::task_tx(db, &t)? != expected {
+                            return Ok(HoldingObservation::Changed);
+                        }
+                    }
+                    let Some(conflict) = cortex_core::lifecycle::admission::write_blocker_tx(db, &t)? else {
                         // A restarted driver may find the holding already released before
                         // it has waited in this process. Close its retained open notice too.
                         let open: bool = db.query_row(
@@ -3006,7 +2997,7 @@ impl Runtime {
                         if was_waiting || open {
                             cortex_core::lifecycle::event_tx(db, &t, "NATIVE_WRITE_CONFLICT_WAIT_ENDED", json!({}))?;
                         }
-                        return Ok(None);
+                        return Ok(HoldingObservation::Free);
                     };
                     // Compare the current wait, so another assignment in the same
                     // task taking over a holding publishes a new owner-visible event.
@@ -3021,45 +3012,34 @@ impl Runtime {
                         |r| r.get(0),
                     )?;
                     let retry = conflict["retry_after_ms"].as_u64();
-                    let independent_holder = conflict["holder_task"].as_str().is_some_and(|h| h != t)
-                        && conflict["access_request"] != true;
-                    // Recheck only admission metadata. The next normal claim
-                    // owns snapshot provisioning if this holder permits it.
-                    let retry_review = conflict["node"] == "review"
-                        && conflict["holder_assignment"].is_string()
-                        && cortex_core::scheduler::policy::review_snapshot_candidate(db, &t)?;
-                    let retry_claim = retry_review || conflict["sprint_settlement"] == true
-                        || independent_holder && db.query_row(
-                            "SELECT EXISTS(SELECT 1 FROM runtime_nodes n JOIN runtime_tasks r USING(task_id)
-                             WHERE n.task_id=? AND n.node_id=? AND n.revision=r.revision
-                               AND r.state='EXECUTING' AND n.stage='execution' AND n.status='pending')",
-                            (&t, conflict["node"].as_str()),
-                            |row| row.get::<_, bool>(0),
-                        )?;
                     if !recorded {
                         cortex_core::lifecycle::event_tx(db, &t, "NATIVE_WRITE_CONFLICT_WAITING", conflict)?;
                     }
-                    Ok(Some((retry, retry_claim)))
+                    Ok(HoldingObservation::Blocked(retry))
                 })?
                 .await
                 .map_err(|_| CoreError::Refused("native_host_closed"))??;
-            let Some((retry_after_ms, retry_claim)) = conflict else {
-                return Ok(waited);
+            let HoldingObservation::Blocked(retry_after_ms) = conflict else {
+                if matches!(conflict, HoldingObservation::Changed) {
+                    return Ok(true);
+                }
+                // The holder may have released between admission and inspection.
+                if let (Some(signals), Some(plan)) = (signals, plan) {
+                    signals.wait(plan.poll, Some(plan), plan.capacity).await;
+                    return Ok(true);
+                }
+                return Ok(was_waiting);
             };
-            waited = true;
+            // Refresh the durable notice once after waking, even when the holder
+            // changed. Only the full pump sees owner input and independent work.
+            let Some(signals) = signals.take() else {
+                return Ok(true);
+            };
             self.serve_peer_coordination(task, owner, cancelled.clone())
                 .await;
             let wait =
                 std::time::Duration::from_millis(retry_after_ms.unwrap_or(1000).clamp(1, 1000));
-            tokio::select! {
-                _ = self.wake.notified() => {},
-                _ = tokio::time::sleep(wait) => {},
-            }
-            if retry_claim && self.host.workspace_state.is_some() {
-                // Checkout availability can change while the canonical hold
-                // stays active. Only the normal claim path may use isolation.
-                return Ok(true);
-            }
+            signals.wait(wait, plan, true).await;
         }
     }
     // A late worker diagnostic cannot retire a completed or owner-stopped

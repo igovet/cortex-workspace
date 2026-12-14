@@ -1492,6 +1492,7 @@ fn recovery_required_once_tx(
             && previous["reason"] == required["reason"]
             && previous["previous"] == required["previous"]
             && previous["continued"] == required["continued"]
+            && previous["question_command"] == required["question_command"]
         {
             return Ok(());
         }
@@ -1633,29 +1634,185 @@ fn record_restart_lost_tx(
     Ok(recorded)
 }
 
+fn question_identity(w: &Value) -> Value {
+    let members = w["questions"].as_array().map(|questions| {
+        questions.iter().map(|q| &q["question_id"]).collect::<Vec<_>>()
+    });
+    json!({"wait_id":w["wait_id"],"assignment":w["assignment_ref"],
+        "attempt":w["attempt_id"],"session":w["engine_session_ref"],"node":w["node_id"],
+        "revision":w["revision"],"epoch":w["owner_epoch"],"channel":w["channel_id"],
+        "question_id":w["question_id"],"members":members})
+}
+
+/// Remember only the identity of the single command holding this worker's
+/// question. A later receipt cannot explain an unrelated or older barrier.
+fn pending_question_command(
+    db: &rusqlite::Connection,
+    task: &str,
+    waits: &[Value],
+) -> CoreResult<Option<Value>> {
+    let effects = lifecycle::automatic::unknown_effects(db, task)?;
+    let [effect] = effects.as_slice() else {
+        return Ok(None);
+    };
+    let (Some(channel), Some(call)) = (effect["actor"].as_str(), effect["tool_call_ref"].as_str())
+    else {
+        return Ok(None);
+    };
+    if call.is_empty()
+        || !matches!(effect["operation"].as_str(), Some("command_run" | "outside_command"))
+    {
+        return Ok(None);
+    }
+    let Some(command) = waits::command_receipt(db, task, channel, call)? else {
+        return Ok(None);
+    };
+    if effect["request"] != command.request_key
+        || effect["operation"] != command.operation
+        || command.record["settled"] == true
+    {
+        return Ok(None);
+    }
+    for w in waits {
+        if w["channel_id"] == channel && waits::restart_question_current(db, w)? {
+            let digest: String = db.query_row(
+                "SELECT digest FROM runtime_requests WHERE task_id=? AND actor=? AND request_key=?",
+                (task, channel, &command.request_key), |row| row.get(0),
+            )?;
+            return Ok(Some(json!({"wait":question_identity(w),"channel":channel,
+                "request":command.request_key,"operation":command.operation,"call":call,"digest":digest})));
+        }
+    }
+    Ok(None)
+}
+
+/// This read only schedules a recheck. The writer repeats it and validates
+/// the receipt and question in the same transaction as the state transition.
+fn late_question_commands(
+    db: &rusqlite::Connection,
+    task: Option<&str>,
+) -> CoreResult<BTreeMap<String, String>> {
+    Ok(db.prepare(
+        "SELECT t.task_id,e.payload_json FROM runtime_tasks t
+         CROSS JOIN runtime_events e ON e.id=(SELECT max(id) FROM runtime_events
+            WHERE task_id=t.task_id AND type='NATIVE_RECOVERY_REQUIRED')
+         CROSS JOIN runtime_requests r ON r.task_id=t.task_id
+            AND r.actor=json_extract(e.payload_json,'$.question_command.channel')
+            AND r.request_key=json_extract(e.payload_json,'$.question_command.request')
+         WHERE (?1 IS NULL OR t.task_id=?1) AND t.state='RECOVERING'
+           AND t.blocker='native_outside_outcome_unknown' AND e.actor='runtime'
+           AND json_extract(e.payload_json,'$.reason')=t.blocker
+           AND r.digest=json_extract(e.payload_json,'$.question_command.digest')
+           AND r.operation=json_extract(e.payload_json,'$.question_command.operation')
+           AND CASE WHEN json_valid(r.result_json) THEN
+               json_extract(r.result_json,'$.tool_call_ref')=json_extract(e.payload_json,'$.question_command.call')
+               AND json_type(r.result_json,'$.settled')='true' AND json_type(r.result_json,'$.exit_code')='integer'
+               AND json_extract(r.result_json,'$.launched') IS NOT 0 END
+           AND (SELECT count(*) FROM runtime_events s WHERE s.task_id=t.task_id
+                AND s.id>e.id AND s.type='TASK_STATE_CHANGED')=1
+           AND NOT EXISTS(SELECT 1 FROM runtime_events s WHERE s.task_id=t.task_id
+                AND s.id>e.id AND s.type IN ('NATIVE_CONTROL_OUTCOME_UNKNOWN','USER_STEERING','TASK_REOPENED'))"
+    )?.query_map([task], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<Result<_, _>>()?)
+}
+
+fn late_question_wait(
+    db: &rusqlite::Transaction<'_>,
+    task: &str,
+    waits: &[Value],
+) -> CoreResult<Option<Value>> {
+    use lifecycle::transition::question::RestartDecision;
+    let Some(raw) = late_question_commands(db, Some(task))?.remove(task) else {
+        return Ok(None);
+    };
+    let required: Value = serde_json::from_str(&raw)?;
+    let binding = &required["question_command"];
+    let (Some(channel), Some(call)) = (binding["channel"].as_str(), binding["call"].as_str())
+    else {
+        return Ok(None);
+    };
+    let Some(command) = waits::command_receipt(db, task, channel, call)? else {
+        return Ok(None);
+    };
+    if binding["request"] != command.request_key
+        || binding["operation"] != command.operation
+        || command.record["settled"] != true
+        || command.record["launched"] == false
+        || !command.record["exit_code"].is_i64()
+        || !command.record["signal"].is_null()
+        || lifecycle::automatic::has_unsettled_execution_effects(db, task)?
+        || !lifecycle::automatic::unknown_effects(db, task)?.is_empty()
+    {
+        return Ok(None);
+    }
+    let mut matched = false;
+    for w in waits {
+        if w["wait_id"] == binding["wait"]["wait_id"] {
+            matched = w["task_id"] == task && w["channel_id"] == channel
+                && question_identity(w) == binding["wait"]
+                && matches!(waits::restart_question_decision(db, w)?,
+                    RestartDecision::WaitForOwner | RestartDecision::Answered)
+                && db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM trusted_channels c JOIN delegation_provisioning p
+                       ON p.channel_id=c.channel_id AND p.task_id=c.task_id AND p.owner_epoch=c.owner_epoch
+                      AND p.idempotency_key=c.assignment_id AND p.attempt_id=c.attempt_id
+                      WHERE c.task_id=? AND c.channel_id=? AND c.role='worker' AND c.revoked_at IS NOT NULL
+                        AND c.assignment_id=? AND c.attempt_id=? AND c.owner_epoch=?)",
+                    rusqlite::params![task, channel, w["assignment_ref"].as_str(),
+                        w["attempt_id"].as_str(), w["owner_epoch"].as_i64()], |row| row.get::<_, bool>(0),
+                )?;
+        } else if w["reason"] == "answer_continuation_unconfirmed"
+            || matches!(w["status"].as_str(), Some("open" | "ready" | "resuming"))
+                && !waits::restart_question_current(db, w)?
+        {
+            return Ok(None);
+        }
+    }
+    Ok(matched.then_some(required))
+}
+
 /// Restore the interrupted phase when the exit that held a worker question is
 /// confirmed on a later scheduler pass. The original owner and revision must
 /// still have authority over the exact question.
 fn resume_settled_question_tx(
     db: &rusqlite::Transaction<'_>,
     task: &str,
+    exit_settled: bool,
 ) -> CoreResult<Option<OwnerEpoch>> {
     use rusqlite::OptionalExtension;
     let held = db
         .query_row(
-            "SELECT o.owner_ref,o.epoch FROM runtime_tasks t JOIN task_owners o USING(task_id)
-         WHERE t.task_id=? AND t.state='RECOVERING' AND t.blocker='native_session_outcome_unknown'",
+            "SELECT o.owner_ref,o.epoch,t.blocker FROM runtime_tasks t JOIN task_owners o USING(task_id)
+         WHERE t.task_id=? AND t.state='RECOVERING'
+           AND t.blocker IN ('native_session_outcome_unknown','native_outside_outcome_unknown')",
             [task],
             |row| {
-                Ok(OwnerEpoch {
+                Ok((OwnerEpoch {
                     owner: row.get(0)?,
                     epoch: row.get(1)?,
-                })
+                }, row.get::<_, String>(2)?))
             },
         )
         .optional()?;
-    let Some(owner) = held else { return Ok(None) };
-    for wait in waits::projection_tx(db, task)? {
+    let Some((owner, reason)) = held else {
+        return Ok(None);
+    };
+    if !exit_settled && reason == "native_session_outcome_unknown" {
+        return Ok(None);
+    }
+    let waits = waits::projection_tx(db, task)?;
+    let required = if reason == "native_outside_outcome_unknown" {
+        let Some(required) = late_question_wait(db, task, &waits)? else {
+            return Ok(None);
+        };
+        Some(required)
+    } else {
+        None
+    };
+    for wait in waits {
+        if required.as_ref().is_some_and(|r| r["question_command"]["wait"]["wait_id"] != wait["wait_id"]) {
+            continue;
+        }
         if !waits::restart_question_current(db, &wait)? {
             continue;
         }
@@ -1669,8 +1826,11 @@ fn resume_settled_question_tx(
             "review" => TaskState::Reviewing,
             _ => continue,
         };
+        if required.as_ref().is_some_and(|r| r["previous"] != state.as_str()) {
+            return Ok(None);
+        }
         if matches!(
-            restart_resume_tx(db, task, state, "native_session_outcome_unknown", None)?,
+            restart_resume_tx(db, task, state, &reason, None)?,
             RestartResume::Resumed
         ) {
             domain::settle_recovery_tx(db, task, state)?;
@@ -1953,6 +2113,7 @@ fn recover_task_tx(
         None if interrupted => Some("native_service_interrupted"),
         _ => None,
     };
+    let mut question_command = None;
     if let Some(restart_reason) = restart_reason.filter(|r| {
         !legacy
             && match state {
@@ -1978,6 +2139,12 @@ fn recover_task_tx(
                 RestartResume::Resumed => return Ok(Some((task.to_owned(), owner, state))),
                 RestartResume::Paused => return Ok(None),
                 RestartResume::NotApplicable => {}
+            }
+            if restart_reason == "native_outside_outcome_unknown"
+                && matches!(state, TaskState::Executing | TaskState::Reviewing)
+                && held.is_none() && !verification_unknown && !control_unknown
+            {
+                question_command = pending_question_command(db, task, &waits)?;
             }
         }
     }
@@ -2011,6 +2178,9 @@ fn recover_task_tx(
         };
         if !(state == target && held.as_deref() == Some(effective)) {
             let mut required = json!({"reason":reason,"previous":state,"replayed":false});
+            if let Some(binding) = question_command {
+                required["question_command"] = binding;
+            }
             if legacy_settled {
                 required["settled_barrier"] = json!(LEGACY_EFFECT);
                 recovery_required_once_tx(db, task, required)?;
@@ -2529,17 +2699,16 @@ impl Runtime {
         if *self.stop.borrow() {
             return Ok(false);
         }
-        let attempts = self
+        let (attempts, late) = self
             .host
             .executor
-            .read(|db| unconfirmed_attempts(db))?
+            .read(|db| Ok((unconfirmed_attempts(db)?, late_question_commands(db, None)?)))?
             .await
             .map_err(|_| CoreError::Refused("native_host_closed"))??;
-        {
+        let scan_exits = {
             let mut recheck = self.exit_recheck.lock().unwrap_or_else(|e| e.into_inner());
             if attempts.is_empty() {
                 *recheck = ExitRecheck::default();
-                return Ok(false);
             }
             if recheck.attempts != attempts {
                 *recheck = ExitRecheck {
@@ -2547,12 +2716,10 @@ impl Runtime {
                     ..ExitRecheck::default()
                 };
             }
-            if recheck
-                .next
-                .is_some_and(|at| std::time::Instant::now() < at)
-            {
-                return Ok(true);
-            }
+            !attempts.is_empty() && recheck.next.is_none_or(|at| std::time::Instant::now() >= at)
+        };
+        if !scan_exits && late.is_empty() {
+            return Ok(!attempts.is_empty());
         }
         // The serial lane of automatic continuation and owner controls: no driver of
         // these tasks is started by them while this pass decides.
@@ -2560,7 +2727,7 @@ impl Runtime {
             return Ok(false);
         };
         let mut driven = std::collections::BTreeSet::new();
-        for (task, _) in &attempts {
+        for task in attempts.iter().map(|(task, _)| task).chain(late.keys()) {
             if self.driven(task).await || self.archive_fenced(task, true).await? {
                 driven.insert(task.clone());
             }
@@ -2573,25 +2740,29 @@ impl Runtime {
             .executor
             .write(move |db| {
                 let open = unconfirmed_attempts(db)?;
-                if open.is_empty()
-                    || !no_engine_process_tx(db, &root, &engine_proc, "recheck", &open)?
+                let settled = if scan_exits && !open.is_empty()
+                    && no_engine_process_tx(db, &root, &engine_proc, "recheck", &open)?
                 {
-                    return Ok((open, false, Vec::new()));
-                }
-                let mut failures = Vec::new();
-                let settled = settle_without_engine_attempts_tx(
-                    db,
-                    open,
-                    "unconfirmed_exit_and_no_engine_process_in_project",
-                    &mut failures,
-                )?;
+                    settle_without_engine_attempts_tx(
+                        db,
+                        open,
+                        "unconfirmed_exit_and_no_engine_process_in_project",
+                        &mut Vec::new(),
+                    )?
+                } else {
+                    Default::default()
+                };
+                let mut candidates = settled.clone();
+                candidates.extend(late.into_keys());
                 let mut question_drivers = Vec::new();
-                for task in settled.iter().filter(|t| !driven.contains(*t)) {
+                for task in candidates.iter().filter(|t| !driven.contains(*t)) {
                     let resumed = isolated(db, || {
-                        if let Some(owner) = resume_settled_question_tx(db, task)? {
+                        if let Some(owner) = resume_settled_question_tx(db, task, settled.contains(task))? {
                             return Ok(Some(owner));
                         }
-                        lifecycle::automatic::exit_settled_tx(db, task)?;
+                        if settled.contains(task) {
+                            lifecycle::automatic::exit_settled_tx(db, task)?;
+                        }
                         Ok(None)
                     });
                     match resumed {
@@ -2618,7 +2789,7 @@ impl Runtime {
         }
         drop(serial);
         let pending = !remaining.is_empty();
-        {
+        if scan_exits {
             let mut recheck = self.exit_recheck.lock().unwrap_or_else(|e| e.into_inner());
             if pending {
                 recheck.attempts = remaining;
@@ -3913,6 +4084,75 @@ mod restart_tests {
                 )?)
             })
             .unwrap()
+    }
+
+    #[test]
+    fn late_command_receipt_releases_only_its_restart_question_once() {
+        for answer_first in [true, false] {
+            let (root, store) = store();
+            let second = store.write(|db| {
+                db.execute("UPDATE delegation_provisioning SET status='ready'", [])?;
+                db.execute("UPDATE runtime_requests SET operation='outside_command',result_json=?
+                    WHERE request_key='w1'", [json!({"tool_call_ref":"cmd","complete":false,
+                        "settled":false}).to_string()])?;
+                let forms = ["First choice?", "Second choice?"].map(|question| waits::QuestionForm {
+                    question: question.into(),
+                    description: None,
+                    options: vec![json!("Detailed"), json!("Brief")],
+                });
+                let batch = waits::request_tx_bound(db, "t", "c1", "ask", &forms)?;
+                assert!(waits::answer_selected_tx(
+                    db, "t", batch["questions"][0]["question_id"].as_str().unwrap(),
+                    "Detailed", "text", Some("owner"), Some(0),
+                )?);
+                db.execute("UPDATE delegation_provisioning SET status='terminated'", [])?;
+                assert!(recover_task_tx(db, "t", "EXECUTING", "owner".into(), 1, false,
+                    true, Some("boot"), false)?.is_none());
+                assert_eq!(domain::task_tx(db, "t")?, (TaskState::Recovering, 4));
+                assert!(unconfirmed_attempts(db)?.is_empty());
+                assert!(late_question_commands(db, None)?.is_empty());
+                Ok(batch["questions"][1]["question_id"].as_str().unwrap().to_owned())
+            }).unwrap();
+            let answer = |db: &rusqlite::Transaction<'_>| {
+                waits::answer_selected_tx(db, "t", &second, "Brief", "text", Some("owner"), Some(1))
+            };
+            if answer_first {
+                assert!(store.write(answer).unwrap());
+            }
+            store.write(|db| {
+                assert!(resume_settled_question_tx(db, "t", false)?.is_none());
+                for receipt in [
+                    json!({"tool_call_ref":"other","settled":true,"exit_code":0}),
+                    json!({"tool_call_ref":"cmd","settled":true,"complete":true}),
+                    json!({"tool_call_ref":"cmd","settled":true,"exit_code":0,"outcome_unknown":true}),
+                ] {
+                    db.execute("UPDATE runtime_requests SET result_json=? WHERE request_key='w1'",
+                        [receipt.to_string()])?;
+                    assert!(resume_settled_question_tx(db, "t", false)?.is_none());
+                }
+                db.execute("UPDATE runtime_requests SET result_json=? WHERE request_key='w1'",
+                    [json!({"tool_call_ref":"cmd","settled":true,"complete":true,"exit_code":1}).to_string()])?;
+                assert!(late_question_commands(db, None)?.contains_key("t"));
+                db.execute("UPDATE delegation_provisioning SET attempt_id='other'", [])?;
+                assert!(resume_settled_question_tx(db, "t", false)?.is_none());
+                db.execute("UPDATE delegation_provisioning SET attempt_id='x1'", [])?;
+                db.execute("UPDATE task_owners SET epoch=2", [])?;
+                assert!(resume_settled_question_tx(db, "t", false)?.is_none());
+                db.execute("UPDATE task_owners SET epoch=1", [])?;
+                assert!(resume_settled_question_tx(db, "t", false)?.is_some());
+                assert!(resume_settled_question_tx(db, "t", false)?.is_none());
+                assert_eq!(domain::task_tx(db, "t")?, (TaskState::Executing, 4));
+                if !answer_first {
+                    assert!(answer(db)?);
+                }
+                assert_eq!(db.query_row("SELECT count(*) FROM pending_questions
+                    WHERE task_id='t' AND status='answered'", [], |r| r.get::<_, i64>(0))?, 2);
+                Ok(())
+            }).unwrap();
+            assert_eq!(count(&store, "NATIVE_RECOVERY_RESUMED"), 1);
+            drop(store);
+            std::fs::remove_dir_all(root).unwrap();
+        }
     }
 
     #[test]

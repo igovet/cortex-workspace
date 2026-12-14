@@ -14,7 +14,7 @@ use std::{
 /// that race gets the folder the winner made, after the same checks as any folder
 /// that already existed (never an `AlreadyExists` failure, never an unchecked one).
 pub fn private_directory(path: &Path, create: bool) -> CoreResult<()> {
-    if create {
+    if create && !path.try_exists()? {
         use std::os::unix::fs::DirBuilderExt;
         match std::fs::DirBuilder::new().mode(0o700).create(path) {
             Ok(()) => {}
@@ -80,6 +80,18 @@ pub fn open_private(path: &Path, create: bool, read_only: bool) -> CoreResult<Fi
 }
 pub struct AccessLock(File);
 impl AccessLock {
+    /// Local flock works on a read-only descriptor even for LOCK_EX. Reuse
+    /// the identical checked inode across releases without requesting a
+    /// writable checkout for an existing home-store anchor.
+    pub(crate) fn anchor(
+        path: &Path,
+        create: bool,
+        exclusive: bool,
+        wait: Duration,
+    ) -> CoreResult<Self> {
+        Self::acquire(path, create && !path.try_exists()?, exclusive, wait)
+    }
+
     pub fn downgrade(&self) -> CoreResult<()> {
         if unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } != 0 {
             return refuse("busy");

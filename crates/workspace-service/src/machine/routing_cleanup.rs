@@ -628,6 +628,36 @@ fn read_state(folder: &Path) -> Result<(Option<Vec<u8>>, State)> {
     Ok((bytes, state))
 }
 
+/// An observation can publish its inventory while Settings is being projected.
+/// Share only the publication lock, never the engine's observation lock. The
+/// first publication may create the lock during an initially unlocked read.
+/// In that case discard that projection and read once under the new lock.
+pub(super) fn snapshot<T>(
+    folder: &Path,
+    wait: std::time::Duration,
+    mut display: impl FnMut() -> Result<T>,
+) -> Result<T> {
+    let path = folder.join("connections.lock");
+    if reader::read_plain(&path, true)?.is_none() {
+        let first = display();
+        if reader::read_plain(&path, true)?.is_none() {
+            return first;
+        }
+    }
+    let _shared = cortex_core::store::locks::AccessLock::acquire(&path, false, false, wait)
+        .map_err(|error| {
+            refuse(
+                if error.code() == "busy" {
+                    "machine_busy"
+                } else {
+                    "unsafe_storage"
+                },
+                "The settings publication lock is busy or unsafe.",
+            )
+        })?;
+    display()
+}
+
 pub(super) fn notices(folder: &Path) -> Result<Vec<Value>> {
     // A prepared, partially installed cleanup never reports a completed notice.
     if read(folder, JOURNAL)?.is_some() {

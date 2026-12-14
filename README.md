@@ -27,7 +27,11 @@ If an earlier version paused a repair or coordinator reassignment because of
 that command, startup can recover the recorded decision after checking the
 same review and owner input. An owner pause stays in force.
 Completion still requires fresh independent review and verification of the
-current checkout. Returning a plan to
+current checkout. For a resolved task merge, the reviewer examines the
+resolution against both parents. The runtime runs the acceptance commands
+after approval. A scheduled check provides no evidence that the check passed.
+
+Returning a plan to
 the coordinator cancels pending and running steps in that revision. Cancelling
 the whole task reaches those steps across all revisions.
 See [recovery](docs/features/recovery-and-replacement/index.md)
@@ -489,6 +493,9 @@ it also returns a structured `tool_call_ref` usable with `command_status`.
 The original channel can read a settled synchronous `outside_command` reply by
 that reference even without `allow_wait`; reading it neither enables waiting nor
 runs the command again. Failed and unknown outcomes retain their recorded state.
+If an earlier worker has stopped and its recorded command outcome is still
+unknown, Cortex can require a fresh review of the checkout and verification
+of the current plan even when the files match an earlier approval.
 Worker results derive evidence strength and check retained output, project-digest
 or work-set bindings (an ordinary or confirmed outside command whose own scope and written files were
 unchanged across the run and at submission verifies even when another task changed
@@ -586,8 +593,12 @@ session start failure keeps the engine's exit status, transport close reason and
 stderr tail ([session start failures](docs/features/recovery-and-replacement/index.md#native-session-start-failures)).
 Worker [attempt diagnostics](docs/features/failures-and-cancellation/index.md#why-a-worker-attempt-ended)
 distinguish a channel closed by Workspace during shutdown from an earlier loss of authority.
-A model list whose first refresh failed is fetched again within seconds and appears in the open app. The
-host-only
+A model list whose first refresh failed is fetched again within seconds and appears in the open app.
+The result card keeps the worker's observations separate from checks run by the service.
+Identical explanations appear once per check. Closing the desktop waits for pending writes,
+including edits and acceptance, while read-only checks can finish independently.
+While a refresh is running, Settings can wait up to two seconds for publication of the local
+catalogue. The app keeps the engine query in the background. The host-only
 dispatch separates display from explicit filesystem refresh; selected keyrings
 refuse atomically, while stored keyring
 state is displayed with a not-observed diagnostic. No keyring backend is invoked. Native prompt-free adapter/setup discovery
@@ -692,9 +703,15 @@ runtime task/epoch, display execution, saved-input event and request receipt com
 together before engine effects. Fake-engine command-path tests exercise plan,
 worker, independent review, bounded host verification, completion and versioned
 UI deltas with no Python controller. Exact Start retries never redispatch.
-A Send now steer is handled by the coordinator at once while workers run: it can
-reply, amend just the affected unclaimed plan steps, or instruct one live
-worker while the others continue. Unmentioned work and checks stay in place.
+While workers run, **Send now** lets the coordinator reply, amend unclaimed
+steps or guide one worker while the others continue. If a new requirement
+invalidates the evidence for one issue, Cortex can reopen just that issue’s
+step. Independent results and checks stay in place. Once Cortex records
+the coordinator’s reply and the turn ends normally, the reopened step
+counts as action on that message even when the plan text stays the same.
+If another task holds a file, **Send now** wakes the waiting task while the
+file is still busy. The coordinator can address the message before Cortex
+assigns newly available work. The existing writer keeps its reservation.
 For desktop package work, the coordinator records the first release verification
 level during planning and asks only when the level is unclear. Live delivery needs a saved nonblank reply and a normal
 turn end; unconfirmed input stays pending for the safe boundary rather than
@@ -708,7 +725,7 @@ writer reserve is full, the service returns `owner_queue_busy` without enqueuein
 the write (see [storage](docs/project/storage.md)).
 For files needed only during a host command, use `"$CORTEX_COMMAND_TMPDIR"` or `"$TMPDIR"`. Both name the private directory that Cortex removes when the command ends. To read a generated file in a later call, keep it at an authorized path in the current checkout and use its project-relative path.
 
-**Orchestration never writes to the system `/tmp` or `/var/tmp`.** For every project it works on, the runtime creates a private (`0700`) `.tmp` directory in the project folder, makes Git ignore it locally (the repository's `info/exclude`, never a tracked file), and points `TMPDIR`, `TMP`, `TEMP` and the tool-specific temp variables of every command, engine session and runtime-owned helper at a private directory inside it. The directory is not project content: the project observation, change records and review digests never count it. See [temporary files](docs/configuration.md#temporary-files-and-engine-updates).
+**Orchestration never writes to the system `/tmp` or `/var/tmp`.** For every project it works on, the runtime creates a private (`0700`) `.tmp` directory in the project folder, makes Git ignore it locally (the repository's `info/exclude`, never a tracked file), and points `TMPDIR`, `TMP`, `TEMP` and the tool-specific temp variables of every command, engine session and runtime-owned helper at a private directory inside it. The directory is not project content: the project observation, change records and review digests never count it. Scratch setup also excludes existing Cortex marker directories locally so Git can skip them in confined commands. See [temporary files](docs/configuration.md#temporary-files-and-engine-updates).
 
 Workspace sessions with an advertised `outside_command` can request an in-scope host operation from a linked checkout. Repair reviews list verification commands still owed from earlier attempts.
 
@@ -1496,7 +1513,10 @@ flowchart LR
 6. **Everything is recorded locally.** Immutable Markdown reports and one
    newest-first pipeline document per task live beside the SQLite index in
    your private state directory. The checkout carries a small Git-ignored
-   location marker. Include `~/.local/state/cortex/projects/` (or your configured
+   location marker. With the marker and locks in place, Cortex can reopen
+   history from a writable home store even if the checkout becomes read-only.
+   Editing project files still requires a writable checkout.
+   Include `~/.local/state/cortex/projects/` (or your configured
    state location) in backups to preserve release task history. These records
    stay on your machine, but getting there still means running the engines
    you chose, and some of those engines send your prompts and project

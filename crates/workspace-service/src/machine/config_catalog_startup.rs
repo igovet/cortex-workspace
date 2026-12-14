@@ -333,10 +333,6 @@ fn attempt(
     set(&key, outcome);
 }
 #[cfg(test)]
-pub(crate) fn forget_all() {
-    locked().clear();
-}
-#[cfg(test)]
 mod tests {
     use super::*;
     /// A failure is tried again within seconds, then less and less often, never more

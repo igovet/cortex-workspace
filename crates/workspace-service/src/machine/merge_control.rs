@@ -344,7 +344,11 @@ impl MergeTask<'_> {
                 ));
             }
             let prompt = format!(
-                "Run a fresh independent review and runtime verification for the resolved task merge at Git commit {revision}. Use a new runtime plan and a fresh result, not prior checks. Do not change the target checkout, push, or integrate into the target."
+                "Run a fresh independent review and runtime verification for the resolved task merge at Git commit {revision}. Use a new runtime plan and fresh results. Do not reuse prior checks. \
+                 Inspect the resolved merge against both parents and document the resolution with evidence the reviewer can examine before verification. \
+                 Do not make future check results a separate plan outcome. Put the required commands in the verification plan and keep the inspection outcome limited to work the reviewer can assess now. \
+                 The runtime runs the commands after independent approval. Do not ask workers to duplicate them. \
+                 Report the actual results only after the commands finish. Do not change the target checkout, push, or integrate into the target."
             );
             record["merge"][key]["requestId"] = request["requestId"].clone();
             record["merge"][key]["state"] = json!("request_unknown");

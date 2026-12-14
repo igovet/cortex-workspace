@@ -16,7 +16,7 @@ Debug and test builds keep only line tables (`[profile.dev] debug = "line-tables
 | --- | --- | --- |
 | Store, lifecycle, scheduler, routing, recovery, publication | `crates/cortex-core/tests`, unit tests in `crates/cortex-core/src` | `cargo test --locked --offline -p cortex-core` |
 | Engine sessions, MCP gateway, permissions, tool schemas, instruction catalogue | `crates/cortex-engine/tests` | `cargo test --locked --offline -p cortex-engine` |
-| Native host, settings, catalogue, routing, desktop journeys | `crates/workspace-service/tests` | `cargo test --locked --offline -p workspace-service` (the four worker-question restart journeys of `native_desktop` need `--features restart-census`, see below) |
+| Native host, settings, catalogue, routing, desktop journeys | `crates/workspace-service/tests` | `cargo test --locked --offline -p workspace-service` (the five worker-question restart journeys of `native_desktop` need `--features restart-census`, see below) |
 | Remote access: pairing, durable approval and fail-closed revoke (failed registry save), damaged-state refusal, tunnel, refusal, restart, file permissions, link format, version probe and incompatible-version refusal (loopback only, no relay) | `crates/workspace-remote/tests`, `crates/workspace-service/tests/remote.rs` and the `remote_policy` unit tests | `cargo test --locked --offline -p workspace-remote`, `cargo test --locked --offline -p workspace-service --test remote`, `cargo test --locked --offline -p workspace-service --lib remote_policy` |
 | Shared native client state, transport fixtures and stability | `crates/workspace-client-core` | `timeout --kill-after=5 900 ~/.cargo/bin/cargo test --locked --offline -p workspace-client-core` |
 | Request allowlist and bridge, desktop and phone profiles; the Android app's native side | `crates/workspace-client`, `apps/cortex-workspace-android/src-tauri` | `cargo test --locked --offline -p workspace-client -p cortex-workspace-android` |
@@ -34,15 +34,16 @@ Debug and test builds keep only line tables (`[profile.dev] debug = "line-tables
 
 Run Rust tests under `umask 022` with `~/.cargo/bin/cargo`, `--locked --offline`, GNU `timeout` and sequentially.
 
-The four worker-question restart journeys of `native_desktop` (`question`, `question-term`,
+The five worker-question restart journeys of `native_desktop` (`question`, `question-batch`, `question-term`,
 `question-delayed-exit`, `question-fence`; mandatory in `test-fast`'s `cargo` step) take their
 recovery-fence candidates from a per-journey peer registry, which needs the test-only
 `restart-census` feature: `test-fast` passes `--features workspace-service/restart-census`
 and sets `CORTEX_REQUIRE_RESTART_JOURNEYS=1`, and the optional container test run
 (`packaging/container/build.sh ... test`) passes the feature too. The plain package command
 above still runs the rest of the target and prints `NOT RUN: restart journey ...` for these
-four (never a pass); with `CORTEX_REQUIRE_RESTART_JOURNEYS` set and no feature it fails at
-once. Focused runs:
+five. With `CORTEX_REQUIRE_RESTART_JOURNEYS` set and no feature it fails at once.
+The `question-batch` journey restarts the service after the first answer and again
+after the replacement worker commits its result. Run all five or select one by name.
 
 ```bash
 umask 022

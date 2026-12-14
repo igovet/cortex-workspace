@@ -750,6 +750,11 @@ fn historical_command_completion_requires_fresh_review_and_verification() {
         db.execute("UPDATE runtime_tasks SET revision=2,plan_json=? WHERE task_id='t'",
             [json!({"verification":[["cargo","test"]]}).to_string()])?;
         db.execute("UPDATE runtime_nodes SET revision=2 WHERE task_id='t'",[])?;
+        // The previous plan already had approval of these exact bytes.
+        db.execute("INSERT INTO runtime_nodes VALUES ('t',1,'_review_2','worker-code-reviewer',
+            'Prior review','[]','[\"**\"]','review','completed','prior-review',?)",
+            [json!({"verdict":"APPROVE","project_digest":snapshot.project_digest,
+                "ignored_digest":snapshot.ignored_digest}).to_string()])?;
         event_tx(db,"t","PLAN_ACCEPTED",json!({"revision":2}))?;
         Ok(())
     }).unwrap();
@@ -761,8 +766,32 @@ fn historical_command_completion_requires_fresh_review_and_verification() {
             .insert(attempt.into(), ProcessObservation::ConfirmedExited);
     }
     store.write(|db| {
+        // A recorded uncertainty alone is insufficient to disallow the waiver.
+        db.execute_batch("SAVEPOINT without_historical_receipt")?;
+        db.execute("DELETE FROM runtime_requests WHERE actor='old'", [])?;
         add_review_tx(db, "t", &snapshot)?;
+        assert_eq!(db.query_row("SELECT json_extract(payload_json,'$.reason') FROM runtime_events
+            WHERE task_id='t' AND type='REVIEW_NOT_REQUIRED'", [], |r| r.get::<_,String>(0))?,
+            "no_changes_since_approved_review");
+        db.execute_batch("ROLLBACK TO without_historical_receipt; RELEASE without_historical_receipt")?;
+
+        db.execute_batch("SAVEPOINT same_as_baseline")?;
+        add_review_tx(db, "t", &evidence('a'))?;
+        assert_eq!(domain::task_tx(db, "t")?, (TaskState::Reviewing, 2));
+        db.execute_batch("ROLLBACK TO same_as_baseline; RELEASE same_as_baseline")?;
+
+        add_review_tx(db, "t", &snapshot)?;
+        assert_eq!(domain::task_tx(db, "t")?, (TaskState::Reviewing, 2));
+        assert_eq!(db.query_row("SELECT count(*) FROM runtime_events WHERE task_id='t'
+            AND type='REVIEW_NOT_REQUIRED'", [], |r| r.get::<_,i64>(0))?, 0);
         bind(db,"_review_1","ar","xr","cr")?;
+        let files = std::collections::BTreeMap::from([("src/lib.rs".into(), "c".repeat(64))]);
+        reconciliation::record_baseline_manifest_tx(db, "t", &"a".repeat(64), &files)?;
+        let mut packet = reconciliation::review_packet_tx(db, "t", "_review_1",
+            Some(&files), snapshot.ignored_digest.as_deref(), &files)?;
+        let binding = packet["review_binding"].take();
+        assert_eq!(binding["kind"], "checkout");
+        event_tx(db,"t","REVIEW_PACKET",json!({"assignment_ref":"ar","binding":binding,"packet":packet}))?;
         start_review_tx(db,"t","ar",&snapshot)?;
         publish(db,"ar","review")?;
         record_result_tx(db,"t","ar",&json!({"report_ref":"review","summary":"Approved","checks":[],"verdict":"APPROVE"}),&snapshot)?;
@@ -779,6 +808,7 @@ fn historical_command_completion_requires_fresh_review_and_verification() {
         "UPDATE runtime_events SET payload_json=json_set(payload_json,'$.revision',2) WHERE type='ASSIGNMENT_CREATED'",
         "INSERT INTO runtime_events(task_id,type,actor,payload_json,created_at) SELECT task_id,type,actor,payload_json,created_at FROM runtime_events WHERE type='ASSIGNMENT_CREATED'",
         "DELETE FROM runtime_events WHERE type='RUNTIME_UNCERTAINTY_RECORDED'",
+        "INSERT INTO runtime_events(task_id,type,actor,payload_json,created_at) VALUES ('t','VERIFICATION_ENVIRONMENT_WAIT','runtime','{}','now')",
         "UPDATE runtime_events SET payload_json=json_set(payload_json,'$.binding','task_files') WHERE type='REVIEW_STARTED'",
         "UPDATE runtime_events SET payload_json=json_set(payload_json,'$.result.verdict','INCOMPLETE') WHERE type='WORKER_COMPLETED'",
         "DELETE FROM runtime_requests WHERE actor='runtime-verifier'",
@@ -2935,12 +2965,28 @@ fn sessionless_worker_question_is_rejected_without_pausing_siblings() {
     for session in [None, Some("")] {
         let (_p, s, _) = setup();
         s.write(|db| {
-            db.execute("UPDATE delegation_provisioning SET engine_session_ref=? WHERE channel_id='c'", [session])?;
+            db.execute(
+                "UPDATE delegation_provisioning SET engine_session_ref=? WHERE channel_id='c'",
+                [session],
+            )?;
             Ok(())
-        }).unwrap();
-        let error = s.write(|db| request_tx_bound(db, "t", "c", "unbound", &[QuestionForm {
-            question: "Choose?".into(), description: None, options: vec!["A".into(), "B".into()],
-        }])).unwrap_err();
+        })
+        .unwrap();
+        let error = s
+            .write(|db| {
+                request_tx_bound(
+                    db,
+                    "t",
+                    "c",
+                    "unbound",
+                    &[QuestionForm {
+                        question: "Choose?".into(),
+                        description: None,
+                        options: vec!["A".into(), "B".into()],
+                    }],
+                )
+            })
+            .unwrap_err();
         assert_eq!(error.code(), "worker_question_session_required");
         s.write(|db| {
             assert_eq!(domain::task_tx(db, "t")?.0, TaskState::Executing);
@@ -4387,4 +4433,18 @@ fn textual_worker_choices_do_not_lift_owner_write_denials() {
             })
             .unwrap();
     }
+}
+
+#[test]
+fn stale_continuation_and_pause_do_not_consume_a_prompt() {
+    use driver_step::{prepare_continuation_tx, Continuation};
+    let (_p, store, owner) = setup();
+    store.write(|db| {
+        db.execute("UPDATE runtime_tasks SET state='PLANNING' WHERE task_id='t'", [])?;
+        assert!(matches!(prepare_continuation_tx(db,"t",&owner,(TaskState::Planning,0),None)?, Continuation::Recheck { .. }));
+        db.execute("UPDATE runtime_tasks SET state='PAUSED' WHERE task_id='t'", [])?;
+        assert!(matches!(prepare_continuation_tx(db,"t",&owner,(TaskState::Planning,1),None)?, Continuation::Stop));
+        assert_eq!(db.query_row("SELECT COUNT(*) FROM runtime_events WHERE task_id='t' AND type='NATIVE_COORDINATOR_CONTINUED'",[],|r|r.get::<_,i64>(0))?,0);
+        Ok(())
+    }).unwrap();
 }

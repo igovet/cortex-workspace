@@ -836,7 +836,7 @@ task access mode, and coordinator turns use it. An unavailable model refuses wit
 sprint's settings and start the same way. Creation-time attachments are retained with the task and delivered to its engine sessions. The desktop service advertises `taskWorktrees: true`. The composer and Edit task require explicit support to enable **Separate worktree**; the standalone incoming ACP host does not admit linked checkouts.
 
 The no-paid `cargo test --locked --offline -p workspace-service --features restart-census --test native_desktop`
-(the feature gives its four worker-question restart journeys their peer registry;
+(the feature gives its five worker-question restart journeys their peer registry;
 `test-fast` passes it and requires them, the optional container test run passes it, and
 a build without it runs the rest of the target and prints `NOT RUN` for those journeys,
 never a pass)

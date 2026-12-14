@@ -8,13 +8,82 @@ use std::sync::Arc;
 
 include!("planning_wait_tests.rs");
 
+fn completed_repair_review(db: &rusqlite::Transaction<'_>) -> cortex_core::CoreResult<()> {
+    use cortex_core::lifecycle::{automatic, event_tx};
+    let plan = json!({"tasks":[{"id":"next","role":"worker-devops-engineer",
+        "objective":"Work","dependencies":[],"scope":["src"]}],"verification":[["make","check"]]});
+    let review = json!({"verdict":"REQUEST_CHANGES","report_ref":"r_aaaaaaaaaa01",
+        "findings":[{"node":"next","files":["src/config.toml"],"cross_cutting":false,
+            "fix":"Correct the default port"}]});
+    db.execute(
+        "UPDATE runtime_tasks SET state='REVIEWING',review_cycle=1,plan_json=? WHERE task_id='t'",
+        [plan.to_string()],
+    )?;
+    db.execute(
+        "UPDATE runtime_nodes SET status='completed',assignment_ref='original',result_json='{}'
+        WHERE task_id='t' AND node_id='next'",
+        [],
+    )?;
+    db.execute(
+        "INSERT INTO runtime_nodes VALUES ('t',1,'_review_1','worker-code-reviewer','Review',
+        '[\"next\"]','[\"**\"]','review','completed','reviewer',?)",
+        [review.to_string()],
+    )?;
+    event_tx(
+        db,
+        "t",
+        "AUTOMATIC_POLICY_BOUND",
+        json!({"policy":automatic::POLICY}),
+    )?;
+    event_tx(db, "t", "PLAN_ACCEPTED", json!({"revision":1,"plan":plan}))?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_repair_checks_pending_owner_input_before_claim() {
+    use cortex_core::lifecycle::{domain, event_tx, steering};
+    let (runtime, owner, task, root) = fixture().await;
+    runtime.host.executor.write(|db| {
+        completed_repair_review(db)?;
+        event_tx(db, "t", "USER_STEERING",
+            json!({"request":"before-fix","delivery":"boundary","text":"Check the new default first."}))?;
+        Ok(())
+    }).unwrap().await.unwrap().unwrap();
+    let step = runtime.host.advance_step(task, owner, true).await.unwrap();
+    assert_eq!(step["steeringWait"], true, "{step}");
+    runtime
+        .host
+        .executor
+        .read(|db| {
+            assert_eq!(
+                domain::task_tx(db, "t")?,
+                (cortex_core::TaskState::Executing, 1)
+            );
+            assert_eq!(steering::pending(db, "t")?.len(), 1);
+            assert!(db.query_row(
+                "SELECT status='pending' AND assignment_ref IS NULL FROM runtime_nodes
+            WHERE task_id='t' AND node_id='_fix_1_next'",
+                [],
+                |r| r.get::<_, bool>(0)
+            )?);
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
+    runtime.shutdown().await;
+    drop(runtime);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn targeted_repair_resumes_execution_without_a_new_coordinator_route() {
     use cortex_core::{
         channels::{self, Principal},
         lifecycle::{
             automatic::{self, ConsultationAdmission, ConsultationDecision},
-            domain, event_tx,
+            domain,
         },
         TaskState,
     };
@@ -23,39 +92,49 @@ async fn targeted_repair_resumes_execution_without_a_new_coordinator_route() {
     // made by the coordinator must resume execution without resolving one.
     let (runtime, owner, task, root) = fixture().await;
     const GUIDANCE: &str = "Check the deployment default against the shipped configuration.";
-    runtime.host.executor.write(move |db| {
-        let plan = json!({"tasks":[{"id":"next","role":"worker-devops-engineer",
-            "objective":"Work","dependencies":[],"scope":["src"]}],"verification":[["make","check"]]});
-        let review = json!({"verdict":"REQUEST_CHANGES","report_ref":"r_aaaaaaaaaa01",
-            "findings":[{"node":"next","files":["src/config.toml"],"cross_cutting":false,
-                "fix":"Correct the default port"}]});
-        db.execute("UPDATE runtime_tasks SET state='REVIEWING',review_cycle=1,plan_json=? WHERE task_id='t'",
-            [plan.to_string()])?;
-        db.execute("UPDATE runtime_nodes SET status='completed',assignment_ref='original',result_json='{}'
-            WHERE task_id='t' AND node_id='next'", [])?;
-        db.execute("INSERT INTO runtime_nodes VALUES ('t',1,'_review_1','worker-code-reviewer','Review',
-            '[\"next\"]','[\"**\"]','review','completed','reviewer',?)", [review.to_string()])?;
-        event_tx(db, "t", "AUTOMATIC_POLICY_BOUND", json!({"policy":automatic::POLICY}))?;
-        event_tx(db, "t", "PLAN_ACCEPTED", json!({"revision":1,"plan":plan}))?;
-        domain::stop_tx(db, "t", "review_cycle_limit")?;
-        let stop = automatic::owed(db, "t")?.expect("review recovery decision");
-        let ConsultationAdmission::Run(admission) =
-            automatic::admit_consultation_tx(db, "t", stop.event)? else {
+    runtime
+        .host
+        .executor
+        .write(move |db| {
+            completed_repair_review(db)?;
+            domain::stop_tx(db, "t", "review_cycle_limit")?;
+            let stop = automatic::owed(db, "t")?.expect("review recovery decision");
+            let ConsultationAdmission::Run(admission) =
+                automatic::admit_consultation_tx(db, "t", stop.event)?
+            else {
                 panic!("expected an admitted consultation")
             };
-        let request = format!("stop:{}:{admission}", stop.event);
-        let c = channels::issue_tx(db, "t", &owner, Principal::TechnicalRecovery {
-            request:&request, action:"retry",
-        })?;
-        channels::bind_session_tx(db, &c, "fixture-repair-decision")?;
-        let identity = channels::authenticate(db, &c.channel_id, c.secret(), true)?;
-        channels::record_technical_recovery_tx(db, &identity, &c.channel_id, &json!({
-            "decision":"retry","strategy":automatic::TARGETED_REPAIR,"reason":GUIDANCE
-        }))?;
-        channels::revoke_tx(db, &c.channel_id)?;
-        db.execute("UPDATE delegation_provisioning SET status='terminated' WHERE channel_id=?", [&c.channel_id])?;
-        automatic::finish_consultation_tx(db, "t", stop.event, ConsultationDecision::Retry)
-    }).unwrap().await.unwrap().unwrap();
+            let request = format!("stop:{}:{admission}", stop.event);
+            let c = channels::issue_tx(
+                db,
+                "t",
+                &owner,
+                Principal::TechnicalRecovery {
+                    request: &request,
+                    action: "retry",
+                },
+            )?;
+            channels::bind_session_tx(db, &c, "fixture-repair-decision")?;
+            let identity = channels::authenticate(db, &c.channel_id, c.secret(), true)?;
+            channels::record_technical_recovery_tx(
+                db,
+                &identity,
+                &c.channel_id,
+                &json!({
+                    "decision":"retry","strategy":automatic::TARGETED_REPAIR,"reason":GUIDANCE
+                }),
+            )?;
+            channels::revoke_tx(db, &c.channel_id)?;
+            db.execute(
+                "UPDATE delegation_provisioning SET status='terminated' WHERE channel_id=?",
+                [&c.channel_id],
+            )?;
+            automatic::finish_consultation_tx(db, "t", stop.event, ConsultationDecision::Retry)
+        })
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
 
     // Observe the actual service resume before the driver can claim the new node.
     let driver = runtime.host.driver.lock().await;
@@ -196,7 +275,43 @@ async fn native_obstacle_card_resolution_dispatches_only_the_blocked_node() {
     let cards = list(std::slice::from_ref(&place)).await;
     let card = &cards["actions"][0];
     assert_eq!(card["service"], "registry.npmjs.org");
+    // A ready sibling can fill a free slot while the access card remains open.
+    // The dependent still needs the blocked node.
+    runtime.host.executor.write(|db| {
+        db.execute("INSERT INTO runtime_nodes VALUES
+            ('t',1,'independent','worker-explorer','Inspect','[]','[]','execution','pending',NULL,NULL)", [])?;
+        Ok(())
+    }).unwrap().await.unwrap().unwrap();
+    let independent = runtime
+        .host
+        .refill_execution(task.clone(), owner.clone(), 1)
+        .await
+        .unwrap();
+    assert_eq!(independent.len(), 1);
+    assert_eq!(independent[0]["node"], "independent");
     let id = card["actionId"].as_str().unwrap();
+    assert_eq!(
+        list(std::slice::from_ref(&place)).await["actions"][0]["actionId"],
+        id
+    );
+    runtime
+        .host
+        .executor
+        .write(|db| {
+            assert_eq!(
+                db.execute(
+                    "UPDATE runtime_nodes SET status='completed',result_json='{}'
+            WHERE task_id='t' AND node_id='independent' AND status='running'",
+                    []
+                )?,
+                1
+            );
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(
         act(&place, id, Act::Dismiss).await.unwrap()["outcome"],
         "resolved"
@@ -821,6 +936,7 @@ impl NativeRoutes for CapacityPeer {
         use cortex_engine::environment::{EngineKind, LaunchSpec};
         let script = r#"
 printf '%s\n' "$1" >> "$0/starts"
+if [ -f "$0/observe-processes" ]; then printf '%s\n' "$$" > "$0/pid-$1"; fi
 model=${2:-fixture-model}
 mode=${3:-workspace-write}
 if [ -f "$0/observe-owner-language" ] || { [ "$1" = orchestrator ] && [ -f "$0/owner-decision-fixture" ]; }; then mode=read-only; fi
@@ -4003,6 +4119,7 @@ async fn local_capacity_queue_keeps_the_live_scheduler_batch_running() {
 async fn refill_busy_keeps_live_workers_and_claims_one_replacement() {
     for cancel_during_retry in [false, true] {
         let (runtime, owner, task, root) = fixture_with_routes(Arc::new(CapacityPeer)).await;
+        std::fs::write(root.join("observe-processes"), "").unwrap();
         runtime.host.executor.write(|db| {
             db.execute("INSERT INTO runtime_nodes VALUES ('t',1,'other','worker-devops-engineer','Work','[]','[\"other\"]','execution','pending',NULL,NULL)", [])?;
             Ok(())
@@ -4065,6 +4182,40 @@ async fn refill_busy_keeps_live_workers_and_claims_one_replacement() {
             runtime.host.set_refill_busy_faults(0);
             entered(&root, "after-busy").await;
         }
+        let expected = if cancel_during_retry {
+            vec!["next", "other"]
+        } else {
+            vec!["after-busy", "next", "other"]
+        };
+        // Bind each live shell to the attempt and reservation it held at cancellation.
+        let active = runtime.host.executor.read(|db| {
+            let mut query = db.prepare(
+                "SELECT n.node_id,r.reservation_id,r.assignment_ref,r.attempt_id,p.channel_id
+                 FROM capacity_reservations r JOIN runtime_nodes n USING(task_id,assignment_ref)
+                 JOIN delegation_provisioning p ON p.task_id=r.task_id AND p.attempt_id=r.attempt_id
+                   AND p.idempotency_key=r.assignment_ref
+                 JOIN trusted_channels c ON c.channel_id=p.channel_id AND c.attempt_id=p.attempt_id
+                 WHERE r.task_id='t' AND r.kind='worker' AND r.state='reserved'
+                   AND p.status='ready' AND c.revoked_at IS NULL ORDER BY n.node_id",
+            )?;
+            let rows = query.query_map([], |r| Ok((
+                r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?, r.get::<_, String>(4)?,
+            )))?.collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        }).unwrap().await.unwrap().unwrap();
+        let nodes: Vec<_> = active.iter().map(|row| row.0.as_str()).collect();
+        assert_eq!(nodes, expected);
+        let processes: Vec<_> = nodes
+            .iter()
+            .map(|node| {
+                let pid = std::fs::read_to_string(root.join(format!("pid-{node}"))).unwrap();
+                let pid = pid.trim().parse::<u32>().unwrap();
+                let path = format!("/proc/{pid}");
+                assert!(std::fs::metadata(&path).unwrap().is_dir());
+                path
+            })
+            .collect();
         stop.send_replace(true);
         let end = tokio::time::timeout(std::time::Duration::from_secs(8), run)
             .await
@@ -4077,12 +4228,33 @@ async fn refill_busy_keeps_live_workers_and_claims_one_replacement() {
         ));
         let mut observed = starts(&root);
         observed.sort();
-        let expected = if cancel_during_retry {
-            vec!["next", "other"]
-        } else {
-            vec!["after-busy", "next", "other"]
-        };
         assert_eq!(observed, expected);
+        // The retiring driver must account for its own children before shutdown.
+        for path in processes {
+            assert_eq!(
+                std::fs::metadata(&path).unwrap_err().kind(),
+                std::io::ErrorKind::NotFound,
+                "{path} still present after cancellation"
+            );
+        }
+        for (node, reservation, assignment, attempt, channel) in active {
+            let settled: bool = runtime.host.executor.read(move |db| Ok(db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM capacity_reservations r
+                 JOIN delegation_provisioning p ON p.task_id=r.task_id AND p.attempt_id=r.attempt_id
+                   AND p.idempotency_key=r.assignment_ref
+                 JOIN trusted_channels c ON c.channel_id=p.channel_id AND c.attempt_id=p.attempt_id
+                 WHERE r.task_id='t' AND r.reservation_id=? AND r.assignment_ref=?
+                   AND r.attempt_id=? AND p.channel_id=? AND c.revoked_at IS NOT NULL
+                   AND p.status='terminated' AND r.state='released' AND r.release_observation='process_exited'
+                   AND (SELECT count(*)=1 AND min(json_extract(e.payload_json,'$.cause'))
+                     IN ('native_task_interrupted','native_service_stopped')
+                     FROM runtime_events e WHERE e.task_id=r.task_id
+                     AND e.type='ATTEMPT_ENDED' AND json_extract(e.payload_json,'$.attempt')=r.attempt_id
+                     AND json_extract(e.payload_json,'$.assignment_ref')=r.assignment_ref))",
+                (reservation, assignment, attempt, channel), |r| r.get(0),
+            )?)).unwrap().await.unwrap().unwrap();
+            assert!(settled, "missing confirmed exit for {node}");
+        }
         runtime.shutdown().await;
         drop(runtime);
         std::fs::remove_dir_all(root).unwrap();
@@ -4643,25 +4815,273 @@ async fn refill_claims_once_and_spends_budget_only_for_claim() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn full_refill_and_recovery_agree_on_independent_work() {
+    let full = run_independent_work_fixture(IndependentWorkEntry::Full).await;
+    for entry in [IndependentWorkEntry::Refill, IndependentWorkEntry::Reopened] {
+        let observed = run_independent_work_fixture(entry).await;
+        assert_eq!(observed.0, full.0, "{entry:?} changed the initial facts");
+        assert_eq!(observed.1, full.1, "{entry:?} issued different work");
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum IndependentWorkEntry {
+    Full,
+    Refill,
+    Reopened,
+}
+
+async fn run_independent_work_fixture(entry: IndependentWorkEntry) -> (Value, Vec<Value>) {
+    use cortex_core::{
+        lifecycle::{
+            transition::worker_retry::{RetrySnapshot, WorkerCommand},
+            waits,
+        },
+        scheduler::policy::{claim_obstacles_tx, NativePolicy},
+    };
+
+    let (runtime, owner, task, root) = fixture().await;
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let scratch = Scratch(root);
+    let mut runtime = runtime;
+    let wait = runtime.host.executor.write(|db| {
+        // A subtree and its child conflict. Two identical leaf paths can
+        // legitimately run together when one worker may only propose edits.
+        db.execute_batch(
+            "INSERT INTO runtime_nodes VALUES
+             ('t',1,'stopped','worker-backend-dev','Decide','[]','[]','execution','running','old',NULL),
+             ('t',1,'dependent','worker-devops-engineer','Use decision','[\"stopped\",\"next\"]','[]','execution','pending',NULL,NULL),
+             ('t',1,'overlap','worker-devops-engineer','Edit inside the reserved tree','[]','[\"src/child.rs\"]','execution','pending',NULL,NULL),
+             ('t',1,'retained','worker-explorer','Retain','[]','[]','execution','completed','earlier','{\"summary\":\"retained\"}');
+             INSERT INTO delegation_provisioning(idempotency_key,task_id,attempt_id,role_id,step,status,channel_id,engine_session_ref,owner_epoch,created_at,updated_at)
+             VALUES ('old','t','attempt-old','worker-backend-dev','ready','ready','c-old','s-old',1,'now','now');
+             INSERT INTO trusted_channels(channel_id,secret_hash,task_id,principal_thread_id,role,assignment_id,attempt_id,owner_epoch,issued_at)
+             VALUES ('c-old','fixture','t','thread','worker','old','attempt-old',1,'now');",
+        )?;
+        let request = waits::request_tx_bound(
+            db, "t", "c-old", "ask",
+            &[waits::QuestionForm {
+                question: "Choose an output format".into(),
+                description: None,
+                options: vec![json!("Detailed"), json!("Brief")],
+            }],
+        )?;
+        let mut wait = waits::current_tx(db, "t", "old")?.unwrap();
+        wait["continuation_required"] = json!(true);
+        wait["reason"] = json!("native_session_lost");
+        wait["status"] = json!("orphaned");
+        waits::change_tx(db, &mut wait)?;
+        db.execute("UPDATE trusted_channels SET revoked_at='boot' WHERE channel_id='c-old'", [])?;
+        db.execute("UPDATE delegation_provisioning SET status='terminated' WHERE idempotency_key='old'", [])?;
+        Ok(request["wait_id"].clone())
+    }).unwrap().await.unwrap().unwrap();
+
+    if matches!(entry, IndependentWorkEntry::Reopened) {
+        runtime.shutdown().await;
+        tokio::task::spawn_blocking(move || drop(runtime)).await.unwrap();
+        runtime = open_refill_runtime(scratch.0.clone(), Arc::new(UnqualifiedRoutes)).await;
+    }
+
+    // Exclude per-checkout identifiers and timestamps, retaining the state
+    // that can change admission or the recovery decision.
+    let expected_wait = wait.clone();
+    let initial = runtime.host.executor.publication(move |store| store.read_transaction(|db| {
+        let facts: String = db.query_row(
+            "SELECT json_object(
+                'task', (SELECT json_array(state,revision,blocker,plan_json) FROM runtime_tasks WHERE task_id='t'),
+                'owner', (SELECT json_array(owner_ref,epoch) FROM task_owners WHERE task_id='t'),
+                'nodes', (SELECT json_group_array(json_array(node_id,status,assignment_ref,dependencies_json,scope_json,result_json))
+                          FROM (SELECT * FROM runtime_nodes WHERE task_id='t' ORDER BY node_id)),
+                'attempts', (SELECT json_group_array(json_array(idempotency_key,attempt_id,status))
+                             FROM (SELECT * FROM delegation_provisioning WHERE task_id='t' ORDER BY idempotency_key)),
+                'questions', (SELECT json_group_array(json_array(assignment_ref,status))
+                              FROM (SELECT * FROM pending_questions WHERE task_id='t' ORDER BY id)),
+                'slots', (SELECT count(*) FROM capacity_reservations WHERE task_id='t' AND state!='released'),
+                'issuances', (SELECT count(*) FROM runtime_events WHERE task_id='t' AND type IN ('ASSIGNMENT_CREATED','ASSIGNMENT_RETRIED')))",
+            [], |row| row.get(0),
+        )?;
+        let saved = waits::projection_tx(db, "t")?.into_iter()
+            .find(|row| row["wait_id"] == expected_wait)
+            .expect("the original question is retained");
+        let mut recovery = RetrySnapshot::default();
+        let decision = waits::restart_question_decision(db, &saved)?;
+        assert!(recovery.observe("old", "attempt-old", decision));
+        assert_eq!(
+            recovery.reconcile_stopped_worker("old", "attempt-old"),
+            WorkerCommand::WaitForOwner
+        );
+        let mut facts: Value = serde_json::from_str(&facts)?;
+        facts["wait"] = json!([saved["status"], saved["continuation_required"], saved["reason"]]);
+        assert_eq!(facts["issuances"], 0);
+        let ready = claim_obstacles_tx(db, "t", NativePolicy::default().now_seconds)?;
+        assert_eq!(
+            ready.iter().map(|candidate| (candidate["node"].as_str(), candidate["reason"].as_str()))
+                .collect::<Vec<_>>(),
+            [(Some("next"), Some("claimable")), (Some("overlap"), Some("claimable"))]
+        );
+        Ok(facts)
+    })).unwrap().await.unwrap().unwrap();
+
+    // Each copy runs exactly one real admission entry point. The reopened
+    // runtime has its own persisted evidence and performs the next full pass.
+    let assignments = match entry {
+        IndependentWorkEntry::Refill => runtime.host.refill_execution(task, owner, 1).await.unwrap(),
+        IndependentWorkEntry::Full | IndependentWorkEntry::Reopened => {
+            let step = runtime.host.advance_step(task, owner, true).await.unwrap();
+            step["assignments"].as_array().expect("full pass returned assignments").clone()
+        }
+    };
+    assert_eq!(assignments.len(), 1);
+    assert_eq!(assignments[0]["node"], "next");
+    let assignment = assignments[0]["assignment_ref"].as_str().unwrap().to_owned();
+    runtime.host.executor.publication(move |store| store.read_transaction(|db| {
+        let row = |node| db.query_row(
+            "SELECT status,assignment_ref FROM runtime_nodes WHERE task_id='t' AND node_id=?",
+            [node], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+        );
+        assert_eq!(row("next")?, ("running".into(), Some(assignment.clone())));
+        assert_eq!(row("stopped")?, ("running".into(), Some("old".into())));
+        assert_eq!(row("dependent")?, ("pending".into(), None));
+        assert_eq!(row("overlap")?, ("pending".into(), None));
+        let blocked = claim_obstacles_tx(db, "t", NativePolicy::default().now_seconds)?;
+        assert_eq!(blocked.len(), 1, "{blocked:?}");
+        assert_eq!(blocked[0]["node"], "overlap");
+        assert_eq!(blocked[0]["reason"], "held");
+        assert_eq!(blocked[0]["holder_assignment"], assignment);
+        let retained: String = db.query_row(
+            "SELECT result_json FROM runtime_nodes WHERE task_id='t' AND node_id='retained' AND status='completed' AND assignment_ref='earlier'",
+            [], |row| row.get(0),
+        )?;
+        assert_eq!(serde_json::from_str::<Value>(&retained)?, json!({"summary":"retained"}));
+        let decisions: i64 = db.query_row(
+            "SELECT count(*) FROM runtime_events WHERE task_id='t' AND type IN ('ASSIGNMENT_CREATED','ASSIGNMENT_RETRIED')",
+            [], |row| row.get(0),
+        )?;
+        assert_eq!(decisions, 1);
+        let saved = waits::projection_tx(db, "t")?.into_iter()
+            .find(|row| row["wait_id"] == wait)
+            .expect("refill preserved the question");
+        assert_eq!(saved["status"], "orphaned");
+        let open: i64 = db.query_row(
+            "SELECT count(*) FROM pending_questions WHERE task_id='t' AND assignment_ref='old' AND status='open'",
+            [], |row| row.get(0),
+        )?;
+        assert_eq!(open, 1);
+        Ok(())
+    })).unwrap().await.unwrap().unwrap();
+    runtime.shutdown().await;
+    drop(runtime);
+    (initial, assignments)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn refill_does_not_claim_while_steering_is_pending() {
+    use cortex_core::lifecycle::{domain, event_tx, plan, steering};
+
     let (runtime, owner, task, root) = fixture().await;
     runtime
         .host
         .executor
         .write(|db| {
-            cortex_core::lifecycle::event_tx(
+            event_tx(
                 db,
                 "t",
                 "USER_STEERING",
-                json!({"request":"r","delivery":"boundary"}),
+                json!({"request":"r","delivery":"boundary","text":"Update the default configuration."}),
             )
         })
         .unwrap()
         .await
         .unwrap()
         .unwrap();
-    let out = runtime.host.refill_execution(task, owner, 1).await.unwrap();
-    assert!(out.is_empty());
+    let refill = runtime
+        .host
+        .refill_execution(task.clone(), owner.clone(), 1)
+        .await
+        .unwrap();
+    assert!(refill.is_empty());
+    let step = runtime
+        .host
+        .advance_step(task.clone(), owner.clone(), true)
+        .await
+        .unwrap();
+    assert_eq!(step["assignments"], json!([]), "{step}");
+    runtime.host.executor.write(|db| {
+        let next: (String, Option<String>) = db.query_row(
+            "SELECT status,assignment_ref FROM runtime_nodes
+             WHERE task_id='t' AND revision=1 AND node_id='next'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(next, ("pending".into(), None));
+        let issued: i64 = db.query_row(
+            "SELECT count(*) FROM runtime_events WHERE task_id='t' AND type='ASSIGNMENT_CREATED'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(issued, 0);
+        assert_eq!(steering::pending(db, "t")?.len(), 1);
+
+        assert!(domain::return_to_coordinator_tx(db, "t", "fixture_steering_boundary")?);
+        domain::settle_recovery_tx(db, "t", cortex_core::TaskState::Planning)?;
+        assert!(steering::apply_pending_tx(db, "t")?);
+        assert!(steering::pending(db, "t")?.is_empty());
+        plan::accept_tx(db, "t", "coordinator", "steered-plan", &json!({
+            "outcomes":[{"id":"goal","statement":"The default configuration is updated"}],
+            "tasks":[{"id":"next","role":"general",
+                "objective":"Update the default configuration","dependencies":[],"scope":["src"],
+                "model":"auto","delivers":["goal"],"competencies":[],
+                "base_sufficiency_reason":"The role already covers this configuration edit."}],
+            "verification":[["make","check"]]
+        }))?;
+        Ok(())
+    }).unwrap().await.unwrap().unwrap();
+
+    let step = runtime
+        .host
+        .advance_step(task.clone(), owner.clone(), true)
+        .await
+        .unwrap();
+    let assignments = step["assignments"].as_array().expect("assignment array");
+    assert_eq!(assignments.len(), 1, "{step}");
+    assert_eq!(assignments[0]["node"], "next");
+    assert!(runtime
+        .host
+        .refill_execution(task, owner, 1)
+        .await
+        .unwrap()
+        .is_empty());
+    runtime
+        .host
+        .executor
+        .read(|db| {
+            let applied: i64 = db.query_row(
+                "SELECT id FROM runtime_events WHERE task_id='t' AND type='STEERING_APPLIED'
+             AND json_extract(payload_json,'$.request')='r'",
+                [],
+                |r| r.get(0),
+            )?;
+            let assignments = db
+                .prepare(
+                    "SELECT id,json_extract(payload_json,'$.revision') FROM runtime_events
+             WHERE task_id='t' AND type='ASSIGNMENT_CREATED'",
+                )?
+                .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            assert_eq!(assignments.len(), 1);
+            assert!(assignments[0].0 > applied);
+            assert_eq!(assignments[0].1, 2);
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
     runtime.shutdown().await;
     drop(runtime);
     std::fs::remove_dir_all(root).unwrap();
@@ -5169,6 +5589,83 @@ async fn reviewed_outcomes_offer_a_parallel_coordinator_turn_and_resume_planning
         .unwrap()
         .unwrap();
     runtime.shutdown().await;
+    drop(runtime);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_pump_hands_input_once_before_a_competing_writer_releases() {
+    let (runtime, owner, task, root) = fixture_with_routes(Arc::new(CapacityPeer)).await;
+    runtime.host.executor.publication(|store| {
+        cortex_core::lifecycle::TaskMachine::new(store).create("holder", "Write", "owner")?;
+        store.write(|db| {
+            db.execute_batch(r#"UPDATE runtime_tasks SET plan_json='{"tasks":[{"id":"next","role":"worker-devops-engineer","dependencies":[],"scope":["src"]}],"verification":[]}' WHERE task_id='t';
+                UPDATE runtime_tasks SET state='EXECUTING',revision=1 WHERE task_id='holder';
+                INSERT INTO runtime_nodes VALUES ('holder',1,'write','worker-backend-dev','Edit','[]','["src"]','execution','running','ha',NULL);
+                INSERT INTO delegation_provisioning VALUES ('ha','holder',NULL,'hx','worker-backend-dev','ready','ambiguous',NULL,'hc',NULL,NULL,NULL,NULL,NULL,1,'0','0');"#)?;
+            Ok(())
+        })
+    }).unwrap().await.unwrap().unwrap();
+    std::fs::write(root.join("observe-owner-language"), "").unwrap();
+    runtime.resume_task(task, owner).await.unwrap();
+    let observe = |kind: &'static str| {
+        let runtime = runtime.clone();
+        async move {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    if runtime
+                        .host
+                        .executor
+                        .read(move |db| {
+                            Ok(db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id='t' AND type=?)",
+                        [kind], |row| row.get::<_,bool>(0))?)
+                        })
+                        .unwrap()
+                        .await
+                        .unwrap()
+                        .unwrap()
+                    {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("missing {kind}"));
+        }
+    };
+    observe("NATIVE_WRITE_CONFLICT_WAITING").await;
+    let start = std::time::Instant::now();
+    runtime
+        .host
+        .executor
+        .write(|db| {
+            cortex_core::lifecycle::event_tx(
+                db,
+                "t",
+                "USER_STEERING",
+                json!({"request":"held","delivery":"boundary","text":"Check the blocked step"}),
+            )
+        })
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
+    runtime.wake.notify_waiters();
+    observe("STEERING_HANDED").await;
+    eprintln!("write wait to owner handoff: {:?}", start.elapsed());
+    runtime.shutdown().await;
+    runtime.host.executor.write(|db| {
+        assert_eq!(cortex_core::scheduler::policy::write_conflict_tx(db,"t")?.unwrap()["holder_task"],"holder");
+        let counts: (i64,i64,i64) = db.query_row(
+            "SELECT count(*) FILTER(WHERE type='STEERING_HANDED' AND json_extract(payload_json,'$.request')='held'),
+                    count(*) FILTER(WHERE type='ASSIGNMENT_CREATED'),
+                    count(*) FILTER(WHERE type='NATIVE_ACTIVE_STEER_CHANNEL')
+             FROM runtime_events WHERE task_id='t'", [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+        assert_eq!(counts, (1,0,1));
+        Ok(())
+    }).unwrap().await.unwrap().unwrap();
     drop(runtime);
     std::fs::remove_dir_all(root).unwrap();
 }

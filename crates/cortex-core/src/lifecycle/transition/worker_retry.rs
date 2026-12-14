@@ -4,6 +4,24 @@ use super::question::RestartDecision;
 use serde_json::Value;
 use std::collections::BTreeMap;
 
+/// The caller has ruled out both a stored and a published worker result.
+/// Only the dispatch binding expires. A provisioned worker must have a
+/// confirmed exit, while an unprovisioned assignment had no process to lose.
+pub(crate) fn retry_basis(assignment: &str, attempt: Option<&str>) -> Value {
+    let condition = match attempt {
+        Some(_) => "process_exited_without_result",
+        None => "assignment_not_provisioned",
+    };
+    serde_json::json!({
+        "changed_condition": condition,
+        "invalidated_result": {
+            "kind": "assignment_binding",
+            "assignment_ref": assignment,
+            "attempt_id": attempt,
+        },
+    })
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum WorkerCommand {
     WaitForOwner,
@@ -333,6 +351,23 @@ pub fn reconcile_action(class: &str, operation: &str, receipt: &Value) -> Action
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn retry_invalidates_only_the_checked_binding() {
+        assert_eq!(
+            retry_basis("a", Some("x")),
+            json!({
+                "changed_condition": "process_exited_without_result",
+                "invalidated_result": {
+                    "kind": "assignment_binding", "assignment_ref": "a", "attempt_id": "x"
+                }
+            })
+        );
+        let unstarted = retry_basis("b", None);
+        assert_eq!(unstarted["changed_condition"], "assignment_not_provisioned");
+        assert_eq!(unstarted["invalidated_result"]["assignment_ref"], "b");
+        assert!(unstarted["invalidated_result"]["attempt_id"].is_null());
+    }
 
     #[test]
     fn exact_attempt_and_open_question_take_precedence_in_any_order() {

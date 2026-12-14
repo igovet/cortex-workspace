@@ -829,6 +829,7 @@ pub fn route_tx(
         )?;
         return Ok(false);
     }
+    let (plan, graph) = super::review::RepairGraph::load(db, task, revision)?;
     // Each owning branch with the failures (command, its files there, excerpt) it repairs.
     let mut grouped: BTreeMap<String, Vec<(Value, Vec<String>, String)>> = BTreeMap::new();
     let mut routes = Vec::new();
@@ -844,8 +845,7 @@ pub fn route_tx(
                 json!({"argv":check["argv"]}),
             );
         }
-        let Some(owners) = super::review::verification_failure_owners(db, task, revision, &files)?
-        else {
+        let Some(owners) = graph.verification_owners(&files) else {
             return unrouted_tx(
                 db,
                 task,
@@ -860,10 +860,11 @@ pub fn route_tx(
             json!({"argv":check["argv"],"files":files,"nodes":owners.keys().collect::<Vec<_>>()}),
         );
         for (node, owned) in owners {
-            grouped
-                .entry(node)
-                .or_default()
-                .push((check["argv"].clone(), owned, text.clone()));
+            grouped.entry(node.to_owned()).or_default().push((
+                check["argv"].clone(),
+                owned,
+                text.clone(),
+            ));
         }
     }
     let cycle: i64 = db.query_row(
@@ -871,15 +872,6 @@ pub fn route_tx(
         [task],
         |r| r.get(0),
     )?;
-    let plan: Value = {
-        let raw: Option<String> = db.query_row(
-            "SELECT plan_json FROM runtime_tasks WHERE task_id=?",
-            [task],
-            |r| r.get(0),
-        )?;
-        serde_json::from_str(raw.as_deref().unwrap_or("{}"))?
-    };
-    let mut nodes = Vec::new();
     for node in grouped.keys() {
         let fix = format!("_fix_{cycle}_{node}");
         let exists: bool = db.query_row(
@@ -897,15 +889,6 @@ pub fn route_tx(
                 json!({"node":fix}),
             );
         }
-        let (role, scope, assignment): (String, String, Option<String>) = db.query_row(
-            "SELECT role,scope_json,assignment_ref FROM runtime_nodes
-             WHERE task_id=? AND revision=? AND node_id=? AND stage='execution'",
-            (task, revision, node),
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )?;
-        let scope =
-            crate::scheduler::policy::effective_scope_tx(db, task, assignment.as_deref(), &scope)?;
-        nodes.push((node.clone(), fix, role, scope));
     }
     let attempt = product
         .iter()
@@ -914,8 +897,11 @@ pub fn route_tx(
         .unwrap_or(0)
         + 1;
     let mut fixes = Vec::new();
-    for (node, fix, role, scope) in nodes {
-        let items = &grouped[&node];
+    for (node, items) in &grouped {
+        let fix = format!("_fix_{cycle}_{node}");
+        let (role, scope) = graph.branch(node)?;
+        let mut dependencies = vec![node.clone()];
+        dependencies.extend(graph.dependencies(node, cycle, &grouped));
         let mut objective = String::from(
             "The runtime's final verification of this revision failed after the review approved it. Repair the failure within your assigned scope:\n",
         );
@@ -947,13 +933,13 @@ pub fn route_tx(
         db.execute(
             "INSERT INTO runtime_nodes(task_id,revision,node_id,role,objective,dependencies_json,scope_json,stage,status)
              VALUES (?,?,?,'worker-general',?,?,?,'execution','pending')",
-            (task, revision, &fix, objective, json!([node]).to_string(), json!(scope).to_string()),
+            (task, revision, &fix, objective, json!(dependencies).to_string(), json!(scope).to_string()),
         )?;
         let routing = super::review::repair_routing(
             &plan,
-            &node,
-            &role,
-            &scope,
+            node,
+            role,
+            scope,
             &files,
             "runtime_verification_repair",
         );

@@ -443,6 +443,49 @@ describe("real port", () => {
     ]}});
   });
 
+  it.each([false, true])("answers only the remaining members of a partially answered batch (%s)", async multiple => {
+    const first = wireDecision({
+      decisionId: "d1", questionId: "q1", batchId: "batch",
+      status: "answered", answerText: "Keep the first answer", allowedOperations: [],
+    });
+    const second = wireDecision({ decisionId: "d2", questionId: "q2", batchId: "batch" });
+    const third = wireDecision({ decisionId: "d3", questionId: "q3", batchId: "batch" });
+    const s = service([wireTask({ executionId: "e" })], multiple ? [first, second, third] : [first, second]);
+    const p = await loaded(s);
+    const answerSecond = { decisionId: "d2", answer: "A" };
+    const answerThird = { decisionId: "d3", answer: "A" };
+    const command = { type: "answer_decision" as const, taskId: "task-1", ...answerSecond };
+    const answers = multiple ? [answerSecond, answerThird] : [answerSecond];
+    const stale = [...answers, { decisionId: "d1", answer: "Replace the first answer" }];
+    expect(await p.command(envelope({ ...command, answers: stale }, "stale-batch"))).toMatchObject({ ok: false });
+    expect(s.calls.filter(c => c.operation === "decisions.answer")).toEqual([]);
+
+    expect(await p.command(envelope(multiple ? { ...command, answers } : command, "remaining-batch")))
+      .toMatchObject({ ok: true, outcome: "recorded" });
+    const sent = s.calls.filter(c => c.operation === "decisions.answer");
+    expect(sent).toHaveLength(1);
+    expect(sent[0].message).toMatchObject({
+      target: "batch",
+      payload: {
+        batchId: "batch",
+        answers: multiple
+          ? [{ decisionId: "d2", questionId: "q2", text: "A" }, { decisionId: "d3", questionId: "q3", text: "A" }]
+          : [{ decisionId: "d2", questionId: "q2", text: "A" }],
+      },
+    });
+  });
+
+  it("does not bypass a superseded member of an open batch", async () => {
+    const s = service([wireTask({ executionId: "e" })], [
+      wireDecision({ decisionId: "d1", questionId: "q1", batchId: "batch", status: "superseded", allowedOperations: [] }),
+      wireDecision({ decisionId: "d2", questionId: "q2", batchId: "batch" }),
+    ]);
+    const p = await loaded(s);
+    expect(await p.command(envelope({ type: "answer_decision", taskId: "task-1", decisionId: "d2", answer: "A" })))
+      .toMatchObject({ ok: false });
+    expect(s.calls.filter(c => c.operation === "decisions.answer")).toEqual([]);
+  });
+
   it("passes connection changes through", () => {
     const s = service();
     const p = port(s);

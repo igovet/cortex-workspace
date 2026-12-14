@@ -98,7 +98,8 @@ impl Fixture {
     }
     async fn start(&mut self) {
         let mut command = Command::new(
-            std::env::var_os("CARGO_BIN_EXE_workspace-service").expect("Cargo test binary: workspace-service"),
+            std::env::var_os("CARGO_BIN_EXE_workspace-service")
+                .expect("Cargo test binary: workspace-service"),
         );
         command.arg(self.root.join("projects"));
         command
@@ -184,18 +185,7 @@ impl Fixture {
         {
             self.rpc("projects.activate", json!({"projectId":id})).await;
         }
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                let status = self.rpc("projects.status", json!({"projectId":id})).await;
-                assert_ne!(status["state"], "failed", "{status}");
-                if status["ready"] == true {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
+        self.wait_ready(&id).await;
         let file = self
             .machine("repo.file", Some(&id), json!({"file":"readme.txt"}))
             .await;
@@ -536,6 +526,11 @@ impl Fixture {
         {
             self.rpc("projects.activate", json!({"projectId":id})).await;
         }
+        self.wait_ready(&id).await;
+        id
+    }
+
+    async fn wait_ready(&self, id: &str) {
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let status = self.rpc("projects.status", json!({"projectId":id})).await;
@@ -548,7 +543,6 @@ impl Fixture {
         })
         .await
         .unwrap();
-        id
     }
     /// Every page of one task's conversation through `native.query`, as the desktop reads it.
     async fn whole_history(&self, project: &str, task: &str) -> Vec<Value> {
@@ -576,6 +570,207 @@ impl Fixture {
         }
         panic!("conversation did not end within 50 pages");
     }
+}
+
+/// A relocated project with an existing location marker and existing lock files
+/// can reopen its history even when the checkout no longer accepts writes.
+#[tokio::test]
+async fn relocated_read_only_checkout_reactivates_with_history_and_decisions() {
+    use cortex_core::{lifecycle::TaskMachine, OpenMode, Store};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    // Keep descriptors to the exact fixture inodes for restoration on unwind.
+    struct Restore(fs::File, fs::Permissions);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            self.0.set_permissions(self.1.clone()).unwrap();
+        }
+    }
+    fn restrict(path: &Path, mode: u32) -> Restore {
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+            .unwrap();
+        let metadata = file.metadata().unwrap();
+        assert!(metadata.is_dir() || (metadata.is_file() && metadata.nlink() == 1));
+        let restore = Restore(file, metadata.permissions());
+        restore
+            .0
+            .set_permissions(fs::Permissions::from_mode(mode))
+            .unwrap();
+        let denied = if metadata.is_dir() {
+            fs::File::create_new(path.join("write-probe"))
+        } else {
+            fs::OpenOptions::new().write(true).open(path)
+        };
+        assert_eq!(
+            denied.unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        restore
+    }
+
+    let mut f = Fixture::new();
+    f.start().await;
+    let id = f.register("one").await;
+    let project = f.root.join("projects/one");
+    let key = f.store_key(&project);
+    let anchor = key.anchor_directory();
+    let local = Store::open(
+        ProjectKey::new(&project, key.channel()).unwrap(),
+        OpenMode::Initialize,
+    )
+    .unwrap();
+    let actor = format!("uid:{}", fs::metadata(&project).unwrap().uid());
+    let owner = TaskMachine::new(&local)
+        .create("saved-run", "Choose output", "fixture")
+        .unwrap();
+    local
+        .write(|db| {
+            db.execute(
+                "INSERT INTO workspace_projects VALUES (?,?,?,?,1)",
+                (&id, project.to_str().unwrap(), &actor, cortex_core::now()),
+            )?;
+            db.execute(
+                "INSERT INTO workspace_tasks(task_id,project_id,description,created_at)
+            VALUES ('saved-task',?,'Choose output',?)",
+                (&id, cortex_core::now()),
+            )?;
+            cortex_core::lifecycle::event_tx(
+                db,
+                "saved-run",
+                "NATIVE_TASK_ADOPTED",
+                json!({"execution_host":"rust"}),
+            )?;
+            db.execute(
+                "UPDATE runtime_tasks SET state='WAITING_USER' WHERE task_id='saved-run'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let execution = cortex_core::workspace::bind_native_execution(
+        &local,
+        &id,
+        &actor,
+        "saved-task",
+        "saved-run",
+        &owner,
+    )
+    .unwrap();
+    local
+        .write(|db| {
+            db.execute(
+                "INSERT INTO host_transcript(session_id,seq,kind,text,created_at)
+            SELECT acp_session_id,1,'agent_message','Saved before relocation',?
+            FROM workspace_executions WHERE execution_id=?",
+                (cortex_core::now(), &execution),
+            )?;
+            db.execute(
+                r#"INSERT INTO pending_questions(id,task_id,dedup_key,text,options_json,created_at)
+            VALUES ('saved-question','saved-run','format','Which format?','["Text","HTML"]',?)"#,
+                [cortex_core::now()],
+            )?;
+            cortex_core::lifecycle::event_tx(
+                db,
+                "saved-run",
+                "USER_QUESTION_REQUESTED",
+                json!({"question_id":"saved-question","resume_state":"PLANNING"}),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    drop(local);
+    f.rpc("projects.activate", json!({"projectId":id})).await;
+    f.wait_ready(&id).await;
+    f.stop().await;
+    let home = key.home_directory().unwrap();
+    assert_eq!(key.clone().resolve_existing().unwrap().directory(), home);
+    let marker = anchor.join("cortex.sqlite3");
+    let before = fs::read(&marker).unwrap();
+
+    let _permissions = [
+        restrict(&project, 0o500),
+        restrict(&anchor, 0o500),
+        restrict(&anchor.join(".access.lock"), 0o400),
+        restrict(&anchor.join(".core-owner.lock"), 0o400),
+        restrict(&anchor.join(".scheduler-owner.lock"), 0o400),
+    ];
+    f.start().await;
+    // The existing registration must reactivate without another register or task start.
+    f.wait_ready(&id).await;
+    let board = f
+        .rpc(
+            "native.board",
+            json!({
+                "protocol":{"major":2,"mapping":2},"requestId":"board","projectId":id,
+                "operation":"tasks.board","payload":{"id":id}
+            }),
+        )
+        .await;
+    let tasks = board["data"]["value"]["items"].as_array().unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0]["taskId"], "saved-task");
+    assert_eq!(tasks[0]["executionId"], execution);
+    let history = f.whole_history(&id, "saved-task").await;
+    assert_eq!(
+        history
+            .iter()
+            .filter(|row| row["text"] == "Saved before relocation"
+                && row["availability"] == "available")
+            .count(),
+        1
+    );
+    let decisions = f
+        .rpc(
+            "workspace",
+            json!({
+                "protocol":{"major":1,"minor":8},"projectId":id,"requestId":"decisions",
+                "operation":"decisions.list","target":execution,"cursor":null,"limit":100
+            }),
+        )
+        .await;
+    let items = decisions["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["questionId"], "saved-question");
+    assert_eq!(items[0]["prompt"], "Which format?");
+    assert_eq!(items[0]["status"], "pending");
+    assert!(decisions["nextCursor"].is_null());
+    // Saving a draft only writes to the channel store. Verify it survives
+    // another restart with the same restricted checkout.
+    let created = f
+        .rpc(
+            "workspace",
+            json!({
+                "protocol":{"major":1,"minor":8},"projectId":id,"actorId":"owner",
+                "requestId":"home-draft","operation":"tasks.create","target":id,
+                "expectedVersion":"0","ownerEpoch":null,
+                "payload":{"description":"Saved in the home store","checkout":{"kind":"main"}}
+            }),
+        )
+        .await;
+    let draft = created["target"].as_str().unwrap();
+    f.stop().await;
+    f.start().await;
+    f.wait_ready(&id).await;
+    let reopened = f
+        .rpc(
+            "native.board",
+            json!({
+                "protocol":{"major":2,"mapping":2},"requestId":"reopened","projectId":id,
+                "operation":"tasks.board","payload":{"id":id}
+            }),
+        )
+        .await;
+    assert!(reopened["data"]["value"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|task| task["taskId"] == draft));
+    f.stop().await;
+    assert_eq!(fs::read(marker).unwrap(), before);
+    assert_eq!(key.resolve_existing().unwrap().directory(), home);
 }
 
 /// Acquiring the first edit lease in a current store must coexist with live reads.

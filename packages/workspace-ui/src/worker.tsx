@@ -87,7 +87,7 @@ function Grid(props: { w: Worker; now: number }) {
 }
 
 /** A note of who said what and whether it arrived. Delivered never claims the worker read it. */
-function MessageBubble(props: { m: Accessor<Message>; item: Activity; workerActive: boolean; attempt: number | null }) {
+function MessageBubble(props: { m: Accessor<Message>; workerActive: boolean; attempt: number | null }) {
   const ws = useWs();
   const m = () => props.m();
   const off = () => m().delivery === "withdrawn";
@@ -99,6 +99,7 @@ function MessageBubble(props: { m: Accessor<Message>; item: Activity; workerActi
     <div class="ms">
       <Switch>
         <Match when={m().delivery === "sending"}><I n="loader" s={12} class="spin ws-wait" /><span>Sending…</span></Match>
+        <Match when={m().delivery === "queued"}><I n="clock" s={12} /><span>{stamp()}. Queued for this worker. Delivery not confirmed.</span></Match>
         <Match when={m().delivery === "recorded"}><I n="clock" s={12} /><span>{stamp()}. Pending delivery at the next step</span>
           <span class="act"><button class="lnk" {...ws.needs("withdraw_message")} onClick={() => ws.run({ type: "withdraw_message", messageId: m().id })}>Withdraw</button></span></Match>
         <Match when={m().delivery === "delivered"}><I n="check" s={12} /><span>{stamp()}.{m().deliveredAt === null ? " Delivered." : ` Delivered ${clock(m().deliveredAt)}.`} Delivered does not mean read.</span></Match>
@@ -189,7 +190,7 @@ function Row(props: { item: Activity; w: Worker; message: (id: string) => Messag
       return <div class="worker-note"><div class="ev-note"><div class="tx ai"><ResultText breaks={prefix()?.[1] === "worker message"} text={text()} /></div></div><MessageTools text={text()} /></div>;
     })()}</Match>
     <Match when={a().kind === "divider"}><div class="divide">{a().text}</div></Match>
-    <Match when={message()}>{m => <MessageBubble m={m} item={a()} workerActive={props.w.status === "working"} attempt={props.w.attempt?.n ?? null} />}</Match>
+    <Match when={message()}>{m => <MessageBubble m={m} workerActive={props.w.status === "working"} attempt={props.w.attempt?.n ?? null} />}</Match>
   </Switch>;
 }
 
@@ -382,7 +383,7 @@ function Stream(props: { model: Accessor<SessionModel>; w: Worker; readOnly?: bo
   const [from, setFrom] = createSignal<string | null>(kept?.from ?? null);
   const [historyError, setHistoryError] = createSignal(""), [loadingOlder, setLoadingOlder] = createSignal(false);
   let generation = 0, observedIdentity = "", arrivals = 0;
-  const seenItems = new Set<number>(), runIds = new Map<number, string>(), loadedCursors = new Set<string>();
+  const seenItems = new Set<number>(), seenGuidance = new Set<string>(), runIds = new Map<number, string>(), loadedCursors = new Set<string>();
   const opened = createOpenState();
   createEffect(on(identity, () => { generation++; loadedCursors.clear(); setOlder([]); setOlderMessages([]); setCursor(undefined); setFrom(null); setHistoryError(""); setLoadingOlder(false); opened.clear(); }, { defer: true }));
   onCleanup(() => {
@@ -401,14 +402,34 @@ function Stream(props: { model: Accessor<SessionModel>; w: Worker; readOnly?: bo
     return props.w.id.startsWith("coordinator:") ? joinStreamedText(rows, showPlumbing)
       : rows.filter(a => a.kind === "message" || a.kind === "divider" || (!isEmptyCommandActivity(a) && !isHiddenActivity(a, showPlumbing)));
   });
+  const queuedGuidance = createMemo(() => {
+    // Native guidance can be recorded in messages before any worker activity
+    // references it. A message addressed to an older assignment stays with it.
+    const linked = new Set(all().map(item => item.messageId));
+    const messages = new Map<string, Message>();
+    for (const list of [olderMessages(), props.w.messages ?? [], props.model().messages]) {
+      for (const message of list) {
+        if (message.taskId === props.w.taskId && message.workerId !== null
+            && (message.workerId === props.w.id || message.workerId === props.w.runtimeAttemptId)) {
+          messages.set(message.id, message);
+        }
+      }
+    }
+    return [...messages.values()].filter(message =>
+      message.mode === "send_now" && message.delivery === "queued" && !linked.has(message.id));
+  });
   const observed = createMemo(() => {
     const current = identity();
-    if (observedIdentity !== current) { observedIdentity = current; seenItems.clear(); }
+    if (observedIdentity !== current) { observedIdentity = current; seenItems.clear(); seenGuidance.clear(); }
     // A snapshot can briefly remove rows while Solid reconciles its store.
     // Retain observed identities: neither that reconciliation nor the rolling
     // 200-event tail makes an already seen event a new arrival.
     for (const item of props.w.activity.filter(a => !isEmptyCommandActivity(a) && !isHiddenActivity(a, ws.panels.showAllTools()))) {
+      if (item.messageId && seenGuidance.has(item.messageId)) continue;
       if (!seenItems.has(item.sequence)) { seenItems.add(item.sequence); arrivals++; }
+    }
+    for (const message of queuedGuidance()) {
+      if (!seenGuidance.has(message.id)) { seenGuidance.add(message.id); arrivals++; }
     }
     return arrivals;
   });
@@ -516,7 +537,7 @@ function Stream(props: { model: Accessor<SessionModel>; w: Worker; readOnly?: bo
     return held;
   };
   createComputed(() => { for (const entry of shown()) slots.get(entry.key)?.set(() => entry); });
-  const message = (id: string) => props.model().messages.find(m => m.id === id) ?? olderMessages().find(m => m.id === id);
+  const message = (id: string) => props.model().messages.find(m => m.id === id) ?? props.w.messages?.find(m => m.id === id) ?? olderMessages().find(m => m.id === id);
   const running = () => props.w.status === "working";
   const typing = () => <Show when={running()}><WorkingIndicator activity={all()} showAllTools={ws.panels.showAllTools()} /></Show>;
   const rows = () => <>
@@ -534,8 +555,11 @@ function Stream(props: { model: Accessor<SessionModel>; w: Worker; readOnly?: bo
       return <Show when={entry()}>{e => "run" in e() ? <Run run={(e() as { run: FeedRun<Activity> }).run} runKey={key} state={opened} w={props.w} onStopCommand={stop} />
         : <Row item={(e() as { item: Activity }).item} w={props.w} message={message} />}</Show>;
     }}</For>
+    <Keyed each={queuedGuidance()} by={message => message.id}>{message =>
+      <MessageBubble m={message} workerActive={props.w.status === "working"} attempt={props.w.attempt?.n ?? null} />
+    }</Keyed>
     <SentMessages place={sentHere()} worker />
-    <Show when={keys().length === 0}><div class="cap faint">No activity recorded yet.</div></Show>
+    <Show when={keys().length === 0 && queuedGuidance().length === 0}><div class="cap faint">No activity recorded yet.</div></Show>
     <Show when={props.w.externalWait}>{wait => <ExternalWaitLine wait={wait()} />}</Show>
     <Show when={!props.w.externalWait?.open}>{typing()}</Show>
   </>;

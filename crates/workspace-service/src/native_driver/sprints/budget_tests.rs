@@ -2402,8 +2402,25 @@ async fn owner_admission_window(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sprint_owner_writes_survive_sustained_contention() {
+    use std::os::unix::ffi::OsStrExt;
+
     let (_scratch, folder, service, runtime, project, sprint_id, _) =
         automatic_fixture("dev", "main", "main").await;
+    // Keep the four ACP turns parked without repeatedly spawning sleep processes
+    // during the timed storage checks. Closing the writer releases all readers.
+    let pipe = folder.join(".git/load-release-fifo");
+    let fifo = std::ffi::CString::new(pipe.as_os_str().as_bytes()).unwrap();
+    assert_eq!(
+        unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) },
+        0,
+        "{}",
+        io::Error::last_os_error()
+    );
+    let release_peers = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&pipe)
+        .unwrap();
     let create = |request: String, description: &str| {
         json!({"protocol":{"major":1,"minor":8},"requestId":request,
             "projectId":project,"actorId":actor(),"operation":"tasks.create",
@@ -2493,6 +2510,16 @@ async fn sprint_owner_writes_survive_sustained_contention() {
     // Hold the lane *before* a transaction starts. Fill its backlog with
     // read-only jobs so a refusal here cannot originate in SQLite locking.
     let writer = &runtime.host.executor;
+    let key = crate::native_runtime::key(&folder).unwrap();
+    let (probe_open, probe_ready) = tokio::sync::oneshot::channel();
+    let (probe_begin, probe_gate) = std::sync::mpsc::channel();
+    let unlocked = tokio::task::spawn_blocking(move || {
+        let store = cortex_core::Store::open(key, cortex_core::OpenMode::RuntimeValidate).unwrap();
+        if probe_open.send(()).is_ok() && probe_gate.recv().is_ok() {
+            store.write(|_| Ok(())).unwrap();
+        }
+    });
+    probe_ready.await.expect("independent SQLite connection opened");
     let controls = runtime.controls.lock().await;
     let generic_actions = service
         .helper
@@ -2529,12 +2556,11 @@ async fn sprint_owner_writes_survive_sustained_contention() {
         }
     }
     assert_eq!(queued.len(), 128, "the physical writer queue is full");
-    let key = crate::native_runtime::key(&folder).unwrap();
-    let unlocked = tokio::task::spawn_blocking(move || {
-        let store = cortex_core::Store::open(key, cortex_core::OpenMode::RuntimeValidate).unwrap();
-        store.write(|_| Ok(())).unwrap();
-    });
-    tokio::time::timeout(Duration::from_millis(500), unlocked)
+    // Time the transaction against the saturated writer, with its thread and
+    // connection already in place.
+    let probe_deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+    probe_begin.send(()).unwrap();
+    tokio::time::timeout_at(probe_deadline, unlocked)
         .await
         .expect("SQLite permits BEGIN IMMEDIATE while executor is full")
         .unwrap();
@@ -2731,7 +2757,7 @@ async fn sprint_owner_writes_survive_sustained_contention() {
     // call being acknowledged returns, so the bound below is measured from the
     // writer release and does not depend on when this test collects the replies or
     // on the separate sprint link.
-    tokio::time::timeout(Duration::from_secs(2), async {
+    let received = tokio::time::timeout(Duration::from_secs(2), async {
         while let Some(reply) = acks.recv().await {
             let lane = usize::from(reply.0);
             counts[lane] += usize::from(reply.2.is_ok());
@@ -2745,8 +2771,15 @@ async fn sprint_owner_writes_survive_sustained_contention() {
             replies.push(reply);
         }
     })
-    .await
-    .expect("bounded owner acknowledgement after the writer was released");
+    .await;
+    assert!(
+        received.is_ok(),
+        "bounded owner acknowledgement after the writer was released; received requests: {:?}",
+        replies
+            .iter()
+            .map(|reply| &reply.1["requestId"])
+            .collect::<Vec<_>>()
+    );
     assert!(max
         .iter()
         .all(|elapsed| *elapsed < held_for + Duration::from_secs(2)));
@@ -2754,7 +2787,7 @@ async fn sprint_owner_writes_survive_sustained_contention() {
     while let Some(request) = requests.join_next().await {
         request.expect("sprint membership follow-up completed");
     }
-    std::fs::write(folder.join("load-release"), "").unwrap();
+    drop(release_peers);
     let peer_start = tokio::time::Instant::now();
     let peers = tokio::time::timeout(Duration::from_secs(2), async {
         loop {
@@ -4248,6 +4281,20 @@ async fn owner_merge_handoff_sends_git_manifest_stop_restores_manual_finish_and_
     assert_eq!(request["merge"]["freshChecks"]["state"], "requested");
     let fresh = delivered_fixture_prompt(&folder.join(".git/merge-fresh-check-prompts")).await;
     assert!(fresh.contains(&resolved));
+    for instruction in [
+        "Inspect the resolved merge against both parents",
+        "evidence the reviewer can examine before verification",
+        "Do not make future check results a separate plan outcome",
+        "The runtime runs the commands after independent approval",
+        "Do not ask workers to duplicate them",
+        "Report the actual results only after the commands finish",
+        "Do not change the target checkout, push, or integrate into the target.",
+    ] {
+        assert!(
+            fresh.contains(instruction),
+            "missing merge guidance: {instruction}"
+        );
+    }
     assert!(!fresh.contains("Merge manifest:"));
     assert_eq!(
         service.control_execution(checks).await.unwrap()["merge"]["freshChecks"]["state"],
@@ -5679,6 +5726,10 @@ async fn automatic_sprint_keeps_typed_output_hold_on_an_unstarted_consumer() {
     assert_eq!(held["automaticQueue"]["kind"], "settlement_blocked");
     assert_eq!(held["automaticQueue"]["code"], "deliverable_unverified");
     assert_eq!(held["automaticQueue"]["taskId"], consumer);
+    assert_eq!(
+        held["automaticQueue"]["reason"],
+        "This task requires decision 1 from Produce. The matching reviewed, verified output is unavailable."
+    );
     assert!(held["automaticQueue"]["holdId"].is_string());
     for _ in 0..3 {
         service.queue_pass(&project, &runtime, &held).await.unwrap();

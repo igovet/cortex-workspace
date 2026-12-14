@@ -551,7 +551,12 @@ Every structural gate passed; none compared the result with the goal.
   deferred outcome stays owed. A deferral may additionally set
   `after_verification: true` when it has a reason and the plan declares
   verification commands. Independent review precedes runtime verification.
-  Describe the work a reviewer can inspect before the command runs. For a
+  Describe the work a reviewer can inspect before the command runs.
+  For a resolved merge, this includes how the resolution preserves the
+  relevant changes from each parent. The review packet identifies outcomes
+  linked to scheduled checks without including their arguments in that list.
+  Reviewers assess the work and leave the runtime checks pending. Only the
+  runtime records the results of those checks. For a
   comparison, keep each measurement owed until the corresponding command
   produces evidence. A failed measurement can inform the next implementation
   while the required acceptance check remains pending.
@@ -925,13 +930,9 @@ normally become an `AUTOMATIC_CONTINUATION` with recorded evidence and a grounde
 recovery decision, enter RECOVERING
 (`automatic_continuation_pending`), and resume with a fresh plan
 (`AUTOMATIC_RESUMED`) once the host has settled the processes. Infrastructure
-interruptions use the same rung and the waits described below. Coordinator
-recovery is runtime-owned: it never turns into an owner question about the
-recovery mechanics. The runtime records a recovery consultation for the same
-coordinator with the stop evidence; a grounded repair can re-enter planning, and
-otherwise the consultation stays owed with a bounded cooldown and a visible
-notice after the first attempt. Separate work decisions, access and
-infrastructure waits, and safety or consent gates keep their own routes.
+interruptions use the same rung and the waits described below. For coordinator consultation limits and what the runtime does
+when consultation ends without progress, see
+[Technical recovery decisions](#technical-recovery-decisions).
 Other exhausted loops can use [the runtime’s own pause](../failures-and-cancellation/index.md#the-runtimes-own-pause)
 with a recorded report. A driver that ends starts a follower for any owed continuation with
 backoff (0.2 s doubling to 30 s), without the Workspace scheduler tick; the scheduler's safety tick also follows owed
@@ -1008,13 +1009,8 @@ records `AUTOMATIC_PAUSED {pause_kind: infrastructure}` and `LOOP_BROKEN` with
 action `infrastructure_wait`, then resumes on the same approach after 5, 15, 30
 and then 60 minutes per recurrence. For an already-running coordinator turn
 interrupted with an unknown outcome, the sixth series instead records
-a recovery consultation for the same coordinator with the recorded reason. If
-the coordinator cannot yet provide a different grounded repair, the runtime
-keeps the consultation owed with a bounded cooldown. After the consultation's
-bounded attempts, or after a consultation resumes into planning without an
-accepted plan, the runtime records its report and enters its own pause. It asks
-no owner question about these recovery mechanics. To continue, send a normal
-message in that task with new information or direction, or press Resume.
+a recovery consultation for the same coordinator with the recorded reason. For consultation limits and what follows, see
+[Technical recovery decisions](#technical-recovery-decisions).
 Verification is still required. The series survives restart and resets on real
 progress, not on a newly accepted plan.
 Worker retry and service restart policies are unchanged. See
@@ -1412,9 +1408,13 @@ If a route is unavailable, the turn is interrupted, no valid decision arrives
 or the proposed approach repeats, Cortex schedules another consultation with
 delays of one, two and four minutes. The fourth unsuccessful consultation,
 or exhaustion of the allowed recovery strategies, ends the retry loop.
-The runtime records `LOOP_BROKEN` and stages a delivery decision through the
-authenticated coordinator channel. The task enters `WAITING_USER` while the
-coordinator prepares the decision.
+On ordinary exhaustion, Cortex records `LOOP_BROKEN` and stages a delivery
+decision. It also stages one if planning resumed at the consultation step and
+at least one coordinator continuation ended without an accepted plan or other
+recorded progress. A pending planning wait or an intervening owner or runtime
+continuation prevents that dead-end decision. The task enters `WAITING_USER`
+while the authenticated coordinator prepares the decision; this does not mean
+the owner has been shown a question.
 
 - Once per owner input window, the coordinator can cite an exact retained
   reference, explain what changed and propose a different available approach.
@@ -1429,15 +1429,19 @@ coordinator prepares the decision.
   delays of one, two and four minutes. Restart cannot replenish this allowance.
   Cortex then lists the unfinished outcomes and opens a free-text request
   under its own name (`RUNTIME_DELIVERY_INPUT_REQUESTED`). Both forms of
-  answer return to planning and record a coordinator relaunch.
+  answer return to planning and record a coordinator relaunch; neither grants
+  consent, waives checks or authorizes a retry.
 - Startup can convert an older runtime pause for `goal_not_met` into that
   same input request without launching a model. The saved pause must still
   identify the exact planning revision and recorded unmet outcomes. An owner
   pause, newer steering, an open question, unsettled work or an unknown effect
   prevents this conversion.
 
-A checkout observation limit retains its phase-specific recheck. Outstanding
-cancellations and unknown effects retain their reconciliation path. Host
+Pending cancellations or unsettled effects instead cause an obstacle pause:
+process exits and effects must be reconciled before planning resumes. A
+checkout path-limit observation bound to the current revision and a resumable
+phase also triggers an obstacle pause. When no reconciliation is needed, the
+runtime rechecks the checkout before re-entering the recorded phase. Host
 capacity and provider waits retain their existing runtime rechecks.
 
 A plain project folder, in no Git repository at all, runs the same lifecycle (execution
@@ -1547,10 +1551,8 @@ question or an owner action leaves the task waiting.
 
 ### Dead ends never loop
 
-The runtime does not admit the same recovery guidance again. Coordinator recovery
-stays owed until the authenticated coordinator supplies a different grounded
-approach; failed or unavailable consultations wait on the runtime's bounded timer.
-Only a decision about the actual work goes to the owner. The dependency and watchdog paths below
+The runtime does not admit the same recovery guidance again. For coordinator recovery, see
+[Technical recovery decisions](#technical-recovery-decisions). The dependency and watchdog paths below
 can use [the runtime’s own pause](../failures-and-cancellation/index.md#the-runtimes-own-pause).
 
 - **Empty dependency decisions.** Each dependency decision turn has a 10-minute budget of

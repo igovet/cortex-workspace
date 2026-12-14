@@ -739,8 +739,6 @@ html[data-shell="phone"] .ws-plan-pop-step { min-height: 44px; }
 }
 
 .task-conversation .rcard {
-  --row-pad-l: 0px;
-  --row-pad-r: 0px;
   --row-detail-column: 2 / -1;
   --row-detail-display: block;
 }
@@ -748,10 +746,6 @@ html[data-shell="phone"] .ws-plan-pop-step { min-height: 44px; }
 .task-conversation .rcard .l-row-t {
   white-space: normal;
   overflow-wrap: anywhere;
-}
-
-.task-conversation .rcard :is(.l-sect, .rv-verification-note) {
-  padding-inline: 0;
 }
 
 .task-conversation .rcard .l-sect-t {

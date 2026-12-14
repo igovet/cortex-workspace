@@ -119,7 +119,7 @@ html[data-shell="phone"] .set-lead, html[data-shell="phone"] .page-h p { font: 4
 html[data-shell="phone"] .set-main .srow .t { font: 600 16px/22px var(--font); }
 html[data-shell="phone"] .set-main .srow .d { font: 400 14px/20px var(--font); color: var(--fg-2); }
 html[data-shell="phone"] .set-main .set-h .l-sect-t { font: 600 20px/26px var(--font); }
-html[data-shell="phone"] .set-main .srow, html[data-shell="phone"] .set-main .set-h { padding-inline: 0; }
+html[data-shell="phone"] .set-main .set-h { padding-inline: 0; }
 
 /* The answer form for a question: its field never shows a resize grip; tools and the answer button share one row of one height. */
 .dc-answer textarea, .mc-inline textarea { resize: none; }

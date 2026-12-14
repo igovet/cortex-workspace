@@ -1,4 +1,7 @@
 //! Project Git snapshots through the workspace service, with disposable local checkouts.
+#[path = "support/hermetic.rs"]
+mod hermetic;
+
 use serde_json::{json, Value};
 use std::{
     fs::{self, DirBuilder},

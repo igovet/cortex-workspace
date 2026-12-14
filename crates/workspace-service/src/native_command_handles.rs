@@ -54,21 +54,6 @@ fn directory(store: &Store, task: &str) -> PathBuf {
     store.key().directory().join(task).join(".native-output")
 }
 
-/// Whether a lease-backed command keeps its authority after one check: a definite
-/// refusal revokes it; an unanswered check (busy store) holds for a bounded grace.
-#[cfg(test)]
-fn lease_valid(
-    outcome: &Result<CoreResult<()>, tokio::time::error::Elapsed>,
-    since_confirmed: Duration,
-) -> bool {
-    match outcome {
-        Ok(result) => result.is_ok(),
-        Err(_) => since_confirmed < LEASE_GRACE,
-    }
-}
-/// How long an unanswered (not refused) authority check may keep a lease alive.
-#[cfg(test)]
-const LEASE_GRACE: Duration = Duration::from_secs(20);
 /// Only this evidence permits automatic host routing after a sandbox attempt.
 /// It is written after an explicit launcher failure on the supervisor's private
 /// control pipe, before the final `go`. Payload stdout/stderr never reach it.
@@ -457,6 +442,13 @@ impl ScopedAuthority {
 
 /// How often a running command's authority is confirmed (the supervisor lease is 2 s).
 const AUTHORITY_POLL: Duration = Duration::from_millis(250);
+
+enum AuthorityPhase {
+    Preparation,
+    Release,
+    Running,
+}
+
 async fn authorize(
     ex: &StoreExecutor,
     c: &Credential,
@@ -464,10 +456,20 @@ async fn authorize(
     denied: &[String],
     readonly: bool,
     reference: &str,
-    preparation: bool,
+    phase: AuthorityPhase,
     scoped: Option<&ScopedAuthority>,
 ) -> CoreResult<()> {
     let c = c.clone();
+    // Only a running, unscoped reader needs channel authentication alone.
+    // A fresh WAL snapshot observes committed revocations without waiting for
+    // unrelated writes. Keep both launch checks ordered on the writer.
+    if matches!(phase, AuthorityPhase::Running) && readonly && scoped.is_none() {
+        return recv(ex.read(move |db| {
+            channels::authenticate(db, &c.channel_id, c.secret(), true).map(|_| ())
+        })?)
+        .await;
+    }
+    let preparation = matches!(phase, AuthorityPhase::Preparation);
     let mode = mode.to_owned();
     let denied = denied.to_vec();
     let r = reference.to_owned();
@@ -1005,7 +1007,11 @@ pub(super) async fn execute(
             &denied,
             readonly,
             &reference,
-            v["authorize"] == true,
+            if v["authorize"] == true {
+                AuthorityPhase::Preparation
+            } else {
+                AuthorityPhase::Release
+            },
             scoped.as_ref(),
         )
         .await
@@ -1195,10 +1201,8 @@ pub(super) async fn execute(
                 if status["state"] == "finished" {
                     break status;
                 }
-                // Process exit is observed every 50 ms, but the authority check is a
-                // writer-lane transaction: running it at that rate per command starved
-                // every owner-facing write. It is confirmed at `AUTHORITY_POLL`, well
-                // inside the supervisor's two-second lease; an owner stop never waits.
+                // Check authority at AUTHORITY_POLL, independently of process exit
+                // polling and well inside the two-second lease. Stop requests take priority.
                 let reason = if stop_sent {
                     None
                 } else if *cancelled.borrow() {
@@ -1213,7 +1217,7 @@ pub(super) async fn execute(
                         &denied,
                         readonly,
                         &reference,
-                        false,
+                        AuthorityPhase::Running,
                         scoped.as_ref(),
                     );
                     let result = if lease {
@@ -2582,26 +2586,91 @@ mod resettle_tests {
     }
 
     #[test]
-    fn busy_authority_check_does_not_revoke_a_read_only_lease() {
+    fn busy_writer_preserves_read_only_lease_until_channel_revocation() {
+        let root = std::env::temp_dir().join(crate::native_effects::identity().unwrap());
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
+        let key = ProjectKey::new(&root, StoreChannel::Dev).unwrap();
+        let store = Store::open(key.clone(), OpenMode::Initialize).unwrap();
+        let owner = TaskMachine::new(&store)
+            .create("t", "read-only command", "owner")
+            .unwrap();
+        let c = store.write(|db| {
+            db.execute_batch(
+                "UPDATE runtime_tasks SET state='EXECUTING',revision=1 WHERE task_id='t';
+                 INSERT INTO runtime_nodes VALUES ('t',1,'node','worker-backend-dev','Inspect','[]','[]','execution','running','a',NULL);",
+            )?;
+            lifecycle::event_tx(db, "t", "PLAN_ACCEPTED", json!({
+                "revision":1,"plan":{"tasks":[{"id":"node","read_only":true}]}
+            }))?;
+            let c = channels::issue_tx(db, "t", &owner, channels::Principal::Worker { assignment: "a" })?;
+            channels::bind_session_tx(db, &c, "session")?;
+            Ok(c)
+        }).unwrap();
+        drop(store);
+        let ex = StoreExecutor::open(key).unwrap();
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .build()
             .unwrap();
-        let timed_out = rt.block_on(async {
-            tokio::time::timeout(
-                Duration::from_millis(1),
-                std::future::pending::<CoreResult<()>>(),
+        let (live, revoked) = rt.block_on(async {
+            let actor = c.clone();
+            let identity = recv(
+                ex.read(move |db| {
+                    channels::authenticate(db, &actor.channel_id, actor.secret(), true)
+                })
+                .unwrap(),
             )
             .await
+            .unwrap();
+            assert!(identity.read_only);
+            let readonly = crate::native_engine_policy::read_only(&identity);
+            let renew = || {
+                authorize(
+                    &ex,
+                    &c,
+                    "auto",
+                    &[],
+                    readonly,
+                    "native-command:test",
+                    AuthorityPhase::Running,
+                    None,
+                )
+            };
+            // Hold a real writer transaction until the monitor's deadline or a reply.
+            let (entered, busy) = tokio::sync::oneshot::channel();
+            let (release, gate) = std::sync::mpsc::channel();
+            let writer = ex
+                .write(move |_| {
+                    entered.send(()).unwrap();
+                    gate.recv_timeout(Duration::from_secs(10))
+                        .map_err(|_| CoreError::Refused("writer_gate_timeout"))
+                })
+                .unwrap();
+            busy.await.unwrap();
+            let live = tokio::time::timeout(Duration::from_secs(1), renew()).await;
+            release.send(()).unwrap();
+            recv(writer).await.unwrap();
+
+            let channel = c.channel_id.clone();
+            recv(
+                ex.write(move |db| channels::revoke_tx(db, &channel))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+            (live, renew().await)
         });
-        assert!(timed_out.is_err());
-        assert!(lease_valid(&timed_out, Duration::from_secs(3)));
-        assert!(!lease_valid(&timed_out, LEASE_GRACE));
-        assert!(lease_valid(&Ok(Ok(())), LEASE_GRACE * 2));
-        assert!(!lease_valid(
-            &Ok(Err(CoreError::Refused("access_changed"))),
-            Duration::ZERO
+        drop(ex);
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(matches!(
+            revoked,
+            Err(CoreError::Refused("channel_authority_refused"))
         ));
+        live.expect("a busy writer blocked read-only lease renewal")
+            .unwrap();
     }
 
     fn row(db: &rusqlite::Connection, op: &str, key: &str, value: Value) -> CoreResult<()> {

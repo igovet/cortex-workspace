@@ -581,7 +581,7 @@ html[data-shell="phone"] .set-prof { --prof-h: 32px; }
 .ws-kind-t { color: var(--fg); }
 .ws-kind-d { font-size: 11px; line-height: 15px; color: var(--fg-3); }
 .ws-mdetail { display: grid; gap: 10px; padding: 10px 12px 12px 24px; border-top: 1px solid var(--line); background: var(--bg-input); }
-.ws-mdetail .srow { padding-inline: 0; border-top: 0; min-height: 0; }
+.ws-mdetail .srow { border-top: 0; min-height: 0; }
 .ws-pol-eng { display: grid; gap: 6px; }
 .ws-pol { padding: 2px 12px; }
 .ws-pol > .ws-adv > .ws-adv-h { height: 34px; color: var(--fg); font-weight: 500; }
@@ -826,7 +826,7 @@ input.chk { margin-top: 1px; }
 .release-checks__digests dt { color: var(--fg-3); }
 .release-checks__digests dd { margin: 0; overflow-wrap: anywhere; }
 .release-checks__gates { list-style: none; margin: 0; padding: 0; }
-.release-checks__gates li { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: baseline; column-gap: 12px; padding: 3px 0; border-top: 1px solid var(--line); }
+.release-checks__gates li { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: baseline; column-gap: 12px; padding: 3px 12px; border-top: 1px solid var(--line); }
 .release-checks__gates li > :nth-child(2) { text-align: end; }
 .release-checks__details { grid-column: 1 / -1; min-width: 0; overflow-wrap: anywhere; }
 .release-checks__details dl { margin: 4px 0; }
@@ -837,6 +837,8 @@ input.chk { margin-top: 1px; }
 
 /* Checks: one line of counts, then a heading per kind on the rows' edge, with real space above it. */
 .rv-outc { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 14px; padding: 8px 12px; border-top: 1px solid var(--line); font-size: var(--t-cap); }
+/* Keep both ends inside the 6px inset fill even when the page resets --inset. */
+.rv-checks, .ws-rows { --inset: 12px; }
 .rv-checks { padding-bottom: 6px; border-top: 1px solid var(--line); }
 .rv-checks .l-sect-t { font-size: var(--t-sec); }
 .rv-checks .l-row, .rv-stale { padding-block: 5px; font-size: var(--t-sec); line-height: 20px; }

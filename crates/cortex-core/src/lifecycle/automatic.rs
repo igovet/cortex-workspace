@@ -1305,6 +1305,51 @@ pub(super) fn stop_tx(db: &Transaction<'_>, task: &str, reason: &str) -> CoreRes
         return Ok(state);
     }
     let mut details = evidence(db, task, revision, reason)?;
+    // A replacement pass cannot settle a failed check. Without the Automatic
+    // sprint policy, ask for delivery input before allowing any more synthesis.
+    if state == TaskState::Reconciling
+        && reason == "completion_dropped_failed_check"
+        && !enabled(db, task)?
+    {
+        let key = guard::key("stop", "", reason);
+        let history = guard::history(db, task, &key, false)?;
+        let mut commands = super::completion::unaccepted_commands(db, task)?;
+        commands.extend(super::peer_verification::outstanding(db, task)?);
+        let items: Vec<String> = commands
+            .iter()
+            .filter_map(Value::as_array)
+            .map(|argv| {
+                argv.iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .chars()
+                    .take(120)
+                    .collect()
+            })
+            .take(12)
+            .collect();
+        let ru = domain::task_language_tx(db, task)? == "ru";
+        let blocked = if ru {
+            "Для завершения задачи требуется подтвердить исходные проверки."
+        } else {
+            "The original checks still need verification before completion."
+        };
+        details["undelivered"] = json!(items
+            .iter()
+            .map(|item| json!({"statement":format!("{blocked} {item}")}))
+            .collect::<Vec<_>>());
+        db.execute(
+            "UPDATE runtime_tasks SET synthesis=NULL WHERE task_id=?",
+            [task],
+        )?;
+        return delivery::stage_tx(
+            db,
+            task,
+            &history,
+            json!({"reason":reason,"items":items,"blocked":blocked,"details":details}),
+        );
+    }
     let completion_drift = if reason == "completion_project_revision_changed" {
         super::completion::latest_completion_drift(db, task)?
     } else {

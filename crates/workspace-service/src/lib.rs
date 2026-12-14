@@ -109,6 +109,7 @@ pub mod native_runtime;
 mod native_sandbox;
 mod native_search;
 pub mod native_sessions;
+mod native_step_view;
 mod native_skill_receipts;
 mod native_skills;
 mod native_slots;

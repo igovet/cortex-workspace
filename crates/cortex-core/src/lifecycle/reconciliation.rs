@@ -35,31 +35,7 @@ pub fn gaps(db: &Connection, task: &str) -> CoreResult<BTreeMap<String, String>>
 /// The current reviewed runtime pass, with its exact retained command receipts.
 /// A reopened task or a newer verification decision invalidates the old pass.
 pub fn current_reviewed_verification(db: &Connection, task: &str) -> CoreResult<Option<Value>> {
-    let latest: Option<(i64, String, String, String)> = db
-        .query_row(
-            "SELECT id,type,actor,payload_json FROM runtime_events WHERE task_id=?1
-         AND type IN ('VERIFICATION_PASSED','VERIFICATION_FAILED','VERIFICATION_REVISED',
-                      'VERIFICATION_REVISION_CHANGED','VERIFICATION_ENVIRONMENT_WAIT')
-         AND id > coalesce((SELECT max(id) FROM runtime_events WHERE task_id=?1
-             AND type IN ('TASK_REOPENED','PLAN_ACCEPTED','PLAN_AMENDED')),0)
-         ORDER BY id DESC LIMIT 1",
-            [task],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )
-        .optional()?;
-    let Some((id, kind, actor, raw)) = latest else {
-        return Ok(None);
-    };
-    if kind != "VERIFICATION_PASSED" || actor != "runtime" {
-        return Ok(None);
-    }
-    let pass: Value = serde_json::from_str(&raw)?;
-    if !pass["owner_close_event"].is_null()
-        || !super::completion::retained_verification_pass(db, task, id, &pass)?
-    {
-        return Ok(None);
-    }
-    Ok(Some(pass))
+    Ok(super::completion::current_reviewed_pass(db, task)?.map(|(_, pass)| pass))
 }
 
 /// A worker's prospective declaration is covered by the accepted plan command
@@ -1485,6 +1461,7 @@ pub(crate) fn review_lease_files(
     task: &str,
 ) -> CoreResult<Option<BTreeSet<String>>> {
     if investigation_only(db, task)?
+        || super::completion::historical_commands_need_review(db, task)?
         || plan::plan_in_force(db, task)?
             .is_some_and(|plan| plan.get("private_handoff_review").is_some())
     {
@@ -1800,7 +1777,9 @@ pub fn review_packet_tx(
             .chain(commanded.keys())
             .chain(dependencies.iter())
     };
-    let binding = if audit || attribution.is_err() {
+    let binding = if super::completion::historical_commands_need_review(db, task)? {
+        json!({"kind":"checkout","reason":"effects_unconfirmed"})
+    } else if audit || attribution.is_err() {
         let reason = attribution
             .as_ref()
             .err()
@@ -2121,8 +2100,7 @@ const OWNER_MESSAGE_CHARS: usize = 2_000;
 const OWNER_MESSAGES: usize = 12;
 /// What the review judges the work against: the task's original goal verbatim, the
 /// owner's messages and answers since (newest last), and the plan's goal outcomes.
-/// An approval of the stage that leaves an outcome undelivered does not reach
-/// verification (`review::advance_tx`).
+/// The review precedes final runtime checks. Only the runtime can certify them.
 fn review_goal(db: &Connection, task: &str) -> CoreResult<Value> {
     let goal: String = db.query_row(
         "SELECT goal FROM runtime_tasks WHERE task_id=?",
@@ -2167,9 +2145,37 @@ fn review_goal(db: &Connection, task: &str) -> CoreResult<Value> {
             Some(m)
         })
         .collect();
+    let accepted = plan::plan_in_force(db, task)?.unwrap_or(Value::Null);
+    let outcomes = plan::stored_outcomes(&accepted);
+    // Project active bindings onto the IDs already visible in the packet.
+    // Command arguments can contain private values. A binding proves no result.
+    let checks = accepted["verification"].as_array();
+    let scheduled: BTreeSet<_> = accepted[super::scope_reduction::CHECK_BINDINGS]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|binding| checks.is_some_and(|list| list.contains(&binding["argv"])))
+        .flat_map(|binding| binding["outcomes"].as_array().into_iter().flatten())
+        .filter_map(Value::as_str)
+        .filter(|id| {
+            outcomes
+                .iter()
+                .flatten()
+                .any(|outcome| outcome["id"].as_str() == Some(*id))
+        })
+        .collect();
     let mut out = json!({"original":clip(&goal, GOAL_CHARS),"owner_messages":messages,
-        "outcomes":plan::task_outcomes(db, task)?,
-        "guidance":"Judge the work against the original goal, the owner's later messages and every plan outcome, not only against the objectives of this plan's tasks. A stage the plan narrowed or deferred is not the goal: report each outcome's delivery in your result. An approval that leaves an outcome undelivered sends the task back to its coordinator instead of to verification."});
+    "outcomes":outcomes,
+    "guidance":concat!(
+        "Judge each outcome against the original goal, later owner messages and the work you independently reviewed. ",
+        "Final runtime verification follows approval. Outcome IDs linked to scheduled checks indicate planned coverage only. If the reviewed work meets the outcome and only final runtime checks remain, ",
+        "report the work as delivered and describe the checks as pending. Never report a pending check as passed. ",
+        "Missing implementation, required measurements or other missing evidence of delivery leave the outcome undelivered. ",
+        "Keep deferred outcomes undelivered. Outcomes marked after_verification can remain pending while the runtime verifies the prepared work."
+    )});
+    if !scheduled.is_empty() {
+        out["scheduled_check_outcome_ids"] = json!(scheduled);
+    }
     let exclusions = super::scope_reduction::review_exclusions(db, task)?;
     if !exclusions.is_empty() {
         out["owner_scope_exclusions"] = json!(exclusions);
@@ -3529,6 +3535,60 @@ mod tests {
             root.clone(),
             Store::open(key, crate::OpenMode::Initialize).unwrap(),
         )
+    }
+
+    #[test]
+    fn review_goal_distinguishes_scheduled_checks_from_missing_delivery() {
+        let (root, store) = store();
+        lifecycle::TaskMachine::new(&store)
+            .create("t", "Review the change and publish after verification", "o")
+            .unwrap();
+        store
+            .write(|db| {
+                let plan = json!({
+                    "tasks":[{"id":"build","delivers":["change","measurement"]}],
+                    "outcomes":[
+                        {"id":"change","statement":"Reviewed change with runtime checks"},
+                        {"id":"measurement","statement":"Report actual latency"},
+                        {"id":"publish","statement":"Publish","deferred":"Wait for checks","after_verification":true}
+                    ],
+                    "verification":[["cargo","test","private-argument"],["cargo","check"]],
+                    "verification_requires_outcomes":["change"],
+                    "verification_outcomes_by_command":[
+                        {"argv":["cargo","test","private-argument"],"outcomes":["change"]},
+                        {"argv":["cargo","check"],"outcomes":["change"]},
+                        {"argv":["retired"],"outcomes":["measurement"]}
+                    ]
+                });
+                db.execute(
+                    "UPDATE runtime_tasks SET plan_json=?,revision=1,state='REVIEWING' WHERE task_id='t'",
+                    [plan.to_string()],
+                )?;
+                let mut review = json!({"verdict":"APPROVE","goal_coverage":[
+                    {"id":"change","delivered":true},
+                    {"id":"measurement","delivered":true},
+                    {"id":"publish","delivered":false}
+                ]});
+                let decide = |result: &Value| {
+                    lifecycle::review::approval_outcomes(db, "t", 1, &plan, result, false)
+                };
+                let (missing, deferred) = decide(&review)?;
+                assert!(missing.is_empty());
+                assert_eq!(deferred[0]["id"], "publish");
+                review["goal_coverage"][1]["delivered"] = json!(false);
+                assert_eq!(decide(&review)?.0[0]["id"], "measurement");
+                let goal = review_goal(db, "t")?;
+                let guidance = goal["guidance"].as_str().unwrap();
+                assert!(guidance.contains("after_verification"));
+                assert!(guidance.contains("pending") && guidance.contains("measurements"));
+                assert_eq!(goal["scheduled_check_outcome_ids"], json!(["change"]));
+                assert!(!goal.to_string().contains("private-argument"));
+                assert!(!goal.to_string().contains("argv"));
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

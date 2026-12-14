@@ -770,7 +770,8 @@ try {
     const facts=await factsResponse.json();
     if(!factsResponse.ok || !facts.result?.result?.workers?.some(w=>w.id==="webdev-worker"))
       throw Error("Seeded worker was not projected by the service");
-    if(!facts.result?.result?.product?.messages?.some(m=>m.workerId==="webdev-worker" && m.delivery==="queued" && m.text==="Synthetic queued worker guidance"))
+    if(facts.result?.result?.product?.messages?.filter(m=>m.id==="webdev-guidance" && m.taskId==="webdev-draft-0"
+      && m.workerId==="webdev-worker" && m.delivery==="queued" && m.text==="Synthetic queued worker guidance").length!==1)
       throw Error("Seeded worker guidance was not projected");
     const taskBox=await evaluate(`(() => {const e=[...document.querySelectorAll("a,button")].find(x=>x.textContent.includes("Synthetic history 0") && x.getBoundingClientRect().width>0);if(!e)return null;const r=e.getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2}})()`);
     if(!taskBox) throw Error("Seeded task link unavailable");
@@ -913,21 +914,29 @@ try {
     await openWorkDetails();
     await pressTarget("document.querySelector('.work-dock:not([hidden]) .work-dock-roster-open')");
     await pressTarget("document.querySelector('.work-dock:not([hidden]) .dock-worker-directory a[href$=\"/workers/webdev-worker\"]')");
-    let workerOpened=false;
-    for(let i=0;i<100;i++) {
-      workerOpened=await evaluate(`(() => {
-        const worker=document.querySelector('.work-dock:not([hidden]) .livepane');
-        return location.pathname.endsWith('/workers/webdev-worker') && worker?.querySelector('.d-title .st')?.textContent === 'Finished'
-          && !!worker.querySelector('.stream') && !worker.querySelector('[aria-label="Worker composer"]')
-          && document.querySelector('.task-conversation-column .task-conversation')?.getClientRects().length > 0;
-      })()`);
-      if(workerOpened) break;
-      await delay(100);
-    }
-    if(!workerOpened) throw Error("Seeded finished worker did not open as read-only activity beside the conversation");
+    const workerShowsGuidance=`(() => {
+      const worker=document.querySelector('.work-dock:not([hidden]) .livepane');
+      const conversation=document.querySelector('.task-conversation-column .task-conversation');
+      if(!location.pathname.endsWith('/workers/webdev-worker') || worker?.querySelector('.d-title .st')?.textContent !== 'Finished'
+        || worker.querySelector('[aria-label="Worker composer"]') || !conversation?.getClientRects().length) return false;
+      const rows=[...worker.querySelectorAll('.stream .me')].filter(row=>
+        row.querySelector('.b')?.textContent.trim()==='Synthetic queued worker guidance');
+      if(rows.length!==1 || !rows[0].querySelector('.ms')?.textContent.includes('Queued for this worker. Delivery not confirmed.')) return false;
+      const bubble=rows[0].getBoundingClientRect(), stream=worker.querySelector('.stream').getBoundingClientRect();
+      return bubble.width>0 && bubble.height>0 && bubble.bottom>stream.top && bubble.top<stream.bottom
+        && !conversation.textContent.includes('Synthetic queued worker guidance');
+    })()`;
+    await until(workerShowsGuidance,"Seeded worker panel did not show exactly one queued guidance message");
     const workerView=await call("Page.captureScreenshot",{format:"png"},sessionId,1,"seeded-worker",{readOnly:true});
     await writeFile(capturePath("seeded-worker.png"),Buffer.from(workerView.data,"base64"),{mode:0o600});
-    console.log("Seeded finished worker observed in the work panel; screenshot saved. Queued guidance verified in the service projection; rendered queued guidance unobserved.");
+    const guidancePageOrigin=JSON.stringify(await read("performance.timeOrigin"));
+    scenario("seeded-worker-reload");
+    await call("Page.reload",{},sessionId);
+    await until(`performance.timeOrigin !== ${guidancePageOrigin} && ${machineConnected} && (${workerShowsGuidance})`,
+      "Seeded worker guidance was missing or duplicated after a fresh document reload");
+    const reloadedWorkerView=await call("Page.captureScreenshot",{format:"png"},sessionId,1,"seeded-worker-reload",{readOnly:true});
+    await writeFile(capturePath("seeded-worker-reload.png"),Buffer.from(reloadedWorkerView.data,"base64"),{mode:0o600});
+    console.log("Exactly one queued guidance row was visible in the seeded worker panel before and after reload. The fixture provides no delivery receipt.");
     // Normal real-service task routes: synthetic file contention is observable without starting an engine.
     const waitDiagnostic=async () => {
       const response=await request({"x-webdev-token":token},"native.query",{protocol:{major:2,mapping:2},requestId:"synthetic-wait-diagnostic",projectId:seeded.projectId,operation:"tasks.get",payload:{id:"webdev-draft-2"}});

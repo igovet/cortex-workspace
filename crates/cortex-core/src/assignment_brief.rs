@@ -611,15 +611,28 @@ pub fn review_reports_for_assignment(
             |r| r.get(0),
         )
         .optional()?;
-    node.map(|node| review_reports(db, task, &node))
-        .transpose()
-        .map(Option::unwrap_or_default)
+    node.map(|node| {
+        let changed: Option<String> = db
+            .query_row(
+                "SELECT json_extract(payload_json,'$.packet.previous_review.changed_inputs')
+             FROM runtime_events WHERE task_id=? AND type='REVIEW_PACKET' AND actor='runtime'
+               AND json_extract(payload_json,'$.assignment_ref')=? ORDER BY id DESC LIMIT 1",
+                (task, assignment),
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        let changed: Value = serde_json::from_str(changed.as_deref().unwrap_or("null"))?;
+        review_reports_for_inputs(db, task, &node, &changed)
+    })
+    .transpose()
+    .map(Option::unwrap_or_default)
 }
 
 /// The predecessor reports of review node `review` (current revision), bounded to
 /// what that review judges.
 ///
-/// `required` is the work of this review's round and nothing older: after a
+/// `required` includes the work of this review's round: after a
 /// completed review of the same revision, the fixes scheduled since (every one,
 /// with or without writes) and that review's own report, so its findings are
 /// neither re-raised nor lost; for the first review of a revision, the work nodes
@@ -630,6 +643,18 @@ pub fn review_reports_for_assignment(
 /// `optional_more` counts the rest. A required report without a published edition
 /// is moved to `unavailable` and never required.
 pub fn review_reports(db: &Connection, task: &str, review: &str) -> CoreResult<Value> {
+    review_reports_for_inputs(db, task, review, &Value::Null)
+}
+
+/// A repaired input makes its consumers' reports part of the current round,
+/// including a check-only consumer with no writes. Use the same selection for
+/// the issued packet and for the channel's immutable page receipts.
+pub(crate) fn review_reports_for_inputs(
+    db: &Connection,
+    task: &str,
+    review: &str,
+    changed: &Value,
+) -> CoreResult<Value> {
     let revision: i64 = db.query_row(
         "SELECT revision FROM runtime_tasks WHERE task_id=?",
         [task],
@@ -729,7 +754,7 @@ pub fn review_reports(db: &Connection, task: &str, review: &str) -> CoreResult<V
     chosen.extend(previous);
     for node in &nodes {
         if node.stage == "execution"
-            && node.typed_output
+            && (node.typed_output || changed.get(&node.id).is_some())
             && !chosen.iter().any(|n| n.row == node.row)
         {
             chosen.push(node);
@@ -1447,6 +1472,16 @@ mod tests {
         let split = store
             .read(|db| review_reports(db, "t", "_review_3"))
             .unwrap();
+        let repaired = store
+            .read(|db| {
+                review_reports_for_inputs(db, "t", "_review_3", &json!({"scan":["src/work.rs"]}))
+            })
+            .unwrap();
+        assert_eq!(
+            ids(&repaired["required"]),
+            [r(4, "scan"), r(4, "_review_2"), r(4, "_fix_2_work")]
+        );
+        assert!(!ids(&repaired["optional"]).contains(&r(4, "scan")));
         assert_eq!(
             ids(&split["required"]),
             [r(4, "_review_2"), r(4, "_fix_2_work")]

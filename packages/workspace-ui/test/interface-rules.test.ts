@@ -109,6 +109,10 @@ describe("interface rules", () => {
     const inset = rules.find(r => r.sheet === "polish.css" && /background-size:\s*calc\(100% - 12px\)/.test(r.body))!;
     // A divided row that fills on hover has its fill drawn inset from the rule (polish.css), never as its own full-width background.
     expect([...divided].filter(c => filled.has(c) && !inset.selector.includes(`.${c}`))).toEqual([]);
+    // Both check lists share the heading inset, even inside a flush result card.
+    const checks = rules.find(r => r.selector.includes(".rv-checks") && r.selector.includes(".ws-rows") && r.body.includes("--inset:"));
+    expect(checks?.body).toMatch(/--inset:\s*12px/);
+    expect(rules.find(r => r.selector === ".l-row")?.body).toMatch(/padding-inline:\s*var\(--inset\)\s*!important/);
     // The team card's worker rows draw their fill on an inset toggle, not on the divided row.
     const toggle = rules.find(r => r.selector === ".attempt-toggle" && /inset:\s*2px 0/.test(r.body));
     expect(toggle).toBeTruthy();

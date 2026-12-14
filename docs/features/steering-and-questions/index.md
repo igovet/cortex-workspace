@@ -330,6 +330,20 @@ task's write holding. Such a task has no worker boundary to wait for, so the dri
 the one the message starts when none runs) hands the message to the steering turn within
 seconds. The scheduling watchdog also treats an execution-time owner message that has
 reached no coordinator turn as owed work, not as a wait, whatever else the task waits on.
+
+The driver subscribes before reading the graph. A file wait records the
+current holder and returns to scheduling after one wake or a bounded poll,
+even if that holder still owns the file. The scheduler checks all eligible
+nodes again. A job watch, dependency decision or preserved wait also respects
+an earlier retry deadline on another node.
+
+Before reserving new execution work, both the full pass and a refill check
+[owner input](../../../crates/cortex-core/src/lifecycle/steering.rs) in the
+claim transaction. A refill waits while the live turn handles the message.
+After that turn ends, the full pass skips already handed input and the page
+whose live delivery failed. Newer messages remain eligible. Unconfirmed input
+stays available for ordinary coordinator delivery.
+
 The gateway still checks the exact call. Later owner messages can amend the same running plan without restarting
 unaffected workers or discarding completed results. Prefer a
 targeted amendment: the runtime carries unmentioned steps, prior outcomes and
@@ -339,10 +353,10 @@ plan retains existing routing exactly and treats omitted unclaimed steps as
 cancellations. Route changes belong to ordinary planning, not live steering. A new step can take on a deferred outcome
 without rewriting its statement. The runtime rechecks the plan digest,
 dependency graph, scope and `deny-write` rules before admitting any amendment.
-The execution revision, existing attempts and results are kept, and the
-scheduler picks up the amended work. The accepted change is published to the
-visible plan without waiting for those workers to finish. A tool refusal is not
-a plan change. If a source-bound amendment is refused and not corrected in the
+The scheduler picks up amended work on the same execution revision.
+Existing attempts and unaffected results keep their original bindings.
+The visible plan updates as soon as Cortex accepts the amendment.
+If a source-bound amendment is refused and not corrected in the
 same turn, its owner message stays pending for the normal boundary even when
 there is a visible reply. Targeted guidance uses cancel-and-next-prompt on the
 exact worker session and does not overlap prompts. A local cancel send is not an
@@ -351,7 +365,10 @@ send and the original prompt's outcome separately; it can send a new prompt on
 the same session only after the original settles successfully. Repeated stable action keys
 and identical instructions are deduplicated, and guidance for a completed or foreign
 attempt is refused. The queue receipt is not delivery; a replacement attempt does not
-inherit it. The steering turn offers only read and steering tools:
+inherit it. The worker panel shows a queued message on the addressed
+attempt even before an activity row links to it. When that row arrives,
+the panel shows one copy and keeps delivery unconfirmed until settlement.
+The steering turn offers only read and steering tools:
 no planning, finalization, command, file-mutation or external-MCP lane, and steering
 prose never grants an assignment, route, approval or write reservation. Delivery
 requires both a normal `end_turn` and a committed, nonblank conversation reply
@@ -361,9 +378,21 @@ the reply budget. A limit stop, empty reply, failed transcript write or
 timed-out reply does not clear the pending input. The service does not retry the
 same live handoff; newer input can start a separate turn without replaying the
 earlier one. A failed turn does not strand later input outside its handoff page.
-Unconfirmed input stays pending for the safe boundary. A visible reply confirms
-that the live coordinator received the message. An accepted plan amendment or
-queued worker instruction identifies the corresponding action for that message.
+Unconfirmed input stays pending for the safe boundary. Once delivery is
+confirmed, Cortex checks each message for a recorded action. A plan amendment,
+a queued worker instruction or the reopening of a completed step counts only
+for the message that prompted it.
+
+For example, an owner may add an acceptance criterion to one issue after
+the worker has reported a fix. For an outcome with a `ready_action`, the
+coordinator can identify the expired evidence and explain why it no longer
+applies. If the producer has released its reservation and all dependent
+steps are still pending, Cortex returns the producer to the queue with the
+new requirement. Otherwise the change needs ordinary planning. The runtime
+records the earlier assignment and report in `OUTCOME_EVIDENCE_INVALIDATED`.
+This can leave the plan text unchanged. The ordinary coordinator does not
+receive the same request again just because there was no `PLAN_AMENDED` event.
+
 An accepted amendment to a pending step is stored with the execution plan.
 When the runtime recovers the execution after a service restart, it can dispatch
 the step with its amended objective without another owner message.

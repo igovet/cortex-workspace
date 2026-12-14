@@ -58,6 +58,10 @@ fn accept(s: &Store, key: &str, plan: &Value) -> Result<Value, cortex_core::Core
 }
 /// The plan's workers ran: a report exists for each and the runtime moves on as the driver would.
 fn finish_workers(s: &Store) {
+    finish_workers_with_finding(s, "Found it");
+}
+
+fn finish_workers_with_finding(s: &Store, finding: &str) {
     s.write(|db| {
         let revision = domain::task_tx(db, "t")?.1;
         db.execute("UPDATE runtime_tasks SET state='EXECUTING' WHERE task_id='t'", [])?;
@@ -68,7 +72,7 @@ fn finish_workers(s: &Store) {
         db.execute(
             "UPDATE runtime_nodes SET status='completed',assignment_ref='a'||revision,result_json=? WHERE task_id='t' AND revision=?",
             (
-                json!({"report_ref":format!("r{revision}"),"report_digest":"f".repeat(64),"summary":"Found it","checks":[]}).to_string(),
+                json!({"report_ref":format!("r{revision}"),"report_digest":"f".repeat(64),"summary":finding,"checks":[]}).to_string(),
                 revision,
             ),
         )?;
@@ -283,11 +287,23 @@ fn a_direct_answer_also_stays_open() {
         refused.code(),
         "direct_answer_informational_signal_required"
     );
-    let receipt = answer(
-        &s,
-        "direct",
-        json!({"informational":true,"informational_reason":"It only asks what the build is."}),
-    )
+    let input =
+        json!({"informational":true,"informational_reason":"It only asks what the build is."});
+    let receipt = answer(&s, "direct", input.clone()).unwrap();
+    assert_eq!(answer(&s, "direct", input).unwrap(), receipt);
+    assert_eq!(events(&s, reconciliation::TASK_ANSWERED), 1);
+    assert_eq!(events(&s, "ANSWER_SUBMITTED"), 1);
+    assert_eq!(events(&s, "ASSIGNMENT_CREATED"), 0);
+    s.read(|db| {
+        let background: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM runtime_nodes WHERE task_id='t' AND status IN ('pending','running'))
+             OR EXISTS(SELECT 1 FROM capacity_reservations WHERE task_id='t' AND state!='released')",
+            [],
+            |r| r.get(0),
+        )?;
+        assert!(!background);
+        Ok(())
+    })
     .unwrap();
     assert_eq!(receipt["state"], "WAITING_USER");
     assert_eq!(
@@ -439,18 +455,60 @@ fn fail_workers(s: &Store) {
     planning(s);
 }
 
-/// Dead end of the second answer plan: its read-only worker failed, a third answer plan
-/// is refused and a direct answer used to be refused too. The coordinator may answer from
-/// what the retained reports establish when it lists the failed part as not verified.
+/// The first read establishes the configured build. The second cannot check the
+/// live deployment, so the owner receives what was found and an explicit gap.
 #[test]
 fn a_failed_node_of_the_last_answer_plan_allows_an_answer_that_lists_the_failed_part() {
-    let (_p, s) = task();
-    accept(&s, "k1", &answer_plan()).unwrap();
-    finish_workers(&s);
+    let (p, s) = task();
+    let config = p.0.join("stage-build.txt");
+    std::fs::write(&config, "build-47\n").unwrap();
+    let observed = std::fs::read_to_string(&config).unwrap();
+    let finding = format!("The staging configuration specifies {}.", observed.trim());
+    s.write(|db| {
+        db.execute(
+            "INSERT INTO acp_host_sessions VALUES ('research',?,'t','{}','{}','[]','now',NULL)",
+            [p.0.to_str()],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let mut first = answer_plan();
+    first["tasks"][0]["role"] = json!("general");
+    first["tasks"][0]["competencies"] = json!(["backend"]);
+    first["tasks"][0]["objective"] = json!("Read the configured build from stage-build.txt");
+    first["tasks"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("base_sufficiency_reason");
+    accept(&s, "k1", &first).unwrap();
+    s.read(|db| {
+        assert!(policy::node_read_only(db, "t", 1, "look", "worker-general", "execution")?);
+        Ok(())
+    })
+    .unwrap();
+    finish_workers_with_finding(&s, &finding);
+    s.read(|db| {
+        let handoff: String = db.query_row(
+            "SELECT payload_json FROM runtime_events WHERE task_id='t' AND type='RETURNED_TO_COORDINATOR'",
+            [],
+            |r| r.get(0),
+        )?;
+        let handoff: Value = serde_json::from_str(&handoff)?;
+        assert_eq!(handoff["handoff"]["report_ref"], "r1");
+        assert_eq!(handoff["handoff"]["summary"], finding);
+        Ok(())
+    })
+    .unwrap();
     resume_planning(&s);
-    let mut second = answer_plan();
+    let mut second = first;
+    second["tasks"][0]["objective"] = json!("Read the deployed build id from the live server");
     second["missing_piece"] = json!("The deployed build id on the stage server");
     accept(&s, "k2", &second).unwrap();
+    s.read(|db| {
+        assert!(policy::node_read_only(db, "t", 2, "look", "worker-general", "execution")?);
+        Ok(())
+    })
+    .unwrap();
     fail_workers(&s);
     let mut third = second.clone();
     third["missing_piece"] = json!("Another thing");
@@ -459,12 +517,14 @@ fn a_failed_node_of_the_last_answer_plan_allows_an_answer_that_lists_the_failed_
         "answer_plan_replan_limit"
     );
     // The failed part must be disclosed; an undisclosed one is refused with its name.
-    let refused = answer(&s, "ans0", json!({})).unwrap_err();
+    let refused = answer(&s, "ans0", json!({"text":finding})).unwrap_err();
     assert_eq!(refused.code(), "synthesis_gaps_undisclosed", "{refused:?}");
+    assert_eq!(events(&s, "ANSWER_SUBMITTED"), 0);
+    let gaps = json!([{"item":"look","blocker":"The stage server could not be reached"}]);
     let receipt = answer(
         &s,
         "ans",
-        json!({"not_verified":[{"item":"look","blocker":"The stage server could not be reached"}]}),
+        json!({"text":finding,"not_verified":gaps}),
     )
     .unwrap();
     assert_eq!(receipt["state"], "WAITING_USER");
@@ -481,13 +541,34 @@ fn a_failed_node_of_the_last_answer_plan_allows_an_answer_that_lists_the_failed_
             [],
             |r| r.get(0),
         )?;
-        assert!(
-            text.contains("Not verified") && text.contains("could not be reached"),
-            "{text}"
+        assert_eq!(
+            text,
+            "The staging configuration specifies build-47.\n\n## Not verified\n\n- look — blocker: The stage server could not be reached"
         );
+        let (payload, linked): (String, bool) = db.query_row(
+            "SELECT submitted.payload_json, json_extract(delivered.payload_json,'$.answer_event')=submitted.id
+             FROM runtime_events submitted JOIN runtime_events delivered ON delivered.task_id=submitted.task_id
+             WHERE submitted.task_id='t' AND submitted.type='ANSWER_SUBMITTED' AND delivered.type='TASK_ANSWERED'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let payload: Value = serde_json::from_str(&payload)?;
+        assert_eq!(payload["text"], text);
+        assert_eq!(payload["not_verified"], gaps);
+        assert!(linked);
+        let transcript: String = db.query_row(
+            "SELECT text FROM host_transcript WHERE session_id='research' AND kind='agent_message'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(transcript, text);
         Ok(())
     })
     .unwrap();
+    assert_eq!(events(&s, reconciliation::TASK_ANSWERED), 1);
+    assert_eq!(events(&s, "REVIEW_STARTED"), 0);
+    assert_eq!(events(&s, "VERIFICATION_PASSED"), 0);
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), observed);
 }
 
 /// A failure in the first answer plan still has the ordinary way on (a second plan), so the
@@ -728,4 +809,93 @@ fn a_partial_answer_followup_requires_the_signal_and_original_disclosures() {
         answer(&s, "again", followup).unwrap()["state"],
         "WAITING_USER"
     );
+}
+
+#[test]
+fn an_undelivered_owner_message_returns_a_ready_answer_to_planning() {
+    use cortex_core::lifecycle::{
+        completion,
+        driver_step::{prepare_continuation_tx, Continuation, DriverStep, Purpose, Recipient},
+        execution::{finish_tx, Finish},
+    };
+
+    let project = Project::new();
+    let s = project.open();
+    let owner = TaskMachine::new(&s)
+        .create("t", "Which build is on stage?", "owner")
+        .unwrap();
+    planning(&s);
+    s.write(|db| {
+        lifecycle::event_tx(
+            db,
+            "t",
+            "USER_STEERING",
+            json!({"request":"m1","delivery":"boundary","text":"Also include the build date."}),
+        )?;
+        assert!(steering::apply_pending_tx(db, "t")?);
+        // The coordinator submitted an answer before delivery was confirmed.
+        completion::submit_answer_tx(db, "t", "The stage server runs build 43.")?;
+        assert_eq!(domain::task_tx(db, "t")?, (TaskState::AnswerReady, 0));
+        assert!(steering::pending(db, "t")?.is_empty());
+        let items = completion::pending_input_tx(db, "t")?;
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["kind"], "undelivered_steering");
+        assert_eq!(items[0]["message"]["request"], "m1");
+        Ok(())
+    })
+    .unwrap();
+
+    let finish = s
+        .write(|db| {
+            finish_tx(
+                &s,
+                db,
+                "t",
+                &owner,
+                (TaskState::AnswerReady, 0),
+                &EvidenceSnapshot::default(),
+                None,
+            )
+        })
+        .unwrap();
+    let Finish::Step(DriverStep::Continue {
+        state: TaskState::Planning,
+        revision: 0,
+        coordinator: true,
+        purpose: Purpose::Planning,
+        recipient: Recipient::Coordinator,
+        input: Some(input),
+    }) = finish
+    else {
+        panic!("pending input must return the answer to planning");
+    };
+    assert_eq!(state(&s), (TaskState::Planning, None));
+    assert_eq!(events(&s, "COMPLETION_INPUT_PENDING"), 1);
+    s.write(|db| {
+        let synthesis: Option<String> = db.query_row(
+            "SELECT synthesis FROM runtime_tasks WHERE task_id='t'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert!(synthesis.is_none());
+        assert!(matches!(
+            prepare_continuation_tx(db, "t", &owner, (TaskState::Planning, 0), Some(&input))?,
+            Continuation::Prompt {
+                state: TaskState::Planning,
+                ..
+            }
+        ));
+        let source: i64 = db.query_row(
+            "SELECT json_extract(payload_json,'$.input_event') FROM runtime_events
+             WHERE task_id='t' AND type='NATIVE_COORDINATOR_CONTINUED'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(source, input.id);
+        assert_eq!(steering::undelivered(db, "t")?[0]["request"], "m1");
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(events(&s, "NATIVE_COORDINATOR_CONTINUED"), 1);
+    assert_eq!(events(&s, "STEERING_DELIVERED"), 0);
 }

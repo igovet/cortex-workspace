@@ -499,6 +499,26 @@ pub fn active_watermark(db: &Connection, task: &str, after: i64) -> CoreResult<O
     )?)
 }
 
+/// Input that must be handled before reserving another execution node.
+/// A refill can overlap a coordinator turn. A full pass has joined that turn
+/// and must not replay a handed page or spin on an unconfirmed live attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClaimBoundary {
+    Refill,
+    Full { failed_through: i64 },
+}
+
+pub fn defer_claim(db: &Connection, task: &str, boundary: ClaimBoundary) -> CoreResult<bool> {
+    let after = match boundary {
+        ClaimBoundary::Refill => 0,
+        ClaimBoundary::Full { failed_through } => failed_through,
+    };
+    if active_watermark(db, task, after)?.is_some() {
+        return Ok(true);
+    }
+    Ok(boundary == ClaimBoundary::Refill && !pending(db, task)?.is_empty())
+}
+
 pub fn hand_active_tx(
     db: &Transaction<'_>,
     task: &str,
@@ -513,29 +533,38 @@ pub fn hand_active_tx(
     if already_handed {
         return refuse("active_steering_already_handed");
     }
-    let messages = db.prepare(&format!(
-        "SELECT json_set(e.payload_json,'$.repeated',json('false')) {ACTIVE_INPUT} AND e.id>?2 AND e.id<=?3 ORDER BY e.id LIMIT {ACTIVE_PAGE_SIZE}"
-    ))?.query_map((task, after, through), |r| r.get::<_, String>(0))?
-        .map(|row| Ok(serde_json::from_str::<Value>(&row?)?))
+    let selected = db.prepare(&format!(
+        "SELECT e.id,json_set(e.payload_json,'$.repeated',json('false')) {ACTIVE_INPUT} AND e.id>?2 AND e.id<=?3 ORDER BY e.id LIMIT {ACTIVE_PAGE_SIZE}"
+    ))?.query_map((task, after, through), |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
+        .map(|row| {
+            let (source, raw) = row?;
+            Ok((source, serde_json::from_str::<Value>(&raw)?))
+        })
         .collect::<CoreResult<Vec<_>>>()?;
-    if messages.is_empty() {
+    if selected.is_empty() {
         return refuse("active_steering_empty");
     }
+    let (state, revision) = domain::task_tx(db, task)?;
     let handoff = event_tx(
         db,
         task,
         "NATIVE_ACTIVE_STEER_HANDOFF",
         json!({"channel_id":channel}),
     )?;
-    for message in &messages {
+    // Keep the source event and handoff state in the journal only. The
+    // service serializes the returned messages directly into the prompt.
+    let mut messages = Vec::with_capacity(selected.len());
+    for (source_event, message) in selected {
         event_tx(
             db,
             task,
             "STEERING_HANDED",
             json!({
-                "request":message["request"],"channel_id":channel,"handoff":handoff
+                "request":message["request"],"channel_id":channel,"handoff":handoff,
+                "source_event":source_event,"state":state,"revision":revision
             }),
         )?;
+        messages.push(message);
     }
     Ok((handoff, messages))
 }
@@ -609,10 +638,19 @@ pub fn confirm_active_tx(
                 |r| r.get::<_, bool>(0),
             )?;
         if in_turn && !unresolved {
+            // Reopening one completed producer changes its scheduling even
+            // when the plan JSON is unchanged. An invalidation without a
+            // previous execution does not prove that any work was reopened.
             let action: bool = db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM runtime_events a WHERE a.task_id=?1 AND a.id>?2 AND a.id<?3
-                    AND ((a.type='PLAN_AMENDED' AND json_extract(a.payload_json,'$.source_request')=?4)
-                      OR (a.type='NATIVE_COORDINATOR_GUIDANCE_QUEUED' AND json_extract(a.payload_json,'$.source_request')=?4)))",
+                    AND a.actor='runtime' AND json_extract(a.payload_json,'$.source_request')=?4
+                    AND (a.type IN ('PLAN_AMENDED','NATIVE_COORDINATOR_GUIDANCE_QUEUED')
+                      OR (a.type='OUTCOME_EVIDENCE_INVALIDATED'
+                          AND json_type(a.payload_json,'$.execution_event')='integer'
+                          AND EXISTS(SELECT 1 FROM runtime_events source WHERE source.task_id=a.task_id
+                              AND source.id=json_extract(a.payload_json,'$.source_event')
+                              AND source.type='USER_STEERING' AND source.id<?2
+                              AND json_extract(source.payload_json,'$.request')=?4))))",
                 (task, handoff, reply, request.as_str()), |r| r.get(0),
             )?;
             if action {

@@ -723,7 +723,7 @@ body[data-filter="errors"] [data-k]:not([data-k~="errors"]) { display: none; }
 .md ul { margin: 0 0 8px; padding-left: 18px; list-style: disc; }
 .md li { margin: 2px 0; }
 .evid { flex: none; border-bottom: 1px solid var(--line); }
-.evid > summary { display: flex; align-items: center; gap: 12px; height: 34px; padding: 0 12px; font-size: var(--t-cap); list-style: none; }
+.evid > summary { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; min-height: 34px; padding: 6px 12px; font-size: var(--t-cap); list-style: none; }
 .evid > summary::-webkit-details-marker { display: none; }
 .evid > summary:hover { background: var(--bg-hover); }
 .evid[open] > summary > .i-chevron-right { transform: rotate(90deg); }

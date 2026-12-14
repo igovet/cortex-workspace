@@ -9,6 +9,8 @@ results. The runtime chooses what executes and whether the task can complete.
 See [verification status](../../project/verification.md) for retained test evidence
 and its automated evidence limits.
 
+[Review](../../../crates/cortex-core/src/lifecycle/review.rs) and [verification repair](../../../crates/cortex-core/src/lifecycle/verification_repair.rs) use a shared dependency graph. When two affected nodes depend on one another through retained work, their repairs still run in dependency order. A retained intermediate result stays in place. A later failed check or environment wait prevents an earlier pass from resolving uncertainty about a command.
+
 On a request for changes, the runtime compares the reviewer’s outcome IDs with the accepted plan. A deferred outcome explicitly marked undelivered and assigned to no execution node goes to the coordinator with the review report. Outcomes scheduled after verification keep their existing order. The coordinator can ask for an owner decision while independent repairs run. If ordinary planning suffices, the turn can end without a question. Once repairs and any open question settle, the coordinator receives the outcome IDs and completed work before another review, scoped to the repair delta ([scoped re-review](#scoped-re-review-after-a-repair-cycle)).
 
 A successful GitHub dispatch records a submission. The workflow’s remote result is a separate observation. For a repeat of the same direct dispatch, the owner sees the earlier receipt and a run ID when the complete, hash-bound output identifies it. A matching watch receipt can also show the exit status and observed step counts. A missing run ID stays unknown. Status reads remain available while deciding whether to dispatch again.
@@ -1261,7 +1263,19 @@ reports with their size and page count, split into the required reports of this
 review's round (`predecessor_reports`) and optional context (`optional_reports`:
 earlier rounds, work without recorded writes, earlier plans; see
 [roles and delegation](../roles-and-delegation/index.md)); and the review's read scope, checked to
-cover every required changed file. The runtime claims the reviewer before
+cover every required changed file.
+
+During a repeat review, Core compares the recorded file hashes with the
+current files and follows dependencies in the same plan revision. If a
+repair changes an input to a previously completed check, the review packet
+identifies that check in `previous_review.changed_inputs`. Its report becomes
+required even when the check wrote no files. The current reviewer must read
+the bound edition and assess whether its conclusions still apply. A read
+from an earlier attempt cannot satisfy this obligation. An unavailable
+report leaves coverage incomplete. Independent results remain in place.
+See [review coverage](../../../crates/cortex-core/src/lifecycle/completion.rs).
+
+The runtime claims the reviewer before
 reading the checkout and computing line ranges. That preparation leaves the
 project writer available for other tasks. It checks the current assignment,
 packet inputs and file identities at publication and rebuilds a stale packet
@@ -2165,8 +2179,11 @@ recorded as dropped too, and cannot erase an earlier removal. The policy does no
 on recognizing weak commands: only the same argv (a re-run) clears a failed check. Any
 different command that replaces it, however strong or weak, leaves the failed command
 as an open obligation, so the task cannot complete until the exact command passes or the
-owner answers a task-global question asked after the replacement. A retry reply,
-worker-local answer or a new ordinary plan does not waive the obligation. As an
+owner answers a task-global question about the replacement. Outside Automatic
+sprints, a completion attempt with an unresolved failed check stages one question
+about the missing input or scope before another synthesis can start. Answering
+that clarification does not waive the check. A retry reply, worker-local answer
+or a new ordinary plan also leaves the obligation open. As an
 extra signal, a
 new command that the plan did not already contain and that the evidence classifier
 treats as checking nothing (`true`, `:`, `echo ...`, `sh -c ...`) is refused outright as

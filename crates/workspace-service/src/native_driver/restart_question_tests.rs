@@ -124,6 +124,145 @@ fn restart_question_waits_for_every_answer_then_rebinds_once() {
 }
 
 #[test]
+fn restart_question_batch_and_command_survive_reopen_in_either_order() -> CoreResult<()> {
+    struct Scratch(std::path::PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    for answer_first in [true, false] {
+        let path = std::env::temp_dir().join(format!("restart-batch-{}", crate::identity()?));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&path)
+            .unwrap();
+        let scratch = Scratch(path);
+        let key = ProjectKey::new(&scratch.0, StoreChannel::Dev)?;
+        let open = || Store::open(key.clone(), OpenMode::Initialize);
+        let store = open()?;
+        let owner = lifecycle::TaskMachine::new(&store).create("t", "Work", "owner")?;
+        let (forms, request) = store.write(|db| {
+            db.execute("UPDATE runtime_tasks SET state='EXECUTING',revision=1 WHERE task_id='t'", [])?;
+            bind(db, "work", "old")?;
+            db.execute("INSERT INTO runtime_nodes VALUES
+                ('t',1,'sibling','worker-explorer','Other','[]','[]','execution','completed','other',?)",
+                [json!({"summary":"retained"}).to_string()])?;
+            db.execute("INSERT INTO runtime_requests VALUES ('t','action','c-old','outside_command','digest',?)",
+                [json!({"tool_call_ref":"cmd","complete":false,"settled":false}).to_string()])?;
+            let (forms, request) = orphan(db, 2)?;
+            scheduler::retry::record_attempt_ending_tx(
+                db, "t", "old", "attempt-old", "native_service_stopped", "runtime_restart",
+                &json!({"origin":"service_stop"}),
+            )?;
+            assert!(waits::answer_selected_tx(
+                db, "t", request["questions"][0]["question_id"].as_str().unwrap(),
+                "Detailed", "text", Some("owner"), Some(0),
+            )?);
+            Ok((forms, request))
+        })?;
+        drop(store);
+
+        let store = open()?;
+        let advance = |db: &Transaction<'_>| {
+            retry_stopped_workers(db, "t")?;
+            claim_ready(db, "t", &owner, WorkspaceScheduling(false))
+        };
+        let second = request["questions"][1]["question_id"].as_str().unwrap();
+        store.write(|db| {
+            assert!(advance(db)?.is_empty());
+            assert_eq!(
+                db.query_row(
+                    "SELECT status FROM pending_questions WHERE id=?",
+                    [second],
+                    |r| r.get::<_, String>(0)
+                )?,
+                "open"
+            );
+            Ok(())
+        })?;
+        for answer in [answer_first, !answer_first] {
+            // Commit the observation separately so a refused retry cannot roll it back.
+            store.write(|db| {
+                if answer {
+                    assert!(waits::answer_selected_tx(
+                        db, "t", second, "Brief", "text", Some("owner"), Some(1),
+                    )?);
+                } else {
+                    assert_eq!(db.execute("UPDATE runtime_requests SET result_json=?
+                        WHERE task_id='t' AND actor='c-old' AND request_key='action'",
+                        [json!({"tool_call_ref":"cmd","complete":true,"settled":true,"exit_code":1}).to_string()])?, 1);
+                }
+                Ok(())
+            })?;
+            if answer == answer_first {
+                if answer {
+                    assert!(matches!(
+                        store.write(advance),
+                        Err(CoreError::Refused("lost_worker_action_outcome_unknown"))
+                    ));
+                } else {
+                    assert!(store.write(advance)?.is_empty());
+                }
+            }
+        }
+        let replacement = store.write(|db| {
+            assert_eq!(retries(db, "old")?, 0);
+            let claimed = advance(db)?;
+            assert_eq!(claimed.len(), 1);
+            assert_ne!(claimed[0], "old");
+            Ok(claimed.into_iter().next().unwrap())
+        })?;
+        drop(store);
+
+        // The claim was committed before a replacement session was provisioned.
+        let store = open()?;
+        store.write(|db| {
+            assert!(advance(db)?.is_empty());
+            assert_eq!(retries(db, "old")?, 1);
+            assert_eq!(retries(db, "other")?, 0);
+            assert_eq!(
+                db.query_row(
+                    "SELECT result_json FROM runtime_nodes
+                WHERE node_id='sibling' AND status='completed' AND assignment_ref='other'",
+                    [],
+                    |r| r.get::<_, String>(0)
+                )?,
+                json!({"summary":"retained"}).to_string()
+            );
+            assert_eq!(
+                db.query_row(
+                    "SELECT assignment_ref FROM runtime_nodes
+                WHERE node_id='work' AND status='running'",
+                    [],
+                    |r| r.get::<_, String>(0)
+                )?,
+                replacement
+            );
+            bind(db, "work", &replacement)?;
+            let rebound =
+                waits::request_tx_bound(db, "t", &format!("c-{replacement}"), "repeat", &forms)?;
+            assert_eq!(rebound["wait_id"], request["wait_id"]);
+            let session = format!("s-{replacement}");
+            let claim = waits::claim_tx(db, "t", &replacement, &session)?.unwrap();
+            let answers = claim["answer"].as_array().unwrap();
+            assert_eq!(answers.len(), 2);
+            for (index, label) in ["Detailed", "Brief"].iter().enumerate() {
+                assert_eq!(
+                    answers[index]["question_id"],
+                    request["questions"][index]["question_id"]
+                );
+                assert_eq!(answers[index]["answer"], *label);
+            }
+            assert!(waits::claim_tx(db, "t", &replacement, &session)?.is_none());
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
 fn visual_failure_distinguishes_blocked_dependents_from_delayed_siblings() {
     fixture(|db| {
         db.execute(

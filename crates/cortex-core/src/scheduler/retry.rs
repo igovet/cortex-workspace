@@ -3,7 +3,7 @@
 pub use crate::lifecycle::transition::worker_retry::action_outcome_known;
 use crate::{
     error::refuse,
-    lifecycle::{domain, effects, event_tx, waits},
+    lifecycle::{domain, effects, event_tx, transition::worker_retry::retry_basis, waits},
     ports::ProcessObservation,
     CoreError, CoreResult, TaskState,
 };
@@ -687,6 +687,7 @@ pub fn retry_lost_tx(
         db.execute("UPDATE capacity_reservations SET state='released',updated_at=?,release_observation='process_exited'
             WHERE task_id=? AND attempt_id=? AND state IN ('reserved','ambiguous')",(crate::now(),task,attempt))?;
     }
+    retry["retry_basis"] = retry_basis(assignment, observed.attempt);
     domain::revoke_tx(db, task, Some(assignment))?;
     domain::graph_attempt_tx(
         db,

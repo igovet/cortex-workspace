@@ -103,7 +103,7 @@
   .l-lane-more { display: block; height: 24px; padding-inline: 34px 12px !important; font-size: var(--t-cap); line-height: 24px; color: var(--fg-2); }
 
   /* 8. Row: lead, one-line title, up to two detail lines, right-aligned end. It grows only by text lines. */
-  .l-row { display: grid; grid-template-columns: var(--row-lead, 16px) minmax(0, 1fr) auto; column-gap: var(--row-gap, 8px); align-items: start; min-width: 0; padding-inline: var(--row-pad-l, var(--inset)) var(--row-pad-r, var(--inset)) !important; }
+  .l-row { display: grid; grid-template-columns: var(--row-lead, 16px) minmax(0, 1fr) auto; column-gap: var(--row-gap, 8px); align-items: start; min-width: 0; padding-inline: var(--inset) !important; }
   .l-row-line { align-items: center; height: var(--row-h, 28px); }
   .l-row-lead { grid-column: 1; grid-row: 1; display: flex; align-items: center; justify-content: center; }
   .l-row:not(.l-row-line) > .l-row-lead { height: 20px; }

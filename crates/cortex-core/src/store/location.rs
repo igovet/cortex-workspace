@@ -675,7 +675,7 @@ pub(super) fn resolve_open(
         };
     }
     locks::private_directory(&anchor, initialize)?;
-    let guard = locks::AccessLock::acquire(
+    let guard = locks::AccessLock::anchor(
         &anchor.join(".access.lock"),
         initialize,
         initialize || mode == OpenMode::InspectImmutable,

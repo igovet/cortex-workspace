@@ -88,8 +88,15 @@ case "$line" in
 *'"method":"session/prompt"'*)
     case "$line" in
     *'Sprint owner load hold'*)
-        printf 'held\n' >> "$0/load-entered"
-        while [ ! -f "$0/load-release" ]; do /usr/bin/sleep .02; done
+        if [ -p "$0/.git/load-release-fifo" ]; then
+            exec 3< "$0/.git/load-release-fifo" || exit 1
+            printf 'held\n' >> "$0/load-entered"
+            IFS= read -r release <&3 || :
+            exec 3<&-
+        else
+            printf 'held\n' >> "$0/load-entered"
+            while [ ! -f "$0/load-release" ]; do /usr/bin/sleep .02; done
+        fi
         update '{fixture}' ;;
     *'Sprint task t1'*|*'Acceptance: exercise the error path.'*)
         # Only the dependent's first prompt: later recovery prompts of the same task quote its plan too.

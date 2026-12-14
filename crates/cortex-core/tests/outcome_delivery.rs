@@ -79,7 +79,7 @@ fn accept_plan(store: &Store) {
         "outcomes": outcomes, "tasks": tasks, "verification": verification,
         "verification_outcomes_by_command": verification_outcomes,
     });
-    support::fill_plan_choices(&mut plan);
+    support::fixture_choices::fill_plan_choices(&mut plan);
     store
         .write(|db| {
             event_tx(

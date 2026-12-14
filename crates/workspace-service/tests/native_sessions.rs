@@ -1757,6 +1757,117 @@ async fn project_read_accepts_both_returned_continuation_columns() {
     close(h).await;
 }
 
+async fn compile_error_local_correction() {
+    use sha2::{Digest, Sha256};
+
+    let mut rustup = std::process::Command::new("rustup");
+    rustup.args(["which", "rustc"]);
+    // The test HOME is private. Resolve the installed compiler before entering
+    // the command sandbox, so the worker does not need the rustup shim there.
+    if std::env::var_os("RUSTUP_HOME").is_none() {
+        if let Some(home) = std::env::var_os("CORTEX_TEST_REAL_HOME") {
+            rustup.env("RUSTUP_HOME", PathBuf::from(home).join(".rustup"));
+        }
+    }
+    let compiler = rustup.output().expect("resolve the pinned rustc");
+    assert!(
+        compiler.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compiler.stderr)
+    );
+    let compiler = std::str::from_utf8(&compiler.stdout).unwrap().trim();
+
+    let p = Project::new_temp("cw-compile-repair");
+    let file = "compile_repair.rs";
+    let broken = "compile_error!(\"fixture compilation failure\");\n";
+    let corrected = "pub fn corrected() {}\n";
+    std::fs::write(p.0.join(file), broken).unwrap();
+    let host = p.host().await;
+    let owner = host
+        .create(
+            "t".into(),
+            "Correct the compilation error".into(),
+            "owner".into(),
+        )
+        .await
+        .unwrap();
+    let store = p.store();
+    store
+        .write(|db| {
+            db.execute(
+                "UPDATE runtime_tasks SET state='EXECUTING', revision=1 WHERE task_id='t'",
+                [],
+            )?;
+            db.execute(
+                "INSERT INTO runtime_nodes VALUES
+                 ('t',1,'n','worker-backend-dev','Correct the source','[]',?,'execution','running','a',NULL)",
+                [json!([file]).to_string()],
+            )?;
+            cortex_core::access::switch_tx(db, "t", "development", "fixture-compile", "acp_set_mode")
+        })
+        .unwrap();
+    let mut route = p.route();
+    route.deadline = Duration::from_secs(20);
+    let worker = host
+        .dispatch(
+            "t".into(),
+            owner,
+            SessionRole::Worker {
+                assignment: "a".into(),
+            },
+            route,
+        )
+        .await
+        .unwrap();
+
+    // Keep the output in command scratch and keep the first compiler diagnostic
+    // line, preserving the real compiler exit code.
+    let compile = [
+        "/bin/sh",
+        "-c",
+        r#"diagnostic=$("$1" --crate-type=lib --emit=metadata --error-format=short "$2" -o "$TMPDIR/compile-repair.rmeta" 2>&1)
+status=$?
+printf '%s\n' "$diagnostic" | /usr/bin/sed -n '1p'
+exit "$status""#,
+        "sh",
+        compiler,
+        file,
+    ];
+    let prompt = call(
+        "__fixture_pipelined_calls",
+        json!({"sequential":true,"calls":[
+            {"id":"broken","tool":"command_run","arguments":{"argv":compile,"request_key":"compile-broken"},
+                "expect":{"/result/isError":false,"/result/structuredContent/settled":true,
+                    "/result/structuredContent/complete":true,"/result/structuredContent/exit_code":1,
+                    "/result/structuredContent/output":"compile_repair.rs:1:1: error: fixture compilation failure\n"}},
+            {"id":"read","tool":"project_read","arguments":{"path":file,"line_numbers":false},
+                "expect":{"/result/structuredContent/content":broken}},
+            {"id":"repair","tool":"project_write","arguments":{"path":file,"content":corrected,
+                "expected_sha256":format!("{:x}", Sha256::digest(broken))},
+                "expect":{"/result/structuredContent/outcome":"written"}},
+            {"id":"fixed","tool":"command_run","arguments":{"argv":compile,"request_key":"compile-fixed"},
+                "expect":{"/result/isError":false,"/result/structuredContent/settled":true,
+                    "/result/structuredContent/complete":true,"/result/structuredContent/exit_code":0}}
+        ]}),
+    );
+    assert_eq!(worker.prompt(&prompt).await.unwrap().stop_reason, "end_turn");
+    assert_eq!(std::fs::read_to_string(p.0.join(file)).unwrap(), corrected);
+    store
+        .read(|db| {
+            assert_eq!(domain::task_tx(db, "t")?, (TaskState::Executing, 1));
+            let assignment: (String, String, i64) = db.query_row(
+                "SELECT assignment_ref,status,revision FROM runtime_nodes WHERE task_id='t'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            assert_eq!(assignment, ("a".to_owned(), "running".to_owned(), 1));
+            Ok(())
+        })
+        .unwrap();
+    worker.shutdown().await.unwrap();
+    close(host).await;
+}
+
 async fn channel_source_project_and_commands() {
     use sha2::{Digest, Sha256};
     use std::os::unix::fs::PermissionsExt;
@@ -10966,9 +11077,9 @@ async fn native_review_requests_missing_execution_evidence() -> bool {
         let targets = packet["evidence_finding_targets"].as_object().unwrap();
         assert!(targets["a"].as_str().unwrap().starts_with("r_"));
         assert!(!targets.contains_key("_review_1"));
+        // Keep the evidence finding schema valid so the runtime evaluates
+        // the unavailable target instead of rejecting the request shape.
         args["findings"][0]["node"] = json!("_review_1");
-        args["findings"][0]["cross_cutting"] = json!(true);
-        args["findings"][0]["files"] = json!(["a.txt"]);
         session.prompt(&format!("call:{}",json!({"name":"result_submit","arguments":with_sections(args),
             "__fixture_expect":{"/result/isError":true,"/result/structuredContent/code":"review_findings_reference","/result/structuredContent/recorded":false}}))).await.unwrap();
         p.store().read(|db| {
@@ -15373,14 +15484,24 @@ async fn recovery_project_operations_and_structured_tool_errors() {
     checked(
         &d,
         "read_batch",
-        json!({"calls":[{"id":"a","tool":"read_report","arguments":{"report_id":"bad"}}]}),
-        json!({"/result/isError":true,"/result/structuredContent/field":"calls[0].arguments.report_id",
-            "/result/structuredContent/tool":"read_report","/result/structuredContent/reason":"string_length"}),
+        json!({"calls":[{"id":"invalid-report","tool":"read_report","arguments":{"report_id":"bad"}}]}),
+        json!({"/error/code":-32602,"/error/data/code":"invalid_arguments",
+            "/error/data/field":"arguments.calls[0].arguments.report_id",
+            "/error/data/reason":"string_length"}),
+        "refusal",
+    )
+    .await;
+    // Keep the member schema valid so the batch byte limit decides the request.
+    checked(
+        &d,
+        "read_batch",
+        json!({"calls":[{"id":"oversize","tool":"project_read","arguments":{
+            "path":"notes.txt","metadata_only":true,"property_names":vec!["X".repeat(256); 128]
+        }}]}),
+        json!({"/result/isError":true,"/result/structuredContent/code":"request_too_large"}),
         "end_turn",
     )
     .await;
-    checked(&d, "read_batch", json!({"calls":[{"id":"a","tool":"list_reports","arguments":{"padding":"x".repeat(33000)}}]}),
-        json!({"/result/isError":true,"/result/structuredContent/code":"request_too_large"}), "end_turn").await;
     // An item reply above 6144 bytes is retained whole and referenced, not inlined.
     // A deferred item is a normal outcome: the batch is complete and not an error.
     {
@@ -17031,6 +17152,13 @@ fn main() {
             println!("Shared-file proposals reached the active scoped writer and unresolved input reached the coordinator.");
             return;
         }
+        if mode == "compile-error-local-correction" {
+            tokio::time::timeout(Duration::from_secs(30), compile_error_local_correction())
+                .await
+                .expect("compile error local correction exceeded deadline");
+            println!("compiler diagnostic and local correction passed in one worker turn");
+            return;
+        }
         if mode == "project-command-tools" {
             tokio::time::timeout(Duration::from_secs(90), channel_source_project_and_commands())
                 .await
@@ -17121,6 +17249,7 @@ fn main() {
             run_case!(project_git_diff_before_first_commit(), 30);
             run_case!(initialized_cortex_transport_loss_ends_the_turn(), 30);
             run_case!(project_read_accepts_both_returned_continuation_columns(), 30);
+            run_case!(compile_error_local_correction(), 30);
             run_case!(channel_source_project_and_commands(), 90);
             run_case!(attachments_reach_the_engine_as_readable_blocks());
             run_case!(host_access_requires_owner_only_when_mode_requires_it());

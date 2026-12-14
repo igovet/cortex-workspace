@@ -13,7 +13,7 @@ pub struct ProjectOwner {
 impl ProjectOwner {
     pub fn acquire(key: &ProjectKey) -> CoreResult<Self> {
         Ok(Self {
-            _lease: AccessLock::acquire(
+            _lease: AccessLock::anchor(
                 &key.anchor_directory().join(".core-owner.lock"),
                 true,
                 true,
@@ -30,7 +30,7 @@ pub struct SchedulerOwner {
 }
 impl SchedulerOwner {
     pub fn acquire(key: &ProjectKey) -> CoreResult<Self> {
-        let lease = AccessLock::acquire(
+        let lease = AccessLock::anchor(
             &key.anchor_directory().join(".scheduler-owner.lock"),
             true,
             true,

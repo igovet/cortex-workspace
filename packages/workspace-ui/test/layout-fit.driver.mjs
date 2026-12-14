@@ -36,6 +36,10 @@ const automatic_owner_hold_conversation_at = review_at("auto-owner-hold");
 const automatic_finish_hold_conversation_at = review_at("auto-finish-hold");
 const RESULT = "document.querySelector('.rcard [data-bar=card]') && document.querySelector('.rcard .rv-checks')";
 const CHANGES = "document.querySelector('.rv-bar [data-bar=action]') && document.querySelector('.evid .l-row')";
+// TaskPage routes a no-Git Changes link to Work details beside the full conversation result.
+const NO_GIT_RESULT = RESULT + " && document.querySelector('.rcard .rv-checks .l-row') && !document.querySelector('.rv-panel, .rv-review-link')";
+const NO_GIT_REVIEW = NO_GIT_RESULT + " && [...document.querySelectorAll('.rcard .rv-card-f button')].some(b=>b.textContent.trim()==='Accept v1')";
+const NO_GIT_READY = NO_GIT_RESULT + " && [...document.querySelectorAll('.rcard .rv-card-f button')].some(b=>b.textContent.trim()==='Close task…')";
 const READY = "document.querySelector('.ready .rcard [data-bar=card]')";
 const HOLD_CARD = "document.querySelector('.chat-review-hold [data-bar=card] button')";
 const HOLD_HEADER = "[...document.querySelectorAll('.titlebar button')].some(b=>b.textContent.trim()==='See what is needed')";
@@ -44,10 +48,10 @@ const STALE_CARD = HOLD_CARD + " && document.querySelector('.rcard .rv-stale')";
 const REPAIR_SENT = "document.querySelector('.ws-hold-quiet')?.textContent.includes('The queue acts on it in its next step.') && !document.querySelector('.chat-review-hold [data-bar=card] button')";
 const SCREENS = [
   ["result-conversation", review_at("rv"), RESULT, OWNER],
-  ["changes-no-git", review_at("rv/changes"), CHANGES, OWNER],
+  ["changes-no-git", review_at("rv/changes"), NO_GIT_REVIEW, OWNER],
   ["changes-git", review_at("rg/changes"), CHANGES + " && document.querySelector('.fhead')", OWNER],
   ["ready-review-and-merge", review_at("rm/changes"), READY, OWNER],
-  ["ready-no-git", review_at("rn/changes"), READY, OWNER],
+  ["ready-no-git", review_at("rn/changes"), NO_GIT_READY, OWNER],
   // Automatic settlement blocked on a required check. The task must explain the hold
   // and keep an explicit Close as is action reachable from the linked task.
   ["automatic-hold", review_at("auto-hold/changes"), HOLD_CHANGES, OWNER],
@@ -220,6 +224,7 @@ const FAULTS = [
   ["disabled primary flat", "primitives", ".btn-primary[aria-disabled=true]{background:none!important;box-shadow:none!important}", null, "lost its shape"],
   ["heading on top of the row above", "primitives", ".l-sect{margin-top:-14px!important}", null, "heading crowds"],
   ["heading off the row edge", "primitives", ".l-sect{padding-inline-start:40px!important}", null, "row edge"],
+  ["result checks outside hover fill", "result-conversation", ".task-conversation .rcard .rv-checks{--inset:0px}", null, "content outside row fill"],
   ["region nested in a scroller", "primitives", ".l-page-body{overflow-y:scroll!important}", null, "another scroller"],
   ["more than three actions", "primitives", null, "const a=document.querySelector('.l-bar-actions');a.append(a.children[0].cloneNode(true),a.children[0].cloneNode(true),a.children[0].cloneNode(true));", "too many actions"],
   ["cut text with no way to read it", "primitives-long", null, "document.querySelectorAll('[data-whole]').forEach(e=>{e.removeAttribute('data-whole');e.removeAttribute('role');e.removeAttribute('tabindex')});", "cut with no way to read it"],
@@ -245,6 +250,8 @@ const REVIEW_SEND = '.dock .composer button[aria-label="Send and reopen"]';
 const REVIEW_FOCUSED = `document.activeElement.matches(${json(REVIEW_FIELD)}) && !document.querySelector('dialog[open]')`;
 const REVIEW_READY = `document.querySelector(${json(REVIEW_SEND)})?.getAttribute('aria-disabled') === null`;
 const WHOLE = "document.querySelector('.rv-more').click()";
+const WHOLE_NO_GIT = ["document.querySelector('.rcard .rcard-b').scrollIntoView({block:'start'})",
+  "document.querySelector('.rcard .rcard-b')?.textContent.includes('общий прогон выполнен отдельно.') && !document.querySelector('.rcard .rv-more')"];
 const LONG_REQUEST = "Пожалуйста, верните прежний порядок пунктов бокового меню и оставьте подписи только у групп. ".repeat(6);
 const FILL = `const f=document.querySelector(${json(REVIEW_FIELD)});f.focus();document.execCommand('insertText',false,${json(LONG_REQUEST)})`;
 const OPEN_HOLD = [press(".titlebar button", "See what is needed"), HOLD_CARD];
@@ -282,11 +289,11 @@ const FLOWS = [
   ["question-radio-centers", stopQuestion + "&structuredQuestion&phone", stopTargets, [["document.querySelector('.dc-opts label [role=radio]').click()", radioCentered], ["document.querySelector('.dc-opts button.opt').click()", radioCentered]], [[390, 844]]],
   ["stopq-choice-position", stopQuestion + "&phone", stopTargets, [["window.answerTop = " + answerOffset + "; document.querySelector('.dc-opts .opt:last-child').click()", "document.querySelector('.dc-opts [aria-checked=true]') && Math.abs((" + answerOffset + ") - window.answerTop) <= 1"]], [[390, 844]]],
   ["task-unknown-state-rechecked", UNKNOWN_AT, UNKNOWN_READY, [[press(".l-task .l-strip button", "Re-check state"), "document.querySelector('.l-task .l-strip-t').textContent.includes('Still not confirmed')"]], FULL],
-  ["changes-whole", review_at("rv/changes"), CHANGES, [[WHOLE, "document.querySelector('.rv-sum.open')"]], OWNER],
+  ["changes-whole", review_at("rv/changes"), NO_GIT_REVIEW, [WHOLE_NO_GIT], OWNER],
   ["changes-git-whole", review_at("rg/changes"), CHANGES, [[WHOLE, "document.querySelector('.rv-sum.open')"]], OWNER],
   ["composer-request-empty", review_at("rg/changes"), CHANGES, [[press(".rv-bar button", "Request changes…"), REVIEW_FOCUSED]], OWNER],
   ["composer-request-filled", review_at("rg/changes"), CHANGES, [[press(".rv-bar button", "Request changes…"), REVIEW_FOCUSED], [FILL, REVIEW_READY]], OWNER],
-  ["dialog-accept-open-checks", review_at("rv/changes"), CHANGES, [[press(".rv-bar button", "Accept v1"), "document.querySelector('dialog[open][data-dialog=\"Accept with open checks\"] [data-bar=dialog]')"]], OWNER],
+  ["dialog-accept-open-checks", review_at("rv/changes"), NO_GIT_REVIEW, [[press(".rcard .rv-card-f button", "Accept v1"), "document.querySelector('dialog[open][data-dialog=\"Accept with open checks\"] [data-bar=dialog]')"]], OWNER],
   ["dialog-merge", review_at("rm/changes"), READY, [[press(".ready button", "Review and merge…"), "document.querySelector('dialog[open][data-dialog=\"Finish task\"] [data-bar=dialog]')"]], OWNER],
   ["dialog-close", review_at("rn/changes"), READY, [[press(".ready button", "Close as is…"), "document.querySelector('dialog[open][data-dialog=\"Close task\"] [data-bar=dialog]')"]], OWNER],
   // Queue decisions moved from the review strip into the pinned Conversation card. Start on Changes
@@ -579,7 +586,7 @@ return {label:(el.getAttribute('aria-label')||el.textContent).trim().slice(0,32)
       ...(name && name.focused && spaced.open && spaced.text === name.text ? [] : [`Space did not open a cut name in a panel: ${json(name)} ${json(spaced)}`])];
     // A dialog opened by a pointer press: the press draws nothing, the control the dialog focuses carries the line, a press clears it.
     await open_state("changes-no-git");
-    const trigger = "[...document.querySelectorAll('.rv-bar button')].find(e=>e.textContent.trim()==='Accept v1')";
+    const trigger = "[...document.querySelectorAll('.rcard .rv-card-f button')].find(e=>e.textContent.trim()==='Accept v1')";
     const pressed = await js(sub(POINTER_PRESS, "SEL", trigger) + FOCUS_LINE);
     await js(trigger + ".click();return 1");
     await wait("document.querySelector('dialog[open][data-dialog=\"Accept with open checks\"] [data-bar=dialog]')");
@@ -627,7 +634,7 @@ return {label:(el.getAttribute('aria-label')||el.textContent).trim().slice(0,32)
       out.push(...(found.body && found.body[1] >= 239.5 ? [] : [`${where}: diff squeezed below 240px: ${json(found.body)}`]));
     } else {
       out.push(...(!found.foot ? [] : [`${where}: comment bar without Git`]));
-      out.push(...(found.applied === 1 ? [] : [`${where}: the no-Git sentence said ${found.applied} times`]));
+      out.push(...(found.fullResults === 1 ? [] : [`${where}: expected one full no-Git result, found ${found.fullResults}`]));
     }
     out.push(...(found.notePanels === 0 || found.notePanels === null ? [] : [`${where}: an empty panel takes the page`]));
     const r1 = n => Math.round(n * 10) / 10;
@@ -658,8 +665,9 @@ return {label:(el.getAttribute('aria-label')||el.textContent).trim().slice(0,32)
         const [query, ready] = STATES[name] ?? FLOWS.filter(f => f[0] === name).map(f => [f[1], f[2]])[0];
         await open_page(query, width, height, ready);
         if (name.endsWith("whole")) {
-          await js(WHOLE + ";return 1");
-          await wait("document.querySelector('.rv-sum.open')");
+          const [script, after] = git ? [WHOLE, "document.querySelector('.rv-sum.open')"] : WHOLE_NO_GIT;
+          await js(script + ";return 1");
+          await wait(after);
           await sleep(.3);
         }
         const found = await js(REVIEW_FACTS);
@@ -669,7 +677,7 @@ return {label:(el.getAttribute('aria-label')||el.textContent).trim().slice(0,32)
       await open_state("result-conversation", width, height);
       const found = await js(REVIEW_FACTS);
       results[`review-result-${width}`] = found;
-      failures[`review-result-${width}`] = [...(found.cardGap !== null && found.cardGap >= 4 ? [] : [`Check manually crowds the counts: ${found.cardGap}`]), ...(!found.rawHeadings ? [] : ["unstyled headings"])];
+      failures[`review-result-${width}`] = [...(found.cardGap !== null && found.cardGap >= 4 ? [] : [`Check manually crowds the result: ${found.cardGap}`]), ...(!found.rawHeadings ? [] : ["unstyled headings"])];
     }
     // The diff keeps its room and meets the bottom bar: a summary allowed to take the whole height must be caught.
     await open_state("changes-git");

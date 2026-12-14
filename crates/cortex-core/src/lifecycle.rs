@@ -8,11 +8,14 @@ use crate::{
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use serde_json::{json, Value};
 
+pub mod admission;
 pub mod automatic;
 pub mod capability_claim;
 pub mod completion;
 pub mod diagnosis;
 pub mod domain;
+pub mod driver_step;
+pub mod execution;
 pub mod effects;
 pub mod liveness;
 pub mod loop_guard;
@@ -51,6 +54,7 @@ pub mod transition;
 pub mod verification_repair;
 pub mod waits;
 pub mod worker_checks;
+pub mod worker_recovery;
 
 pub const MAX_NODES: usize = 64;
 pub const MAX_REVIEW_CYCLES: usize = 3;

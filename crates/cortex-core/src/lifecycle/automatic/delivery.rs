@@ -61,7 +61,9 @@ pub(crate) fn stage_tx(
     }
     facts["references"] = json!(references);
     facts["instruction"] = json!("Identify a genuinely different available approach backed by the retained evidence, or ask about a concrete missing input, authority or scope decision. Never offer retry mechanics, waive review or treat an answer as permission.");
-    let retry = !used && !facts["details"]["no_progress"].is_object();
+    let retry = !used
+        && facts["reason"] != "completion_dropped_failed_check"
+        && !facts["details"]["no_progress"].is_object();
     loop_guard::broken_tx(
         db,
         task,

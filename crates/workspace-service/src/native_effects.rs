@@ -4942,29 +4942,6 @@ fn checked_name(name: &[u8]) -> CoreResult<&str> {
     }
     Ok(name)
 }
-/// Digest of the project: index, HEAD and every listed path (deliverable content,
-/// nested checkouts included). Regular files are hashed in full by streaming within
-/// generous safety bounds (size, total, time); past a bound a file is recorded by size,
-/// mtime and mode with a marker and the observation is incomplete (no waiver); symlinks by their target string;
-/// gitlinks by the commit their checkout is at. Genuinely unreadable content is an
-/// explicit refusal, never a silent pass.
-#[cfg(test)]
-fn tree(
-    root: &Path,
-    paths: &[u8],
-    index: &[u8],
-    head: Option<&[u8]>,
-    heads: &std::collections::BTreeMap<String, String>,
-) -> CoreResult<(String, Flags)> {
-    tree_within(
-        root,
-        paths,
-        index,
-        head,
-        heads,
-        (FILE_LIMIT, TOTAL_LIMIT, TIME_LIMIT),
-    )
-}
 #[cfg(test)]
 fn tree_within(
     root: &Path,

@@ -130,7 +130,7 @@ fn begin_plan(s: &Store, task: &str, proposed: &Value) {
 fn node(id: &str, role: &str, deps: &[&str]) -> Value {
     let mut plan = json!({"tasks":[{"id":id,"role":role,"objective":format!("Work on {id}"),
         "dependencies":deps,"scope":["src"],"model":"auto"}]});
-    support::fill_plan_choices(&mut plan);
+    support::fixture_choices::fill_plan_choices(&mut plan);
     plan["tasks"][0].take()
 }
 
@@ -1116,6 +1116,113 @@ fn active_consultation_plan_preserves_runtime_node_and_gates_new_work() {
 }
 
 #[test]
+fn reopening_one_outcome_is_an_action_even_when_the_plan_is_unchanged() {
+    use cortex_core::{channels, lifecycle::event_tx, ownership::OwnerEpoch};
+    let (_p, s) = setup();
+    let (task, execution) = started(&s, 1);
+    let mut producer = node("fix", "general", &[]);
+    producer["delivers"] = json!(["issue"]);
+    let mut sibling = node("docs", "general", &[]);
+    sibling["scope"] = json!(["docs"]);
+    sibling["delivers"] = json!(["guide"]);
+    begin_plan(&s, &task, &json!({
+        "tasks":[producer,sibling],
+        "verification":[["cargo","test"]],
+        "verification_outcomes_by_command":[{"argv":["cargo","test"],"outcomes":["issue"]}],
+        "outcomes":[{"id":"issue","statement":"Fix issue 7","ready_action":{"repository":"org/repo","issue":7}},
+                    {"id":"guide","statement":"Write the guide"}]
+    }));
+    s.write(|db| {
+        for id in ["fix", "docs"] {
+            let digest = "a".repeat(64);
+            let result = json!({"report_ref":id,"report_digest":digest,"checks":[]});
+            db.execute("INSERT INTO reports VALUES (?,?,'report',?,'now')",
+                (id, &task, format!("{id}.md")))?;
+            db.execute("INSERT INTO editions(report_id,title,summary,author,updated_at,digest,size_bytes)
+                VALUES (?,'Result','Done','worker','now',?,10)", (id, digest))?;
+            db.execute("UPDATE runtime_nodes SET status='completed',assignment_ref=?,result_json=?
+                WHERE task_id=? AND node_id=?", (id, result.to_string(), &task, id))?;
+            event_tx(db, &task, "WORKER_COMPLETED", json!({"assignment_ref":id,"result":result}))?;
+        }
+        Ok(())
+    }).unwrap();
+    say(&s, &execution, "owner-steer", "Issue 7 must also handle empty input.").unwrap();
+    say(&s, &execution, "other", "What did the guide cover?").unwrap();
+    let mut args = active_plan_args(&s);
+    args["request_key"] = json!("reopen");
+    args["invalidate_outcomes"] = json!([{"outcome":"issue","reason":"Empty input is now required."}]);
+    s.write(|db| {
+        let owner = db.query_row("SELECT owner_ref,epoch FROM task_owners WHERE task_id=?", [&task],
+            |r| Ok(OwnerEpoch { owner:r.get(0)?, epoch:r.get(1)? }))?;
+        let credential = channels::issue_tx(db, &task, &owner, channels::Principal::ActiveSteering)?;
+        let channel = &credential.channel_id;
+        db.execute("UPDATE delegation_provisioning SET step='ready',status='ready',engine_session_ref='fixture-session'
+            WHERE channel_id=?", [channel])?;
+        let identity = channels::authenticate(db, channel, credential.secret(), true)?;
+        let through = steering::active_watermark(db, &task, 0)?.unwrap();
+        let (handoff, inputs) = steering::hand_active_tx(db, &task, channel, 0, through)?;
+        assert_eq!(inputs.len(), 2);
+        let receipt = steering::active_action_tx(db, &identity, channel, "steer_plan", &args)?;
+        assert_eq!(receipt["changed"], false);
+        db.execute("INSERT INTO acp_host_sessions(session_id,project_root,task_id,client_info,client_capabilities,mcp_servers,created_at)
+            VALUES ('display','/fixture',?,'{\"name\":\"cortex-native\"}','{}','[]','now')", [&task])?;
+        db.execute("INSERT INTO host_transcript(session_id,seq,kind,text,message_id,created_at)
+            VALUES ('display',0,'agent_message','Reopened issue 7',?,'now')", [format!("{}:reply",identity.attempt)])?;
+        let chunk = event_tx(db, &task, "NATIVE_STEERING_REPLY_CHUNK",
+            json!({"channel_id":channel,"handoff":handoff,"display_session":"display","seq":0}))?;
+        let reply = event_tx(db, &task, "NATIVE_TURN_SETTLED",
+            json!({"channel_id":channel,"stop_reason":"end_turn","handoff":handoff,"reply_chunk":chunk}))?;
+        assert!(steering::confirm_active_tx(db, &task, channel, reply)?);
+        assert!(!steering::confirm_active_tx(db, &task, channel, reply)?);
+        let owed = steering::undelivered(db, &task)?;
+        assert_eq!(owed.len(), 1);
+        assert_eq!(owed[0]["request"], "other");
+        Ok(())
+    }).unwrap();
+    assert_eq!(count(&s, "PLAN_AMENDED"), 0);
+    assert_eq!(count(&s, "OUTCOME_EVIDENCE_INVALIDATED"), 1);
+    assert_eq!(one(&s, "SELECT status FROM runtime_nodes WHERE node_id='fix'"), "pending");
+    assert_eq!(one(&s, "SELECT assignment_ref FROM runtime_nodes WHERE node_id='docs'"), "docs");
+}
+
+#[test]
+fn failed_live_page_does_not_mask_new_input_or_repeat_the_same_turn() {
+    use steering::ClaimBoundary::{Full, Refill};
+    let (_p, store) = setup();
+    let (task, execution) = started(&store, 1);
+    working(&store, &task, "EXECUTING", "execution");
+    say(&store, &execution, "one", "First guidance").unwrap();
+    let failed_through = store
+        .read(|db| {
+            assert!(steering::defer_claim(db, &task, Refill)?);
+            assert!(steering::defer_claim(
+                db,
+                &task,
+                Full { failed_through: 0 }
+            )?);
+            let last = steering::active_watermark(db, &task, 0)?.unwrap();
+            assert!(!steering::defer_claim(
+                db,
+                &task,
+                Full {
+                    failed_through: last
+                }
+            )?);
+            assert_eq!(steering::pending(db, &task)?.len(), 1);
+            Ok(last)
+        })
+        .unwrap();
+    say(&store, &execution, "two", "New guidance").unwrap();
+    store
+        .read(|db| {
+            assert!(steering::defer_claim(db, &task, Full { failed_through })?);
+            assert!(steering::defer_claim(db, &task, Refill)?);
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
 fn an_unobserved_active_handoff_survives_and_only_its_own_committed_reply_can_confirm() {
     use cortex_core::lifecycle::event_tx;
     let (_p, s) = setup();
@@ -2009,4 +2116,97 @@ fn an_owner_message_without_removal_intent_still_asks_the_owner() {
         .unwrap()
         .is_none());
     assert_eq!(count(&s, "OWNER_SCOPE_REDUCTION_CONFIRMED"), 0);
+}
+
+#[test]
+fn a_result_for_the_original_goal_cannot_close_the_task_after_steering() {
+    use cortex_core::{lifecycle::reconciliation, TaskState};
+
+    let (_project, s) = setup();
+    let (task, execution) = started_with(&s, 610, "Export the summary as CSV.");
+    let mut csv = node("csv", "general", &[]);
+    csv["delivers"] = json!(["csv"]);
+    let mut plan = json!({
+        "tasks":[csv],
+        "outcomes":[{"id":"csv","statement":"Export the summary as CSV."}],
+        "verification":[["cargo","test"]],
+    });
+    begin_plan(&s, &task, &plan);
+    let previous = json!({
+        "text":"The CSV export is ready.",
+        "outcomes":[{"id":"csv","status":"done","evidence":"CSV export report"}],
+    });
+    s.write(|db| {
+        db.execute(
+            "UPDATE runtime_nodes SET status='completed',assignment_ref='csv-assignment',result_json=?
+             WHERE task_id=? AND node_id='csv'",
+            (r#"{"report_ref":"csv-report"}"#, &task),
+        )?;
+        // Model the completed execution and verification before the final
+        // result is submitted through the normal reconciliation API.
+        db.execute(
+            "UPDATE runtime_tasks SET state='RECONCILING' WHERE task_id=?",
+            [&task],
+        )?;
+        assert!(reconciliation::goal_met(db, &task, &previous)?);
+        assert_eq!(reconciliation::submit_synthesis_tx(db, &task, &previous)?["recorded"], true);
+        Ok(())
+    })
+    .unwrap();
+
+    const ADDED_OUTCOME: &str = "Also export the summary as JSON.";
+    say(&s, &execution, "add-json", ADDED_OUTCOME).unwrap();
+    s.write(|db| {
+        assert!(steering::apply_pending_tx(db, &task)?);
+        assert!(!steering::apply_pending_tx(db, &task)?);
+        assert_eq!(domain::task_tx(db, &task)?, (TaskState::Planning, 1));
+        let synthesis: Option<String> = db.query_row(
+            "SELECT synthesis FROM runtime_tasks WHERE task_id=?",
+            [&task],
+            |r| r.get(0),
+        )?;
+        assert_eq!(synthesis, None);
+        Ok(())
+    })
+    .unwrap();
+    let mut json_export = node("json", "general", &[]);
+    json_export["delivers"] = json!(["json"]);
+    plan["tasks"].as_array_mut().unwrap().push(json_export);
+    plan["outcomes"].as_array_mut().unwrap().push(json!({
+        "id":"json","statement":ADDED_OUTCOME
+    }));
+    s.write(|db| plan::accept_tx(db, &task, "coordinator", "revised-plan", &plan))
+        .unwrap();
+    s.write(|db| {
+        assert_eq!(domain::task_tx(db, &task)?, (TaskState::PlanReady, 2));
+        assert!(!reconciliation::goal_met(db, &task, &previous)?);
+        assert_eq!(
+            reconciliation::unmet_outcomes(db, &task, &previous["outcomes"])?,
+            vec![json!({"id":"json","statement":ADDED_OUTCOME})]
+        );
+        // Exercise the completion guard even if the old text comes back at
+        // reconciliation. Its retained submission is from the prior plan.
+        db.execute(
+            "UPDATE runtime_tasks SET state='RECONCILING',synthesis=? WHERE task_id=?",
+            (previous["text"].as_str(), &task),
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        s.write(|db| reconciliation::submit_synthesis_tx(db, &task, &previous))
+            .unwrap_err()
+            .code(),
+        "final_outcomes_required"
+    );
+    assert_eq!(
+        s.write(|db| completion::complete_tx(db, &task, &completion::EvidenceSnapshot::default()))
+            .unwrap_err()
+            .code(),
+        "completion_goal_not_met"
+    );
+    assert_eq!(one(&s, "SELECT state FROM runtime_tasks"), "RECONCILING");
+    assert_eq!(count(&s, "SYNTHESIS_SUBMITTED"), 1);
+    assert_eq!(count(&s, "USER_STEERING"), 1);
+    assert_eq!(count(&s, "STEERING_APPLIED"), 1);
 }

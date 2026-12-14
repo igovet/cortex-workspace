@@ -8,7 +8,8 @@
 //! 2. makes `.tmp/` ignored by Git *locally*, in the repository's `info/exclude`, never in
 //!    a tracked file (a project whose own `.gitignore` already ignores it needs nothing;
 //!    a folder outside any repository needs no rule);
-//! 3. returns the path.
+//! 3. excludes existing marker directories locally so confined Git need not read their
+//!    internal ignore files, then returns the scratch path.
 //!
 //! [`variables`] names every temp-directory variable the runtime sets for the processes it
 //! launches. [`scratch`] creates one private, randomly named directory below `.tmp` for a
@@ -271,7 +272,11 @@ fn rule(top: &Path, root: &Path) -> Option<String> {
         let Component::Normal(part) = component else {
             return None;
         };
-        text.push_str(&escape(part.to_str()?));
+        let part = part.to_str()?;
+        if part.contains(['\n', '\r']) {
+            return None;
+        }
+        text.push_str(&escape(part));
         text.push('/');
     }
     text.push_str(DIRECTORY);
@@ -286,7 +291,7 @@ fn ignores(text: &str, rule: &str, at_top: bool) -> bool {
     })
 }
 
-/// Make `<root>/.tmp` ignored by Git without touching any tracked file. Best effort: the
+/// Ignore scratch and existing channel directories locally. Best effort: the
 /// outcome says what happened; a failure never prevents using the directory.
 pub fn ignore_locally(root: &Path) -> Ignored {
     let Some(top) = repository_top(root) else {
@@ -296,9 +301,24 @@ pub fn ignore_locally(root: &Path) -> Ignored {
         return Ignored::Unwritable;
     };
     let at_top = top == root;
-    if fs::read_to_string(root.join(".gitignore"))
-        .is_ok_and(|text| at_top && ignores(&text, &rule, true))
-    {
+    let tracked = fs::read_to_string(root.join(".gitignore")).unwrap_or_default();
+    let scratch_ignored = at_top && ignores(&tracked, &rule, true);
+    // A confined command cannot read the marker's own .gitignore. Skip the
+    // directory at its parent, even when scratch was already excluded.
+    let prefix = rule.trim_end_matches('/').trim_end_matches(DIRECTORY);
+    let markers: Vec<_> = [".cortex", ".cortex-dev"]
+        .into_iter()
+        .filter(|name| {
+            let dir = root.join(name);
+            let ignore = dir.join(".gitignore");
+            fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir())
+                && fs::symlink_metadata(&ignore).is_ok_and(|m| m.is_file() && m.len() == 2)
+                && fs::read(ignore).is_ok_and(|bytes| bytes == b"*\n")
+        })
+        .map(|name| format!("{prefix}{name}/"))
+        .filter(|entry| !at_top || !tracked.lines().any(|line| line == entry.as_str()))
+        .collect();
+    if scratch_ignored && markers.is_empty() {
         return Ignored::Already;
     }
     let Some(file) = exclude_file(&top) else {
@@ -309,7 +329,16 @@ pub fn ignore_locally(root: &Path) -> Ignored {
         Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
         Err(_) => return Ignored::Unwritable,
     };
-    if ignores(&existing, &rule, at_top) {
+    let mut rules = Vec::new();
+    if !scratch_ignored && !ignores(&existing, &rule, at_top) {
+        rules.push(rule);
+    }
+    for entry in markers {
+        if !existing.lines().any(|line| line == entry.as_str()) {
+            rules.push(entry);
+        }
+    }
+    if rules.is_empty() {
         return Ignored::Already;
     }
     let mut addition = String::new();
@@ -320,8 +349,10 @@ pub fn ignore_locally(root: &Path) -> Ignored {
         addition.push_str(MARKER);
         addition.push('\n');
     }
-    addition.push_str(&rule);
-    addition.push('\n');
+    for entry in rules {
+        addition.push_str(&entry);
+        addition.push('\n');
+    }
     let written = (|| -> io::Result<()> {
         if let Some(parent) = file.parent() {
             fs::create_dir_all(parent)?;
@@ -432,6 +463,51 @@ mod tests {
             fs::read_to_string(top.join(".git/info/exclude")).unwrap(),
             exclude
         );
+    }
+
+    #[test]
+    fn confined_git_skips_markers_even_when_scratch_is_already_ignored() {
+        let f = Fixture::new("markers");
+        let top = &f.0;
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .current_dir(top)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert!(output.stderr.is_empty(), "{output:?}");
+            output.stdout
+        };
+        git(&["init", "-q"]);
+        ensure(top).unwrap();
+        for name in [".cortex", ".cortex-dev"] {
+            let dir = top.join(name);
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join("marker"), "").unwrap();
+        }
+        // A directory name alone must not hide any user files.
+        assert_eq!(ensure_reporting(top).unwrap().1, Ignored::Already);
+        for name in [".cortex", ".cortex-dev"] {
+            fs::write(top.join(name).join(".gitignore"), "*\n").unwrap();
+        }
+        fs::write(top.join("README.md"), "visible").unwrap();
+        assert_eq!(ensure_reporting(top).unwrap().1, Ignored::Added);
+        assert_eq!(ensure_reporting(top).unwrap().1, Ignored::Already);
+        // Git cannot rely on the inner file when running under confinement.
+        for name in [".cortex", ".cortex-dev"] {
+            fs::remove_file(top.join(name).join(".gitignore")).unwrap();
+        }
+        let status = git(&[
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+        ]);
+        assert_eq!(status, b"?? README.md\0");
     }
 
     #[test]

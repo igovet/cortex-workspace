@@ -724,22 +724,54 @@ fn rejected(store: &Store, project: &Project, finding: Value) {
 fn a_node_local_rejection_reexecutes_only_that_node() {
     let project = Project::new();
     let store = project.open();
-    rejected(
+    let nodes = ["a", "b", "c"];
+    accept_plan(&store, &nodes);
+    start_nodes(&store, &project.0, &nodes);
+    let argv = ["/usr/bin/grep", "-q", "body", "a.txt"].map(str::to_owned);
+    let check = || {
+        std::process::Command::new(&argv[0])
+            .args(&argv[1..])
+            .current_dir(&project.0)
+            .status()
+            .unwrap()
+            .code()
+    };
+    fs::write(project.0.join("a.txt"), "a omitted required text\n").unwrap();
+    assert_eq!(check(), Some(1));
+    let b = finish(&store, &project.0, &nodes, "b");
+    let b_review = review_node(&store, &project.0, &nodes, "b", 1, approve("b"));
+    let retained = || {
+        store.read(|db| Ok(db.query_row(
+            "SELECT assignment_ref,result_json FROM runtime_nodes
+             WHERE task_id=? AND node_id='b' AND status='completed'",
+            [TASK], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )?)).unwrap()
+    };
+    let b_result = retained();
+    finish(&store, &project.0, &nodes, "a");
+    let rejected_review = review_node(
         &store,
-        &project,
-        json!({"node":"a","files":["a.txt"],"cross_cutting":false,"fix":"Handle the empty case"}),
+        &project.0,
+        &nodes,
+        "a",
+        1,
+        json!({"summary":"required text missing","verdict":"REQUEST_CHANGES","checks":[],
+            "findings":[{"node":"a","files":["a.txt"],"cross_cutting":false,"fix":"Restore the body text"}]}),
     );
+    store.write(|db| outcome_review::queue_tx(db, TASK)).unwrap();
     let why: String = store
         .read(|db| {
             Ok(db.query_row(
-                "SELECT payload_json FROM runtime_events WHERE type='NODE_REVIEW_SETTLED'",
+                "SELECT payload_json FROM runtime_events WHERE type='NODE_REVIEW_SETTLED'
+                 AND json_extract(payload_json,'$.node')='a'",
                 [],
                 |r| r.get(0),
             )?)
         })
         .unwrap();
     assert_eq!(node_status(&store, "a"), "pending", "{why}");
-    assert_eq!(node_status(&store, "b"), "running");
+    assert_eq!(retained(), b_result);
+    assert_eq!(node_status(&store, "c"), "running");
     assert_eq!(state(&store), "EXECUTING");
     assert_eq!(count(&store, "ASSIGNMENT_RETRIED"), 1);
     // No full replan, no review-cycle repair node, no evidence-only continuation.
@@ -751,7 +783,7 @@ fn a_node_local_rejection_reexecutes_only_that_node() {
         .read(|db| Ok(node_review::repair_context(db, TASK, 1, "a")?))
         .unwrap()
         .unwrap();
-    assert_eq!(context["findings"][0]["fix"], "Handle the empty case");
+    assert_eq!(context["findings"][0]["fix"], "Restore the body text");
     assert!(store
         .read(|db| Ok(node_review::repair_context(db, TASK, 1, "b")?))
         .unwrap()
@@ -761,6 +793,75 @@ fn a_node_local_rejection_reexecutes_only_that_node() {
         .write(|db| outcome_review::queue_tx(db, TASK))
         .unwrap();
     assert_eq!(count(&store, "ASSIGNMENT_RETRIED"), 1);
+
+    store.write(|db| bind_attempt(db, "a", "repair-a", "worker-backend-dev")).unwrap();
+    fs::write(project.0.join("a.txt"), "a corrected body\n").unwrap();
+    store.write(|db| {
+        event_tx(db, TASK, "NATIVE_PROJECT_WRITTEN", json!({
+            "channel_id":"channel-repair-a","path":"a.txt"
+        }))?;
+        Ok(())
+    }).unwrap();
+    let mut repaired = observe(&project.0, &nodes).0;
+    submit_result(
+        &store,
+        "repair-a",
+        &mut repaired,
+        json!({"summary":"Restored the required text in a.txt","checks":[]}),
+    );
+    let repeated_review = review_node(&store, &project.0, &nodes, "a", 2, approve("a"));
+    assert_ne!(repeated_review, rejected_review);
+    store.write(|db| outcome_review::queue_tx(db, TASK)).unwrap();
+    assert_eq!(retained(), b_result);
+    assert_eq!(observe(&project.0, &nodes).0.task_files["b.txt"], b.task_files["b.txt"]);
+    assert_eq!(count(&store, "ASSIGNMENT_RETRIED"), 1);
+
+    let mut snapshot = finish(&store, &project.0, &nodes, "c");
+    let final_node = begin_final(&store, &snapshot);
+    let (_, hashes) = observe(&project.0, &nodes);
+    let packet = final_packet(&store, &hashes);
+    let reviews = packet["node_reviews"]["retained"].as_array().unwrap();
+    assert!(reviews.iter().any(|entry| entry["review"] == repeated_review));
+    assert!(reviews.iter().any(|entry| entry["review"] == b_review));
+    store.write(|db| {
+        event_tx(db, TASK, "REVIEW_PACKET", json!({
+            "assignment_ref":"final-review","node":final_node,
+            "packet":packet,"binding":packet["review_binding"]
+        }))?;
+        completion::start_review_tx(db, TASK, "final-review", &snapshot)?;
+        for (path, hash) in &hashes {
+            db.execute(
+                "INSERT INTO runtime_requests VALUES (?, ?, 'channel-final-review', 'native_file_read', 'fixture-read', ?)",
+                (TASK, format!("file-read:{:x}", Sha256::digest(path.as_bytes())),
+                    json!({"sha256":hash,"complete":true,"content":"text"}).to_string()),
+            )?;
+        }
+        Ok(())
+    }).unwrap();
+    submit_result(
+        &store,
+        "final-review",
+        &mut snapshot,
+        json!({"summary":"The repaired and retained results satisfy the goal", "checks":[],
+            "verdict":"APPROVE","goal_coverage":[{"id":"goal","delivered":true}]}),
+    );
+    store.write(|db| cortex_core::lifecycle::review::advance_tx(db, TASK)).unwrap();
+    assert_eq!(state(&store), "VERIFYING");
+    let exit_code = check();
+    assert_eq!(exit_code, Some(0));
+    let key = "checked-repaired-a";
+    store.write(|db| {
+        completion::retain_check_tx(
+            db, TASK, &cortex_core::ownership::OwnerEpoch { owner:"owner".into(), epoch:1 },
+            key, &argv,
+            &cortex_core::ports::CommandObservation { complete:true, exit_code, receipt_ref:key.into() },
+            &snapshot,
+        )?;
+        assert!(completion::record_verification_tx(db, TASK, &[key.into()], &snapshot)?);
+        Ok(())
+    }).unwrap();
+    assert_eq!(count(&store, "VERIFICATION_PASSED"), 1);
+    assert_eq!(retained(), b_result);
 }
 
 #[test]

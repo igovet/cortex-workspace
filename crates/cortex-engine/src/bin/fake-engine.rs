@@ -2523,8 +2523,8 @@ pub async fn main() {
                                 "tasks":[{"id":"work","role":"general","objective":"Deliver both planning requirements",
                                     "dependencies":[],"scope":["work.txt"],"model":"auto","delivers":["goal","first_owner","second_owner"]}],
                                 "outcomes":[{"id":"goal","statement":"The requested change is made"},
-                                    {"id":"first_owner","statement":"The first planning requirement is delivered"},
-                                    {"id":"second_owner","statement":"The second planning requirement is delivered"}],
+                                    {"id":"first_owner","statement":"Add the first planning requirement"},
+                                    {"id":"second_owner","statement":"Add the second planning requirement"}],
                                 "verification":[["/usr/bin/cmp","/dev/null","/dev/null"]]}}}),
                             mode,
                         );

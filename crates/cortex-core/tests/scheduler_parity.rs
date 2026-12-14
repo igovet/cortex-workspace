@@ -615,6 +615,71 @@ fn access_conflict_wait_rechecks_once_per_deadline_and_resumes_same_attempt() {
     .unwrap();
 }
 #[test]
+fn queued_access_released_before_inspection_still_triggers_readmission() {
+    use cortex_core::lifecycle::{
+        admission::{after_claim_tx, Admission, ClaimContext},
+        driver_step::{DriverStep, WaitReason},
+    };
+    let (_p, store, owner) = setup();
+    TaskMachine::new(&store)
+        .create("peer", "other task", "owner")
+        .unwrap();
+    let decision = store
+        .write(|db| {
+            db.execute("UPDATE runtime_tasks SET state='EXECUTING',revision=1", [])?;
+            node(db, "peer", "holder", "worker-backend-dev", &["one"], &[])?;
+            node(db, "peer", "request", "worker-backend-dev", &["two"], &[])?;
+            bind(db, "peer", "holder", "a", "xa", "ca")?;
+            bind(db, "peer", "request", "b", "xb", "cb")?;
+            // The peer waits on one/file and queues for three/file in the same request.
+            let paths = ["one/file".into(), "three/file".into()];
+            let pending = request_access_tx(db, "peer", "cb", "both", &paths)?;
+            assert_eq!(pending["reason"], "active_writer_conflict");
+            node(db, "t", "next", "worker-backend-dev", &["three"], &[])?;
+            let context = ClaimContext {
+                state: cortex_core::TaskState::Executing,
+                revision: 1,
+                claim_started: NativePolicy::default().now_seconds,
+                active: false,
+                preserved_wait: false,
+                checkout_wait: false,
+                checkout_decision: false,
+            };
+            assert!(claim_ready_tx(db, "t", &owner, "native-host", &Allow)?.is_empty());
+            assert!(write_conflict_tx(db, "t")?.is_none());
+            after_claim_tx(db, "t", context, Vec::new())
+        })
+        .unwrap();
+    // The request is gone by the time the pump looks up the holder. A bare
+    // ObserveHolding would now report a dead end instead of rechecking.
+    store
+        .write(|db| {
+            cancel_tx(
+                db,
+                "peer",
+                Some("b"),
+                "worker_stopped_by_owner",
+                "cancelled",
+            )?;
+            assert_eq!(claim_obstacles_tx(db, "t", 0.0)?[0]["reason"], "claimable");
+            Ok(())
+        })
+        .unwrap();
+    assert!(matches!(
+        decision,
+        Admission::Step(DriverStep::Wait {
+            reason: WaitReason::WriteConflict,
+            revision: Some(1),
+            ..
+        })
+    ));
+    let claims = store
+        .write(|db| claim_ready_tx(db, "t", &owner, "native-host", &Allow))
+        .unwrap();
+    assert_eq!(names(&store, &claims), ["next"]);
+}
+
+#[test]
 fn shared_file_waiters_are_visible_to_the_exact_same_owner_holder() {
     let (_p, store, _) = setup();
     TaskMachine::new(&store)

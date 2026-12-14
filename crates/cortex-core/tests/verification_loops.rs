@@ -1142,6 +1142,57 @@ fn verify_argv(
     })
     .unwrap();
 }
+#[test]
+fn replacing_a_failed_check_routes_one_owner_question_before_another_synthesis() {
+    let (_p, s, o, mut e) = setup();
+    e.artifacts.insert("r".into(), "f".repeat(64));
+    verify_argv(&s, &o, &e, "failed", &["cargo", "test"], 1);
+    let repair = json!({"verification":[["cargo","check"]]});
+    s.write(|db| submit_verification_tx(db, "t", "coordinator", "repair", &repair))
+        .unwrap();
+    verify_argv(&s, &o, &e, "check", &["cargo", "check"], 0);
+    let synthesis = json!({"outcomes":[{"id":"goal","status":"done","evidence":"r"}],
+        "text":"Done","not_verified":[{"item":"cargo test","blocker":"The original check failed."}]});
+    s.write(|db| submit_synthesis_tx(db, "t", &synthesis))
+        .unwrap();
+    let error = s.write(|db| complete_tx(db, "t", &e)).unwrap_err();
+    assert_eq!(error.code(), "completion_dropped_failed_check");
+    s.write(|db| {
+        record_driver_stop_tx(db, "t", &error)?;
+        for _ in 0..2 {
+            assert_eq!(
+                lifecycle::domain::stop_tx(db, "t", error.code())?,
+                cortex_core::TaskState::WaitingUser
+            );
+        }
+        assert!(lifecycle::question_routing::pending(db, "t")?);
+        assert!(lifecycle::automatic::owed(db, "t")?.is_none());
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        s.write(|db| submit_synthesis_tx(db, "t", &synthesis))
+            .unwrap_err()
+            .code(),
+        "synthesis_not_expected"
+    );
+    let requests = events(&s, "OWNER_ROUTING_QUESTION_REQUESTED");
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["retry"], false);
+    assert_eq!(requests[0]["facts"]["items"], json!(["cargo test"]));
+    assert_eq!(events(&s, "SYNTHESIS_SUBMITTED").len(), 1);
+    assert_eq!(events(&s, "VERIFICATION_PASSED").len(), 1);
+    s.write(|db| {
+        answer_delivery_input(db, "t")?;
+        assert_eq!(
+            dropped_failures_tx(db, "t")?,
+            vec![json!(["cargo", "test"])]
+        );
+        Ok(())
+    })
+    .unwrap();
+}
+
 /// The owner accepted a failing command as a disclosed unverified limit after a
 /// loop question (`LOOP_BROKEN` action `accept_unverified`): the repair may leave it
 /// out and the task completes, with the limit under Not verified and never a pass.

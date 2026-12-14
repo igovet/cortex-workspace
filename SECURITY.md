@@ -4,6 +4,16 @@ Desktop activation retries a short store access conflict only before the
 executor starts work. A conflicting scheduler owner still blocks activation.
 Displaying unverified and unrun checks separately does not change acceptance.
 
+An owner message can wake a task waiting for a file. The wake grants no
+access. Before issuing new execution assignments, the driver checks for
+outstanding live input in the claim transaction. An unsuccessful handoff
+does not acknowledge the message. Ordinary delivery remains mandatory.
+
+Core validates ownership and the observed revision before committing a batch.
+Only runtime decisions can dispatch assignments. The service renders those
+decisions for clients without accepting that representation as input.
+A superseded verification pass cannot clear an unknown command outcome.
+
 Before retrying a lost worker, the scheduler checks the recorded actions
 on that attempt's channels. Delivery of a host reply alone cannot settle a
 command. The scheduler checks the enclosed command reference and outcome.
@@ -35,6 +45,12 @@ review report, missing outcomes, verification and owner input window.
 Recovery preserves owner pauses and the consultation budget. A current
 command's recorded uncertainty stays in force until the same channel,
 request, operation and command reference show a consistent settled exit.
+
+For a running read-only command with no additional scoped authority, the
+service authenticates the channel on a fresh database snapshot. This keeps
+renewal independent of the write queue. The next check sees a committed
+revocation. The service still checks launch authorization on the writer and
+stops the command if it cannot confirm authority within the existing deadline.
 
 Coordinator recovery follows bounded consultations. A changed authenticated
 diagnosis permits ordinary planning while retaining every required outcome and
@@ -530,6 +546,14 @@ checks the saved task and sprint under the existing machine-state lock; an
 already recorded link can be acknowledged without editing a started task.
 The draft receipt alone does not confirm membership.
 
+During a running catalogue refresh, Settings reads use the existing shared configuration
+lock to avoid observing partially installed cleanup records. Readers never replay the
+journal. An unfinished journal still prevents reporting a completed cleanup.
+
+The desktop close barrier treats command output, edit diffs, file lease status, the
+live sprint graph and short text polling as reads. Unrecognized operations still
+require acknowledgement. A failed write keeps the window open without replaying it.
+
 Workspace model catalogues distinguish connection readiness from policy permission:
 engine/model denials make routes unselectable for new work. Displayed unknown
 usage is Unavailable, not zero; it grants no quota or execution authority.
@@ -895,6 +919,9 @@ authorizes exec. A supervisor that outlives the service can retain exit and
 output. A service-unit stop can terminate both. Recovery classifies a provably
 unreleased payload as not started and a gone group with no final status as an
 unknown outcome. It never gives either a successful receipt.
+For a retired command with recorded uncertainty, an unchanged baseline or
+an older approval cannot replace a current independent checkout review.
+Completion checks that review and the verification of the same revision.
 Before retrying a stopped worker, the scheduler checks its question state and
 effect receipts in one transaction. Explicit uncertainty overrides a complete
 transport envelope. A restart marker alone cannot establish a command exit.
@@ -1250,13 +1277,21 @@ exactly. Reuse requires confirmed process exit, channel revocation, settled
 commands and a matching checkout checkpoint.
 
 The live steering turn that handles a Send now message during execution has only
-read tools and the two scoped steering tools; steering text never grants an
-assignment, route, approval or write reservation, `steer_plan` is validated against
-the retained plan digest, full dependency graph, role/scope policy and `deny-write`
-rules, while previously claimed nodes, results and review and verification
-obligations stay binding. A targeted amendment is merged with the retained plan
-inside that transaction; omission is not removal. It does not replay a permission
-decision or grant new consent. The pinned Codex adapter may send a standalone
+read tools and scoped steering tools. Steering text never grants an assignment,
+route, approval or write reservation. Cortex checks `steer_plan` against the
+retained plan digest, full dependency graph, role and scope policy and
+`deny-write` rules. Targeted edits preserve unmentioned work and cannot
+rewrite claimed steps. Review and verification obligations remain binding.
+
+An owner update can invalidate evidence for a specific `ready_action` outcome.
+Reopening its completed producer requires a matching execution and report,
+released capacity and no dependent step past pending. For live delivery,
+`OUTCOME_EVIDENCE_INVALIDATED` counts as an action only within the handoff
+that carried the matching owner request, with a reference to the source event
+and a previous execution. An invalidation alone grants no consent and cannot
+clear an unresolved amendment refusal.
+
+The pinned Codex adapter may send a standalone
 Cortex MCP approval before naming a tool. The service selects only `allow_once`
 for the authenticated live steering coordinator, for its own session and Cortex
 server, and only for the expected standalone request shape. The gateway still
@@ -2277,7 +2312,11 @@ live-store mutations. That check cannot inspect arbitrary shell program effects.
 Native permission handling classifies home
 database files, sidecars and lock files as live-store targets. A verified
 location marker carries only binding data and gets
-the private-state classification. Direct project gateway writes, edits and
+the private-state classification. On local Linux filesystems Cortex takes
+the same exclusive advisory locks on existing checkout lock files through
+read-only descriptors. Ownership, file identity, permissions and link checks
+still apply. Missing locks require creation in the private marker directory.
+Direct project gateway writes, edits and
 deletions refuse live-store paths in every access mode. The unscoped Auto host
 command route runs with the owner's permissions. See [storage locations and
 relocation](docs/project/storage.md#where-the-database-lives-and-how-it-moves).
@@ -4049,6 +4088,8 @@ memory-backed, so orchestration never writes there. For every project it works o
 - makes Git ignore it *locally*: one rule in the repository's `info/exclude` (shared by linked
   worktrees), never an edit of a tracked file, and nothing when the project's own `.gitignore`
   already ignores it or the folder is in no repository;
+- adds local, project-relative Git exclusions for existing `.cortex` and `.cortex-dev`
+  directories so Git can skip them without reading private files. Access rules stay unchanged;
 - points `TMPDIR`, `TMP`, `TEMP`, `TEMPDIR`, `GOTMPDIR`, `SQLITE_TMPDIR`, `DOCKER_TMPDIR`,
   `npm_config_tmp` and `CLAUDE_CODE_TMPDIR` of every engine session at `.tmp`, and those of every
   command at its own fresh `0700` directory inside it, removed when the command ends;

@@ -43,6 +43,14 @@ files. Published Markdown, drafts, and the newest-first `pipeline.md` live in
 the home store beside its live index. Back up the channel's projects directory
 as well as the checkout. A checkout archive alone does not preserve task history.
 
+On local Linux filesystems, reopening a relocated project uses the existing
+`.access.lock`, `.core-owner.lock` and `.scheduler-owner.lock` in the marker
+directory without writing to them. The service still takes the required
+locks before opening the writable home store. A read-only checkout can
+therefore display saved history and pending questions. Creating a missing
+marker or lock, relocating an old store and changing checkout files require
+write access to the project.
+
 The Workspace service keeps sidebar read status in its own private,
 channel-local machine state under `sidebar/seen.sqlite3`. This database is
 separate from the project stores; it does not change their storage format or
@@ -153,7 +161,9 @@ writable `Initialize` open creates `<project>/.cortex/.gitignore` or its Dev cou
 ignores itself) when it is absent. It is written without following a link and
 never replaced, so an existing file is left as it is; read-only and inspection
 opens never create it. The project's tracked `.gitignore` and `.git/info/exclude`
-are not changed for this.
+are unchanged by the store open. Separately, runtime scratch setup adds local
+Git exclusions for existing marker directories so confined commands can skip
+them without reading their internal ignore files.
 
 A normal writable `Store::open(.., OpenMode::Initialize)` installs additive schema
 groups and upgrades format 11 to 12 under the migration lock with a verified

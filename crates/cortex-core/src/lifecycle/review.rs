@@ -1250,27 +1250,121 @@ fn file_owners<'a>(
     Some(owners)
 }
 
-/// The current branches that own the failing `files` of a runtime verification failure,
-/// each with the files it owns, by the same plan-time scopes and per-file owner rule a
-/// review repair uses. None when there is no current branch, a path is not a safe
-/// project path, or a file has no owner.
-pub(super) fn verification_failure_owners(
-    db: &rusqlite::Connection,
-    task: &str,
-    revision: i64,
-    files: &[String],
-) -> CoreResult<Option<BTreeMap<String, Vec<String>>>> {
-    let scopes = effective_repair_scopes(db, task, revision)?;
-    if scopes.is_empty() || files.is_empty() || files.iter().any(|p| !safe_finding_path(p)) {
-        return Ok(None);
+/// Snapshot of the current execution branches. Review and verification use
+/// the same scopes for ownership and dispatch, and preserve the original
+/// dependency order between affected branches even across retained nodes.
+pub(super) struct RepairGraph {
+    rows: Vec<RepairRow>,
+    scopes: BTreeMap<String, Vec<String>>,
+    parents: BTreeMap<String, Vec<String>>,
+}
+
+impl RepairGraph {
+    pub(super) fn load(db: &Connection, task: &str, revision: i64) -> CoreResult<(Value, Self)> {
+        let (plan, rows) = repair_rows(db, task, revision)?;
+        let scopes = repair_scopes(db, task, &rows)?;
+        let mut parents = BTreeMap::new();
+        for (id, _, _, deps, _) in &rows {
+            parents.insert(id.clone(), strings(&serde_json::from_str::<Value>(deps)?)?);
+        }
+        Ok((
+            plan,
+            Self {
+                rows,
+                scopes,
+                parents,
+            },
+        ))
     }
-    let paths = files.iter().map(String::as_str).collect::<Vec<_>>();
-    Ok(file_owners(None, &scopes, &paths, false).map(|owners| {
-        owners
-            .into_iter()
-            .map(|(node, files)| (node.to_owned(), files))
+
+    pub(super) fn verification_owners(
+        &self,
+        files: &[String],
+    ) -> Option<BTreeMap<&str, Vec<String>>> {
+        if files.is_empty() || files.iter().any(|p| !safe_finding_path(p)) {
+            return None;
+        }
+        let paths = files.iter().map(String::as_str).collect::<Vec<_>>();
+        file_owners(None, &self.scopes, &paths, false)
+    }
+
+    pub(super) fn dependencies<T>(
+        &self,
+        id: &str,
+        cycle: i64,
+        affected: &BTreeMap<String, T>,
+    ) -> Vec<String> {
+        let mut ancestors = BTreeSet::new();
+        let mut pending = self.parents[id].clone();
+        while let Some(p) = pending.pop() {
+            if ancestors.insert(p.clone()) {
+                pending.extend(self.parents.get(&p).cloned().unwrap_or_default());
+            }
+        }
+        self.rows
+            .iter()
+            .filter(|(parent, ..)| ancestors.contains(parent) && affected.contains_key(parent))
+            .map(|(parent, ..)| format!("_fix_{cycle}_{parent}"))
             .collect()
-    }))
+    }
+
+    pub(super) fn branch(&self, id: &str) -> CoreResult<(&str, &[String])> {
+        let (_, role, ..) = self
+            .rows
+            .iter()
+            .find(|(node, ..)| node == id)
+            .ok_or(CoreError::Refused("execution_nodes_missing"))?;
+        Ok((role, &self.scopes[id]))
+    }
+}
+
+#[test]
+fn targeted_repairs_preserve_only_affected_dependencies() -> CoreResult<()> {
+    let db = Connection::open_in_memory()?;
+    db.execute_batch(
+        r#"CREATE TABLE runtime_tasks(task_id,plan_json);
+        CREATE TABLE runtime_nodes(task_id,revision,node_id,role,scope_json,dependencies_json,assignment_ref,stage);
+        INSERT INTO runtime_tasks VALUES ('t','{"tasks":[{"id":"api"},{"id":"impl"},{"id":"docs"},{"id":"tests"}]}');
+        INSERT INTO runtime_nodes VALUES
+            ('t',1,'api','worker-general','["api"]','[]',NULL,'execution'),
+            ('t',1,'impl','worker-general','["src"]','["api"]',NULL,'execution'),
+            ('t',1,'docs','worker-general','["docs"]','["api"]',NULL,'execution'),
+            ('t',1,'tests','worker-general','["tests"]','["impl"]',NULL,'execution'),
+            ('t',1,'_fix_1_api','worker-general','["."]','[]',NULL,'execution');"#,
+    )?;
+    let (_, graph) = RepairGraph::load(&db, "t", 1)?;
+    let files = vec![String::from("api/types.rs"), String::from("tests/check.rs")];
+    let result = json!({"findings":[{"node":"api","files":files,"fix":"update contract"}]});
+    let review = repair_routes(&db, "t", 1, 2, &result, &graph.scopes)?;
+    assert_eq!(review.fallback, None);
+    let verification = graph
+        .verification_owners(&files)
+        .unwrap()
+        .into_iter()
+        .map(|(id, files)| (id.to_owned(), files))
+        .collect::<BTreeMap<_, _>>();
+    assert_eq!(
+        verification.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["api", "tests"]
+    );
+    assert!(review.grouped.keys().eq(verification.keys()));
+    assert_eq!(
+        graph.dependencies("tests", 2, &review.grouped),
+        ["_fix_2_api"]
+    );
+    assert_eq!(
+        graph.dependencies("tests", 2, &verification),
+        ["_fix_2_api"]
+    );
+    assert!(graph.dependencies("api", 2, &verification).is_empty());
+    assert!(graph
+        .dependencies("tests", 2, &BTreeMap::from([("tests".into(), ())]))
+        .is_empty());
+    assert!(graph.verification_owners(&["unowned.rs".into()]).is_none());
+    assert!(graph
+        .verification_owners(&["api/../outside".into()])
+        .is_none());
+    Ok(())
 }
 
 /// The routing a runtime-created repair of `id` inherits: the original node's domain
@@ -1399,11 +1493,19 @@ pub(super) fn effective_repair_scopes(
     task: &str,
     revision: i64,
 ) -> CoreResult<BTreeMap<String, Vec<String>>> {
+    repair_scopes(db, task, &repair_rows(db, task, revision)?.1)
+}
+
+fn repair_scopes(
+    db: &Connection,
+    task: &str,
+    rows: &[RepairRow],
+) -> CoreResult<BTreeMap<String, Vec<String>>> {
     let mut scopes = BTreeMap::new();
-    for (node, _, scope, _, assignment) in repair_rows(db, task, revision)?.1 {
+    for (node, _, scope, _, assignment) in rows {
         scopes.insert(
-            node,
-            effective_scope_tx(db, task, assignment.as_deref(), &scope)?,
+            node.clone(),
+            effective_scope_tx(db, task, assignment.as_deref(), scope)?,
         );
     }
     Ok(scopes)
@@ -2014,9 +2116,9 @@ pub fn checkout_drift_tx(
         "last_refusal":refusals.last().cloned().flatten()}),
     ))
 }
-/// One finding's identity: the plan task, its files and the requested fix, with
-/// case and spacing normalized.
-fn finding_key(finding: &Value) -> (String, Vec<String>, String) {
+/// Keep the submitted node and check distinct when merging parallel slices.
+/// Two missing checks on one producer can have the same request and no files.
+fn finding_key(finding: &Value) -> (String, Vec<String>, String, Option<String>) {
     let mut files: Vec<String> = finding["files"]
         .as_array()
         .into_iter()
@@ -2035,14 +2137,15 @@ fn finding_key(finding: &Value) -> (String, Vec<String>, String) {
         finding["node"].as_str().unwrap_or("").to_owned(),
         files,
         fix,
+        finding["check_id"].as_str().map(str::to_owned),
     )
 }
 /// A finding's identity across revisions: its files and requested fix. A replan may
 /// rename the plan task that owns the same files, so the node is left out.
 fn finding_subject(finding: &Value) -> (Vec<String>, String) {
-    let (node, files, fix) = finding_key(finding);
+    let (node, files, fix, check) = finding_key(finding);
     if evidence_finding(finding) {
-        let subject = json!([base_node(&node), finding.get("check_id"), fix]).to_string();
+        let subject = json!([base_node(&node), check, fix]).to_string();
         return (files, subject);
     }
     (files, fix)
@@ -2214,12 +2317,22 @@ fn no_progress_tx(
     {
         return Ok(Some(("unchanged_files", revision)));
     }
-    let keys = |v: &Value| -> BTreeSet<(String, Vec<String>, String)> {
+    let keys = |v: &Value| -> BTreeSet<_> {
         v["findings"]
             .as_array()
             .into_iter()
             .flatten()
-            .map(finding_key)
+            .map(|finding| {
+                let (node, files, fix, check) = finding_key(finding);
+                // A reviewer can name the latest repair instead of its original
+                // producer. Changing the fix cycle does not change the problem.
+                let owner = if plan_review {
+                    node
+                } else {
+                    base_node(&node).to_owned()
+                };
+                (owner, files, fix, check)
+            })
             .collect()
     };
     let current = keys(result);
@@ -2228,6 +2341,43 @@ fn no_progress_tx(
     }
     Ok(None)
 }
+#[test]
+fn repeated_review_tracks_the_repaired_branch_and_the_exact_check() -> CoreResult<()> {
+    let mut store = Connection::open_in_memory()?;
+    let db = store.transaction()?;
+    db.execute_batch(
+        "CREATE TABLE runtime_events(task_id,type,id,payload_json);
+         CREATE TABLE runtime_nodes(task_id,revision,node_id,stage,status,result_json);",
+    )?;
+    let first = json!({"node":"B","files":["src/lib.rs"],"fix":"Handle empty input"});
+    let mut repeat = first.clone();
+    repeat["node"] = json!("_fix_1_B");
+    repeat["fix"] = json!("handle  EMPTY input");
+    let check = json!({"node":"D","type":"evidence","files":[],"check_id":"consumer",
+        "fix":"Supply the observed result"});
+    let mut other = check.clone();
+    other["check_id"] = json!("integration");
+    assert_ne!(finding_key(&check), finding_key(&other));
+    for (prior, next, repeated) in [
+        (&first, &repeat, true),
+        (&check, &other, false),
+        (&check, &check, true),
+    ] {
+        let previous = json!({"verdict":"REQUEST_CHANGES","findings":[prior]});
+        db.execute("DELETE FROM runtime_nodes", [])?;
+        db.execute(
+            "INSERT INTO runtime_nodes VALUES ('t',1,'_review_1','review','completed',?)",
+            [previous.to_string()],
+        )?;
+        let current = json!({"verdict":"REQUEST_CHANGES","findings":[next]});
+        assert_eq!(
+            no_progress_tx(&db, "t", 1, "_review_2", &current)?,
+            repeated.then_some(("repeated_findings", 1)),
+        );
+    }
+    Ok(())
+}
+
 /// A fresh budget is earned by a verified stage followed by an owner decision
 /// and observed review of work outside that stage's declared execution paths.
 fn owner_stage_review_budget_tx(
@@ -3289,7 +3439,10 @@ fn legacy_merge_order_requires_the_bound_completed_inspection() -> CoreResult<()
     let plan = json!({"outcomes":[{"id":"result","statement":"Original outcome"}]});
     let pending = json!({"id":"result","statement":"Original outcome","after_verification":true});
     let approval = json!({"verdict":"APPROVE","goal_coverage":[{"id":"result","delivered":false}]});
-    db.execute("INSERT INTO runtime_tasks VALUES ('t',?)", [plan.to_string()])?;
+    db.execute(
+        "INSERT INTO runtime_tasks VALUES ('t',?)",
+        [plan.to_string()],
+    )?;
     let decide = || approval_outcomes(&db, "t", 5, &plan, &approval, false);
     db.execute("INSERT INTO runtime_events VALUES (1,'t','WORKSPACE_MERGE_HANDOFF_VALIDATED','runtime',?)",
         [json!({"epoch":1,"phase":"staged","revision":5,"after_verification":pending,"inspection_nodes":["inspect"]}).to_string()])?;
@@ -3297,7 +3450,10 @@ fn legacy_merge_order_requires_the_bound_completed_inspection() -> CoreResult<()
     db.execute("INSERT INTO runtime_events VALUES (2,'t','NATIVE_WORKER_BRIEF_RETAINED','runtime',?)",
         [json!({"brief":{"active_task_merge":{"validation_event":1},"merge_inspection":true,"node":"inspect","assignment_ref":"a"}}).to_string()])?;
     assert_eq!(decide()?, (vec![], vec![pending]));
-    db.execute("INSERT INTO runtime_events VALUES (3,'t','USER_STEERING','runtime','{}')", [])?;
+    db.execute(
+        "INSERT INTO runtime_events VALUES (3,'t','USER_STEERING','runtime','{}')",
+        [],
+    )?;
     assert_eq!(decide()?.0.len(), 1);
     Ok(())
 }
@@ -3455,8 +3611,7 @@ pub fn advance_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
                         "no_progress":no_progress.clone()}),
                 )?;
                 let mut returned = no_progress.is_none()
-                    && previous_best
-                        .is_none_or(|best| (undelivered.len() as i64) < best)
+                    && previous_best.is_none_or(|best| (undelivered.len() as i64) < best)
                     && domain::return_to_coordinator_tx(db, task, "goal_not_met")?;
                 if no_progress.is_none() && !returned {
                     if let Some(delivery) = verified {
@@ -3828,8 +3983,6 @@ pub fn advance_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
 }
 
 struct RepairRoutes<'a> {
-    scopes: BTreeMap<String, Vec<String>>,
-    parents: BTreeMap<String, Vec<String>>,
     grouped: BTreeMap<String, Vec<(&'a Value, Vec<String>, String)>>,
     fallback: Option<&'static str>,
     objectives: BTreeMap<String, String>,
@@ -3843,18 +3996,9 @@ fn repair_routes<'a>(
     revision: i64,
     cycle: i64,
     result: &'a Value,
-    rows: &[RepairRow],
+    scopes: &BTreeMap<String, Vec<String>>,
 ) -> CoreResult<RepairRoutes<'a>> {
     let findings = result["findings"].as_array();
-    let mut scopes = BTreeMap::new();
-    let mut parents = BTreeMap::new();
-    for (id, _, scope, deps, assignment) in rows {
-        scopes.insert(
-            id.clone(),
-            effective_scope_tx(db, task, assignment.as_deref(), scope)?,
-        );
-        parents.insert(id.clone(), strings(&serde_json::from_str::<Value>(deps)?)?);
-    }
     // Each routed finding with the files assigned to that branch and a note naming
     // the sibling repairs that own its other files.
     let mut grouped: BTreeMap<String, Vec<(&Value, Vec<String>, String)>> = BTreeMap::new();
@@ -3868,20 +4012,15 @@ fn repair_routes<'a>(
             if evidence_finding(f) {
                 continue;
             }
-            let Some(base) = repair_base(
-                db,
-                task,
-                revision,
-                f["node"].as_str().unwrap_or(""),
-                &scopes,
-            )?
+            let Some(base) =
+                repair_base(db, task, revision, f["node"].as_str().unwrap_or(""), scopes)?
             else {
                 fallback = Some("unknown_node");
                 break;
             };
             let files = strings(&f["files"])?;
             let cross_cutting = f["cross_cutting"] == true;
-            let node = repair_target(base, &scopes, files.iter().map(String::as_str));
+            let node = repair_target(base, scopes, files.iter().map(String::as_str));
             if files.is_empty() || files.iter().any(|p| !safe_finding_path(p)) {
                 fallback = Some("files_outside_scope");
                 break;
@@ -3890,7 +4029,7 @@ fn repair_routes<'a>(
             // Every file goes to the current branch that owns it at plan time, a
             // sibling's file included, so no repair is sent to edit a file another
             // branch holds. Only a file no branch owns leaves the finding unrouted.
-            let Some(owners) = file_owners(node, &scopes, &paths, cross_cutting) else {
+            let Some(owners) = file_owners(node, scopes, &paths, cross_cutting) else {
                 fallback = Some(if cross_cutting {
                     "cross_cutting_unassigned"
                 } else {
@@ -3972,8 +4111,6 @@ fn repair_routes<'a>(
         }
     }
     Ok(RepairRoutes {
-        scopes,
-        parents,
         grouped,
         fallback,
         objectives,
@@ -4072,7 +4209,7 @@ pub(super) fn targeted_recovery_packet(
     {
         return Ok(None);
     }
-    let (plan, rows) = repair_rows(db, task, revision)?;
+    let (plan, graph) = RepairGraph::load(db, task, revision)?;
     let Some(nodes) = plan["tasks"].as_array() else {
         return Ok(None);
     };
@@ -4086,7 +4223,7 @@ pub(super) fn targeted_recovery_packet(
     {
         return Ok(None);
     }
-    let routes = repair_routes(db, task, revision, cycle, &result, &rows)?;
+    let routes = repair_routes(db, task, revision, cycle, &result, &graph.scopes)?;
     let denied = super::steering::denials(db, task)?;
     // Missing evidence can travel with a repair already assigned to its
     // producer. Never reopen an independent completed node on this route.
@@ -4119,7 +4256,7 @@ pub(super) fn targeted_recovery_packet(
                 || !nodes.iter().any(|n| {
                     n["id"] == id.as_str() && !crate::scheduler::policy::plan_node_read_only(n)
                 })
-                || routes.scopes[id].iter().any(|path| {
+                || graph.scopes[id].iter().any(|path| {
                     denied
                         .iter()
                         .any(|d| crate::scheduler::policy::overlaps(path, d))
@@ -4154,8 +4291,8 @@ pub(super) fn targeted_recovery_packet(
         assignment,
         &raw,
         &plan,
-        &rows,
-        &routes.scopes,
+        &graph.rows,
+        &graph.scopes,
         &routes.objectives,
         repeat_window_tx(db, task)?,
     ))?);
@@ -4223,7 +4360,9 @@ fn schedule_repairs_tx(
     result: Value,
     guidance: Option<&str>,
 ) -> CoreResult<()> {
-    let (mut plan, rows) = repair_rows(db, task, revision)?;
+    let (mut plan, graph) = RepairGraph::load(db, task, revision)?;
+    let rows = &graph.rows;
+    let scopes = &graph.scopes;
     if rows.is_empty() {
         return refuse("execution_nodes_missing");
     }
@@ -4241,12 +4380,10 @@ fn schedule_repairs_tx(
         return Ok(());
     }
     let RepairRoutes {
-        scopes,
-        parents,
         grouped,
         fallback,
         objectives,
-    } = repair_routes(db, task, revision, cycle, &result, &rows)?;
+    } = repair_routes(db, task, revision, cycle, &result, &graph.scopes)?;
     if guidance.is_some() && (fallback.is_some() || grouped.is_empty()) {
         return refuse("technical_recovery_not_current");
     }
@@ -4382,7 +4519,7 @@ fn schedule_repairs_tx(
             fixes.push(publisher);
         }
     }
-    for (id, role, _, _, _) in &rows {
+    for (id, role, _, _, _) in rows {
         if fallback.is_none() && !grouped.contains_key(id) {
             continue;
         }
@@ -4440,22 +4577,14 @@ fn schedule_repairs_tx(
                 }
             }
         }
-        let mut ancestors = BTreeSet::new();
-        let mut pending = parents.get(id).cloned().unwrap_or_default();
-        while let Some(p) = pending.pop() {
-            if ancestors.insert(p.clone()) {
-                pending.extend(parents.get(&p).cloned().unwrap_or_default());
+        if fallback.is_some() {
+            for (parent, ..) in rows {
+                if graph.parents[id].contains(parent) {
+                    deps.push(format!("_fix_{cycle}_{parent}"));
+                }
             }
-        }
-        for (parent, _, _, _, _) in &rows {
-            let include = if fallback.is_some() {
-                parents[id].contains(parent)
-            } else {
-                ancestors.contains(parent) && grouped.contains_key(parent)
-            };
-            if include {
-                deps.push(format!("_fix_{cycle}_{parent}"));
-            }
+        } else {
+            deps.extend(graph.dependencies(id, cycle, &grouped));
         }
         let mut objective = if fallback.is_some() {
             format!(

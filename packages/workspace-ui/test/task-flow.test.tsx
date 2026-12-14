@@ -374,13 +374,16 @@ describe("several questions at once", () => {
     expect(sent).toHaveLength(1);
     expect(sent[0].target).toBe("b");
     expect(sent[0].payload.answers.map(a => [a.decisionId, a.text, a.optionId])).toEqual([["d1", "Home buyers", "o1"], ["d2", "Only look", "o3"], ["d3", "Warm", "o4"]]);
-    // Sent, the questions read as answered and never come back as open ones, though the machine's record has not caught up.
-    expect(all(".dc .qa-a").map(a => a.textContent)).toEqual(["Home buyers", "Only look", "Warm"]);
+    // Recorded answers move from the form to the conversation and survive a stale refresh.
+    const settledAnswers = '.timeline [aria-label="Answered question"]';
+    const texts = () => all(`${settledAnswers} .qa-a`).map(a => a.textContent);
+    expect(texts()).toEqual(["Home buyers", "Only look", "Warm"]);
     expect(button("Send answers")).toBeUndefined();
     expect(all(".dc .opt")).toEqual([]);
-    expect($('.dc [role="status"]')?.textContent).toBe("Answer sent");
+    expect($(`${settledAnswers} .qa-meta span`)?.textContent).toBe("Answer sent");
     s.send({ type: "invalidated", projectId: "p" }); await settled();
     expect(all(".dc .opt")).toEqual([]);
+    expect(texts()).toEqual(["Home buyers", "Only look", "Warm"]);
     expect(answered(s)).toHaveLength(1);
   });
 
@@ -396,14 +399,15 @@ describe("several questions at once", () => {
     expect($('.dc [role="alert"]')?.textContent).toMatch(/Your answers are kept/);
     expect(all(".opt").filter(o => o.getAttribute("aria-checked") === "true").map(o => o.querySelector(".t")?.textContent)).toEqual(["Offices", "Only look"]);
     expect($<HTMLTextAreaElement>('[aria-label="Your answer to question 3"]')!.value).toBe("Warm,\nbut calm");
-    expect(all(".dc .qa")).toEqual([]);
+    const settledAnswers = '.timeline [aria-label="Answered question"] .qa-a';
+    expect(all(settledAnswers)).toEqual([]);
     refuse = false;
     await sendAll();
     const sent = answered(s);
     expect(sent).toHaveLength(2);
     expect(sent[1].payload.answers.map(a => a.text)).toEqual(["Offices", "Only look", "Warm,\nbut calm"]);
     expect($('.dc [role="alert"]')).toBeNull();
-    expect(all(".dc .qa")).toHaveLength(3);
+    expect(all(settledAnswers).map(a => a.textContent)).toEqual(["Offices", "Only look", "Warm,but calm"]);
   });
 
   it("uses one form for a task's open questions too, and a single question keeps its own Send answer", async () => {
@@ -431,8 +435,9 @@ describe("several questions at once", () => {
     choose("Home buyers"); await settled();
     $<HTMLElement>('.dc [aria-label="Send answer"]')!.click(); await settled();
     expect($('.dc [aria-label="Send answer"]')).toBeNull();
-    expect(all(".dc .qa-a").map(a => a.textContent)).toEqual(["Home buyers"]);
-    expect($('.dc [role="status"]')?.textContent).toBe("Answer sent");
+    const settledAnswer = '.timeline [aria-label="Answered question"]';
+    expect(all(`${settledAnswer} .qa-a`).map(a => a.textContent)).toEqual(["Home buyers"]);
+    expect($(`${settledAnswer} .qa-meta span`)?.textContent).toBe("Answer sent");
   });
 
   it("names how many questions wait in the Inbox", async () => {

@@ -97,19 +97,17 @@ fn scratch_for(temp: PathBuf) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     #[test]
     fn selected_scratch_is_not_system_temp_or_project() {
-        let dir = scratch_parent();
-        assert!(!system_temp(&dir), "{}", dir.display());
-        assert!(!inside_project(&dir), "{}", dir.display());
+        let dir = super::scratch_parent();
+        assert!(!super::system_temp(&dir), "{}", dir.display());
+        assert!(!super::inside_project(&dir), "{}", dir.display());
     }
 
     #[test]
     fn never_system_temp_or_project() {
-        let dir = scratch_for(PathBuf::from("/tmp"));
-        assert!(!system_temp(&dir), "{}", dir.display());
-        assert!(!inside_project(&dir), "{}", dir.display());
+        let dir = super::scratch_for(std::path::PathBuf::from("/tmp"));
+        assert!(!super::system_temp(&dir), "{}", dir.display());
+        assert!(!super::inside_project(&dir), "{}", dir.display());
     }
 }

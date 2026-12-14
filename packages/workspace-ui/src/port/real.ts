@@ -3274,14 +3274,19 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
       };
       const answer = wireAnswer(wire, command.answer, command.optionId, command.attachments);
       if (!answer) return null;
-      const members = wire.batchId === null ? [] : [...decisions.values()].filter(d => d.wire.batchId === wire.batchId && d.wire.executionId === wire.executionId);
+      // The service retains answered members in history but accepts answers
+      // only for the remaining members. A superseded member still blocks the batch.
+      const members = wire.batchId === null ? [] : [...decisions.values()].filter(d =>
+        d.projectId === decision.projectId && d.wire.batchId === wire.batchId &&
+        d.wire.executionId === wire.executionId && d.wire.status !== "answered");
+      if (members.some(({ wire: member }) => member.status !== "pending" || !member.allowedOperations.includes("decisions.answer"))) return null;
       let answers = [answer];
-      if (wire.batchId !== null && members.length > 1 && command.answers) {
-        // The owner's one action carries every answer of the batch, so nothing waits in the app. The batch the machine
-        // asked must be exactly the batch answered: a question added, missing or closed since refuses the whole send.
+      if (wire.batchId !== null && command.answers) {
+        // The owner's one action must cover precisely the current open members.
+        // An answer for a member closed since the form was read refuses the whole send.
         const given = command.answers;
         if (given.length !== members.length || new Set(given.map(a => a.decisionId)).size !== given.length) return null;
-        const built = members.map(d => { const a = given.find(x => x.decisionId === d.wire.decisionId); return a && d.wire.status === "pending" && d.wire.allowedOperations.includes("decisions.answer") ? wireAnswer(d.wire, a.answer, a.optionId, a.attachments) : null; });
+        const built = members.map(d => { const a = given.find(x => x.decisionId === d.wire.decisionId); return a ? wireAnswer(d.wire, a.answer, a.optionId, a.attachments) : null; });
         if (built.some(a => !a)) return null;
         answers = built as WireAnswer[];
       } else if (wire.batchId !== null && members.length > 1) {

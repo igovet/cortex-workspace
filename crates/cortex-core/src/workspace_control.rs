@@ -4,6 +4,22 @@ mod coordinator_card_tests {
     use super::*;
 
     #[test]
+    fn batch_requires_all_remaining_answers_after_a_saved_answer() {
+        let mut cards = [
+            json!({"batchId":"b","decisionId":"first","status":"pending"}),
+            json!({"batchId":"b","decisionId":"second","status":"pending"}),
+        ];
+        let mut command = json!({"target":"b","payload":{"batchId":"b",
+            "answers":[{"decisionId":"second"}]}});
+        assert!(answer_members(&cards, &command).is_err());
+        cards[0]["status"] = json!("answered");
+        let (members, _) = answer_members(&cards, &command).unwrap();
+        assert_eq!(members, vec![&cards[1]]);
+        command["payload"]["answers"] = json!([{"decisionId":"first"},{"decisionId":"second"}]);
+        assert!(answer_members(&cards, &command).is_err());
+    }
+
+    #[test]
     fn a_retried_replacement_cannot_revive_a_stale_worker_question() {
         let root = std::env::temp_dir().join(format!("restart-card-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&root).unwrap();
@@ -2701,6 +2717,34 @@ pub fn answer_with_input(
     }
     outcome
 }
+fn answer_members<'a>(
+    decisions: &'a [Value],
+    command: &'a Value,
+) -> CoreResult<(Vec<&'a Value>, &'a [Value])> {
+    let p = &command["payload"];
+    let members: Vec<_> = decisions
+        .iter()
+        .filter(|d| {
+            if p["batchId"].is_null() {
+                d["batchId"].is_null() && d["decisionId"] == command["target"]
+            } else {
+                // History includes answers committed before a restart. Only those
+                // are settled. Superseded or unavailable members still block the batch.
+                d["batchId"] == p["batchId"]
+                    && command["target"] == p["batchId"]
+                    && d["status"] != "answered"
+            }
+        })
+        .collect();
+    let answers = p["answers"]
+        .as_array()
+        .ok_or(CoreError::Refused("invalid_request"))?;
+    if members.is_empty() || members.len() != answers.len() {
+        return refuse("invalid_request");
+    }
+    Ok((members, answers))
+}
+
 fn answer_in_transaction(
     store: &Store,
     project: &str,
@@ -2749,22 +2793,7 @@ fn answer_in_transaction(
                     return refuse("task_paused");
                 }
                 let decisions = decisions_tx(db, &b)?;
-                let members: Vec<_> = decisions
-                    .iter()
-                    .filter(|d| {
-                        if p["batchId"].is_null() {
-                            d["batchId"].is_null() && d["decisionId"] == command["target"]
-                        } else {
-                            d["batchId"] == p["batchId"] && command["target"] == p["batchId"]
-                        }
-                    })
-                    .collect();
-                let answers = p["answers"]
-                    .as_array()
-                    .ok_or(CoreError::Refused("invalid_request"))?;
-                if members.is_empty() || members.len() != answers.len() {
-                    return refuse("invalid_request");
-                }
+                let (members, answers) = answer_members(&decisions, command)?;
                 let mut converted = Vec::new();
                 let mut deferred: Vec<String> = Vec::new();
                 let mut selected_close_task = false;

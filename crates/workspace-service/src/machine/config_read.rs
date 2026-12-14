@@ -70,6 +70,25 @@ fn read_with(config: &crate::Config, refreshing: bool) -> Result<Value> {
         // Never select another installation/channel or a client-provided bundle.
         bundle: config.launch.bundled_engines(),
     };
+    let display = || display(config, &environment, &setup);
+    let mut view = if refresh["running"] == true {
+        super::routing_cleanup::snapshot(
+            &environment.config.join("cortex"),
+            std::time::Duration::from_secs(2),
+            display,
+        )?
+    } else {
+        display()?
+    };
+    view["catalogueRefresh"] = refresh;
+    Ok(view)
+}
+
+fn display(
+    config: &crate::Config,
+    environment: &RouteEnvironment,
+    setup: &SetupEnvironment,
+) -> Result<Value> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|_| refuse("invalid_settings_time", "Settings time unavailable."))?
@@ -77,9 +96,9 @@ fn read_with(config: &crate::Config, refreshing: bool) -> Result<Value> {
     // config.read is machine-global, just like the retained handler. Project
     // overrides/ceilings belong to project.config.read, never an unverified JSON root.
     let result = ConfigReadHost {
-        environment: &environment,
+        environment,
         workspace_state: &config.state_dir,
-        setup: &setup,
+        setup,
         project: None,
     }
     .read(ConfigReadAction::Display, &json!({"surfaces":{}}), now)
@@ -91,9 +110,8 @@ fn read_with(config: &crate::Config, refreshing: bool) -> Result<Value> {
         view["modelCleanupHistory"] = json!(cleanup);
     }
     view["diagnostics"] = json!(result.settings.diagnostics);
-    view["catalogueRefresh"] = refresh;
-    super::project_config_save::auxiliary_models::project(&environment, &mut view);
-    super::project_config_save::model_availability::project(&environment, &mut view);
+    super::project_config_save::auxiliary_models::project(environment, &mut view);
+    super::project_config_save::model_availability::project(environment, &mut view);
     view["config"]["presetReview"] = super::config_action::preset_review_view(config);
     view["machineName"] = super::settings::machine(&config.state_dir)?["name"].clone();
     Ok(view)

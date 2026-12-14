@@ -594,6 +594,12 @@ When a stale-model cleanup has been committed, the result also carries `modelCle
 installed is not reported as a notice; the read refuses with `machine_outcome_unknown` instead. The Auto configuration
 panel renders these notices; see [Model cleanup](../features/settings-assistant/index.md#model-cleanup).
 
+When the refresh status is running, the service takes a shared lock on the existing
+`connections.lock` for the settings snapshot. Acquisition has a two-second budget.
+Contention beyond that budget returns `machine_busy`. If the first publisher creates the
+lock during the read, the service discards that view and reads once under the lock.
+The reader neither creates the lock nor replays an unfinished journal.
+
 The result also carries `catalogueRefresh: {running, failed: [{connectionId, reason}]}`,
 outside the frozen settings envelope: `machine::config_read::read` first plans the
 background model observation (`config_catalog_startup`) for every configured,

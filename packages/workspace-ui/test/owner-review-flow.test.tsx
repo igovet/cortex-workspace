@@ -71,6 +71,21 @@ it("policy checks remain explicitly not run without a misleading rerun", async (
   expect(button("Rerun check")).toBeUndefined();
 });
 
+it("shows a repeated check reason once and keeps distinct check details", async () => {
+  const reason = "Observation-only assignment expressly prohibits running commands; the runtime executes this acceptance check in its own verification pass after review.";
+  await mount(inReview([
+    { name: "Acceptance check", detail: reason, outcome: "not_run", kind: "policy", source: "worker", technicalReason: reason },
+    { name: "Runtime test", detail: "Verification could not start.", outcome: "not_run", kind: "automated", source: "runtime", technicalReason: "Executable unavailable" },
+  ]), taskPath + "/changes");
+  const section = document.querySelector('section[aria-label="Not run"]')!;
+  const rows = [...section.querySelectorAll(".l-row")];
+  expect(rows.map(row => row.querySelector(".l-row-d")?.textContent)).toEqual([
+    reason,
+    "Verification could not start. Could not check: Executable unavailable",
+  ]);
+  expect(rows[0].textContent).toContain("Not run, reported by worker");
+});
+
 it("review offers Accept as the primary action that moves the task to Ready to merge", async () => {
   const state = inReview([{ name: "Focused tests", detail: "", outcome: "passed" }]);
   state.tasks[0].checkout = { kind: "worktree", branch: "cw/work", path: "/w" };

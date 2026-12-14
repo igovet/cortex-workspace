@@ -2525,6 +2525,119 @@ done
             })
         }
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn owner_close_reaps_the_live_worker_before_release_and_never_starts_the_waiter() {
+        struct SingleSlot;
+        impl NativeRoutes for SingleSlot {
+            fn route(&self, root: &Path, role: &str) -> CoreResult<SessionRoute> {
+                let mut route = QuestionPeer.route(root, role)?;
+                route.connection_limit = 1;
+                route.launch.args[1].insert_str(0, "echo $$ >> \"$0/starts\"\n");
+                Ok(route)
+            }
+        }
+
+        let (root, runtime, execution, task) = seeded_with(Arc::new(SingleSlot)).await;
+        let owner = runtime.host.executor.write(|db| {
+            db.execute("UPDATE runtime_tasks SET state='EXECUTING',blocker=NULL,revision=1", [])?;
+            for node in ["first", "second"] {
+                db.execute(
+                    "INSERT INTO runtime_nodes SELECT task_id,revision,?,'worker-devops-engineer',
+                     'Work','[]',?,'execution','pending',NULL,NULL FROM runtime_tasks",
+                    (node, json!([node]).to_string()),
+                )?;
+            }
+            Ok(db.query_row("SELECT owner_ref,epoch FROM task_owners", [], |row| {
+                Ok(OwnerEpoch { owner: row.get(0)?, epoch: row.get(1)? })
+            })?)
+        }).unwrap().await.unwrap().unwrap();
+        runtime.resume_task(task.clone(), owner).await.unwrap();
+        eventually(
+            &runtime,
+            "second worker queued behind the live worker",
+            "SELECT count(*) FROM runtime_events WHERE type='NATIVE_WORKER_CAPACITY_WAITING'",
+        )
+        .await;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while !root.join("entered").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("first worker did not enter its prompt");
+        let starts = std::fs::read_to_string(root.join("starts")).unwrap();
+        let pid = starts.trim().parse::<u32>().unwrap();
+        let process = PathBuf::from(format!("/proc/{pid}"));
+        assert!(process.is_dir());
+
+        // Observe the child synchronously at release. Checking only after the control
+        // returns would also pass if the slot became available before the child exited.
+        let exits = Arc::new(AtomicUsize::new(0));
+        let observed = exits.clone();
+        let reservation = runtime.host.executor.write(move |db| {
+            let reservation: String = db.query_row(
+                "SELECT reservation_id FROM capacity_reservations
+                 WHERE kind='worker' AND state='reserved'", [], |row| row.get(0),
+            )?;
+            db.create_scalar_function(
+                "observe_worker_exit", 0, rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+                move |_| {
+                    if matches!(process.try_exists(), Ok(false)) {
+                        observed.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Ok(0_i64)
+                },
+            )?;
+            db.execute_batch(
+                "CREATE TEMP TRIGGER observe_release BEFORE UPDATE OF state ON capacity_reservations
+                 WHEN OLD.kind='worker' AND OLD.state='reserved' AND NEW.state='released'
+                 BEGIN SELECT observe_worker_exit(); END;",
+            )?;
+            Ok(reservation)
+        }).unwrap().await.unwrap().unwrap();
+
+        let mut request = control(&execution, "close-live-worker", "close_task");
+        request["confirmed"] = json!(true);
+        let receipt = tokio::time::timeout(
+            Duration::from_secs(30),
+            runtime.control("project".into(), request),
+        )
+        .await
+        .expect("owner close did not settle the driver")
+        .unwrap();
+        assert_eq!(receipt["outcome"], "recorded");
+        assert!(!runtime.driven(&task).await);
+        assert_eq!(
+            sql(&runtime, "SELECT state FROM runtime_tasks").await,
+            "CANCELLED"
+        );
+        assert_eq!(exits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            sql(
+                &runtime,
+                "SELECT r.reservation_id FROM capacity_reservations r
+                 JOIN delegation_provisioning p USING(task_id,attempt_id)
+                 JOIN trusted_channels c USING(task_id,attempt_id,channel_id)
+                 WHERE r.kind='worker' AND r.state='released' AND r.release_observation='process_exited'
+                   AND p.status='terminated' AND c.revoked_at IS NOT NULL
+                   AND (SELECT count(*) FROM capacity_reservations WHERE kind='worker')=1"
+            )
+            .await,
+            reservation
+        );
+        assert_eq!(
+            sql(
+                &runtime,
+                "SELECT count(*) FROM runtime_events WHERE type='ASSIGNMENT_CREATED'"
+            )
+            .await,
+            "2"
+        );
+        assert_eq!(std::fs::read_to_string(root.join("starts")).unwrap(), starts);
+        close(root, runtime).await;
+    }
+
     const RESTART_ANSWER: &str = "Brief output, restart delivery proof 7c1e";
     /// The one question the old worker asked and its replacement asks again.
     fn restart_question() -> Vec<lifecycle::waits::QuestionForm> {

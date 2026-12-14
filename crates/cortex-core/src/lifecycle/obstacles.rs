@@ -2385,17 +2385,42 @@ pub use handoff::{
     return_handoff_to_coordinator_tx, HandoffTrigger,
 };
 
-fn obstacle_retry_allowed(db: &Connection, task: &str, f: &Failed, id: &str) -> CoreResult<bool> {
-    Ok(match f.class.as_str() {
-        ACCESS | EXTERNAL_OUTAGE => true,
-        OWNER_DECISION => db.query_row(
+fn obstacle_retry_evidence(
+    db: &Connection,
+    task: &str,
+    f: &Failed,
+    id: &str,
+) -> CoreResult<Option<Value>> {
+    if f.class == OWNER_DECISION {
+        let answered = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM pending_questions WHERE task_id=? AND dedup_key=?
              AND assignment_ref=? AND status='answered')",
             (task, format!("obstacle:{id}"), &f.assignment),
             |r| r.get::<_, bool>(0),
-        )?,
-        _ => false,
-    })
+        )?;
+        return Ok(answered.then(|| {
+            json!({"decided_by":"owner","reason":"owner_decision_answered"})
+        }));
+    }
+    // A missing wait is not evidence that it ended. Link the actual
+    // resolution, which may be a dismissal or an elapsed backoff.
+    let (start, end) = match f.class.as_str() {
+        ACCESS => ("OWNER_ACTION_REQUIRED", "OWNER_ACTION_RESOLVED"),
+        EXTERNAL_OUTAGE => ("EXTERNAL_WAIT_STARTED", "EXTERNAL_WAIT_ENDED"),
+        _ => return Ok(None),
+    };
+    let resolution: Option<i64> = db
+        .query_row(
+            "SELECT e.id FROM runtime_events e WHERE e.task_id=?1 AND e.type=?2
+             AND json_extract(e.payload_json,'$.id')=?3 AND e.id>(
+                SELECT max(s.id) FROM runtime_events s WHERE s.task_id=?1 AND s.type=?4
+                AND json_extract(s.payload_json,'$.id')=?3)
+             ORDER BY e.id DESC LIMIT 1",
+            (task, end, id, start),
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(resolution.map(|event| json!({"resolution_event":event,"reason":end})))
 }
 
 /// A resolved obstacle still owns the failed node until the ordinary retry pass
@@ -2406,7 +2431,7 @@ pub(super) fn pending_handoff(db: &Connection, task: &str) -> CoreResult<bool> {
             continue;
         };
         if is_open(db, task, &f.class, id)?
-            || (obstacle_retry_allowed(db, task, &f, id)?
+            || (obstacle_retry_evidence(db, task, &f, id)?.is_some()
                 && db.query_row(
                     "SELECT EXISTS(SELECT 1 FROM runtime_nodes n JOIN runtime_tasks t USING(task_id)
                      WHERE n.task_id=? AND n.revision=t.revision AND n.assignment_ref=?
@@ -2448,13 +2473,11 @@ pub(super) fn retry_unblocked_assignment_tx(
         let Some(id) = f.obstacle.as_deref() else {
             continue;
         };
-        if is_open(db, task, &f.class, id)? || !obstacle_retry_allowed(db, task, &f, id)? {
+        if is_open(db, task, &f.class, id)? {
             continue;
         }
-        let provenance = if f.class == OWNER_DECISION {
-            json!({"decided_by":"owner"})
-        } else {
-            json!({})
+        let Some(provenance) = obstacle_retry_evidence(db, task, &f, id)? else {
+            continue;
         };
         if retry_failed_tx(db, task, &f, Some(id), provenance)? {
             retried.push(f.node);

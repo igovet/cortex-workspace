@@ -69,7 +69,7 @@ export function CheckRows(props: { checks: Check[]; taskId?: string; all?: boole
   const key = (c: Check) => keys().get(c) ?? c.name;
   const icon = (c: Check) => <I n={CHECK_ICON[c.outcome].icon} s={14} class={CHECK_ICON[c.outcome].tone} />;
   const detail = (c: Check) => c.source === "runtime" && c.outcome === "unverified" && /^ev_[a-z0-9_-]+$/i.test(c.detail.trim())
-    ? <ReportText text={checkWhy(c)} /> : c.detail || c.technicalReason ? <><ReportText text={c.detail} /><Show when={c.technicalReason}>{c.detail ? " " : ""}{c.kind === "policy" ? "Not run: " : "Could not check: "}<ReportText text={c.technicalReason} /></Show></> : undefined;
+    ? <ReportText text={checkWhy(c)} /> : c.detail || c.technicalReason ? <><ReportText text={c.detail} /><Show when={c.technicalReason !== c.detail && c.technicalReason}>{c.detail ? " " : ""}{c.kind === "policy" ? "Not run: " : "Could not check: "}<ReportText text={c.technicalReason} /></Show></> : undefined;
   const source = (c: Check) => `${OUTCOME_WORD[c.outcome]}, ${sourceLabel(c, ws.t("unsourcedCheck")).toLowerCase()}`;
   const passedRows = () => <Keyed each={passed()} by={key}>{c => <><Row lead={icon(c())} title={<ReportText text={c().name} />} detail={detail(c())} end={<span>{sourceLabel(c(), ws.t("unsourcedCheck"))}</span>} /><CommandOutput c={c()} /></>}</Keyed>;
   const openRows = (items: () => Check[], askToFix: boolean) => <Keyed each={items()} by={key}>{c => <>

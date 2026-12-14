@@ -119,7 +119,7 @@ exact_tests workspace-service lib \
     native_driver::restart_question_tests::restart_question_answer_does_not_clear_an_unknown_command_effect \
     native_commands::recovery_tests::restart_preserves_a_recorded_exit_and_rejects_duplicate_finishes
 scenario native_desktop restart-census worker-question-restart-probe \
-    'worker question restart journeys passed (each delivered one exact answer): question, question-term, question-delayed-exit, question-fence'
+    'worker question restart journeys passed: question, question-batch, question-term, question-delayed-exit, question-fence'
 scenario native_desktop restart-census waits-restart-handoff-probe \
     'waits restart journey (waits-restart-handoff-probe) passed'
 scenario native_desktop restart-census waits-restart-outage-probe \

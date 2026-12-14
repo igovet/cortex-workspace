@@ -145,6 +145,14 @@ for (const el of scope.querySelectorAll('[aria-disabled="true"]')) { if (!seen(e
   if ((after && after !== 'none' && after !== 'normal') || (before && before !== 'none' && before !== 'normal') || (!el.matches('.mi') && el.textContent.includes(el.dataset.why || ' never '))) problems.push(`reason drawn inside control: "${label(el)}"`);
   if (!shaped) problems.push(`disabled primary lost its shape: "${label(el)}"`);
 }
+// polish.css paints the divided-row fill 6px inside each side. The content
+// must already clear both edges at rest, before hover or press paints it.
+for (const row of scope.querySelectorAll('.need, .item, a.tr, .lrow, .wrow, .node, .ws-rows .l-row, .rv-checks .l-row, .release-checks__gates li, .srow, .mcard, .sb-usage')) {
+  if (!seen(row)) continue;
+  const {paddingLeft, paddingRight} = css(row);
+  if (Math.min(parseFloat(paddingLeft), parseFloat(paddingRight)) <= 6)
+    problems.push(`content outside row fill: "${label(row)}" padding ${paddingLeft} / ${paddingRight}`);
+}
 const heads = [];
 for (const s of scope.querySelectorAll('.l-sect')) { if (!seen(s)) continue; const t = s.querySelector('.l-sect-t'), prev = s.previousElementSibling, next = s.nextElementSibling; if (!t) continue; const g = document.createRange(); g.selectNodeContents(t); const text = g.getBoundingClientRect();
   // A heading that opens its section is measured against what comes before the section.

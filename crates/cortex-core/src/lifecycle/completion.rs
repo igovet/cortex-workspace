@@ -129,7 +129,8 @@ pub(super) fn review_dependencies(db: &Connection, task: &str) -> CoreResult<BTr
                 }
                 _ => continue,
             };
-            let Some(reference) = reference.as_str().filter(|_| binding["kind"] == "work_set") else {
+            let Some(reference) = reference.as_str().filter(|_| binding["kind"] == "work_set")
+            else {
                 continue;
             };
             let Some(record) = super::worker_checks::work_set_record(db, task, reference)? else {
@@ -1794,6 +1795,26 @@ fn checkout_binding_why(reason: &str) -> &'static str {
     }
 }
 
+/// Before the next REVIEW_STARTED, Recovery considers all effects already
+/// recorded. Only historical commands can be covered by a new checkout
+/// review and verification. Completion rechecks the exact start cutoff.
+pub(super) fn historical_commands_need_review(db: &Connection, task: &str) -> CoreResult<bool> {
+    use super::effects::{self, Purpose, Verdict};
+    // Avoid a full receipt scan for ordinary tasks. A recorded uncertainty
+    // is necessary but never sufficient to classify a historical command.
+    let recorded: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=?
+         AND type='RUNTIME_UNCERTAINTY_RECORDED' AND actor='runtime')",
+        [task],
+        |row| row.get(0),
+    )?;
+    Ok(recorded
+        && matches!(
+            effects::assess(db, task, Purpose::Recovery)?,
+            Verdict::Historical { .. }
+        ))
+}
+
 fn schedule_review_tx(
     db: &Transaction<'_>,
     task: &str,
@@ -1916,6 +1937,11 @@ fn schedule_review_tx(
                 }
             }
         }
+    }
+    // Neither unchanged bytes nor an earlier approval can supply the
+    // current reviewer's WORKER_COMPLETED required by verified_after_uncertainty.
+    if waiver.is_some() && historical_commands_need_review(db, task)? {
+        waiver = None;
     }
     if let Some(mut w) = waiver {
         w["revision"] = json!(revision);
@@ -3101,6 +3127,7 @@ fn file_coverage(
         // A file the previous review flagged in a finding is read again (`previous_finding`).
         if !sensitive
             && file["previous_finding"] != true
+            && file["dependency_changed"] != true
             && reviewed_before(db, task, assignment, path, sha, None)?
         {
             return Ok(FileCoverage::Covered);
@@ -3247,6 +3274,112 @@ pub(super) fn reviewed_before(
     }
     Ok(false)
 }
+/// Compare the producer's reviewed output, even when a different branch
+/// performed the repair. A changed input reopens review of its consumers,
+/// never execution of their commands or publication of their results.
+fn changed_review_inputs(
+    db: &Connection,
+    task: &str,
+    previous: &Value,
+    packet: &Value,
+) -> CoreResult<BTreeMap<String, BTreeSet<String>>> {
+    let Some(revision) = packet["previous_review"]["revision"].as_i64() else {
+        return Ok(BTreeMap::new());
+    };
+    let prior = previous["changed_files"]["files"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|file| Some((file["path"].as_str()?, file)))
+        .collect::<BTreeMap<_, _>>();
+    let mut pending = Vec::new();
+    for file in packet["changed_files"]["files"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        let Some((path, old)) = file["path"]
+            .as_str()
+            .and_then(|p| Some((p, *prior.get(p)?)))
+        else {
+            continue;
+        };
+        if !old["current_sha256"].is_string()
+            || old["current_sha256"] == file["current_sha256"]
+            || (!file["current_sha256"].is_string() && file["change"] != "deleted")
+        {
+            continue;
+        }
+        for author in old["by"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            pending.push((author.to_owned(), path.to_owned()));
+        }
+    }
+    let mut affected = BTreeMap::<String, BTreeSet<String>>::new();
+    if pending.is_empty() {
+        return Ok(affected);
+    }
+    let mut children = BTreeMap::<String, Vec<String>>::new();
+    let mut stmt = db.prepare(
+        "SELECT dep.value,n.node_id FROM runtime_nodes n JOIN runtime_tasks t USING(task_id)
+         JOIN json_each(n.dependencies_json) dep
+         WHERE n.task_id=? AND n.revision=t.revision AND n.revision=? AND n.stage='execution'
+           AND substr(n.node_id,1,1)!='_' AND n.status='completed'",
+    )?;
+    let mut rows = stmt.query((task, revision))?;
+    while let Some(row) = rows.next()? {
+        children.entry(row.get(0)?).or_default().push(row.get(1)?);
+    }
+    while let Some((producer, path)) = pending.pop() {
+        for child in children.get(&producer).into_iter().flatten() {
+            if affected
+                .entry(child.clone())
+                .or_default()
+                .insert(path.clone())
+            {
+                pending.push((child.clone(), path.clone()));
+            }
+        }
+    }
+    Ok(affected)
+}
+
+#[test]
+fn repaired_inputs_reopen_only_dependent_reviews() -> CoreResult<()> {
+    let db = Connection::open_in_memory()?;
+    db.execute_batch(
+        r#"CREATE TABLE runtime_tasks(task_id,revision);
+           INSERT INTO runtime_tasks VALUES ('t',1);
+           CREATE TABLE runtime_nodes(task_id,revision,node_id,dependencies_json,stage,status);
+           INSERT INTO runtime_nodes VALUES
+             ('t',1,'A','[]','execution','completed'),
+             ('t',1,'B','["A"]','execution','completed'),
+             ('t',1,'C','["A"]','execution','completed'),
+             ('t',1,'D','["B"]','execution','completed');"#,
+    )?;
+    let previous = json!({"previous_review":{"revision":1},"changed_files":{"files":[
+        {"path":"api","by":["A"],"current_sha256":"a".repeat(64)},
+        {"path":"impl","by":["B"],"current_sha256":"b".repeat(64)}
+    ]}});
+    let mut packet = previous.clone();
+    assert!(changed_review_inputs(&db, "t", &previous, &packet)?.is_empty());
+    packet["changed_files"]["files"][1]["current_sha256"] = json!("c".repeat(64));
+    assert_eq!(
+        json!(changed_review_inputs(&db, "t", &previous, &packet)?),
+        json!({"D":["impl"]})
+    );
+    packet["changed_files"]["files"][0]["current_sha256"] = json!("d".repeat(64));
+    assert_eq!(
+        json!(changed_review_inputs(&db, "t", &previous, &packet)?),
+        json!({"B":["api"],"C":["api"],"D":["api","impl"]})
+    );
+    Ok(())
+}
+
 /// Marks each listed changed file an earlier completed review of this task
 /// already read at its current bytes (`reviewed_before`), so the reviewer of
 /// `assignment` reads only what changed since the last review round.
@@ -3264,6 +3397,50 @@ pub fn mark_reviewed_before(
         .map(|prior| review_packet_of(db, task, prior))
         .transpose()?
         .flatten();
+    let affected = changed_review_inputs(
+        db,
+        task,
+        previous_packet.as_ref().unwrap_or(&Value::Null),
+        packet,
+    )?;
+    let refresh_reports =
+        !affected.is_empty() || packet["previous_review"]["changed_inputs"].is_object();
+    if let Some(previous) = packet["previous_review"].as_object_mut() {
+        previous.remove("changed_inputs");
+        if !affected.is_empty() {
+            previous.insert("changed_inputs".into(), json!(affected));
+        }
+    }
+    if refresh_reports {
+        let review: Option<String> = db.query_row(
+            "SELECT n.node_id FROM runtime_nodes n JOIN runtime_tasks t USING(task_id)
+             WHERE n.task_id=? AND n.revision=t.revision AND n.assignment_ref=? AND n.stage='review'",
+            (task,assignment), |r| r.get(0),
+        ).optional()?;
+        if let Some(review) = review {
+            let split = crate::assignment_brief::review_reports_for_inputs(
+                db,
+                task,
+                &review,
+                &packet["previous_review"]["changed_inputs"],
+            )?;
+            packet["predecessor_reports"] = split["required"].clone();
+            packet["optional_reports"] = split["optional"].clone();
+            if let Some(object) = packet.as_object_mut() {
+                object.remove("optional_reports_more");
+                object.remove("unavailable_reports");
+            }
+            if let Some(more) = split.get("optional_more") {
+                packet["optional_reports_more"] = more.clone();
+            }
+            if split["unavailable"]
+                .as_array()
+                .is_some_and(|items| !items.is_empty())
+            {
+                packet["unavailable_reports"] = split["unavailable"].clone();
+            }
+        }
+    }
     let previous_files: BTreeMap<_, _> = previous_packet
         .iter()
         .flat_map(|prior| {
@@ -3295,6 +3472,18 @@ pub fn mark_reviewed_before(
         .collect();
     if let Some(files) = packet["changed_files"]["files"].as_array_mut() {
         for file in files {
+            let dependency_changed = file["by"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .any(|node| affected.contains_key(node));
+            if let Some(entry) = file.as_object_mut() {
+                entry.remove("dependency_changed");
+                if dependency_changed {
+                    entry.insert("dependency_changed".into(), json!(true));
+                }
+            }
             let (Some(path), Some(sha)) = (file["path"].as_str(), file["current_sha256"].as_str())
             else {
                 if file["required"] != false && file["change"] != "deleted" {
@@ -3307,6 +3496,7 @@ pub fn mark_reviewed_before(
             let flagged_by_previous = flagged.contains(path);
             // Property checks require this channel's receipt even at unchanged bytes.
             let seen = !flagged_by_previous
+                && !dependency_changed
                 && file["review_content"] != SENSITIVE_PROPERTIES
                 && reviewed_before(db, task, assignment, path, sha, None)?;
             let prior_sha = previous_files
@@ -3777,6 +3967,99 @@ pub fn settled_unread_tx(
     }
     Ok(settled)
 }
+/// A report whose input changed must actually reach the current reviewer.
+/// A predecessor reading limit may disclose a gap but cannot make that old
+/// report current. Evidence findings and incomplete verdicts remain available.
+fn consumer_report_gap(
+    db: &Connection,
+    task: &str,
+    assignment: &str,
+) -> CoreResult<Option<(&'static str, Vec<String>)>> {
+    let packet = review_packet_of(db, task, assignment)?.unwrap_or(Value::Null);
+    let Some(changed) = packet["previous_review"]["changed_inputs"].as_object() else {
+        return Ok(None);
+    };
+    let identity: Option<(String, String)> = db
+        .query_row(
+            "SELECT channel_id,attempt_id FROM trusted_channels WHERE task_id=? AND assignment_id=?
+         AND revoked_at IS NULL AND attempt_id IS NOT NULL ORDER BY rowid DESC LIMIT 1",
+            (task, assignment),
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let mut unread = Vec::new();
+    for node in changed.keys() {
+        let report = packet["predecessor_reports"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|r| r["node"].as_str() == Some(node.as_str()));
+        let Some((report, id)) = report.and_then(|r| Some((r, r["report_id"].as_str()?))) else {
+            return Ok(Some((
+                "review_coverage_unfinished",
+                vec![format!(
+                    "Consumer {node}: report unavailable after input change"
+                )],
+            )));
+        };
+        let Some((channel, attempt)) = &identity else {
+            return Ok(Some((
+                "review_predecessor_reports_required",
+                vec![id.to_owned()],
+            )));
+        };
+        if !crate::required_reports::read_coverage(
+            db, task, assignment, channel, attempt, report, None,
+        )?
+        .complete
+        {
+            unread.push(id.to_owned());
+        }
+    }
+    Ok((!unread.is_empty()).then_some(("review_predecessor_reports_required", unread)))
+}
+
+#[test]
+fn check_only_consumer_requires_current_review_receipt() -> CoreResult<()> {
+    let db = Connection::open_in_memory()?;
+    db.execute_batch(
+        "CREATE TABLE runtime_events(id INTEGER PRIMARY KEY,task_id,actor,type,payload_json);
+         CREATE TABLE trusted_channels(task_id,assignment_id,channel_id,attempt_id,revoked_at);
+         INSERT INTO trusted_channels VALUES ('t','r','c','current',NULL);",
+    )?;
+    let insert = |kind: &str, body: Value| {
+        db.execute(
+        "INSERT INTO runtime_events(task_id,actor,type,payload_json) VALUES ('t','runtime',?,?)",
+        (kind,body.to_string()),
+    )
+    };
+    let sha = "a".repeat(64);
+    insert(
+        "REVIEW_PACKET",
+        json!({"assignment_ref":"r","packet":{
+            "previous_review":{"changed_inputs":{"D":["impl"]}},
+            "predecessor_reports":[{"node":"D","report_id":"consumer","sha256":sha}]
+        }}),
+    )?;
+    for attempt in ["old", "current"] {
+        assert_eq!(
+            consumer_report_gap(&db, "t", "r")?,
+            Some((
+                "review_predecessor_reports_required",
+                vec!["consumer".to_owned()]
+            ))
+        );
+        insert(
+            "REPORT_PAGE_READ",
+            json!({"assignment_ref":"r","channel_id":"c","attempt":attempt,
+            "report_id":"consumer","sha256":sha,"required_inline":true,
+            "start_character":0,"end_character":21,"total_characters":21}),
+        )?;
+    }
+    assert_eq!(consumer_report_gap(&db, "t", "r")?, None);
+    Ok(())
+}
+
 /// What a submitted result leaves undone that its worker can still do, as the
 /// refusal code and the exact outstanding items. `None` when the result may be
 /// recorded. A worker finishes its own assignment: only a dead end it names with
@@ -3829,9 +4112,10 @@ pub fn outstanding_tx(
     }
     // An approval reports, for every goal outcome of the plan, whether the reviewed
     // work delivers it (`goal_coverage`). A sprint plan review judges a plan.
-    if result["verdict"]
+    let approval = result["verdict"]
         .as_str()
-        .is_some_and(|v| v.eq_ignore_ascii_case("APPROVE"))
+        .is_some_and(|v| v.eq_ignore_ascii_case("APPROVE"));
+    if approval
         && !super::sprint_planning::is_plan_review(
             &db.query_row(
                 "SELECT node_id FROM runtime_nodes WHERE task_id=? AND assignment_ref=?",
@@ -3875,15 +4159,20 @@ pub fn outstanding_tx(
     }
     // A re-review requesting changes only for late findings is recorded as an
     // approval with follow-up notes (`review::rereview`), so it answers goal_coverage.
-    if result["verdict"]
+    let late_only = result["verdict"]
         .as_str()
         .is_some_and(|v| v.eq_ignore_ascii_case("REQUEST_CHANGES"))
         && !super::outcome_review::scoped_assignment(db, task, assignment)?
-        && super::review::rereview::late_only(db, task, assignment, result)?
-    {
+        && super::review::rereview::late_only(db, task, assignment, result)?;
+    if late_only {
         let missing = goal_coverage_missing(db, task, result)?;
         if !missing.is_empty() {
             return Ok(Some(("review_goal_coverage_required", missing)));
+        }
+    }
+    if approval || late_only {
+        if let Some(gap) = consumer_report_gap(db, task, assignment)? {
+            return Ok(Some(gap));
         }
     }
     // An incomplete review names what it did not cover; only that verdict does.
@@ -4764,6 +5053,66 @@ pub fn verification_preflight_tx(
     }
     super::pinned_checks::retire_superseded_tx(db, task)?;
     super::owner_retirement::retire_tx(db, task)?;
+    Ok(())
+}
+
+/// A retained pass may describe an older state. Only the latest runtime
+/// decision for the active plan can resolve gaps or supersede uncertainty.
+pub(super) fn current_reviewed_pass(
+    db: &Connection,
+    task: &str,
+) -> CoreResult<Option<(i64, Value)>> {
+    let latest: Option<(i64, String, String, String)> = db
+        .query_row(
+            "SELECT id,type,actor,payload_json FROM runtime_events WHERE task_id=?1
+         AND type IN ('VERIFICATION_PASSED','VERIFICATION_FAILED','VERIFICATION_REVISED',
+                      'VERIFICATION_REVISION_CHANGED','VERIFICATION_ENVIRONMENT_WAIT')
+         AND id > coalesce((SELECT max(id) FROM runtime_events WHERE task_id=?1
+             AND type IN ('TASK_REOPENED','PLAN_ACCEPTED','PLAN_AMENDED')),0)
+         ORDER BY id DESC LIMIT 1",
+            [task],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    let Some((id, kind, actor, raw)) = latest else {
+        return Ok(None);
+    };
+    if kind != "VERIFICATION_PASSED" || actor != "runtime" {
+        return Ok(None);
+    }
+    let pass: Value = serde_json::from_str(&raw)?;
+    if !pass["owner_close_event"].is_null() || !retained_verification_pass(db, task, id, &pass)? {
+        return Ok(None);
+    }
+    Ok(Some((id, pass)))
+}
+
+#[test]
+fn superseded_pass_cannot_clear_command_uncertainty_or_gaps() -> CoreResult<()> {
+    let db = Connection::open_in_memory()?;
+    db.execute_batch(
+        "CREATE TABLE runtime_events(id INTEGER PRIMARY KEY,task_id,type,actor,payload_json);
+         INSERT INTO runtime_events VALUES (1,'t','VERIFICATION_PASSED','runtime','{}');",
+    )?;
+    // The superseded pass must never be selected for receipt validation.
+    let snapshot = EvidenceSnapshot::default();
+    for decision in [
+        "VERIFICATION_FAILED",
+        "VERIFICATION_REVISED",
+        "VERIFICATION_REVISION_CHANGED",
+        "VERIFICATION_ENVIRONMENT_WAIT",
+        "PLAN_AMENDED",
+        "PLAN_ACCEPTED",
+        "TASK_REOPENED",
+    ] {
+        db.execute(
+            "INSERT INTO runtime_events VALUES (2,'t',?,'runtime','{}')",
+            [decision],
+        )?;
+        assert!(super::reconciliation::current_reviewed_verification(&db, "t")?.is_none());
+        assert!(verified_after_uncertainty(&db, "t", &snapshot, 1, 0)?.is_none());
+        db.execute("DELETE FROM runtime_events WHERE id=2", [])?;
+    }
     Ok(())
 }
 
@@ -7506,7 +7855,10 @@ fn outstanding_commands(
                     }
                 }
             }
-            "USER_QUESTION_REQUESTED" if v["scope_reduction"].is_null() => {
+            // Clarifying delivery input does not waive a mandatory check.
+            "USER_QUESTION_REQUESTED"
+                if v["scope_reduction"].is_null() && v["delivery_input"] != true =>
+            {
                 if let Some(question) = v["question_id"].as_str() {
                     questions.insert(question.to_owned(), id);
                 }
@@ -7820,12 +8172,9 @@ fn verified_after_uncertainty(
     if snapshot.incomplete || snapshot.cap_reached || snapshot.metadata_only {
         return Ok(None);
     }
-    let Some((id, pass)) = latest(db, task, "VERIFICATION_PASSED")? else {
+    let Some((id, pass)) = current_reviewed_pass(db, task)? else {
         return Ok(None);
     };
-    if !retained_verification_pass(db, task, id, &pass)? {
-        return Ok(None);
-    }
     let Some(review) = pass["review_event"].as_i64() else {
         return Ok(None);
     };

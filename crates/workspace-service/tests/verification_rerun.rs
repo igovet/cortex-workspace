@@ -352,11 +352,10 @@ fn coordinator_asks_owner(s: &Store) {
     .unwrap();
 }
 
-/// Past the 10-minute recheck the runtime stops waiting; after the bounded technical
-/// consultation it pauses the task itself with a report naming the command and the
-/// reason (no owner question); nothing is recorded as failed or passed.
+/// Exhausted rechecks and consultation open one delivery decision. Its
+/// evidence names the command and reason without certifying a result.
 #[tokio::test]
-async fn after_the_ten_minute_recheck_the_runtime_pauses_with_a_report() {
+async fn after_the_ten_minute_recheck_the_runtime_asks_once_with_the_verification_evidence() {
     let p = Project::new("asked");
     let (h, o, s) = verifying(&p, "missing").await;
     h.advance("t".into(), o.clone()).await.unwrap();
@@ -374,20 +373,22 @@ async fn after_the_ten_minute_recheck_the_runtime_pauses_with_a_report() {
         assert_eq!(step["state"], "RECOVERING", "{step}");
         assert_eq!(count(&s, "USER_QUESTION_REQUESTED"), 0);
         coordinator_asks_owner(&s);
-        // A process matter: the runtime pauses the task itself with its report.
-        assert_eq!(state(&s), "PAUSED");
+        assert_eq!(state(&s), "WAITING_USER");
+        assert_eq!(count(&s, "OWNER_ROUTING_QUESTION_REQUESTED"), 1);
+        assert_eq!(count(&s, "TASK_PAUSED_BY_RUNTIME"), 0);
         assert_eq!(count(&s, "USER_QUESTION_REQUESTED"), 0);
         assert_eq!(count(&s, "VERIFICATION_FAILED"), 0);
         assert_eq!(count(&s, "VERIFICATION_PASSED"), 0);
-        let report = latest(&s, "TASK_PAUSED_BY_RUNTIME");
-        let text = report["evidence"]["consultation"]["assessment"]
-            .as_str()
-            .unwrap();
+        let report = latest(&s, "OWNER_ROUTING_QUESTION_REQUESTED");
+        assert_eq!(report["facts"]["reason"], "verifier_environment");
+        let text = report["facts"]["stop_text"].as_str().unwrap();
         assert!(text.contains("`/bin/sh check.sh missing`"), "{text}");
         assert!(text.contains("the program is not found there"), "{text}");
-        // A paused task runs nothing more.
+        // Re-entering the driver must not repeat the command or the question.
         let started = count(&s, "NATIVE_COMMAND_STARTED");
-        let _ = h.advance("t".into(), o.clone()).await;
+        let step = h.advance("t".into(), o.clone()).await.unwrap();
+        assert_eq!(step["state"], "WAITING_USER");
+        assert_eq!(count(&s, "OWNER_ROUTING_QUESTION_REQUESTED"), 1);
         assert_eq!(count(&s, "NATIVE_COMMAND_STARTED"), started);
         assert_eq!(count(&s, "USER_QUESTION_REQUESTED"), 0);
     }

@@ -1,7 +1,6 @@
 use cortex_core::{OpenMode, ProjectKey, Store, StoreChannel};
 #[path = "../../../../tests/fixtures/plan-choice-defaults.rs"]
-mod fixture_choices;
-pub use fixture_choices::fill_plan_choices;
+pub mod fixture_choices;
 
 use std::{os::unix::fs::DirBuilderExt, path::PathBuf};
 pub struct Project(pub PathBuf);

@@ -1205,7 +1205,7 @@ describe("questions on real data", () => {
     expect(more).toEqual([]);
     expect(sent.target).toBe("b");
     expect(sent.payload.answers.map(a => a.text)).toEqual(["First", "Second"]);
-    expect(all(".dc .qa-a").map(a => a.textContent)).toEqual(["First", "Second"]);
+    expect(all('.timeline [aria-label="Answered question"] .qa-a').map(a => a.textContent)).toEqual(["First", "Second"]);
     expect(button("Send answers")).toBeUndefined();
   });
 
@@ -1357,20 +1357,36 @@ describe("messages on real data", () => {
     expect(all(".timeline .mine").map(m => m.textContent?.trim())).toEqual(["Mind the race"]);
   });
 
-  it("shows queued guidance only in its worker feed, not the coordinator queue", async () => {
+  it("restores queued guidance once in its worker feed with or without a matching activity row", async () => {
     const guidance = { id:"g", taskId:"task-1", workerId:"w1", text:"Worker guidance", mode:"send_now" as const, delivery:"queued" as const, at:null, deliveredAt:null, failure:null, attachments:[] };
     const coordinator = { ...guidance, id:"q", workerId:null, text:"Coordinator note", mode:"queue" as const };
-    const s = machine(undefined, [worker({ activity:[{sequence:1,kind:"message",text:"Worker guidance",messageId:"g",at:null}] })]);
+    const target = worker({ runtimeAttemptId:"attempt-1", activity:[] });
+    const replacement = worker({ id:"w2", runtimeAttemptId:"attempt-2", activity:[] });
+    const s = machine(undefined, [target, replacement]);
     const base = s.answers["machine.call"]!;
     s.answers["machine.call"] = message => (message as {op:string}).op === "product.read"
       ? {ok:true,result:{tasks:{},sprints:[],messages:[guidance,coordinator]}} : base(message);
     await open(s, TASK);
     expect($(".queue")?.textContent).toContain("Coordinator note");
     expect($(".queue")?.textContent).not.toContain("Worker guidance");
-    dispose?.(); document.body.innerHTML = "";
-    await open(s, `${TASK}/workers/w1/live`);
-    expect($(".livepane")?.textContent).toContain("Worker guidance");
-    expect($(".livepane")?.textContent).not.toContain("Coordinator note");
+    const reopen = async (id: string) => {
+      dispose?.(); document.body.innerHTML = "";
+      await open(s, `${TASK}/workers/${id}/live`);
+    };
+    const expectGuidance = () => {
+      expect(all(".livepane .stream .me .b").map(row => row.textContent)).toEqual(["Worker guidance"]);
+      expect($(".livepane .stream .me .ms")?.textContent).toContain("Queued for this worker. Delivery not confirmed.");
+      expect($(".livepane")?.textContent).not.toContain("Coordinator note");
+    };
+    await reopen("w1");
+    expectGuidance();
+    target.activity = [{sequence:1,kind:"message",text:"Worker guidance",messageId:"g",at:null}];
+    target.messages = [guidance];
+    await reopen("w1");
+    expectGuidance();
+    await reopen("w2");
+    expect($(".livepane .stream")?.textContent).not.toContain("Worker guidance");
+    expect(s.calls.filter(call => call.operation === "executions.control")).toEqual([]);
   });
 
   it("targets a worker safe point, never generic coordinator steering", async () => {

@@ -446,20 +446,20 @@ impl Runtime {
                     route.model.clone(),
                 ),
             );
-            let result = self
-                .turn_once_attempt(
-                    task,
-                    owner,
-                    role.clone(),
-                    route.clone(),
-                    &prompt,
-                    cancelled.clone(),
-                    launch.take(),
-                    &mut attempt,
-                    merge_handoff,
-                    steering,
-                )
-                .await;
+            // Keep the session attempt off the nested scheduler and retry frames.
+            let result = Box::pin(self.turn_once_attempt(
+                task,
+                owner,
+                role.clone(),
+                route.clone(),
+                &prompt,
+                cancelled.clone(),
+                launch.take(),
+                &mut attempt,
+                merge_handoff,
+                steering,
+            ))
+            .await;
             if !start_retried
                 && !*self.stop.borrow()
                 && !*cancelled.borrow()
@@ -982,7 +982,8 @@ impl Runtime {
             Ok("owner_stopped")
         } else {
             tokio::select! {
-                result = async {
+                // The prompt loop includes every continuation and races cancellation.
+                result = Box::pin(async {
                     let mut handled_refusal = if is_worker { driver.event_cursor().await? } else { 0 };
                     let mut continuations = 0;
                     let mut worker_prompt = None;
@@ -1175,7 +1176,7 @@ impl Runtime {
                         }
                     }
                     Ok("turn_ended")
-                } => result,
+                }) => result,
                 _ = stop.changed() => {
                     let service_stopping = *stop.borrow();
                     Err(CoreError::Refused(

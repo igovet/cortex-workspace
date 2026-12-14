@@ -94,6 +94,185 @@ async fn retry_backoff_skips_manifest_scans_and_wakes_for_ready_work_or_cancel()
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// A failed current worker owes a localized handoff while the only reason
+/// nothing dispatches is an independent sibling's future retry deadline. The
+/// retry-only idle path must serve that durable handoff before it sleeps on the
+/// sibling timer: it used to fall straight through to the wait, so the
+/// coordinator was not consulted until the backoff expired.
+#[tokio::test]
+async fn retry_wait_serves_the_owed_local_handoff_without_claiming_the_sibling() {
+    let root = std::env::temp_dir().join(format!("retry-handoff-{}", crate::identity().unwrap()));
+    std::fs::create_dir(&root).unwrap();
+    let path = root.clone();
+    let runtime = tokio::task::spawn_blocking(move || {
+        Runtime::open(&path, "project", Arc::new(UnqualifiedRoutes))
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    let now = cortex_core::scheduler::policy::NativePolicy::default().now_seconds;
+    let deadline = now + 3600.0;
+    let owner = runtime.host.executor.publication(move |store| {
+        let owner = cortex_core::lifecycle::TaskMachine::new(store).create(
+            "handoff",
+            "Localized handoff on a retry-only wait",
+            "owner",
+        )?;
+        store.write(|db| {
+            db.execute(
+                "UPDATE runtime_tasks SET state='EXECUTING', revision=1 WHERE task_id='handoff'",
+                [],
+            )?;
+            db.execute_batch(
+                "INSERT INTO runtime_nodes VALUES
+                 ('handoff',1,'producer','worker-explorer','Produce','[]','[]','execution','failed','xa_producer',
+                  '{\"blocker\":{\"kind\":\"other_role_work\",\"detail\":\"needs the backend role\"}}'),
+                 ('handoff',1,'dependent','worker-general','Consume','[\"producer\"]','[]','execution','pending',NULL,NULL),
+                 ('handoff',1,'sibling','worker-explorer','Independent','[]','[]','execution','pending',NULL,NULL);",
+            )?;
+            // The producer's exact failed assignment is work for another role, so
+            // it is eligible for the localized handoff.
+            cortex_core::lifecycle::event_tx(
+                db,
+                "handoff",
+                "FAILURE_CLASSIFIED",
+                json!({"class":"technical","rule":"blocker_other_role_work",
+                    "detail":"needs the backend role","node":"producer","revision":1,
+                    "assignment_ref":"xa_producer","obstacle":null}),
+            )?;
+            // The independent sibling is still inside its retry backoff.
+            cortex_core::lifecycle::event_tx(
+                db,
+                "handoff",
+                "ASSIGNMENT_RETRIED",
+                json!({"revision":1,"node":"sibling","retry_not_before":deadline}),
+            )?;
+            Ok(())
+        })?;
+        Ok(owner)
+    })
+    .unwrap()
+    .await
+    .unwrap()
+    .unwrap();
+    // Real admission: nothing dispatches, so the next actor is the scheduler
+    // waiting for the independent sibling's still-future retry deadline.
+    let step = runtime
+        .host
+        .advance("handoff".into(), owner.clone())
+        .await
+        .unwrap();
+    assert_eq!(step["assignments"], json!([]), "{step}");
+    assert_eq!(step["retryNotBefore"], json!(deadline), "{step}");
+    let trigger: i64 = runtime
+        .host
+        .executor
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT count(*) FROM runtime_events WHERE task_id='handoff'
+                   AND type='HANDOFF_COORDINATOR_REQUIRED'
+                   AND json_extract(payload_json,'$.assignment_ref')='xa_producer'",
+                [],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(trigger, 1, "the exact failed assignment owes one handoff");
+
+    // The no-paid coordinator stub cannot provision a route, so serving the
+    // handoff records the deterministic fallback. That durable event proves the
+    // pump reached serve_handoff; without the repair the pump sleeps first and
+    // no fallback ever appears while the sibling retry is still in the future.
+    let (cancel, receiver) = watch::channel(false);
+    let mut driver = Box::pin(runtime.progress("handoff", &owner, receiver));
+    let served = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let count: i64 = runtime
+                .host
+                .executor
+                .read(|db| {
+                    Ok(db.query_row(
+                        "SELECT count(*) FROM runtime_events WHERE task_id='handoff'
+                           AND type='HANDOFF_COORDINATOR_FALLBACK'
+                           AND json_extract(payload_json,'$.assignment_ref')='xa_producer'",
+                        [],
+                        |row| row.get(0),
+                    )?)
+                })
+                .unwrap()
+                .await
+                .unwrap()
+                .unwrap();
+            if count > 0 {
+                return count;
+            }
+            tokio::select! {
+                result = &mut driver => {
+                    panic!("the pump ended before serving the owed handoff: {result:?}")
+                }
+                _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+            }
+        }
+    })
+    .await
+    .expect("the retry-only wait did not serve the owed localized handoff");
+    assert_eq!(served, 1);
+    // The handoff branch must not claim the parked sibling before its deadline.
+    let dispatched: i64 = runtime
+        .host
+        .executor
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT count(*) FROM runtime_events WHERE task_id='handoff'
+                   AND type='ASSIGNMENT_CREATED'",
+                [],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(dispatched, 0, "the retry-only wait claimed a sibling early");
+    // A second pass must not duplicate the handoff turn.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let fallbacks: i64 = runtime
+        .host
+        .executor
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT count(*) FROM runtime_events WHERE task_id='handoff'
+                   AND type='HANDOFF_COORDINATOR_FALLBACK'",
+                [],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        fallbacks, 1,
+        "the localized handoff was served more than once"
+    );
+    cancel.send_replace(true);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), &mut driver)
+            .await
+            .unwrap()
+            .unwrap_err()
+            .code(),
+        "native_service_stopped"
+    );
+    drop(driver);
+    runtime.shutdown().await;
+    drop(runtime);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[tokio::test]
 async fn driver_reconciliation_leaves_a_queued_control_lock_on_shutdown() {
     let root = std::env::temp_dir().join(format!("stop-controls-{}", crate::identity().unwrap()));
@@ -359,11 +538,7 @@ async fn a_driver_gone_without_signalling_is_settled() {
     drop(runtime);
     std::fs::remove_dir_all(root).unwrap();
 }
-// A ready step whose file another unfinished task's worker holds waits for it (one
-// recorded wait), instead of stopping the task as `native_continuation_unavailable`;
-// it claims again once the holder's task is cancelled.
-#[tokio::test]
-async fn a_step_held_by_another_tasks_writer_waits_until_the_holding_ends() {
+async fn held_writer_fixture() -> (Arc<Runtime>, OwnerEpoch, std::path::PathBuf) {
     let root = std::env::temp_dir().join(format!("held-{}", crate::identity().unwrap()));
     std::fs::create_dir(&root).unwrap();
     let path = root.clone();
@@ -388,8 +563,88 @@ async fn a_step_held_by_another_tasks_writer_waits_until_the_holding_ends() {
         })?;
         Ok(waiting)
     }).unwrap().await.unwrap().unwrap();
+    (runtime, owners, root)
+}
+
+#[tokio::test]
+async fn owner_steering_wakes_write_wait_while_holder_still_runs() {
+    let (runtime, owner, root) = held_writer_fixture().await;
     let (_cancel, cancelled) = watch::channel(false);
-    let mut wait = Box::pin(runtime.wait_for_write_holding("waiting", &owners, &cancelled));
+    let mut wait = Box::pin(runtime.wait_for_write_holding(
+        "waiting",
+        &owner,
+        runtime.idle_signals(&cancelled),
+        None,
+    ));
+    poll_pending(wait.as_mut()).await;
+    // Queue the input behind the first conflict check on the same writer.
+    runtime
+        .host
+        .executor
+        .write(|db| {
+            assert!(db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id='waiting'
+             AND type='NATIVE_WRITE_CONFLICT_WAITING')",
+                [],
+                |row| row.get::<_, bool>(0),
+            )?);
+            cortex_core::lifecycle::event_tx(
+                db,
+                "waiting",
+                "USER_STEERING",
+                json!({"request":"change-scope","delivery":"boundary"}),
+            )
+        })
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
+    runtime.wake.notify_waiters();
+    // The timer cannot win while we keep polling on frozen Tokio time.
+    tokio::time::pause();
+    let limit = std::time::Instant::now() + Duration::from_secs(5);
+    let resumed = loop {
+        use futures::FutureExt;
+        if let Some(result) = wait.as_mut().now_or_never() {
+            break Some(result);
+        }
+        if std::time::Instant::now() >= limit {
+            break None;
+        }
+        tokio::task::yield_now().await;
+    };
+    tokio::time::resume();
+    drop(wait);
+    let conflict = runtime
+        .host
+        .executor
+        .write(|db| cortex_core::scheduler::policy::write_conflict_tx(db, "waiting"))
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
+    runtime.shutdown().await;
+    drop(runtime);
+    std::fs::remove_dir_all(root).unwrap();
+    assert_eq!(conflict.unwrap()["holder_task"], "holder");
+    assert!(resumed
+        .expect("owner input must return control to the pump")
+        .unwrap());
+}
+
+// A ready step whose file another unfinished task's worker holds waits for it (one
+// recorded wait), instead of stopping the task as `native_continuation_unavailable`;
+// it claims again once the holder's task is cancelled.
+#[tokio::test]
+async fn a_step_held_by_another_tasks_writer_waits_until_the_holding_ends() {
+    let (runtime, owners, root) = held_writer_fixture().await;
+    let (_cancel, cancelled) = watch::channel(false);
+    let mut wait = Box::pin(runtime.wait_for_write_holding(
+        "waiting",
+        &owners,
+        runtime.idle_signals(&cancelled),
+        None,
+    ));
     poll_pending(wait.as_mut()).await;
     let count = |runtime: Arc<Runtime>| async move {
         runtime.host.executor.read(|db| Ok(db.query_row(
@@ -455,7 +710,7 @@ async fn a_step_held_by_another_tasks_writer_waits_until_the_holding_ends() {
         .unwrap()
         .unwrap();
     assert!(!runtime
-        .wait_for_write_holding("waiting", &owner, &cancelled)
+        .wait_for_write_holding("waiting", &owner, runtime.idle_signals(&cancelled), None)
         .await
         .unwrap());
     // Simulate reopening after the holder released while this driver was down.
@@ -476,7 +731,7 @@ async fn a_step_held_by_another_tasks_writer_waits_until_the_holding_ends() {
         .unwrap()
         .unwrap();
     assert!(!runtime
-        .wait_for_write_holding("waiting", &owner, &cancelled)
+        .wait_for_write_holding("waiting", &owner, runtime.idle_signals(&cancelled), None)
         .await
         .unwrap());
     let ended = runtime.host.executor.read(|db| Ok(db.query_row(
@@ -552,7 +807,7 @@ async fn retained_checkout_wait_rechecks_workspace_writer_admission_while_holder
     let (_cancel, cancelled) = watch::channel(false);
     assert!(tokio::time::timeout(
         Duration::from_secs(5),
-        runtime.wait_for_write_holding("waiting", &owner, &cancelled),
+        runtime.wait_for_write_holding("waiting", &owner, runtime.idle_signals(&cancelled), None),
     )
     .await
     .expect("Workspace should retry admission while the holder is still verifying")
@@ -636,7 +891,12 @@ async fn retained_review_wait_rechecks_when_the_canonical_writer_changes() {
         Ok(owner)
     }).unwrap().await.unwrap().unwrap();
     let (_cancel, cancelled) = watch::channel(false);
-    let mut wait = Box::pin(runtime.wait_for_write_holding("waiting", &owner, &cancelled));
+    let mut wait = Box::pin(runtime.wait_for_write_holding(
+        "waiting",
+        &owner,
+        runtime.idle_signals(&cancelled),
+        None,
+    ));
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             poll_pending(wait.as_mut()).await;
@@ -749,7 +1009,12 @@ async fn owner_file_lease_wait_is_visible_and_rechecks_release_and_expiry() {
             Ok((owner, epoch, checkout, file, token))
         }).unwrap().await.unwrap().unwrap();
         let (_cancel, cancelled) = watch::channel(false);
-        let mut wait = Box::pin(runtime.wait_for_write_holding(task, &owner, &cancelled));
+        let mut wait = Box::pin(runtime.wait_for_write_holding(
+            task,
+            &owner,
+            runtime.idle_signals(&cancelled),
+            None,
+        ));
         poll_pending(wait.as_mut()).await;
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {

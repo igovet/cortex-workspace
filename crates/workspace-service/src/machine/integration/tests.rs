@@ -2940,7 +2940,7 @@ async fn a_squash_that_shares_no_file_with_the_active_task_runs_beside_its_uncom
 async fn a_squash_over_files_the_active_task_writes_waits_and_then_runs_after_their_release() {
     let env = Env::new("beside-queued");
     let (wt, record) = accepted_worktree(&env);
-    let mut product = beside_product(&env, record);
+    let _initial_product = beside_product(&env, record);
     // The other task has uncommitted changes to a file the squash also changes.
     fs::write(env.root.join("a.txt"), "writer change\n").unwrap();
     let params = json!({"confirmed":true,"taskId":"t1","digest":"d","method":"squash","requestId":"owner-1",
@@ -2990,7 +2990,7 @@ async fn a_squash_over_files_the_active_task_writes_waits_and_then_runs_after_th
         beside::Admission::Beside(found) => found,
         beside::Admission::Queued(reply) => panic!("still queued: {reply}"),
     };
-    product = crate::machine::native::product(&env.state, "p1").unwrap();
+    let mut product = crate::machine::native::product(&env.state, "p1").unwrap();
     let plan = beside_plan(&env, &wt, &params, &verified, Some(found));
     effects::apply(&plan, &mut product, &mut Git::new())
         .await

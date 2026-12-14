@@ -550,21 +550,6 @@ pub fn stop_tx(db: &Transaction<'_>, task: &str, blocker: &str) -> CoreResult<Ta
     if blocker.trim().is_empty() {
         return refuse("blocker_required");
     }
-    // A final result that replaced a failed mandatory check needs the owner's
-    // decision about the work itself (outside Automatic, which never drops a failed
-    // check): the verified revision stays current, the refused synthesis is
-    // discarded, and its coordinator asks the owner (`ASK_USER_REQUIRED`).
-    if source == TaskState::Reconciling
-        && blocker == "completion_dropped_failed_check"
-        && !super::automatic::enabled(db, task)?
-    {
-        event_tx(db, task, "ASK_USER_REQUIRED", json!({"blocker":blocker}))?;
-        db.execute(
-            "UPDATE runtime_tasks SET synthesis=NULL WHERE task_id=?",
-            [task],
-        )?;
-        return Ok(source);
-    }
     super::automatic::stop_tx(db, task, blocker)
 }
 /// The runtime stop question an earlier version recorded (`runtime_stop`), for tests

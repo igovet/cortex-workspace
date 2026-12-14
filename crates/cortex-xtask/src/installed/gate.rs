@@ -690,7 +690,19 @@ mod tests {
         let staged = tmp.0.join("staged");
         let running = running_harness().unwrap();
         let hash = sha_file(&running).unwrap();
-        std::fs::copy(&running, &launch).unwrap();
+        // A concurrent test can fork while this process holds the launcher
+        // open for writing, keeping it ETXTBSY until the sibling execs.
+        // Only the single-purpose child opens the destination for writing.
+        use std::os::unix::fs::PermissionsExt;
+        let copied = Command::new("/usr/bin/tee")
+            .arg(&launch)
+            .stdin(std::fs::File::open(&running).unwrap())
+            .stdout(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(copied.success(), "copy launcher: {copied}");
+        std::fs::set_permissions(&launch, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(sha_file(&launch).unwrap(), hash);
         let mut child = Command::new(&launch)
             .args([
                 "--nocapture",

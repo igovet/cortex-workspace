@@ -82,6 +82,28 @@ describe("native port", () => {
     await native.close(finish);
     expect(finish).toHaveBeenCalledOnce();
   });
+  it.each([
+    ["product.sprint", "live_graph"], ["product.task", "short_text_poll"],
+    ["command.output", ""], ["edit.diff", ""], ["repo.file.lease.status", ""],
+  ])("a lost %s %s read does not veto close", async (op, action) => {
+    const invoke = vi.fn().mockRejectedValue(new Error("lost reply"));
+    const native = createDesktopTransport({ invoke, listen: async () => () => {} });
+    const read = native.transport.request("machine.call", { op, params: action ? { action } : {} }).catch(() => {});
+    const finish = vi.fn(async () => {});
+    await native.close(finish);
+    await read;
+    expect(finish).toHaveBeenCalledOnce();
+  });
+  it.each([["product.sprint", "set_dependency"], ["product.task", "generate_title"], ["product.task", "accept"]])(
+    "a lost %s %s write still prevents close", async (op, action) => {
+      const invoke = vi.fn().mockRejectedValue(new Error("lost reply"));
+      const native = createDesktopTransport({ invoke, listen: async () => () => {} });
+      const write = native.transport.request("machine.call", { op, params: { action } }).catch(() => {});
+      const finish = vi.fn(async () => {});
+      await expect(native.close(finish)).rejects.toThrow("lost reply");
+      await write;
+      expect(finish).not.toHaveBeenCalled();
+    });
   it("does not terminate on an unacknowledged request; retry never resends it", async () => {
     let fail!: (error: Error) => void;
     const invoke = vi.fn().mockImplementationOnce(() => new Promise((_, reject) => { fail = reject; })).mockResolvedValue({});

@@ -118,10 +118,17 @@ mod settle_tests {
                 automatic_queue_step(&members[..1], &tasks, &records, &disposition, hybrid),
                 QueueStep::Complete
             ));
-            assert!(matches!(
-                automatic_queue_step(&members, &tasks, &records, &disposition, hybrid),
-                QueueStep::Hold(_)
-            ));
+            let QueueStep::Hold(hold) =
+                automatic_queue_step(&members, &tasks, &records, &disposition, hybrid)
+            else {
+                panic!("an unconfirmed prerequisite must hold its dependent");
+            };
+            assert_eq!(hold["code"], "dependencies_blocked");
+            assert_eq!(hold["taskId"], "second");
+            assert_eq!(
+                hold["reason"],
+                "This task depends on “First”, which is not finished and cannot be finished by this queue."
+            );
         }
     }
     #[test]
@@ -930,12 +937,29 @@ fn dependency_settled(id: &str, records: &Value, disposition: &Disposition, hybr
     })
 }
 
+fn queue_pending(id: &str, records: &Value, disposition: &Disposition, hybrid: bool) -> bool {
+    !dependency_settled(id, records, disposition, hybrid)
+        && !automatic_skip(&records[id], disposition.get(id))
+}
+
+fn unmet_dependencies<'a>(
+    record: &'a Value,
+    done: impl Fn(&str) -> bool + 'a,
+) -> Option<impl Iterator<Item = &'a Value>> {
+    let dependencies = match record.get("dependencies") {
+        None => &[][..],
+        Some(Value::Array(deps)) => deps.as_slice(),
+        _ => return None,
+    };
+    Some(
+        dependencies
+            .iter()
+            .filter(move |dep| !dep.as_str().is_some_and(&done)),
+    )
+}
+
 fn dependencies_ready(record: &Value, done: impl Fn(&str) -> bool) -> bool {
-    match record.get("dependencies") {
-        None => true,
-        Some(Value::Array(deps)) => deps.iter().all(|dep| dep.as_str().is_some_and(&done)),
-        _ => false,
-    }
+    unmet_dependencies(record, done).is_some_and(|mut deps| deps.next().is_none())
 }
 
 #[cfg(test)]
@@ -972,7 +996,7 @@ fn queue_step_in_order<'a>(
     let pending: Vec<_> = members
         .iter()
         .map(String::as_str)
-        .filter(|id| !done(id) && !automatic_skip(&records[*id], disposition.get(*id)))
+        .filter(|id| queue_pending(id, records, disposition, hybrid))
         .collect();
     let mut waiting = false;
     let none = HoldFacts::default();
@@ -1083,14 +1107,6 @@ fn queue_step_in_order<'a>(
     if pending.is_empty() {
         return QueueStep::Complete;
     }
-    let unmet = |id: &str| {
-        records[id]["dependencies"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|dep| !dep.as_str().is_some_and(done))
-            .map(|dep| dep.as_str().unwrap_or_default().to_owned())
-    };
     // A draft that a proposed sprint revision holds back waits for it, without a hold.
     let held = |id: &str| records[id]["revisionPending"] == true;
     if isolated_slots == Some(0) {
@@ -1141,13 +1157,9 @@ fn queue_step_in_order<'a>(
     // queue will never run (cancelled, skipped or outside the sprint), not merely
     // the first task waiting behind it. A cycle falls back to the first pending task.
     let stuck = |id: &str| {
-        records[id]["dependencies"]
-            .as_array()
-            .into_iter()
-            .flatten()
+        unmet_dependencies(&records[id], done)?
             .filter_map(Value::as_str)
-            .find(|dep| !done(dep) && !pending.contains(dep))
-            .map(str::to_owned)
+            .find(|dep| !pending.contains(dep))
     };
     let (blocked, dep) = match pending
         .iter()
@@ -1157,11 +1169,15 @@ fn queue_step_in_order<'a>(
         Some((id, dep)) => (Some(id), Some(dep)),
         None => {
             let first = pending.first().copied();
-            (first, first.and_then(unmet))
+            let prerequisite = first.and_then(|id| {
+                unmet_dependencies(&records[id], done)?
+                    .next()
+                    .map(|dep| dep.as_str().unwrap_or_default())
+            });
+            (first, prerequisite)
         }
     };
     let name = dep
-        .as_deref()
         .and_then(|d| records[d]["title"].as_str())
         .filter(|t| !t.trim().is_empty())
         .map(|t| {
@@ -1171,7 +1187,7 @@ fn queue_step_in_order<'a>(
             )
         })
         .unwrap_or_else(|| "a task it depends on".to_owned());
-    let cancelled = dep.as_deref().is_some_and(|d| {
+    let cancelled = dep.is_some_and(|d| {
         disposition
             .get(d)
             .is_some_and(|(_, closed)| closed.as_deref() == Some("cancel"))
@@ -1197,43 +1213,6 @@ fn queue_step_in_order<'a>(
     ))
 }
 
-/// Find work that is independent of a task held on an unavailable deliverable.
-/// The held task remains unresolved (and therefore is never treated as settled),
-/// but it must not freeze unrelated ready members of the automatic sprint.
-fn has_independent_ready_step(
-    held_task: &str,
-    snapshot: &Snapshot,
-    disposition: &Disposition,
-    hybrid: bool,
-) -> bool {
-    // Reuse the normal queue selector so revisionPending, conflicts, isolated
-    // capacity, and stale priority entries retain exactly their normal meaning.
-    let members: Vec<String> = snapshot
-        .roster
-        .iter()
-        .filter(|id| id.as_str() != held_task)
-        .cloned()
-        .collect();
-    let priority: Vec<String> = snapshot
-        .priority
-        .iter()
-        .filter(|id| members.iter().any(|member| member == *id))
-        .cloned()
-        .collect();
-    matches!(
-        queue_step_in_order(
-            &members,
-            &priority,
-            &snapshot.tasks,
-            &snapshot.records,
-            disposition,
-            hybrid,
-            isolated_slots(snapshot, disposition, 1),
-            None,
-        ),
-        QueueStep::Start(_)
-    )
-}
 fn queue_disposition(snapshot: &Snapshot) -> Disposition {
     snapshot
         .roster
@@ -1307,10 +1286,7 @@ fn isolated_slots(snapshot: &Snapshot, disposition: &Disposition, limit: usize) 
     }
     let mut active = 0usize;
     for id in &snapshot.roster {
-        let record = &snapshot.records[id];
-        if dependency_settled(id, &snapshot.records, disposition, false)
-            || automatic_skip(record, disposition.get(id))
-        {
+        if !queue_pending(id, &snapshot.records, disposition, false) {
             continue;
         }
         // A mixed checkout roster retains sequential admission even if it
@@ -1348,8 +1324,7 @@ fn active_checkout_batch<'a>(
     let mut batch = None;
     let mut active = 0;
     for id in &snapshot.roster {
-        if dependency_settled(id, &snapshot.records, disposition, hybrid)
-            || automatic_skip(&snapshot.records[id], disposition.get(id))
+        if !queue_pending(id, &snapshot.records, disposition, hybrid)
             || snapshot.tasks.get(id)?["phase"] == "not_started"
         {
             continue;
@@ -1431,7 +1406,7 @@ fn parallel_start_with_limit(
                     .tasks
                     .get(*id)
                     .is_some_and(|t| t["phase"] == "not_started")
-                && !automatic_skip(record, disposition.get(*id))
+                && queue_pending(id, &snapshot.records, &disposition, hybrid)
                 && record["revisionPending"] != true
                 && record["deliverableBlocker"].is_null()
                 && dependencies_ready(record, |dep| {
@@ -3372,20 +3347,9 @@ impl Service {
                                 | "task_state_unknown"
                         ) =>
                 {
-                    // A typed-input hold belongs to a draft that has no result
-                    // to settle. Re-evaluate it using the same rule that saved it.
-                    // A missing/unverified output blocks only its consumers. If
-                    // another member is already ready and independent, release
-                    // the automatic system hold so the next pass can start it;
-                    // the consumer itself remains held and is never certified.
-                    if deliverable_hold(code) {
-                        if let Some(id) = task {
-                            if has_independent_ready_step(id, observed, disposition, false) {
-                                self.observed_pause(project, observed, Value::Null).await?;
-                                return Ok(true);
-                            }
-                        }
-                    }
+                    // Recheck the whole queue so a ready independent draft
+                    // uses the same cohort, capacity, and continuation rules
+                    // as the next pass that can actually start it.
                     let hold = members
                         .iter()
                         .filter(|id| !settled(id))

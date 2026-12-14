@@ -17,6 +17,7 @@ impl Event {
     }
 }
 
+#[allow(dead_code)] // Used by native_desktop, absent from native_sessions.
 pub(super) fn capture(
     scenario: &str,
     store: &Store,
@@ -36,6 +37,7 @@ pub(super) fn capture(
     )
 }
 
+#[allow(dead_code)] // Used by native_sessions, absent from native_desktop.
 pub(super) fn capture_session_harness(
     scenario: &str,
     store: &Store,

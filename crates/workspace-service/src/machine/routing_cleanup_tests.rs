@@ -931,3 +931,43 @@ fn routing_cleanup_fallback_coordinator_is_not_guessed_without_observation() {
         json!([candidate(C, "opus")])
     );
 }
+
+#[test]
+fn routing_cleanup_snapshot_fences_publication_and_preserves_abandoned_journal() {
+    use cortex_core::store::locks::AccessLock;
+    use std::time::Duration;
+    let rig = Rig::new();
+    let lock = rig.folder.join("connections.lock");
+    let mut calls = 0;
+    snapshot(&rig.folder, Duration::ZERO, || {
+        calls += 1;
+        if calls == 1 {
+            // The first publication creates its lock mid-read.
+            let _writer = write::owner_lock(&rig.folder)?;
+            rig.put(JOURNAL, &json!([]));
+            assert_eq!(
+                snapshot(&rig.folder, Duration::ZERO, || notices(&rig.folder))
+                    .unwrap_err()
+                    .code,
+                "machine_busy"
+            );
+            let pending = notices(&rig.folder);
+            clear(&rig.folder, JOURNAL)?;
+            return pending;
+        }
+        assert!(AccessLock::acquire(&lock, false, true, Duration::ZERO).is_err());
+        let _reader = AccessLock::acquire(&lock, false, false, Duration::ZERO).unwrap();
+        notices(&rig.folder)
+    })
+    .unwrap();
+    assert_eq!(calls, 2);
+    rig.put(JOURNAL, &json!([]));
+    let before = rig.bytes(JOURNAL).unwrap();
+    assert_eq!(
+        snapshot(&rig.folder, Duration::ZERO, || notices(&rig.folder))
+            .unwrap_err()
+            .code,
+        "machine_outcome_unknown"
+    );
+    assert_eq!(rig.bytes(JOURNAL).unwrap(), before);
+}
