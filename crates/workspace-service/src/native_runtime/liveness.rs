@@ -106,7 +106,9 @@ impl Runtime {
                 let t = task.clone();
                 self.host
                     .executor
-                    .read(move |db| cortex_core::lifecycle::waits::dependency::decision_stalled(db, &t))?
+                    .read(move |db| {
+                        cortex_core::lifecycle::waits::dependency::decision_stalled(db, &t)
+                    })?
                     .await
                     .map_err(|_| CoreError::Refused("native_host_closed"))
                     .and_then(|r| r)
@@ -120,12 +122,22 @@ impl Runtime {
                 });
                 match swept {
                     Ok(receiver) => {
-                        if let Err(error) = receiver.await.map_err(|_| CoreError::Refused("native_host_closed")).and_then(|r| r) {
-                            eprintln!("workspace-service: stall check did not settle ({})", error.code());
+                        if let Err(error) = receiver
+                            .await
+                            .map_err(|_| CoreError::Refused("native_host_closed"))
+                            .and_then(|r| r)
+                        {
+                            eprintln!(
+                                "workspace-service: stall check did not settle ({})",
+                                error.code()
+                            );
                         }
                     }
                     Err(error) if error.code() == "busy" => {}
-                    Err(error) => eprintln!("workspace-service: stall check did not settle ({})", error.code()),
+                    Err(error) => eprintln!(
+                        "workspace-service: stall check did not settle ({})",
+                        error.code()
+                    ),
                 }
             }
             let (t, now) = (task.clone(), unix_seconds());
@@ -161,7 +173,10 @@ impl Runtime {
                 ),
             }
         }
-        Ok((recovered, next.map(|s| Duration::from_secs(s.max(1) as u64))))
+        Ok((
+            recovered,
+            next.map(|s| Duration::from_secs(s.max(1) as u64)),
+        ))
     }
 
     async fn recover_if_idle(self: &Arc<Self>, task: &str, owner: OwnerEpoch) -> CoreResult<bool> {
@@ -256,7 +271,11 @@ impl crate::Service {
                 }
             }
             all = false;
-            let wake = deadlines.values().copied().min().map_or(safety, |d| d.min(safety));
+            let wake = deadlines
+                .values()
+                .copied()
+                .min()
+                .map_or(safety, |d| d.min(safety));
             tokio::select! {
                 _ = shutdown.changed() => (),
                 _ = nudge_signal().notified() => all = true,

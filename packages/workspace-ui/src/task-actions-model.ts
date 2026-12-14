@@ -6,7 +6,7 @@ import { revealCard, revealKey } from "./reveal-intent";
 import { repoOf, taskCheckout } from "./review-model";
 import type { Route } from "./router";
 import { closeBlocked, EXTERNAL_DONE_LABEL, externalDoneBlocked, offersExternalDone, pausedExternalClose, pausedExternalCloseBlocked, REWORK_LABEL, resumeState, reworkBinding, sessionModel, stopTaskBlocked, unconfirmedState, workingNow } from "./session-model";
-import { automaticAcceptanceHold, decisionRoute, ownerHold, REVISION_WAIT, reviewDeadEnd, type TaskView } from "./selectors";
+import { automaticAcceptanceHold, decisionRoute, ownerHold, REVISION_WAIT, reviewDeadEnd, worktreeMergeBlock, type TaskView } from "./selectors";
 
 export type TaskAction = {
   id: string;
@@ -90,7 +90,7 @@ export function taskActionsFor(v: TaskView, ws: ActionScope): TaskAction[] {
       : checkout.files.length ? "Commit or remove uncommitted files first." : undefined;
     const why = unknown ?? (!ws.can("workspace.task_worktrees") ? ws.t("noTaskWorktrees")
       : task.process !== "stopped" ? "Stop the task and wait for its workers first."
-      : task.merge && !task.merge.finished ? "Finish or abort the merge first." : cleanup);
+      : worktreeMergeBlock(task) ?? cleanup);
     const title = ws.t("closeDeleteWorktreeFolder");
     add("delete_worktree", title, "trash", () => ws.open({
       kind: "confirm", title, action: title, danger: true,

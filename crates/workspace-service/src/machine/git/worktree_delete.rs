@@ -26,7 +26,11 @@ fn processes_in(path: &Path) -> Vec<(u32, String)> {
         return found;
     };
     for entry in entries.flatten() {
-        let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|n| n.parse::<u32>().ok())
+        else {
             continue;
         };
         if pid == me {
@@ -46,12 +50,7 @@ fn processes_in(path: &Path) -> Vec<(u32, String)> {
 }
 
 impl Git {
-    async fn delete_target(
-        &mut self,
-        root: &Path,
-        project: &str,
-        wanted: &str,
-    ) -> Result<Target> {
+    async fn delete_target(&mut self, root: &Path, project: &str, wanted: &str) -> Result<Target> {
         use cortex_core::workspace::worktrees;
         let mut bound = None;
         if let Some(store) = super::super::context::open(root, cortex_core::OpenMode::LiveReadOnly)?
@@ -68,7 +67,10 @@ impl Git {
         }
         let trees = self.project_trees(root).await?;
         if let Some((draft, owned)) = bound {
-            let listed = trees.iter().skip(1).find(|t| Path::new(t["path"].as_str().unwrap_or("")) == owned.path);
+            let listed = trees
+                .iter()
+                .skip(1)
+                .find(|t| Path::new(t["path"].as_str().unwrap_or("")) == owned.path);
             let missing = !owned.path.exists() || listed.is_some_and(|t| t["prunable"] == true);
             return Ok(Target {
                 branch: listed
@@ -199,7 +201,9 @@ impl Git {
         let folder = target.path.to_string_lossy().into_owned();
         if target.missing {
             // The folder is already gone: forget Git's record of it.
-            let _ = self.success(root, &["worktree", "unlock", "--", &folder]).await;
+            let _ = self
+                .success(root, &["worktree", "unlock", "--", &folder])
+                .await;
             self.checked(root, args(&["worktree", "prune"])).await?;
         } else if discard {
             // Twice: a locked worktree needs the second force.
@@ -254,7 +258,14 @@ impl Git {
 
     /// Best effort after the folder is gone: the removal is already done and cannot be undone by
     /// a bookkeeping failure, so none is returned to the owner as a failed deletion.
-    fn record_discard(&mut self, root: &Path, project: &str, state: &Path, draft: &str, facts: &Value) {
+    fn record_discard(
+        &mut self,
+        root: &Path,
+        project: &str,
+        state: &Path,
+        draft: &str,
+        facts: &Value,
+    ) {
         if let Ok(Some(store)) =
             super::super::context::open(root, cortex_core::OpenMode::RuntimeValidate)
         {

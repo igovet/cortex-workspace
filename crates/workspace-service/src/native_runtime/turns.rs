@@ -1,6 +1,6 @@
 //! Engine turn delivery, retry, and outcome evidence.
 use super::*;
-use crate::native_owner_controls::TurnInput;
+use crate::native_owner_controls::{TurnInput, GUIDANCE_PREEMPTION_UNCONFIRMED};
 use crate::native_route_hold::{Attempt as RouteAttempt, RouteKey, LIMITED};
 use crate::native_sessions::{LaunchInterrupts, SteeringPrompt};
 use cortex_core::error::PromptFailure;
@@ -35,6 +35,21 @@ pub(super) fn interruption_origin(cause: &str, class: &str) -> Option<&'static s
         ("native_service_stopped", _) => Some("service_stop"),
         ("native_task_interrupted", _) => Some("runtime"),
         _ => None,
+    }
+}
+
+/// The cause recorded when a worker turn ends on a cancellation, from ordered evidence.
+/// The batch is what a service stop cancels, and also what the runtime cancels to settle
+/// an owner Pause or Stop, so a set service stop watch alone does not prove the service
+/// ended an attempt the owner had already stopped. A committed owner pause or
+/// stop after the attempt started is that evidence, and it keeps the task's own cause
+/// (`native_task_interrupted`, which [`worker_ending_class`] records as `owner_paused`);
+/// only without it does a set service stop watch make this attempt a runtime restart.
+fn batch_cancel_cause(owner_stopped: bool, service_stopping: bool) -> &'static str {
+    if !owner_stopped && service_stopping {
+        "native_service_stopped"
+    } else {
+        "native_task_interrupted"
     }
 }
 
@@ -183,7 +198,7 @@ impl Runtime {
         }
         // Even a manual task's alternate never lands on a route a retained hold applies to.
         let (holds, _) = self.read_holds().await?;
-        let profile = self.task_profile(task).await.unwrap_or(Value::Null);
+        let profile = self.task_profile(task).await?;
         let Some(pin) = crate::native_routes::profile_scope::scoped(&profile, || {
             self.routes
                 .alternate_coordinator_pin_held(&self.host.root, current, &holds)
@@ -278,7 +293,7 @@ impl Runtime {
             }
         }
         // The task's settings must still be readable before any turn starts.
-        self.task_settings(task).await?;
+        let settings = self.task_settings(task).await?;
         let active_steering = matches!(role, SessionRole::ActiveSteering);
         let owner_decision = matches!(role, SessionRole::OwnerDecision { .. });
         let scoped_coordination = matches!(
@@ -316,8 +331,10 @@ impl Runtime {
                 // not only one with quota left (a sprint member's route was chosen at
                 // materialization, possibly before a hold arrived).
                 let (holds, _) = self.read_holds().await?;
-                self.routes
-                    .automatic_coordinator_health_held(&self.host.root, &route, &holds)?;
+                crate::native_routes::profile_scope::scoped(&settings["profile"], || {
+                    self.routes
+                        .automatic_coordinator_health_held(&self.host.root, &route, &holds)
+                })?;
             }
         }
         let mut prompt = prompt.to_owned();
@@ -680,6 +697,8 @@ impl Runtime {
             crate::native_turn_guard::COORDINATOR_CALL_CEILING
         });
         let active_steering = matches!(role, SessionRole::ActiveSteering);
+        let merge_continuation = merge_handoff.is_none()
+            && matches!(role, SessionRole::Coordinator | SessionRole::ActiveSteering);
         // Register owner guidance/stop before dispatch: dispatch already reports the
         // worker ready, and a message sent at that moment must reach it.
         let (sender, mut guidance) = tokio::sync::mpsc::channel(8);
@@ -768,12 +787,31 @@ impl Runtime {
         driver.treat_refusal_as_degenerate();
         limits.context = driver.observed_context();
         // Workers carry `limits` inside their execution brief, composed below.
-        let scoped_prompt = turn_limits::attach(prompt, &limits);
+        let mut scoped_prompt = turn_limits::attach(prompt, &limits);
+        if merge_continuation {
+            if let Some(context) = self
+                .active_task_merge(task, owner, driver.memory_checkout())
+                .await
+            {
+                if let Ok(mut object) =
+                    serde_json::from_str::<serde_json::Map<String, Value>>(&scoped_prompt)
+                {
+                    object.insert("active_task_merge".into(), context);
+                    scoped_prompt = Value::Object(object).to_string();
+                } else {
+                    scoped_prompt.push_str(&format!(
+                        "\n\nActive task merge (already delivered): {context}"
+                    ));
+                }
+            }
+        }
         // Cheap early checks of what this worker changes; dropped when the turn ends.
-        let _early = match &assignment {
-            Some(a) => {
-                let sender = self.guidance.lock().await.get(a).cloned();
-                self.host.start_early_checks(task, owner, a, sender).await
+        let _early = match &driver.early_writer {
+            Some(writer) => {
+                let sender = self.guidance.lock().await.get(&writer.assignment).cloned();
+                self.host
+                    .start_early_checks(task, owner, writer, sender)
+                    .await
             }
             None => None,
         };
@@ -821,10 +859,13 @@ impl Runtime {
             } else {
                 let turn = async {
                     if !obstacle.starts_with("wqc_") {
-                        return tokio::time::timeout_at(admission_deadline, driver.prompt(&scoped_prompt))
-                            .await
-                            .map_err(|_| CoreError::Refused("owner_decision_turn_timeout"))?
-                            .map(|_| ());
+                        return tokio::time::timeout_at(
+                            admission_deadline,
+                            driver.prompt(&scoped_prompt),
+                        )
+                        .await
+                        .map_err(|_| CoreError::Refused("owner_decision_turn_timeout"))?
+                        .map(|_| ());
                     }
                     let (delivered, delivery_seen) = tokio::sync::oneshot::channel();
                     let prompt = driver.prompt_owner_decision(&scoped_prompt, delivered);
@@ -839,16 +880,22 @@ impl Runtime {
                         _ = tokio::time::sleep_until(admission_deadline) => return Err(CoreError::Refused("owner_decision_turn_timeout")),
                         result = &mut prompt => return result.map(|_| ()),
                     };
-                    let (task, proposal, channel) =
-                        (task.to_owned(), obstacle.clone(), driver.channel_id().to_owned());
-                    self.host.executor.write(move |db| {
-                        cortex_core::lifecycle::waits::question_consultation::record_dispatch(
-                            db, &task, &proposal, &channel,
-                        )
-                    })?
-                    .await
-                    .map_err(|_| CoreError::Refused("native_host_closed"))??;
-                    let reply_budget = reply_budget.min(crate::native_sessions::worker_question::CONSULTATION_DEADLINE);
+                    let (task, proposal, channel) = (
+                        task.to_owned(),
+                        obstacle.clone(),
+                        driver.channel_id().to_owned(),
+                    );
+                    self.host
+                        .executor
+                        .write(move |db| {
+                            cortex_core::lifecycle::waits::question_consultation::record_dispatch(
+                                db, &task, &proposal, &channel,
+                            )
+                        })?
+                        .await
+                        .map_err(|_| CoreError::Refused("native_host_closed"))??;
+                    let reply_budget = reply_budget
+                        .min(crate::native_sessions::worker_question::CONSULTATION_DEADLINE);
                     tokio::time::timeout_at(sent + reply_budget, prompt)
                         .await
                         .map_err(|_| CoreError::Refused("owner_decision_turn_timeout"))?
@@ -924,7 +971,13 @@ impl Runtime {
         // How the turn ended, as the runtime observed it; recorded for a worker below.
         let shutdown = self.stop.subscribe();
         let turn: CoreResult<&'static str> = if *stop.borrow_and_update() || *cancelled.borrow() {
-            Err(CoreError::Refused("native_service_stopped"))
+            // A cancellation already in effect can be the owner's or the service's; the
+            // attempt's own ordered evidence decides, never the watch alone.
+            let service_stopping = *stop.borrow();
+            Err(CoreError::Refused(
+                self.observed_stop_cause(task, driver.channel_id(), service_stopping)
+                    .await,
+            ))
         } else if *worker_cancelled.borrow() {
             Ok("owner_stopped")
         } else {
@@ -941,6 +994,18 @@ impl Runtime {
                             if let Some(fields) = brief.as_object_mut() {
                                 fields.remove("fact_memory");
                                 fields.remove("required_reports_delivered");
+                                fields.remove("active_task_merge");
+                                fields.remove("merge_inspection");
+                            }
+                            // Never copy merge authority from an earlier worker's brief.
+                            if let Some(context) = self.active_task_merge(task, owner, driver.memory_checkout()).await {
+                                if context["inspection_nodes"].as_array().is_some_and(|nodes|nodes.contains(&brief["node"]))
+                                    && brief["node_review_repair"].is_null() && brief["review_evidence_continuation"].is_null()
+                                {
+                                    brief["objective"] = json!("Inspect the staged resolution against both sides within your assigned scope. Report evidence and any remaining defects for independent review and verification. Do not modify the index, run a merge, commit or invoke Workspace Finish. Cortex handles those actions after the required checks. Completing this inspection does not certify the pending outcome.");
+                                    brief["merge_inspection"] = json!(true);
+                                }
+                                brief["active_task_merge"] = context;
                             }
                             if let Some(memory) = self.worker_fact_memory(task, assignment, driver.memory_checkout()).await {
                                 brief["fact_memory"] = memory;
@@ -975,7 +1040,13 @@ impl Runtime {
                     let mut dependency_advice = None;
                     loop {
                         if *shutdown.borrow() {
-                            return Err(CoreError::Refused("native_service_stopped"));
+                            // This future can win the outer select once the stop watch is
+                            // set, after the owner's own Pause or Stop already committed.
+                            // The attempt's ordered evidence decides, never the watch alone.
+                            return Err(CoreError::Refused(
+                                self.observed_stop_cause(task, driver.channel_id(), true)
+                                    .await,
+                            ));
                         }
                         let wake = self.wake.notified();
                         let dependency_changed = self.host.dependency_changed.notified();
@@ -1080,7 +1151,12 @@ impl Runtime {
                                     _=driver.process_exited()=>return Ok("process_exited"),
                                 };
                                 if *shutdown.borrow() {
-                                    return Err(CoreError::Refused("native_service_stopped"));
+                                    // Same overlap as above: this continuation can win the
+                                    // select with an owner stop already committed.
+                                    return Err(CoreError::Refused(
+                                        self.observed_stop_cause(task, driver.channel_id(), true)
+                                            .await,
+                                    ));
                                 }
                                 let Some((id,message))=next else {break;};
                                 handled_refusal=id;
@@ -1100,8 +1176,20 @@ impl Runtime {
                     }
                     Ok("turn_ended")
                 } => result,
-                _ = stop.changed() => Err(CoreError::Refused("native_service_stopped")),
-                _ = cancelled.changed() => Err(CoreError::Refused("native_task_interrupted")),
+                _ = stop.changed() => {
+                    let service_stopping = *stop.borrow();
+                    Err(CoreError::Refused(
+                        self.observed_stop_cause(task, driver.channel_id(), service_stopping)
+                            .await,
+                    ))
+                }
+                _ = cancelled.changed() => {
+                    let service_stopping = *stop.borrow();
+                    Err(CoreError::Refused(
+                        self.observed_stop_cause(task, driver.channel_id(), service_stopping)
+                            .await,
+                    ))
+                }
                 _ = worker_cancelled.changed() => Ok("owner_stopped"),
             }
         };
@@ -1117,17 +1205,46 @@ impl Runtime {
             Err(CoreError::PromptOutcomeUnknown(failure)) => Some(*failure),
             _ => None,
         };
-        let settled = driver
-            .shutdown_managed(retryable_prompt.then_some(&mut *attempt))
-            .await;
+        let guidance_loss = is_worker
+            && matches!(&turn, Err(error) if error.code() == GUIDANCE_PREEMPTION_UNCONFIRMED);
+        let mut turn = turn;
+        let settled = if guidance_loss {
+            driver
+                .shutdown_after_guidance_loss(stop.clone(), cancelled.clone())
+                .await
+        } else if is_worker {
+            let mut ending = crate::native_sessions::WorkerTurnEnding {
+                cause: match &turn {
+                    Ok(cause) => *cause,
+                    Err(error) => error.code(),
+                },
+                prompt_failure,
+                service: stop.clone(),
+            };
+            let result = driver
+                .shutdown_worker(retryable_prompt.then_some(&mut *attempt), &mut ending)
+                .await;
+            if ending.cause == "native_service_stopped" {
+                turn = Err(CoreError::Refused("native_service_stopped"));
+            }
+            result
+        } else {
+            driver
+                .shutdown_managed(retryable_prompt.then_some(&mut *attempt))
+                .await
+        };
         if settled.is_ok() {
             worker_done.send_replace(true);
         }
-        // A service stop that terminated the engine before the service's own stop
-        // signal arrived (systemd stops the bound engine scopes first) ends the turn
-        // exactly as the stop does: a runtime restart, not a lost worker.
-        let mut turn = turn;
-        if is_worker {
+        // A guidance cancellation has its own settlement path. A concurrent
+        // stop still takes precedence over that local loss.
+        if guidance_loss && (*stop.borrow() || *cancelled.borrow()) {
+            let service_stopping = *stop.borrow();
+            turn = Err(CoreError::Refused(
+                self.observed_stop_cause(task, &channel, service_stopping)
+                    .await,
+            ));
+        } else if guidance_loss {
             let cause = match &turn {
                 Ok(cause) => *cause,
                 Err(error) => error.code(),
@@ -1135,6 +1252,7 @@ impl Runtime {
             let exit = diagnostics.snapshot().exit;
             if cause != "native_service_stopped"
                 && service_stop_cause(cause, true) == "native_service_stopped"
+                && diagnostics.snapshot().exited_unprompted
                 && Self::observed_service_stop(&mut stop, exit.as_deref()).await
             {
                 turn = Err(CoreError::Refused("native_service_stopped"));
@@ -1142,7 +1260,13 @@ impl Runtime {
         }
         if let Some(a) = assignment
             .as_ref()
+            .filter(|_| guidance_loss || settled.is_err())
             .filter(|_| attempt.refused_channel.is_none())
+            // Guidance loss is recorded with its successful session settlement, not
+            // when process, broker, or command settlement is still unknown.
+            .filter(
+                |_| !matches!(&turn, Err(error) if error.code() == GUIDANCE_PREEMPTION_UNCONFIRMED),
+            )
         {
             // Why this attempt ended, for the lost-worker path's classification.
             let cause = match &turn {
@@ -1156,7 +1280,10 @@ impl Runtime {
                     &channel,
                     cause,
                     prompt_failure,
-                    diagnostics.snapshot(),
+                    settled
+                        .as_ref()
+                        .cloned()
+                        .unwrap_or_else(|_| diagnostics.snapshot()),
                 )
                 .await
             {
@@ -1180,13 +1307,37 @@ impl Runtime {
             if !is_worker
                 || !matches!(
                     e.code(),
-                    "native_turn_outcome_unknown" | "engine_authentication_required_before_work"
+                    "native_turn_outcome_unknown"
+                        | "engine_authentication_required_before_work"
+                        | GUIDANCE_PREEMPTION_UNCONFIRMED
                 )
             {
                 return Err(e);
             }
         }
         Ok(TurnOutcome::Ordinary)
+    }
+    /// The cause to record when this worker turn ends on a cancellation (its batch, or
+    /// the service stop watch), from the store's ordered evidence of an owner pause or
+    /// stop of this exact attempt rather than from a service stop watch that may have
+    /// been set afterwards. A read failure while the service is going away falls back to
+    /// the watch; it never turns the ending into another error.
+    async fn observed_stop_cause(
+        &self,
+        task: &str,
+        channel: &str,
+        service_stopping: bool,
+    ) -> &'static str {
+        let (t, ch) = (task.to_owned(), channel.to_owned());
+        let owner_stopped = match self
+            .host
+            .executor
+            .read(move |db| owner_cancel_committed(db, &t, &ch))
+        {
+            Ok(read) => matches!(read.await, Ok(Ok(true))),
+            Err(_) => false,
+        };
+        batch_cancel_cause(owner_stopped, service_stopping)
     }
     /// Whether the service is stopping, from what the runtime observes: its own stop
     /// watch, or an engine that ended on a termination signal ([`termination_exit`])
@@ -1195,7 +1346,10 @@ impl Runtime {
     /// anything else (a crash, an external kill with no stop following) is not. An engine
     /// adapter that handles SIGTERM itself exits cleanly (`exit:0`) in the middle of a
     /// turn, so a clean unprompted exit is checked against the same stop facts.
-    async fn observed_service_stop(stop: &mut watch::Receiver<bool>, exit: Option<&str>) -> bool {
+    pub(crate) async fn observed_service_stop(
+        stop: &mut watch::Receiver<bool>,
+        exit: Option<&str>,
+    ) -> bool {
         if *stop.borrow_and_update() {
             return true;
         }
@@ -1289,44 +1443,211 @@ impl Runtime {
                 else {
                     return Ok(());
                 };
-                let open: bool = db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM runtime_nodes WHERE task_id=? AND assignment_ref=?
-                     AND result_json IS NULL AND status IN ('running','failed'))",
-                    (&t, &a),
-                    |r| r.get(0),
-                )?;
-                if !open {
-                    return Ok(());
-                }
-                let mut facts = worker_ending_facts(db, &t, &ch, &attempt)?;
-                facts["auth_replay_safe"] =
-                    json!(cause == "engine_authentication_required_before_work");
-                let class = worker_ending_class(&cause, &facts);
-                let mut ending = facts;
-                ending["cause"] = json!(cause);
-                // Who ended an interrupted attempt: the owner's pause or stop, the
-                // service stopping, or otherwise the runtime itself (a batch stopped for
-                // recovery or a changed plan). Never the owner unless the owner acted.
-                if let Some(origin) = interruption_origin(&cause, class) {
-                    ending["origin"] = json!(origin);
-                }
-                if let Some(failure) = prompt_failure {
-                    ending["prompt_failure"] = json!(failure.code());
-                    if let PromptFailure::McpTransportClosed(reason) = failure {
-                        ending["mcp_transport_close"] = json!(reason);
-                    }
-                }
-                ending["exit"] = json!(diagnostics.exit);
-                ending["exited_unprompted"] = json!(diagnostics.exited_unprompted);
-                ending["transport_close"] = json!(diagnostics.transport_close);
-                ending["stderr_bytes"] = json!(diagnostics.stderr_bytes);
-                ending["stderr_tail"] = json!(stderr_tail(&diagnostics.stderr_tail));
-                cortex_core::scheduler::retry::record_attempt_ending_tx(
-                    db, &t, &a, &attempt, &cause, class, &ending,
-                )?;
-                Ok(())
+                Self::record_worker_ending_tx(
+                    db,
+                    &t,
+                    &a,
+                    &ch,
+                    &attempt,
+                    &cause,
+                    prompt_failure,
+                    diagnostics,
+                )
             })?
             .await
             .map_err(|_| CoreError::Refused("native_host_closed"))?
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_worker_ending_tx(
+        db: &rusqlite::Transaction<'_>,
+        task: &str,
+        assignment: &str,
+        channel: &str,
+        attempt: &str,
+        cause: &str,
+        prompt_failure: Option<PromptFailure>,
+        diagnostics: cortex_engine::engine::DiagnosticSnapshot,
+    ) -> CoreResult<()> {
+        let open: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM runtime_nodes WHERE task_id=? AND assignment_ref=?
+             AND result_json IS NULL AND status IN ('running','failed'))",
+            (task, assignment),
+            |r| r.get(0),
+        )?;
+        if !open {
+            return Ok(());
+        }
+        let mut facts = worker_ending_facts(db, task, channel, attempt)?;
+        facts["auth_replay_safe"] = json!(cause == "engine_authentication_required_before_work");
+        let class = worker_ending_class(cause, &facts);
+        let mut ending = facts;
+        ending["cause"] = json!(cause);
+        // Who ended an interrupted attempt: the owner's pause or stop, the
+        // service stopping, or otherwise the runtime itself (a batch stopped for
+        // recovery or a changed plan). Never the owner unless the owner acted.
+        if let Some(origin) = interruption_origin(cause, class) {
+            ending["origin"] = json!(origin);
+        }
+        if let Some(failure) = prompt_failure {
+            ending["prompt_failure"] = json!(failure.code());
+            if let PromptFailure::McpTransportClosed(reason) = failure {
+                ending["mcp_transport_close"] = json!(reason);
+            }
+        }
+        ending["exit"] = json!(diagnostics.exit);
+        ending["exited_unprompted"] = json!(diagnostics.exited_unprompted);
+        ending["transport_close"] = json!(diagnostics.transport_close);
+        ending["stderr_bytes"] = json!(diagnostics.stderr_bytes);
+        ending["stderr_tail"] = json!(stderr_tail(&diagnostics.stderr_tail));
+        cortex_core::scheduler::retry::record_attempt_ending_tx(
+            db, task, assignment, attempt, cause, class, &ending,
+        )?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod batch_cancel_tests {
+    use super::{batch_cancel_cause, interruption_origin, worker_ending_class};
+    use serde_json::json;
+
+    /// Revision 24: a worker held across the service's SIGTERM sometimes recorded
+    /// `native_task_interrupted` because the batch cancellation and the service stop
+    /// were both ready in the same select. A service stop set at that moment is the
+    /// restart of this exact attempt; without it the task's own cause stays.
+    #[test]
+    fn a_batch_cancel_during_the_service_stop_is_the_reason() {
+        assert_eq!(batch_cancel_cause(false, true), "native_service_stopped");
+        assert_eq!(batch_cancel_cause(false, false), "native_task_interrupted");
+    }
+
+    /// Revision 25: a service stop that arrives after the owner already asked to pause
+    /// or stop the task must not relabel the attempt: the owner's committed control
+    /// came first, and `worker_ending_class` records it as `owner_paused` with origin
+    /// `owner`, not as the runtime's restart.
+    #[test]
+    fn an_owner_cancel_keeps_its_cause_when_the_service_stop_follows() {
+        for stopping in [true, false] {
+            let cause = batch_cancel_cause(true, stopping);
+            assert_eq!(cause, "native_task_interrupted");
+            let class = worker_ending_class(cause, &json!({"owner_paused":true}));
+            assert_eq!(class, "owner_paused");
+            assert_eq!(interruption_origin(cause, class), Some("owner"));
+        }
+    }
+
+    /// Revision 26: the prompt future can win the outer select with the service stop
+    /// watch already set after the owner's Pause committed. Its shutdown checks now
+    /// classify through the attempt's ordered evidence like the watch arms, so the
+    /// recorded ending keeps the owner's cause instead of the runtime's restart.
+    #[tokio::test]
+    async fn a_stop_the_prompt_future_observes_records_the_owner_cause() {
+        use crate::native_runtime::{Runtime, UnqualifiedRoutes};
+        let root = std::env::temp_dir().join(format!("future-stop-{}", crate::identity().unwrap()));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.clone();
+        let runtime = tokio::task::spawn_blocking(move || {
+            Runtime::open(&path, "project", std::sync::Arc::new(UnqualifiedRoutes))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        runtime
+            .host
+            .executor
+            .publication(|store| {
+                let owner = cortex_core::lifecycle::TaskMachine::new(store)
+                    .create("t", "Task", "owner")?;
+                store.write(|db| {
+                    db.execute(
+                        "UPDATE runtime_tasks SET state='EXECUTING',revision=1 WHERE task_id='t'",
+                        [],
+                    )?;
+                    db.execute(
+                        "INSERT INTO runtime_nodes VALUES
+                         ('t',1,'work','worker-general','Work','[]','[]','execution','running','a1',NULL)",
+                        [],
+                    )?;
+                    db.execute(
+                        "INSERT INTO trusted_channels
+                         (channel_id,secret_hash,task_id,principal_thread_id,role,assignment_id,
+                          attempt_id,owner_epoch,issued_at)
+                         VALUES ('ch','h','t','p','worker','a1','xa1',1,'now')",
+                        [],
+                    )?;
+                    cortex_core::lifecycle::event_tx(
+                        db,
+                        "t",
+                        "NATIVE_ATTEMPT_DELIVERY",
+                        json!({"assignment_ref":"a1","attempt":"xa1"}),
+                    )?;
+                    Ok(())
+                })?;
+                Ok(owner)
+            })
+            .unwrap()
+            .await
+            .unwrap()
+            .unwrap();
+        // A stop watch the owner did not cause is the runtime's restart.
+        assert_eq!(
+            runtime.observed_stop_cause("t", "ch", true).await,
+            "native_service_stopped"
+        );
+        // The owner's Pause committed after this attempt was delivered. The prompt
+        // future now wins the select with the stop watch set; that stop must not
+        // relabel the attempt the owner ended.
+        runtime
+            .host
+            .executor
+            .write(|db| {
+                cortex_core::lifecycle::event_tx(
+                    db,
+                    "t",
+                    "OWNER_TASK_PAUSED",
+                    json!({"initiator":"owner"}),
+                )?;
+                Ok(())
+            })
+            .unwrap()
+            .await
+            .unwrap()
+            .unwrap();
+        let cause = runtime.observed_stop_cause("t", "ch", true).await;
+        assert_eq!(cause, "native_task_interrupted");
+        runtime
+            .record_worker_ending("t", "a1", "ch", cause, None, Default::default())
+            .await
+            .unwrap();
+        let (cause, class, origin) = runtime
+            .host
+            .executor
+            .read(|db| {
+                Ok(db.query_row(
+                    "SELECT json_extract(payload_json,'$.cause'),
+                            json_extract(payload_json,'$.failure_class'),
+                            json_extract(payload_json,'$.ending.origin')
+                     FROM runtime_events WHERE task_id='t' AND type='ATTEMPT_ENDED'",
+                    [],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                        ))
+                    },
+                )?)
+            })
+            .unwrap()
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (cause.as_str(), class.as_str(), origin.as_str()),
+            ("native_task_interrupted", "owner_paused", "owner")
+        );
+        runtime.shutdown().await;
+        drop(runtime);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

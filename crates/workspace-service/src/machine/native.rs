@@ -496,8 +496,12 @@ pub async fn run(
                 } else {
                     &mut stamped["patch"]["settings"]
                 };
-                crate::native_routes::profile_scope::pin_settings(&env, settings, default.as_deref())
-                    .map_err(|e| refuse(e.code(), "The chosen settings profile is not available."))?;
+                crate::native_routes::profile_scope::pin_settings(
+                    &env,
+                    settings,
+                    default.as_deref(),
+                )
+                .map_err(|e| refuse(e.code(), "The chosen settings profile is not available."))?;
                 &stamped
             } else {
                 params
@@ -659,7 +663,9 @@ pub async fn run(
                             &mut stamped["payload"]["settings"]
                         };
                         crate::native_routes::profile_scope::pin_settings(&env, settings, None)
-                            .map_err(|e| refuse(e.code(), "The chosen settings profile is not available."))?;
+                            .map_err(|e| {
+                                refuse(e.code(), "The chosen settings profile is not available.")
+                            })?;
                         &stamped
                     } else {
                         params
@@ -826,13 +832,17 @@ fn sprint_resolver(
     let Ok(env) = super::config_read::environment(config) else {
         return Ok(None);
     };
-    let reference = params["sprintId"]
-        .as_str()
-        .map_or(Value::Null, |id| private_product::sprint_profile(state, project, id));
+    let reference = params["sprintId"].as_str().map_or(Value::Null, |id| {
+        private_product::sprint_profile(state, project, id)
+    });
     let snapshot = if reference.is_object() {
         Some(
-            crate::native_routes::profile_scope::load(&env, &reference)
-                .map_err(|e| refuse(e.code(), "The sprint's settings profile snapshot is not available."))?,
+            crate::native_routes::profile_scope::load(&env, &reference).map_err(|e| {
+                refuse(
+                    e.code(),
+                    "The sprint's settings profile snapshot is not available.",
+                )
+            })?,
         )
     } else {
         None
@@ -840,7 +850,13 @@ fn sprint_resolver(
     let Ok(directory) = super::context::directory(root) else {
         return Ok(None);
     };
-    Ok(crate::native_routes::RouteResolver::load_in_profile(root, &directory, env, snapshot.as_ref()).ok())
+    Ok(crate::native_routes::RouteResolver::load_in_profile(
+        root,
+        &directory,
+        env,
+        snapshot.as_ref(),
+    )
+    .ok())
 }
 
 #[cfg(test)]

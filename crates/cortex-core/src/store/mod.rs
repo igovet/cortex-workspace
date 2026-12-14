@@ -6,6 +6,7 @@ pub use diagnostic::StorageDiagnostic;
 pub mod documents;
 pub mod executor;
 mod location;
+pub mod telemetry;
 pub use location::StoreRoot;
 pub mod administration;
 mod compaction;
@@ -411,9 +412,16 @@ impl Store {
             .map_err(|_| CoreError::Refused("storage_unavailable"))?;
         db.pragma_update(None, "query_only", "ON")?;
         let result = (|| {
+            // Start timing before BEGIN: SQLite may wait on the writer here.
+            let started = std::time::Instant::now();
             let tx = db.unchecked_transaction()?;
-            let value = body(&tx)?;
-            tx.commit()?;
+            let value = body(&tx);
+            telemetry::sqlite(true, started.elapsed());
+            let value = value?;
+            let started = std::time::Instant::now();
+            let committed = tx.commit();
+            telemetry::commit(true, started.elapsed());
+            committed?;
             Ok(value)
         })();
         // Restore the reusable connection even if BEGIN/body/COMMIT failed.
@@ -495,13 +503,21 @@ impl Store {
             self.relaxed.store(!durable, Ordering::SeqCst);
         }
         let result = (|| -> CoreResult<_> {
+            // BEGIN IMMEDIATE can block on another connection; include that wait
+            // in the operation telemetry rather than timing only the callback.
+            let started = std::time::Instant::now();
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             #[cfg(feature = "test-observations")]
             let marks = crate::test_observations::before_write(&self.key, &tx);
-            let (value, changed) = body(&tx)?;
+            let result = body(&tx);
+            telemetry::sqlite(false, started.elapsed());
+            let (value, changed) = result?;
             #[cfg(feature = "test-observations")]
             let observation = marks.map(|before| before.finish(&tx));
-            tx.commit()?;
+            let started = std::time::Instant::now();
+            let committed = tx.commit();
+            telemetry::commit(false, started.elapsed());
+            committed?;
             #[cfg(feature = "test-observations")]
             if let Some(observation) = observation {
                 crate::test_observations::committed(observation, std::time::Instant::now());

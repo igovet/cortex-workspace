@@ -55,13 +55,21 @@ export function chatToolIcon(event: WorkerEvent): string {
 export function summarizeToolRun(events: WorkerEvent[]): string {
   const edited = new Set<string>();
   const read = new Set<string>();
-  let commands = 0, searches = 0, other = 0;
+  let commands = 0, reads = 0, searches = 0, other = 0;
   for (const event of events) {
     const kind = nativeKind(event);
-    const target = toolSemantics(event).target ?? `#${event.id}`;
+    const semantics = toolSemantics(event);
+    const target = semantics.target ?? `#${event.id}`;
     if (kind === "edit") edited.add(target);
     else if (kind === "shell") commands += 1;
-    else if (kind === "read") read.add(target);
+    else if (kind === "read") {
+      // Directory reads and calls with no usable path are activity, but they
+      // are not file reads. Keep the root visible in the expanded row while
+      // excluding it from the file count shown in the fold summary.
+      reads += 1;
+      const rawTarget = semantics.target?.trim();
+      if (rawTarget && rawTarget !== "." && rawTarget !== "./" && rawTarget !== "/") read.add(rawTarget);
+    }
     else if (kind === "search") searches += 1;
     else other += 1;
   }
@@ -69,6 +77,7 @@ export function summarizeToolRun(events: WorkerEvent[]): string {
     [edited.size, "edited", "file", "files"],
     [commands, "ran", "command", "commands"],
     [read.size, "read", "file", "files"],
+    [read.size < reads ? reads : 0, "performed", "read", "reads"],
     [searches, "searched", "time", "times"],
     [other, "used", "other tool", "other tools"],
   ] as const).filter(([count]) => count > 0).map(([count, verb, one, many]) => `${verb} ${count} ${count === 1 ? one : many}`);
@@ -88,9 +97,13 @@ function scriptEvent(call: ScriptCall, id: number): WorkerEvent {
   return { id, type: "tool_call", text: "", createdAt: "", title: scriptCallName(call), raw_input };
 }
 
-/** What a collapsed OpenCode Code Mode wrapper row says: nothing for a script that made no Cortex call ("Ran a script"),
- * the call itself for one call (exactly the row Claude or Codex would show), and the chat's own overview line for
- * several ("Read 2 files and ran 1 command"). */
+/** Only runtime-linked calls contribute to the activity totals. A literal in a script
+ * may be in a branch that never ran. Older calls without provenance are hints too. */
+export function linkedScriptEvents(calls: ScriptCall[]): WorkerEvent[] {
+  return calls.filter(call => call.source === "linked").map(scriptEvent);
+}
+
+/** Single calls use the native action. Several share one script detail. */
 export function scriptRow(calls: ScriptCall[]): { kind: ReturnType<typeof nativeKind>; action: string; target: string } {
   if (calls.length === 0) return { kind: "other", action: "Ran a script", target: "" };
   if (calls.length === 1) {
@@ -98,7 +111,10 @@ export function scriptRow(calls: ScriptCall[]): { kind: ReturnType<typeof native
     const row = nativeRow(event);
     return { kind: nativeKind(event), action: row.label, target: row.summary ?? presentScriptCall(calls[0]).target ?? "" };
   }
-  return { kind: "other", action: "Ran a script", target: summarizeToolRun(calls.map((call, i) => scriptEvent(call, i))) };
+  const linked = linkedScriptEvents(calls);
+  const hints = calls.length - linked.length;
+  const target = [summarizeToolRun(linked), hints ? `${hints} unconfirmed call${hints === 1 ? "" : "s"}` : ""].filter(Boolean).join(", ");
+  return { kind: "other", action: "Ran a script", target };
 }
 
 /** Every run of consecutive tool rows becomes one expandable group, as in

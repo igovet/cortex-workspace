@@ -7,8 +7,8 @@
 //! deletes exactly those rows, in small transactions, and records one marker event per task as the
 //! retained summary. Receipts, results, reports, questions, state events and every terminal tool
 //! state stay. No schema or format change: it uses `task_events` as it is.
-use super::{outbox, Store};
-use crate::{error::refuse, CoreResult};
+use super::{Store, outbox};
+use crate::{CoreResult, error::refuse};
 use rusqlite::Transaction;
 use serde_json::json;
 use std::time::{Duration, Instant};

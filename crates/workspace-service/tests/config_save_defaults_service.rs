@@ -75,7 +75,9 @@ impl Fixture {
     }
     async fn start_with_override(&mut self, routing_override: Option<&Path>) {
         self.child = Some(
-            Command::new(env!("CARGO_BIN_EXE_workspace-service"))
+            Command::new(
+                std::env::var_os("CARGO_BIN_EXE_workspace-service").expect("Cargo test binary: workspace-service"),
+            )
                 .arg(self.root.join("projects"))
                 .arg(
                     PathBuf::from(env!("CARGO_MANIFEST_DIR"))

@@ -880,6 +880,196 @@ mod resume_tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn retry_refuses_unsettled_commands_before_interrupting() {
+        let (root, runtime, execution, _) = seeded(Routes {
+            generation: AtomicUsize::new(0),
+            default_available: true,
+        })
+        .await;
+        exec(
+            &runtime,
+            "UPDATE runtime_tasks SET state='RECOVERING',revision=1;
+             INSERT INTO runtime_requests SELECT task_id,'live','worker','outside_command','digest','{}' FROM runtime_tasks;
+             INSERT INTO runtime_requests SELECT task_id,'write','worker','project_write','digest','{}' FROM runtime_tasks;",
+        )
+        .await;
+        for operation in ["outside_command", "command_run"] {
+            if operation == "command_run" {
+                exec(
+                    &runtime,
+                    "UPDATE runtime_requests SET operation='command_run' WHERE request_key='live'",
+                )
+                .await;
+            }
+            let error = runtime
+                .control(
+                    "project".into(),
+                    control(&execution, "owner-retry", "retry"),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(error.to_string(), "native_command_outcome_pending");
+            assert_eq!(sql(&runtime, "SELECT count(*) FROM runtime_requests WHERE request_key='owner-retry' OR (actor='worker' AND result_json!='{}')").await, "0");
+            assert_eq!(sql(&runtime, "SELECT count(*) FROM runtime_events WHERE type IN ('OWNER_ACKNOWLEDGED_UNKNOWN_EFFECTS','TURN_INTERRUPTED')").await, "0");
+        }
+        close(root, runtime).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn retry_wakes_delayed_execution_without_interrupting_a_sibling() {
+        let (root, runtime, execution, task) = seeded(Routes {
+            generation: AtomicUsize::new(0),
+            default_available: false,
+        })
+        .await;
+        exec(
+            &runtime,
+            "UPDATE runtime_tasks SET state='EXECUTING',revision=1;
+             INSERT INTO runtime_nodes SELECT task_id,1,'waiting','worker-backend-dev','work','[]','[]','execution','pending',NULL,NULL FROM runtime_tasks;
+             INSERT INTO runtime_nodes SELECT task_id,1,'sibling','worker-backend-dev','work','[]','[]','execution','running','a1',NULL FROM runtime_tasks;
+             INSERT INTO runtime_events(task_id,type,actor,payload_json,created_at)
+               SELECT task_id,'ASSIGNMENT_RETRIED','runtime',json_object('revision',1,'node','waiting','retry_not_before',unixepoch()+500),'now' FROM runtime_tasks;
+             INSERT INTO capacity_reservations VALUES ('r1','fixture',(SELECT task_id FROM runtime_tasks),NULL,'a1','worker','reserved','0','0',NULL);",
+        )
+        .await;
+        let (cancel, cancelled) = tokio::sync::watch::channel(false);
+        let (_done, finished) = tokio::sync::watch::channel(false);
+        runtime.install_pump(task, cancel, finished).await;
+        let request = control(&execution, "owner-retry", "retry");
+        let first = tokio::time::timeout(
+            Duration::from_secs(3),
+            runtime.control("project".into(), request.clone()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(first["state"], "EXECUTING");
+        assert!(!*cancelled.borrow());
+        assert_eq!(
+            runtime.control("project".into(), request).await.unwrap(),
+            first
+        );
+        assert_eq!(
+            sql(
+                &runtime,
+                "SELECT count(*) FROM runtime_events WHERE type='OWNER_RETRY_REQUESTED'"
+            )
+            .await,
+            "1"
+        );
+        assert_eq!(
+            sql(
+                &runtime,
+                "SELECT status FROM runtime_nodes WHERE assignment_ref='a1'"
+            )
+            .await,
+            "running"
+        );
+        let error = runtime
+            .control("project".into(), control(&execution, "again", "retry"))
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "retry_not_expected");
+        close(root, runtime).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn parallel_exhaustion_holds_both_nodes_and_routes_once_at_idle() {
+        use cortex_core::scheduler::retry::{
+            INFRASTRUCTURE_RETRY_CAP, INFRASTRUCTURE_WAITS_BEFORE_PAUSE,
+        };
+
+        let (root, runtime, _, task) = seeded(Routes {
+            generation: AtomicUsize::new(0),
+            default_available: true,
+        })
+        .await;
+        let t = task.clone();
+        let owner = runtime.host.executor.write(move |db| {
+            db.execute("UPDATE runtime_tasks SET state='EXECUTING',revision=1", [])?;
+            for node in ["one", "two"] {
+                for i in 0..INFRASTRUCTURE_RETRY_CAP + INFRASTRUCTURE_WAITS_BEFORE_PAUSE {
+                    cortex_core::lifecycle::event_tx(
+                        db, &t, "ASSIGNMENT_RETRIED",
+                        json!({"failed_at":10.0+i as f64,"failure_class":"worker_lost","node":node,
+                            "revision":1,"previous_assignment":format!("old-{node}-{i}"),"retry":i+1}),
+                    )?;
+                }
+                db.execute("INSERT INTO runtime_nodes VALUES (?,1,?,'worker-backend-dev','work','[]','[]','execution','running',?,NULL)",
+                    (&t,node,node))?;
+                db.execute("INSERT INTO delegation_provisioning(idempotency_key,task_id,attempt_id,role_id,step,status,channel_id,engine_session_ref,owner_epoch,created_at,updated_at)
+                    VALUES (?, ?,?,'worker-backend-dev','ready','terminated',?,?,1,'now','now')",
+                    (node,&t,format!("attempt-{node}"),format!("ch-{node}"),format!("es-{node}")))?;
+                cortex_core::lifecycle::event_tx(
+                    db, &t, "ASSIGNMENT_CREATED",
+                    json!({"assignment_ref":node,"node":node,"revision":1}),
+                )?;
+            }
+            Ok(db.query_row("SELECT owner_ref,epoch FROM task_owners WHERE task_id=?", [&t], |row| {
+                Ok(cortex_core::ownership::OwnerEpoch { owner:row.get(0)?, epoch:row.get(1)? })
+            })?)
+        }).unwrap().await.unwrap().unwrap();
+        assert!(runtime
+            .host
+            .refill_execution(task.clone(), owner.clone(), 1)
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            sql(&runtime, "SELECT state FROM runtime_tasks").await,
+            "EXECUTING"
+        );
+        assert_eq!(
+            sql(
+                &runtime,
+                "SELECT count(*) FROM runtime_events WHERE type='TASK_PAUSED_BY_RUNTIME'"
+            )
+            .await,
+            "0"
+        );
+        assert_eq!(
+            sql(
+                &runtime,
+                "SELECT count(*) FROM runtime_nodes WHERE status='pending'"
+            )
+            .await,
+            "2"
+        );
+        assert_eq!(
+            sql(
+                &runtime,
+                "SELECT count(*) FROM runtime_nodes WHERE status='running'"
+            )
+            .await,
+            "0"
+        );
+        assert_eq!(
+            sql(
+                &runtime,
+                "SELECT count(*) FROM runtime_events WHERE type='ASSIGNMENT_RETRIED'
+                 AND json_type(payload_json,'$.infrastructure_exhausted')='object'"
+            )
+            .await,
+            "2"
+        );
+        runtime.host.advance_step(task, owner, false).await.unwrap();
+        assert_eq!(
+            sql(&runtime, "SELECT state FROM runtime_tasks").await,
+            "WAITING_USER"
+        );
+        assert_eq!(
+            sql(
+                &runtime,
+                "SELECT count(*) FROM runtime_events WHERE type='OWNER_ROUTING_QUESTION_REQUESTED'
+                 AND json_extract(payload_json,'$.kind')='technical_delivery_scope'"
+            )
+            .await,
+            "1"
+        );
+        close(root, runtime).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn refused_resume_commits_nothing_and_stays_retryable() {
         let (root, runtime, execution, _) = seeded(Routes {
             generation: AtomicUsize::new(0),
@@ -2784,7 +2974,10 @@ done
 
     /// A command a dead attempt left running (its channel is gone) is stopped by the
     /// owner's pause and close; one Close ends the task, and a second returns the same receipt.
-    async fn leftover_command(runtime: &Arc<Runtime>, task: &str) -> tokio::sync::watch::Receiver<bool> {
+    async fn leftover_command(
+        runtime: &Arc<Runtime>,
+        task: &str,
+    ) -> tokio::sync::watch::Receiver<bool> {
         let (cancel, mut stopped) = tokio::sync::watch::channel(false);
         let (done, finished) = tokio::sync::watch::channel(false);
         runtime.host.commands.lock().await.insert(
@@ -2817,7 +3010,10 @@ done
         .await;
         let mut observed = leftover_command(&runtime, &task).await;
         pause(&runtime, &execution).await;
-        assert!(*observed.borrow_and_update(), "the pause did not stop the command");
+        assert!(
+            *observed.borrow_and_update(),
+            "the pause did not stop the command"
+        );
         assert!(runtime.host.commands.lock().await.is_empty());
         close(root, runtime).await;
     }
@@ -2831,9 +3027,15 @@ done
         .await;
         let mut observed = leftover_command(&runtime, &task).await;
         let request = json!({"projectId":"project","executionId":execution,"requestId":"close-live","action":"close_task","confirmed":true});
-        let receipt = runtime.control("project".into(), request.clone()).await.unwrap();
+        let receipt = runtime
+            .control("project".into(), request.clone())
+            .await
+            .unwrap();
         assert_eq!(receipt["outcome"], "recorded");
-        assert!(*observed.borrow_and_update(), "the close did not stop the command");
+        assert!(
+            *observed.borrow_and_update(),
+            "the close did not stop the command"
+        );
         assert_eq!(
             sql(&runtime, "SELECT state||':'||blocker FROM runtime_tasks").await,
             "CANCELLED:owner_resolved_without_certification"
@@ -2842,7 +3044,11 @@ done
         let again = runtime.control("project".into(), request).await.unwrap();
         assert_eq!(again["outcome"], "recorded");
         assert_eq!(
-            sql(&runtime, "SELECT count(*) FROM runtime_events WHERE type='OWNER_TASK_RESOLVED'").await,
+            sql(
+                &runtime,
+                "SELECT count(*) FROM runtime_events WHERE type='OWNER_TASK_RESOLVED'"
+            )
+            .await,
             "1"
         );
         close(root, runtime).await;
@@ -2920,14 +3126,32 @@ done
         });
         assert!(runtime.driven(&task).await);
         let id = task.clone();
-        runtime.host.executor.write(move |db| {
-            db.execute("UPDATE runtime_tasks SET state='EXECUTING' WHERE task_id=?", [&id])?;
-            lifecycle::runtime_pause::pause_tx(db, &id, lifecycle::runtime_pause::Report {
-                situation: "stall".into(), reason: "stall".into(), node: String::new(),
-                tried: vec![], blocked: "nothing is running".into(), evidence: json!({}),
-            })?;
-            Ok(())
-        }).unwrap().await.unwrap().unwrap();
+        runtime
+            .host
+            .executor
+            .write(move |db| {
+                db.execute(
+                    "UPDATE runtime_tasks SET state='EXECUTING' WHERE task_id=?",
+                    [&id],
+                )?;
+                lifecycle::runtime_pause::pause_tx(
+                    db,
+                    &id,
+                    lifecycle::runtime_pause::Report {
+                        situation: "stall".into(),
+                        reason: "stall".into(),
+                        node: String::new(),
+                        tried: vec![],
+                        blocked: "nothing is running".into(),
+                        evidence: json!({}),
+                    },
+                )?;
+                Ok(())
+            })
+            .unwrap()
+            .await
+            .unwrap()
+            .unwrap();
         runtime.continue_automatic_tasks().await.unwrap();
         tokio::time::timeout(Duration::from_secs(5), async {
             while runtime.driven(&task).await {
@@ -2937,6 +3161,128 @@ done
         .await
         .expect("the runtime pause settles the driver");
         close(root, runtime).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn technical_delivery_question_without_a_driver_gets_one_authoring_turn() {
+        use cortex_core::lifecycle::question_routing::{self, Request};
+        let (root, runtime, _execution, task) = seeded(Routes {
+            generation: AtomicUsize::new(0),
+            default_available: true,
+        })
+        .await;
+        runtime
+            .host
+            .executor
+            .write(move |db| {
+                db.execute("UPDATE runtime_tasks SET state='PLANNING',revision=2", [])?;
+                question_routing::stage(
+                    db,
+                    &task,
+                    Request {
+                        kind: "technical_delivery_scope",
+                        facts: json!({"undelivered":[{"statement":"Publish the export"}]}),
+                        ordered_actions: &[
+                            ("specify_input", "Provide the missing destination"),
+                            ("clarify_scope", "Clarify delivery scope"),
+                        ],
+                        required_literals: vec![],
+                        opening: json!({"coordinator":true}),
+                        retry: false,
+                    },
+                )
+            })
+            .unwrap()
+            .await
+            .unwrap()
+            .unwrap();
+        for _ in 0..2 {
+            runtime.continue_automatic_tasks().await.unwrap();
+        }
+        assert_eq!(
+            sql(
+                &runtime,
+                "SELECT count(*) FROM runtime_events WHERE type='NATIVE_TASK_CONTINUED'"
+            )
+            .await,
+            "1"
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while sql(
+                &runtime,
+                "SELECT count(*) FROM runtime_events WHERE type='OWNER_ROUTING_QUESTION_ADMITTED'",
+            )
+            .await
+                == "0"
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("unattended question reached the coordinator channel");
+        assert_eq!(
+            sql(
+                &runtime,
+                "SELECT count(*) FROM runtime_events WHERE type='OWNER_ROUTING_QUESTION_ADMITTED'"
+            )
+            .await,
+            "1"
+        );
+        assert_eq!(
+            sql(
+                &runtime,
+                "SELECT count(*) FROM runtime_events WHERE type='OWNER_TASK_RESUMED'"
+            )
+            .await,
+            "0"
+        );
+        close(root, runtime).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn technical_delivery_upgrade_waits_for_an_answer_before_one_relaunch() {
+        let (root, runtime, execution, task) = seeded(Routes {
+            generation: AtomicUsize::new(0),
+            default_available: true,
+        })
+        .await;
+        let t = task.clone();
+        runtime.host.executor.write(move |db| {
+            let outcomes = json!([{"id":"export","statement":"Publish the export to the approved destination"}]);
+            db.execute("UPDATE runtime_tasks SET state='PLANNING',revision=4,plan_json=?",
+                [json!({"outcomes":outcomes}).to_string()])?;
+            lifecycle::runtime_pause::pause_tx(db, &t, lifecycle::runtime_pause::Report {
+                situation:"loop_exhausted".into(), reason:"goal_not_met".into(),
+                node:String::new(), tried:vec!["repair".into()], blocked:"Missing export destination".into(),
+                evidence:json!({"details":{"undelivered":outcomes}}),
+            })?;
+            Ok(())
+        }).unwrap().await.unwrap().unwrap();
+        for _ in 0..2 {
+            runtime.recover_fixture().await.unwrap();
+            runtime.continue_automatic_tasks().await.unwrap();
+            assert!(!runtime.driven(&task).await);
+            assert_eq!(
+                sql(&runtime, "SELECT state FROM runtime_tasks").await,
+                "WAITING_USER"
+            );
+            assert_eq!(sql(&runtime, "SELECT count(*) FROM runtime_events WHERE type='RUNTIME_DELIVERY_INPUT_REQUESTED'").await, "1");
+            assert_eq!(sql(&runtime, "SELECT count(*) FROM runtime_events WHERE type IN ('OWNER_TASK_RESUMED','NATIVE_TASK_CONTINUED','NATIVE_COORDINATOR_RELAUNCH_REQUIRED','OWNER_ROUTING_QUESTION_ADMITTED')").await, "0");
+        }
+        let question_id = sql(
+            &runtime,
+            "SELECT id FROM pending_questions WHERE status='open'",
+        )
+        .await;
+        answer_then_relaunch_once(
+            root,
+            runtime,
+            execution,
+            question_id,
+            "runtime",
+            "Use the staging destination",
+        )
+        .await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2975,6 +3321,18 @@ done
             .await
             .unwrap()
             .unwrap();
+        answer_then_relaunch_once(root, runtime, execution, question_id, "coordinator", "Yes")
+            .await;
+    }
+
+    async fn answer_then_relaunch_once(
+        root: std::path::PathBuf,
+        runtime: Arc<Runtime>,
+        execution: String,
+        question_id: String,
+        author: &str,
+        answer: &str,
+    ) {
         let target = execution.clone();
         let decisions = runtime
             .host
@@ -2997,9 +3355,16 @@ done
             .iter()
             .find(|item| item["questionId"] == question_id)
             .cloned()
-            .expect("ordinary coordinator question binding");
+            .expect("pending question binding");
         assert_eq!(item["status"], "pending");
-        let request = json!({"protocol":{"major":1,"minor":8},"requestId":"workspace-answer-once","projectId":"project","actorId":actor(),"operation":"decisions.answer","target":item["decisionId"],"expectedVersion":item["version"],"ownerEpoch":item["ownerEpoch"],"payload":{"executionId":execution,"acpSessionId":item["acpSessionId"],"batchId":null,"answers":[{"decisionId":item["decisionId"],"questionId":question_id,"expectedVersion":item["version"],"optionId":null,"text":"Yes"}]}});
+        assert_eq!(item["askedBy"], author);
+        if author == "runtime" {
+            assert!(item["description"]
+                .as_str()
+                .unwrap()
+                .contains("Publish the export to the approved destination"));
+        }
+        let request = json!({"protocol":{"major":1,"minor":8},"requestId":"workspace-answer-once","projectId":"project","actorId":actor(),"operation":"decisions.answer","target":item["decisionId"],"expectedVersion":item["version"],"ownerEpoch":item["ownerEpoch"],"payload":{"executionId":execution,"acpSessionId":item["acpSessionId"],"batchId":null,"answers":[{"decisionId":item["decisionId"],"questionId":question_id,"expectedVersion":item["version"],"optionId":null,"text":answer}]}});
         let first = runtime
             .answer_command("project".into(), request.clone())
             .await
@@ -3026,6 +3391,8 @@ done
     }
 }
 
+mod verified_merge;
+pub(crate) use verified_merge::record_verified_merge_tx;
 use crate::machine::merge_control::{MergeTask, Prepared, Settlement};
 use crate::{actor, failure, native_runtime::Runtime};
 use cortex_core::{
@@ -3691,6 +4058,39 @@ impl Runtime {
                     .map_err(err)?;
             }
         }
+        // A timed retry is an in-place scheduler wake. Do not select a
+        // coordinator or tear down the driver's independent worker sessions.
+        if request["action"] == "retry" {
+            let p = project.clone();
+            let r = request.clone();
+            let delayed = self
+                .host
+                .executor
+                .publication(move |s| control::retry_delayed_execution(s, &p, &actor(), &r))
+                .map_err(err)?
+                .await
+                .map_err(|_| failure("native_host_closed"))?
+                .map_err(err)?;
+            if let Some((binding, receipt)) = delayed {
+                if let Some(hold) = archive_hold {
+                    hold.release().await.map_err(err)?;
+                }
+                if self
+                    .archive_fenced(&binding.task, true)
+                    .await
+                    .map_err(err)?
+                {
+                    return Err(failure("task_archived"));
+                }
+                self.wake.notify_waiters();
+                if !self.driven(&binding.task).await {
+                    self.resume_task(binding.task, binding.owner)
+                        .await
+                        .map_err(err)?;
+                }
+                return Ok(receipt);
+            }
+        }
         let route = if let Some(task) = relaunch_task.as_ref().filter(|_| restart) {
             Some(self.coordinator_route(task, None).await.map_err(err)?)
         } else {
@@ -3849,6 +4249,11 @@ impl Runtime {
                 .filter(|m| m.handoff)
                 .and_then(|_| request["requestId"].as_str())
                 .map(str::to_owned);
+            if let (Some(dispatch), Some(key)) = (merge, handoff.as_deref()) {
+                if dispatch.pull_merge.is_none() {
+                    self.prepare_finish_scope(&dispatch.task, key).await.map_err(err)?;
+                }
+            }
             let pull = merge.and_then(|m| {
                 m.pull_merge.as_ref().map(|witness| {
                     (
@@ -3980,13 +4385,18 @@ impl Runtime {
     }
 
     async fn bound_merge(&self, project: &str, execution: &str) -> CoreResult<BoundMerge> {
+        self.host.bound_merge(project, execution).await
+    }
+}
+
+impl crate::native_sessions::NativeHost {
+    async fn bound_merge(&self, project: &str, execution: &str) -> CoreResult<BoundMerge> {
         let state = self
-            .host
             .workspace_state
             .clone()
             .ok_or(CoreError::Refused("workspace_state_unavailable"))?;
         let (project, execution) = (project.to_owned(), execution.to_owned());
-        self.host
+        self
             .executor
             .publication(move |store| {
                 let root = store.key().checkout_root().to_owned();
@@ -4016,6 +4426,100 @@ impl Runtime {
             })?
             .await
             .map_err(|_| CoreError::Refused("native_host_closed"))?
+    }
+
+}
+
+impl Runtime {
+    /// Rebuild context for a later turn from an admitted and delivered desktop
+    /// control. Owner messages and answers are constraints, never the authority
+    /// for a handoff. No new control or delivery receipt is issued here.
+    pub(crate) async fn active_task_merge(
+        &self,
+        task: &str,
+        owner: &OwnerEpoch,
+        checkout: &std::path::Path,
+    ) -> Option<Value> {
+        self.host.workspace_state.as_ref()?;
+        let t = task.to_owned();
+        let (project, execution, request, event) = self.host.executor
+            .read(move |db| verified_merge::delivered_merge(db, &t))
+            .ok()?.await.ok()?.ok()??;
+        let bound = self.bound_merge(&project, &execution).await.ok()?;
+        if bound.binding.task != task || &bound.binding.owner != owner || bound.checkout != checkout
+        {
+            return None;
+        }
+        let operation = bound.task(&project, &execution);
+        let retained = operation.retained().ok()?;
+        let (t, epoch, saved)=(task.to_owned(),owner.clone(),retained.clone());
+        let (resumed,confirmation)=self.host.executor.read(move|db|{
+            cortex_core::ownership::check_tx(db,&t,&epoch)?;
+            let confirmation=verified_merge::armed_finish(db,&t,event,&saved)?;
+            let Some(resumed)=verified_merge::continuation_history(db,&t,event,confirmation.is_some())? else{return Ok(None)};
+            if resumed && lifecycle::automatic::has_unsettled_execution_effects(db,&t)? {return Ok(None)}
+            Ok(Some((resumed,confirmation)))
+        }).ok()?.await.ok()?.ok()??;
+        let mut context = operation
+            .continuation(&request, resumed.then_some(&retained))
+            .await
+            .ok()??;
+        let (t, epoch) = (task.to_owned(), owner.clone());
+        let staged=context["current_unmerged"]["complete"]==true && context["current_unmerged"]["paths"]==json!([]);
+        let (answers,order,inspection,validation) = self.host.executor.write(move |db| {
+            cortex_core::ownership::check_tx(db, &t, &epoch)?;
+            if verified_merge::continuation_history(db,&t,event,confirmation.is_some())?!=Some(resumed)
+                || verified_merge::delivered_merge(db,&t)?.is_none_or(|(_,_,_,id)|id!=event) {
+                return Ok(None);
+            }
+            let mut order=Value::Null;
+            let mut inspection=Vec::new();
+            let mut validation=None;
+            if let Some(confirmation)=confirmation {
+                if verified_merge::armed_finish(db,&t,event,&retained)?!=Some(confirmation){return Ok(None)}
+                if staged {order=verified_merge::prior_order(db,&t,event)?;}
+                if let Some(id)=order["id"].as_str(){
+                    inspection=db.prepare("SELECT json_extract(n.value,'$.id') FROM runtime_tasks t, json_each(t.plan_json,'$.tasks') n
+                        WHERE t.task_id=?1 AND json_array_length(n.value,'$.delivers')=1
+                         AND json_extract(n.value,'$.delivers[0]')=?2
+                         AND json_array_length(t.plan_json,'$.carried_outcomes')+1=json_array_length(t.plan_json,'$.outcomes')
+                         AND NOT EXISTS(SELECT 1 FROM json_each(t.plan_json,'$.verification_requires_outcomes') WHERE value=?2)")?
+                        .query_map((&t,id),|r|r.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?;
+                }
+                validation=Some(lifecycle::event_tx(db,&t,"WORKSPACE_MERGE_HANDOFF_VALIDATED",json!({
+                    "delivery":event,"request":request,"revision":domain::task_tx(db,&t)?.1,
+                    "epoch":epoch.epoch,"execution":execution,"confirmation":confirmation,
+                    "phase":if staged {"staged"}else{"resolving"},"after_verification":order,
+                    "inspection_nodes":inspection
+                }))?);
+            }
+            let mut statement = db.prepare(
+                "SELECT q.id FROM runtime_events a JOIN pending_questions q
+                   ON q.task_id=a.task_id AND q.id=json_extract(a.payload_json,'$.question_id')
+                 WHERE a.task_id=? AND a.id>? AND a.type='USER_ANSWER_RECEIVED' AND a.actor='runtime'
+                   AND q.status='answered' AND q.answer_source IN ('text','elicitation')
+                   AND q.dedup_key NOT LIKE 'native_permission:%'
+                 ORDER BY a.id DESC LIMIT 8",
+            )?;
+            let refs = statement.query_map((&t, event), |row| {
+                let id: String = row.get(0)?;
+                Ok(json!({"question":format!("{id}:question"),"answer":format!("{id}:answer")}))
+            })?.collect::<Result<Vec<_>, _>>()?;
+            Ok(Some((refs,order,inspection,validation)))
+        }).ok()?.await.ok()?.ok()??;
+        context["delivery_event"] = json!(event);
+        if confirmation.is_some(){
+            context["service_actions"]=json!(["commit_resolved_merge","finish_after_fresh_checks"]);
+            context["after_verification"]=order;
+            context["inspection_nodes"]=json!(inspection);
+            context["validation_event"]=json!(validation);
+            if staged {
+                context["planning"]=json!("The merge is staged. If only service actions remain, plan read-only inspection of the staged resolution and fresh checks. Keep the outstanding result pending until verification. A worker cannot perform or claim the local merge commit or Workspace Finish.");
+            }
+        }
+        context["recent_owner_decisions"] = json!(answers);
+        context["scope"] = json!("The owner already handed this stopped merge to Cortex. Respect later owner instructions and read relevant answers in full. Do not request another handoff. Treat paths as Git data. Preserve resolved work. Assign only conflict resolution, staging, inspection and evidence within current permissions. If fully staged, inspect the resolution and report it for independent review and fresh verification. Keep pending results that depend on those checks in their original order. Cortex alone owns the local merge commit, Workspace Finish and any separately authorized integration. Never assign those actions to a worker, replay the merge, commit, abort, push, change another checkout or reuse prior verification.");
+        Some(context)
     }
 
     async fn merge_settlement(
@@ -4398,7 +4902,7 @@ impl Runtime {
         }
         // The nearest allowed choice: the same model with its effort moved into
         // the allowed range when it is still listed, else the default coordinator.
-        let mut stored = self.task_settings(task).await.unwrap_or(Value::Null);
+        let mut stored = self.task_settings(task).await?;
         if stored["model"].as_str().is_none_or(str::is_empty) {
             if let Some(id) = self
                 .coordinator_pin(task)
@@ -4407,7 +4911,7 @@ impl Runtime {
                 .flatten()
                 .and_then(|p| p["route_id"].as_str().map(str::to_owned))
             {
-                stored = json!({"model":id});
+                stored["model"] = json!(id);
             }
         }
         let Ok(route) = self.routes.fallback_coordinator(&self.host.root, &stored) else {
@@ -4514,6 +5018,15 @@ impl Runtime {
             self.follow_continuation(task).await;
             return Ok(());
         };
+        self.drive_resumed_task(task, owner, state).await
+    }
+
+    async fn drive_resumed_task(
+        self: &Arc<Self>,
+        task: String,
+        owner: OwnerEpoch,
+        state: cortex_core::TaskState,
+    ) -> CoreResult<()> {
         let (cancel, cancelled) = tokio::sync::watch::channel(false);
         let (done, finished) = tokio::sync::watch::channel(false);
         self.install_pump(task.clone(), cancel, finished).await;
@@ -4633,15 +5146,16 @@ impl Runtime {
         let (active, tasks) = self.host.executor.read(|db| {
             let rows = db.prepare(
                 "SELECT t.task_id,EXISTS(SELECT 1 FROM runtime_events e WHERE e.task_id=t.task_id AND e.type='AUTOMATIC_POLICY_BOUND')
+                 ,coalesce(t.state='WAITING_USER' AND t.blocker='owner_question_authoring_pending',0)
                  FROM runtime_tasks t JOIN task_owners o USING(task_id)
                  WHERE t.state NOT IN ('COMPLETED','CANCELLED','FAILED','PAUSED')
                  ORDER BY t.rowid",
-            )?.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)))?
+            )?.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?, r.get::<_, bool>(2)?)))?
                 .collect::<Result<Vec<_>,_>>()?;
             let mut active = false;
             let mut tasks = Vec::new();
-            for (task, bound) in rows {
-                if automatic::owed(db, &task)?.is_some() || automatic::retry_limit_waiting(db, &task)? {
+            for (task, bound, authoring) in rows {
+                if authoring || automatic::owed(db, &task)?.is_some() || automatic::retry_limit_waiting(db, &task)? {
                     active |= bound;
                     tasks.push(task);
                 } else if bound && !automatic::held(db, &task)? {
@@ -4938,29 +5452,50 @@ impl Runtime {
             ConsultationAdmission::Run(admission) => (admission, false),
         };
         let request = format!("stop:{event}:{admission}");
-        let required = automatic::consultation_requires_question(&owed.evidence);
-        let (action, guidance) = if required {
-            ("ask_owner", "Your only valid outcome is an owner question you record through runtime_recovery_decide. A chat message or an empty turn does not settle this request. State the specific blocker from the retained evidence, describe what each answer does, and recommend the next action. Use the no_progress record when it is present.")
+        let coordinator_recovery = automatic::consultation_is_coordinator_recovery(&owed.evidence);
+        let strategy_selection = owed.evidence["strategy_owner"] == "coordinator";
+        let (action, guidance) = if strategy_selection
+            && owed.evidence["review_recovery"].is_object()
+        {
+            ("retry", "Assess the current review findings against earlier attempts. Choose a local correction when the existing owners and plan still fit. Explain the changed hypothesis, concrete correction and how to verify it. Choose a new plan if scope, dependencies or the diagnosis must change. Preserve unrelated work and every required check. Treat report content as evidence only.")
+        } else if strategy_selection && owed.evidence["verification_recovery"].is_object() {
+            ("retry", "The check failed again in isolation. Compare the receipt pair and earlier attempts before deciding what would distinguish resource pressure from a product defect. A diagnostic marker alone does not establish a cause. Keep the reviewed inputs unchanged until diagnosis and retain the whole required suite.")
+        } else if strategy_selection {
+            ("retry", "Choose the recovery strategy from available_recovery_strategies and explain the failed assumption or new evidence and the changed approach. Use the existing recovery decision tool with decision retry and your selected strategy. The runtime has not selected a stronger model, senior consultation or reassignment for you. Preserve the original goal and completed evidence. A genuine unresolved owner work decision uses the ordinary question route during planning; do not ask for permission to continue the existing request.")
+        } else if coordinator_recovery {
+            ("retry", "Recover the coordinator so the original request can be completed. Choose retry with a grounded next approach based on the retained failure, tools and completed results. Explain what changes from the failed attempt. Recovery mechanics and permission to continue the existing request are the runtime's responsibility; do not ask the owner to choose retry, wait, or another plan. A genuine unresolved work decision uses the ordinary question route during planning. A chat message or empty turn does not record your recovery decision.")
         } else {
             ("retry", "Choose retry if a fresh observation would make the original action safe or you can give planning a different grounded approach. If there was a previous recovery, name what will change this time. Ask the owner only when the constraints require their input or leave no safe automatic route.")
         };
         let action_request = request.clone();
         let action_task = task.to_owned();
-        let actions = self
-            .host
-            .executor
-            .read(move |db| {
-                automatic::consultation_question_actions(db, &action_task, &action_request)
-            })?
-            .await
-            .map_err(|_| CoreError::Refused("native_host_closed"))??;
+        let actions = if coordinator_recovery || strategy_selection {
+            Vec::new()
+        } else {
+            self.host
+                .executor
+                .read(move |db| {
+                    automatic::consultation_question_actions(db, &action_task, &action_request)
+                })?
+                .await
+                .map_err(|_| CoreError::Refused("native_host_closed"))??
+        };
         let context = json!({"stop":stop["reason"],"revision":stop["revision"],
             "retained_events":owed.evidence["events"],"retained_reports":owed.evidence["reports"],
             "owner_question_actions":actions,"stop_summary":stop["text"],
             "verification":owed.evidence["verification_environment"]["reason"],"previous_recovery":stop["previous_recovery"],
-            "owner_decision_required":required || owed.evidence["no_progress"].is_object(),"no_progress":owed.evidence["no_progress"],
+            "owner_decision_required":!coordinator_recovery && owed.evidence["no_progress"].is_object(),
+            "coordinator_recovery":coordinator_recovery,"strategy_owner":owed.evidence["strategy_owner"],
+            "available_recovery_strategies":owed.evidence["available_recovery_strategies"],"no_progress":owed.evidence["no_progress"],
+            "review_recovery":owed.evidence["review_recovery"],"previous_decisions":owed.evidence["previous_decisions"],
+            "undelivered":owed.evidence["undelivered"],"verification_recovery":owed.evidence["verification_recovery"],
             "prior_consultation_failure":owed.evidence["technical_consultation"]["last_reason"]});
-        let prompt = format!("Resolve this exact technical stop in the current task. Read the retained evidence and previous decisions in your task context. {guidance} Write any question in the task language and its option labels in English. Use the exact action IDs offered. Preserve plan obligations, settled effects and completed evidence. Never retry a command whose earlier effect is unsettled.\n\n{context}");
+        let question_guidance = if coordinator_recovery || strategy_selection {
+            ""
+        } else {
+            "Write any question in the task language and its option labels in English. Use the exact action IDs offered."
+        };
+        let prompt = format!("Resolve this exact technical stop in the current task. Read the retained evidence and previous decisions in your task context. {guidance} {question_guidance} Preserve plan obligations, settled effects and completed evidence. Never retry a command whose earlier effect is unsettled.\n\n{context}");
         let recorded = if interrupted {
             let (t, request) = (task.to_owned(), request.clone());
             self.host
@@ -5066,11 +5601,13 @@ impl Runtime {
                     .optional()?;
                 let owed = automatic::owed(db, &t)?;
                 let waiting = automatic::retry_limit_waiting(db, &t)?;
-                Ok(owner.map(|owner| (owner, owed, waiting)))
+                let authoring =
+                    !waiting && owed.is_none() && lifecycle::question_routing::pending(db, &t)?;
+                Ok(owner.map(|owner| (owner, owed, waiting, authoring)))
             })?
             .await
             .map_err(|_| CoreError::Refused("native_host_closed"))??;
-        let Some((owner, owed, retry_wait)) = found else {
+        let Some((owner, owed, retry_wait, authoring)) = found else {
             return Ok(Continuation::Done);
         };
         let owed = if retry_wait {
@@ -5103,6 +5640,47 @@ impl Runtime {
             owed
         };
         let Some(owed) = owed else {
+            if !authoring {
+                return Ok(Continuation::Done);
+            }
+            // Exhaustion can stage question authoring after the original
+            // driver has ended. Reattach only to a still-current request.
+            let Ok(_serial) = self.controls.try_lock() else {
+                return Ok(Continuation::Later);
+            };
+            if self.driven(task).await
+                || *self.stop.borrow()
+                || self.archive_fenced(task, true).await?
+            {
+                return Ok(Continuation::Done);
+            }
+            let (t, o) = (task.to_owned(), owner.clone());
+            let pending = self
+                .host
+                .executor
+                .write(move |db| {
+                    cortex_core::ownership::check_tx(db, &t, &o)?;
+                    if !lifecycle::question_routing::pending(db, &t)? {
+                        return Ok(false);
+                    }
+                    lifecycle::event_tx(
+                        db,
+                        &t,
+                        "NATIVE_TASK_CONTINUED",
+                        json!({"state":"WAITING_USER","reason":"question_authoring"}),
+                    )?;
+                    Ok(true)
+                })?
+                .await
+                .map_err(|_| CoreError::Refused("native_host_closed"))??;
+            if pending {
+                self.drive_resumed_task(
+                    task.to_owned(),
+                    owner,
+                    cortex_core::TaskState::WaitingUser,
+                )
+                .await?;
+            }
             return Ok(Continuation::Done);
         };
         if owed.evidence["strategy"] == automatic::TECHNICAL_CONSULTATION {
@@ -5139,18 +5717,18 @@ impl Runtime {
         if self.archive_fenced(task, true).await? {
             return Ok(Continuation::Done);
         }
-        // A plan parked behind an obstacle continues where it stopped, on the runtime's
-        // own driver: the parked nodes are retried, and no coordinator turn is needed.
-        if owed.evidence["pause_kind"] == automatic::OBSTACLE_PAUSE
-            && matches!(
-                owed.evidence["resume_state"].as_str(),
-                Some("EXECUTING")
-                    | Some("PLAN_READY")
-                    | Some("ANSWER_READY")
-                    | Some("REVIEWING")
-                    | Some("VERIFYING")
-                    | Some("RECONCILING")
-            )
+        // A scoped repair and a released obstacle both resume the existing driver.
+        if owed.evidence["strategy"] == automatic::TARGETED_REPAIR
+            || (owed.evidence["pause_kind"] == automatic::OBSTACLE_PAUSE
+                && matches!(
+                    owed.evidence["resume_state"].as_str(),
+                    Some("EXECUTING")
+                        | Some("PLAN_READY")
+                        | Some("ANSWER_READY")
+                        | Some("REVIEWING")
+                        | Some("VERIFYING")
+                        | Some("RECONCILING")
+                ))
         {
             // The owner authorized the Git setup for a path-limit stop: the runtime runs
             // it once before the re-check, never the owner by hand.
@@ -5267,9 +5845,12 @@ impl Runtime {
         // The coordinator changes model when the ladder says so (a degenerate model,
         // the `reassign` rung) or when its own route does not qualify.
         let (holds, _) = self.read_holds().await?;
+        let profile = self.task_profile(task).await?;
         let health = |route: crate::native_sessions::SessionRoute| -> CoreResult<_> {
-            self.routes
-                .automatic_coordinator_health_held(&self.host.root, &route, &holds)?;
+            crate::native_routes::profile_scope::scoped(&profile, || {
+                self.routes
+                    .automatic_coordinator_health_held(&self.host.root, &route, &holds)
+            })?;
             Ok(route)
         };
         let resolved = self.coordinator_route(task, None).await;
@@ -5333,6 +5914,10 @@ impl Runtime {
             }
             Err(error) => return Err(error),
         };
+        if evidence["resume"] == "reviewing" {
+            self.resume_task(task.to_owned(), owner).await?;
+            return Ok(Continuation::Done);
+        }
         let prompt = continuation_prompt(&evidence);
         self.continue_task(task.to_owned(), owner, prompt, route)
             .await?;

@@ -34,15 +34,9 @@ fn last_reads() -> &'static Mutex<HashMap<String, String>> {
     LAST.get_or_init(|| Mutex::new(HashMap::new()))
 }
 fn served_tools(i: &Identity) -> Vec<Value> {
-    cortex_engine::schema::catalogue(&i.role, i.profile.as_deref(), i.stage.as_deref())
+    crate::native_instructions::catalogue(&i.role, i.profile.as_deref(), i.stage.as_deref())
         .unwrap_or_default()
         .into_iter()
-        .filter(|t| {
-            crate::native_instructions::supports(
-                i.stage.as_deref(),
-                t["name"].as_str().unwrap_or(""),
-            )
-        })
         .map(|t| t["name"].clone())
         .collect()
 }
@@ -126,7 +120,7 @@ pub(super) fn capsule(
         value["result_preflight"] = json!({"required_reports":reports});
         // Which tests the changes so far touch, as the graph sees them: a suggestion for
         // targeted runs while working; the final verification is complete regardless.
-        if let Some(hint) = crate::native_code_intel::hint(&i.task) {
+        if let Some(hint) = crate::native_code_intel::hint(&credential.channel_id) {
             value["test_impact_hint"] = hint;
         }
     }
@@ -161,11 +155,11 @@ pub(super) fn capsule(
     }
 }
 
-/// The runtime's code index of this channel's checkout, from its session-start record:
+/// The runtime's code index of this channel's checkout, from its latest index record:
 /// the CBM project name to query and whether the index still matches the checkout.
 /// `stale` once the task's checkout changed after the index was taken. Nothing when the
 /// session has no bundled code-memory server.
-fn code_index(store: &Store, channel: &str, task: &str) -> CoreResult<Option<Value>> {
+pub(crate) fn code_index(store: &Store, channel: &str, task: &str) -> CoreResult<Option<Value>> {
     let raw: Option<String> = store.read(|db| {
         Ok(db
             .query_row(
@@ -179,19 +173,20 @@ fn code_index(store: &Store, channel: &str, task: &str) -> CoreResult<Option<Val
     let Some(mut index) = raw.and_then(|r| serde_json::from_str::<Value>(&r).ok()) else {
         return Ok(None);
     };
+    if index["state"] == "fresh" {
+        if let Some(root) = index["root"].as_str().map(std::path::Path::new) {
+            let covered = crate::native_code_intel::index_coverage(task, channel, root);
+            let changed =
+                crate::native_early_checks::shared().changes_since_index(task, root, covered);
+            if changed > 0 {
+                index["state"] = json!("stale");
+                index["files_changed_since_index"] = json!(changed);
+            }
+        }
+    }
     if let Some(object) = index.as_object_mut() {
         object.remove("channel_id");
         object.remove("root");
-    }
-    let changed = crate::native_early_checks::shared().changed_files(task);
-    let current = crate::native_code_intel::index_current(
-        task,
-        changed,
-        crate::native_early_checks::shared().generation(task),
-    );
-    if index["state"] == "fresh" && !current {
-        index["state"] = json!("stale");
-        index["files_changed_since_index"] = json!(changed);
     }
     Ok(Some(index))
 }
@@ -467,33 +462,60 @@ mod checkout_yield_gateway_tests {
         }
     }
 
-    #[test]
-    fn the_capsule_names_the_checkout_index_project_and_marks_it_stale_after_writes() {
+    #[tokio::test(start_paused = true)]
+    async fn the_capsule_names_the_checkout_index_project_and_marks_it_stale_after_writes() {
         let project = Project(
             std::env::temp_dir().join(format!("capsule-index-{}", crate::identity().unwrap())),
         );
-        std::fs::DirBuilder::new().mode(0o700).create(&project.0).unwrap();
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&project.0)
+            .unwrap();
         let store = Store::open(
             ProjectKey::new(&project.0, StoreChannel::Dev).unwrap(),
             OpenMode::Initialize,
         )
         .unwrap();
-        TaskMachine::new(&store).create("indexed", "working", "owner").unwrap();
+        TaskMachine::new(&store)
+            .create("indexed", "working", "owner")
+            .unwrap();
         assert!(code_index(&store, "chan", "indexed").unwrap().is_none());
         store
             .write(|db| {
-                event_tx(db, "indexed", "NATIVE_CODE_INDEX", json!({"channel_id":"other",
-                    "state":"unavailable","reason":"code_index_timeout","root":"/x"}))?;
-                event_tx(db, "indexed", "NATIVE_CODE_INDEX", json!({"channel_id":"chan",
-                    "state":"fresh","project":"wt-a","root":"/x"}))?;
+                event_tx(
+                    db,
+                    "indexed",
+                    "NATIVE_CODE_INDEX",
+                    json!({"channel_id":"other",
+                    "state":"unavailable","reason":"code_index_timeout","root":"/x"}),
+                )?;
+                event_tx(
+                    db,
+                    "indexed",
+                    "NATIVE_CODE_INDEX",
+                    json!({"channel_id":"chan",
+                    "state":"fresh","project":"wt-a","root":project.0}),
+                )?;
                 Ok(())
             })
             .unwrap();
         let index = code_index(&store, "chan", "indexed").unwrap().unwrap();
         assert_eq!(index, json!({"state":"fresh","project":"wt-a"}));
-        let target = crate::native_early_checks::Target { root: project.0.clone(), logical: None };
-        crate::native_early_checks::shared().register("indexed", target, vec![], None);
-        assert_eq!(code_index(&store, "chan", "indexed").unwrap().unwrap()["state"], "fresh");
+        let target = crate::native_early_checks::Target {
+            root: project.0.clone(),
+            logical: None,
+        };
+        let early = crate::native_early_checks::shared();
+        early.register("indexed", target.clone(), vec![], None);
+        assert_eq!(
+            code_index(&store, "chan", "indexed").unwrap().unwrap()["state"],
+            "fresh"
+        );
+        early.note_change("indexed", ["lib.rs".to_owned()]);
+        early.register("indexed", target, vec![], None);
+        let index = code_index(&store, "chan", "indexed").unwrap().unwrap();
+        assert_eq!(index["state"], "stale");
+        assert_eq!(index["files_changed_since_index"], 1);
     }
 
     #[test]

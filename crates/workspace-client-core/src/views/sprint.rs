@@ -462,7 +462,9 @@ fn automatic_word(v: &TaskView, hold: Option<&SprintQueue>, sprint: &Sprint) -> 
         if let Some(reason) = c
             .get("lastContinuationReason")
             .and_then(|r| r.as_str())
-            .filter(|s| !s.is_empty() && status == TaskStatus::Working)
+            .filter(|s| !s.is_empty() && status == TaskStatus::Working && p.is_some_and(|p| {
+                !matches!(p.phase.as_str(), "review" | "verification" | "finalizing" | "result")
+            }))
         {
             return Some(Word {
                 spin: true,

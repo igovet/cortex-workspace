@@ -1,6 +1,6 @@
 //! Durable observation of an existing external job by a trusted host reader.
-use super::{domain, event_tx, field, projection_tx, request_tx, valid_tx};
 use super::external_job_watch as watch;
+use super::{domain, event_tx, field, projection_tx, request_tx, valid_tx};
 use crate::{error::refuse, CoreError, CoreResult, TaskState};
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use serde_json::{json, Value};
@@ -335,6 +335,15 @@ fn request_inner(
         || {
             let mut writer_needs_observer = false;
             for old in projection_tx(db, task)? {
+                // A signal allows independent work, but its eventual delivery belongs
+                // to this live assignment. A watch would discard that assignment.
+                if watch_root.is_some()
+                    && old["assignment_ref"] == assignment
+                    && old["kind"] == "dependency"
+                    && old["status"] == "signalled"
+                {
+                    return refuse("worker_dependency_result_pending");
+                }
                 if old["kind"] != "external_job"
                     || old["channel_id"] != channel
                     || old["job"] != wait["job"]
@@ -409,6 +418,32 @@ pub fn observe_external_job_source_tx(
     reason: Option<&str>,
     source_ms: Option<i64>,
 ) -> CoreResult<Option<Value>> {
+    observe_external_job_probe_tx(
+        db,
+        task,
+        assignment,
+        wait_id,
+        expected_probe,
+        state,
+        reason,
+        source_ms,
+        None,
+    )
+}
+
+/// The trusted watch reader may also supply the mode and full SHA-256 of
+/// the same status file snapshot from which it decoded the matching run.
+pub fn observe_external_job_probe_tx(
+    db: &Transaction<'_>,
+    task: &str,
+    assignment: &str,
+    wait_id: &str,
+    expected_probe: (i64, i64),
+    state: &str,
+    reason: Option<&str>,
+    source_ms: Option<i64>,
+    status_file: Option<(u32, String)>,
+) -> CoreResult<Option<Value>> {
     observe_source_at_tx(
         db,
         task,
@@ -418,6 +453,7 @@ pub fn observe_external_job_source_tx(
         state,
         reason,
         source_ms,
+        status_file,
         chrono::Utc::now().timestamp_millis(),
     )
 }
@@ -433,7 +469,18 @@ fn observe_at_tx(
     reason: Option<&str>,
     now: i64,
 ) -> CoreResult<Option<Value>> {
-    observe_source_at_tx(db, task, assignment, wait_id, expected_probe, state, reason, None, now)
+    observe_source_at_tx(
+        db,
+        task,
+        assignment,
+        wait_id,
+        expected_probe,
+        state,
+        reason,
+        None,
+        None,
+        now,
+    )
 }
 
 fn observe_source_at_tx(
@@ -445,6 +492,7 @@ fn observe_source_at_tx(
     state: &str,
     reason: Option<&str>,
     source_ms: Option<i64>,
+    status_file: Option<(u32, String)>,
     now: i64,
 ) -> CoreResult<Option<Value>> {
     if !matches!(
@@ -472,7 +520,16 @@ fn observe_source_at_tx(
         return Ok(None);
     }
     if wait["watch"] == true {
-        return watch::observe_tx(db, wait, expected_probe, state, reason, source_ms, now);
+        return watch::observe_tx(
+            db,
+            wait,
+            expected_probe,
+            state,
+            reason,
+            source_ms,
+            status_file,
+            now,
+        );
     }
     let deadline = wait["deadline_ms"]
         .as_i64()
@@ -1160,7 +1217,16 @@ mod tests {
         };
         assert_eq!(
             request_external_job_watch_tx(
-                &db, &review, "channel", "session", "ci/status.json", "run-9", "k", 60, 600, "/project",
+                &db,
+                &review,
+                "channel",
+                "session",
+                "ci/status.json",
+                "run-9",
+                "k",
+                60,
+                600,
+                "/project",
             )
             .unwrap_err()
             .code(),
@@ -1168,17 +1234,37 @@ mod tests {
         );
         assert_eq!(
             request_external_job_watch_tx(
-                &db, &worker(false), "channel", "session", "ci/status.json", "run-9", "k", 60, 600, "",
+                &db,
+                &worker(false),
+                "channel",
+                "session",
+                "ci/status.json",
+                "run-9",
+                "k",
+                60,
+                600,
+                "",
             )
             .unwrap_err()
             .code(),
             "invalid_external_job_wait"
         );
-        for stale in [watch::MIN_STALE_AFTER_SECONDS - 1, watch::MAX_STALE_AFTER_SECONDS + 1] {
+        for stale in [
+            watch::MIN_STALE_AFTER_SECONDS - 1,
+            watch::MAX_STALE_AFTER_SECONDS + 1,
+        ] {
             assert_eq!(
                 request_external_job_watch_tx(
-                    &db, &worker(false), "channel", "session", "ci/status.json", "run-9", "k", 60,
-                    stale, "/project",
+                    &db,
+                    &worker(false),
+                    "channel",
+                    "session",
+                    "ci/status.json",
+                    "run-9",
+                    "k",
+                    60,
+                    stale,
+                    "/project",
                 )
                 .unwrap_err()
                 .code(),
@@ -1197,14 +1283,24 @@ mod tests {
         assert_eq!(wait["stale_after_ms"], 600_000);
         assert_eq!(
             request_external_job_watch_tx(
-                &db, &worker(false), "channel", "session", "ci/status.json", "run-9", "watch",
-                7 * 86_400, 600, "/project",
+                &db,
+                &worker(false),
+                "channel",
+                "session",
+                "ci/status.json",
+                "run-9",
+                "watch",
+                7 * 86_400,
+                600,
+                "/project",
             )
             .unwrap()["wait_id"],
             id
         );
         assert_eq!(
-            super::super::check_mutation_tx(&db, "t", "a").unwrap_err().code(),
+            super::super::check_mutation_tx(&db, "t", "a")
+                .unwrap_err()
+                .code(),
             "worker_waiting_for_external_job"
         );
     }
@@ -1218,7 +1314,10 @@ mod tests {
         // Unconfirmed, then confirmed running for six days at the slow cadence: the wait stays
         // open, never delivers, and unchanged reads add no events.
         wait = watched(&db, &id, &wait, "pending", start + 1_000);
-        assert_eq!(wait["next_probe_ms"], start + 1_000 + watch::PROBE_INTERVAL_MS);
+        assert_eq!(
+            wait["next_probe_ms"],
+            start + 1_000 + watch::PROBE_INTERVAL_MS
+        );
         let mut now = start + 61_000;
         wait = watched(&db, &id, &wait, "pending", now);
         wait = watched(&db, &id, &wait, "running", now + 60_000);
@@ -1231,7 +1330,9 @@ mod tests {
             assert!(wait["external_job_outcome"].is_null());
         }
         assert_eq!(events(&db, "WORKER_WAIT_CHANGED"), before);
-        assert!(super::super::claim_tx(&db, "t", "a", "session").unwrap().is_none());
+        assert!(super::super::claim_tx(&db, "t", "a", "session")
+            .unwrap()
+            .is_none());
         assert_eq!(wait["renewals"], 0);
     }
 
@@ -1270,7 +1371,9 @@ mod tests {
         let done = watched(&db, &id, &last, "running", deadline);
         assert_eq!(done["status"], "ready");
         assert_eq!(done["external_job_outcome"]["state"], "deadline");
-        let delivery = super::super::claim_tx(&db, "t", "a", "session").unwrap().unwrap();
+        let delivery = super::super::claim_tx(&db, "t", "a", "session")
+            .unwrap()
+            .unwrap();
         assert!(delivery["answer"].as_str().unwrap().contains("deadline"));
     }
 }

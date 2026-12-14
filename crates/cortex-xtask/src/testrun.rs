@@ -42,10 +42,25 @@ const RESTART_CENSUS_FEATURE: &str = "workspace-service/restart-census";
 /// Set for the `cargo` step: a build of the service tests without the registry then fails
 /// the full `native_desktop` run instead of reporting the restart journeys as not run.
 const REQUIRE_RESTART_JOURNEYS: &str = "CORTEX_REQUIRE_RESTART_JOURNEYS";
+/// The `build` step preserves the service it produced under the Cargo target directory and
+/// records its SHA-256 there, so the later `ui` step starts exactly those bytes even when
+/// another development build replaces the mutable `target/debug/workspace-service`.
+const SERVICE_COPY_DIR: &str = ".cortex-test-service";
+const SERVICE_NAME: &str = "workspace-service";
+const SERVICE_RECORD: &str = ".cortex-test-service.sha256";
 
 /// Whether a step runs the restart journeys and so must not skip them.
 fn requires_restart_journeys(step: &str) -> bool {
     step == "cargo"
+}
+
+/// Whether a step must emit and retain the positive execution witnesses.
+///
+/// The documented `CORTEX_REQUIRE_NAMESPACE_FIXTURES` guard is what turns the namespace
+/// journeys from a skip into a hard assertion; under it the unfiltered `cargo` stage must
+/// also show the witness lines themselves, so a bounded aggregate cannot stand in for them.
+fn requires_positive_witnesses(step: &str, namespace_required: bool) -> bool {
+    step == "cargo" && namespace_required
 }
 
 /// Headless crates; the Tauri crates need GTK and run in the `desktop` step.
@@ -329,6 +344,13 @@ fn steps(_root: &Path) -> Res<Vec<Step>> {
     .map(String::from)
     .to_vec();
     steps.push(phone_ui);
+    steps.push(Step {
+        name: "lifecycle".into(),
+        dir: ".",
+        argv: vec!["bash".into(), "scripts/check-lifecycle-release.sh".into()],
+        seconds: CARGO_SECONDS,
+        needs_modules: false,
+    });
     // `npm run X --prefix .` keeps each step bound to its own directory.
     Ok(steps)
 }
@@ -525,7 +547,89 @@ fn run_traced(command: &mut Command) -> io::Result<(ExitStatus, PhaseTrace)> {
     status.map(|status| (status, trace))
 }
 
+/// Preserve the service the `build` step just produced and record its digest.
+///
+/// Keeping a copy under the Cargo target directory lets the `ui` step start the
+/// exact bytes this step built, even if a separate development build overwrites
+/// `target/debug/workspace-service`.
+fn preserve_built_service(target: &Path) -> Res<()> {
+    let built = target.join("debug").join(SERVICE_NAME);
+    if !built.is_file() {
+        return Err(format!(
+            "the build step produced no service binary at {}",
+            built.display()
+        ));
+    }
+    let dir = target.join(SERVICE_COPY_DIR);
+    fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let preserved = dir.join(SERVICE_NAME);
+    fs::copy(&built, &preserved)
+        .map_err(|e| format!("cannot preserve {}: {e}", built.display()))?;
+    let expected = crate::fsutil::file_digest(&built)?;
+    let copied = crate::fsutil::file_digest(&preserved)?;
+    if copied != expected {
+        return Err(format!(
+            "the preserved service {} does not match the built bytes",
+            preserved.display()
+        ));
+    }
+    crate::fsutil::write_text(&target.join(SERVICE_RECORD), &format!("{expected}\n"))?;
+    println!(
+        "test-fast: built service sha256={expected} preserved={}",
+        preserved.display()
+    );
+    Ok(())
+}
+
+/// The exact service the `build` step recorded for the `ui` step, when it ran here.
+///
+/// A missing record is the ordinary standalone case. A present but unreadable, mismatched
+/// or incomplete record fails closed: the required gate must never start a silent
+/// replacement for the built service.
+fn recorded_ui_service(target: &Path) -> Res<Option<(PathBuf, String)>> {
+    let record = target.join(SERVICE_RECORD);
+    let expected = match fs::read_to_string(&record) {
+        Ok(text) => text.trim().to_string(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("cannot read {}: {e}", record.display())),
+    };
+    let valid = expected.len() == 64 && expected.bytes().all(|b| b.is_ascii_hexdigit());
+    if !valid {
+        return Err(format!(
+            "malformed build identity record {}",
+            record.display()
+        ));
+    }
+    let preserved = target.join(SERVICE_COPY_DIR).join(SERVICE_NAME);
+    if !preserved.is_file() {
+        return Err(format!(
+            "the recorded build service is missing: {}",
+            preserved.display()
+        ));
+    }
+    let actual = crate::fsutil::file_digest(&preserved)?;
+    if actual != expected {
+        return Err(format!(
+            "the preserved service {} changed after the build (expected {expected}, found {actual})",
+            preserved.display()
+        ));
+    }
+    Ok(Some((preserved, expected)))
+}
+
 pub fn run(root: &Path, options: &Options) -> Res<i32> {
+    run_steps(root, options, None)
+}
+
+pub fn qualify_snapshot(root: &Path, receipt: &Path) -> Res<()> {
+    let options = Options::parse(&["--only".into(), "lifecycle".into()])?;
+    if run_steps(root, &options, Some(receipt))? != 0 {
+        return Err("lifecycle qualification failed before package build".into());
+    }
+    Ok(())
+}
+
+fn run_steps(root: &Path, options: &Options, receipt: Option<&Path>) -> Res<i32> {
     let mut all = steps(root)?;
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
     let mut verified_timeout = None;
@@ -591,7 +695,7 @@ pub fn run(root: &Path, options: &Options) -> Res<i32> {
         Some(home.join("bin/cargo")).filter(|p| p.is_file())
     });
     for (index, step) in selected.iter().enumerate() {
-        if step.argv[0] == "cargo" && cargo.is_none() {
+        if (step.argv[0] == "cargo" || step.name == "lifecycle") && cargo.is_none() {
             eprintln!("Requires cargo for step {}.", step.name);
             report_failure(index, &step.name, 2);
             return Ok(2);
@@ -632,6 +736,13 @@ pub fn run(root: &Path, options: &Options) -> Res<i32> {
         .filter(|path| !path.is_empty())
         .map(|path| cwd.join(path))
         .unwrap_or_else(|| root.join("target"));
+    // The test harness embeds CARGO_BIN_EXE paths. Keep those final outputs
+    // under this run so a concurrent build cannot replace a binary on restart.
+    let test_target = scratch.0.join("cargo-target");
+    let build_dir = std::env::var_os("CARGO_BUILD_BUILD_DIR")
+        .filter(|path| !path.is_empty())
+        .map(|path| cwd.join(path))
+        .unwrap_or_else(|| target.clone());
     let cargo_dir = cargo
         .as_ref()
         .and_then(|c| c.parent().map(Path::to_path_buf));
@@ -653,6 +764,25 @@ pub fn run(root: &Path, options: &Options) -> Res<i32> {
             step.name,
             step.argv.join(" ")
         );
+        let ui_service = if step.name == "ui" {
+            match recorded_ui_service(&target) {
+                Ok(binding) => binding,
+                Err(reason) => {
+                    eprintln!("test-fast: workspace-service identity: {reason}");
+                    report_failure(index, &step.name, 1);
+                    failed = true;
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
+        let is_cargo_test = step.argv.first().is_some_and(|s| s == "cargo")
+            && step.argv.get(1).is_some_and(|s| s == "test");
+        // The lifecycle script runs only Cargo tests. Keep its featured
+        // binaries private as well, including the service used across restarts.
+        let private_tests = is_cargo_test || step.name == "lifecycle";
+        let step_target = if private_tests { &test_target } else { &target };
         let tick = Instant::now();
         let mut command = Command::new(&timeout);
         command
@@ -662,8 +792,18 @@ pub fn run(root: &Path, options: &Options) -> Res<i32> {
         command
             .envs(&account)
             .env("PATH", &path)
-            .env("CARGO_TARGET_DIR", &target)
+            .env("CARGO_TARGET_DIR", step_target)
             .env("CORTEX_WORKSPACE_CHANNEL", "dev");
+        command.env_remove("CORTEX_LIFECYCLE_EVIDENCE");
+        if let Some(receipt) = receipt {
+            // A package must not consume binaries or embedded manifest paths
+            // from a mutable development checkout, even with a shared cache.
+            command
+                .env("CORTEX_LIFECYCLE_EVIDENCE", receipt)
+                .env("CARGO_BUILD_BUILD_DIR", &test_target);
+        } else if private_tests {
+            command.env("CARGO_BUILD_BUILD_DIR", &build_dir);
+        }
         if let Some(workers) = ui_worker_cap(&step.name, caller_workers.as_deref(), parallelism) {
             command.env("VITEST_MAX_WORKERS", workers.to_string());
         }
@@ -679,15 +819,28 @@ pub fn run(root: &Path, options: &Options) -> Res<i32> {
         if requires_restart_journeys(&step.name) {
             command.env(REQUIRE_RESTART_JOURNEYS, "1");
         }
-        if matches!(step.name.as_str(), "cargo" | "desktop" | "remote" | "ui") {
-            command.env(
-                "WORKSPACE_TEST_SERVICE_BINARY",
-                target.join("debug/workspace-service"),
-            );
+        match step.name.as_str() {
+            "cargo" | "desktop" | "remote" | "lifecycle" => {
+                command.env(
+                    "WORKSPACE_TEST_SERVICE_BINARY",
+                    step_target.join("debug").join(SERVICE_NAME),
+                );
+            }
+            "ui" => match &ui_service {
+                Some((binary, digest)) => {
+                    command.env("WORKSPACE_TEST_SERVICE_BINARY", binary);
+                    command.env("WORKSPACE_TEST_SERVICE_SHA256", digest);
+                }
+                None => {
+                    command.env(
+                        "WORKSPACE_TEST_SERVICE_BINARY",
+                        target.join("debug").join(SERVICE_NAME),
+                    );
+                }
+            },
+            _ => {}
         }
-        let status = if step.argv.first().is_some_and(|s| s == "cargo")
-            && step.argv.get(1).is_some_and(|s| s == "test")
-        {
+        let status = if is_cargo_test {
             rust::run(&mut command).map(|(status, diagnostics)| (status, Some(diagnostics), None))
         } else if step.needs_modules && !io::stdout().is_terminal() {
             // The verifier captures this output: keep the phase an outer kill ends in.
@@ -697,7 +850,38 @@ pub fn run(root: &Path, options: &Options) -> Res<i32> {
         };
         let (status, diagnostics, trace) =
             status.map_err(|e| format!("cannot start {}: {e}", step.name))?;
-        let code = status.code().unwrap_or(124);
+        let child_code = status.code().unwrap_or(124);
+        let mut code = child_code;
+        // Only a successful child stream can carry the witnesses; a failed or truncated
+        // stream already fails the stage and must never be read as a pass.
+        let witnesses = if child_code == 0
+            && requires_positive_witnesses(
+                &step.name,
+                std::env::var_os("CORTEX_REQUIRE_NAMESPACE_FIXTURES").is_some(),
+            ) {
+            diagnostics.as_ref().map(|diagnostics| {
+                (
+                    diagnostics.witnesses.observed(),
+                    diagnostics.witnesses.missing(),
+                )
+            })
+        } else {
+            None
+        };
+        if witnesses
+            .as_ref()
+            .is_some_and(|(_, missing)| !missing.is_empty())
+        {
+            code = 1;
+        }
+        // Preserve the build product for UI qualification, separate from the
+        // mutable development binary at `target/debug/workspace-service`.
+        if child_code == 0 && step.name == "build" {
+            if let Err(reason) = preserve_built_service(&target) {
+                eprintln!("test-fast: built-service identity: {reason}");
+                code = 1;
+            }
+        }
         // A bounded `Step N: exit=` record already reaches the verifier's failure excerpt,
         // so the phase rides there instead of on a line that excerpt would drop.
         let phase = trace
@@ -709,6 +893,13 @@ pub fn run(root: &Path, options: &Options) -> Res<i32> {
             index + 1,
             tick.elapsed().as_secs_f64()
         );
+        if let Some((observed, missing)) = &witnesses {
+            if missing.is_empty() {
+                println!("test-fast: rust-witnesses observed={}", observed.join(","));
+            } else {
+                eprintln!("test-fast: rust-witnesses missing={}", missing.join(","));
+            }
+        }
         if code != 0 {
             if let Some(diagnostics) = diagnostics {
                 diagnostics.report();
@@ -823,6 +1014,84 @@ mod tests {
     }
 
     #[test]
+    fn lifecycle_gate_rejects_drift_in_model_config_table_or_pin_set() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/project/spec");
+        let scratch = TempDir::new("pin-lifecycle-").unwrap();
+        for entry in fs::read_dir(root).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_file() {
+                // A frozen release source has 0444 inputs. Only the disposable
+                // copy must be writable for the deliberate drift below.
+                fs::write(
+                    scratch.0.join(entry.file_name()),
+                    fs::read(entry.path()).unwrap(),
+                )
+                .unwrap();
+            }
+        }
+        let matches = || {
+            Command::new("bash")
+                .current_dir(&scratch.0)
+                .args(["check.sh", "--check-pins"])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        };
+        assert!(matches());
+        for name in [
+            "Lifecycle.tla",
+            "ReviewTransition.cfg",
+            "ReceiptTransition.tsv",
+            "lifecycle.sha256",
+        ] {
+            let path = scratch.0.join(name);
+            let original = fs::read(&path).unwrap();
+            fs::write(&path, "drift").unwrap();
+            assert!(!matches());
+            fs::write(&path, original).unwrap();
+        }
+    }
+
+    #[test]
+    fn lifecycle_gate_rejects_an_empty_cargo_success() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let plan = steps(&root).unwrap();
+        let step = plan.iter().find(|step| step.name == "lifecycle").unwrap();
+        assert_eq!(step.argv, ["bash", "scripts/check-lifecycle-release.sh"]);
+        let scratch = TempDir::new("empty-lifecycle-").unwrap();
+        // A renamed filter can exit zero with no matching test. Run only a
+        // shell stub here, never a nested Cargo or package build.
+        let stub = scratch.0.join("stub.bash");
+        fs::write(
+            &stub,
+            r#"cargo() { printf '%s\n' "$1" > "$HOME/called"; return 0; }"#,
+        )
+        .unwrap();
+        let output = Command::new(&step.argv[0])
+            .current_dir(root)
+            .env("HOME", &scratch.0)
+            .env("CARGO_TARGET_DIR", &scratch.0)
+            .env("CARGO_BUILD_BUILD_DIR", &scratch.0)
+            .env_remove("CORTEX_LIFECYCLE_EVIDENCE")
+            .env("BASH_ENV", stub)
+            .args(&step.argv[1..])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{stderr}");
+        assert_eq!(
+            fs::read_to_string(scratch.0.join("called")).as_deref().ok(),
+            Some("test\n"),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains("Missing or duplicate lifecycle result"),
+            "{stderr}"
+        );
+    }
+
+    #[test]
     fn the_cargo_step_enables_the_restart_census_for_the_service_package() {
         // `cargo test --locked --offline -p ... --features workspace-service/restart-census`
         // is what the default runner executes, so the restart executable it selects runs
@@ -848,6 +1117,58 @@ mod tests {
             .iter()
             .filter(|s| s.name != "cargo")
             .all(|s| !s.argv.iter().any(|a| a.contains("restart-census"))));
+    }
+
+    #[test]
+    fn positive_witnesses_are_required_only_for_the_guarded_cargo_step() {
+        assert!(requires_positive_witnesses("cargo", true));
+        assert!(!requires_positive_witnesses("cargo", false));
+        for step in ["build", "desktop", "remote", "ui", "desktop-ui", "phone-ui"] {
+            assert!(!requires_positive_witnesses(step, true), "{step}");
+        }
+    }
+
+    #[test]
+    fn the_build_step_preserves_and_records_the_service_for_the_ui_step() {
+        let dir = crate::proc::TempDir::new("cw-ui-binding-").unwrap();
+        let target = dir.0.join("target");
+        let built = target.join("debug").join(SERVICE_NAME);
+        std::fs::create_dir_all(built.parent().unwrap()).unwrap();
+        std::fs::write(&built, b"first build").unwrap();
+        // With no build record the ui step keeps its ordinary standalone fallback.
+        assert_eq!(recorded_ui_service(&target).unwrap(), None);
+        preserve_built_service(&target).unwrap();
+        let (preserved, digest) = recorded_ui_service(&target).unwrap().unwrap();
+        assert_eq!(digest, crate::fsutil::sha256_hex(b"first build"));
+        assert_eq!(crate::fsutil::file_digest(&preserved).unwrap(), digest);
+        // The intervening Cargo stage may rewrite the built path; the preserved copy and
+        // the recorded digest stay bound to the original bytes.
+        std::fs::write(&built, b"cargo test replacement").unwrap();
+        let (preserved, digest) = recorded_ui_service(&target).unwrap().unwrap();
+        assert_eq!(digest, crate::fsutil::sha256_hex(b"first build"));
+        assert_eq!(
+            crate::fsutil::sha256_hex(&std::fs::read(&preserved).unwrap()),
+            digest
+        );
+        // A record whose preserved copy disappeared must fail closed.
+        std::fs::remove_file(&preserved).unwrap();
+        assert!(recorded_ui_service(&target).is_err());
+    }
+
+    #[test]
+    fn a_changed_preserved_service_fails_closed() {
+        let dir = crate::proc::TempDir::new("cw-ui-changed-").unwrap();
+        let target = dir.0.join("target");
+        let built = target.join("debug").join(SERVICE_NAME);
+        std::fs::create_dir_all(built.parent().unwrap()).unwrap();
+        std::fs::write(&built, b"built").unwrap();
+        preserve_built_service(&target).unwrap();
+        std::fs::write(
+            target.join(SERVICE_COPY_DIR).join(SERVICE_NAME),
+            b"replaced",
+        )
+        .unwrap();
+        assert!(recorded_ui_service(&target).is_err());
     }
 
     #[test]

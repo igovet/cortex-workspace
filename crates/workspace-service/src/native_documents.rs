@@ -41,18 +41,8 @@ pub(super) fn authenticate(store: &Store, c: &Credential, expected: &Identity) -
     })
 }
 fn catalogue(i: &Identity) -> CoreResult<Vec<Value>> {
-    Ok(
-        cortex_engine::schema::catalogue(&i.role, i.profile.as_deref(), i.stage.as_deref())
-            .map_err(|_| CoreError::Refused("tool_profile_unavailable"))?
-            .into_iter()
-            .filter(|t| {
-                crate::native_instructions::supports(
-                    i.stage.as_deref(),
-                    t["name"].as_str().unwrap_or(""),
-                )
-            })
-            .collect(),
-    )
+    crate::native_instructions::catalogue(&i.role, i.profile.as_deref(), i.stage.as_deref())
+        .map_err(|_| CoreError::Refused("tool_profile_unavailable"))
 }
 pub(super) fn validate(i: &Identity, name: &str, args: &Value) -> CoreResult<()> {
     let tools = catalogue(i)?;
@@ -262,7 +252,10 @@ fn read_report(
     args: &Value,
 ) -> CoreResult<(Value, Option<BoundReport>)> {
     let publisher = Publisher::new(store);
-    let count = args["limit"].as_u64().unwrap_or(cortex_core::store::documents::REPORT_PAGE_CHARS as u64) as usize;
+    let count = args["limit"]
+        .as_u64()
+        .unwrap_or(cortex_core::store::documents::REPORT_PAGE_CHARS as u64)
+        as usize;
     let cursor = args["cursor"].as_str();
     let start = args["start"].as_u64();
     if start.is_some() && (cursor.is_some() || args["report_id"].as_str().is_none()) {
@@ -384,6 +377,13 @@ pub(super) fn published_report_value(
         value[k] = v.clone();
     }
     value["artifacts"] = serde_json::from_str(text(&metadata, "artifacts")?)?;
+    if let Some(note) = ["markdown", "summary"].iter().find_map(|&key| {
+        value[key]
+            .as_str()
+            .and_then(cortex_core::lifecycle::worker_checks::command_citation_guidance)
+    }) {
+        value["command_citations"] = json!(note);
+    }
     Ok(value)
 }
 fn read(store: &Store, i: &Identity, name: &str, args: &Value) -> CoreResult<Value> {
@@ -1062,6 +1062,36 @@ mod tests {
         }
     }
     #[test]
+    fn narrowed_discovery_never_recommends_an_unoffered_batch_member() {
+        for stage in [
+            "technical_recovery",
+            "active_steering",
+            "owner_decision",
+            "handoff",
+        ] {
+            let mut i = identity();
+            i.stage = Some(stage.into());
+            let reply = discover(&i, &json!({"name":"read_batch"})).unwrap();
+            let batch = &reply["tool"];
+            assert!(!batch.to_string().contains("read_large_output"), "{stage}");
+            let items = &batch["inputSchema"]["properties"]["calls"]["items"];
+            for name in items["properties"]["tool"]["enum"].as_array().unwrap() {
+                let direct = discover(&i, &json!({"name":name})).unwrap();
+                let branch = items["allOf"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|b| b["if"]["properties"]["tool"]["enum"][0] == *name)
+                    .unwrap();
+                assert_eq!(
+                    branch["then"]["properties"]["arguments"],
+                    direct["tool"]["inputSchema"]
+                );
+            }
+        }
+    }
+
+    #[test]
     fn discovery_pages_are_complete_channel_bound_and_match_effective_records() {
         let i = identity();
         let expected = catalogue(&i).unwrap();
@@ -1079,7 +1109,12 @@ mod tests {
                     exact["tool"],
                     *expected.iter().find(|e| e["name"] == t["name"]).unwrap()
                 );
-                assert!(serde_json::to_vec(&exact).unwrap().len() <= 32768, "{} {}", t["name"], serde_json::to_vec(&exact).unwrap().len());
+                assert!(
+                    serde_json::to_vec(&exact).unwrap().len() <= 32768,
+                    "{} {}",
+                    t["name"],
+                    serde_json::to_vec(&exact).unwrap().len()
+                );
             }
             let Some(next) = page["next_cursor"].as_str() else {
                 break;
@@ -1235,6 +1270,15 @@ mod required_read_tests {
 
     #[test]
     fn exact_required_read_survives_reopen_but_not_a_replacement_attempt() {
+        required_read_submission(false);
+    }
+
+    #[test]
+    fn repeated_unread_refusal_discloses_only_verified_gaps_before_publication() {
+        required_read_submission(true);
+    }
+
+    fn required_read_submission(repeat: bool) {
         let tmp =
             std::env::temp_dir().join(format!("required-reading-{}", crate::identity().unwrap()));
         std::fs::create_dir(&tmp).unwrap();
@@ -1279,6 +1323,7 @@ mod required_read_tests {
         };
         let seed = publish(&store, "seed", "Established owner input");
         let report = publish(&store, "producer", &"éЖ".repeat(2500));
+        let optional = publish(&store, "optional", "Optional evidence");
         let plan = json!({
             "outcomes":[{"id":"used","statement":"The reports are used"}],
             "verification":[["test","-d","."]],
@@ -1377,6 +1422,29 @@ mod required_read_tests {
             unread(&store, &section, &section_identity).unwrap().0,
             "required_reports_unread"
         );
+        let batch_read = |channel: &Credential, i: &Identity, args: Value| {
+            execute_read(&store, channel, i, "read_report", &args, true)
+        };
+        let optional_page = batch_read(
+            &section,
+            &section_identity,
+            json!({"report_id":optional.report_id}),
+        )
+        .unwrap();
+        assert!(optional_page["markdown"]
+            .as_str()
+            .unwrap()
+            .contains("Optional evidence"));
+        assert_eq!(
+            batch_read(
+                &section,
+                &section_identity,
+                json!({"report_id":report.report_id,"start":45,"limit":20}),
+            )
+            .unwrap_err()
+            .code(),
+            "required_report_direct_read"
+        );
         // Reading only the end using a real positioned read is not a whole-report chain.
         assert!(read(
             &store,
@@ -1397,6 +1465,16 @@ mod required_read_tests {
         assert_eq!(first["end_character"], 2000);
         assert_eq!(first["remaining_characters"], total - 2000);
         assert!(first["next_cursor"].is_string());
+        assert_eq!(
+            batch_read(
+                &whole,
+                &whole_identity,
+                json!({"cursor":first["next_cursor"],"limit":2000}),
+            )
+            .unwrap_err()
+            .code(),
+            "required_report_direct_read"
+        );
         // A positioned page can return the same cursor as a later linked page.
         // Following it records the tail, but neither page connects to the start.
         let positioned = read(
@@ -1656,8 +1734,9 @@ mod required_read_tests {
         }).unwrap();
         let (dispatched, dispatched_identity) = issue(&store, "dispatched");
         assert!(unread(&store, &dispatched, &dispatched_identity).is_some());
-        let at_dispatch = crate::native_review_delivery::at_dispatch(&store, &dispatched, &dispatched_identity)
-            .expect("required reports are delivered at dispatch");
+        let at_dispatch =
+            crate::native_review_delivery::at_dispatch(&store, &dispatched, &dispatched_identity)
+                .expect("required reports are delivered at dispatch");
         assert_eq!(at_dispatch["delivered_as_read"], true);
         assert!(unread(&store, &dispatched, &dispatched_identity).is_none());
         store.write(|db| {
@@ -1695,12 +1774,62 @@ mod required_read_tests {
                 })
                 .unwrap()
         };
-        assert_eq!(published_count(), 3);
+        // The pipeline plus the seed, required and optional fixture reports.
+        assert_eq!(published_count(), 4);
         // The refusal delivers the unread required pages as recorded reads: the
         // same result is accepted in the next round, and an unavailable report is
         // never delivered.
         let (code, missing) = unread(&store, &replacement, &replacement_identity).unwrap();
         assert_eq!(code, "required_reports_unread");
+        if repeat {
+            // An unreadable edition never qualifies as a repeated coverage gap.
+            let original = std::fs::read(&path).unwrap();
+            std::fs::write(&path, b"changed").unwrap();
+            for _ in 0..2 {
+                assert_eq!(submit().unwrap_err().code(), code);
+                let (_, unavailable) = unread(&store, &replacement, &replacement_identity).unwrap();
+                crate::native_results::record_refusal(
+                    &store,
+                    &replacement,
+                    &replacement_identity,
+                    code,
+                    Some(&unavailable),
+                    &[],
+                )
+                .unwrap();
+                assert_eq!(published_count(), 4);
+                store.read(|db| {
+                    let bound: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM runtime_requests WHERE task_id='t' AND request_key='selected-material')", [], |r| r.get(0))?;
+                    assert!(!bound);
+                    Ok(())
+                }).unwrap();
+            }
+            std::fs::write(&path, original).unwrap();
+            assert_eq!(submit().unwrap_err().code(), code);
+            crate::native_results::record_refusal(
+                &store,
+                &replacement,
+                &replacement_identity,
+                code,
+                Some(&missing),
+                &[],
+            )
+            .unwrap();
+            assert_eq!(submit().unwrap()["outcome"], "recorded");
+            assert_eq!(published_count(), 5);
+            store.read(|db| {
+                let raw: String = db.query_row("SELECT result_json FROM runtime_nodes WHERE task_id='t' AND assignment_ref='replacement'", [], |r| r.get(0))?;
+                let result: Value = serde_json::from_str(&raw)?;
+                assert_eq!(result["required_reports_waived"], true);
+                assert!(result["checks"].as_array().unwrap().iter().any(|check|
+                    check["outcome"] == "unverified" && check["source"] == "runtime"
+                    && check["blocker"].as_str().is_some_and(|text| text.contains(&report.report_id))));
+                Ok(())
+            }).unwrap();
+            drop(store);
+            std::fs::remove_dir_all(tmp).unwrap();
+            return;
+        }
         let delivery = crate::native_review_delivery::inline(
             &store,
             &replacement,
@@ -1744,7 +1873,7 @@ mod required_read_tests {
         )
         .is_none());
         assert_eq!(submit().unwrap()["outcome"], "recorded");
-        assert_eq!(published_count(), 4);
+        assert_eq!(published_count(), 5);
         drop(store);
         std::fs::remove_dir_all(tmp).unwrap();
     }

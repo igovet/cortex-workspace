@@ -89,12 +89,15 @@ slint::slint! {
         // Board card crossing.
         in-out property <string> card-key: "card-1";
         in-out property <int> card-column: 0;
+        in-out property <int> card-row: 0;
         out property <bool> card-crossing: card.crossing;
+        out property <bool> card-lane-change: card.lane-change;
+        out property <length> card-offset-y: card.offset-y;
         out property <duration> card-duration: card.crossing-duration;
         out property <length> card-offset-x: card.offset-x;
         card := KitBoardCrossing {
             x: 300px + root.card-column * 100px;
-            y: 200px;
+            y: 200px + root.card-row * 50px;
             width: 80px;
             height: 40px;
             card-key: root.card-key;
@@ -443,6 +446,83 @@ fn board_card_crosses_in_280_ms_only_when_its_slot_changes() {
     advance(280);
     assert!(!ui.get_card_crossing());
     assert_eq!(ui.get_card_offset_x(), 0.);
+}
+
+#[test]
+fn only_a_column_change_is_a_lane_change_not_a_slide_within_the_column() {
+    let ui = fixture();
+    assert!(!ui.get_card_lane_change());
+
+    // A neighbour making room slides down within its column: it moves, but stays in
+    // its lane, so the host does not lift it over a card changing column.
+    ui.set_card_row(1);
+    advance(0);
+    assert!(ui.get_card_crossing());
+    assert!(!ui.get_card_lane_change());
+    assert_eq!(ui.get_card_offset_y(), -50.);
+    advance(140);
+    assert!(!ui.get_card_lane_change());
+    advance(140);
+    assert!(!ui.get_card_crossing());
+
+    // The same card then changes column: a lane change for the whole 280 ms.
+    ui.set_card_column(1);
+    advance(0);
+    assert!(ui.get_card_crossing());
+    assert!(ui.get_card_lane_change());
+    advance(279);
+    assert!(ui.get_card_lane_change());
+    advance(1);
+    assert!(!ui.get_card_crossing());
+    assert!(!ui.get_card_lane_change());
+
+    // A column change and a row change together stay a lane change.
+    ui.set_card_column(2);
+    ui.set_card_row(0);
+    advance(0);
+    assert!(ui.get_card_lane_change());
+    advance(140);
+    // Redirected mid-way to a row of its new column only: it is still drawn between
+    // the columns, so it keeps travelling sideways above the neighbours.
+    ui.set_card_row(2);
+    advance(0);
+    assert!(ui.get_card_lane_change());
+    assert_near(ui.get_card_offset_x(), -50., "still drawn half-way");
+    advance(280);
+    assert!(!ui.get_card_lane_change());
+    assert_eq!(ui.get_card_offset_x(), 0.);
+
+    // After it settles, a repeated vertical-only move is a slide again, not a lane change.
+    ui.set_card_row(1);
+    advance(0);
+    assert!(ui.get_card_crossing());
+    assert!(!ui.get_card_lane_change());
+    advance(280);
+
+    // Another card taking the element (a reset) lands at once: no lane change.
+    ui.set_card_key("card-9".into());
+    ui.set_card_column(0);
+    advance(0);
+    assert!(!ui.get_card_crossing());
+    assert!(!ui.get_card_lane_change());
+    assert_eq!(ui.get_card_offset_x(), 0.);
+    // The new card's own first column change is a lane change from its new slot.
+    ui.set_card_column(1);
+    advance(0);
+    assert!(ui.get_card_lane_change());
+    assert_eq!(ui.get_card_offset_x(), -100.);
+    advance(280);
+    assert!(!ui.get_card_lane_change());
+
+    // Reduced motion places it at once: never a lane change.
+    ui.global::<Theme>().set_reduced_motion(true);
+    advance(0);
+    ui.set_card_column(2);
+    advance(0);
+    assert!(!ui.get_card_crossing());
+    assert!(!ui.get_card_lane_change());
+    assert_eq!(ui.get_card_offset_x(), 0.);
+    ui.global::<Theme>().set_reduced_motion(false);
 }
 
 #[test]

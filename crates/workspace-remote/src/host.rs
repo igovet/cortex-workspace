@@ -1212,7 +1212,8 @@ async fn upstream(
         // Only the raw frame is needed for forwarding. Erase the decoded copy
         // synchronously, including a refused request.
         if matches!(method, "askpass.answer" | "askpass.remember") {
-            if let Some(Value::String(text)) = value.get_mut("params")
+            if let Some(Value::String(text)) = value
+                .get_mut("params")
                 .and_then(|params| params.get_mut("password"))
             {
                 frames::wipe(&mut std::mem::take(text).into_bytes());

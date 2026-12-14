@@ -3,16 +3,17 @@
 //! exclusive access fence; restore also excludes live reusable Rust connections.
 mod relocation;
 use super::{
+    ProjectKey,
     locks::{self, AccessLock},
-    schema, ProjectKey,
+    schema,
 };
-use crate::{error::refuse, CoreError, CoreResult};
+use crate::{CoreError, CoreResult, error::refuse};
 pub(crate) use relocation::{
-    relocate12, retained_identity, verify_retained_original, COMPLETE, INTENT,
+    COMPLETE, INTENT, relocate12, retained_identity, verify_retained_original,
 };
 /// Journal of an interrupted return of a store to its project by an earlier build.
 pub(crate) const RETURN_PENDING: &str = ".return-intent.json";
-use rusqlite::{backup::Backup, config::DbConfig, Connection, OpenFlags, TransactionBehavior};
+use rusqlite::{Connection, OpenFlags, TransactionBehavior, backup::Backup, config::DbConfig};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},

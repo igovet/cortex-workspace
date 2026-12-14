@@ -55,6 +55,9 @@ fn select_private_x11() {
 fn capture(case: Case, path: PathBuf) {
     select_private_x11();
     let shell = Rc::new(case.shell());
+    // Stills show settled states, not a random phase of a continuously pulsing
+    // indicator. Geometry checks and transition clips keep their normal motion.
+    workspace_slint_ui::set_reduced_motion(shell.window(), true);
     shell.window().show().unwrap();
     let seen = Rc::new(Cell::new(false));
     let finished = seen.clone();

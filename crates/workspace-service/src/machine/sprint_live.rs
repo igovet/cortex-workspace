@@ -546,6 +546,13 @@ fn release_parallel_writers(store: &Store, project: &str, snapshot: &Snapshot) -
     Ok(())
 }
 
+/// Called on a project's publication lane. Never wait here for another
+/// project to release the machine lock. The scheduler retains the wake.
+fn snapshot_lock(state: &Path) -> Result<settings::Lock> {
+    settings::Lock::try_new(state, "machine.lock")?
+        .ok_or_else(|| refuse("sprint_snapshot_busy", "Machine state is busy."))
+}
+
 /// A mode change or owner pause can stop queue passes while its admitted
 /// tasks are still running. Reconcile release records when that project wakes.
 pub(crate) fn release_paused_parallel_writers(
@@ -571,7 +578,7 @@ pub(crate) fn release_paused_parallel_writers(
     if ids.is_empty() {
         return Ok(());
     }
-    let _lock = settings::Lock::new(state, "machine.lock")?;
+    let _lock = snapshot_lock(state)?;
     let saved = product(state, project)?;
     for id in ids {
         let Ok(index) = sprint_index(&saved, project, &id) else {
@@ -592,17 +599,12 @@ pub(crate) fn read_snapshot(
     project: &str,
     sprint: &str,
 ) -> Result<Snapshot> {
-    let _lock = settings::Lock::new(state, "machine.lock")?;
+    let _lock = snapshot_lock(state)?;
     let mut product = product(state, project)?;
+    let index = sprint_index(&product, project, sprint)?;
     // Files given to the sprint reach members created without them; best effort.
     let _ = super::sprint_files::backfill(store, state, project, &mut product, sprint);
-    let snapshot = load(
-        store,
-        &product,
-        project,
-        sprint_index(&product, project, sprint)?,
-        false,
-    )?;
+    let snapshot = load(store, &product, project, index, false)?;
     release_parallel_writers(store, project, &snapshot)?;
     Ok(snapshot)
 }
@@ -803,6 +805,7 @@ pub(super) fn owner_action(
         drop(_lock);
         return Ok(describe(&snapshot, project));
     }
+    settings::idle(state, project, id, &_lock)?;
     if matches!(
         p["action"].as_str(),
         Some("apply_revision" | "reject_revision")

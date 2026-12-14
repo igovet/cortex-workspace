@@ -137,6 +137,15 @@ fn environmental_verifier_outcomes_are_classified_and_real_failures_stay_failure
     ] {
         assert_eq!(verifier_environment(&oom, false), Some("out_of_memory"));
     }
+    // A userspace memory-pressure kill (`systemd-oomd`) is not attributed: its decision
+    // names a cgroup, not the member that died, so a SIGKILL without the kernel's OOM
+    // counter stays an ordinary signal with no killer on the receipt. A deadline is a real
+    // outcome too.
+    let signalled =
+        json!({"complete":false,"exit_code":null,"failure":"command_signalled","signal":9});
+    assert_eq!(verifier_environment(&signalled, false), None);
+    let deadline = json!({"complete":false,"exit_code":null,"failure":"command_timeout"});
+    assert_eq!(verifier_environment(&deadline, false), None);
     let refused = json!({"complete":true,"exit_code":1,"output_truncated":false,"stderr":" Image bsd-test-db Built \n",
         "stdout":"not ok 1 - real Nest boundary\n  error: 'connect ECONNREFUSED 127.0.0.1:32770'\n  code: 'ECONNREFUSED'\n"});
     // Without a worker's identical pass on the same bytes this is a real failure.
@@ -285,7 +294,7 @@ fn an_interrupted_verification_is_settled_unknown_and_rerun_by_the_runtime() {
 /// runtime then pauses the task itself with a report naming the command and the reason
 /// in plain words (no owner question).
 #[test]
-fn repeated_identical_verifier_write_denial_pauses_without_a_third_run() {
+fn repeated_identical_verifier_write_denial_routes_input_without_a_third_run() {
     let (_p, store, _owner, _evidence) = setup();
     let argv = json!(["npm", "run", "build"]);
     let reason = "verification_output_write_denied";
@@ -325,10 +334,10 @@ fn repeated_identical_verifier_write_denial_pauses_without_a_third_run() {
             Ok(())
         })
         .unwrap();
-    // A process matter: the runtime pauses the task with its report, no question.
+    // The delivery request retains the failure without a generic retry question.
     assert!(events(&store, "USER_QUESTION_REQUESTED").is_empty());
-    assert_eq!(events(&store, "TASK_PAUSED_BY_RUNTIME").len(), 1);
-    assert_eq!(state(&store), "PAUSED");
+    assert_eq!(events(&store, "OWNER_ROUTING_QUESTION_REQUESTED").len(), 1);
+    assert_eq!(state(&store), "WAITING_USER");
 }
 
 #[test]
@@ -507,10 +516,10 @@ fn exhaust_environment_waits(s: &Store) -> Value {
         Ok(())
     })
     .unwrap();
-    assert_eq!(state(s), "PAUSED");
+    assert_eq!(state(s), "WAITING_USER");
     assert!(events(s, "USER_QUESTION_REQUESTED").is_empty());
-    let report = events(s, "TASK_PAUSED_BY_RUNTIME").pop().unwrap();
-    let text = report["evidence"]["stop_text"].as_str().unwrap();
+    let report = events(s, "OWNER_ROUTING_QUESTION_REQUESTED").pop().unwrap()["facts"].clone();
+    let text = report["stop_text"].as_str().unwrap();
     assert!(
         text.contains("`scripts/cortex-xtask.sh test-fast --only cargo`"),
         "{text}"
@@ -523,7 +532,7 @@ fn exhaust_environment_waits(s: &Store) -> Value {
             ),
             "{text}"
         );
-        assert!(report["message"].as_str().unwrap().contains("приостановил"));
+        assert_eq!(report["language"], "ru");
     } else {
         assert!(text.contains("its output never reached its end"), "{text}");
         assert!(
@@ -563,18 +572,16 @@ fn russian_verification_environment_report_uses_effective_language() {
     assert!(events(&s, "VERIFICATION_PASSED").is_empty());
 }
 
-/// Resume after the environment pause: a fresh repair continuation returns the task to
-/// planning, where the coordinator may change the verification procedure.
+/// The answer to the delivery request returns directly to a fresh coordinator planning
+/// turn; no stale consultation or fabricated repair continuation is dispatched.
 #[test]
-fn after_the_ten_minute_recheck_the_runtime_pauses_and_resume_replans() {
-    let (_p, s, o, _e) = setup();
+fn after_the_ten_minute_recheck_owner_input_restarts_planning() {
+    let (_p, s, _o, _e) = setup();
     exhaust_environment_waits(&s);
     s.write(|db| {
-        let version = lifecycle::domain::pause_version_tx(db, "t")?;
-        lifecycle::domain::owner_pause_tx(db, "t", &o, "resume", true, version)?;
-        let owed = lifecycle::automatic::owed(db, "t")?.unwrap();
-        assert_eq!(owed.evidence["strategy"], "repair");
-        lifecycle::automatic::resume_tx(db, "t", owed.event)?.unwrap();
+        support::answer_delivery_input(db, "t")?;
+        assert_eq!(lifecycle::domain::task_tx(db, "t")?.0.as_str(), "PLANNING");
+        assert!(lifecycle::automatic::owed(db, "t")?.is_none());
         Ok(())
     })
     .unwrap();
@@ -770,9 +777,9 @@ fn the_same_failure_on_an_unchanged_project_stops_replanning_at_the_second_failu
     assert_eq!(stopped[0]["rule"], "same_state");
     assert_eq!(stopped[0]["commands"], json!(["cargo test"]));
     assert_eq!(stopped[0]["digest"], "a".repeat(64));
-    // The guard ends in the runtime's own pause with its report, never a question.
-    assert_eq!(state(&s), "PAUSED");
-    assert_eq!(events(&s, "TASK_PAUSED_BY_RUNTIME").len(), 1);
+    // The guard stages an authored delivery decision without another repair.
+    assert_eq!(state(&s), "WAITING_USER");
+    assert_eq!(events(&s, "OWNER_ROUTING_QUESTION_REQUESTED").len(), 1);
     assert!(events(&s, "USER_QUESTION_REQUESTED").is_empty());
 }
 
@@ -822,6 +829,52 @@ fn missing(s: &Store, assignment: &str) -> Vec<String> {
         .iter()
         .map(|m| m["path"].as_str().unwrap().to_owned())
         .collect()
+}
+
+#[test]
+fn coverage_refusals_follow_the_bytes_in_force_when_refused() {
+    let (_p, s, _o, _e) = setup();
+    let fixed = "1".repeat(64);
+    let bind = |version: &str| {
+        review(
+            &s,
+            "ar",
+            packet(&[("fixed.rs", &fixed), ("schema.rs", version)], None),
+        );
+    };
+    let outstanding = || {
+        s.read(|db| outstanding_tx(db, "t", "ar", "review", &json!({"verdict":"APPROVE"})))
+            .unwrap()
+    };
+    let old = "2".repeat(64);
+    bind(&old);
+    for _ in 0..2 {
+        refuse_coverage(&s, "ar", &["fixed.rs", "schema.rs"]);
+    }
+    bind(&old);
+    assert!(outstanding().is_none(), "same bytes retain both refusals");
+    bind(&"3".repeat(64));
+    assert_eq!(missing(&s, "ar"), ["schema.rs"]);
+    let (code, items) = outstanding().expect("finish the new bytes in this review");
+    assert_eq!(code, "review_file_coverage_required");
+    assert_eq!(items.len(), 1);
+    assert!(items[0].starts_with("schema.rs ("));
+    let limits = s
+        .read(|db| review_change_set_limits_tx(db, "t", "ar"))
+        .unwrap();
+    assert_eq!(limits[0]["paths"], json!(["fixed.rs"]));
+    // Churn cannot keep the assignment alive indefinitely. Exhaustion discloses
+    // every remaining gap, which makes the verdict INCOMPLETE.
+    refuse_coverage(&s, "ar", &["schema.rs"]);
+    bind(&"4".repeat(64));
+    assert!(outstanding().is_some());
+    refuse_coverage(&s, "ar", &["schema.rs"]);
+    bind(&"5".repeat(64));
+    assert!(outstanding().is_none());
+    let limits = s
+        .read(|db| review_change_set_limits_tx(db, "t", "ar"))
+        .unwrap();
+    assert_eq!(limits[0]["required_files"], 2);
 }
 
 /// AI-Frontier t_5f6443 327676-328670: three review assignments across revisions
@@ -1206,7 +1259,10 @@ fn a_verifier_that_fails_identically_on_the_base_goes_to_the_coordinator() {
         Ok(())
     })
     .unwrap();
-    assert_eq!(events(&s, "VERIFIER_BASE_CHECKED")[0]["verdict"], "identical");
+    assert_eq!(
+        events(&s, "VERIFIER_BASE_CHECKED")[0]["verdict"],
+        "identical"
+    );
     let broken = events(&s, "VERIFIER_BROKEN");
     assert_eq!(broken.len(), 1);
     assert_eq!(broken[0]["argv"], argv);
@@ -1268,6 +1324,117 @@ fn a_changed_failure_of_a_broken_verifier_is_not_the_recorded_breakage() {
     assert!(events(&s, "VERIFICATION_REPAIR_UNROUTED")
         .iter()
         .all(|e| e["reason"] != "verifier_broken"));
+}
+
+/// Three independently reviewed snapshots, eleven passes and the same failing
+/// exclusive rerun each time. No named test supplies a diagnosis of the cause.
+#[test]
+fn repeated_exclusive_memory_pressure_preserves_the_suite_and_requests_diagnosis() {
+    use lifecycle::{diagnosis, verification_repair as repair};
+    let (_p, s, o, mut e) = setup();
+    let mut commands: Vec<Value> = (0..11)
+        .map(|i| json!(["cargo", "test", "--test", format!("suite{i}")]))
+        .collect();
+    let argv = json!(["scripts/cortex-xtask.sh", "test-fast", "--only", "cargo"]);
+    commands.push(argv.clone());
+    for revision in 22..=24 {
+        let run = format!("run-{revision}");
+        let digest = format!("{revision:064x}");
+        e.project_digest = Some(digest.clone());
+        s.write(|db| {
+            let plan = json!({"tasks":[{"id":"work","scope":["src"]}],"verification":commands});
+            db.execute("UPDATE runtime_tasks SET state='VERIFYING',revision=?,plan_json=? WHERE task_id='t'",
+                (revision,plan.to_string()))?;
+            lifecycle::event_tx(db, "t", "PLAN_ACCEPTED", json!({"revision":revision,"plan":plan}))?;
+            let review = format!("review-{revision}");
+            let approval = json!({"report_ref":review,"verdict":"APPROVE","review_digest":digest});
+            db.execute("INSERT INTO runtime_nodes VALUES ('t',?,'review','worker-code-reviewer','Review','[]','[]','review','completed',?,?)",
+                (revision, &review, approval.to_string()))?;
+            lifecycle::event_tx(db, "t", "WORKER_COMPLETED",
+                json!({"revision":revision,"assignment_ref":review,"node":"review","result":approval}))?;
+            let mut keys = Vec::new();
+            for (slot, command) in commands.iter().enumerate() {
+                let mut key = format!("{run}:{slot}");
+                let mut code = 0;
+                if command == &argv {
+                    code = 1;
+                    let first = key.clone();
+                    key.push_str(":rerun");
+                    for reference in [&first, &key] {
+                        let output = json!({"tool_call_ref":reference,"argv":argv,"run":run,
+                            "revision":revision,"revision_digest":digest,"owner_epoch":o.epoch,
+                            "observed_checkout_digest":digest,"observation":{"complete":true,
+                            "exit_code":1,"output_truncated":false,
+                            "stderr":"error: src/lib.rs: cannot allocate memory"}});
+                        db.execute("INSERT INTO runtime_requests VALUES ('t',?,'native-verifier-output','native_command_output','d',?)",
+                            (reference,output.to_string()))?;
+                        if reference == &first {
+                            repair::record_rerun_tx(db,"t",&argv,"memory_pressure","memory_pressure",&json!(first))?;
+                        }
+                    }
+                }
+                retain_check_tx(db, "t", &o, &key, &serde_json::from_value::<Vec<String>>(command.clone())?,
+                    &CommandObservation { complete:true, exit_code:Some(code),receipt_ref:key.clone() }, &e)?;
+                keys.push(key);
+            }
+            assert!(!record_verification_tx(db, "t", &keys, &e)?);
+            if revision > 22 {
+                use lifecycle::automatic;
+                let decision = automatic::owed(db, "t")?.expect("coordinator diagnosis");
+                assert_eq!(decision.evidence["strategy_owner"],"coordinator");
+                assert_eq!(decision.evidence["verification_recovery"]["evidence"][0]["revision_digest"],digest);
+                assert!(!decision.evidence["available_recovery_strategies"].as_array().unwrap().contains(&json!("targeted_repair")));
+                let approach = if revision == 23 {
+                    "Compare peak memory in the exclusive build with the available memory before editing."
+                } else {
+                    "Inspect the compiler process limits and compare with the baseline on the same host."
+                };
+                coordinator_selects_strategy(db,"t","repair",approach)?;
+                let chosen = automatic::owed(db,"t")?.unwrap();
+                let result = automatic::resume_tx(db,"t",chosen.event)?.unwrap();
+                assert_eq!(result["consultation_guidance"],approach);
+            }
+            Ok(())
+        }).unwrap();
+        assert_eq!(state(&s), "PLANNING");
+        let failures = events(&s, "VERIFICATION_FAILED");
+        let failed = failures.last().unwrap();
+        assert_eq!(failed["checks"].as_array().unwrap().len(), 12);
+        assert_eq!(failed["unresolved_commands"], json!([argv]));
+        assert_eq!(failed["revision_digest"], digest);
+        assert!(events(&s, "VERIFICATION_PASSED").is_empty());
+        assert!(events(&s, repair::ASSIGNED).is_empty());
+        s.read(|db| {
+            let context = cortex_core::recovery_context::snapshot(db, "t")?;
+            let entry = context["verification_failure"]["targeted_repairs"]
+                .as_array()
+                .unwrap()
+                .last()
+                .unwrap();
+            assert_eq!(entry["reason"], "memory_pressure_after_exclusive_rerun");
+            let pair = &entry["evidence"][0];
+            assert_eq!(pair["first_receipt"], format!("{run}:11"));
+            assert_eq!(pair["rerun_receipt"], format!("{run}:11:rerun"));
+            assert_eq!(pair["observed_checkout_digest"], digest);
+            assert_eq!(pair["memory_at_failure"], "unobserved");
+            assert_eq!(pair["previous_failure_event"].is_i64(), revision > 22);
+            assert_eq!(lifecycle::plan::required_verification(db, "t")?.len(), 12);
+            if revision == 23 {
+                let open = diagnosis::open(db, "t")?.unwrap();
+                let node = diagnosis::node(&open);
+                assert_eq!(node["read_only"], true);
+                assert!(node["objective"]
+                    .as_str()
+                    .unwrap()
+                    .contains("available memory"));
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+    let required = events(&s, diagnosis::REQUIRED);
+    assert_eq!(required.len(), 1);
+    assert_eq!(required[0]["revision"], 23);
 }
 
 /// A failing test that passed on the rerun is kept as evidence and opens no repair.

@@ -1,8 +1,9 @@
 import { createRoot } from "solid-js";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { emptySession, emptyWorkspace, type ConversationUpdate, type WorkspaceState } from "@cortex/workspace-domain";
+import { emptySession, emptyWorkspace, mapDecision, type ConversationUpdate, type WorkspaceState } from "@cortex/workspace-domain";
 import { createWorkspaceStore } from "../src/store";
-import { flush, projection, scriptedPort, withTask } from "./support";
+import { flush, projection, scriptedPort, wireDecision, withTask } from "./support";
+import { sessionModel } from "../src/session-model";
 
 let dispose: (() => void) | undefined;
 afterEach(() => { dispose?.(); dispose = undefined; vi.useRealTimers(); });
@@ -10,6 +11,53 @@ const storeOn = (port: Parameters<typeof createWorkspaceStore>[0], options: Para
 const titles = (state: WorkspaceState) => state.tasks.map(t => t.title);
 
 describe("workspace store", () => {
+  it("removes an acknowledged question from the sidebar and session until a new revision arrives", async () => {
+    const s = scriptedPort(), store = storeOn(s.port);
+    await flush();
+    const state = withTask(emptyWorkspace(), "Concurrent reads"), task = state.tasks[0];
+    task.executionId = "e";
+    task.status = "working";
+    const show = (revision: string) => s.emit(projection(revision, { ...state, sessions: [
+      { ...emptySession(task.id), decisions: [mapDecision(wireDecision({ requirementRevision: revision }))] },
+    ] }));
+    show("1");
+    const reply = store.dispatch({ type: "answer_decision", taskId: task.id, decisionId: "d", answer: "Keep main" });
+    s.receipt();
+    await reply;
+    await flush();
+    expect(store.index().views[0].liveDecision).toBeUndefined();
+    expect(sessionModel(store.index(), task.id)?.open).toEqual([]);
+    show("2");
+    expect(store.index().views[0].liveDecision?.id).toBe("d");
+    expect(sessionModel(store.index(), task.id)?.open).toHaveLength(1);
+  });
+
+  it.each(["answered", "superseded"])("keeps the %s question closed across late conversation and board updates", async status => {
+    const s = scriptedPort(), store = storeOn(s.port);
+    await flush();
+    const state = withTask(emptyWorkspace(), "Concurrent reads"), task = state.tasks[0];
+    task.executionId = "e";
+    task.status = "working";
+    const pending = mapDecision(wireDecision());
+    const closed = mapDecision(wireDecision({ status, answerText: "Keep main", allowedOperations: [] }));
+    const session = { ...emptySession(task.id), decisions: [closed] };
+    const board = { kind: "projection" as const, scope: "project" as const, version: "7", generation: "g",
+      slice: { project: state.projects[0], tasks: [task], sessions: [session] } };
+    s.emit(board);
+    const late = { ...session, decisions: [pending] };
+    s.emit({ kind: "conversation", projectId: task.projectId, version: "7", executionId: "e", conversation: late });
+    expect(store.state().sessions[0].decisions).toEqual([closed]);
+    s.emit({ kind: "enrichment", update: { ...board, patchedTaskIds: [task.id], slice: { ...board.slice, sessions: [late] } } });
+    expect(store.state().sessions[0].decisions).toEqual([closed]);
+    expect(store.index().views[0].liveDecision).toBeUndefined();
+    expect(sessionModel(store.index(), task.id)?.open).toEqual([]);
+    const revised = mapDecision(wireDecision({ requirementRevision: "3" }));
+    s.emit({ kind: "conversation", projectId: task.projectId, version: "7", executionId: "e",
+      conversation: { ...late, decisions: [revised] } });
+    expect(sessionModel(store.index(), task.id)?.open).toEqual([revised]);
+    expect(store.index().views[0].liveDecision).toEqual(revised);
+  });
+
   it("reuses only the initial attachment references of the same started task and execution", async () => {
     const s = scriptedPort(), file = { name: "note.txt", mimeType: "text/plain", size: 2, sha256: "a".repeat(64) };
     const read = vi.fn(async () => [file]);

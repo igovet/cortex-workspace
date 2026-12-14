@@ -373,6 +373,105 @@ fn android_checkout_recovery(owner_edit: bool) {
     assert!(emulator.path().is_dir());
 }
 #[test]
+fn same_revision_handoff_reuses_the_bound_copy_during_checkout_review() {
+    same_revision_handoff(&["alpha.txt"], true);
+}
+
+#[test]
+fn same_revision_handoff_rejects_scope_drift() {
+    same_revision_handoff(&["beta.txt"], false);
+}
+
+fn same_revision_handoff(scope: &[&str], compatible: bool) {
+    struct Host;
+    impl crate::scheduler::SchedulingPolicy for Host {
+        fn may_claim(&self, _: &Transaction<'_>, _: &str, _: &str) -> CoreResult<bool> {
+            Ok(true)
+        }
+
+        fn supports_assignment_worktrees(&self) -> bool {
+            true
+        }
+    }
+
+    let fixture = Fixture::new();
+    let (store, trees, owner) = setup(&fixture);
+    store
+        .write(|db| {
+            event_tx(
+                db,
+                "fixture",
+                "ASSIGNMENT_CREATED",
+                json!({
+                    "revision":1,"node":"first","assignment_ref":"a1"
+                }),
+            )?;
+            event_tx(
+                db,
+                "fixture",
+                "ASSIGNMENT_WORKTREE_SELECTED",
+                json!({
+                    "revision":1,"node":"first","assignment_ref":"a1","ordinary_isolation":true
+                }),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let checkout = provision(&store, "fixture", &owner, "a1", &trees).unwrap();
+    fs::write(checkout.path().join("alpha.txt"), "interrupted work\n").unwrap();
+    settle(&store, "a1");
+    TaskMachine::new(&store)
+        .create("holder", "Independent checkout review", "owner")
+        .unwrap();
+    store.write(|db| {
+        db.execute("UPDATE runtime_tasks SET state='REVIEWING',revision=1 WHERE task_id='holder'", [])?;
+        db.execute("INSERT INTO runtime_nodes VALUES
+            ('holder',1,'review','worker-code-reviewer','Review','[]','[]','review','running','review-live',NULL)", [])?;
+        event_tx(db, "holder", "REVIEW_STARTED",
+            json!({"assignment_ref":"review-live","binding":"checkout"}))?;
+        db.execute("UPDATE delegation_provisioning SET channel_id='old-channel' WHERE idempotency_key='a1'", [])?;
+        db.execute("INSERT INTO trusted_channels VALUES
+            ('old-channel','hash','fixture','old-thread',NULL,'worker','a1','attempt-a1',NULL,NULL,1,'now',NULL,NULL)", [])?;
+        db.execute("UPDATE runtime_nodes SET status='pending',assignment_ref=NULL,result_json=NULL,
+            role='worker-general',scope_json=? WHERE task_id='fixture' AND node_id='first'",
+            [json!(scope).to_string()])?;
+        event_tx(db, "fixture", "ASSIGNMENT_RETRIED", json!({
+            "revision":1,"node":"first","previous_assignment":"a1","handoff":true,
+            "failure_class":"other_role_work","obstacle_retry":false,"scope":scope
+        }))?;
+        assert!(pending_dependencies(db, "fixture", 1, "first")?);
+        db.execute("UPDATE trusted_channels SET revoked_at='now' WHERE channel_id='old-channel'", [])?;
+        assert_eq!(pending_dependencies(db, "fixture", 1, "first")?, !compatible);
+        assert!(pending_dependencies(db, "fixture", 1, "dependent")?);
+        Ok(())
+    }).unwrap();
+    let claims = crate::scheduler::claim_ready(&store, "fixture", &owner, "host", &Host).unwrap();
+    if compatible {
+        assert_eq!(claims.len(), 1);
+        assert_ne!(claims[0], "a1");
+        store
+            .read(|db| {
+                assert_eq!(
+                    root_on(db, "fixture", &claims[0])?.as_deref(),
+                    Some(checkout.path())
+                );
+                Ok(())
+            })
+            .unwrap();
+    } else {
+        assert!(claims.is_empty());
+    }
+    assert_eq!(
+        fs::read_to_string(checkout.path().join("alpha.txt")).unwrap(),
+        "interrupted work\n"
+    );
+    assert_eq!(
+        fs::read_to_string(store.key().checkout_root().join("alpha.txt")).unwrap(),
+        "base alpha\n"
+    );
+}
+
+#[test]
 fn same_revision_retry_rebinds_only_a_confirmed_predecessor_checkout() {
     let fixture = Fixture::new();
     let (store, trees, owner) = setup(&fixture);

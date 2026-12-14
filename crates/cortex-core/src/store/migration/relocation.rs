@@ -1,11 +1,11 @@
 //! Fenced, restartable relocation of a project-local store to per-user storage.
 use super::{checkpoint, create, digest, upgrade11, verify};
 use crate::{
-    error::refuse,
-    store::{location, locks, schema, ProjectKey},
     CoreError, CoreResult,
+    error::refuse,
+    store::{ProjectKey, location, locks, schema},
 };
-use rusqlite::{backup::Backup, types::ValueRef, Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, backup::Backup, types::ValueRef};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -493,7 +493,9 @@ pub(super) fn verify_files(db: &Connection, source: &Path, stage: &Path) -> Core
         // A report the source itself no longer has (its task folder was removed by hand or by an older
         // build) cannot be copied; the move carries the store as it is instead of failing on it forever.
         if !present(&copied)? && !present(&source.join(leaf(&task)?).join(leaf(&report)?))? {
-            eprintln!("cortex: report {task}/{report} is missing in the project history; moved without it");
+            eprintln!(
+                "cortex: report {task}/{report} is missing in the project history; moved without it"
+            );
             continue;
         }
         if digest(&copied)? != expected {
@@ -1035,15 +1037,18 @@ mod tests {
     fn one_thread_relocates_a_store_at_a_time() {
         let source = std::path::Path::new("/nonexistent/relocation-claim-test");
         let first = super::claim_relocation(source).unwrap();
-        assert_eq!(super::claim_relocation(source).err().map(|e| e.code()), Some("busy"));
+        assert_eq!(
+            super::claim_relocation(source).err().map(|e| e.code()),
+            Some("busy")
+        );
         drop(first);
         drop(super::claim_relocation(source).unwrap());
     }
 
     use super::*;
     use crate::store::{
-        administration::{self, Removal, RootStatus},
         OpenMode, Store, StoreChannel, StoreRoot,
+        administration::{self, Removal, RootStatus},
     };
     use std::process::Command;
 
@@ -1189,9 +1194,11 @@ mod tests {
                 assert!(old.join("cortex.sqlite3-wal").metadata().unwrap().len() > 0);
             }
             assert_eq!(fixture.open().unwrap().key().directory(), old);
-            assert!(location::read_anchor(&old.join(DATABASE))
-                .unwrap()
-                .is_none());
+            assert!(
+                location::read_anchor(&old.join(DATABASE))
+                    .unwrap()
+                    .is_none()
+            );
             assert!(!home.exists());
             let quarantined = home.parent().unwrap().join(BACKUPS);
             assert_eq!(fs::read_dir(&quarantined).unwrap().count(), 1);
@@ -1262,9 +1269,11 @@ mod tests {
         let git = checkout.join(".git");
         fs::write(&git, format!("gitdir: {}\n", external.display())).unwrap();
         assert_eq!(fixture.open().unwrap().key().directory(), old);
-        assert!(location::read_anchor(&old.join(DATABASE))
-            .unwrap()
-            .is_none());
+        assert!(
+            location::read_anchor(&old.join(DATABASE))
+                .unwrap()
+                .is_none()
+        );
         let admin = checkout.join(".git-meta");
         fs::create_dir(&admin).unwrap();
         fs::create_dir(admin.join("objects")).unwrap();
@@ -1621,9 +1630,11 @@ mod tests {
 
     fn assert_marker_only(fixture: &Fixture) {
         let anchor = fixture.key().anchor_directory();
-        assert!(location::read_anchor(&anchor.join(DATABASE))
-            .unwrap()
-            .is_some());
+        assert!(
+            location::read_anchor(&anchor.join(DATABASE))
+                .unwrap()
+                .is_some()
+        );
         for name in [
             ".source_blocks_staging",
             "cortex.sqlite3-wal",
@@ -1721,17 +1732,21 @@ mod tests {
         assert_eq!(store.key().directory(), anchor);
         assert_eq!(witness(&store), ("alpha".to_owned(), 1));
         assert!(!fixture.key().home_directory().unwrap().exists());
-        assert!(location::read_anchor(&anchor.join(DATABASE))
-            .unwrap()
-            .is_none());
-        assert!(!fixture
-            .key()
-            .home_directory()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .join(".staging-project-dev")
-            .exists());
+        assert!(
+            location::read_anchor(&anchor.join(DATABASE))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            !fixture
+                .key()
+                .home_directory()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .join(".staging-project-dev")
+                .exists()
+        );
         drop(store);
         let store = fixture.open().unwrap();
         assert_eq!(

@@ -42,12 +42,17 @@ use std::{
     },
     time::Duration,
 };
+use tokio::{sync::Semaphore, time::Instant};
 
 /// The machine-level settings assistant's engine run (its own MCP tool channel).
 pub mod assistant;
 
 /// The longest answer kept.
 const MAX_ANSWER: usize = 64 * 1024;
+/// The run budget starts only after all admission gates clear.
+const ADMISSION_WAIT: Duration = Duration::from_secs(120);
+pub(crate) const MAX_TEXT_RUNS: usize = 2;
+static TEXT_RUNS: Semaphore = Semaphore::const_new(MAX_TEXT_RUNS);
 /// One ACP request inside the run (initialize, session/new, configure).
 const STEP: Duration = Duration::from_secs(15);
 
@@ -128,10 +133,9 @@ const START_RETRY: Duration = Duration::from_millis(100);
 /// draft, the task's own start) normally holds it for a few seconds.
 const START_WAIT: Duration = Duration::from_secs(10);
 
-/// The permit to start one auxiliary engine. A taken engine-start slot is waited
-/// for, bounded by half the run's budget and [`START_WAIT`], because two short
-/// texts of one task (its title and its classification) start together and must
-/// not fail each other; a memory refusal stays an immediate refusal.
+/// The permit to start one interactive side-answer engine. A taken engine-start slot is waited
+/// for, bounded by half the run's budget and [`START_WAIT`]. A memory refusal
+/// stays immediate here so a side chat keeps its interactive bound.
 async fn engine_start_slot(
     budget: Duration,
 ) -> Result<crate::native_resources::Permit, &'static str> {
@@ -153,9 +157,29 @@ async fn wait_for_start_slot<T>(
     }
 }
 
+/// Wait for a local title/draft permit before acquiring any provider or host
+/// lease. Use the same deadline for the remaining admission gates and keep the
+/// permit through the run and its teardown.
+pub(crate) async fn with_text_capacity<T>(
+    capacity: &Semaphore,
+    run: impl AsyncFnOnce(Instant) -> Result<T, &'static str>,
+) -> Result<T, &'static str> {
+    let deadline = Instant::now() + ADMISSION_WAIT;
+    let _permit = tokio::time::timeout_at(deadline, capacity.acquire())
+        .await
+        .map_err(|_| "short_text_capacity_timeout")?
+        .map_err(|_| "resource_admission_unavailable")?;
+    // A permit and the timer can become ready on the same poll.
+    if Instant::now() >= deadline {
+        return Err("short_text_capacity_timeout");
+    }
+    run(deadline).await
+}
+
 /// One prompt on `launch` with `model` and `parameters`. The answer text, or the
 /// reason there is none: `codex_hardening_unavailable`, `no_private_directory`,
-/// `engine_start_busy`, `waiting_for_memory`, `resource_admission_unavailable`,
+/// `short_text_capacity_timeout`, `engine_start_busy`, `waiting_for_memory`,
+/// `resource_admission_unavailable`,
 /// `engine_unavailable`, `engine_initialize_failed`, `engine_session_failed`,
 /// `engine_configuration_failed`, `engine_failed`, `no_read_only_mode`, `timeout`,
 /// `permission_requested`, `tool_call`, `model_refused`, `no_answer`.
@@ -167,14 +191,28 @@ pub async fn complete(
     budget: Duration,
 ) -> Result<String, &'static str> {
     let system = editorial_system("Generate the requested short editable text. Use the supplied context. Respond with text only.");
-    turn(launch, model, parameters, &system, prompt, budget, Run::Text).await
+    with_text_capacity(&TEXT_RUNS, async |deadline| {
+        turn(
+            launch,
+            model,
+            parameters,
+            &system,
+            prompt,
+            budget,
+            Run::Text(deadline),
+        )
+        .await
+    })
+    .await
 }
 
 /// What a run answers, and so which tool calls it tolerates.
 #[derive(Clone, Copy)]
 enum Run<'a> {
     /// A short machine text: any tool call or permission request makes it unusable.
-    Text,
+    Text(Instant),
+    /// Strict like a machine text, but with interactive admission bounds.
+    InteractiveText,
     /// An owner's side question, reading the given checkout or (`None`) only its
     /// prompt. A refused tool call or permission request is told no and the
     /// model answers without it; only a tool call that is not read-only and was
@@ -205,10 +243,19 @@ pub async fn side_result_answer(
     budget: Duration,
 ) -> Result<String, &'static str> {
     let system = editorial_system(system);
-    turn(launch, model, parameters, &system, prompt, budget, Run::Owner(None)).await
+    turn(
+        launch,
+        model,
+        parameters,
+        &system,
+        prompt,
+        budget,
+        Run::Owner(None),
+    )
+    .await
 }
 
-/// A result answer uses the hardened, tool-free short-text session.
+/// An interactive worker-question translation keeps its separate caller deadline.
 pub async fn result_answer(
     launch: LaunchSpec,
     model: &str,
@@ -217,7 +264,37 @@ pub async fn result_answer(
     prompt: &str,
     budget: Duration,
 ) -> Result<String, &'static str> {
-    turn(launch, model, parameters, system, prompt, budget, Run::Text).await
+    turn(
+        launch,
+        model,
+        parameters,
+        system,
+        prompt,
+        budget,
+        Run::InteractiveText,
+    )
+    .await
+}
+
+/// One tool-free classifier prompt, with the same admission as a title draft.
+pub async fn classify(
+    launch: LaunchSpec,
+    model: &str,
+    parameters: &BTreeMap<String, String>,
+    system: &str,
+    prompt: &str,
+    budget: Duration,
+) -> Result<String, &'static str> {
+    turn(
+        launch,
+        model,
+        parameters,
+        system,
+        prompt,
+        budget,
+        Run::Text(Instant::now() + ADMISSION_WAIT),
+    )
+    .await
 }
 
 /// Native Claude Code tools a side-chat session also goes without: it reads
@@ -317,9 +394,10 @@ async fn turn(
     budget: Duration,
     run: Run<'_>,
 ) -> Result<String, &'static str> {
-    let (owner, checkout) = match run {
-        Run::Text => (false, None),
-        Run::Owner(checkout) => (true, checkout),
+    let (admission_deadline, owner, checkout) = match run {
+        Run::Text(deadline) => (Some(deadline), false, None),
+        Run::InteractiveText => (None, false, None),
+        Run::Owner(checkout) => (None, true, checkout),
     };
     if launch.engine == EngineKind::Codex && launch.codex_launcher.is_none() {
         return Err("codex_hardening_unavailable");
@@ -376,31 +454,56 @@ async fn turn(
             .and_then(|mut f| f.write_all(if opencode { system.trim() } else { system }.as_bytes()))
             .map_err(|_| "no_private_directory")?;
     }
-    // Owner-set provider/model slots and request rate: a short text is a session too.
-    // It waits inside its own budget, then reports the busy reason like a start slot.
+    // Owner-set provider/model slots and request rate still apply. Machine text
+    // uses the remaining admission time and does not claim host priority
+    // while it is blocked by provider policy.
+    let provider_deadline = || match admission_deadline {
+        Some(deadline) if Instant::now() >= deadline => Err("engine_start_busy"),
+        Some(deadline) => Ok(deadline),
+        None => Ok(Instant::now() + budget / 2),
+    };
     let slot_identity = (launch.engine.name(), model);
     let slot_home = launch.native_home.clone();
-    let _session_slot = tokio::time::timeout(
-        budget / 2,
-        crate::native_slots::admit_session(&slot_home, slot_identity.0, slot_identity.1, || None, |_| {}),
+    let _session_slot = tokio::time::timeout_at(
+        provider_deadline()?,
+        crate::native_slots::admit_session(
+            &slot_home,
+            slot_identity.0,
+            slot_identity.1,
+            || None,
+            |_| {},
+        ),
     )
     .await
     .map_err(|_| "engine_start_busy")?
     .map_err(|_| "resource_admission_unavailable")?;
-    tokio::time::timeout(
-        budget / 2,
+    tokio::time::timeout_at(
+        provider_deadline()?,
         crate::native_slots::admit_request(&slot_home, slot_identity.0, slot_identity.1),
     )
     .await
     .map_err(|_| "engine_start_busy")?
     .map_err(|_| "resource_admission_unavailable")?;
-    let startup = engine_start_slot(budget).await?;
-    let engine = Engine::launch_with_model_instructions(
+    let startup = match admission_deadline {
+        Some(deadline) => crate::native_resources::short_text_engine_until(deadline).await?,
+        None => engine_start_slot(budget).await?,
+    };
+    // A synchronous host sample may have crossed the admission deadline.
+    if admission_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+        return Err("engine_start_busy");
+    }
+    let run_deadline = admission_deadline.map(|_| Instant::now() + budget);
+    let connect = Engine::launch_with_model_instructions(
         launch,
         Arc::new(DenyAll(asked.clone(), side)),
         (codex || opencode).then_some(path.as_path()),
-    )
-    .await
+    );
+    let engine = match run_deadline {
+        Some(deadline) => tokio::time::timeout_at(deadline, connect)
+            .await
+            .map_err(|_| "timeout")?,
+        None => connect.await,
+    }
     .map_err(|_| "engine_unavailable")?;
     let step = STEP.min(budget);
     let mut timeout_code = "engine_initialize_failed";
@@ -522,7 +625,11 @@ async fn turn(
         }
         Ok(text)
     };
-    let outcome = tokio::time::timeout(budget, turn).await;
+    let outcome = tokio::time::timeout_at(
+        run_deadline.unwrap_or_else(|| Instant::now() + budget),
+        turn,
+    )
+    .await;
     let _ = engine.shutdown().await;
     drop(scratch);
     outcome.unwrap_or(Err(timeout_code))
@@ -530,7 +637,10 @@ async fn turn(
 
 #[cfg(test)]
 mod tests {
-    use super::{read_only_mode, wait_for_start_slot, START_RETRY};
+    use super::{
+        read_only_mode, wait_for_start_slot, with_text_capacity, ADMISSION_WAIT, MAX_TEXT_RUNS,
+        START_RETRY,
+    };
     use serde_json::json;
     use std::{
         cell::Cell,
@@ -538,7 +648,82 @@ mod tests {
         task::{Context, Poll, Waker},
         time::Duration,
     };
-    use tokio::time::Instant;
+    use tokio::{sync::Semaphore, time::Instant};
+
+    #[tokio::test(start_paused = true)]
+    async fn title_and_draft_capacity_queues_two_active_runs_and_returns_permits() {
+        let capacity = Semaphore::new(MAX_TEXT_RUNS);
+        let active = Cell::new(0);
+        let hold = async |_| {
+            active.set(active.get() + 1);
+            std::future::pending::<Result<(), &'static str>>().await
+        };
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut first = Box::pin(with_text_capacity(&capacity, hold));
+        let mut second = Box::pin(with_text_capacity(&capacity, hold));
+        assert!(first.as_mut().poll(&mut cx).is_pending());
+        assert!(second.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(active.get(), 2);
+
+        let started = Instant::now();
+        let never_run = async |_| -> Result<(), &'static str> { panic!("expired attempt ran") };
+        assert_eq!(
+            with_text_capacity(&capacity, never_run).await,
+            Err("short_text_capacity_timeout")
+        );
+        assert!(started.elapsed() >= ADMISSION_WAIT);
+        assert!(started.elapsed() < ADMISSION_WAIT + Duration::from_secs(1));
+
+        let mut at_deadline = Box::pin(with_text_capacity(&capacity, never_run));
+        assert!(at_deadline.as_mut().poll(&mut cx).is_pending());
+        tokio::time::advance(ADMISSION_WAIT).await;
+        drop(first);
+        assert_eq!(at_deadline.await, Err("short_text_capacity_timeout"));
+
+        assert_eq!(
+            with_text_capacity(&capacity, async |_| Ok(())).await,
+            Ok(())
+        );
+        assert_eq!(capacity.available_permits(), 1);
+        drop(second);
+        assert_eq!(capacity.available_permits(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn title_and_draft_host_wait_uses_the_time_left_after_capacity() {
+        use std::os::{
+            linux::net::SocketAddrExt,
+            unix::net::{SocketAddr, UnixDatagram},
+        };
+
+        let namespace = format!("capacity-budget-{}", std::process::id());
+        let address = SocketAddr::from_abstract_name(format!("{namespace}.engine.0")).unwrap();
+        let _host_slot = UnixDatagram::bind_addr(&address).unwrap();
+        let capacity = Semaphore::new(MAX_TEXT_RUNS);
+        let held = capacity.acquire_many(MAX_TEXT_RUNS as u32).await.unwrap();
+        let started = Instant::now();
+        let mut wait = Box::pin(with_text_capacity(&capacity, async |deadline| {
+            assert_eq!(deadline, started + ADMISSION_WAIT);
+            crate::native_resources::short_text_admission_fixture(
+                &namespace,
+                || panic!("sampled memory with no startup slot"),
+                deadline,
+            )
+            .await
+            .map(drop)
+        }));
+        assert!(wait
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending());
+        tokio::time::advance(Duration::from_secs(90)).await;
+        drop(held);
+
+        assert_eq!(wait.await, Err("engine_start_busy"));
+        assert!(started.elapsed() >= ADMISSION_WAIT);
+        assert!(started.elapsed() < ADMISSION_WAIT + Duration::from_secs(1));
+        assert_eq!(capacity.available_permits(), 2);
+    }
 
     /// A title draft and the task's classification start their engines together and
     /// share the one engine-start slot: the later one waits for the earlier one's

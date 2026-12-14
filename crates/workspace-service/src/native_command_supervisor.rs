@@ -19,6 +19,60 @@ use std::{
 pub const MODE: &str = "--native-command-supervisor";
 pub(super) const AUTHORITY_HEARTBEAT: u8 = b'+';
 
+/// A stop is a terminal failure, never proof that the payload had no effects.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum StopReason {
+    OwnerStopped,
+    RuntimeStopped,
+    AuthorityChanged,
+    ExecutionPolicyChanged,
+    AuthorityLeaseLost,
+    StopOriginUnknown,
+}
+
+impl StopReason {
+    pub(super) fn code(self) -> &'static str {
+        match self {
+            Self::OwnerStopped => "owner_stopped",
+            Self::RuntimeStopped => "runtime_stopped",
+            Self::AuthorityChanged => "authority_changed",
+            Self::ExecutionPolicyChanged => "execution_policy_changed",
+            Self::AuthorityLeaseLost => "authority_lease_lost",
+            Self::StopOriginUnknown => "stop_origin_unknown",
+        }
+    }
+
+    pub(super) fn revoked(error: &cortex_core::CoreError) -> Self {
+        match error.code() {
+            "access_changed" | "access_mode_changed" => Self::ExecutionPolicyChanged,
+            _ => Self::AuthorityChanged,
+        }
+    }
+}
+
+/// An empty legacy marker still stops its launch. Only a complete, matching
+/// private record can attribute the stop to a particular source.
+pub(super) fn stop_reason(path: &Path, reference: &str, owner: &Value) -> Option<StopReason> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Marker {
+        reference: String,
+        supervisor: Value,
+        reason: StopReason,
+    }
+    let metadata = match path.symlink_metadata() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+        other => other.ok(),
+    };
+    let marker = metadata
+        .filter(|m| m.is_file() && m.len() <= 4096)
+        .and_then(|_| private(path).ok())
+        .and_then(|file| serde_json::from_reader::<_, Marker>(file.take(4097)).ok())
+        .filter(|m| m.reference == reference && m.supervisor == *owner);
+    Some(marker.map_or(StopReason::StopOriginUnknown, |m| m.reason))
+}
+
 fn live_profile(name: &str) -> io::Result<Profile> {
     match name {
         "read_only" => Ok(Profile::ReadOnly),
@@ -26,6 +80,18 @@ fn live_profile(name: &str) -> io::Result<Profile> {
         "development" => Ok(Profile::Development),
         "auto" => Ok(Profile::Auto),
         _ => Err(io::Error::other("command_profile_invalid")),
+    }
+}
+
+// A worker can invoke Cargo through a shell or a project wrapper. Keep both
+// Cargo output trees in this launch's existing scratch grant in either case.
+fn private_cargo_output(command: &mut Command, profile: &str, scratch: &Path) {
+    if matches!(profile, "read_only" | CODEX_SCRATCH | WORKTREE_READ_ONLY) {
+        let target = scratch.join("target");
+        command
+            .env("CARGO_TARGET_DIR", &target)
+            .env("CARGO_BUILD_BUILD_DIR", &target)
+            .env("CARGO_INCREMENTAL", "0");
     }
 }
 
@@ -147,6 +213,23 @@ pub(super) fn handshake(input: &mut impl BufRead, message: Value) -> io::Result<
     }
     Ok(())
 }
+// Check the marker again on lease loss. A monitor publishes its marker before
+// closing the pipe, possibly between our first marker check and poll().
+fn running_stop(
+    marker: impl Fn() -> Option<StopReason>,
+    lease: bool,
+    input: &mut io::BufReader<impl Read>,
+    renewed: &mut Instant,
+) -> Option<StopReason> {
+    marker().or_else(|| {
+        if lease && !scope_alive(input, renewed) {
+            Some(marker().unwrap_or(StopReason::AuthorityLeaseLost))
+        } else {
+            None
+        }
+    })
+}
+
 // Stop when the service disappears or stops confirming live authority.
 fn scope_alive(input: &mut io::BufReader<impl Read>, renewed: &mut Instant) -> bool {
     if renewed.elapsed() >= AUTHORITY_LEASE {
@@ -332,6 +415,7 @@ pub fn run() -> io::Result<()> {
     let launched_at = Instant::now();
     let output = Arc::new(Mutex::new(private(&spec.output)?));
     let mut command: Command = sandbox.command_at(&spec.argv, Some(&spec.cwd))?;
+    private_cargo_output(&mut command, &spec.profile, sandbox.scratch());
     command
         .current_dir(&spec.cwd)
         .stdin(Stdio::null())
@@ -433,12 +517,13 @@ pub fn run() -> io::Result<()> {
                 if unsafe { info.assume_init().si_pid() } != 0 {
                     break;
                 }
-                if spec.stop.exists() {
-                    failure = Some("owner_stopped");
-                    break;
-                }
-                if lease && !scope_alive(&mut input, &mut renewed) {
-                    failure = Some("authority_changed");
+                if let Some(reason) = running_stop(
+                    || stop_reason(&spec.stop, &spec.reference, &own),
+                    lease,
+                    &mut input,
+                    &mut renewed,
+                ) {
+                    failure = Some(reason.code());
                     break;
                 }
                 if Instant::now() >= deadline {
@@ -500,4 +585,60 @@ pub fn run() -> io::Result<()> {
     }
     publish(&spec.status, &status)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_read_only_commands_get_private_cargo_output() {
+        let scratch = Path::new("/project/.tmp/command-one");
+        for profile in ["read_only", CODEX_SCRATCH, WORKTREE_READ_ONLY] {
+            let mut command = Command::new("bash");
+            command.env("CARGO_TARGET_DIR", "/shared");
+            private_cargo_output(&mut command, profile, scratch);
+            let env: std::collections::BTreeMap<_, _> = command.get_envs().collect();
+            for name in ["CARGO_TARGET_DIR", "CARGO_BUILD_BUILD_DIR"] {
+                assert_eq!(
+                    env[std::ffi::OsStr::new(name)],
+                    Some(scratch.join("target").as_os_str())
+                );
+            }
+            assert_eq!(
+                env[std::ffi::OsStr::new("CARGO_INCREMENTAL")],
+                Some(std::ffi::OsStr::new("0"))
+            );
+        }
+        for profile in ["guarded", "development", "auto"] {
+            let mut command = Command::new("bash");
+            private_cargo_output(&mut command, profile, scratch);
+            assert_eq!(command.get_envs().count(), 0);
+        }
+    }
+
+    #[test]
+    fn lease_expiry_without_a_marker_is_distinct_from_a_requested_stop() {
+        let mut expired = Instant::now() - AUTHORITY_LEASE;
+        let mut input = io::BufReader::new(io::empty());
+        assert_eq!(
+            running_stop(|| None, true, &mut input, &mut expired),
+            Some(StopReason::AuthorityLeaseLost)
+        );
+        assert_eq!(running_stop(|| None, false, &mut input, &mut expired), None);
+        let seen = std::cell::Cell::new(false);
+        assert_eq!(
+            running_stop(
+                || seen.replace(true).then_some(StopReason::RuntimeStopped),
+                true,
+                &mut input,
+                &mut expired,
+            ),
+            Some(StopReason::RuntimeStopped)
+        );
+        assert_eq!(
+            StopReason::revoked(&cortex_core::CoreError::Refused("access_changed")),
+            StopReason::ExecutionPolicyChanged,
+        );
+    }
 }

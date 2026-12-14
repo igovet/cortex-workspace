@@ -498,6 +498,9 @@ mod cover_tests {
         assert_eq!(accepted["merge"]["freshChecks"]["state"], "covered");
         assert!(!cover_accepted(&mut accepted), "covered once");
         let mut open = json!({"acceptance":{"version":"3"},"merge":{"finished":false,"freshChecks":{"state":"not_requested"}}});
-        assert!(!cover_accepted(&mut open), "an unfinished merge is not covered");
+        assert!(
+            !cover_accepted(&mut open),
+            "an unfinished merge is not covered"
+        );
     }
 }

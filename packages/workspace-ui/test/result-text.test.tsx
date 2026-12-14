@@ -6,7 +6,7 @@ import { Workspace } from "../src";
 import type { ResultTarget } from "../src/result-links";
 import { flush, projection, scriptedPort, withTask } from "./support";
 import { ResultText } from "../src/result-text";
-import { Outcomes } from "../src/review";
+import { Outcomes, checkSection } from "../src/review";
 
 let dispose: (() => void) | undefined;
 afterEach(() => { dispose?.(); document.body.innerHTML = ""; localStorage.clear(); Reflect.deleteProperty(navigator, "clipboard"); });
@@ -475,6 +475,12 @@ it("does not show three empty check outcomes beside a passing check", () => {
   mount(() => <Outcomes checks={[{ name: "Local verification", outcome: "passed", detail: "Recorded" }]} />);
   expect(document.querySelectorAll(".rv-outc > span")).toHaveLength(1);
   expect(document.querySelector(".rv-outc")?.textContent).toBe("1 passed");
+});
+
+it("keeps unverified and not-run checks distinct from failed checks", () => {
+  expect(checkSection("failed")).toBe("Failed");
+  expect(checkSection("not_run")).toBe("Not run");
+  expect(checkSection("unverified")).toBe("Unverified");
 });
 
 const rowsOf = (text: string) => { mount(() => <ResultText text={text} />); return [...document.querySelectorAll("table tbody tr")].map(tr => [...tr.children].map(td => td.textContent)); };

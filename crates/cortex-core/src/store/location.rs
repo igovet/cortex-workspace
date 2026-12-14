@@ -1,6 +1,6 @@
 //! Per-channel store roots injected by the host, and project-side relocation anchors.
-use super::{ignore_in_git, locks, schema, OpenMode, ProjectKey, StoreChannel};
-use crate::{error::refuse, CoreError, CoreResult};
+use super::{OpenMode, ProjectKey, StoreChannel, ignore_in_git, locks, schema};
+use crate::{CoreError, CoreResult, error::refuse};
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -580,7 +580,11 @@ static FAILED_MOVES: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec:
 
 fn relocate_or_stay(key: &ProjectKey, home: &Path, any_refusal: bool) -> CoreResult<bool> {
     let root = key.root().to_path_buf();
-    if FAILED_MOVES.lock().map(|failed| failed.contains(&root)).unwrap_or(false) {
+    if FAILED_MOVES
+        .lock()
+        .map(|failed| failed.contains(&root))
+        .unwrap_or(false)
+    {
         return Ok(false);
     }
     eprintln!(

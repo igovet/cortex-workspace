@@ -12,7 +12,7 @@ use super::{
     native::*,
     settings,
 };
-use cortex_core::Store;
+use cortex_core::{workspace::edits, Store};
 use rusqlite::OptionalExtension;
 use serde_json::{json, Value};
 use std::path::Path;
@@ -99,13 +99,14 @@ pub(crate) fn backfill(
         .flatten()
         .filter_map(|t| t.as_str().map(str::to_owned))
         .collect();
+    let checkout = store.key().checkout_root().to_string_lossy();
     let running = store
         .write(|db| {
             let mut running = Vec::new();
             for task in &members {
-                let row: Option<(String, Option<String>, Option<String>)> = db
+                let row: Option<(Option<String>, Option<String>, i64)> = db
                     .query_row(
-                        "SELECT o.options_json,w.execution_id,r.state FROM workspace_tasks w
+                        "SELECT w.execution_id,r.state,w.version FROM workspace_tasks w
                          JOIN workspace_task_options o USING(task_id)
                          LEFT JOIN workspace_executions e ON e.execution_id=w.execution_id
                          LEFT JOIN runtime_tasks r ON r.task_id=e.runtime_task_id
@@ -114,32 +115,48 @@ pub(crate) fn backfill(
                         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                     )
                     .optional()?;
-                let Some((encoded, execution, state)) = row else {
+                let Some((execution, state, version)) = row else {
                     continue;
                 };
-                let mut options: Value = serde_json::from_str(&encoded)?;
-                let mut have: Vec<Value> = options["attachments"]
-                    .as_array()
-                    .cloned()
-                    .unwrap_or_default();
+                if execution.is_some()
+                    && matches!(
+                        state.as_deref(),
+                        Some("COMPLETED" | "FAILED" | "CANCELLED") | None
+                    )
+                {
+                    continue;
+                }
+                let Some(mut options) = cortex_core::workspace_task_options::read_tx(db, task)?
+                else {
+                    continue;
+                };
+                let mut have = match options.get_mut("attachments").map(Value::take) {
+                    Some(Value::Array(files)) => files,
+                    _ => Vec::new(),
+                };
                 let missing: Vec<&Value> = files.iter().filter(|f| !has(&have, f)).collect();
                 if missing.is_empty() {
                     continue;
                 }
                 if execution.is_none() {
                     have.extend(missing.into_iter().cloned());
-                    if cortex_core::input::capture_from_wire(&json!(have)).is_err() {
+                    let attachments = Value::Array(have);
+                    if cortex_core::input::capture_from_wire(&attachments).is_err() {
                         continue;
                     }
-                    options["attachments"] = json!(have);
-                    db.execute(
-                        "UPDATE workspace_task_options SET options_json=? WHERE task_id=?",
-                        (serde_json::to_string(&options)?, task),
+                    // This is a draft edit. Start and an open editor must both
+                    // observe the new version before using the changed files.
+                    edits::change_tx(
+                        db,
+                        &checkout,
+                        project,
+                        task,
+                        edits::Change::Edit {
+                            expected: &version.to_string(),
+                            payload: &json!({"attachments":attachments}),
+                        },
                     )?;
-                } else if !matches!(
-                    state.as_deref(),
-                    Some("COMPLETED" | "FAILED" | "CANCELLED") | None
-                ) {
+                } else {
                     running.push(task.clone());
                 }
             }

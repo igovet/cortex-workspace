@@ -137,7 +137,14 @@ export component ShellTitleBand inherits Rectangle {
     in property <bool> chip-mono;
     // A task's menu (`Task actions`); the native app has no task menu yet.
     in property <bool> task-menu;
-    // Whether the Inspector and the work panel are open (the toggles' `aria-pressed`).
+    // A task's Conversation is on view: the band offers the task's Git action and the
+    // work panel's toggle (TaskWorkToggle) in place of the Inspector's.
+    in property <bool> task-route;
+    // Whether the page has an Inspector (workspace.tsx `inspectable`); without one its
+    // toggle is hidden in place (`.ws-hide`), unless a task shows the work panel's.
+    in property <bool> inspectable: true;
+    // Whether the Inspector and the work panel are on view, docked or as the slide-over
+    // sheet (the toggles' `aria-pressed`, `rightPanelVisible` in the webview).
     in property <bool> inspector-open;
     in property <bool> detail-open;
     in property <[ShellFact]> facts;
@@ -146,9 +153,18 @@ export component ShellTitleBand inherits Rectangle {
     in property <string> next-action-label;
     in property <bool> next-action-enabled: true;
     in property <string> next-action-reason;
+    // A task's Changes toggle (frame.tsx `task-changes-toggle`): shown on a task in a
+    // project with Git; `changes-count` is its changed files' count, empty while the
+    // count is not known. The Changes view is not in the native app yet, so the toggle
+    // is off and says why.
+    in property <bool> changes-shown;
+    in property <string> changes-count;
+    in property <string> changes-reason: "The task's changes are not in the native app yet.";
     out property <bool> sidebar-toggle-focused: sidebar-toggle.has-focus;
-    out property <bool> inspector-toggle-focused: inspector-toggle.has-focus;
-    out property <bool> detail-toggle-focused: detail-toggle.has-focus;
+    out property <bool> inspector-toggle-focused: !root.task-route && panel-toggle.has-focus;
+    out property <bool> detail-toggle-focused: root.task-route && panel-toggle.has-focus;
+    // The panel toggle's pressed ink (`.panel-t[aria-pressed=true]`), read back by tests.
+    out property <bool> panel-toggle-pressed: root.task-route ? root.detail-open : root.inspector-open;
     callback minimize-requested();
     callback maximize-requested();
     callback close-requested();
@@ -161,8 +177,14 @@ export component ShellTitleBand inherits Rectangle {
     callback detail-toggled();
 
     public function focus-sidebar-toggle() { sidebar-toggle.focus-control(); }
-    public function focus-inspector-toggle() { inspector-toggle.focus-control(); }
-    public function focus-detail-toggle() { detail-toggle.focus-control(); }
+    public function focus-inspector-toggle() { panel-toggle.focus-control(); }
+    public function focus-detail-toggle() { panel-toggle.focus-control(); }
+
+    // `.tb-main`'s width (`container: tb`): the band beside its sidebar part.
+    private property <length> band-width: root.width - max(44px, root.sidebar-occupied);
+    // The page's next action is New task (with its New task or sprint chevron).
+    private property <bool> new-task: root.next-action-label == "New task";
+    private property <string> commit-reason: "Committing is not in the native app yet.";
 
     height: Metrics.titlebar-height;
     background: Theme.canvas;
@@ -238,7 +260,10 @@ export component ShellTitleBand inherits Rectangle {
                                         background: StatusStyles.for-kind(root.connected ? StatusKind.okay : StatusKind.idle).color;
                                     }
                                 }
-                                Text {
+                                // `@container (max-width: 250px)` on `.tb-side`: the word
+                                // is left to screen readers while the band's sidebar part
+                                // (less its 38 px and 8 px padding) is 250 px or less.
+                                if root.sidebar-occupied - 46px > 250px: Text {
                                     text: root.connected ? "Connected" : "Offline";
                                     font-family: Typography.ui-family;
                                     font-size: Typography.cap-size;
@@ -295,7 +320,9 @@ export component ShellTitleBand inherits Rectangle {
             Rectangle { width: 8px; horizontal-stretch: 0; }
             // `.crumbs > a`: a task's project in the faint ink, then the separator in the
             // strong line colour 6 px either side; it gives up its room first (min 40 px).
-            if root.crumb-project != "": Text {
+            // `@container tb (max-width: 799px)`: the project crumb and its separator give
+            // way on a narrow band.
+            if root.crumb-project != "" && root.band-width > 799px: Text {
                 text: root.crumb-project;
                 font-family: Typography.ui-family;
                 font-size: Typography.ui-size;
@@ -307,7 +334,7 @@ export component ShellTitleBand inherits Rectangle {
                 accessible-role: AccessibleRole.text;
                 accessible-label: "Project: " + root.crumb-project;
             }
-            if root.crumb-project != "": Text {
+            if root.crumb-project != "" && root.band-width > 799px: Text {
                 text: "/";
                 font-family: Typography.ui-family;
                 font-size: Typography.ui-size;
@@ -402,6 +429,45 @@ export component ShellTitleBand inherits Rectangle {
                     }
                 }
             }
+            // `.titlebar .task-changes-toggle`, first of `.tb-actions` (6 px apart): 28 px,
+            // 6 px in, 6 px gap, 6 px corners; the 15 px changed-file mark in the faint ink
+            // and the count in the secondary ink at 550 13 px.
+            if root.changes-shown: HorizontalLayout {
+                horizontal-stretch: 0;
+                padding-right: 6px;
+                VerticalLayout {
+                    alignment: center;
+                    changes := Rectangle {
+                        height: root.touch-layout ? Metrics.touch-target : 28px;
+                        border-radius: 6px;
+                        accessible-role: button;
+                        accessible-label: root.changes-count == "" ? "Changes"
+                            : "Changes, " + root.changes-count + (root.changes-count == "1" ? " file" : " files");
+                        accessible-enabled: false;
+                        accessible-description: root.changes-reason;
+                        HorizontalLayout {
+                            padding-left: 6px;
+                            padding-right: 6px;
+                            spacing: 6px;
+                            VerticalLayout {
+                                alignment: center;
+                                ShellGlyph { icon: ShellIcons.changes; size: 15px; ink: Theme.muted; }
+                            }
+                            if root.changes-count != "": Text {
+                                text: root.changes-count;
+                                font-family: Typography.ui-family;
+                                font-size: Typography.section-size;
+                                font-weight: 550;
+                                color: Theme.secondary;
+                                vertical-alignment: center;
+                                accessible-role: none;
+                            }
+                        }
+                        changes-key := FocusScope { focus-on-click: false; }
+                        FocusLine { focused: changes-key.has-focus; border-radius: 6px; }
+                    }
+                }
+            }
             // `.tb-actions` (6 px apart): the page's next action as the `.split` primary
             // button (New task, then the New task or sprint chevron, which the native app
             // cannot offer yet), and a task's menu.
@@ -416,7 +482,7 @@ export component ShellTitleBand inherits Rectangle {
                         KitButton {
                             width: self.preferred-width;
                             label: root.next-action-label;
-                            icon-path: ShellIcons.plus;
+                            icon-path: root.new-task ? ShellIcons.plus : "";
                             variant: ButtonVariant.primary;
                             enabled: root.next-action-enabled;
                             disabled-reason: root.next-action-reason;
@@ -425,8 +491,9 @@ export component ShellTitleBand inherits Rectangle {
                         }
                         // `.split > .btn:last-child`: 6 px in, a 1 px start rule of the
                         // primary words at 22 %, the chevron. Off: the native app has no
-                        // sprint form, so it is dimmed and says why.
-                        Rectangle {
+                        // sprint form, so it is dimmed and says why. A task's Answer is a
+                        // plain primary button.
+                        if root.new-task: Rectangle {
                             width: 12px + 14px;
                             accessible-role: button;
                             accessible-label: "New task or sprint";
@@ -451,9 +518,88 @@ export component ShellTitleBand inherits Rectangle {
                     }
                 }
             }
+            // `BandActions`: a task's next Git action, Commit, as the `.split` line button
+            // (`btn-line`: the commit mark, "Commit…", then the chevron of the other Git
+            // actions), 6 px after the next action. The native app cannot commit yet, so
+            // both halves are off and say why.
+            if root.task-route: HorizontalLayout {
+                horizontal-stretch: 0;
+                padding-left: root.next-action-label != "" ? 6px : 0px;
+                VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        height: root.touch-layout ? Metrics.touch-target : 28px;
+                        border-radius: Metrics.control-radius;
+                        border-width: 1px;
+                        border-color: Theme.control-line;
+                        accessible-role: button;
+                        accessible-label: "Commit…";
+                        accessible-enabled: false;
+                        accessible-description: root.commit-reason;
+                        // One layout child, so the control takes its content's width.
+                        HorizontalLayout {
+                        // `@container tb (max-width: 799px)`: only the menu half, the
+                        // branch mark and the chevron, 6 px in and 4 px apart.
+                        if root.band-width <= 799px: HorizontalLayout {
+                            padding-left: 6px;
+                            padding-right: 6px;
+                            spacing: 4px;
+                            VerticalLayout {
+                                alignment: center;
+                                ShellGlyph { icon: ShellIcons.branch; size: 14px; ink: Theme.muted; }
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                ShellGlyph { icon: ShellIcons.chevron-down; size: 14px; ink: Theme.muted; }
+                            }
+                        }
+                        if root.band-width > 799px: HorizontalLayout {
+                            padding-left: 8px;
+                            spacing: 6px;
+                            VerticalLayout {
+                                alignment: center;
+                                ShellGlyph { icon: ShellIcons.commit; size: 14px; ink: Theme.muted; }
+                            }
+                            // `@container tb (max-width: 899px)`: the words give way.
+                            if root.band-width > 899px: Text {
+                                text: "Commit…";
+                                font-family: Typography.ui-family;
+                                font-size: Typography.section-size;
+                                font-weight: Typography.control-weight;
+                                color: Theme.muted;
+                                vertical-alignment: center;
+                                accessible-role: none;
+                            }
+                            Rectangle { width: 4px; }
+                            Rectangle {
+                                width: 26px;
+                                accessible-role: button;
+                                accessible-label: "More Git actions";
+                                accessible-enabled: false;
+                                accessible-description: root.commit-reason;
+                                Rectangle {
+                                    x: 0px;
+                                    width: 1px;
+                                    background: Theme.control-line;
+                                }
+                                ShellGlyph {
+                                    x: (parent.width - self.width) / 2;
+                                    y: (parent.height - self.height) / 2;
+                                    icon: ShellIcons.chevron-down;
+                                    size: 14px;
+                                    ink: Theme.muted;
+                                }
+                            }
+                        }
+                        }
+                    }
+                }
+            }
+            // `.tb-actions` keeps its controls 6 px apart.
             if root.task-menu: VerticalLayout {
                 alignment: center;
                 horizontal-stretch: 0;
+                padding-left: root.next-action-label != "" || root.task-route ? 6px : 0px;
                 ShellBareIcon {
                     label: "Task actions";
                     icon: ShellIcons.more;
@@ -467,26 +613,21 @@ export component ShellTitleBand inherits Rectangle {
                 spacing: 0px;
                 horizontal-stretch: 0;
                 padding-left: 6px;
+                // The Terminal toggle is hidden while no terminal is available
+                // (`ws-hide`), as in the native app always; a task shows the work panel's
+                // toggle, any other page the Inspector's.
                 VerticalLayout {
                     alignment: center;
-                    detail-toggle := ShellBareIcon {
-                        label: "Work panel";
-                        icon: ShellIcons.panel-bottom;
-                        size: root.touch-layout ? Metrics.touch-target : 28px;
-                        quiet: true;
-                        pressed: root.detail-open;
-                        activated => { root.detail-toggled(); }
-                    }
-                }
-                VerticalLayout {
-                    alignment: center;
-                    inspector-toggle := ShellBareIcon {
-                        label: "Inspector";
+                    panel-toggle := ShellBareIcon {
+                        visible: root.task-route || root.inspectable;
+                        label: root.task-route ? "Work panel" : "Inspector";
                         icon: ShellIcons.panel-right;
                         size: root.touch-layout ? Metrics.touch-target : 28px;
                         quiet: true;
-                        pressed: root.inspector-open;
-                        activated => { root.inspector-toggled(); }
+                        pressed: root.panel-toggle-pressed;
+                        activated => {
+                            if (root.task-route) { root.detail-toggled(); } else { root.inspector-toggled(); }
+                        }
                     }
                 }
             }

@@ -7,7 +7,7 @@ pub use super::client::Seed;
 use serde_json::{json, Value};
 use workspace_client_core::model::{
     ConversationKey, ConversationRow, Decision, ExecutionKey, Project, ProjectKey, Question,
-    Sprint, Task, TaskKey, TaskOverlay, TaskSession, Worker,
+    Sprint, Task, TaskKey, TaskOverlay, TaskSession, Worker, WorkerAttempt,
 };
 
 /// A registered project on the local machine.
@@ -98,11 +98,36 @@ pub fn row(id: &str, kind: &str, text: &str) -> ConversationRow {
         kind: kind.into(),
         text: Some(text.into()),
         recorded_at: Some("2026-12-01T10:00:00Z".into()),
+        attempt: None,
     }
 }
 
-/// A worker of an execution: `status` is the wire word (`working`, `waiting_you`,
-/// `completed`, ...).
+/// The runtime row that records dispatching `worker` on its seeded attempt
+/// ([`attempt_of`]), as the history read delivers a `workerDispatch`.
+pub fn dispatch(id: &str, worker: &str, label: &str) -> ConversationRow {
+    ConversationRow {
+        key: ConversationKey::History(id.into()),
+        revision: None,
+        kind: "system".into(),
+        text: None,
+        recorded_at: Some("2026-12-01T10:00:00Z".into()),
+        attempt: Some(WorkerAttempt {
+            worker_id: worker.into(),
+            attempt_id: attempt_of(worker),
+            role_label: Some(label.into()),
+            terminal_status: None,
+            update_only: false,
+        }),
+    }
+}
+
+/// The attempt a seeded worker is on.
+pub fn attempt_of(worker: &str) -> String {
+    format!("{worker}-attempt")
+}
+
+/// A worker of an execution on its seeded attempt ([`attempt_of`]): `status` is the
+/// wire word (`working`, `waiting_you`, `completed`, ...).
 pub fn worker(
     id: &str,
     role: &str,
@@ -113,7 +138,7 @@ pub fn worker(
 ) -> Worker {
     serde_json::from_value(json!({
         "id": id,
-        "runtimeAttemptId": null,
+        "runtimeAttemptId": attempt_of(id),
         "role": role,
         "roleLabel": label,
         "status": status,
@@ -191,8 +216,8 @@ pub fn session(
 }
 
 /// The conversation of "Answer the schema question" (t3): the owner's request, the
-/// coordinator's replies, a folded run of its own steps, two workers, an open question
-/// and a published first result.
+/// coordinator's replies, a folded run of its own steps, two dispatched workers, an
+/// open question and a published first result.
 pub fn schema_conversation(seed: &mut Seed) {
     let key = execution("alpha", "t3");
     seed.overlays.push((
@@ -212,6 +237,8 @@ pub fn schema_conversation(seed: &mut Seed) {
         row("m4", "tool", "Searched the migrations for the tasks table"),
         row("m5", "tool", "Read crates/store/migrations/0012_tasks.sql"),
         row("m6", "assistant", "The tasks table has two readers. Before the migration is written I need one decision from you."),
+        dispatch("d1", "w1", "Explorer"),
+        dispatch("d2", "w2", "Implementer"),
     ];
     let session = session(
         &key,

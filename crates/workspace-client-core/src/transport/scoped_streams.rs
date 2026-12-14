@@ -1,11 +1,13 @@
 //! Dedicated, closed stream methods. Neither exposes a general RPC tunnel.
 use crate::{
     client::{dispatch, ClientError, ClientReply},
-    model::{ExecutionKey, ReadIdentity, StoreInput, Version},
+    model::{ExecutionKey, ReadIdentity, ReadScope, StoreInput, Version},
 };
 #[cfg(all(unix, feature = "remote"))]
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::json;
+#[cfg(all(unix, feature = "remote"))]
+use serde_json::Value;
 use std::time::Duration;
 use workspace_client::{
     frames::{read_frame, write_frame},
@@ -89,6 +91,9 @@ impl HistoryStream {
                 .ok_or(ClientError::InvalidMessage)?
                 .to_owned();
             read.service_generation.clone_from(&self.generation);
+            // This notice invalidates the whole project cursor. An execution
+            // scope is only valid for a normal conversation frame.
+            read.scope = ReadScope::Project(self.key.task.project.clone());
             return Ok((
                 dispatch::store(StoreInput::Resync {
                     read: read.clone(),

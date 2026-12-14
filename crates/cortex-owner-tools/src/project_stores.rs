@@ -165,10 +165,16 @@ mod tests {
 
     #[test]
     fn channel_flag_is_split_from_the_arguments() {
-        let args: Vec<OsString> = ["purge-unbound", "--all", "--dry-run", "--channel", "release"]
-            .iter()
-            .map(OsString::from)
-            .collect();
+        let args: Vec<OsString> = [
+            "purge-unbound",
+            "--all",
+            "--dry-run",
+            "--channel",
+            "release",
+        ]
+        .iter()
+        .map(OsString::from)
+        .collect();
         let (rest, release) = select_channel(&args).unwrap();
         assert!(release);
         assert_eq!(rest.len(), 3);
@@ -192,7 +198,10 @@ mod tests {
         std::fs::set_permissions(&state, std::os::unix::fs::PermissionsExt::from_mode(0o700))
             .unwrap();
         let root = StoreRoot::new(&state, StoreChannel::Release).unwrap();
-        assert_eq!(registered_projects(&registry, &root).unwrap(), vec![project]);
+        assert_eq!(
+            registered_projects(&registry, &root).unwrap(),
+            vec![project]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

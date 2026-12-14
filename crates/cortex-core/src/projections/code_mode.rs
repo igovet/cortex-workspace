@@ -3,8 +3,8 @@
 //! OpenCode (2.x) sends one `tool_call` of kind `other`, titled `<role>: execute`, whose
 //! `rawInput.code` is a script. The actions that matter are Cortex gateway calls the script
 //! makes (`tools.cortex.project_read(...)`, `command_run`, ...), which reach the runtime on
-//! the worker's channel while the step is open. Display history never receives them as steps
-//! of their own, so the step is annotated here with the calls it made:
+//! the worker's channel while the step is open. New OpenCode sessions display successful
+//! project reads separately, including computed paths. Other calls are annotated here:
 //!
 //! 1. calls the runtime recorded on the step's channel between the step's first and last
 //!    update (commands, report reads, project writes and edits), `source: "linked"`;
@@ -36,13 +36,13 @@ const RECORDED: [&str; 5] = [
 
 /// Whether this merged update is a Code Mode wrapper: kind `other`, titled `execute`
 /// (after the role the runtime prefixes).
-pub(super) fn is_script(u: &Value) -> bool {
-    let kind = field(u, "kind").or_else(|| field(u, "tool_kind"));
+pub fn is_script(u: &Value) -> bool {
+    let kind = field(u, "tool_kind").or_else(|| field(u, "kind"));
     let title = field(u, "title").unwrap_or("");
     kind == Some("other") && title.rsplit(": ").next().map(str::trim) == Some("execute")
 }
 
-fn script_code(u: &Value) -> Option<String> {
+pub(super) fn script_code(u: &Value) -> Option<String> {
     let raw = u
         .get("rawInput")
         .or_else(|| u.get("raw_input"))
@@ -55,23 +55,32 @@ fn script_code(u: &Value) -> Option<String> {
         }
         None => raw,
     };
-    field(raw, "code").map(str::to_owned)
+    field(raw, "code")
+        .or_else(|| field(&raw["input"], "code"))
+        .map(str::to_owned)
 }
 
 /// The calls of a Code Mode step, in the order they were made. Empty for a script that made
 /// no Cortex call (pure computation).
-pub(super) fn calls(db: &Connection, session: &str, u: &Value) -> Vec<Value> {
-    let parsed = script_code(u).map(|c| parse_script(&c)).unwrap_or_default();
+pub fn calls(db: &Connection, session: &str, u: &Value) -> Vec<Value> {
+    if !is_script(u) {
+        return Vec::new();
+    }
+    let parsed = super::code_mode_calls_for_update(u);
     let terminal = matches!(field(u, "status"), Some("completed" | "failed"));
     // A display read must never fail because the runtime tables are absent or unreadable.
     let linked = field(u, "toolCallId")
         .and_then(|call| linked(db, session, call, terminal).ok())
         .unwrap_or_default();
     let mut out = linked;
-    let has_linked = !out.is_empty();
     for call in parsed {
         let tool = call["tool"].as_str().unwrap_or("");
-        if has_linked && RECORDED.contains(&tool) {
+        if RECORDED.contains(&tool)
+            && call.get("server").is_none()
+            && out
+                .iter()
+                .any(|e| e["source"] == "linked" && e["tool"] == tool)
+        {
             continue;
         }
         if out.last() != Some(&call) {
@@ -82,8 +91,28 @@ pub(super) fn calls(db: &Connection, session: &str, u: &Value) -> Vec<Value> {
     out
 }
 
+// Read-only stores without these additive indexes retain literal hints. Never
+// scan the task's event stream once per wrapper to supplement a display row.
+// Unary + removes the column's text affinity so SQLite seeks the second
+// (JSON expression) key of runtime_events_configured_channel as well.
+const CHANNEL_SQL: &str =
+    "SELECT c.channel_id FROM trusted_channels c INDEXED BY trusted_channels_by_worker_attempt
+    WHERE c.task_id=?1 AND c.attempt_id=?2 AND EXISTS (
+        SELECT 1 FROM runtime_events e INDEXED BY runtime_events_configured_channel
+        WHERE e.task_id=?1 AND e.type='NATIVE_SESSION_CONFIGURED' AND json_valid(e.payload_json)
+        AND json_extract(e.payload_json,'$.channel_id')=+c.channel_id
+        AND instr(json_extract(e.payload_json,'$.engine_session_ref'),'native:'||?2||':')=1)
+    LIMIT 2";
+const EVENTS_SQL: &str = "SELECT type,payload_json FROM runtime_events INDEXED BY runtime_events_code_mode
+    WHERE task_id=?1 AND type IN ('NATIVE_COMMAND_STARTED','REPORT_PAGE_READ','NATIVE_PROJECT_WRITTEN')
+    AND json_valid(payload_json) AND json_extract(payload_json,'$.channel_id')=?4
+    AND created_at>=?2 AND created_at<=coalesce(?3,'9999-12-31T23:59:59Z')
+    ORDER BY created_at,id LIMIT 200";
+
 fn linked(db: &Connection, session: &str, call: &str, terminal: bool) -> CoreResult<Vec<Value>> {
-    let attempt = call.split(':').next().unwrap_or("");
+    let Some((attempt, _)) = call.split_once(':').filter(|(a, _)| !a.is_empty()) else {
+        return Ok(vec![]);
+    };
     let Some(task) = db
         .query_row(
             "SELECT task_id FROM acp_host_sessions WHERE session_id=?",
@@ -95,31 +124,32 @@ fn linked(db: &Connection, session: &str, call: &str, terminal: bool) -> CoreRes
     else {
         return Ok(vec![]);
     };
-    let window: (Option<String>, Option<String>) = db.query_row(
-        "SELECT min(created_at),max(created_at) FROM host_updates WHERE session_id=? AND json_valid(update_json) AND json_extract(update_json,'$.toolCallId')=?",
+    let window: (Option<String>, Option<String>, Option<String>) = db.query_row(
+        "SELECT (SELECT created_at FROM host_updates WHERE session_id=?1 AND json_valid(update_json)
+            AND json_extract(update_json,'$.toolCallId')=?2 ORDER BY seq LIMIT 1),
+            created_at,json_extract(update_json,'$.status') FROM host_updates WHERE session_id=?1 AND json_valid(update_json)
+            AND json_extract(update_json,'$.toolCallId')=?2 ORDER BY seq DESC LIMIT 1",
         (session, call),
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    let (Some(from), last) = window else {
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    ).optional()?.unwrap_or_default();
+    let (Some(from), last, status) = window else {
         return Ok(vec![]);
     };
-    let until = terminal.then_some(last).flatten();
-    let Some(channel) = db
-        .query_row(
-            "SELECT json_extract(payload_json,'$.channel_id') FROM runtime_events WHERE type='NATIVE_SESSION_CONFIGURED' AND task_id=? AND json_extract(payload_json,'$.engine_session_ref') LIKE ? ORDER BY id DESC LIMIT 1",
-            (&task, format!("native:{attempt}:%")),
-            |r| r.get::<_, Option<String>>(0),
-        )
-        .optional()?
-        .flatten()
-    else {
+    // Replaying the opening update of an already finished step must not
+    // attach commands from the next step on the same channel.
+    let until = (terminal || matches!(status.as_deref(), Some("completed" | "failed")))
+        .then_some(last)
+        .flatten();
+    let channels = db
+        .prepare(CHANNEL_SQL)?
+        .query_map((&task, attempt), |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let [channel] = channels.as_slice() else {
         return Ok(vec![]);
     };
-    let mut stmt = db.prepare(
-        "SELECT type,payload_json FROM runtime_events WHERE task_id=?1 AND type IN ('NATIVE_COMMAND_STARTED','REPORT_PAGE_READ','NATIVE_PROJECT_WRITTEN') AND created_at>=?2 AND (?3 IS NULL OR created_at<=?3) AND json_extract(payload_json,'$.channel_id')=?4 ORDER BY id LIMIT 200",
-    )?;
+    let mut stmt = db.prepare(EVENTS_SQL)?;
     let rows = stmt
-        .query_map((&task, &from, &until, &channel), |r| {
+        .query_map((&task, &from, &until, channel), |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -133,6 +163,11 @@ fn linked(db: &Connection, session: &str, call: &str, terminal: bool) -> CoreRes
                     None => field(&p, "ref").and_then(|r| finished_argv(db, &task, r)),
                 };
                 let mut e = json!({"tool":"command_run","source":"linked"});
+                if let Some(reference) =
+                    field(&p, "ref").filter(|r| r.starts_with("native-command:") && r.len() <= 256)
+                {
+                    e["toolCallRef"] = json!(reference);
+                }
                 if let Some(text) = argv.and_then(|a| argv_text(&a)) {
                     e["command"] = json!(clip(&text));
                 }
@@ -168,7 +203,7 @@ fn linked(db: &Connection, session: &str, call: &str, terminal: bool) -> CoreRes
 fn finished_argv(db: &Connection, task: &str, command_ref: &str) -> Option<Vec<Value>> {
     let payload: String = db
         .query_row(
-            "SELECT payload_json FROM runtime_events WHERE task_id=? AND type IN ('NATIVE_COMMAND_FINISHED','NATIVE_COMMAND_RECOVERED') AND coalesce(json_extract(payload_json,'$.receipt.tool_call_ref'),json_extract(payload_json,'$.ref'))=? ORDER BY id DESC LIMIT 1",
+            "SELECT payload_json FROM runtime_events INDEXED BY runtime_events_finished_ref WHERE task_id=? AND type='NATIVE_COMMAND_FINISHED' AND json_extract(payload_json,'$.receipt.tool_call_ref')=? ORDER BY id DESC LIMIT 1",
             (task, command_ref),
             |r| r.get(0),
         )
@@ -177,7 +212,8 @@ fn finished_argv(db: &Connection, task: &str, command_ref: &str) -> Option<Vec<V
     p["receipt"]["argv"].as_array().cloned()
 }
 
-fn argv_text(argv: &[Value]) -> Option<String> {
+/// Render one complete argument vector using the same quoting as task history.
+pub fn argv_text(argv: &[Value]) -> Option<String> {
     let words: Option<Vec<String>> = argv.iter().map(|v| v.as_str().map(shell_word)).collect();
     words.filter(|w| !w.is_empty()).map(|w| w.join(" "))
 }
@@ -342,7 +378,7 @@ fn literal_arguments(chars: &[char], mut i: usize) -> Map<String, Value> {
 /// Calls named in a script: `tools.<server>.<tool>(` with their literal arguments, or the
 /// code-mode discovery helper `search({ query: "..." })`. Not evaluated: a call behind a
 /// condition may not have run, so these are labels, not receipts.
-pub(super) fn parse_script(code: &str) -> Vec<Value> {
+pub(crate) fn parse_script(code: &str) -> Vec<Value> {
     let chars: Vec<char> = code.chars().take(MAX_SCAN).collect();
     let mut out: Vec<Value> = vec![];
     let word = |i: usize, w: &str| -> bool {
@@ -491,8 +527,12 @@ mod tests {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(
             "CREATE TABLE acp_host_sessions(session_id TEXT, task_id TEXT);
+             CREATE TABLE host_transcript(session_id TEXT, kind TEXT, message_id TEXT);
+             CREATE TABLE trusted_channels(task_id TEXT,attempt_id TEXT,assignment_id TEXT,role TEXT,channel_id TEXT);
+             INSERT INTO trusted_channels VALUES ('r','xa_1','a','worker','ch_1');
              CREATE TABLE host_updates(session_id TEXT, seq INTEGER, update_json TEXT, created_at TEXT);
              CREATE TABLE runtime_events(id INTEGER PRIMARY KEY, task_id TEXT, type TEXT, actor TEXT, payload_json TEXT, created_at TEXT);
+             CREATE INDEX runtime_events_finished_ref ON runtime_events(task_id,json_extract(payload_json,'$.receipt.tool_call_ref'),id) WHERE type='NATIVE_COMMAND_FINISHED';
              INSERT INTO acp_host_sessions VALUES ('s','r');
              INSERT INTO runtime_events(task_id,type,actor,payload_json,created_at) VALUES
               ('r','NATIVE_SESSION_CONFIGURED','x','{\"channel_id\":\"ch_1\",\"engine_session_ref\":\"native:xa_1:ses_x\"}','2026-12-10T22:00:00+00:00'),
@@ -504,6 +544,8 @@ mod tests {
               ('r','NATIVE_COMMAND_STARTED','x','{\"channel_id\":\"ch_1\",\"ref\":\"native-command:late\",\"argv\":[\"after\"]}','2026-12-10T22:00:30+00:00');",
         )
         .unwrap();
+        db.execute_batch(crate::store::schema::READ_INDEXES)
+            .unwrap();
         for (seq, at, status) in [
             (1, "2026-12-10T22:00:01+00:00", "pending"),
             (2, "2026-12-10T22:00:06+00:00", "completed"),
@@ -558,7 +600,49 @@ mod tests {
             ]
         );
         assert_eq!(calls[0]["source"], "linked");
+        assert_eq!(calls[0]["toolCallRef"], "native-command:a");
         assert_eq!(calls[3]["source"], "script");
+    }
+
+    #[test]
+    fn code_mode_uses_channel_time_range_and_exact_attempt() {
+        let db = runtime();
+        for (sql, expected) in [
+            (CHANNEL_SQL, "trusted_channels_by_worker_attempt"),
+            (EVENTS_SQL, "runtime_events_code_mode"),
+        ] {
+            let mut stmt = db.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let args = vec![rusqlite::types::Value::Null; stmt.parameter_count()];
+            let plan = stmt
+                .query_map(rusqlite::params_from_iter(args), |row| {
+                    row.get::<_, String>(3)
+                })
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+                .join("\n");
+            assert!(plan.contains(expected) && !plan.contains("SCAN "), "{plan}");
+            if sql == EVENTS_SQL {
+                assert!(plan.contains("created_at>? AND created_at<?"), "{plan}");
+            } else {
+                assert!(
+                    plan.contains("runtime_events_configured_channel (task_id=? AND <expr>=?)"),
+                    "{plan}"
+                );
+            }
+        }
+        let mut u = step("");
+        u["status"] = json!("pending");
+        u["rawInput"] =
+            json!({"input":{"code":"await tools.cortex.project_search({query:'abc'})"}});
+        let linked = calls(&db, "s", &u);
+        assert_eq!(linked.len(), 4);
+        assert_eq!(linked[3]["query"], "abc");
+        db.execute("UPDATE runtime_events SET payload_json=json_set(payload_json,'$.engine_session_ref','native:xaX1:ses_x') WHERE type='NATIVE_SESSION_CONFIGURED'", []).unwrap();
+        assert_eq!(calls(&db, "s", &u).len(), 1);
+        db.execute("DROP INDEX runtime_events_code_mode", [])
+            .unwrap();
+        assert_eq!(calls(&db, "s", &u)[0]["source"], "script");
     }
 
     #[test]

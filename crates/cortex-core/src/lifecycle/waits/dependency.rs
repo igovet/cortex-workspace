@@ -98,7 +98,11 @@ pub fn request(
     )
 }
 
-pub(super) fn settled_receipts(db: &Connection, task: &str, channel: &str) -> CoreResult<Option<Vec<Value>>> {
+pub(super) fn settled_receipts(
+    db: &Connection,
+    task: &str,
+    channel: &str,
+) -> CoreResult<Option<Vec<Value>>> {
     let mut stmt = db.prepare(
         "SELECT request_key,operation,result_json FROM runtime_requests WHERE task_id=? AND actor=?
          AND operation IN ('command_run','project_write','project_edit','project_mkdir','project_delete',
@@ -106,9 +110,13 @@ pub(super) fn settled_receipts(db: &Connection, task: &str, channel: &str) -> Co
     )?;
     let mut rows = stmt.query((task, channel))?;
     let mut commands = Vec::new();
+    let mut references = std::collections::BTreeSet::new();
     while let Some(row) = rows.next()? {
         let operation: String = row.get(1)?;
         let result: Value = serde_json::from_str(&row.get::<_, String>(2)?)?;
+        let Some(result) = super::command::command_record(&operation, result) else {
+            return Ok(None);
+        };
         if result["outcome_unknown"] == true
             || result["outcome"] == "unknown"
             || !scheduler::retry::action_outcome_known(&result)
@@ -116,10 +124,18 @@ pub(super) fn settled_receipts(db: &Connection, task: &str, channel: &str) -> Co
             return Ok(None);
         }
         if matches!(operation.as_str(), "command_run" | "outside_command") {
+            if let Some(reference) = result["tool_call_ref"].as_str() {
+                if !references.insert(reference.to_owned()) {
+                    return Ok(None);
+                }
+            }
             let mut receipt = json!({"request_key":row.get::<_,String>(0)?,
                 "tool_call_ref":result["tool_call_ref"],"status":result["status"],"outcome":result["outcome"],
-                "exit_code":result["exit_code"]});
-            if operation == "command_run" && result["complete"] == true {
+                "exit_code":result["exit_code"],"complete":result["complete"],
+                "failure":result["failure"],"cause":result["cause"]});
+            if result["complete"] == true
+                && (operation == "command_run" || result["settled"] == true)
+            {
                 if let Some(output) = result["large_output_id"].as_str() {
                     let exact: bool = db.query_row(
                         "SELECT EXISTS(SELECT 1 FROM large_outputs WHERE task_id=? AND owner_scope=?
@@ -142,11 +158,14 @@ pub(super) fn settled_receipts(db: &Connection, task: &str, channel: &str) -> Co
 /// process and its effects settle. Also used when recovering an interrupted shutdown.
 pub fn park_settled(db: &Transaction<'_>, task: &str, channel: Option<&str>) -> CoreResult<()> {
     let (state, revision) = domain::task_tx(db, task)?;
-    if state != TaskState::Executing {
+    if !matches!(state, TaskState::Executing | TaskState::Reviewing) {
         return Ok(());
     }
     for mut wait in waits(db, task, revision)? {
-        if wait["status"] != "checkpoint" || channel.is_some_and(|c| wait["channel_id"] != c) {
+        if wait["status"] != "checkpoint"
+            || channel.is_some_and(|c| wait["channel_id"] != c)
+            || (state == TaskState::Reviewing && wait["decision"] != "deferred_replan")
+        {
             continue;
         }
         let channel = field(&wait, "channel_id")?;
@@ -185,6 +204,7 @@ pub fn park_settled(db: &Transaction<'_>, task: &str, channel: Option<&str>) -> 
             attempt,
             channel,
             epoch,
+            None,
         ) {
             Ok(checkout) => {
                 wait["checkout_checkpoint"] = checkout;
@@ -224,6 +244,7 @@ pub fn park_settled(db: &Transaction<'_>, task: &str, channel: Option<&str>) -> 
             "ASSIGNMENT_RETRIED",
             json!({
                 "node":wait["node_id"],"revision":revision,"assignment_ref":assignment,
+                "previous_assignment":assignment,
                 "reason":"dependency_checkpoint","wait_id":wait["wait_id"],
             }),
         )?;
@@ -284,6 +305,62 @@ pub fn pending(db: &Connection, task: &str) -> CoreResult<Option<Value>> {
 pub const NO_PROGRESS_TURNS: i64 = 2;
 pub const NO_PROGRESS_EVENT: &str = "DEPENDENCY_NO_PROGRESS";
 
+/// Take one snapshot for the whole revision. A fresh decision, live repair,
+/// active sibling or unrelated wait vetoes the handoff for every requester.
+pub(crate) fn settled_handoff(
+    db: &Transaction<'_>,
+    task: &str,
+    revision: i64,
+    parked: &[Value],
+) -> CoreResult<Option<Vec<Value>>> {
+    let mut roots = std::collections::BTreeSet::new();
+    let mut exhausted = Vec::new();
+    let mut snapshot = None;
+    for wait in parked {
+        if wait["decision"] == "linked" {
+            continue;
+        }
+        let id = field(wait, "wait_id")?;
+        let node = field(wait, "node_id")?;
+        if !roots.insert(node.to_owned()) {
+            return Ok(None);
+        }
+        if wait["decision"] == "deferred_replan" {
+            continue;
+        }
+        if !wait["decision"].is_null() {
+            return Ok(None);
+        }
+        let digest = match &mut snapshot {
+            Some(digest) => digest,
+            None => snapshot.insert(decision_snapshot(db, task, revision)?),
+        };
+        let turns = decision_turns(db, task, id, digest)?;
+        if turns < NO_PROGRESS_TURNS || repair_launch(db, task, id, digest)?.1 {
+            return Ok(None);
+        }
+        exhausted.push(json!({"wait_id":id,"node":node,"revision":revision,
+            "decision_snapshot":digest,"turns":turns,"checkpoint":wait["checkpoint"]}));
+    }
+    if !super::super::stall::handoff_ready(db, task, revision, &roots)? {
+        return Ok(None);
+    }
+    for dependency in &exhausted {
+        let recorded: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=? AND type=?
+             AND json_extract(payload_json,'$.wait_id')=? AND json_extract(payload_json,'$.decision_snapshot')=?)",
+            (task, NO_PROGRESS_EVENT, field(dependency,"wait_id")?,field(dependency,"decision_snapshot")?),
+            |r| r.get(0),
+        )?;
+        if !recorded {
+            let mut observed = dependency.clone();
+            observed.as_object_mut().unwrap().remove("checkpoint");
+            event_tx(db, task, NO_PROGRESS_EVENT, observed)?;
+        }
+    }
+    Ok(Some(exhausted))
+}
+
 /// Turns the coordinator already had on this wait and snapshot: its started
 /// non-repair launches except clean startup failures, plus its repair launches.
 fn decision_turns(db: &Connection, task: &str, wait: &str, snapshot: &str) -> CoreResult<i64> {
@@ -305,8 +382,10 @@ pub const RUNTIME_RELEASED_EVENT: &str = "DEPENDENCY_RUNTIME_RELEASED";
 
 /// Refusals the runtime itself repaired: a checkpoint whose blocker is one of them
 /// waits for nothing a coordinator or the owner could decide.
-const RUNTIME_FIXED_BLOCKERS: [(&str, &[&str]); 1] =
-    [("shared_file_proposal_only", &["outside_command", "command_run"])];
+const RUNTIME_FIXED_BLOCKERS: [(&str, &[&str]); 1] = [(
+    "shared_file_proposal_only",
+    &["outside_command", "command_run"],
+)];
 
 fn runtime_fixed_blocker(wait: &Value) -> Option<&'static str> {
     let text = serde_json::to_string(&wait["checkpoint"]).ok()?;
@@ -330,7 +409,9 @@ pub fn release_runtime_fixed_tx(db: &Transaction<'_>, task: &str) -> CoreResult<
         if wait["status"] != "parked" || !wait["decision"].is_null() {
             continue;
         }
-        let Some(code) = runtime_fixed_blocker(&wait) else { continue };
+        let Some(code) = runtime_fixed_blocker(&wait) else {
+            continue;
+        };
         let node = field(&wait, "node_id")?.to_owned();
         let before: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=? AND type=?
@@ -365,8 +446,8 @@ pub const REPLAN_REASON: &str = "dependency_no_progress";
 /// for a replan ([`REPLAN_REASON`]): the checkpoint (for example a repair outside the
 /// parked worker's scope) becomes a planning input and the coordinator adds the
 /// repair step. Only when that replan was already used for the same node since the
-/// owner's last input, or the coordinator return budget is spent, does the runtime pause
-/// the task itself with its report (`retry::stall_pause_tx`); the owner is never asked.
+/// owner's last input, or the coordinator return budget is spent, does the runtime
+/// route a delivery decision with the actual checkpoint and unfinished work.
 /// The owner's Resume, message or any new input changes the snapshot and allows a
 /// fresh decision. Returns whether this call replanned or paused the task.
 pub fn no_progress_tx(db: &Transaction<'_>, task: &str) -> CoreResult<bool> {
@@ -377,66 +458,42 @@ pub fn no_progress_tx(db: &Transaction<'_>, task: &str) -> CoreResult<bool> {
     if release_runtime_fixed_tx(db, task)? {
         return Ok(false);
     }
-    // Independent work is still running: the task is progressing, and the parked step resumes when that work
-    // settles (its completion changes the decision snapshot). Asking now would withdraw the question moments later.
-    let running: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM runtime_nodes WHERE task_id=? AND revision=? AND status='running'
-         AND assignment_ref IS NOT NULL)",
-        (task, revision),
-        |r| r.get(0),
-    )?;
-    if running {
+    let parked = parked_waits(db, task, revision)?;
+    // A validated replan owns its existing handoff (including consultation).
+    if parked.iter().any(|w| w["decision"] == "deferred_replan") {
         return Ok(false);
     }
-    let mut opened = false;
-    for wait in waits(db, task, revision)? {
-        if !(wait["decision"].is_null() && decision_open(db, &wait)?) {
-            continue;
-        }
-        let id = field(&wait, "wait_id")?;
-        let snapshot = decision_snapshot(db, task, revision)?;
-        if decision_turns(db, task, id, &snapshot)? < NO_PROGRESS_TURNS
-            || repair_launch(db, task, id, &snapshot)?.1
-        {
-            continue;
-        }
-        let node = wait["node_id"].as_str().unwrap_or("").to_owned();
-        let recorded: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=? AND type=?
-             AND json_extract(payload_json,'$.wait_id')=? AND json_extract(payload_json,'$.decision_snapshot')=?)",
-            (task, NO_PROGRESS_EVENT, id, &snapshot),
-            |r| r.get(0),
-        )?;
-        if !recorded {
-            event_tx(
-                db,
-                task,
-                NO_PROGRESS_EVENT,
-                json!({"wait_id":id,"node":node,"revision":revision,"decision_snapshot":snapshot,
-                    "turns":NO_PROGRESS_TURNS}),
-            )?;
-        }
-        if !replanned_since_owner_input(db, task, &node)?
-            && domain::return_to_coordinator_for_tx(
-                db,
-                task,
-                REPLAN_REASON,
-                Some(&node),
-                json!({"dependency":{"wait_id":id,"node":node,"revision":revision,
-                    "decision_snapshot":snapshot,"checkpoint":wait["checkpoint"]}}),
-            )?
-        {
-            // The revision's waits and nodes are cancelled: nothing else to decide here.
-            return Ok(true);
-        }
-        opened |= crate::scheduler::retry::stall_pause_tx(
-            db,
-            task,
-            &node,
-            "dependency_no_progress",
-        )?;
+    let Some(dependencies) = settled_handoff(db, task, revision, &parked)? else {
+        return Ok(false);
+    };
+    let Some(first) = dependencies.first() else {
+        return Ok(false);
+    };
+    let node = field(first, "node")?;
+    let mut repeated = false;
+    for wait in &dependencies {
+        repeated |= replanned_since_owner_input(db, task, field(wait, "node")?)?;
     }
-    Ok(opened)
+    if !repeated && domain::return_dependencies_tx(db, task, &dependencies)? {
+        return Ok(true);
+    }
+    let mut unresolved = Vec::new();
+    for wait in &dependencies {
+        let id = field(wait, "node")?;
+        let rows = super::super::stall::unfinished(db, task, revision, Some(id))?;
+        if rows.is_empty() || !wait["checkpoint"].is_object() {
+            return crate::scheduler::retry::stall_pause_tx(db, task, id, REPLAN_REASON);
+        }
+        unresolved.extend(rows);
+    }
+    crate::scheduler::retry::stall_delivery_tx(
+        db,
+        task,
+        node,
+        REPLAN_REASON,
+        Some(json!({"revision":revision,"undelivered":unresolved,
+            "dependency":first,"dependencies":dependencies})),
+    )
 }
 
 /// Whether the runtime already replanned a dependency checkpoint of this node (by its
@@ -446,9 +503,11 @@ fn replanned_since_owner_input(db: &Connection, task: &str, node: &str) -> CoreR
     let base = crate::scheduler::retry::node_base(node);
     let nodes = db
         .prepare(
-            "SELECT json_extract(payload_json,'$.dependency.node') FROM runtime_events
-             WHERE task_id=?1 AND type='RETURNED_TO_COORDINATOR' AND json_extract(payload_json,'$.reason')=?2
-               AND id>coalesce((SELECT max(e.id) FROM runtime_events e WHERE e.task_id=?1
+            "SELECT json_extract(d.value,'$.node') FROM runtime_events r,
+               json_each(coalesce(json_extract(r.payload_json,'$.dependencies'),
+                 json_array(json_extract(r.payload_json,'$.dependency')))) d
+             WHERE r.task_id=?1 AND r.type='RETURNED_TO_COORDINATOR' AND json_extract(r.payload_json,'$.reason')=?2
+               AND r.id>coalesce((SELECT max(e.id) FROM runtime_events e WHERE e.task_id=?1
                  AND (e.type IN ('USER_STEERING','USER_ANSWER_RECEIVED','WORKER_USER_ANSWER_RECEIVED','TASK_REOPENED')
                    OR (e.type='OWNER_TASK_RESUMED' AND json_extract(e.payload_json,'$.runtime_pause') IS NOT NULL))),0)",
         )?
@@ -714,7 +773,9 @@ pub fn awaiting_decision(db: &Connection, task: &str, revision: i64) -> CoreResu
         }
     }
     // A node whose external job the runtime still watches has no live session and no claim.
-    blocked.extend(super::external_job_watch::holding_nodes(db, task, revision)?);
+    blocked.extend(super::external_job_watch::holding_nodes(
+        db, task, revision,
+    )?);
     Ok(blocked)
 }
 
@@ -760,8 +821,8 @@ pub fn continuation(
 ) -> CoreResult<Option<Value>> {
     Ok(waits(db, task, revision)?.into_iter().rev()
         .find(|w| w["status"] == "continued" && w["node_id"] == node && w["resumed_assignment"] == assignment)
-        .map(|w| json!({"wait_id":w["wait_id"],"checkpoint":w["checkpoint"],
-            "command_receipts":w["command_receipts"],"dependency":w["producer_result"],
+        .map(|mut w| json!({"wait_id":w["wait_id"],"checkpoint":w["checkpoint"],
+            "command_receipts":crate::lifecycle::worker_checks::historical_commands(w["command_receipts"].take()),"dependency":w["producer_result"],
             "decision":w["decision"],
             "instruction":"Resume at the checkpoint's next action. Inspect the producer's report and verify the result against the recorded criteria. command_receipts are historical context from the parked attempt: do not repeat a command only to learn its outcome.",
             "command_receipts_eligibility":crate::lifecycle::worker_checks::EARLIER_ATTEMPT_RECEIPT_RULE,
@@ -781,6 +842,121 @@ pub fn parked_predecessor(
         .rev()
         .find(|w| w["status"] == "parked" && w["node_id"] == node && w["decision"] == "linked")
         .and_then(|w| w["assignment_ref"].as_str().map(str::to_owned)))
+}
+
+/// Use the scheduler's actual graph, including runtime-added producer edges.
+/// A pending consumer of the blocked worker cannot run independently.
+pub(crate) fn independent_work(
+    db: &Connection,
+    task: &str,
+    revision: i64,
+    requester: Option<&str>,
+) -> CoreResult<bool> {
+    let (state, _) = domain::task_tx(db, task)?;
+    let stage = if state == TaskState::Reviewing {
+        "review"
+    } else {
+        "execution"
+    };
+    let graph = scheduler::ready_graph(db, task, revision, stage)?;
+    if (requester.is_some() && !graph.held.is_empty())
+        || graph
+            .nodes
+            .iter()
+            .any(|n| n.status == "running" && Some(n.id.as_str()) != requester)
+    {
+        return Ok(true);
+    }
+    for node in graph.ready {
+        if !scheduler::retry::exhausted(db, task, revision, &node)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Keep the worker's validated proposal on its own checkpoint. Scope changes
+/// can use a producer in the same graph. A new plan or senior consultation
+/// still needs ordinary recovery after independent work has drained.
+pub(crate) fn parallel_worker_checkpoint(
+    db: &Transaction<'_>,
+    task: &str,
+    revision: i64,
+    channel: &str,
+    operation: &str,
+    proposal: &Value,
+) -> CoreResult<Option<Value>> {
+    let worker = db
+        .query_row(
+            "SELECT c.assignment_id,c.attempt_id,c.owner_epoch FROM trusted_channels c
+         WHERE c.task_id=?1 AND c.channel_id=?2 AND c.role='worker'",
+            (task, channel),
+            |r| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((assignment, attempt, epoch)) = worker else {
+        return Ok(None);
+    };
+    let assignment = assignment.ok_or(CoreError::Refused("stale_worker_authority"))?;
+    let (node,session,stage) = db.query_row(
+        "SELECT n.node_id,p.engine_session_ref,n.stage FROM runtime_nodes n JOIN delegation_provisioning p
+         ON p.task_id=n.task_id AND p.idempotency_key=n.assignment_ref
+         WHERE n.task_id=? AND n.revision=? AND n.assignment_ref=? AND p.channel_id=?
+           AND p.attempt_id=? AND p.engine_session_ref IS NOT NULL",
+        (task,revision,&assignment,channel,&attempt),
+        |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?)),
+    ).optional()?.ok_or(CoreError::Refused("stale_worker_authority"))?;
+    let independent = independent_work(db, task, revision, Some(&node))?;
+    if !independent && !super::super::stall::obstacle_pending(db, task)? {
+        return Ok(None);
+    }
+    let local = independent && operation == "scope_request" && stage == "execution";
+    let reason = field(proposal, "reason")?;
+    let checkpoint = json!({"operation":operation,"scope":proposal["scope"],
+        "blocker_evidence":reason,"needed_result":reason,
+        "completed_work":"No completion claimed by this request.",
+        "next_action":if local {"Check the coordinator's prerequisite result against the original objective before continuing."}
+            else {"Resume planning from the accepted proposal after independent work settles."}});
+    if waits(db, task, revision)?.iter().any(|w| {
+        w["node_id"] == node
+            && (w["checkpoint"] == checkpoint
+                || matches!(
+                    w["status"].as_str(),
+                    Some("signalled" | "checkpoint" | "parked" | "ready")
+                ))
+    }) {
+        return refuse("dependency_handoff_checkpoint_already_used");
+    }
+    let mut wait = json!({"wait_id":format!("ww_{}",uuid::Uuid::new_v4().simple()),
+        "kind":"dependency","status":"checkpoint","task_id":task,"revision":revision,"node_id":node,
+        "assignment_ref":assignment,"attempt_id":attempt,"channel_id":channel,"owner_epoch":epoch,
+        "engine_session_ref":session,"created_at":crate::now(),"checkpoint":checkpoint});
+    if !local {
+        wait["decision"] = json!("deferred_replan");
+    }
+    let mut receipt = commit_checkpoint(db, task, revision, channel, &mut wait)?;
+    receipt["accepted"] = json!(true);
+    receipt["scope_granted"] = json!(false);
+    receipt["state"] = json!(domain::task_tx(db, task)?.0.as_str());
+    receipt["decision"] = json!(if local {
+        "dependency_handoff"
+    } else if operation == "escalation_request" {
+        "senior_consultation"
+    } else {
+        "replan"
+    });
+    if !local {
+        receipt["message"] = json!(
+            "End this turn. Cortex will settle independent work before starting the new plan."
+        );
+    }
+    Ok(Some(receipt))
 }
 
 pub fn checkpoint(
@@ -816,29 +992,43 @@ pub fn checkpoint(
                         && w["engine_session_ref"].as_str() == identity.session.as_deref()
                 })
                 .ok_or(CoreError::Refused("dependency_handoff_not_expected"))?;
-            let assignment = field(&wait, "assignment_ref")?;
-            if !super::valid_tx(db, &wait)? {
-                return refuse("stale_worker_authority");
-            }
-            super::check_mutation_tx(db, task, assignment)?;
-            crate::workspace::worktrees::assignments::checkpoint_available(
-                db,
-                task,
-                revision,
-                field(&wait, "node_id")?,
-                assignment,
-                identity.epoch,
-            )?;
-            let receipts = settled_receipts(db, task, channel)?
-                .ok_or(CoreError::Refused("dependency_handoff_effects_unsettled"))?;
             wait["checkpoint"]["completed_work"] = json!(field(args, "completed_work")?);
             wait["checkpoint"]["next_action"] = json!(field(args, "next_action")?);
-            wait["command_receipts"] = json!(receipts);
-            wait["status"] = json!("checkpoint");
-            change_tx(db, &mut wait)?;
-            Ok(json!({"wait_id":id,"status":"checkpoint_requested",
-            "message":"End this turn. Cortex will settle this process and resume your node when the dependency is available."}))
+            commit_checkpoint(db, task, revision, channel, &mut wait)
         },
+    )
+}
+
+fn commit_checkpoint(
+    db: &Transaction<'_>,
+    task: &str,
+    revision: i64,
+    channel: &str,
+    wait: &mut Value,
+) -> CoreResult<Value> {
+    let assignment = field(wait, "assignment_ref")?;
+    if !super::valid_tx(db, wait)? {
+        return refuse("stale_worker_authority");
+    }
+    super::check_mutation_tx(db, task, assignment)?;
+    crate::workspace::worktrees::assignments::checkpoint_available(
+        db,
+        task,
+        revision,
+        field(wait, "node_id")?,
+        assignment,
+        wait["owner_epoch"]
+            .as_i64()
+            .ok_or(CoreError::Refused("invalid_worker_wait"))?,
+    )?;
+    let receipts = settled_receipts(db, task, channel)?
+        .ok_or(CoreError::Refused("dependency_handoff_effects_unsettled"))?;
+    wait["command_receipts"] = json!(receipts);
+    wait["status"] = json!("checkpoint");
+    change_tx(db, wait)?;
+    Ok(
+        json!({"wait_id":wait["wait_id"],"status":"checkpoint_requested",
+    "message":"End this turn. Cortex will settle this process and resume your node when the dependency is available."}),
     )
 }
 
@@ -910,14 +1100,16 @@ fn producer_result(
          WHERE n.task_id=? AND n.revision=? AND n.node_id=? AND n.stage='execution' AND n.status='completed'
          ORDER BY e.id DESC LIMIT 1", (task,revision,producer), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     ).optional()?;
-    match row {
-        Some((assignment, report, event)) => Ok(Some(json!({
-            "node":producer,"assignment_ref":assignment,"report_ref":report,"event_id":event,"status":"completed",
-        }))),
+    let binding = match row {
+        Some(_) => row,
         None => super::super::plan::recovery_execution::retained_dependency(
             db, task, revision, producer,
-        ),
-    }
+        )?
+        .map(|r| (r.assignment, r.report, r.event)),
+    };
+    Ok(binding.map(|(assignment, report, event)| json!({
+        "node":producer,"assignment_ref":assignment,"report_ref":report,"event_id":event,"status":"completed",
+    })))
 }
 
 fn ready_result(

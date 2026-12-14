@@ -21,6 +21,24 @@ pub struct ConversationRow {
     pub kind: String,
     pub text: Option<String>,
     pub recorded_at: Option<String>,
+    /// The worker attempt this runtime row records (the history row's `workerDispatch`):
+    /// the feed's evidence that a worker ran, as opposed to the session's roster.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<WorkerAttempt>,
+}
+
+/// One recorded worker dispatch: which worker, which of its attempts, and how it ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkerAttempt {
+    pub worker_id: WorkerId,
+    pub attempt_id: String,
+    pub role_label: Option<String>,
+    /// `completed`, `failed` or `interrupted` once the attempt ended.
+    pub terminal_status: Option<String>,
+    /// A later row that only updates the original dispatch; it adds no feed entry.
+    #[serde(default)]
+    pub update_only: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]

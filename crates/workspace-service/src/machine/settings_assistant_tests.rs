@@ -849,8 +849,16 @@ fn preset_policy_keeps_quota_families_exact_and_requires_opencode_opt_in() {
             ],
         ),
     ] {
-        let (candidate, work) =
-            preset::compile(&view, &current, &selected, &[], goal, &Value::Null).unwrap();
+        let (candidate, work) = preset::compile(
+            &view,
+            &current,
+            &selected,
+            &[],
+            goal,
+            &Value::Null,
+            &Value::Null,
+        )
+        .unwrap();
         let routes = &candidate["routing"];
         let engines = &routes["engines"];
         assert_eq!(routes["providers"], json!([claude, codex]));
@@ -873,6 +881,75 @@ fn preset_policy_keeps_quota_families_exact_and_requires_opencode_opt_in() {
         }
         assert_eq!(engines[claude]["auto"], json!(claude_auto));
         assert_eq!(engines[codex]["auto"], json!(codex_auto));
+        // Full fixture tiers by class for every automatic model of the goal.
+        let tier_rows: Vec<(&str, &str, Value)> = match goal {
+            "saving" => vec![
+                (claude, "haiku", json!(["standard", "light"])),
+                (claude, "sonnet", json!(["deep", "standard"])),
+                (codex, luna, json!(["standard", "light"])),
+                (codex, terra, json!(["standard"])),
+                (codex, sol, json!(["deep", "standard"])),
+            ],
+            "balanced" => vec![
+                (claude, "haiku", json!(["standard", "light"])),
+                (claude, "opus", json!(["flagship", "deep", "standard"])),
+                (claude, "sonnet", json!(["deep", "standard"])),
+                (codex, luna, json!(["standard", "light"])),
+                (codex, terra, json!(["standard"])),
+                (codex, astra, json!(["flagship", "deep", "standard"])),
+                (codex, sol, json!(["deep", "standard"])),
+            ],
+            _ => vec![
+                (claude, "opus", json!(["flagship", "deep", "standard"])),
+                (claude, "sonnet", json!(["deep", "standard"])),
+                (codex, astra, json!(["flagship", "deep", "standard"])),
+                (codex, sol, json!(["deep", "standard"])),
+            ],
+        };
+        for (engine, id, tiers) in tier_rows {
+            assert_eq!(engines[engine]["tiers"][id], tiers, "{goal}/{id} tiers");
+        }
+        // Full fixture maximum effort for every automatic model of the goal.
+        let effort_rows: Vec<(&str, &str, &str)> = match goal {
+            "saving" => vec![
+                (claude, "haiku", "medium"),
+                (claude, "sonnet", "medium"),
+                (codex, luna, "medium"),
+                (codex, terra, "medium"),
+                (codex, sol, "medium"),
+            ],
+            "balanced" => vec![
+                (claude, "haiku", "medium"),
+                (claude, "opus", "high"),
+                (claude, "sonnet", "high"),
+                (codex, luna, "medium"),
+                (codex, terra, "high"),
+                (codex, astra, "high"),
+                (codex, sol, "high"),
+            ],
+            _ => vec![
+                (claude, "opus", "max"),
+                (claude, "sonnet", "xhigh"),
+                (codex, astra, "max"),
+                (codex, sol, "xhigh"),
+            ],
+        };
+        for (engine, id, maximum) in effort_rows {
+            assert_eq!(
+                engines[engine]["policy"][id]["maxEffort"], maximum,
+                "{goal}/{id} maxEffort"
+            );
+        }
+        for (engine, id, floor) in match goal {
+            "balanced" => vec![(claude, "opus", "medium"), (codex, astra, "medium")],
+            "quality" => vec![(claude, "opus", "high"), (codex, astra, "high")],
+            _ => vec![],
+        } {
+            assert_eq!(
+                engines[engine]["policy"][id]["effortFloor"], floor,
+                "{goal}/{id} effortFloor"
+            );
+        }
         for key in ["auto", "quota"] {
             assert_eq!(engines[open_code][key], json!([]));
         }
@@ -1021,6 +1098,23 @@ fn preset_policy_keeps_quota_families_exact_and_requires_opencode_opt_in() {
                 }
             );
         }
+        if goal == "quality" {
+            // The effective policy allows `max` only on the flagship tier; the
+            // generated profile has no per-work-kind effort field.
+            for (engine, id) in [(claude, "opus"), (codex, astra)] {
+                assert_eq!(engines[engine]["policy"][id]["maxEffort"], "max");
+                assert_eq!(
+                    engines[engine]["policy"][id]["tierEfforts"]["flagship"]["max"],
+                    "max"
+                );
+                for tier in ["deep", "standard"] {
+                    assert_ne!(
+                        engines[engine]["policy"][id]["tierEfforts"][tier]["max"], "max",
+                        "{goal}/{id}/{tier}"
+                    );
+                }
+            }
+        }
         let windows = |engine| {
             each(&engines[engine]["quota"])
                 .map(|w| (w["window"].as_str().unwrap(), w["models"].clone()))
@@ -1065,7 +1159,33 @@ fn preset_policy_keeps_quota_families_exact_and_requires_opencode_opt_in() {
             "target":{"kind":"saved_profile","name":"comparison"}}))
             .unwrap();
         let sections = &preview["preview"]["sections"];
+        for name in ["routing", "user_defaults"] {
+            assert_eq!(
+                section(sections, name)["disposition"],
+                "changed",
+                "{goal}/{name}"
+            );
+        }
         assert_eq!(section(sections, "mcp_policy")["disposition"], "unchanged");
+        // The fixture's two subscription connections start at 4 slots; Quality's
+        // cap is also 4 and never raises an existing limit.
+        let limits = section(sections, "connection_limits");
+        let slots = if goal == "quality" { 0 } else { 2 };
+        assert_eq!(limits["active"]["count"], slots, "{goal}");
+        assert_eq!(
+            limits["disposition"],
+            if slots == 0 { "unchanged" } else { "changed" },
+            "{goal}"
+        );
+        let cap = match goal {
+            "saving" => 1,
+            "balanced" => 2,
+            _ => 4,
+        };
+        for row in each(&limits["active"]["slots"]) {
+            assert_eq!(row["before"], 4, "{goal}");
+            assert_eq!(row["after"], cap, "{goal}");
+        }
         assert!(each(&preview["preview"]["reasons"])
             .any(|reason| reason.as_str().unwrap().contains("not applicable")));
         for name in ["model_availability", "auxiliary_models"] {
@@ -1109,6 +1229,7 @@ fn preset_policy_keeps_quota_families_exact_and_requires_opencode_opt_in() {
         &[open.clone()],
         "balanced",
         &Value::Null,
+        &Value::Null,
     )
     .unwrap();
     assert_eq!(
@@ -1126,6 +1247,7 @@ fn preset_policy_keeps_quota_families_exact_and_requires_opencode_opt_in() {
         &selected,
         &[open.clone()],
         "quality",
+        &Value::Null,
         &Value::Null,
     )
     .unwrap();
@@ -1199,6 +1321,912 @@ fn preset_policy_keeps_quota_families_exact_and_requires_opencode_opt_in() {
     );
     assert_eq!(f.act(json!({"action":"start","goal":"saving","models":[{"engine":"opencode","id":"openkodo/demo"}]}))
         .unwrap_err().code,"insufficient_coordinator_models");
+}
+
+/// A passive observation with only Claude's shared weekly window must not collapse
+/// the saved reference's separate family quotas into one aggregate mapping.
+#[test]
+fn preset_keeps_reference_family_quotas_under_an_aggregate_only_observation() {
+    let f = Fixture::new();
+    let models = f.inventory();
+    let owner = f.root.join("config/cortex");
+    let profiles_path = owner.join("routing-profiles.json");
+    let view = config_read::read_passive(&f.config).unwrap();
+    config_action::action(
+        &f.config,
+        &json!({"action":"profile","verb":"create","name":"infinity",
+            "expected_revision":view["tokens"]["routing_profiles"],
+            "expected_revisions":view["tokens"]["profile_sections"]}),
+        Instant::now() + Duration::from_secs(5),
+    )
+    .unwrap();
+    let mut saved: Value = serde_json::from_slice(&std::fs::read(&profiles_path).unwrap()).unwrap();
+    let family_quota = json!({
+        "claude-agent-acp":[
+            {"window":"seven_day","models":["opus","sonnet","haiku"]},
+            {"window":"seven_day_opus","models":["opus"]},
+            {"window":"seven_day_sonnet","models":["sonnet","claude-sonnet-5"]},
+            {"window":"seven_day_haiku","models":["haiku"]},
+            {"window":"seven_day_fable","models":["fable"]}
+        ]
+    });
+    saved["profiles"]["infinity"]["settings"]["routing"]["quota_windows"] = family_quota.clone();
+    f.write_private(&profiles_path, &saved);
+    let reference_bytes = std::fs::read(&profiles_path).unwrap();
+    // The passive provider view carries only the shared Claude weekly window.
+    let claude = "claude-agent-acp";
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let state = config_read::environment(&f.config).unwrap().state;
+    f.write_private(
+        &state.join("cortex/quota/cn_000000000000.json"),
+        &json!({"seven_day":{"used":12.5,"resets_at":(now + 86_400) as f64,"window_minutes":10_080}}),
+    );
+    let observed = config_read::read_passive(&f.config).unwrap();
+    assert_eq!(
+        each(&observed["config"]["quotaObserved"][claude])
+            .map(|r| r["window"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["seven_day"]
+    );
+    let current = f.owner_checks(None).surface_values(&observed);
+    let selected = selection_param(&observed, &json!({"models":models}))
+        .unwrap()
+        .unwrap();
+    let quota = |candidate: &Value, engine: &str| {
+        each(&candidate["routing"]["engines"][engine]["quota"])
+            .map(|w| {
+                (
+                    w["window"].as_str().unwrap().to_owned(),
+                    w["models"].clone(),
+                )
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let expect = |rows: Vec<(&str, Vec<&str>)>| {
+        rows.into_iter()
+            .map(|(window, members)| (window.to_owned(), json!(members)))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    // Spend first leaves Opus manual-only, so only the sonnet and haiku family
+    // windows apply; the obsolete fable window is never resurrected.
+    let (saving, _) = preset::compile(
+        &observed,
+        &current,
+        &selected,
+        &[],
+        "saving",
+        &Value::Null,
+        &family_quota,
+    )
+    .unwrap();
+    assert_eq!(
+        quota(&saving, claude),
+        expect(vec![
+            ("seven_day", vec!["haiku", "sonnet"]),
+            ("seven_day_haiku", vec!["haiku"]),
+            ("seven_day_sonnet", vec!["sonnet"]),
+        ])
+    );
+    assert_eq!(quota(&saving, "codex-acp"), expect(vec![]));
+    // Balanced keeps every automatic family.
+    let (balanced, _) = preset::compile(
+        &observed,
+        &current,
+        &selected,
+        &[],
+        "balanced",
+        &Value::Null,
+        &family_quota,
+    )
+    .unwrap();
+    assert_eq!(
+        quota(&balanced, claude),
+        expect(vec![
+            ("seven_day", vec!["haiku", "opus", "sonnet"]),
+            ("seven_day_haiku", vec!["haiku"]),
+            ("seven_day_opus", vec!["opus"]),
+            ("seven_day_sonnet", vec!["sonnet"]),
+        ])
+    );
+    assert_eq!(quota(&balanced, "codex-acp"), expect(vec![]));
+    // Quality first leaves haiku manual-only, so it gets no haiku window.
+    let (quality, _) = preset::compile(
+        &observed,
+        &current,
+        &selected,
+        &[],
+        "quality",
+        &Value::Null,
+        &family_quota,
+    )
+    .unwrap();
+    assert_eq!(
+        quota(&quality, claude),
+        expect(vec![
+            ("seven_day", vec!["opus", "sonnet"]),
+            ("seven_day_opus", vec!["opus"]),
+            ("seven_day_sonnet", vec!["sonnet"]),
+        ])
+    );
+    assert_eq!(quota(&quality, "codex-acp"), expect(vec![]));
+    // Compare uses the same rules, writes no profile or pending card, and leaves
+    // the reference bytes untouched.
+    let routing_before = std::fs::read(owner.join("routing.json")).unwrap();
+    let compared = f
+        .act(json!({"action":"compare","goal":"balanced","models":models,
+            "target":{"kind":"saved_profile","name":"balance"}}))
+        .unwrap();
+    assert_eq!(compared["comparison"]["goal"], "balanced");
+    assert_eq!(compared["comparison"]["models"], pairs_json(&selected));
+    assert!(compared["comparison"].get("id").is_none());
+    assert_eq!(std::fs::read(&profiles_path).unwrap(), reference_bytes);
+    assert_eq!(
+        std::fs::read(owner.join("routing.json")).unwrap(),
+        routing_before
+    );
+    assert!(f.act(json!({"action":"history"})).unwrap()["chat"]["preview"].is_null());
+    // Every goal compares and stages with the same reference rules; the staged
+    // projection is the comparison minus its identity. Confirm recomputes and
+    // keeps the exact family windows in the saved profile.
+    let mut applied = Value::Null;
+    for goal in ["saving", "balanced", "quality"] {
+        let target = json!({"kind":"saved_profile","name":format!("{goal}-profile")});
+        let compared = f
+            .act(json!({"action":"compare","goal":goal,"models":models,"target":target}))
+            .unwrap();
+        assert_eq!(compared["comparison"]["reference"], "present", "{goal}");
+        assert_eq!(
+            compared["comparison"]["sections"].as_array().unwrap().len(),
+            6,
+            "{goal}"
+        );
+        let staged = f
+            .act(json!({"action":"start","goal":goal,"models":models,"target":target}))
+            .unwrap();
+        let mut shown = staged["preview"].clone();
+        shown.as_object_mut().unwrap().remove("id");
+        assert_eq!(
+            compared["comparison"], shown,
+            "{goal}: compare and staged differ"
+        );
+        if goal == "balanced" {
+            applied = f
+                .act(json!({"action":"confirm","previewId":staged["preview"]["id"]}))
+                .unwrap();
+        }
+    }
+    assert_eq!(applied["applied"]["profile"]["kind"], "created_inactive");
+    let after: Value = serde_json::from_slice(&std::fs::read(&profiles_path).unwrap()).unwrap();
+    assert_eq!(
+        after["profiles"]["infinity"]["settings"]["routing"]["quota_windows"],
+        family_quota
+    );
+    assert_eq!(
+        after["profiles"]["balanced-profile"]["settings"]["routing"]["quota_windows"],
+        json!({"claude-agent-acp":[
+            {"window":"seven_day","models":["haiku","opus","sonnet"]},
+            {"window":"seven_day_haiku","models":["haiku"]},
+            {"window":"seven_day_opus","models":["opus"]},
+            {"window":"seven_day_sonnet","models":["sonnet"]}
+        ]})
+    );
+    assert!(!after["profiles"]["balanced-profile"]
+        .to_string()
+        .contains("fable"));
+}
+
+/// The three corrected goals land on their own exact pre-existing inactive names:
+/// the aggregate-only Claude observation keeps the saved reference's separate
+/// family windows, a readable comparison writes nothing, and Confirm replaces only
+/// the intended inactive profile. Every seed and readback here is the disposable
+/// fixture, never the owner's settings.
+#[test]
+fn corrected_goals_replace_their_exact_names_with_reference_family_quotas() {
+    let f = Fixture::new();
+    let models = f.inventory();
+    let owner = f.root.join("config/cortex");
+    let profiles_path = owner.join("routing-profiles.json");
+    let view = config_read::read_passive(&f.config).unwrap();
+    config_action::action(
+        &f.config,
+        &json!({"action":"profile","verb":"create","name":"infinity",
+            "expected_revision":view["tokens"]["routing_profiles"],
+            "expected_revisions":view["tokens"]["profile_sections"]}),
+        Instant::now() + Duration::from_secs(5),
+    )
+    .unwrap();
+    let family_quota = json!({
+        "claude-agent-acp":[
+            {"window":"seven_day","models":["opus","sonnet","haiku"]},
+            {"window":"seven_day_opus","models":["opus"]},
+            {"window":"seven_day_sonnet","models":["sonnet","claude-sonnet-5"]},
+            {"window":"seven_day_haiku","models":["haiku"]},
+            {"window":"seven_day_fable","models":["fable"]}
+        ]
+    });
+    let mut seeded_doc: Value =
+        serde_json::from_slice(&std::fs::read(&profiles_path).unwrap()).unwrap();
+    seeded_doc["profiles"]["infinity"]["settings"]["routing"]["quota_windows"] =
+        family_quota.clone();
+    f.write_private(&profiles_path, &seeded_doc);
+    // The passive provider view carries only Claude's shared weekly window.
+    let claude = "claude-agent-acp";
+    let codex = "codex-acp";
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let state = config_read::environment(&f.config).unwrap().state;
+    f.write_private(
+        &state.join("cortex/quota/cn_000000000000.json"),
+        &json!({"seven_day":{"used":12.5,"resets_at":(now + 86_400) as f64,"window_minutes":10_080}}),
+    );
+    let observed = config_read::read_passive(&f.config).unwrap();
+    assert_eq!(
+        each(&observed["config"]["quotaObserved"][claude])
+            .map(|row| row["window"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["seven_day"]
+    );
+    let machine_files = [
+        "routing.json",
+        "defaults.json",
+        "connections.json",
+        "mcp-servers.json",
+        "model-availability.json",
+        "auxiliary-models.json",
+    ];
+    let machine_bytes = || machine_files.map(|name| std::fs::read(owner.join(name)).ok());
+    let profiles =
+        || -> Value { serde_json::from_slice(&std::fs::read(&profiles_path).unwrap()).unwrap() };
+    let stage = |goal: &str, name: &str| {
+        f.act(json!({"action":"start","goal":goal,"models":models,
+            "target":{"kind":"saved_profile","name":name,"replace":true}}))
+            .map(|reply| reply["preview"].clone())
+    };
+    let compare = |goal: &str, name: &str| {
+        f.act(json!({"action":"compare","goal":goal,"models":models,
+            "target":{"kind":"saved_profile","name":name,"replace":true}}))
+            .map(|reply| reply["comparison"].clone())
+    };
+    let confirm = |preview: &Value| f.act(json!({"action":"confirm","previewId":preview["id"]}));
+    // A distinct pre-existing value per target, created through the production Confirm.
+    for (name, seed) in [
+        ("economy", "quality"),
+        ("balance", "saving"),
+        ("quality", "balanced"),
+    ] {
+        let created = confirm(&stage(seed, name).unwrap()).unwrap();
+        assert_eq!(created["applied"]["profile"]["kind"], "created_inactive");
+        assert_eq!(created["applied"]["profile"]["name"], name);
+        assert_eq!(created["applied"]["profile"]["activated"], false);
+    }
+    let before_goals = profiles();
+    assert_eq!(before_goals["active"], "infinity");
+    let infinity = before_goals["profiles"]["infinity"].clone();
+    let active = machine_bytes();
+    let mut seen: Vec<Value> = Vec::new();
+    for name in ["economy", "balance", "quality"] {
+        let value = before_goals["profiles"][name]["settings"].clone();
+        assert!(
+            !seen.contains(&value),
+            "{name}: pre-existing value is not distinct"
+        );
+        seen.push(value);
+    }
+    let mut report = Vec::new();
+    for (goal, name) in [
+        ("saving", "economy"),
+        ("balanced", "balance"),
+        ("quality", "quality"),
+    ] {
+        let prior = profiles();
+        assert_eq!(prior["active"], "infinity", "{goal}: the selection changed");
+        assert_eq!(
+            prior["profiles"]["infinity"], infinity,
+            "{goal}: infinity changed"
+        );
+        let prior_bytes = std::fs::read(&profiles_path).unwrap();
+        // An existing name still needs the explicit replacement choice; the refusal
+        // writes no profile and stages nothing.
+        let refusal = f
+            .act(json!({"action":"start","goal":goal,"models":models,
+                "target":{"kind":"saved_profile","name":name}}))
+            .unwrap_err();
+        assert_eq!(refusal.code, "profile_exists", "{goal}");
+        assert_eq!(
+            std::fs::read(&profiles_path).unwrap(),
+            prior_bytes,
+            "{goal}"
+        );
+        assert_eq!(machine_bytes(), active, "{goal}");
+        assert!(f.act(json!({"action":"history"})).unwrap()["chat"]["preview"].is_null());
+        let (claude_auto, codex_auto, coordinator, coordinator_engine, effort) = match goal {
+            "saving" => (
+                json!(["haiku", "sonnet"]),
+                json!(["gpt-6-luna", "gpt-6.1-terra", "gpt-6.2-sol"]),
+                "gpt-6.1-terra",
+                codex,
+                "medium",
+            ),
+            "balanced" => (
+                json!(["haiku", "opus", "sonnet"]),
+                json!([
+                    "gpt-6-luna",
+                    "gpt-6.1-terra",
+                    "gpt-6.2-astra",
+                    "gpt-6.2-sol"
+                ]),
+                "opus",
+                claude,
+                "medium",
+            ),
+            _ => (
+                json!(["opus", "sonnet"]),
+                json!(["gpt-6.2-astra", "gpt-6.2-sol"]),
+                "gpt-6.2-astra",
+                codex,
+                "high",
+            ),
+        };
+        // A comparison reports the same proposal and writes no settings or profile.
+        let comparison = compare(goal, name).unwrap();
+        assert_eq!(
+            std::fs::read(&profiles_path).unwrap(),
+            prior_bytes,
+            "{goal}: compare wrote profiles"
+        );
+        assert_eq!(
+            machine_bytes(),
+            active,
+            "{goal}: compare wrote machine settings"
+        );
+        assert!(
+            comparison.get("id").is_none(),
+            "{goal}: a comparison has no preview identity"
+        );
+        assert_eq!(comparison["reference"], "present", "{goal}");
+        assert_eq!(
+            comparison["sections"].as_array().unwrap().len(),
+            6,
+            "{goal}"
+        );
+        assert_eq!(comparison["target"]["replace"], true, "{goal}");
+        assert_eq!(comparison["automationModels"], json!([]), "{goal}");
+        assert_eq!(
+            comparison["manualOnlyAutomationModels"],
+            json!([]),
+            "{goal}"
+        );
+        assert!(f.act(json!({"action":"history"})).unwrap()["chat"]["preview"].is_null());
+        let section = |name: &str| {
+            each(&comparison["sections"])
+                .find(|row| row["section"] == name)
+                .unwrap()
+        };
+        assert_eq!(
+            section("routing")["infinity"]["status"],
+            "compared",
+            "{goal}"
+        );
+        assert!(
+            each(&section("routing")["infinity"]["sections"]).any(|row| {
+                row["section"] == "quota_windows" && row["count"].as_u64().unwrap() > 0
+            }),
+            "{goal}: the reference family quotas were not compared"
+        );
+        assert_eq!(
+            section("user_defaults")["infinity"]["status"],
+            "compared",
+            "{goal}"
+        );
+        assert_eq!(section("mcp_policy")["disposition"], "unchanged", "{goal}");
+        assert_eq!(
+            section("mcp_policy")["infinity"]["status"],
+            "compared",
+            "{goal}"
+        );
+        let limits = section("connection_limits");
+        assert_eq!(limits["infinity"]["status"], "compared", "{goal}");
+        assert_eq!(
+            limits["infinity"]["count"],
+            if goal == "quality" { 0 } else { 2 },
+            "{goal}: reference limits"
+        );
+        for whole in ["model_availability", "auxiliary_models"] {
+            assert_eq!(
+                section(whole)["disposition"],
+                "global_only_not_saved",
+                "{goal}/{whole}"
+            );
+            assert_eq!(
+                section(whole)["infinity"]["status"],
+                "global_only",
+                "{goal}/{whole}"
+            );
+        }
+        // The staged preview is that comparison plus its own preview identity.
+        let staged = stage(goal, name).unwrap();
+        assert_eq!(
+            std::fs::read(&profiles_path).unwrap(),
+            prior_bytes,
+            "{goal}: staging wrote profiles"
+        );
+        assert_eq!(
+            machine_bytes(),
+            active,
+            "{goal}: staging wrote machine settings"
+        );
+        let mut shown = staged.clone();
+        shown.as_object_mut().unwrap().remove("id");
+        assert_eq!(comparison, shown, "{goal}: compare and staged differ");
+        // Confirm exactly that preview, then read the saved profile back from disk.
+        let applied = confirm(&staged).unwrap();
+        assert_eq!(applied["applied"]["profile"]["kind"], "replaced", "{goal}");
+        assert_eq!(applied["applied"]["profile"]["name"], name, "{goal}");
+        assert_eq!(applied["applied"]["profile"]["activated"], false, "{goal}");
+        let after = profiles();
+        assert_eq!(after["active"], "infinity", "{goal}: the selection changed");
+        assert_eq!(
+            after["profiles"]["infinity"], infinity,
+            "{goal}: infinity changed"
+        );
+        assert_eq!(machine_bytes(), active, "{goal}: active settings changed");
+        let settings = &after["profiles"][name]["settings"];
+        assert_ne!(
+            settings, &prior["profiles"][name]["settings"],
+            "{goal}: the target was not replaced"
+        );
+        let routing = &settings["routing"];
+        assert_eq!(
+            routing["providers"],
+            json!([claude, codex]),
+            "{goal}: providers"
+        );
+        assert_eq!(
+            routing["models"].get("opencode"),
+            None,
+            "{goal}: OpenCode gained automation"
+        );
+        assert_eq!(
+            routing["enabled"]["opencode"],
+            json!(["openkodo/demo"]),
+            "{goal}: manual-only models stay enabled"
+        );
+        assert_eq!(
+            routing["models"][claude]["auto"], claude_auto,
+            "{goal}: Claude auto"
+        );
+        assert_eq!(
+            routing["models"][codex]["auto"], codex_auto,
+            "{goal}: Codex auto"
+        );
+        // Separate applicable Claude family windows: exact members and exclusions.
+        let windows = |engine: &str| {
+            each(&routing["quota_windows"][engine])
+                .map(|row| {
+                    (
+                        row["window"].as_str().unwrap().to_owned(),
+                        row["models"].clone(),
+                    )
+                })
+                .collect::<std::collections::BTreeMap<String, Value>>()
+        };
+        let expected_windows: Vec<(&str, Vec<&str>)> = match goal {
+            "saving" => vec![
+                ("seven_day", vec!["haiku", "sonnet"]),
+                ("seven_day_haiku", vec!["haiku"]),
+                ("seven_day_sonnet", vec!["sonnet"]),
+            ],
+            "balanced" => vec![
+                ("seven_day", vec!["haiku", "opus", "sonnet"]),
+                ("seven_day_haiku", vec!["haiku"]),
+                ("seven_day_opus", vec!["opus"]),
+                ("seven_day_sonnet", vec!["sonnet"]),
+            ],
+            _ => vec![
+                ("seven_day", vec!["opus", "sonnet"]),
+                ("seven_day_opus", vec!["opus"]),
+                ("seven_day_sonnet", vec!["sonnet"]),
+            ],
+        };
+        assert_eq!(
+            windows(claude),
+            expected_windows
+                .into_iter()
+                .map(|(window, members)| (window.to_owned(), json!(members)))
+                .collect::<std::collections::BTreeMap<_, _>>(),
+            "{goal}: Claude family windows"
+        );
+        assert!(
+            windows(codex).is_empty(),
+            "{goal}: unexpected Codex windows"
+        );
+        assert_eq!(
+            windows(claude).contains_key("seven_day_opus"),
+            goal != "saving",
+            "{goal}: Opus window"
+        );
+        assert_eq!(
+            windows(claude).contains_key("seven_day_haiku"),
+            goal != "quality",
+            "{goal}: Haiku window"
+        );
+        for stale in ["fable", "claude-sonnet-5"] {
+            assert!(
+                !settings.to_string().contains(stale),
+                "{goal}: resurrected {stale}"
+            );
+        }
+        let tiers: Vec<(&str, &str, Value)> = match goal {
+            "saving" => vec![
+                (claude, "haiku", json!(["standard", "light"])),
+                (claude, "sonnet", json!(["deep", "standard"])),
+                (codex, "gpt-6-luna", json!(["standard", "light"])),
+                (codex, "gpt-6.1-terra", json!("standard")),
+                (codex, "gpt-6.2-sol", json!(["deep", "standard"])),
+            ],
+            "balanced" => vec![
+                (claude, "haiku", json!(["standard", "light"])),
+                (claude, "opus", json!(["flagship", "deep", "standard"])),
+                (claude, "sonnet", json!(["deep", "standard"])),
+                (codex, "gpt-6-luna", json!(["standard", "light"])),
+                (codex, "gpt-6.1-terra", json!("standard")),
+                (
+                    codex,
+                    "gpt-6.2-astra",
+                    json!(["flagship", "deep", "standard"]),
+                ),
+                (codex, "gpt-6.2-sol", json!(["deep", "standard"])),
+            ],
+            _ => vec![
+                (claude, "opus", json!(["flagship", "deep", "standard"])),
+                (claude, "sonnet", json!(["deep", "standard"])),
+                (
+                    codex,
+                    "gpt-6.2-astra",
+                    json!(["flagship", "deep", "standard"]),
+                ),
+                (codex, "gpt-6.2-sol", json!(["deep", "standard"])),
+            ],
+        };
+        for (engine, id, value) in tiers {
+            assert_eq!(
+                routing["models"][engine]["tiers"][id], value,
+                "{goal}/{id} tiers"
+            );
+        }
+        let efforts: Vec<(&str, &str, &str, &str)> = match goal {
+            "saving" => vec![
+                (claude, "haiku", "low", "medium"),
+                (claude, "sonnet", "low", "medium"),
+                (codex, "gpt-6-luna", "low", "medium"),
+                (codex, "gpt-6.1-terra", "low", "medium"),
+                (codex, "gpt-6.2-sol", "low", "medium"),
+            ],
+            "balanced" => vec![
+                (claude, "haiku", "low", "medium"),
+                (claude, "opus", "medium", "high"),
+                (claude, "sonnet", "low", "high"),
+                (codex, "gpt-6-luna", "low", "medium"),
+                (codex, "gpt-6.1-terra", "low", "high"),
+                (codex, "gpt-6.2-astra", "medium", "high"),
+                (codex, "gpt-6.2-sol", "low", "high"),
+            ],
+            _ => vec![
+                (claude, "opus", "high", "max"),
+                (claude, "sonnet", "low", "xhigh"),
+                (codex, "gpt-6.2-astra", "high", "max"),
+                (codex, "gpt-6.2-sol", "low", "xhigh"),
+            ],
+        };
+        for (engine, id, floor, maximum) in efforts {
+            let policy = &routing["models"][engine]["policy"][id];
+            assert_eq!(policy["effort_floor"], floor, "{goal}/{id} floor");
+            assert_eq!(policy["max_effort"], maximum, "{goal}/{id} max");
+            let flagship = goal == "quality" && matches!(id, "opus" | "gpt-6.2-astra");
+            assert_eq!(
+                policy["max_effort"] == "max",
+                flagship,
+                "{goal}/{id}: max only on a flagship"
+            );
+            if flagship {
+                assert_eq!(
+                    policy["tier_efforts"]["flagship"]["max"], "max",
+                    "{goal}/{id}"
+                );
+                for lower in ["deep", "standard"] {
+                    assert_ne!(
+                        policy["tier_efforts"][lower]["max"], "max",
+                        "{goal}/{id}/{lower}"
+                    );
+                }
+            }
+        }
+        let defaults = &settings["user_defaults"]["defaults"];
+        assert_eq!(
+            defaults["coordinator"]["engine"], coordinator_engine,
+            "{goal}"
+        );
+        assert_eq!(defaults["coordinator"]["model"], coordinator, "{goal}");
+        assert_eq!(
+            defaults["coordinator"]["parameters"]["thought_level"], effort,
+            "{goal}: coordinator effort"
+        );
+        assert_eq!(
+            staged["coordinator"]["engine"], coordinator_engine,
+            "{goal}"
+        );
+        assert_eq!(staged["coordinator"]["model"], coordinator, "{goal}");
+        assert_eq!(staged["coordinator"]["effort"], effort, "{goal}");
+        let coordinators = routing["coordinator_models"].as_array().unwrap();
+        let expected_coordinators: Vec<&str> = match goal {
+            "saving" => vec!["gpt-6.1-terra", "gpt-6.2-sol"],
+            "balanced" => vec!["opus", "gpt-6.2-sol", "gpt-6.2-astra", "sonnet"],
+            _ => vec!["gpt-6.2-astra", "opus", "gpt-6.2-sol", "sonnet"],
+        };
+        assert_eq!(
+            coordinators
+                .iter()
+                .map(|row| row["model"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            expected_coordinators,
+            "{goal}: coordinator models"
+        );
+        assert_eq!(coordinators[0]["engine"], coordinator_engine, "{goal}");
+        assert_eq!(coordinators[0]["model"], coordinator, "{goal}");
+        for row in coordinators {
+            let engine = row["engine"].as_str().unwrap();
+            assert!(
+                each(&routing["models"][engine]["auto"]).any(|m| m == &row["model"]),
+                "{goal}: coordinator outside the automatic pool"
+            );
+            assert!(
+                !row["tiers"].to_string().contains("\"max\":\"max\""),
+                "{goal}: coordinator advertises max"
+            );
+        }
+        // The effective role intent: Codex implements, Claude reviews, a flagship
+        // designs, and an implementation backup is a preferred_when condition.
+        let work = &staged["work"];
+        let choice = |kind: &str| {
+            (
+                work[kind]["primary"]["engine"].as_str().unwrap().to_owned(),
+                work[kind]["primary"]["model"].as_str().unwrap().to_owned(),
+                work[kind]["backup"]["engine"].as_str().unwrap().to_owned(),
+                work[kind]["backup"]["model"].as_str().unwrap().to_owned(),
+            )
+        };
+        let roles: Vec<(&str, (&str, &str, &str, &str))> = match goal {
+            "saving" => vec![
+                ("implementation", (codex, "gpt-6.1-terra", claude, "sonnet")),
+                ("review", (claude, "sonnet", codex, "gpt-6.2-sol")),
+                ("design", (codex, "gpt-6.2-sol", codex, "gpt-6.1-terra")),
+                ("investigation", (codex, "gpt-6-luna", claude, "haiku")),
+            ],
+            "balanced" => vec![
+                ("implementation", (codex, "gpt-6.2-sol", claude, "sonnet")),
+                ("review", (claude, "sonnet", codex, "gpt-6.2-sol")),
+                ("design", (claude, "opus", codex, "gpt-6.2-astra")),
+                ("investigation", (claude, "haiku", codex, "gpt-6-luna")),
+            ],
+            _ => vec![
+                (
+                    "implementation",
+                    (codex, "gpt-6.2-sol", codex, "gpt-6.2-astra"),
+                ),
+                ("review", (claude, "opus", claude, "sonnet")),
+                ("design", (codex, "gpt-6.2-astra", claude, "opus")),
+                ("investigation", (codex, "gpt-6.2-sol", claude, "sonnet")),
+            ],
+        };
+        for (kind, expected) in roles {
+            assert_eq!(
+                choice(kind),
+                (
+                    expected.0.to_owned(),
+                    expected.1.to_owned(),
+                    expected.2.to_owned(),
+                    expected.3.to_owned()
+                ),
+                "{goal}/{kind}"
+            );
+        }
+        let implementation = choice("implementation");
+        assert_eq!(implementation.0, codex, "{goal}: implementation is Codex");
+        assert_eq!(choice("review").0, claude, "{goal}: review is Claude");
+        assert!(
+            work["implementation"]["backupCondition"]
+                .as_str()
+                .unwrap()
+                .contains("unavailable"),
+            "{goal}: implementation backup condition"
+        );
+        for kind in preset::WORK {
+            let (primary_engine, primary_model, backup_engine, backup_model) = choice(kind);
+            let primary = &routing["models"][&primary_engine]["policy"][&primary_model];
+            let backup = &routing["models"][&backup_engine]["policy"][&backup_model];
+            assert!(
+                each(&primary["preferred_for"]).any(|known| known == kind),
+                "{goal}/{kind}: primary has no preferred_for"
+            );
+            let condition = format!("{kind}={primary_engine}/{primary_model}");
+            let preferred_when = backup["preferred_when"].as_str().unwrap();
+            assert!(
+                preferred_when.starts_with("cortex-backup:"),
+                "{goal}/{kind}: backup is an equal preference"
+            );
+            assert!(
+                preferred_when.contains(&condition),
+                "{goal}/{kind}: backup condition {preferred_when}"
+            );
+            assert_ne!(
+                (&primary_engine, &primary_model),
+                (&backup_engine, &backup_model),
+                "{goal}/{kind}"
+            );
+        }
+        // Limits follow the goal only on the subscription providers' connections.
+        let cap = match goal {
+            "saving" => 1,
+            "balanced" => 2,
+            _ => 4,
+        };
+        for connection in ["cn_000000000000", "cn_000000000001"] {
+            assert_eq!(
+                settings["connections"][connection]["max_concurrent_sessions"], cap,
+                "{goal}/{connection}"
+            );
+        }
+        assert_eq!(
+            settings["connections"]["cn_000000000002"]["max_concurrent_sessions"], 4,
+            "{goal}: a manual-only connection's cap changed"
+        );
+        for whole in ["model_availability", "auxiliary_models", "mcp_servers"] {
+            assert!(
+                settings.get(whole).is_none(),
+                "{goal}: {whole} is machine-wide and must not be saved"
+            );
+        }
+        // Only the intended inactive target changed.
+        let mut prior_map = prior["profiles"].clone();
+        let mut after_map = after["profiles"].clone();
+        prior_map.as_object_mut().unwrap().remove(name);
+        after_map.as_object_mut().unwrap().remove(name);
+        assert_eq!(after_map, prior_map, "{goal}: an unrelated profile changed");
+        let effort_rows = |engine: &str| {
+            routing["models"][engine]["policy"]
+                .as_object()
+                .map(|policy| {
+                    policy
+                        .iter()
+                        .map(|(id, row)| {
+                            (
+                                id.clone(),
+                                json!({"floor": row["effort_floor"], "max": row["max_effort"]}),
+                            )
+                        })
+                        .collect::<serde_json::Map<_, _>>()
+                })
+                .unwrap_or_default()
+        };
+        let compact_sections: Vec<Value> = comparison["sections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                let mut out = json!({
+                    "section": row["section"],
+                    "disposition": row["disposition"],
+                    "active_changed": row["active"]["count"],
+                    "reference": row["infinity"]["status"],
+                });
+                if row["section"] == "routing" {
+                    out["reference_rows"] = json!(each(&row["infinity"]["sections"])
+                        .map(|r| json!({"section": r["section"], "count": r["count"]}))
+                        .collect::<Vec<_>>());
+                } else if row["section"] == "connection_limits" {
+                    out["reference_count"] = row["infinity"]["count"].clone();
+                    out["reference_slots"] = row["infinity"]["slots"].clone();
+                } else if row["section"] == "mcp_policy" {
+                    out["reference_count"] = row["infinity"]["count"].clone();
+                }
+                out
+            })
+            .collect();
+        let compact_work: serde_json::Map<String, Value> = preset::WORK
+            .into_iter()
+            .map(|kind| {
+                let (primary_engine, primary_model, backup_engine, backup_model) = choice(kind);
+                (
+                    kind.to_owned(),
+                    json!({
+                        "primary": format!("{primary_engine}/{primary_model}"),
+                        "backup": format!("{backup_engine}/{backup_model}"),
+                        "backupCondition": work[kind]["backupCondition"],
+                    }),
+                )
+            })
+            .collect();
+        report.push(json!({
+            "goal": goal,
+            "name": name,
+            "saved": {
+                "providers": routing["providers"],
+                "auto": {
+                    "claude-agent-acp": routing["models"][claude]["auto"],
+                    "codex-acp": routing["models"][codex]["auto"],
+                },
+                "tiers": {
+                    "claude-agent-acp": routing["models"][claude]["tiers"],
+                    "codex-acp": routing["models"][codex]["tiers"],
+                },
+                "effort": {
+                    "claude-agent-acp": effort_rows(claude),
+                    "codex-acp": effort_rows(codex),
+                },
+                "quota_windows": routing["quota_windows"],
+                "coordinator_models": routing["coordinator_models"],
+                "coordinator": defaults["coordinator"],
+                "connections": settings["connections"],
+                "work": compact_work,
+            },
+            "sections": compact_sections,
+        }));
+    }
+    // The executed readback behind the assignment report; captured by cargo test.
+    eprintln!(
+        "CORRECTED_GOALS_REPORT {}",
+        json!({
+            "infinity": {
+                "routing": infinity["settings"]["routing"],
+                "coordinator": infinity["settings"]["user_defaults"]["defaults"]["coordinator"],
+                "connections": infinity["settings"]["connections"],
+                "sections": infinity["sections"],
+            },
+            "goals": report,
+        })
+    );
+}
+
+/// A reference family mapping that names no automatic model of that family is
+/// not copied and does not silently fall back to one shared window.
+#[test]
+fn preset_refuses_an_unmappable_reference_family_window() {
+    let f = Fixture::new();
+    let models = f.inventory();
+    let owner = f.root.join("config/cortex");
+    let profiles_path = owner.join("routing-profiles.json");
+    let view = config_read::read_passive(&f.config).unwrap();
+    config_action::action(
+        &f.config,
+        &json!({"action":"profile","verb":"create","name":"infinity",
+            "expected_revision":view["tokens"]["routing_profiles"],
+            "expected_revisions":view["tokens"]["profile_sections"]}),
+        Instant::now() + Duration::from_secs(5),
+    )
+    .unwrap();
+    let mut saved: Value = serde_json::from_slice(&std::fs::read(&profiles_path).unwrap()).unwrap();
+    saved["profiles"]["infinity"]["settings"]["routing"]["quota_windows"] = json!({
+        "claude-agent-acp":[
+            {"window":"seven_day_opus","models":["sonnet"]},
+            {"window":"seven_day_sonnet","models":["sonnet"]},
+            {"window":"seven_day_haiku","models":["haiku"]}
+        ]
+    });
+    f.write_private(&profiles_path, &saved);
+    let reference_bytes = std::fs::read(&profiles_path).unwrap();
+    let error = f
+        .act(json!({"action":"compare","goal":"balanced","models":models,
+            "target":{"kind":"saved_profile","name":"balance"}}))
+        .unwrap_err();
+    assert_eq!(error.code, "quota_family_mapping_unavailable");
+    assert!(error.message.contains("opus"), "{}", error.message);
+    assert_eq!(std::fs::read(&profiles_path).unwrap(), reference_bytes);
+    assert!(f.act(json!({"action":"history"})).unwrap()["chat"]["preview"].is_null());
 }
 
 #[test]
@@ -1368,8 +2396,10 @@ fn empty_or_redundant_work_overrides_keep_the_distinctness_check() {
         Ok("No preview.".into())
     });
     let sent = f
-        .act(json!({"action":"send","message":"Balanced please","models":selected,
-            "automationModels":opt_in,"assistantModel":{"engine":"claude-agent-acp","id":"opus"}}))
+        .act(
+            json!({"action":"send","message":"Balanced please","models":selected,
+            "automationModels":opt_in,"assistantModel":{"engine":"claude-agent-acp","id":"opus"}}),
+        )
         .unwrap();
     let chat = f.settled(&sent);
     assert_eq!(chat["entry"]["state"], "done", "{chat}");
@@ -2628,6 +3658,230 @@ fn settings_writer_reports_what_is_missing_from_an_incomplete_configuration() {
             .len(),
         1
     );
+}
+
+/// Every file below `root`, for a before/after comparison of machine state.
+fn tree(root: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    fn walk(dir: &Path, out: &mut std::collections::BTreeMap<PathBuf, Vec<u8>>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
+                walk(&path, out);
+            } else if let Ok(bytes) = std::fs::read(&path) {
+                out.insert(path, bytes);
+            }
+        }
+    }
+    let mut out = Default::default();
+    walk(root, &mut out);
+    out
+}
+
+#[test]
+fn settings_assistant_compare_is_read_only_and_matches_the_staged_display() {
+    let f = Fixture::new();
+    let models = f.inventory();
+    let log = seen();
+    f.model(log.clone(), |_| panic!("a comparison started a model"));
+    let owner = f.root.join("config/cortex");
+    f.write_private(
+        &owner.join("mcp-servers.json"),
+        &json!({"version":1,"servers":{}}),
+    );
+    let owner_before = tree(&owner);
+    let state_before = tree(f.state());
+    let mut compared = Vec::new();
+    for (goal, coordinator, implementation, review) in [
+        ("saving", "gpt-6.1-terra", "gpt-6.1-terra", "sonnet"),
+        ("balanced", "opus", "gpt-6.2-sol", "sonnet"),
+        ("quality", "gpt-6.2-astra", "gpt-6.2-sol", "opus"),
+    ] {
+        let params = json!({"action":"compare","goal":goal,"models":models});
+        let first = f.act(params.clone()).unwrap();
+        let second = f.act(params).unwrap();
+        assert_eq!(first, second, "compare is deterministic");
+        assert_eq!(first.as_object().unwrap().len(), 1);
+        let comparison = &first["comparison"];
+        assert!(comparison.is_object(), "{first}");
+        assert!(comparison.get("id").is_none(), "{comparison}");
+        assert_eq!(comparison["goal"], goal);
+        assert_eq!(comparison["reference"], "absent");
+        assert_eq!(comparison["sections"].as_array().unwrap().len(), 6);
+        assert_eq!(comparison["coordinator"]["model"], coordinator);
+        assert_eq!(
+            comparison["work"]["implementation"]["primary"]["model"],
+            implementation
+        );
+        assert_ne!(
+            comparison["work"]["implementation"]["backup"]["model"],
+            implementation
+        );
+        assert_eq!(comparison["work"]["review"]["primary"]["model"], review);
+        let rendered = comparison.to_string();
+        for private in ["/bin/true", "cn_000000000000", "oracle"] {
+            assert!(!rendered.contains(private), "compare leaked {private}");
+        }
+        compared.push(first["comparison"].clone());
+    }
+    // Reading wrote neither machine settings nor machine state.
+    assert_eq!(tree(&owner), owner_before, "compare wrote owner files");
+    assert_eq!(tree(f.state()), state_before, "compare wrote machine state");
+    assert_eq!(
+        f.act(json!({"action":"confirm","previewId":"compare"}))
+            .unwrap_err()
+            .code,
+        "preview_stale"
+    );
+    assert!(log.lock().unwrap().is_empty(), "compare dispatched a model");
+    // The staged preview displays exactly the same projection without its identity.
+    let mut previous = Vec::new();
+    for (goal, comparison) in ["saving", "balanced", "quality"].into_iter().zip(compared) {
+        let staged = f
+            .act(json!({"action":"start","goal":goal,"models":models}))
+            .unwrap()["preview"]
+            .clone();
+        let mut shown = staged.clone();
+        shown.as_object_mut().unwrap().remove("id");
+        assert_eq!(comparison, shown, "one generator, one projection");
+        previous.push(comparison["work"].clone());
+    }
+    assert!(previous.windows(2).all(|pair| pair[0] != pair[1]));
+}
+
+#[test]
+fn settings_assistant_compare_reports_infinity_and_skips_only_the_apply_guards() {
+    let f = Fixture::new();
+    let models = f.inventory();
+    let owner = f.root.join("config/cortex");
+    f.write_private(
+        &owner.join("mcp-servers.json"),
+        &json!({"version":1,"servers":{}}),
+    );
+    let view = config_read::read_passive(&f.config).unwrap();
+    config_action::action(
+        &f.config,
+        &json!({"action":"profile","verb":"create","name":"infinity",
+            "expected_revision":view["tokens"]["routing_profiles"],
+            "expected_revisions":view["tokens"]["profile_sections"]}),
+        Instant::now() + Duration::from_secs(5),
+    )
+    .unwrap();
+    // An active `infinity` refuses to be applied, but it can be compared.
+    assert_eq!(
+        f.act(json!({"action":"start","goal":"balanced","models":models}))
+            .unwrap_err()
+            .code,
+        "protected_reference"
+    );
+    let owner_before = tree(&owner);
+    let state_before = tree(f.state());
+    let reply = f
+        .act(json!({"action":"compare","goal":"balanced","models":models}))
+        .unwrap();
+    let comparison = &reply["comparison"];
+    assert_eq!(comparison["activeProfile"], "infinity");
+    assert_eq!(comparison["reference"], "present");
+    let routing = &comparison["sections"][0];
+    assert_eq!(routing["section"], "routing");
+    assert_eq!(routing["infinity"]["status"], "compared");
+    assert_eq!(tree(&owner), owner_before);
+    assert_eq!(tree(f.state()), state_before);
+    // A second saved profile is selectable for comparison but still needs replacement
+    // (or another active profile) before an apply.
+    let view = config_read::read_passive(&f.config).unwrap();
+    config_action::action(
+        &f.config,
+        &json!({"action":"profile","verb":"create","name":"balance",
+            "expected_revision":view["tokens"]["routing_profiles"],
+            "expected_revisions":view["tokens"]["profile_sections"]}),
+        Instant::now() + Duration::from_secs(5),
+    )
+    .unwrap();
+    assert_eq!(
+        f.act(json!({"action":"start","goal":"balanced","models":models,
+            "target":{"kind":"saved_profile","name":"balance","replace":false}}))
+            .unwrap_err()
+            .code,
+        "profile_is_selected"
+    );
+    let compared = f
+        .act(json!({"action":"compare","goal":"balanced","models":models,
+            "target":{"kind":"saved_profile","name":"balance","replace":false}}))
+        .unwrap();
+    assert_eq!(compared["comparison"]["target"]["name"], "balance");
+    assert_eq!(compared["comparison"]["reference"], "present");
+}
+
+#[test]
+fn settings_assistant_compare_refuses_invalid_inputs_and_keeps_an_unrelated_card() {
+    let f = Fixture::new();
+    let models = f.inventory();
+    let owner = f.root.join("config/cortex");
+    f.write_private(
+        &owner.join("mcp-servers.json"),
+        &json!({"version":1,"servers":{}}),
+    );
+    // A legitimate, independent preview is pending while every comparison below runs.
+    let staged = f
+        .act(json!({"action":"start","goal":"balanced","models":models}))
+        .unwrap()["preview"]
+        .clone();
+    let chat = f.state().join("settings-assistant/chat.json");
+    let chat_before = std::fs::read(&chat).unwrap();
+    let owner_before = tree(&owner);
+    let state_before = tree(f.state());
+    let codex = json!({"engine":"codex-acp","id":"gpt-6.2-sol"});
+    for (params, expected) in [
+        (
+            json!({"action":"compare","goal":"cheap","models":models}),
+            "invalid_goal",
+        ),
+        (
+            json!({"action":"compare","goal":"balanced"}),
+            "invalid_models",
+        ),
+        (
+            json!({"action":"compare","goal":"balanced","models":[]}),
+            "invalid_models",
+        ),
+        (
+            json!({"action":"compare","goal":"balanced",
+                "models":[{"engine":"codex-acp","id":"gpt-unknown"}]}),
+            "model_not_switched_on",
+        ),
+        (
+            json!({"action":"compare","goal":"balanced","models":[codex],
+                "target":{"kind":"other"}}),
+            "invalid_target",
+        ),
+        (
+            json!({"action":"compare","goal":"balanced","models":[codex],
+                "automationModels":[{"engine":"claude-agent-acp","id":"opus"}]}),
+            "invalid_automation_opt_in",
+        ),
+        (
+            json!({"action":"compare","goal":"balanced","models":[codex],
+                "automationModels":[{"engine":"opencode","id":"openkodo/demo"}]}),
+            "invalid_automation_opt_in",
+        ),
+    ] {
+        assert_eq!(
+            f.act(params.clone()).unwrap_err().code,
+            expected,
+            "{params}"
+        );
+    }
+    assert_eq!(std::fs::read(&chat).unwrap(), chat_before);
+    assert_eq!(tree(&owner), owner_before);
+    assert_eq!(tree(f.state()), state_before);
+    // The unrelated card is still the exact staged one and still applies.
+    let applied = f
+        .act(json!({"action":"confirm","previewId":staged["id"]}))
+        .unwrap();
+    assert_eq!(applied["applied"]["changed"], true, "{applied}");
 }
 
 #[test]

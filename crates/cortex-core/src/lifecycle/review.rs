@@ -8,7 +8,7 @@ use crate::{
     scheduler::policy::{canonical, effective_scope_tx, read_only},
     CoreError, CoreResult, TaskState,
 };
-use rusqlite::{OptionalExtension, Transaction};
+use rusqlite::{Connection, OptionalExtension, Transaction};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -340,6 +340,9 @@ pub fn preflight_result_tx(
         {
             return refuse("review_revision_unavailable");
         }
+        crate::workspace::worktrees::assignments::review::require_exact_inputs(
+            db, task, assignment, source,
+        )?;
     }
     let refused_unstable: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=? AND type='REVIEW_REVISION_UNSTABLE'
@@ -647,6 +650,65 @@ pub(super) fn evidence_finding_targets(
         }
     }
     Ok(targets)
+}
+
+/// A historical write proves a connection to this task, not ownership of today's
+/// bytes. Only the coordinator can assess an unowned repair against those bytes.
+fn historical_repair_for_replan(
+    db: &Connection,
+    task: &str,
+    revision: i64,
+    review: &str,
+    finding: &Value,
+) -> CoreResult<bool> {
+    let (Some(node), Some([file])) = (
+        finding["node"].as_str(),
+        finding["files"].as_array().map(Vec::as_slice),
+    ) else {
+        return Ok(false);
+    };
+    let Some(path) = file.as_str().filter(|p| *p != "." && safe_finding_path(p)) else {
+        return Ok(false);
+    };
+    if finding["type"] != "repair"
+        || finding["cross_cutting"] != false
+        || finding["fix"].as_str().is_none_or(|s| s.trim().is_empty())
+        || finding.get("outputs").is_some()
+    {
+        return Ok(false);
+    }
+    // Use the exact packet sent to this review. A prior mention, a scope
+    // prefix or membership in the file's author list is insufficient.
+    Ok(db.query_row(
+        "WITH packet AS (
+            SELECT e.payload_json AS body FROM runtime_events e
+            JOIN runtime_nodes r ON r.task_id=e.task_id AND r.revision=?2
+              AND r.node_id=?3 AND r.stage='review'
+              AND r.assignment_ref=json_extract(e.payload_json,'$.assignment_ref')
+            WHERE e.task_id=?1 AND e.actor='runtime' AND e.type='REVIEW_PACKET'
+              AND json_extract(e.payload_json,'$.node')=?3 ORDER BY e.id DESC LIMIT 1
+         ), files AS (
+            SELECT f.value AS file FROM packet, json_each(body,'$.packet.changed_files.files') f
+            WHERE json_extract(f.value,'$.path')=?4
+         )
+         SELECT count(*)=1 AND (SELECT count(*) FROM files)=1
+         FROM files JOIN runtime_events w ON w.id=json_extract(file,'$.last_write.event_id')
+           AND w.task_id=?1 AND w.actor='runtime'
+           AND w.type IN ('NATIVE_PROJECT_WRITTEN','NATIVE_PROJECT_CHANGED')
+           AND json_extract(w.payload_json,'$.path')=?4
+         JOIN trusted_channels c ON c.task_id=w.task_id
+           AND c.channel_id=json_extract(w.payload_json,'$.channel_id')
+         JOIN runtime_nodes n ON n.task_id=c.task_id AND n.assignment_ref=c.assignment_id
+           AND n.revision=json_extract(file,'$.last_write.revision') AND n.revision<?2
+           AND n.node_id=?5 AND n.stage='execution' AND n.status='completed'
+         WHERE json_extract(file,'$.last_write.node')=?5
+           AND json_extract(file,'$.provenance')='write_receipt'
+           AND json_extract(file,'$.required')=1
+           AND NOT EXISTS(SELECT 1 FROM runtime_nodes current
+             WHERE current.task_id=?1 AND current.revision=?2 AND current.node_id=?5)",
+        (task, revision, review, path, node),
+        |r| r.get(0),
+    )?)
 }
 
 /// Validate finding references against the exact graph the reviewer is assigned.
@@ -967,6 +1029,12 @@ pub fn finding_scope_errors(
                 .filter(|(_, paths)| paths.iter().any(|entry| matches(path, entry)))
                 .map(|(id, _)| id.as_str())
                 .collect();
+            if request_changes
+                && candidates.is_empty()
+                && historical_repair_for_replan(db, task, revision, &review, finding)?
+            {
+                continue;
+            }
             let hint = match candidates.as_slice() {
                 // The defect is real even when no current node owns its files: it must
                 // stay a structured finding (never move it into the summary only).
@@ -2491,7 +2559,7 @@ fn owner_accepted_review_tx(db: &Transaction<'_>, task: &str) -> CoreResult<bool
 }
 /// The review that a follow-up review of the same revision replaced, when
 /// `review` is such a follow-up (`REVIEW_RERUN`).
-fn rerun_of_tx(db: &Transaction<'_>, task: &str, revision: i64, review: &str) -> CoreResult<bool> {
+fn rerun_of_tx(db: &Connection, task: &str, revision: i64, review: &str) -> CoreResult<bool> {
     Ok(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=? AND type='REVIEW_RERUN'
          AND json_extract(payload_json,'$.revision')=? AND json_extract(payload_json,'$.rerun')=?)",
@@ -2536,17 +2604,15 @@ fn coverage_chunk_tx(
         .query_map((task, revision), |r| r.get::<_, i64>(0))?
         .collect::<Result<Vec<_>, _>>()?;
     let first = rows.first().copied().unwrap_or(gap).max(1);
-    let limit = ((first as usize).div_ceil(super::reconciliation::REVIEW_PACKET_FILES) as i64
-        + 2)
-    .min(MAX_COVERAGE_CHUNKS);
+    let limit = ((first as usize).div_ceil(super::reconciliation::REVIEW_PACKET_FILES) as i64 + 2)
+        .min(MAX_COVERAGE_CHUNKS);
     if rows.last().is_some_and(|previous| gap >= *previous) || rows.len() as i64 >= limit {
         return Ok(false);
     }
     // A gap of several packets is covered by parallel slices, each over its own
     // disjoint share of the files (`reconciliation::review_packet_tx`); their
     // verdicts are merged when all of them finished (`merge_slices_tx`).
-    let size = ((gap.max(1) as usize).div_ceil(super::reconciliation::REVIEW_PACKET_FILES)
-        as i64)
+    let size = ((gap.max(1) as usize).div_ceil(super::reconciliation::REVIEW_PACKET_FILES) as i64)
         .min(MAX_PARALLEL_SLICES)
         .min(limit - rows.len() as i64)
         .max(1);
@@ -2640,7 +2706,13 @@ fn merge_slices_tx(
                AND n.revision=json_extract(e.payload_json,'$.revision')
                AND n.node_id=json_extract(e.payload_json,'$.rerun')
              WHERE e.task_id=? AND e.type='REVIEW_RERUN' AND json_extract(e.payload_json,'$.revision')=?
-               AND json_extract(e.payload_json,'$.slice_group')=? ORDER BY e.id",
+               AND json_extract(e.payload_json,'$.slice_group')=?
+               AND e.id=(SELECT max(e2.id) FROM runtime_events e2
+                         WHERE e2.task_id=e.task_id AND e2.type='REVIEW_RERUN'
+                           AND json_extract(e2.payload_json,'$.revision')=json_extract(e.payload_json,'$.revision')
+                           AND json_extract(e2.payload_json,'$.rerun')=json_extract(e.payload_json,'$.rerun')
+                           AND json_extract(e2.payload_json,'$.slice_group')=json_extract(e.payload_json,'$.slice_group'))
+             ORDER BY json_extract(e.payload_json,'$.group_index'), n.node_id",
         )?
         .query_map((task, revision, &group), |r| {
             Ok((
@@ -2761,6 +2833,45 @@ fn merge_slices_tx(
     )?;
     Ok(Some(Some((node, merged))))
 }
+const CURRENT_COVERAGE: &str = "The previous report's gaps are historical. Use the current review packet and follow read_capsule review coverage through every page. Follow each path's next_step. Skip files marked reviewed_before at matching bytes and files already read at the current version. Use bounded project_read pages for remaining reads, including any required review_lines. Disclose unresolved limits. Judge the work independently against the original goal.";
+
+fn slice_objective(slice: i64, group: Option<(i64, i64)>) -> String {
+    let share = group.map_or_else(String::new, |(index, size)| {
+        format!(
+            " Cover only your packet's share (part {} of {size}).",
+            index + 1
+        )
+    });
+    format!("Follow-up coverage slice {slice}.{share} {CURRENT_COVERAGE}")
+}
+
+/// Older slices copied a point-in-time gap into the objective. Bind those
+/// assignments to the same instructions as new slices, leaving reports intact.
+pub fn effective_review_objective(
+    db: &Connection,
+    task: &str,
+    node: &str,
+    objective: &str,
+) -> CoreResult<String> {
+    if objective.starts_with("Follow-up review. The previous review (") {
+        let slice = db.query_row(
+            "SELECT json_extract(payload_json,'$.slice'),json_extract(payload_json,'$.group_index'),
+                    json_extract(payload_json,'$.group_size')
+             FROM runtime_events e JOIN runtime_tasks t USING(task_id)
+             WHERE e.task_id=? AND e.type='REVIEW_RERUN'
+               AND json_extract(payload_json,'$.revision')=t.revision
+               AND json_extract(payload_json,'$.rerun')=?
+               AND json_extract(payload_json,'$.coverage_chunk')=1 ORDER BY e.id DESC LIMIT 1",
+            (task, node),
+            |r| Ok((r.get(0)?, r.get::<_, Option<i64>>(1)?.zip(r.get(2)?))),
+        ).optional()?;
+        if let Some((slice, group)) = slice {
+            return Ok(slice_objective(slice, group));
+        }
+    }
+    Ok(objective.to_owned())
+}
+
 /// One follow-up review of the same revision, narrowed to the parts the previous
 /// review's tools could not reach, on another route and with another approach
 /// (`REVIEW_RERUN`). Files the earlier review read in their current bytes stay
@@ -2779,8 +2890,7 @@ fn narrow_review_tx(
         [task],
         |r| r.get(0),
     )?;
-    if chunk.is_none()
-        && cycle - review_cycle_base(db, task, revision)? > MAX_REVIEW_CYCLES as i64
+    if chunk.is_none() && cycle - review_cycle_base(db, task, revision)? > MAX_REVIEW_CYCLES as i64
     {
         return Ok(false);
     }
@@ -2798,11 +2908,15 @@ fn narrow_review_tx(
     )?;
     let mut deps: Vec<String> = serde_json::from_str(&deps)?;
     deps.push(review.to_owned());
-    let mut objective = format!(
-        "Follow-up review. The previous review ({review}, report {}) could not reach these parts of the change with its tools:\n",
-        result["report_ref"].as_str().unwrap_or("")
-    );
-    for b in blocked {
+    let mut objective = if let Some((_, slice, group)) = &chunk {
+        slice_objective(*slice, group.as_ref().map(|g| (g.index, g.size)))
+    } else {
+        format!(
+            "Follow-up review of {review} (report {}). {CURRENT_COVERAGE} Try a different approach for these previously blocked parts.\n",
+            result["report_ref"].as_str().unwrap_or("")
+        )
+    };
+    for b in blocked.iter().filter(|b| !coverage_item(b)) {
         objective.push_str(&format!(
             "- {} ({})\n",
             b["item"]
@@ -2819,12 +2933,6 @@ fn narrow_review_tx(
                 .collect::<String>()
         ));
     }
-    match &chunk {
-        Some((_, slice, Some(group))) => objective.push_str(&format!("This is coverage slice {slice}, part {} of {} reviewed at the same time by separate reviewers: your review packet lists only your share of the required changed files not yet reviewed (the other parts are reviewed by the other slices). Read every listed required file.\n", group.index + 1, group.size)),
-        Some((_, slice, None)) => objective.push_str(&format!("This is coverage slice {slice}: your review packet lists the required changed files not yet reviewed first. Read every listed required file.\n")),
-        None => {}
-    }
-    objective.push_str("Cover these parts first using a different approach. Start with read_capsule review coverage and follow its next_cursor for exact paths and current versions. Read each needed file with bounded project_read pages. Keep same-byte prior coverage marked reviewed_before and distinguish historical paths without a current version. Then judge the whole work independently against the original goal in the review packet.");
     let objective: String = objective.chars().take(8000).collect();
     let node = format!("_review_{cycle}");
     db.execute("INSERT INTO runtime_nodes(task_id,revision,node_id,role,objective,dependencies_json,scope_json,stage,status)
@@ -2849,8 +2957,9 @@ fn narrow_review_tx(
         rerun["coverage_chunk"] = json!(true);
         rerun["required_gap"] = json!(gap);
         rerun["slice"] = json!(slice);
-        rerun["reason"] =
-            json!("The review left required changed files uncovered; another review slice covers them.");
+        rerun["reason"] = json!(
+            "The review left required changed files uncovered; another review slice covers them."
+        );
         if let Some(group) = group {
             rerun["slice_group"] = json!(group.id);
             rerun["group_index"] = json!(group.index);
@@ -3033,6 +3142,225 @@ fn record_outside_plan_tx(
     Ok(())
 }
 
+/// Only this module can authorize the separate handoff. Its receipt is stored
+/// on the return itself, in the same transaction as the review and state change.
+pub(super) struct VerifiedDelivery(Value);
+
+impl VerifiedDelivery {
+    pub(super) fn into_value(self) -> Value {
+        self.0
+    }
+}
+
+/// One handoff for the entire owner window, even if the contract is large or
+/// another verification later defers the same work. Only an outcome assigned
+/// to the current plan and newly confirmed by independent review qualifies.
+fn verified_delivery(
+    db: &Connection,
+    task: &str,
+    revision: i64,
+    plan: &Value,
+    result: &Value,
+) -> CoreResult<Option<VerifiedDelivery>> {
+    if result["review_independence"]["status"] != "independent" {
+        return Ok(None);
+    }
+    let key = super::loop_guard::key("stop", "", "goal_not_met");
+    let since = super::loop_guard::window_start(db, task, &key, false)?;
+    // Select the latest pending phase first. A broken binding must never
+    // fall through to an older successful verification.
+    let pending = db.query_row(
+        "SELECT p.id,p.payload_json,json_extract(r.payload_json,'$.result.goal_coverage')
+         FROM runtime_events p
+         JOIN runtime_events v ON v.id=json_extract(p.payload_json,'$.verification_event')
+         JOIN runtime_events r ON r.id=json_extract(p.payload_json,'$.review_event')
+         WHERE p.id=(SELECT max(id) FROM runtime_events WHERE task_id=?1
+           AND type='VERIFIED_OUTCOMES_PENDING' AND id>?2)
+           AND p.actor='runtime' AND v.task_id=?1 AND v.actor='runtime' AND v.type='VERIFICATION_PASSED'
+           AND r.task_id=?1 AND r.actor='runtime' AND r.type='WORKER_COMPLETED'
+           AND r.id<v.id AND v.id<p.id AND json_extract(v.payload_json,'$.review_event')=r.id
+           AND json_extract(v.payload_json,'$.revision')=json_extract(p.payload_json,'$.revision')
+           AND json_extract(p.payload_json,'$.revision')<?3
+           AND json_extract(v.payload_json,'$.revision_digest')=json_extract(p.payload_json,'$.revision_digest')
+           AND json_extract(r.payload_json,'$.result.verdict')='APPROVE'
+           AND json_extract(r.payload_json,'$.result.review_independence.status')='independent'
+           AND json_type(r.payload_json,'$.result.goal_coverage')='array'
+           AND NOT EXISTS (SELECT 1 FROM runtime_events WHERE task_id=?1 AND id>?2
+             AND type='RETURNED_TO_COORDINATOR' AND json_type(payload_json,'$.verified_delivery')='object')",
+        (task, since, revision),
+        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
+    ).optional()?;
+    let Some((event, pending, coverage)) = pending else {
+        return Ok(None);
+    };
+    let pending: Value = serde_json::from_str(&pending)?;
+    let coverage: Value = serde_json::from_str(&coverage)?;
+    // Freeze the plan in force at owner input, or the first accepted plan
+    // when the task had none. A coordinator cannot mint credit by adding IDs.
+    let baseline = db
+        .query_row(
+            "SELECT id,json_extract(payload_json,'$.plan.outcomes') FROM runtime_events
+         WHERE task_id=?1 AND actor='runtime' AND type IN ('PLAN_ACCEPTED','PLAN_AMENDED') AND id<?3
+         ORDER BY (id<=?2) DESC, CASE WHEN id<=?2 THEN -id ELSE id END LIMIT 1",
+            (task, since, event),
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?)),
+        )
+        .optional()?;
+    let Some((baseline, Some(original))) = baseline else {
+        return Ok(None);
+    };
+    let original: Vec<Value> = serde_json::from_str(&original)?;
+    // An ordinary best-count return may already have used this delivery.
+    // Look back to each ID's first verified deferral in the window, including
+    // across regressions and subsequent deferrals of the same outcome.
+    let mut prior = db.prepare(
+        "WITH pending AS (
+           SELECT json_extract(o.value,'$.id') AS outcome,
+                  min(json_extract(e.payload_json,'$.revision')) AS first_revision
+           FROM runtime_events e, json_each(e.payload_json,'$.outcomes') o
+           WHERE e.task_id=?1 AND e.actor='runtime' AND e.type='VERIFIED_OUTCOMES_PENDING'
+             AND e.id>?2 AND json_extract(o.value,'$.after_verification')=1
+           GROUP BY json_extract(o.value,'$.id')
+         )
+         SELECT DISTINCT pending.outcome FROM runtime_nodes n
+         JOIN json_each(n.result_json,'$.goal_coverage') answer
+         JOIN pending ON pending.outcome=json_extract(answer.value,'$.id')
+         WHERE n.task_id=?1 AND n.revision>pending.first_revision AND n.revision<?3
+           AND n.stage='review' AND n.status='completed'
+           AND json_extract(n.result_json,'$.verdict')='APPROVE'
+           AND json_extract(n.result_json,'$.review_independence.status')='independent'
+           AND json_extract(answer.value,'$.delivered')=1",
+    )?;
+    let previously_delivered = prior
+        .query_map((task, since, revision), |row| row.get::<_, String>(0))?
+        .collect::<Result<BTreeSet<_>, _>>()?;
+    let assigned: BTreeSet<_> = plan["tasks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|t| t["delivers"].as_array().into_iter().flatten())
+        .filter_map(Value::as_str)
+        .collect();
+    let mut ids = BTreeSet::new();
+    for item in pending["outcomes"].as_array().into_iter().flatten() {
+        let Some(id) = item["id"].as_str() else {
+            continue;
+        };
+        let same = |o: &Value| o["id"] == id && o["statement"] == item["statement"];
+        let confirmed = |answers: &Value, delivered: bool| {
+            let mut rows = answers
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|a| a["id"] == id);
+            rows.next().is_some_and(|a| a["delivered"] == delivered) && rows.next().is_none()
+        };
+        if item["after_verification"] == true
+            && assigned.contains(id)
+            && !previously_delivered.contains(id)
+            && original.iter().any(same)
+            && plan["outcomes"].as_array().into_iter().flatten().any(same)
+            && confirmed(&coverage, false)
+            && confirmed(&result["goal_coverage"], true)
+        {
+            ids.insert(id);
+        }
+    }
+    Ok((!ids.is_empty()).then(|| {
+        VerifiedDelivery(json!({
+            "since":since,"plan_event":baseline,"pending_event":event,"ids":ids,
+            "verification_event":pending["verification_event"],"revision":revision,
+            "report_ref":result["report_ref"]
+        }))
+    }))
+}
+
+#[test]
+fn legacy_merge_order_requires_the_bound_completed_inspection() -> CoreResult<()> {
+    let db = Connection::open_in_memory()?;
+    db.execute_batch(
+        "CREATE TABLE runtime_tasks(task_id,plan_json);
+         CREATE TABLE runtime_events(id INTEGER PRIMARY KEY,task_id,type,actor,payload_json);
+         CREATE TABLE task_owners(task_id,epoch);
+         CREATE TABLE runtime_nodes(task_id,revision,stage,status,assignment_ref,node_id);
+         INSERT INTO task_owners VALUES ('t',1);
+         INSERT INTO runtime_nodes VALUES ('t',5,'execution','completed','a','inspect')",
+    )?;
+    let plan = json!({"outcomes":[{"id":"result","statement":"Original outcome"}]});
+    let pending = json!({"id":"result","statement":"Original outcome","after_verification":true});
+    let approval = json!({"verdict":"APPROVE","goal_coverage":[{"id":"result","delivered":false}]});
+    db.execute("INSERT INTO runtime_tasks VALUES ('t',?)", [plan.to_string()])?;
+    let decide = || approval_outcomes(&db, "t", 5, &plan, &approval, false);
+    db.execute("INSERT INTO runtime_events VALUES (1,'t','WORKSPACE_MERGE_HANDOFF_VALIDATED','runtime',?)",
+        [json!({"epoch":1,"phase":"staged","revision":5,"after_verification":pending,"inspection_nodes":["inspect"]}).to_string()])?;
+    assert_eq!(decide()?.0.len(), 1);
+    db.execute("INSERT INTO runtime_events VALUES (2,'t','NATIVE_WORKER_BRIEF_RETAINED','runtime',?)",
+        [json!({"brief":{"active_task_merge":{"validation_event":1},"merge_inspection":true,"node":"inspect","assignment_ref":"a"}}).to_string()])?;
+    assert_eq!(decide()?, (vec![], vec![pending]));
+    db.execute("INSERT INTO runtime_events VALUES (3,'t','USER_STEERING','runtime','{}')", [])?;
+    assert_eq!(decide()?.0.len(), 1);
+    Ok(())
+}
+
+pub(super) fn approval_outcomes(
+    db: &Connection,
+    task: &str,
+    revision: i64,
+    plan: &Value,
+    result: &Value,
+    plan_review: bool,
+) -> CoreResult<(Vec<Value>, Vec<Value>)> {
+    let undelivered = if plan_review {
+        Vec::new()
+    } else {
+        super::completion::undelivered_outcomes(db, task, result)?
+    };
+    let deferred = super::plan::after_verification(plan);
+    let mut deferred = if deferred.is_empty() {
+        super::plan::legacy_deferred_after_review(db, task, revision, plan, &undelivered)?
+    } else {
+        deferred
+    };
+    // A plan admitted before the service separated Finish from execution may
+    // still assign the last pending outcome to a worker. Preserve its earlier
+    // ordering only when the runtime actually substituted an inspection, the
+    // worker completed it and the independent review left just that item open.
+    // This grants no delivery credit or Git authority.
+    if deferred.is_empty() && undelivered.len() == 1 && result["verdict"] == "APPROVE" {
+        let prior:Option<String>=db.query_row(
+            "SELECT json_extract(v.payload_json,'$.after_verification')
+             FROM runtime_events v JOIN task_owners o ON o.task_id=v.task_id
+               AND o.epoch=json_extract(v.payload_json,'$.epoch')
+             JOIN runtime_events b ON b.task_id=v.task_id AND b.actor='runtime'
+               AND b.type='NATIVE_WORKER_BRIEF_RETAINED' AND b.id>v.id
+               AND json_extract(b.payload_json,'$.brief.active_task_merge.validation_event')=v.id
+               AND json_extract(b.payload_json,'$.brief.merge_inspection')=1
+             JOIN runtime_nodes n ON n.task_id=b.task_id AND n.revision=?2 AND n.stage='execution'
+               AND n.status='completed' AND n.assignment_ref=json_extract(b.payload_json,'$.brief.assignment_ref')
+               AND n.node_id=json_extract(b.payload_json,'$.brief.node')
+             WHERE v.task_id=?1 AND v.type='WORKSPACE_MERGE_HANDOFF_VALIDATED' AND v.actor='runtime'
+               AND json_extract(v.payload_json,'$.phase')='staged' AND json_extract(v.payload_json,'$.revision')=?2
+               AND EXISTS(SELECT 1 FROM json_each(v.payload_json,'$.inspection_nodes') WHERE value=n.node_id)
+               AND json_extract(v.payload_json,'$.after_verification.id')=?3
+               AND json_extract(v.payload_json,'$.after_verification.statement')=?4
+               AND json_extract(v.payload_json,'$.after_verification.after_verification')=1
+               AND NOT EXISTS(SELECT 1 FROM runtime_events e WHERE e.task_id=?1 AND e.id>v.id
+                 AND e.type IN ('OWNER_TASK_PAUSED','USER_STEERING','USER_ANSWER_RECEIVED','TASK_REOPENED',
+                   'PLAN_ACCEPTED','PLAN_AMENDED','WORKSPACE_FINISH_CONFIRMATION','WORKSPACE_MERGE_HANDOFF_DELIVERED'))
+             ORDER BY v.id DESC LIMIT 1",
+            (task,revision,undelivered[0]["id"].as_str(),undelivered[0]["statement"].as_str()),
+            |r|r.get(0)).optional()?;
+        if let Some(raw) = prior {
+            deferred.push(serde_json::from_str(&raw)?);
+        }
+    }
+    let undelivered = undelivered
+        .into_iter()
+        .filter(|item| !deferred.iter().any(|outcome| outcome["id"] == item["id"]))
+        .collect();
+    Ok((undelivered, deferred))
+}
+
 /// Select the latest review's outcome. Approval enables final verification;
 /// request-changes schedules bounded scoped fixes; BLOCK with findings asks about the
 /// stop; INCOMPLETE (or a legacy BLOCK naming no finding) routes its named dead ends
@@ -3054,7 +3382,9 @@ pub fn advance_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
     // Parallel coverage slices settle together, once each of them finished.
     let (review, status, result, grouped) = match merge_slices_tx(db, task, revision, &review)? {
         Some(None) => return Ok(()),
-        Some(Some((node, merged))) => (node, "completed".to_owned(), Some(merged.to_string()), true),
+        Some(Some((node, merged))) => {
+            (node, "completed".to_owned(), Some(merged.to_string()), true)
+        }
         None => (review, status, result, false),
     };
     if status != "completed" {
@@ -3085,30 +3415,30 @@ pub fn advance_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
     }
     let result = result;
     let plan = super::plan::plan_in_force(db, task)?.unwrap_or(Value::Null);
-    let deferred = super::plan::after_verification(&plan);
     let publication = blocked_publication(db, task, revision, &result)?;
     match result["verdict"].as_str() {
         Some("APPROVE") => {
             // The stage is approved, but an outcome of the goal is not delivered: no
             // verification. The coordinator plans the rest; the plan's verification
             // commands, which never ran, stay owed (`plan::required_verification`).
-            let undelivered = if plan_review {
-                Vec::new()
-            } else {
-                super::completion::undelivered_outcomes(db, task, &result)?
-            };
-            let deferred = if deferred.is_empty() {
-                super::plan::legacy_deferred_after_review(db, task, revision, &plan, &undelivered)?
-            } else {
-                deferred
-            };
-            let undelivered: Vec<_> = undelivered
-                .into_iter()
-                .filter(|item| !deferred.iter().any(|outcome| outcome["id"] == item["id"]))
-                .collect();
+            let (undelivered, deferred) =
+                approval_outcomes(db, task, revision, &plan, &result, plan_review)?;
             if !undelivered.is_empty() {
-                // Only an independent review finding fewer outstanding outcomes
-                // earns another direct return. Plan and node churn is not delivery.
+                // A new plan revision is not progress by itself.  If the exact
+                // missing outcome set was already judged undelivered in this
+                // owner window, stop the automatic replan loop while retaining
+                // the real review evidence and leaving delivery uncredited.
+                // A separately bound, independent verification of newly delivered
+                // outcomes is genuine progress and must retain its one handoff,
+                // even when the remaining set is unchanged.
+                let verified = verified_delivery(db, task, revision, &plan, &result)?;
+                let no_progress = if verified.is_some() {
+                    None
+                } else {
+                    super::automatic::repeated_goal_not_met(db, task, &undelivered)?
+                };
+                // A new best count still takes the ordinary return. A verified
+                // delivery can justify one separate handoff despite a flat count.
                 let previous_best: Option<i64> = db.query_row(
                     "SELECT min(json_array_length(payload_json,'$.undelivered')) FROM runtime_events
                      WHERE task_id=?1 AND type='REVIEW_GOAL_NOT_MET' AND id>?2
@@ -3116,22 +3446,24 @@ pub fn advance_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
                     (task, repeat_window_tx(db, task)?),
                     |r| r.get(0),
                 )?;
-                let plan: Option<String> = db.query_row(
-                    "SELECT plan_json FROM runtime_tasks WHERE task_id=?",
-                    [task],
-                    |r| r.get(0),
-                )?;
-                let plan: Value = serde_json::from_str(plan.as_deref().unwrap_or("{}"))?;
                 event_tx(
                     db,
                     task,
                     "REVIEW_GOAL_NOT_MET",
                     json!({"review":review,"revision":revision,"report_ref":result["report_ref"],
-                        "undelivered":undelivered,"verification":plan["verification"]}),
+                        "undelivered":undelivered,"verification":plan["verification"],
+                        "no_progress":no_progress.clone()}),
                 )?;
-                if !previous_best.is_none_or(|best| (undelivered.len() as i64) < best)
-                    || !domain::return_to_coordinator_tx(db, task, "goal_not_met")?
-                {
+                let mut returned = no_progress.is_none()
+                    && previous_best
+                        .is_none_or(|best| (undelivered.len() as i64) < best)
+                    && domain::return_to_coordinator_tx(db, task, "goal_not_met")?;
+                if no_progress.is_none() && !returned {
+                    if let Some(delivery) = verified {
+                        returned = domain::return_after_verified_delivery_tx(db, task, delivery)?;
+                    }
+                }
+                if !returned {
                     domain::stop_tx(db, task, "goal_not_met")?;
                 }
                 return Ok(());
@@ -3307,7 +3639,7 @@ pub fn advance_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
                 }
             }
             if !plan_review
-                && deferred.is_empty()
+                && super::plan::after_verification(&plan).is_empty()
                 && !super::plan::verified_outcomes_pending(db, task)?
                 && result["verdict"] == "INCOMPLETE"
                 && reachable
@@ -3492,26 +3824,31 @@ pub fn advance_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
         )?;
         return domain::state_tx(db, task, TaskState::Executing, None);
     }
-    let (mut plan, rows) = repair_rows(db, task, revision)?;
-    if rows.is_empty() {
-        return refuse("execution_nodes_missing");
-    }
+    schedule_repairs_tx(db, task, revision, review, cycle, result, None)
+}
+
+struct RepairRoutes<'a> {
+    scopes: BTreeMap<String, Vec<String>>,
+    parents: BTreeMap<String, Vec<String>>,
+    grouped: BTreeMap<String, Vec<(&'a Value, Vec<String>, String)>>,
+    fallback: Option<&'static str>,
+    objectives: BTreeMap<String, String>,
+}
+
+/// Compute the actual branch assignments and objective bounds before offering
+/// the coordinator a repair. An offered repair must never use the fallback.
+fn repair_routes<'a>(
+    db: &Connection,
+    task: &str,
+    revision: i64,
+    cycle: i64,
+    result: &'a Value,
+    rows: &[RepairRow],
+) -> CoreResult<RepairRoutes<'a>> {
     let findings = result["findings"].as_array();
-    if findings.is_none_or(Vec::is_empty)
-        && rows.len() > 1
-        && domain::return_to_coordinator_tx(db, task, "review_changes_without_findings")?
-    {
-        event_tx(
-            db,
-            task,
-            "REVIEW_CHANGES_REQUESTED",
-            json!({"review":review,"fixes":[],"targeted":false,"fallback":"no_findings","returned":true}),
-        )?;
-        return Ok(());
-    }
     let mut scopes = BTreeMap::new();
     let mut parents = BTreeMap::new();
-    for (id, _, scope, deps, assignment) in &rows {
+    for (id, _, scope, deps, assignment) in rows {
         scopes.insert(
             id.clone(),
             effective_scope_tx(db, task, assignment.as_deref(), scope)?,
@@ -3597,11 +3934,326 @@ pub fn advance_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
             }
         }
     }
+    let mut objectives = BTreeMap::new();
+    if fallback.is_none() {
+        for (node, items) in &grouped {
+            let mut objective = format!(
+                "Address these review findings within the assigned scope (review report: {}):\n",
+                result["report_ref"].as_str().unwrap_or("")
+            );
+            for (item, assigned, note) in items {
+                objective += &format!(
+                    "- Files: {}\n  Fix: {}\n{note}",
+                    assigned.join(", "),
+                    item["fix"].as_str().unwrap_or("")
+                );
+            }
+            objective.push_str(
+                "\nUse the review report to identify the cause and fix it. In this assignment, inspect nearby files in your assigned scope that use the same mechanism. Fix instances of the same defect together. Leave unrelated issues alone and report any required changes outside your scope or changes to the goal or dependencies. In your report, list every changed project-relative path, which sibling locations you checked, your verification, and any findings that remain open.\n",
+            );
+            if result["verdict"] == "INCOMPLETE" {
+                let left = uncovered(result);
+                if !left.is_empty() {
+                    objective.push_str("\nAfter this fix, recheck the following parts before publishing the next result:\n");
+                    for item in left {
+                        objective.push_str(&format!(
+                            "- {} ({})\n",
+                            item["item"].as_str().unwrap_or("unlisted part"),
+                            item["reason"].as_str().unwrap_or("coverage gap")
+                        ));
+                    }
+                }
+            }
+            if objective.chars().count() > 8000 {
+                fallback = Some("findings_too_long");
+                break;
+            }
+            objectives.insert(node.clone(), objective);
+        }
+    }
+    Ok(RepairRoutes {
+        scopes,
+        parents,
+        grouped,
+        fallback,
+        objectives,
+    })
+}
+
+const COORDINATOR_GUIDANCE: &str =
+    "\nCoordinator guidance for this repair within the assigned scope:\n";
+const EVIDENCE_GUIDANCE: &str =
+    "\nAfter the repair, collect and report the requested execution evidence:\n";
+
+fn group_evidence<'a>(
+    db: &Connection,
+    task: &str,
+    revision: i64,
+    findings: &'a [Value],
+    writing: impl Fn(&str) -> bool,
+) -> CoreResult<BTreeMap<String, Vec<&'a Value>>> {
+    let mut groups = BTreeMap::<String, Vec<&Value>>::new();
+    for finding in findings.iter().filter(|f| evidence_finding(f)) {
+        let source = finding["node"]
+            .as_str()
+            .ok_or(CoreError::Refused("review_findings_reference"))?;
+        let producer = evidence_producer(db, task, revision, source)?;
+        let base = base_node(&producer);
+        let destination = if writing(base) {
+            base.to_owned()
+        } else {
+            producer
+        };
+        groups.entry(destination).or_default().push(finding);
+    }
+    Ok(groups)
+}
+
+/// Only an ordinary completed review with file owners for every finding may
+/// continue in place. The coordinator sees a bounded preview, but the decision
+/// binds the complete review, current plan and actual repair scopes.
+pub(super) fn targeted_recovery_packet(
+    db: &Connection,
+    task: &str,
+    revision: i64,
+) -> CoreResult<Option<Value>> {
+    let (state, current) = domain::task_tx(db, task)?;
+    if current != revision || !matches!(state, TaskState::Reviewing | TaskState::Recovering) {
+        return Ok(None);
+    }
+    let row: Option<(i64, String, Option<String>, String)> = db
+        .query_row(
+            "SELECT t.review_cycle,n.node_id,n.assignment_ref,n.result_json
+         FROM runtime_tasks t JOIN runtime_nodes n USING(task_id,revision)
+         WHERE t.task_id=?1 AND t.revision=?2 AND n.stage='review'
+           AND n.status='completed' AND n.result_json IS NOT NULL
+           AND NOT EXISTS(SELECT 1 FROM runtime_nodes other WHERE other.task_id=?1
+             AND other.revision=?2 AND other.stage!='outcome_review' AND other.status!='completed')
+           AND NOT EXISTS(SELECT 1 FROM runtime_events e WHERE e.task_id=?1
+             AND e.type='REVIEW_CHANGES_REQUESTED' AND json_extract(e.payload_json,'$.revision')=?2
+             AND json_extract(e.payload_json,'$.review')=n.node_id)
+         ORDER BY n.rowid DESC LIMIT 1",
+            (task, revision),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    let Some((cycle, review, assignment, raw)) = row else {
+        return Ok(None);
+    };
+    if cycle <= 0
+        || review != format!("_review_{cycle}")
+        || rerun_of_tx(db, task, revision, &review)?
+        || super::sprint_planning::enabled(db, task)?
+        || crate::deliverables::runtime_contract(db, task)?.is_some()
+        || outside_plan_decision(db, task)?.is_some()
+    {
+        return Ok(None);
+    }
+    let result: Value = serde_json::from_str(&raw)?;
+    let Some(report) = result["report_ref"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty() && s.len() <= 256)
+    else {
+        return Ok(None);
+    };
+    let Some(findings) = result["findings"].as_array() else {
+        return Ok(None);
+    };
+    if result["verdict"] != "REQUEST_CHANGES"
+        || result["review_binding"] == UNSTABLE_HANDOFF
+        || !actionable_findings(&result)
+        || findings.iter().any(|f| {
+            !finding_outputs(f).is_empty()
+                || !f["node"].is_string()
+                || f["files"]
+                    .as_array()
+                    .is_none_or(|files| !files.iter().all(Value::is_string))
+        })
+    {
+        return Ok(None);
+    }
+    let (plan, rows) = repair_rows(db, task, revision)?;
+    let Some(nodes) = plan["tasks"].as_array() else {
+        return Ok(None);
+    };
+    // Outcomes explicitly scheduled after verification keep that ordering.
+    // Only an outside-plan decision needs a different continuation.
+    if plan["deliverable"] == super::plan::ANSWER
+        || plan["private_handoff_review"].is_object()
+        || plan["typed_output_bindings"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty())
+    {
+        return Ok(None);
+    }
+    let routes = repair_routes(db, task, revision, cycle, &result, &rows)?;
+    let denied = super::steering::denials(db, task)?;
+    // Missing evidence can travel with a repair already assigned to its
+    // producer. Never reopen an independent completed node on this route.
+    let evidence = group_evidence(db, task, revision, findings, |node| {
+        routes.grouped.contains_key(node)
+    })?;
+    if !evidence.is_empty() {
+        let Some(assignment) = assignment.as_deref() else {
+            return Ok(None);
+        };
+        let errors = finding_scope_errors(db, task, assignment, findings, true)?;
+        if !errors.references.is_empty()
+            || !errors.files.is_empty()
+            || errors.sprint_findings_required
+            || evidence.keys().any(|id| !routes.grouped.contains_key(id))
+        {
+            return Ok(None);
+        }
+    }
+    if routes.fallback.is_some()
+        || routes.grouped.is_empty()
+        || routes.objectives.iter().any(|(node, text)| {
+            let extra = evidence.get(node).map_or(0, |items| {
+                EVIDENCE_GUIDANCE.len() + evidence_requests(items).chars().count()
+            });
+            text.chars().count() + extra + COORDINATOR_GUIDANCE.len() + 800 > 8000
+        })
+        || routes.grouped.keys().any(|id| {
+            id.starts_with('_')
+                || !nodes.iter().any(|n| {
+                    n["id"] == id.as_str() && !crate::scheduler::policy::plan_node_read_only(n)
+                })
+                || routes.scopes[id].iter().any(|path| {
+                    denied
+                        .iter()
+                        .any(|d| crate::scheduler::policy::overlaps(path, d))
+                })
+        })
+    {
+        return Ok(None);
+    }
+    let history = db.prepare(
+        "SELECT revision,node_id,stage,json_extract(result_json,'$.report_ref'),
+                json_extract(result_json,'$.verdict'),json_array_length(result_json,'$.findings'),
+                CASE WHEN stage='review' THEN substr(json_extract(result_json,'$.findings[0].fix'),1,300) END
+         FROM runtime_nodes WHERE task_id=?1 AND revision BETWEEN ?2 AND ?3
+           AND status='completed' AND stage IN ('review','execution')
+           AND NOT (revision=?3 AND node_id=?4)
+           AND json_type(result_json,'$.report_ref')='text'
+           AND length(json_extract(result_json,'$.report_ref')) BETWEEN 1 AND 256
+         ORDER BY revision DESC,rowid DESC LIMIT 12")?
+        .query_map((task, lineage_start_tx(db, task)?, revision, &review), |r| {
+            Ok(json!({"revision":r.get::<_,i64>(0)?,"node":r.get::<_,String>(1)?,
+                "stage":r.get::<_,String>(2)?,"report_ref":r.get::<_,String>(3)?,
+                "verdict":r.get::<_,Option<String>>(4)?,"finding_count":r.get::<_,Option<i64>>(5)?,
+                "first_finding_preview":r.get::<_,Option<String>>(6)?}))
+        })?.collect::<Result<Vec<_>, _>>()?;
+    let mut report_refs = vec![json!(report)];
+    report_refs.extend(history.iter().map(|h| h["report_ref"].clone()));
+    let digest = crate::digest(&serde_json::to_vec(&(
+        task,
+        revision,
+        cycle,
+        &review,
+        assignment,
+        &raw,
+        &plan,
+        &rows,
+        &routes.scopes,
+        &routes.objectives,
+        repeat_window_tx(db, task)?,
+    ))?);
+    let mut preview = Vec::new();
+    let mut remaining = 12 * 1024;
+    for finding in findings.iter().take(16) {
+        let size = serde_json::to_vec(finding)?.len();
+        if size > remaining {
+            break;
+        }
+        remaining -= size;
+        preview.push(finding);
+    }
+    if preview.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(
+        json!({"revision":revision,"cycle":cycle,"review":review,"digest":digest,
+        "report_ref":report,"findings":preview,"finding_count":findings.len(),
+        "findings_truncated":preview.len()!=findings.len(),"history":history,"report_refs":report_refs}),
+    ))
+}
+
+/// Re-read the authoritative review inside the resume transaction. No branch
+/// ids, scopes or finding contents are taken from the coordinator's decision.
+pub(super) fn apply_targeted_recovery_tx(
+    db: &Transaction<'_>,
+    task: &str,
+    revision: i64,
+    packet: &Value,
+    guidance: &str,
+) -> CoreResult<bool> {
+    if guidance.trim().is_empty()
+        || guidance.chars().count() > 800
+        || targeted_recovery_packet(db, task, revision)?.as_ref() != Some(packet)
+    {
+        return Ok(false);
+    }
+    domain::settle_recovery_tx(db, task, TaskState::Reviewing)?;
+    let (cycle, review, raw): (i64, String, String) = db.query_row(
+        "SELECT t.review_cycle,n.node_id,n.result_json
+         FROM runtime_tasks t JOIN runtime_nodes n USING(task_id,revision)
+         WHERE t.task_id=? AND t.revision=? AND n.node_id=?",
+        (task, revision, packet["review"].as_str()),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    schedule_repairs_tx(
+        db,
+        task,
+        revision,
+        review,
+        cycle,
+        serde_json::from_str(&raw)?,
+        Some(guidance),
+    )?;
+    Ok(true)
+}
+
+fn schedule_repairs_tx(
+    db: &Transaction<'_>,
+    task: &str,
+    revision: i64,
+    review: String,
+    cycle: i64,
+    result: Value,
+    guidance: Option<&str>,
+) -> CoreResult<()> {
+    let (mut plan, rows) = repair_rows(db, task, revision)?;
+    if rows.is_empty() {
+        return refuse("execution_nodes_missing");
+    }
+    let findings = result["findings"].as_array();
+    if findings.is_none_or(Vec::is_empty)
+        && rows.len() > 1
+        && domain::return_to_coordinator_tx(db, task, "review_changes_without_findings")?
+    {
+        event_tx(
+            db,
+            task,
+            "REVIEW_CHANGES_REQUESTED",
+            json!({"review":review,"fixes":[],"targeted":false,"fallback":"no_findings","returned":true}),
+        )?;
+        return Ok(());
+    }
+    let RepairRoutes {
+        scopes,
+        parents,
+        grouped,
+        fallback,
+        objectives,
+    } = repair_routes(db, task, revision, cycle, &result, &rows)?;
+    if guidance.is_some() && (fallback.is_some() || grouped.is_empty()) {
+        return refuse("technical_recovery_not_current");
+    }
     // A repair file that no current branch owns (its node was replanned away, or a
     // cross-cutting contract nobody holds) has no branch to repair it. The fallback
     // below would hand every finding to every branch, so with several branches the
-    // coordinator plans the repair instead, with the complete findings. The legacy
-    // one-branch fallback is unchanged.
+    // coordinator plans the repair instead, with the complete findings.
     let unowned: BTreeSet<&str> = findings
         .into_iter()
         .flatten()
@@ -3615,8 +4267,21 @@ pub fn advance_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
                     .any(|scope| scope.iter().any(|allowed| matches(path, allowed)))
         })
         .collect();
+    // Each slice validated its own packet before the merge. The representative
+    // packet cannot establish ownership for another slice's findings. A local
+    // repair without a current owner always requires a new plan.
+    let local_unowned = findings.into_iter().flatten().any(|finding| {
+        !evidence_finding(finding)
+            && finding["cross_cutting"] == false
+            && finding["files"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .any(|path| unowned.contains(path))
+    });
     if !unowned.is_empty()
-        && rows.len() > 1
+        && (rows.len() > 1 || local_unowned)
         && domain::return_to_coordinator_tx(db, task, "review_findings_unowned")?
     {
         let routes = finding_routes(
@@ -3636,42 +4301,10 @@ pub fn advance_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
         )?;
         return Ok(());
     }
-    let mut objectives = BTreeMap::new();
-    if fallback.is_none() {
-        for (node, items) in &grouped {
-            let mut objective = format!(
-                "Address these review findings within the assigned scope (review report: {}):\n",
-                result["report_ref"].as_str().unwrap_or("")
-            );
-            for (item, assigned, note) in items {
-                objective += &format!(
-                    "- Files: {}\n  Fix: {}\n{note}",
-                    assigned.join(", "),
-                    item["fix"].as_str().unwrap_or("")
-                );
-            }
-            objective.push_str(
-                "\nUse the review report to identify the cause and fix it. In this assignment, inspect nearby files in your assigned scope that use the same mechanism. Fix instances of the same defect together. Leave unrelated issues alone and report any required changes outside your scope or changes to the goal or dependencies. In your report, list every changed project-relative path, which sibling locations you checked, your verification, and any findings that remain open.\n",
-            );
-            if result["verdict"] == "INCOMPLETE" {
-                let left = uncovered(&result);
-                if !left.is_empty() {
-                    objective.push_str("\nAfter this fix, recheck the following parts before publishing the next result:\n");
-                    for item in left {
-                        objective.push_str(&format!(
-                            "- {} ({})\n",
-                            item["item"].as_str().unwrap_or("unlisted part"),
-                            item["reason"].as_str().unwrap_or("coverage gap")
-                        ));
-                    }
-                }
-            }
-            if objective.chars().count() > 8000 {
-                fallback = Some("findings_too_long");
-                break;
-            }
-            objectives.insert(node.clone(), objective);
-        }
+    // An exhausted return budget must not give an unrelated branch the repair.
+    if local_unowned {
+        domain::stop_tx(db, task, "review_findings_unowned")?;
+        return Ok(());
     }
     // The files the findings for one fix name: its own findings, or every finding
     // when the fix is not targeted.
@@ -3693,29 +4326,14 @@ pub fn advance_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
         Ok(files)
     };
     let mut fixes = Vec::new();
-    let mut evidence_groups: BTreeMap<String, Vec<&Value>> = BTreeMap::new();
+    let evidence_groups = group_evidence(
+        db,
+        task,
+        revision,
+        findings.map_or(&[], Vec::as_slice),
+        |base| grouped.contains_key(base) || (fallback.is_some() && scopes.contains_key(base)),
+    )?;
     let mut evidence_destinations: BTreeMap<&str, Vec<String>> = BTreeMap::new();
-    for finding in findings
-        .into_iter()
-        .flatten()
-        .filter(|f| evidence_finding(f))
-    {
-        let source = finding["node"]
-            .as_str()
-            .ok_or(CoreError::Refused("review_findings_reference"))?;
-        let producer = evidence_producer(db, task, revision, source)?;
-        let base = base_node(&producer);
-        let destination =
-            if grouped.contains_key(base) || (fallback.is_some() && scopes.contains_key(base)) {
-                base.to_owned()
-            } else {
-                producer
-            };
-        evidence_groups
-            .entry(destination)
-            .or_default()
-            .push(finding);
-    }
     for (destination, items) in &evidence_groups {
         let writing = grouped.contains_key(destination)
             || (fallback.is_some() && scopes.contains_key(destination));
@@ -3848,10 +4466,12 @@ pub fn advance_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
             objectives[id].clone()
         };
         if let Some(evidence) = evidence_groups.get(id.as_str()) {
-            objective.push_str(
-                "\nAfter the repair, collect and report the requested execution evidence:\n",
-            );
+            objective.push_str(EVIDENCE_GUIDANCE);
             objective.push_str(&evidence_requests(evidence));
+        }
+        if let Some(guidance) = guidance {
+            objective.push_str(COORDINATOR_GUIDANCE);
+            objective.push_str(guidance);
         }
         let fix = format!("_fix_{cycle}_{id}");
         db.execute("INSERT INTO runtime_nodes(task_id,revision,node_id,role,objective,dependencies_json,scope_json,stage,status)
@@ -3962,5 +4582,13 @@ pub fn advance_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
         json!({"review":review,"revision":revision,"fixes":fixes,"targeted":fallback.is_none(),"fallback":fallback,
             "findings":result["findings"],"finding_routes":routes}),
     )?;
+    if guidance.is_some() {
+        event_tx(
+            db,
+            task,
+            "TARGETED_REVIEW_REPAIR_ASSIGNED",
+            json!({"revision":revision,"review":review,"cycle":cycle,"fixes":fixes}),
+        )?;
+    }
     domain::state_tx(db, task, TaskState::Executing, None)
 }

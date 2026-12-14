@@ -31,6 +31,45 @@ it("builds ordered concrete effort choices for each enabled model", () => {
   expect(options.models.find(m => m.id === "two")?.efforts).toEqual(["high"]);
 });
 
+it("keeps project activation single-flight and reopens it after a refusal", async () => {
+  let registered = false, activated = false, calls = 0;
+  let release!: () => void, reject!: (error: Error) => void;
+  const s = scriptedTransport({
+    "service.capabilities": () => ({ methods: ["projects.list", "projects.register", "projects.activate"], sessionOptions: false }),
+    "projects.list": () => registered ? [{ projectId: "p", displayName: "Cedar", canonicalRoot: "/cedar", activation: activated ? {} : null }] : [],
+    "projects.register": () => { registered = true; return { projectId: "p" }; },
+    "projects.status": () => ({ ready: activated }),
+    "projects.activate": () => {
+      calls += 1;
+      return new Promise((resolve, fail) => { release = () => { activated = true; resolve({ ready: true }); }; reject = fail; });
+    },
+    "capabilities.get": () => capabilitiesWire(activated ? ["project.snapshot"] : []),
+    "project.snapshot": () => snapshot("1", []),
+  });
+  const mount = async () => {
+    const root = document.createElement("div"); document.body.append(root);
+    dispose = render(() => <Workspace port={createRealPort({ transport: s.transport, actorId: "peer", registry: true })} />, root);
+    await settle();
+  };
+  await mount();
+  button("Add project").click(); await settle();
+  [...document.querySelectorAll<HTMLElement>('dialog[open] [role="option"]')].find(o => o.textContent?.startsWith("Search for folder"))!.click(); await settle();
+  input("Search for folder", "/cedar"); await settle();
+  document.querySelector('dialog[open] input')!.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })); await settle();
+  const activate = button("Activate") as HTMLButtonElement;
+  activate.click(); await settle();
+  expect(calls).toBe(1);
+  expect(activate.disabled).toBe(true);
+  activate.click(); await settle();
+  expect(calls).toBe(1);
+  reject(new Error("busy")); await settle();
+  expect((button("Activate") as HTMLButtonElement).disabled).toBe(false);
+  (button("Activate") as HTMLButtonElement).click(); await settle();
+  expect(calls).toBe(2);
+  release(); await settle();
+  expect(document.body.textContent).not.toContain("This project is not activated");
+});
+
 it("registers, explicitly activates, saves then starts, reopens a question and streaming, and reads the runtime result", async () => {
   let registered = false, activated = false, phase = "empty", answer: any, refusedOnce = false;
   const task = () => wireTask({ taskId: "t", description: "Explain the project", executionId: phase === "draft" ? null : "e",
@@ -49,7 +88,7 @@ it("registers, explicitly activates, saves then starts, reopens a question and s
     "project.snapshot": () => snapshot(String(++version), phase === "empty" ? [] : [task()]),
     "decisions.list": () => ({ items: phase === "question" ? [wireDecision({ executionId: "e" })] : [], nextCursor: null, highWatermark: String(version) }),
     "history.page": () => ({ items: phase === "stream" || phase === "result" ? [{historyId:"h",sequence:"1",revision:"1",kind:"agent_message_chunk",text:"Observed streamed progress",toolStatus:null,availability:"available"}] : [], nextCursor: null, highWatermark: String(version) }),
-    "tasks.create": (m: any) => { expect(m.payload).toEqual({description:"Explain the project",checkout:{kind:"main"}}); phase = "draft"; return {requestId:m.requestId,outcome:"recorded",target:"t",entityVersion:"1",recordedAt:"2026-11-05T00:00:00Z"}; },
+    "tasks.create": (m: any) => { expect(m.payload).toEqual({description:"Explain the project",settings:{model:"",effort:"medium",mode:"guarded",language:"auto"},checkout:{kind:"main"}}); phase = "draft"; return {requestId:m.requestId,outcome:"recorded",target:"t",entityVersion:"1",recordedAt:"2026-11-05T00:00:00Z"}; },
     "tasks.start": (m: any) => { phase = "question"; return {requestId:m.requestId,outcome:"recorded",target:"t",entityVersion:"2",recordedAt:"2026-11-05T00:00:00Z"}; },
     "decisions.answer": (m: any) => { if (!refusedOnce) { refusedOnce=true; return {requestId:m.requestId,outcome:"stale_version",target:"d",entityVersion:"3",recordedAt:"2026-11-05T00:00:00Z"}; } answer=m; phase="stream"; return {requestId:m.requestId,outcome:"recorded",target:"d",entityVersion:"3",recordedAt:"2026-11-05T00:00:00Z"}; },
     "executions.get": () => ({executionId:"e",taskId:"t",version:"2",runtimeTaskId:"runtime",acpSessionId:"s",runtimePlanRevision:"0",ownerEpoch:"3",state:"result",warnings:[],resultId:"r"}),

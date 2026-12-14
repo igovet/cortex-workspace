@@ -3,7 +3,8 @@ use super::{ClientError, ClientReply, ClientRequest};
 use crate::model::{
     Capabilities, ConversationUpdate, DirectorySearch, ExecutionKey, FolderListing,
     LiveSprintGraph, MachineId, Project, ProjectFacts, ProjectKey, ProjectionUpdate, ReadIdentity,
-    ReadScope, ReadState, ReportTitle, ScopedProjectFacts, StoreInput, TaskKey,
+    ReadScope, ReadState, ReportTitle, ScopedProjectFacts, StoreInput, TaskKey, Worker,
+    WorkerStatus,
 };
 use crate::store::{
     selectors::decision_identity,
@@ -721,39 +722,86 @@ async fn project_facts(
     let tasks = product["tasks"]
         .as_object()
         .ok_or(ClientError::InvalidMessage)?;
-    let tasks = tasks
-        .iter()
-        .map(|(id, row)| {
-            if task.is_some_and(|task| task.task_id.as_str() != id) {
-                return Err(ClientError::InvalidMessage);
+    let mut overlays = Vec::with_capacity(tasks.len());
+    for (id, row) in tasks {
+        if task.is_some_and(|task| task.task_id.as_str() != id) {
+            return Err(ClientError::InvalidMessage);
+        }
+        let paths = task
+            .and_then(|_| bundle["workers"].as_array())
+            .map(|workers| {
+                workers
+                    .iter()
+                    .filter(|w| w["taskId"] == id.as_str())
+                    .flat_map(|w| w["result"]["edits"].as_array().into_iter().flatten())
+                    .filter_map(|edit| edit["path"].as_str().map(str::to_owned))
+                    .collect()
+            });
+        let overlay = task_overlay(id.as_str().into(), row, &product["comments"][id], paths)
+            .map_err(|_| ClientError::InvalidMessage)?;
+        if let ReadScope::Execution(key) = &scope {
+            // A live task can have only task-level product facts even though
+            // the bundle independently identifies its workers by execution.
+            match overlay.execution_id.as_ref() {
+                None if row["executionId"].is_null() => continue,
+                Some(id) if id == &key.execution_id => {}
+                _ => return Err(ClientError::InvalidMessage),
             }
-            let paths = task
-                .and_then(|_| bundle["workers"].as_array())
-                .map(|workers| {
-                    workers
-                        .iter()
-                        .filter(|w| w["taskId"] == id.as_str())
-                        .flat_map(|w| w["result"]["edits"].as_array().into_iter().flatten())
-                        .filter_map(|edit| edit["path"].as_str().map(str::to_owned))
-                        .collect()
-                });
-            let overlay = task_overlay(id.as_str().into(), row, &product["comments"][id], paths)
-                .map_err(|_| ClientError::InvalidMessage)?;
-            if let ReadScope::Execution(key) = &scope {
-                if overlay.execution_id.as_ref() != Some(&key.execution_id) {
-                    return Err(ClientError::InvalidMessage);
-                }
-            }
-            Ok(overlay)
-        })
-        .collect::<Result<Vec<_>, ClientError>>()?;
+        }
+        overlays.push(overlay);
+    }
+    let workers = if let ReadScope::Execution(execution) = &scope {
+        Some(execution_workers(execution, &bundle["workers"])?)
+    } else {
+        None
+    };
     Ok(store(StoreInput::Facts(ScopedProjectFacts {
         read: read.clone(),
         facts: ProjectFacts {
             repository: ReadState::Unread,
-            tasks,
+            tasks: overlays,
         },
+        workers,
     })))
+}
+
+fn execution_workers(execution: &ExecutionKey, rows: &Value) -> Result<Vec<Worker>, ClientError> {
+    let rows = rows.as_array().ok_or(ClientError::InvalidMessage)?;
+    let mut ids = std::collections::HashSet::new();
+    rows.iter()
+        .filter(|row| {
+            row["taskId"] == execution.task.task_id.as_str()
+                && row["executionId"] == execution.execution_id.as_str()
+        })
+        .map(|row| {
+            let id = row["id"]
+                .as_str()
+                .filter(|id| valid_id(id) && ids.insert(*id))
+                .ok_or(ClientError::InvalidMessage)?;
+            let optional = |key: &str| row[key].as_str().map(str::to_owned);
+            // A plan replacement can keep the execution id. Preserve historical
+            // outcomes, but never publish the old assignment as live work.
+            let status = serde_json::from_value(row["status"].clone())
+                .unwrap_or(WorkerStatus::Unknown);
+            let historical = row["stale"] == true
+                || row["superseded"] == true
+                || !row["replacedIn"].is_null();
+            let retired = historical
+                && matches!(status, WorkerStatus::Working | WorkerStatus::WaitingYou);
+            Ok(Worker {
+                id: id.into(),
+                runtime_attempt_id: optional("runtimeAttemptId"),
+                role: optional("role").ok_or(ClientError::InvalidMessage)?,
+                role_label: optional("roleLabel"),
+                status: if retired { WorkerStatus::Unknown } else { status },
+                goal: optional("goal").ok_or(ClientError::InvalidMessage)?,
+                now: if retired { None } else { optional("now") },
+                waits_for: if retired { None } else { optional("waitsFor") },
+                // Worker summaries are not digest-bound execution results.
+                result: None,
+            })
+        })
+        .collect()
 }
 
 async fn command(
@@ -866,6 +914,43 @@ mod tests {
                 Ok(Box::new(client) as Stream)
             })
         }
+    }
+
+    #[test]
+    fn execution_workers_retire_old_assignments_within_the_same_run() {
+        let execution = ExecutionKey {
+            task: TaskKey {
+                project: ProjectKey {
+                    machine_id: "local".into(),
+                    project_id: "p".into(),
+                },
+                task_id: "t".into(),
+            },
+            execution_id: "run".into(),
+        };
+        let mut rows = json!([]);
+        for marker in ["stale", "superseded", "replacedIn", "current", "completed"] {
+            let mut row = json!({
+                "taskId":"t", "executionId":"run", "id":marker, "role":"general",
+                "goal":"Review", "status":"working", "now":"Reading"
+            });
+            match marker {
+                "current" => {}
+                "completed" => {
+                    row["status"] = json!("completed");
+                    row["superseded"] = json!(true);
+                }
+                "replacedIn" => row[marker] = json!(2),
+                _ => row[marker] = json!(true),
+            }
+            rows.as_array_mut().unwrap().push(row);
+        }
+        let workers = execution_workers(&execution, &rows).unwrap();
+        assert!(workers[..3]
+            .iter()
+            .all(|w| w.status == WorkerStatus::Unknown && w.now.is_none()));
+        assert_eq!(workers[3].status, WorkerStatus::Working);
+        assert_eq!(workers[4].status, WorkerStatus::Completed);
     }
 
     #[test]

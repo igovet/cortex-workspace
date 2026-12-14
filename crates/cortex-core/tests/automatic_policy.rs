@@ -432,83 +432,31 @@ fn owner_rework_fences_prior_cycle_failed_checks_but_not_current_ones() {
     );
 }
 
-/// No continuation cap: every stop continues on the strategy ladder (repair, escalated
-/// routes, the senior consultant, another role) without pausing for the owner. Once
-/// the same stop used every rung and cannot be disclosed, the runtime asks the owner
-/// one question itself (`LOOP_BROKEN` action `ask_owner`, no model call); an answer
-/// to try again starts a new round. The consultant joins the plan on each `consult`
-/// rung.
+// The coordinator may select a different order and repeat repair with changed
+// guidance. The existing total attempt budget still ends an unproductive loop.
 #[test]
-fn the_strategy_ladder_continues_without_a_cap_and_consults_on_its_rung() {
+fn coordinator_strategies_replace_the_fixed_ladder_without_removing_the_budget() {
     for enabled in [false, true] {
         let (_p, s, task, _) = start(enabled);
-        for n in 1..=4i64 {
-            s.write(|db| {
-                domain::stop_tx(db, &task, "worker_failed")?;
-                domain::stop_tx(db, &task, "duplicate_stop")?;
-                let owed = automatic::owed(db, &task)?.unwrap();
-                assert!(!owed.external);
-                assert!(owed.waiting.is_empty());
-                assert_eq!(owed.evidence["count"], n);
-                assert_eq!(owed.evidence["strategy"], automatic::strategy_for(n));
-                assert_eq!(
-                    owed.evidence["switch_coordinator"],
-                    automatic::strategy_for(n) == "reassign"
-                );
-                assert_eq!(automatic::escalated(db, &task)?, n >= 2);
-                automatic::resume_tx(db, &task, owed.event)?.unwrap();
-                assert!(automatic::resume_tx(db, &task, owed.event)?.is_none());
-                plan::accept_tx(
-                    db,
-                    &task,
-                    "coordinator",
-                    &format!("plan-{n}"),
-                    &support::with_goal(&test_plan()),
-                )?;
-                Ok(())
-            })
-            .unwrap();
-            assert_eq!(
-                event_count(&s, &task, "CONSULTATION_REQUIRED"),
-                (n + 1) / 4,
-                "continuation {n}"
-            );
-        }
-        // Every rung was used for this same stop: the runtime pauses the task itself
-        // with its report; no owner question.
-        s.write(|db| {
-            assert_eq!(
-                domain::stop_tx(db, &task, "worker_failed")?,
-                TaskState::Recovering
-            );
-            assert_eq!(
-                support::coordinator_asks_for_recovery(db, &task)?,
-                TaskState::Paused
-            );
-            assert!(automatic::owed(db, &task)?.is_none());
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(event_count(&s, &task, "LOOP_BROKEN"), 1);
-        assert_eq!(event_count(&s, &task, "TASK_PAUSED_BY_RUNTIME"), 1);
+        exhaust_strategy_choices(&s, &task);
+        assert_eq!(
+            event_count(&s, &task, "COORDINATOR_RECOVERY_STRATEGY_SELECTED"),
+            5
+        );
+        assert_eq!(
+            event_count(&s, &task, "OWNER_ROUTING_QUESTION_REQUESTED"),
+            1
+        );
         assert_eq!(support::count(&s, "pending_questions"), 0);
         s.write(|db| {
-            let owner = db.query_row("SELECT owner_ref,epoch FROM task_owners WHERE task_id=?", [&task], |r| {
-                Ok(cortex_core::ownership::OwnerEpoch { owner: r.get(0)?, epoch: r.get(1)? })
-            })?;
-            let version = domain::pause_version_tx(db, &task)?;
-            domain::owner_pause_tx(db, &task, &owner, "resume", true, version)?;
-            let owed = automatic::owed(db, &task)?.unwrap();
-            assert_eq!(owed.evidence["strategy"], "repair");
-            automatic::resume_tx(db, &task, owed.event)?.unwrap();
+            support::answer_delivery_input(db, &task)?;
             plan::accept_tx(
                 db,
                 &task,
                 "coordinator",
-                "plan-5",
+                "after-owner-input",
                 &support::with_goal(&test_plan()),
             )?;
-            // The owner's Resume started a new round: the next stop repairs first.
             domain::stop_tx(db, &task, "worker_failed")?;
             assert_eq!(
                 automatic::owed(db, &task)?.unwrap().evidence["strategy"],
@@ -517,36 +465,183 @@ fn the_strategy_ladder_continues_without_a_cap_and_consults_on_its_rung() {
             Ok(())
         })
         .unwrap();
-        let v = s
-            .read(|db| automatic::projection(db, &task))
-            .unwrap()
-            .unwrap();
-        assert_eq!(v["continuationCount"], 6);
-        assert!(v["pause"].is_null());
-        assert_eq!(event_count(&s, &task, "AUTOMATIC_PAUSED"), 0);
     }
+}
+
+fn choose_strategy(
+    db: &rusqlite::Transaction<'_>,
+    task: &str,
+    strategy: &str,
+    reason: &str,
+) -> CoreResult<()> {
+    use cortex_core::channels::{self, Principal};
+    let owed = automatic::owed(db, task)?.unwrap();
+    let automatic::ConsultationAdmission::Run(admission) =
+        automatic::admit_consultation_tx(db, task, owed.event)?
+    else {
+        panic!("no strategy admission")
+    };
+    let request = format!("stop:{}:{admission}", owed.event);
+    let owner = db.query_row(
+        "SELECT owner_ref,epoch FROM task_owners WHERE task_id=?",
+        [task],
+        |r| {
+            Ok(OwnerEpoch {
+                owner: r.get(0)?,
+                epoch: r.get(1)?,
+            })
+        },
+    )?;
+    let channel = channels::issue_tx(
+        db,
+        task,
+        &owner,
+        Principal::TechnicalRecovery {
+            request: &request,
+            action: "retry",
+        },
+    )?;
+    channels::bind_session_tx(db, &channel, "strategy-fixture")?;
+    let identity = channels::authenticate(db, &channel.channel_id, channel.secret(), true)?;
+    channels::record_technical_recovery_tx(
+        db,
+        &identity,
+        &channel.channel_id,
+        &json!({"decision":"retry","strategy":strategy,"reason":reason}),
+    )?;
+    channels::revoke_tx(db, &channel.channel_id)?;
+    db.execute(
+        "UPDATE delegation_provisioning SET status='terminated' WHERE channel_id=?",
+        [&channel.channel_id],
+    )?;
+    automatic::finish_consultation_tx(db, task, owed.event, automatic::ConsultationDecision::Retry)
+}
+
+fn resume_after_repair(db: &rusqlite::Transaction<'_>, task: &str, key: &str) -> CoreResult<()> {
+    let owed = automatic::owed(db, task)?.unwrap();
+    assert_eq!(owed.evidence["strategy"], "repair");
+    automatic::resume_tx(db, task, owed.event)?.unwrap();
+    plan::accept_tx(
+        db,
+        task,
+        "coordinator",
+        key,
+        &support::with_goal(&test_plan()),
+    )?;
+    domain::stop_tx(db, task, "worker_failed")?;
+    Ok(())
+}
+
+#[test]
+fn recovery_keeps_changed_inputs_and_rejects_replayed_guidance() {
+    let (_p, s, task, _) = start(true);
+    s.write(|db| {
+        domain::stop_tx(db, &task, "worker_failed")?;
+        for (index, reason) in [
+            "Use port 3001 and /src/Module at abcdef12",
+            "Use port 4001 and /src/Module at abcdef12",
+            "Use port 4001 and /src/module at abcdef12",
+            "Use port 4001 and /src/module at abcdef13",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            resume_after_repair(db, &task, &format!("choice-{index}"))?;
+            choose_strategy(db, &task, "repair", reason)?;
+            let owed = automatic::owed(db, &task)?.unwrap();
+            assert_eq!(owed.evidence["consultation_guidance"], reason);
+        }
+        resume_after_repair(db, &task, "replay")?;
+        choose_strategy(
+            db,
+            &task,
+            "repair",
+            "  Use port  3001 and /src/Module at abcdef12\n",
+        )?;
+        let owed = automatic::owed(db, &task)?.unwrap();
+        assert_eq!(owed.evidence["strategy"], automatic::TECHNICAL_CONSULTATION);
+        assert_eq!(
+            owed.evidence["technical_consultation"]["last_reason"],
+            "consultation_same_approach"
+        );
+        Ok(())
+    })
+    .unwrap();
     assert_eq!(
-        automatic::STRATEGIES,
-        ["repair", "escalate_route", "consult", "reassign"]
+        event_count(&s, &task, "COORDINATOR_RECOVERY_STRATEGY_SELECTED"),
+        4
     );
 }
 
-/// The owner's Resume of a runtime pause continues even while a worker of the task is
-/// still live: the resume waits (no refusal that loses the continuation, no question),
-/// and continues once the worker settled.
 #[test]
-fn a_resumed_runtime_pause_waits_for_live_workers_and_never_asks() {
-    let (_p, s, task, _) = start(true);
-    for _ in 0..4 {
+fn legacy_recovery_digests_use_the_retained_decision_to_distinguish_new_inputs() {
+    use sha2::{Digest, Sha256};
+
+    for implicit in [true, false] {
+        let (_p, s, task, _) = start(false);
         s.write(|db| {
             domain::stop_tx(db, &task, "worker_failed")?;
+            resume_after_repair(db, &task, "first")?;
+            let original = "Read /src/first instead";
+            choose_strategy(db, &task, "repair", original)?;
+            // Recreate both historical encodings on an authenticated decision.
+            let masked = lifecycle::loop_guard::normalize(original);
+            let material = if implicit {
+                db.execute(
+                    "UPDATE runtime_events SET payload_json=json_remove(payload_json,'$.strategy')
+                     WHERE task_id=? AND type='TECHNICAL_RECOVERY_DECISION'",
+                    [&task],
+                )?;
+                masked
+            } else {
+                format!("repair|{masked}")
+            };
+            let digest = format!("{:x}", Sha256::digest(material.as_bytes()));
+            db.execute(
+                "UPDATE runtime_events SET payload_json=json_set(payload_json,'$.guidance_digest',?)
+                 WHERE task_id=? AND type='AUTOMATIC_TECHNICAL_CONSULTATION_SETTLED'",
+                (&digest, &task),
+            )?;
+            resume_after_repair(db, &task, "changed")?;
+            choose_strategy(db, &task, "repair", "Read /src/second instead")?;
+            resume_after_repair(db, &task, "replay")?;
+            choose_strategy(db, &task, "repair", original)?;
             let owed = automatic::owed(db, &task)?.unwrap();
-            automatic::resume_tx(db, &task, owed.event)?.unwrap();
+            assert_eq!(
+                owed.evidence["technical_consultation"]["last_reason"],
+                "consultation_same_approach"
+            );
+            Ok(())
+        })
+        .unwrap();
+    }
+}
+
+fn exhaust_strategy_choices(s: &Store, task: &str) {
+    for (n, (strategy, basis)) in [
+        ("repair", "initial failure"),
+        ("consult", "dependency evidence"),
+        ("repair", "version hypothesis"),
+        ("reassign", "scope decomposition"),
+        ("repair", "cache isolation"),
+        ("escalate_route", "protocol analysis"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        s.write(|db| {
+            domain::stop_tx(db, task, "worker_failed")?;
+            if n > 0 {
+                choose_strategy(db, task, strategy, basis)?;
+            }
+            let owed = automatic::owed(db, task)?.unwrap();
+            assert_eq!(owed.evidence["strategy"], *strategy);
+            automatic::resume_tx(db, task, owed.event)?.unwrap();
             plan::accept_tx(
                 db,
-                &task,
+                task,
                 "coordinator",
-                "p",
+                &format!("choice-{n}"),
                 &support::with_goal(&test_plan()),
             )?;
             Ok(())
@@ -554,38 +649,54 @@ fn a_resumed_runtime_pause_waits_for_live_workers_and_never_asks() {
         .unwrap();
     }
     s.write(|db| {
-        domain::stop_tx(db, &task, "worker_failed")?;
-        assert_eq!(support::coordinator_asks_for_recovery(db, &task)?, TaskState::Paused);
-        let owner = db.query_row("SELECT owner_ref,epoch FROM task_owners WHERE task_id=?", [&task], |r| {
-            Ok(cortex_core::ownership::OwnerEpoch { owner: r.get(0)?, epoch: r.get(1)? })
-        })?;
-        let version = domain::pause_version_tx(db, &task)?;
-        domain::owner_pause_tx(db, &task, &owner, "resume", true, version)?;
+        domain::stop_tx(db, task, "worker_failed")?;
+        assert_eq!(domain::task_tx(db, task)?.0, TaskState::WaitingUser);
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn an_answered_delivery_question_still_waits_for_live_workers() {
+    let (_p, s, task, _) = start(true);
+    exhaust_strategy_choices(&s, &task);
+    s.write(|db| {
+        support::answer_delivery_input(db,&task)?;
+        assert_eq!(domain::task_tx(db, &task)?.0, TaskState::Planning);
+        assert!(automatic::owed(db, &task)?.is_none());
         // A worker of the task is still live.
         db.execute("INSERT INTO capacity_reservations VALUES ('r','c',?,NULL,'a','worker','reserved','0','0',NULL)", [&task])?;
         Ok(())
     })
     .unwrap();
-    let owed = s.read(|db| automatic::owed(db, &task)).unwrap().unwrap();
-    let refused = s.write(|db| automatic::resume_tx(db, &task, owed.event));
+    let refused = s.write(|db| domain::native_continue_tx(db, &task));
     assert_eq!(
         refused.unwrap_err().code(),
         "lost_worker_termination_unconfirmed"
     );
     s.write(|db| {
-        assert!(automatic::held(db, &task)?);
+        // The refusal is a non-mutating safety fence: the fresh coordinator
+        // planning state remains, and the real reservation is still live.
+        assert_eq!(domain::task_tx(db, &task)?.0, TaskState::Planning);
+        assert!(!automatic::held(db, &task)?);
+        let reservation: String = db.query_row(
+            "SELECT state FROM capacity_reservations WHERE task_id=? AND reservation_id='r'",
+            [&task],
+            |r| r.get(0),
+        )?;
+        assert_eq!(reservation, "reserved");
+        assert!(automatic::owed(db, &task)?.is_none());
         db.execute(
             "UPDATE capacity_reservations SET state='released' WHERE task_id=?",
             [&task],
         )?;
-        let again = automatic::owed(db, &task)?.unwrap();
-        assert_eq!(again.event, owed.event);
-        automatic::resume_tx(db, &task, owed.event)?.unwrap();
+        domain::native_continue_tx(db, &task)?;
         assert!(automatic::owed(db, &task)?.is_none());
         Ok(())
     })
     .unwrap();
-    assert_eq!(support::count(&s, "pending_questions"), 0);
+    assert_eq!(support::count(&s, "pending_questions"), 1);
+    assert_eq!(event_count(&s, &task, "USER_ANSWER_RECEIVED"), 1);
 }
 
 /// A degenerate model turn never runs on the same model again: its continuation is at
@@ -593,7 +704,7 @@ fn a_resumed_runtime_pause_waits_for_live_workers_and_never_asks() {
 /// A coordinator that keeps ending turns without a plan, a result or a question has
 /// exhausted its retries after consultation and reassignment. The owner chooses how to proceed.
 #[test]
-fn a_silent_coordinator_is_consulted_then_reassigned_then_asks_the_owner() {
+fn a_silent_coordinator_is_consulted_then_reassigned_then_replans_without_owner_permission() {
     let (_p, s, task, _) = start(true);
     for (n, strategy) in [(1i64, "consult"), (2, "reassign")] {
         s.write(|db| {
@@ -619,26 +730,25 @@ fn a_silent_coordinator_is_consulted_then_reassigned_then_asks_the_owner() {
             TaskState::Recovering
         );
         assert_eq!(
-            support::coordinator_asks_for_recovery(db, &task)?,
-            TaskState::WaitingUser
+            support::coordinator_repairs_recovery(db, &task)?,
+            TaskState::Recovering
         );
-        assert!(automatic::owed(db, &task)?.is_none());
+        let owed = automatic::owed(db, &task)?.unwrap();
+        assert_eq!(owed.evidence["strategy"], "repair");
+        automatic::resume_tx(db, &task, owed.event)?.unwrap();
+        plan::accept_tx(
+            db,
+            &task,
+            "coordinator",
+            "after-technical-repair",
+            &support::with_goal(&test_plan()),
+        )?;
+        assert_eq!(domain::task_tx(db, &task)?.0, TaskState::PlanReady);
         Ok(())
     })
     .unwrap();
-    assert_eq!(event_count(&s, &task, "LOOP_BROKEN"), 1);
-    assert_eq!(support::count(&s, "pending_questions"), 1);
-    let report: Value = s
-        .read(|db| {
-            Ok(serde_json::from_str(&db.query_row(
-                "SELECT payload_json FROM runtime_events WHERE task_id=? AND type='USER_QUESTION_REQUESTED'",
-                [&task],
-                |row| row.get::<_, String>(0),
-            )?)?)
-        })
-        .unwrap();
-    assert_eq!(report["blocker"], "coordinator_no_progress_limit");
-    assert_eq!(report["option_ids"], json!(["retry_now","other_approach","retry_later"]));
+    assert_eq!(support::count(&s, "pending_questions"), 0);
+    assert_eq!(event_count(&s, &task, "USER_QUESTION_REQUESTED"), 0);
     assert_eq!(event_count(&s, &task, "TASK_PAUSED_BY_RUNTIME"), 0);
 }
 
@@ -761,6 +871,170 @@ fn a_real_work_question_is_kept_and_replans_change_approach_without_a_limit() {
     }
 }
 
+#[test]
+fn recovery_settles_only_the_original_channel_receipt() {
+    let (_p, store, task, _) = start(true);
+    store.write(|db| {
+        let completed = json!({"complete":true,"path":"a","reply":{"written":true}}).to_string();
+        for (actor, raw) in [
+            ("first", completed.clone()),
+            ("second", json!({"complete":false,"path":"b"}).to_string()),
+            ("third", json!({"complete":false,"path":"c"}).to_string()),
+        ] {
+            db.execute(
+                "INSERT INTO runtime_requests VALUES (?,'same',?,'outside_write','digest',?)",
+                (&task, actor, raw),
+            )?;
+        }
+        let effects = automatic::settle_unknown_effects_tx(db, &task)?;
+        assert_eq!(effects.len(), 2);
+        assert_eq!(effects[0]["actor"], "second");
+        assert_eq!(effects[1]["actor"], "third");
+        let receipt = |actor: &str| {
+            db.query_row(
+                "SELECT result_json FROM runtime_requests WHERE task_id=? AND actor=? AND request_key='same'",
+                (&task, actor),
+                |row| row.get::<_, String>(0),
+            )
+        };
+        assert_eq!(receipt("first")?, completed);
+        for (actor, path) in [("second", "b"), ("third", "c")] {
+            let saved: Value = serde_json::from_str(&receipt(actor)?)?;
+            assert_eq!(saved["path"], path);
+            assert_eq!(saved["complete"], false);
+            assert_eq!(saved["settled"], true);
+            assert_eq!(saved["outcome"], "unknown");
+        }
+        assert!(automatic::settle_unknown_effects_tx(db, &task)?.is_empty());
+        Ok(())
+    }).unwrap();
+    assert_eq!(
+        event_count(&store, &task, "RUNTIME_UNCERTAINTY_RECORDED"),
+        1
+    );
+}
+
+#[test]
+fn recovery_accepts_only_corroborated_monitor_failures_before_command_launch() {
+    let (_p, store, task, _) = start(true);
+    store.write(|db| {
+        let mut receipt = json!({"complete":false,"settled":true,"failure":"command_not_started",
+            "outcome":"not_started","launched":false,"exit_code":null,"output_complete":false,
+            "settlement_evidence":"outside_command_monitor","cause":"outside_command_io_failed"});
+        receipt["reply"] = json!({"isError":false,"structuredContent":receipt.clone()});
+        let raw = receipt.to_string();
+        db.execute("INSERT INTO runtime_requests VALUES (?,'monitor','worker','outside_command','digest',?)",
+            (&task, &raw))?;
+        assert!(!automatic::has_unsettled_execution_effects(db, &task)?);
+        automatic::require_settled_execution(db, &task)?;
+        assert!(automatic::settle_unknown_effects_tx(db, &task)?.is_empty());
+        assert_eq!(db.query_row("SELECT result_json FROM runtime_requests WHERE task_id=? AND request_key='monitor'",
+            [&task], |row| row.get::<_, String>(0))?, raw);
+        receipt["reply"]["structuredContent"]["launched"] = json!(true);
+        db.execute("UPDATE runtime_requests SET result_json=? WHERE task_id=? AND request_key='monitor'",
+            (receipt.to_string(), &task))?;
+        assert!(automatic::has_unsettled_execution_effects(db, &task)?);
+        assert_eq!(automatic::settle_unknown_effects_tx(db, &task).unwrap_err().code(),
+            "native_command_outcome_pending");
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
+fn recovery_scans_past_known_receipts_and_command_only_pages() {
+    let (_p, store, task, _) = start(true);
+    store.write(|db| {
+        let add = |key: &str, operation: &str, receipt: Value| {
+            db.execute(
+                "INSERT INTO runtime_requests VALUES (?,?,'worker',?,'digest',?)",
+                (&task, key, operation, receipt.to_string()),
+            )
+        };
+        for i in 0..32 {
+            add(&format!("known-{i}"), "command_run",
+                json!({"settled":true,"outcome":"unknown","exit_code":0}))?;
+        }
+        let gone = json!({"settled":true,"complete":false,"outcome":"unknown",
+            "settlement_evidence":"previous_boot"});
+        for i in 0..35 {
+            add(&format!("gone-{i}"), "command_run", gone.clone())?;
+        }
+        // Gone processes no longer occupy the checkout. Their effects are
+        // still uncertain, and cannot be silently retried.
+        automatic::require_settled_execution(db, &task)?;
+        assert!(!automatic::has_unsettled_execution_effects(db, &task)?);
+        assert_eq!(automatic::unknown_effects(db, &task)?.len(), 32);
+        add("live", "outside_command", json!({"complete":true,"tool_call_ref":"command",
+            "reply":{"isError":false,"structuredContent":{"tool_call_ref":"command","settled":false}}}))?;
+        assert!(automatic::has_unsettled_execution_effects(db, &task)?);
+        add("write", "project_edit", json!({"path":"later"}))?;
+        assert_eq!(automatic::settle_unknown_effects_tx(db, &task).unwrap_err().code(),
+            "native_command_outcome_pending");
+        let read = |key: &str| db.query_row(
+            "SELECT result_json FROM runtime_requests WHERE task_id=? AND actor='worker' AND request_key=?",
+            (&task, key), |row| row.get::<_, String>(0));
+        assert_eq!(read("write")?, json!({"path":"later"}).to_string());
+        db.execute("UPDATE runtime_requests SET result_json=? WHERE task_id=? AND request_key='live'",
+            (json!({"complete":true,"exit_code":0}).to_string(), &task))?;
+        let effects = automatic::settle_unknown_effects_tx(db, &task)?;
+        assert_eq!(effects.len(), 36);
+        assert_eq!(effects[35]["request"], "write");
+        assert_eq!(serde_json::from_str::<Value>(&read("write")?)?["settled_by"], "runtime_reverify");
+        assert!(!automatic::has_unsettled_execution_effects(db, &task)?);
+        for i in 0..35 {
+            assert_eq!(read(&format!("gone-{i}"))?, gone.to_string());
+        }
+        Ok(())
+    }).unwrap();
+    assert_eq!(
+        event_count(&store, &task, "RUNTIME_UNCERTAINTY_RECORDED"),
+        2
+    );
+}
+
+#[test]
+fn recovery_checks_commands_beyond_the_first_page_before_settling_any_effect() {
+    let (_p, store, task, _) = start(true);
+    store.write(|db| {
+        for n in 0..65 {
+            db.execute(
+                "INSERT INTO runtime_requests VALUES (?,?,'worker','project_edit','digest','{}')",
+                (&task, format!("edit-{n}")),
+            )?;
+        }
+        db.execute(
+            "INSERT INTO runtime_requests VALUES (?,'last','worker','command_run','digest','{}')",
+            [&task],
+        )?;
+        assert_eq!(automatic::unknown_effects(db, &task)?.len(), 32);
+        // The boot caller handles this refusal inside its transaction.
+        assert_eq!(
+            automatic::settle_unknown_effects_tx(db, &task).unwrap_err().code(),
+            "native_command_outcome_pending"
+        );
+        let settled: i64 = db.query_row(
+            "SELECT count(*) FROM runtime_requests WHERE task_id=? AND json_extract(result_json,'$.settled')=1",
+            [&task],
+            |r| r.get(0),
+        )?;
+        assert_eq!(settled, 0);
+        db.execute(
+            "UPDATE runtime_requests SET result_json=json_object('complete',1,'exit_code',0)
+             WHERE task_id=? AND actor='worker' AND request_key='last'",
+            [&task],
+        )?;
+        let effects = automatic::settle_unknown_effects_tx(db, &task)?;
+        assert_eq!(effects.len(), 65);
+        assert_eq!(effects[64]["request"], "edit-64");
+        assert!(automatic::unknown_effects(db, &task)?.is_empty());
+        Ok(())
+    }).unwrap();
+    assert_eq!(
+        event_count(&store, &task, "RUNTIME_UNCERTAINTY_RECORDED"),
+        3
+    );
+}
+
 /// An effect whose outcome is unknown never parks the task for the owner. A write of
 /// a session that is gone is settled for re-verification and recorded in the
 /// coordinator's context; a command that may still run waits for the host's process
@@ -774,7 +1048,7 @@ fn an_unknown_effect_continues_with_recorded_uncertainty_and_no_owner_hold() {
                 "INSERT INTO runtime_requests VALUES (?,'write','channel','project_write','-',?)",
                 (
                     &task,
-                    json!({"complete":false,"path":"src/lib.rs"}).to_string(),
+                    json!({"complete":false,"settled":true,"outcome":"unknown","path":"src/lib.rs"}).to_string(),
                 ),
             )?;
             domain::stop_tx(db, &task, "lost_worker_action_outcome_unknown")?;
@@ -1116,6 +1390,17 @@ fn a_repeated_unreachable_review_item_takes_the_reassign_rung() {
     assert_eq!(event_count(&s, &task, "AUTOMATIC_CONTINUATION"), 2);
     assert_eq!(event_count(&s, &task, "AUTOMATIC_PAUSED"), 0);
     let owed = s.read(|db| automatic::owed(db, &task)).unwrap().unwrap();
+    assert_eq!(owed.evidence["strategy"], automatic::TECHNICAL_CONSULTATION);
+    s.write(|db| {
+        choose_strategy(
+            db,
+            &task,
+            "reassign",
+            "The retained unread item needs a different decomposition and qualified route.",
+        )
+    })
+    .unwrap();
+    let owed = s.read(|db| automatic::owed(db, &task)).unwrap().unwrap();
     assert_eq!(owed.evidence["strategy"], "reassign");
     assert_eq!(owed.evidence["review_dead_end"]["item"], "assets/font.css");
     assert_eq!(owed.evidence["review_dead_end"]["count"], 2);
@@ -1244,15 +1529,90 @@ fn only_work_that_fell_short_routes_escalated() {
     assert!(!esc("docs", 5));
 }
 
-/// A tripped review-cycle limit runs the senior consultation first and records the
-/// consultation request; the owner is not asked.
 #[test]
-fn a_review_cycle_limit_runs_the_senior_consultation_before_anything_else() {
+fn review_limit_counts_the_first_decision_in_the_six_attempt_budget() {
+    let (_p, s, task, _) = start(true);
+    for attempt in 1..=6 {
+        s.write(|db| {
+            domain::stop_tx(db, &task, "review_cycle_limit")?;
+            choose_strategy(
+                db,
+                &task,
+                "repair",
+                &format!("Isolate failing input {attempt}"),
+            )?;
+            let owed = automatic::owed(db, &task)?.unwrap();
+            assert_eq!(owed.evidence["strategy"], "repair");
+            automatic::resume_tx(db, &task, owed.event)?.unwrap();
+            plan::accept_tx(
+                db,
+                &task,
+                "coordinator",
+                &format!("round-{attempt}"),
+                &support::with_goal(&test_plan()),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    }
+    s.write(|db| {
+        domain::stop_tx(db, &task, "review_cycle_limit")?;
+        assert_eq!(domain::task_tx(db, &task)?.0, TaskState::WaitingUser);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        event_count(&s, &task, "COORDINATOR_RECOVERY_STRATEGY_SELECTED"),
+        6
+    );
+}
+
+#[test]
+fn review_limit_allows_a_different_plan_without_forcing_a_consultant() {
     let (_p, s, task, _) = start(true);
     s.write(|db| {
         domain::stop_tx(db, &task, "review_cycle_limit")?;
+        let decision = automatic::owed(db, &task)?.unwrap();
+        assert_eq!(decision.evidence["strategy_owner"], "coordinator");
+        choose_strategy(
+            db,
+            &task,
+            "repair",
+            "Split the failed parser checks by grammar",
+        )?;
+        let owed = automatic::owed(db, &task)?.unwrap();
+        assert_eq!(owed.evidence["strategy"], "repair");
+        assert_eq!(
+            owed.evidence["consultation_guidance"],
+            "Split the failed parser checks by grammar"
+        );
+        automatic::resume_tx(db, &task, owed.event)?.unwrap();
+        plan::accept_tx(
+            db,
+            &task,
+            "coordinator",
+            "changed-plan",
+            &support::with_goal(&test_plan()),
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        event_count(&s, &task, "AUTOMATIC_CONSULTATION_REQUESTED"),
+        0
+    );
+    assert_eq!(event_count(&s, &task, "CONSULTATION_REQUIRED"), 0);
+}
+
+#[test]
+fn review_limit_runs_one_consultation_when_the_coordinator_selects_it() {
+    let (_p, s, task, _) = start(true);
+    s.write(|db| {
+        domain::stop_tx(db, &task, "review_cycle_limit")?;
+        choose_strategy(db, &task, "consult", "Compare two competing parser diagnoses")?;
         let owed = automatic::owed(db, &task)?.unwrap();
         assert_eq!(owed.evidence["strategy"], "consult");
+        assert!(owed.evidence["instruction"].as_str().unwrap().contains("Evaluate the advice"));
         automatic::resume_tx(db, &task, owed.event)?.unwrap();
         let graph = support::with_goal(&test_plan());
         plan::accept_tx(db, &task, "coordinator", "consult-once", &graph)?;
@@ -1291,6 +1651,7 @@ fn automatic_recovery_keeps_a_pending_explicit_question_in_one_consultation() {
         )?;
         domain::settle_recovery_tx(db, &task, TaskState::Planning)?;
         domain::stop_tx(db, &task, "review_cycle_limit")?;
+        choose_strategy(db, &task, "consult", "Resolve the pending design question")?;
         let recovery = automatic::owed(db, &task)?.unwrap();
         assert_eq!(recovery.evidence["strategy"], "consult");
         automatic::resume_tx(db, &task, recovery.event)?.unwrap();
@@ -1672,4 +2033,176 @@ fn private_handoff_review_honors_only_the_selected_option_for_these_materials() 
             Ok(())
         }).unwrap();
     }
+}
+
+#[test]
+fn a_repeated_work_failure_defers_strategy_to_the_coordinator() {
+    let (_p, s, task, _) = start(true);
+    s.write(|db| {
+        domain::stop_tx(db, &task, "worker_failed")?;
+        let first = automatic::owed(db, &task)?.unwrap();
+        assert_eq!(first.evidence["strategy"], "repair");
+        automatic::resume_tx(db, &task, first.event)?.unwrap();
+        plan::accept_tx(
+            db,
+            &task,
+            "coordinator",
+            "first-repair",
+            &support::with_goal(&test_plan()),
+        )?;
+        domain::stop_tx(db, &task, "worker_failed")?;
+        let next = automatic::owed(db, &task)?.unwrap();
+        assert_eq!(next.evidence["strategy"], automatic::TECHNICAL_CONSULTATION);
+        assert_eq!(next.evidence["strategy_owner"], "coordinator");
+        assert!(next.evidence["available_recovery_strategies"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("repair")));
+        assert_eq!(next.evidence["switch_coordinator"], false);
+        assert!(automatic::resume_tx(db, &task, next.event)?.is_none());
+        assert!(!automatic::escalated(db, &task)?);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        event_count(&s, &task, "AUTOMATIC_CONSULTATION_REQUESTED"),
+        0
+    );
+    assert_eq!(support::count(&s, "pending_questions"), 0);
+}
+
+#[test]
+fn a_coordinator_strategy_is_authenticated_current_and_applied_without_a_fixed_order() {
+    use automatic::{ConsultationAdmission, ConsultationDecision};
+    use cortex_core::channels::{self, Principal};
+    for chosen in ["repair", "consult", "reassign", "escalate_route"] {
+        let (_p, s, task, _) = start(true);
+        s.write(|db| {
+            domain::stop_tx(db,&task,"worker_failed")?;
+            let first=automatic::owed(db,&task)?.unwrap();
+            automatic::resume_tx(db,&task,first.event)?.unwrap();
+            plan::accept_tx(db,&task,"coordinator","first-repair",&support::with_goal(&test_plan()))?;
+            domain::stop_tx(db,&task,"worker_failed")?;
+            let next=automatic::owed(db,&task)?.unwrap();
+            let ConsultationAdmission::Run(admission)=automatic::admit_consultation_tx(db,&task,next.event)? else { panic!("no decision admission") };
+            let request=format!("stop:{}:{admission}",next.event);
+            let owner=db.query_row("SELECT owner_ref,epoch FROM task_owners WHERE task_id=?",[&task],|r|Ok(OwnerEpoch{owner:r.get(0)?,epoch:r.get(1)?}))?;
+            let channel=channels::issue_tx(db,&task,&owner,Principal::TechnicalRecovery{request:&request,action:"retry"})?;
+            channels::bind_session_tx(db,&channel,"strategy-choice")?;
+            let identity=channels::authenticate(db,&channel.channel_id,channel.secret(),true)?;
+            let mut args=json!({"decision":"retry","reason":"The earlier attempt assumed the dependency was available. Reproduce that prerequisite first, preserve the completed results, then plan the remaining goal."});
+            let missing=channels::record_technical_recovery_tx(db,&identity,&channel.channel_id,&args).unwrap_err();
+            assert_eq!(missing.code(),"technical_recovery_strategy_not_offered");
+            args["strategy"]=json!("unlisted");
+            let invalid=channels::record_technical_recovery_tx(db,&identity,&channel.channel_id,&args).unwrap_err();
+            assert_eq!(invalid.code(),"technical_recovery_strategy_not_offered");
+            args["strategy"]=json!(chosen);
+            let first=channels::record_technical_recovery_tx(db,&identity,&channel.channel_id,&args)?;
+            assert_eq!(channels::record_technical_recovery_tx(db,&identity,&channel.channel_id,&args)?,first);
+            channels::revoke_tx(db,&channel.channel_id)?;
+            db.execute("UPDATE delegation_provisioning SET status='terminated' WHERE channel_id=?",[&channel.channel_id])?;
+            automatic::finish_consultation_tx(db,&task,next.event,ConsultationDecision::Retry)?;
+            let selected=automatic::owed(db,&task)?.unwrap();
+            assert_eq!(selected.evidence["strategy"],chosen);
+            assert_eq!(selected.evidence["switch_coordinator"],chosen=="reassign");
+            assert_eq!(selected.evidence["strategy_owner"],"coordinator");
+            assert!(selected.evidence["consultation_guidance"].as_str().unwrap().contains("prerequisite"));
+            lifecycle::event_tx(db,&task,"ASSIGNMENT_CREATED",json!({"assignment_ref":"previous-failure","node":"work","revision":1}))?;
+            lifecycle::event_tx(db,&task,"WORKER_FAILED",json!({"assignment_ref":"previous-failure","result":{"summary":"The implementation check failed"}}))?;
+            automatic::resume_tx(db,&task,selected.event)?.unwrap();
+            plan::accept_tx(db,&task,"coordinator","selected-approach",&support::with_goal(&test_plan()))?;
+            let revision=domain::task_tx(db,&task)?.1;
+            assert_eq!(automatic::node_escalated(db,&task,"work",revision)?,chosen=="escalate_route");
+            Ok(())
+        }).unwrap();
+        assert_eq!(
+            event_count(&s, &task, "COORDINATOR_RECOVERY_STRATEGY_SELECTED"),
+            1
+        );
+        assert_eq!(
+            event_count(&s, &task, "AUTOMATIC_CONSULTATION_REQUESTED"),
+            i64::from(chosen == "consult")
+        );
+        assert_eq!(support::count(&s, "pending_questions"), 0);
+    }
+}
+
+#[test]
+fn current_command_uncertainty_reconciles_once_without_a_second_consultation() {
+    use automatic::ConsultationAdmission;
+    use lifecycle::effects::{assess, Purpose, Verdict};
+    let (_p, store, task, _) = start(true);
+    let stop = store.write(|db| {
+        domain::stop_tx(db,&task,"worker_failed")?;
+        let first = automatic::owed(db,&task)?.unwrap();
+        automatic::resume_tx(db,&task,first.event)?.unwrap();
+        plan::accept_tx(db,&task,"coordinator","first-repair",&support::with_goal(&test_plan()))?;
+        domain::stop_tx(db,&task,"worker_failed")?;
+        let stop = automatic::owed(db,&task)?.unwrap();
+        db.execute("INSERT INTO runtime_requests VALUES (?,'key','agent','command_run','-',?)",
+            (&task,json!({"tool_call_ref":"current","complete":false,"settled":true,"outcome_unknown":true}).to_string()))?;
+        support::coordinator_selects_strategy(db,&task,"consult","Check the missing export against the original inputs and existing receipts.")?;
+        assert_eq!(automatic::owed(db,&task)?.unwrap().evidence["technical_consultation"]["last_reason"],
+            "consultation_effects_uncertain");
+        db.execute("UPDATE runtime_events SET payload_json=json_set(payload_json,'$.not_before',0)
+            WHERE task_id=? AND type='AUTOMATIC_TECHNICAL_CONSULTATION_SETTLED'",[&task])?;
+        Ok(stop.event)
+    }).unwrap();
+    let continuation = store.write(|db| {
+        db.execute_batch("SAVEPOINT pending")?;
+        db.execute("UPDATE runtime_requests SET result_json=json_set(result_json,'$.settled',json('false'))
+            WHERE task_id=? AND actor='agent'",[&task])?;
+        assert!(matches!(automatic::admit_consultation_tx(db,&task,stop)?,ConsultationAdmission::Waiting));
+        assert_eq!(automatic::owed(db,&task)?.unwrap().event,stop);
+        db.execute_batch("ROLLBACK TO pending; RELEASE pending")?;
+        assert!(matches!(automatic::admit_consultation_tx(db,&task,stop)?,ConsultationAdmission::Waiting));
+        assert!(matches!(automatic::admit_consultation_tx(db,&task,stop)?,ConsultationAdmission::Gone));
+        let next=automatic::owed(db,&task)?.unwrap();
+        assert_eq!(next.evidence["strategy"],"reconcile_effects");
+        assert_eq!(next.evidence["consultation_event"],stop);
+        assert_eq!(next.evidence["switch_coordinator"],false);
+        assert!(next.evidence["consultation_guidance"].is_null());
+        Ok(next.event)
+    }).unwrap();
+    store
+        .write(|db| {
+            let resumed = automatic::resume_tx(db, &task, continuation)?.unwrap();
+            assert_eq!(resumed["uncertainty"].as_array().unwrap().len(), 1);
+            assert_eq!(resumed["uncertainty"][0]["tool_call_ref"], "current");
+            assert_eq!(domain::task_tx(db, &task)?.0, TaskState::Planning);
+            assert_eq!(assess(db, &task, Purpose::Replay)?, Verdict::Blocked);
+            assert!(automatic::resume_tx(db, &task, continuation)?.is_none());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        event_count(&store, &task, "AUTOMATIC_TECHNICAL_CONSULTATION_STARTED"),
+        1
+    );
+    assert_eq!(
+        event_count(&store, &task, "COORDINATOR_RECOVERY_STRATEGY_SELECTED"),
+        0
+    );
+    assert_eq!(
+        event_count(&store, &task, "AUTOMATIC_CONSULTATION_REQUESTED"),
+        0
+    );
+    assert_eq!(event_count(&store, &task, "OWNER_TASK_RESUMED"), 0);
+}
+
+#[test]
+fn coordinator_stop_rejects_transport_success_with_unknown_command_effects() {
+    let (_p, store, task, _) = start(true);
+    store.write(|db| {
+        let nested = json!({"complete":true,"settled":true,"exit_code":0,
+            "tool_call_ref":"command","outcome_unknown":true});
+        let receipt = json!({"complete":true,"reply":{"isError":false,"structuredContent":nested}});
+        db.execute("INSERT INTO runtime_requests VALUES (?,'same','retired','outside_command','-',?)",
+            (&task,receipt.to_string()))?;
+        assert!(!domain::coordinator_stop_commands_settled(db,&task,"retired")?);
+        assert!(domain::coordinator_stop_commands_settled(db,&task,"independent")?);
+        db.execute("UPDATE runtime_requests SET result_json=json_remove(result_json,'$.reply.structuredContent.outcome_unknown') WHERE actor='retired'",[])?;
+        assert!(domain::coordinator_stop_commands_settled(db,&task,"retired")?);
+        Ok(())
+    }).unwrap();
 }

@@ -1,5 +1,5 @@
 use super::locks::regular;
-use crate::{error::refuse, CoreResult};
+use crate::{CoreResult, error::refuse};
 use std::{
     fs,
     io::ErrorKind,

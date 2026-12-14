@@ -44,7 +44,12 @@ impl NativeHost {
             return Ok(());
         }
         let (t, a) = (task.to_owned(), json!(argv));
-        if recv(self.executor.read(move |db| repair::base_checked(db, &t, &a))?).await? {
+        if recv(
+            self.executor
+                .read(move |db| repair::base_checked(db, &t, &a))?,
+        )
+        .await?
+        {
             return Ok(());
         }
         let base = checkout.worktree.as_ref().map(|w| w.base_sha.clone());
@@ -61,7 +66,10 @@ impl NativeHost {
         };
         let (verdict, reason, signature, receipt) = match outcome {
             Base::Ran(result) => (
-                result["verdict"].as_str().unwrap_or("inconclusive").to_owned(),
+                result["verdict"]
+                    .as_str()
+                    .unwrap_or("inconclusive")
+                    .to_owned(),
                 None,
                 serde_json::from_value::<Vec<String>>(result["signature"].clone())
                     .unwrap_or_default(),
@@ -69,12 +77,7 @@ impl NativeHost {
             ),
             Base::NotChecked(reason) => ("not_checked".to_owned(), Some(reason), Vec::new(), None),
         };
-        let (t, o, a, checking) = (
-            task.to_owned(),
-            owner.clone(),
-            json!(argv),
-            intent.clone(),
-        );
+        let (t, o, a, checking) = (task.to_owned(), owner.clone(), json!(argv), intent.clone());
         recv(self.executor.write(move |db| {
             checking.check(db, &t, &o)?;
             repair::record_base_check_tx(
@@ -161,7 +164,10 @@ impl NativeHost {
         }
         let roots = |path: &std::path::Path| {
             let mut roots = vec![path.to_string_lossy().into_owned()];
-            roots.extend(path.canonicalize().map(|p| p.to_string_lossy().into_owned()));
+            roots.extend(
+                path.canonicalize()
+                    .map(|p| p.to_string_lossy().into_owned()),
+            );
             roots
         };
         let (verdict, signature) = repair::base_verdict(
@@ -210,7 +216,12 @@ fn export_commit(
     extract
         .args(["-x", "--no-same-owner", "-C"])
         .arg(into)
-        .stdin(archive.stdout.take().ok_or(std::io::ErrorKind::BrokenPipe)?)
+        .stdin(
+            archive
+                .stdout
+                .take()
+                .ok_or(std::io::ErrorKind::BrokenPipe)?,
+        )
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     clean(&mut extract);
@@ -380,16 +391,23 @@ mod tests {
             assert_eq!(reruns[0]["exclusive"], true);
             assert_eq!(checked.len(), 1, "{checked:?}");
             assert_eq!(checked[0]["verdict"], "identical", "{checked:?}");
-            assert_eq!(checked[0]["base"], json!(checkout.worktree.as_ref().unwrap().base_sha));
+            assert_eq!(
+                checked[0]["base"],
+                json!(checkout.worktree.as_ref().unwrap().base_sha)
+            );
             assert_eq!(broken.len(), 1);
             assert_eq!(broken[0]["argv"], command);
             assert_eq!(failed.len(), 1);
             assert_eq!(failed[0]["failure_classes"][0]["class"], "test_failure");
             assert_eq!(unrouted[0]["reason"], "verifier_broken", "{unrouted:?}");
             assert!(std::fs::read_dir(&scratch)
-                .map(|entries| entries.flatten().all(|e| !e.file_name().to_string_lossy().starts_with("verify-base")))
+                .map(|entries| entries
+                    .flatten()
+                    .all(|e| !e.file_name().to_string_lossy().starts_with("verify-base")))
                 .unwrap_or(true));
         }
-        tokio::task::spawn_blocking(move || drop(host)).await.unwrap();
+        tokio::task::spawn_blocking(move || drop(host))
+            .await
+            .unwrap();
     }
 }

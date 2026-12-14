@@ -60,9 +60,11 @@ impl Runtime {
             });
         }
         let (holds, marks) = self.read_holds().await?;
-        let pin = match (&auto, sprint) {
-            (Some(auto), _) => crate::native_routes::profile_scope::scoped(&profile, || {
-                self.routes.auto_coordinator_pin_held(
+        // Resolve the pin under the same profile that chose it. The machine's
+        // default profile may exclude this model or allow different efforts.
+        let routed = crate::native_routes::profile_scope::scoped(&profile, || {
+            let pin = match (&auto, sprint) {
+                (Some(auto), _) => self.routes.auto_coordinator_pin_held(
                     root,
                     &crate::native_routes::auto_policy::Classification::fallback(
                         "classifier_unavailable",
@@ -72,20 +74,13 @@ impl Runtime {
                     auto.adaptive,
                     "auto_provisional",
                     &holds,
-                )
-            })
-            .ok()
-            .flatten(),
-            (None, Some(complexity)) => crate::native_routes::profile_scope::scoped(&profile, || {
-                self.routes.sprint_coordinator_pin_held(root, complexity, &holds)
-            })
-            .ok()
-            .flatten(),
-            (None, None) => None,
-        };
-        // Auto is an explicit routing mode: never silently run the saved manual route
-        // when its eligible pool is empty or currently held.
-        let routed = pin.and_then(|pin| {
+                ),
+                (None, Some(complexity)) => self
+                    .routes
+                    .sprint_coordinator_pin_held(root, complexity, &holds),
+                (None, None) => return None,
+            }
+            .ok()??;
             self.routes
                 .pinned_route(root, &pin, None)
                 .ok()

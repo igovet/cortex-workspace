@@ -8,10 +8,10 @@ use crate::{
         ClientError, ClientEvent, ClientInbox, ClientReply, ClientRequest, RequestId, SubmitError,
         SubscriptionId, WorkspaceClient,
     },
-    diff::ChangeSet,
+    diff::{ChangeSet, RowOp},
     model::{
         ConnectionInfo, ConnectionState, ExecutionKey, Machine, MachineId, MachineKind, Project,
-        ProjectKey, ReadIdentity, ReadScope, StoreInput,
+        ProjectKey, ReadIdentity, ReadScope, StoreInput, TaskKey, WorkerStatus,
     },
     nav::{
         router::{href_of, Route},
@@ -23,12 +23,19 @@ use crate::{
         storage::{FileStorage, Storage},
     },
     store::{
+        selectors::decision_open,
         unseen::{LegacySeen, UnseenState},
-        StoreChanges, WorkspaceStore,
+        StoreChanges, StoreEffect, WorkspaceStore, PUSH_GAP_MS,
     },
     transport::RuntimeClient,
 };
-use std::{collections::HashSet, io, path::PathBuf, thread};
+use std::{
+    collections::{HashSet, VecDeque},
+    io,
+    path::PathBuf,
+    thread,
+    time::Duration,
+};
 use tokio::sync::{mpsc, watch};
 use workspace_protocol::read::HistoryFollowRequest;
 
@@ -199,13 +206,6 @@ impl Bootstrap {
         self.send(Command::Read(ClientRequest::Board { project }))
     }
 
-    /// Hydrates settled product facts for one execution, including its current result.
-    pub fn read_execution_facts(&self, execution: ExecutionKey) -> Result<(), SubmitError> {
-        self.send(Command::Read(ClientRequest::SettledProjectFacts {
-            scope: ReadScope::Execution(execution),
-        }))
-    }
-
     /// Reads the connected machine's settings once; the answer arrives as
     /// [`Event::Settings`], also when the transport cannot take the read now. A read
     /// already out is not asked again.
@@ -213,8 +213,8 @@ impl Bootstrap {
         self.send(Command::ReadSettings)
     }
 
-    /// The transport reports when the explicit stream is ready. The desktop
-    /// caller pulls frames one at a time; the phone profile retains its refusal.
+    /// Open Conversation for the current execution: hydrate its settled result and
+    /// workers alongside the history stream, which the desktop pulls one frame at a time.
     pub fn follow_execution(&self, execution: ExecutionKey) -> Result<(), SubmitError> {
         let request = HistoryFollowRequest {
             project_id: execution.task.project.project_id.to_string(),
@@ -370,10 +370,36 @@ async fn run(
     // Keep at most one board outside the bounded command queue while the
     // transport is full. Continue draining replies and honour shutdown.
     let mut pending_board = None;
+    // Transport subscriptions survive connection changes. Keep one for the
+    // machine, independent of the currently displayed execution's history.
+    let mut subscribed = false;
+    let mut refresh = BoardRefresh::default();
+    let mut tick = tokio::time::interval(Duration::from_millis(PUSH_GAP_MS));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
             biased;
             _ = stop.wait_for(|stopping| *stopping) => break,
+            _ = tick.tick(), if connected && refresh.needed() => {
+                if refresh.registry && pending.is_empty() {
+                    refresh.registry = false;
+                    pending = read_machine(&session, false, &mut dispatch);
+                }
+                if pending_board.is_none() {
+                    pending_board = refresh.next_board(&store);
+                }
+                let active = follow.as_ref().and_then(|(_, key, stream)| stream.map(|_| key));
+                refresh.facts.submit_next(&session.client, &store, &mut dispatch, |key| {
+                    Some(ClientRequest::SettledProjectFacts { scope: ReadScope::Execution(key.clone()) })
+                });
+                refresh.decisions.submit_next(&session.client, &store, &mut dispatch, |key| {
+                    if active == Some(key) {
+                        missing_decisions(&store, key)
+                    } else {
+                        Some(ClientRequest::Decisions { execution: key.clone(), expected_revision: None })
+                    }
+                });
+            }
             event = session.inbox.recv() => match event {
                 Some(ClientEvent::Connection { generation: next, info, .. }) => {
                     let machine = &session.machine;
@@ -392,7 +418,7 @@ async fn run(
                                 connection: info, capabilities: None, facts: None,
                             }),
                         };
-                        apply_input(&mut store, input, &mut dispatch);
+                        apply_input(&mut store, input, &mut refresh, &mut dispatch);
                     } else {
                         machine_rows(store.set_connection(machine, next, info), &mut dispatch);
                     }
@@ -402,6 +428,8 @@ async fn run(
                         settings_read = None;
                         follow = None;
                         frames.clear();
+                        refresh = BoardRefresh::default();
+                        pending_board = None;
                     }
                     if connected && !was_connected {
                         pending = read_machine(&session, true, &mut dispatch);
@@ -419,10 +447,29 @@ async fn run(
                 }
                 Some(ClientEvent::Reply { request, read, result }) if generation == Some(read.connection_generation) => {
                     let frame = frames.remove(&request);
+                    if !frame {
+                        if let ReadScope::Project(project) = &read.scope {
+                            refresh.reading.remove(project);
+                        }
+                    }
+                    if refresh.facts.pending == Some(request) {
+                        refresh.facts.pending = None;
+                    }
+                    if refresh.decisions.pending == Some(request) {
+                        refresh.decisions.pending = None;
+                    }
                     let latest_follow = follow.as_ref().is_some_and(|(id, _, _)| *id == request);
                     match result {
                         Ok(ClientReply::Projects(rows)) => match store.apply_registry(&read, rows) {
                             Ok(changes) => {
+                                if !subscribed {
+                                    match session.client.try_submit(ClientRequest::Subscribe {
+                                        scope: ReadScope::Machine(session.machine.clone()),
+                                    }) {
+                                        Ok(_) => subscribed = true,
+                                        Err(error) => dispatch(Event::SubmitFailed(error)),
+                                    }
+                                }
                                 registry_read |= pending.contains(&request);
                                 if !changes.is_empty() {
                                     dispatch(Event::Projects(changes));
@@ -438,7 +485,7 @@ async fn run(
                             Ok(changes) => machine_rows(changes, &mut dispatch),
                             Err(_) => dispatch(Event::StoreRejected),
                         },
-                        Ok(ClientReply::Store(input)) => apply_input(&mut store, *input, &mut dispatch),
+                        Ok(ClientReply::Store(input)) => apply_input(&mut store, *input, &mut refresh, &mut dispatch),
                         Ok(ClientReply::Subscribed(id)) => {
                             if let Some((_, execution, stream)) = follow.as_mut().filter(|_| latest_follow) {
                                 *stream = Some(id);
@@ -453,7 +500,21 @@ async fn run(
                         dispatch(Event::MachineReadsFinished { registry_read: std::mem::take(&mut registry_read) });
                     }
                 }
-                Some(ClientEvent::Subscription { input, .. }) => apply_input(&mut store, *input, &mut dispatch),
+                Some(ClientEvent::Subscription { input, .. }) if connected => {
+                    if let Some((_, execution, _)) = &follow {
+                        let project = &execution.task.project;
+                        let affected = match input.as_ref() {
+                            StoreInput::Projection { read, .. } => read.scope == ReadScope::Project(project.clone()),
+                            StoreInput::Invalidate { scope: ReadScope::Project(key), .. } => key == project,
+                            StoreInput::Invalidate { scope: ReadScope::Machine(_), .. } => true,
+                            _ => false,
+                        };
+                        if affected {
+                            refresh.facts.queue(execution);
+                        }
+                    }
+                    apply_input(&mut store, *input, &mut refresh, &mut dispatch);
+                }
                 Some(ClientEvent::SubscriptionEnded { subscription, error }) => {
                     if let Some((_, _, stream)) = follow.as_mut().filter(|(_, _, s)| *s == Some(subscription)) {
                         *stream = None;
@@ -471,8 +532,10 @@ async fn run(
             result = async {
                 session.client.submit_board_when_ready(pending_board.as_ref().unwrap()).await
             }, if pending_board.is_some() => {
-                pending_board = None;
-                if result.is_err() {
+                if result.is_ok() {
+                    refresh.reading.insert(pending_board.take().expect("submitted board"));
+                } else {
+                    pending_board = None;
                     dispatch(Event::RequestFailed(ClientError::Unavailable {
                         reason: "Workspace client is no longer accepting requests".into(),
                     }));
@@ -495,12 +558,25 @@ async fn run(
                     }
                 }
                 Some(Command::Read(ClientRequest::Board { project })) => {
-                    pending_board = Some(project);
+                    if !refresh.reading.contains(&project) {
+                        refresh.boards.retain(|key| key != &project);
+                        pending_board = Some(project);
+                    }
                 }
                 Some(Command::Read(ClientRequest::FollowHistory { execution, request })) => {
                     let submitted = ClientRequest::FollowHistory { execution: execution.clone(), request };
                     match session.client.try_submit(submitted) {
-                        Ok(id) => follow = Some((id, execution, None)),
+                        Ok(id) => {
+                            follow = Some((id, execution.clone(), None));
+                            let facts = ClientRequest::SettledProjectFacts {
+                                scope: ReadScope::Execution(execution.clone()),
+                            };
+                            match session.client.try_submit(facts) {
+                                Ok(id) => refresh.facts.pending = Some(id),
+                                Err(SubmitError::Full) => refresh.facts.queue(&execution),
+                                Err(error) => dispatch(Event::SubmitFailed(error)),
+                            }
+                        }
                         Err(error) => dispatch(Event::FollowNotAdmitted(execution, error)),
                     }
                 }
@@ -589,9 +665,168 @@ fn machine_rows(changes: ChangeSet<MachineId, Machine>, dispatch: &mut impl FnMu
     }
 }
 
-fn apply_input(store: &mut WorkspaceStore, input: StoreInput, dispatch: &mut impl FnMut(Event)) {
-    match store.apply(input) {
+#[derive(Default)]
+struct BoardRefresh {
+    registry: bool,
+    boards: VecDeque<ProjectKey>,
+    reading: HashSet<ProjectKey>,
+    facts: ExecutionReads,
+    decisions: ExecutionReads,
+}
+
+impl BoardRefresh {
+    fn queue_board(&mut self, project: &ProjectKey) {
+        if !self.boards.contains(project) {
+            self.boards.push_back(project.clone());
+        }
+    }
+
+    fn next_board(&mut self, store: &WorkspaceStore) -> Option<ProjectKey> {
+        let projects = &store.snapshot().projects;
+        self.boards.retain(|key| projects.contains_key(key));
+        let at = self
+            .boards
+            .iter()
+            .position(|key| !self.reading.contains(key))?;
+        self.boards.remove(at)
+    }
+
+    fn needed(&self) -> bool {
+        self.registry
+            || !self.boards.is_empty()
+            || !self.facts.queue.is_empty()
+            || !self.decisions.queue.is_empty()
+    }
+}
+
+// Coalesce bursts per execution. A push during a read leaves one trailing
+// request, behind any other conversations that are already waiting.
+#[derive(Default)]
+struct ExecutionReads {
+    queue: VecDeque<ExecutionKey>,
+    pending: Option<RequestId>,
+}
+
+impl ExecutionReads {
+    fn queue(&mut self, execution: &ExecutionKey) {
+        if !self.queue.contains(execution) {
+            self.queue.push_back(execution.clone());
+        }
+    }
+
+    fn submit_next(
+        &mut self,
+        client: &RuntimeClient,
+        store: &WorkspaceStore,
+        dispatch: &mut impl FnMut(Event),
+        request: impl Fn(&ExecutionKey) -> Option<ClientRequest>,
+    ) {
+        if self.pending.is_some() {
+            return;
+        }
+        while let Some(key) = self.queue.pop_front() {
+            if !store
+                .snapshot()
+                .projects
+                .get(&key.task.project)
+                .is_some_and(|p| p.belongs_to_current_execution(&key))
+            {
+                continue;
+            }
+            let Some(request) = request(&key) else {
+                continue;
+            };
+            match client.try_submit(request) {
+                Ok(id) => self.pending = Some(id),
+                Err(SubmitError::Full) => self.queue.push_front(key),
+                Err(error) => dispatch(Event::SubmitFailed(error)),
+            }
+            break;
+        }
+    }
+}
+
+// Recheck the accepted cursor when the queue drains. A later history frame
+// may already have supplied the complete snapshot or changed the revision.
+fn missing_decisions(store: &WorkspaceStore, execution: &ExecutionKey) -> Option<ClientRequest> {
+    let history = store
+        .snapshot()
+        .projects
+        .get(&execution.task.project)?
+        .history(execution)?;
+    let revision = history.decision_revision.as_ref()?;
+    (history.confirmed_decision_revision.as_ref() != Some(revision)).then(|| {
+        ClientRequest::Decisions {
+            execution: execution.clone(),
+            expected_revision: Some(revision.clone()),
+        }
+    })
+}
+
+fn apply_input(
+    store: &mut WorkspaceStore,
+    input: StoreInput,
+    refresh: &mut BoardRefresh,
+    dispatch: &mut impl FnMut(Event),
+) {
+    match store.apply_board_push(input) {
         Ok(mut changes) => {
+            if let Some(board) = &changes.board {
+                for op in board.tasks.operations() {
+                    let RowOp::Update { row, .. } = op else {
+                        continue;
+                    };
+                    let Some(execution_id) = &row.execution_id else {
+                        continue;
+                    };
+                    let key = ExecutionKey {
+                        task: TaskKey {
+                            project: board.project.clone(),
+                            task_id: row.id.clone(),
+                        },
+                        execution_id: execution_id.clone(),
+                    };
+                    // A previously opened conversation can still contribute a question
+                    // or running worker to Home after its stream has been replaced.
+                    if let Some(session) = store
+                        .snapshot()
+                        .projects
+                        .get(&board.project)
+                        .and_then(|p| p.session(&key))
+                    {
+                        if session.decisions.iter().any(decision_open) {
+                            refresh.decisions.queue(&key);
+                        }
+                        if session.workers.iter().any(|w| {
+                            matches!(w.status, WorkerStatus::Working | WorkerStatus::WaitingYou)
+                        }) {
+                            refresh.facts.queue(&key);
+                        }
+                    }
+                }
+            }
+            if let Some((execution, _)) = &changes.history {
+                if missing_decisions(store, execution).is_some() {
+                    refresh.decisions.queue(execution);
+                }
+            }
+            for effect in &changes.effects {
+                if let StoreEffect::Refresh { scope, .. } = effect {
+                    match scope {
+                        ReadScope::Project(key) if store.snapshot().projects.contains_key(key) => {
+                            refresh.queue_board(key);
+                        }
+                        ReadScope::Machine(_) => {
+                            refresh.registry = true;
+                            for project in store.snapshot().projects.keys() {
+                                refresh.queue_board(project);
+                            }
+                        }
+                        ReadScope::Project(_) => refresh.registry = true,
+                        _ => {}
+                    }
+                }
+            }
             machine_rows(std::mem::take(&mut changes.machines), dispatch);
             // An accepted board or history page is also a read completion, even with no
             // row changes (a conversation with nothing said yet has been read).
@@ -603,6 +838,7 @@ fn apply_input(store: &mut WorkspaceStore, input: StoreInput, dispatch: &mut imp
                 dispatch(Event::Store(Box::new(changes)));
             }
         }
+        Err(crate::store::StoreError::UnregisteredProject) => refresh.registry = true,
         Err(_) => dispatch(Event::StoreRejected),
     }
 }
@@ -610,6 +846,43 @@ fn apply_input(store: &mut WorkspaceStore, input: StoreInput, dispatch: &mut imp
 #[cfg(all(test, unix, feature = "remote"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn board_pushes_coalesce_while_a_read_is_pending_and_do_not_block_other_projects() {
+        let machine = MachineId::from("local");
+        let project = |id: &str| Project {
+            id: id.into(),
+            machine_id: machine.clone(),
+            name: id.into(),
+            repository: format!("/{id}"),
+            open_branch: None,
+            default_branch: None,
+            activated: Some(true),
+            issue: None,
+            issue_cause: None,
+        };
+        let mut store = WorkspaceStore::default();
+        store
+            .register_projects(&machine, vec![project("a"), project("b")])
+            .unwrap();
+        let mut refresh = BoardRefresh::default();
+        let push = || StoreInput::Invalidate {
+            scope: ReadScope::Machine(machine.clone()),
+            connection_generation: 1,
+            reason: crate::model::RefreshReason::Invalidated,
+        };
+        apply_input(&mut store, push(), &mut refresh, &mut |_| {});
+        let first = refresh.next_board(&store).unwrap();
+        refresh.reading.insert(first.clone());
+        for _ in 0..3 {
+            apply_input(&mut store, push(), &mut refresh, &mut |_| {});
+        }
+        assert_ne!(refresh.next_board(&store).unwrap(), first);
+        assert!(refresh.next_board(&store).is_none());
+        refresh.reading.remove(&first);
+        assert_eq!(refresh.next_board(&store), Some(first));
+        assert!(refresh.next_board(&store).is_none());
+    }
 
     #[test]
     fn startup_never_picks_among_paired_machines_without_a_valid_saved_choice() {

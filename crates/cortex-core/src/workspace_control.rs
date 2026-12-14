@@ -4,6 +4,80 @@ mod coordinator_card_tests {
     use super::*;
 
     #[test]
+    fn a_retried_replacement_cannot_revive_a_stale_worker_question() {
+        let root = std::env::temp_dir().join(format!("restart-card-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let key = crate::ProjectKey::new(&root, crate::StoreChannel::Dev).unwrap();
+        let store = Store::open(key, crate::OpenMode::Initialize).unwrap();
+        let owner = lifecycle::TaskMachine::new(&store)
+            .create("t", "g", "o")
+            .unwrap();
+        let b = Binding {
+            task: "t".into(),
+            draft: "d".into(),
+            session: "s".into(),
+            owner,
+            version: 1,
+            execution_version: 1,
+            goal: "g".into(),
+        };
+        store.write(|db| {
+            db.execute("UPDATE runtime_tasks SET state='EXECUTING',revision=2 WHERE task_id='t'", [])?;
+            let bind = |node: &str, a: &str| -> CoreResult<()> {
+                db.execute("UPDATE runtime_nodes SET status='running',assignment_ref=? WHERE task_id='t' AND node_id=?", (a,node))?;
+                db.execute("INSERT INTO delegation_provisioning(idempotency_key,task_id,attempt_id,role_id,step,status,channel_id,engine_session_ref,owner_epoch,created_at,updated_at)
+                    VALUES (?1,'t',?1,'worker-general','ready','ready',?1,?1,?2,'now','now')",(a,b.owner.epoch))?;
+                db.execute("INSERT INTO trusted_channels(channel_id,secret_hash,task_id,principal_thread_id,role,assignment_id,attempt_id,owner_epoch,issued_at)
+                    VALUES (?1,'fixture','t','thread','worker',?1,?1,?2,'now')",(a,b.owner.epoch))?;
+                lifecycle::event_tx(db,"t","ASSIGNMENT_CREATED",json!({"revision":2,"node":node,"assignment_ref":a}))?;
+                Ok(())
+            };
+            let form = [waits::QuestionForm {question:"Choose a format".into(), description:None, options:vec!["Short".into(),"Long".into()]}];
+            for node in ["original","other"] {
+                db.execute("INSERT INTO runtime_nodes VALUES ('t',2,?,'worker-general','work','[]','[]','execution','pending',NULL,NULL)",[node])?;
+                bind(node,node)?;
+                waits::request_tx_bound(db,"t",node,"ask",&form)?;
+                let mut wait = waits::current_tx(db,"t",node)?.unwrap();
+                wait["continuation_required"] = json!(true);
+                wait["reason"] = json!("native_session_lost");
+                wait["status"] = json!("orphaned");
+                waits::change_tx(db,&mut wait)?;
+            }
+            db.execute("UPDATE trusted_channels SET revoked_at='boot'",[])?;
+            db.execute("UPDATE delegation_provisioning SET status='terminated'",[])?;
+            bind("original","replacement")?;
+            assert!(decisions_tx(db,&b)?.iter().all(|c| c["status"]=="pending"));
+            lifecycle::event_tx(db,"t","WORKER_FAILED",json!({"assignment_ref":"replacement","attempt_id":"replacement","result":{"status":"failed"}}))?;
+            lifecycle::event_tx(db,"t","ASSIGNMENT_RETRIED",json!({"node":"original","revision":2,"previous_assignment":"replacement"}))?;
+            db.execute("UPDATE runtime_nodes SET assignment_ref=NULL,status='pending',result_json=NULL WHERE node_id='original'",[])?;
+            let cards = decision_items(db,&b,true)?;
+            assert_eq!(cards.len(),2);
+            assert_eq!(cards[0]["status"],"superseded");
+            assert_eq!(cards[0]["allowedOperations"],json!([]));
+            assert_eq!(cards[1]["status"],"pending");
+            assert_eq!(cards[1]["allowedOperations"],json!(["decisions.answer"]));
+            let projected = crate::projections::read_orchestration_waits(db, "t", 2)?;
+            let pending = projected.iter().filter(|w| w.reason == "owner_question").collect::<Vec<_>>();
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].node.as_deref(), Some("other"));
+            assert_eq!(db.query_row("SELECT count(*) FROM pending_questions WHERE status='open'",[],|r|r.get::<_,i64>(0))?,2);
+            bind("original","later")?;
+            assert!(waits::rebind_existing_question_tx(db,"t","later","again",waits::QuestionPresentation{forms:&form,topics:&[]})?.is_none());
+            db.execute_batch("SAVEPOINT late_answer")?;
+            assert!(!waits::answer_tx(db,"t",cards[0]["questionId"].as_str().unwrap(),"Long","text",None)?);
+            db.execute_batch("ROLLBACK TO late_answer; RELEASE late_answer")?;
+            assert_eq!(waits::cancel_lost_tx(db,"t")?,1);
+            assert_eq!(waits::cancel_lost_tx(db,"t")?,0);
+            assert_eq!(db.query_row("SELECT count(*) FROM pending_questions WHERE status='cancelled' AND answer_text IS NULL AND answered_at IS NULL",[],|r|r.get::<_,i64>(0))?,1);
+            assert!(waits::answer_tx(db,"t",cards[1]["questionId"].as_str().unwrap(),"Short","text",None)?);
+            assert_eq!(decisions_tx(db,&b)?[1]["status"],"answered");
+            Ok(())
+        }).unwrap();
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn retained_checkout_decision_is_an_option_only_owner_card() {
         let root =
             std::env::temp_dir().join(format!("retained-checkout-card-{}", uuid::Uuid::new_v4()));
@@ -55,11 +129,14 @@ mod coordinator_card_tests {
     /// task itself with a report instead of opening a question the owner must answer.
     #[test]
     fn a_runtime_stall_pauses_the_task_with_a_report_and_no_owner_question() {
-        let root = std::env::temp_dir().join(format!("runtime-stall-card-{}", uuid::Uuid::new_v4()));
+        let root =
+            std::env::temp_dir().join(format!("runtime-stall-card-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&root).unwrap();
         let key = crate::ProjectKey::new(&root, crate::StoreChannel::Dev).unwrap();
         let store = Store::open(key, crate::OpenMode::Initialize).unwrap();
-        let owner = lifecycle::TaskMachine::new(&store).create("t", "g", "o").unwrap();
+        let owner = lifecycle::TaskMachine::new(&store)
+            .create("t", "g", "o")
+            .unwrap();
         let binding = Binding {
             task: "t".into(),
             draft: "d".into(),
@@ -484,6 +561,7 @@ mod coordinator_card_tests {
                         |r| r.get(0),
                     )?)
                 };
+                domain::state_tx(db, "t", TaskState::PlanReady, None)?;
                 for free_text in ["Stop", "стоп", "finish now", "Закрыть как есть", "Продовжити"] {
                     domain::state_tx(db, "t", TaskState::Executing, None)?;
                     domain::legacy_stop_question_tx(db, "t", "native_session_start_failed")?;
@@ -513,10 +591,13 @@ mod coordinator_card_tests {
         std::fs::create_dir(&root).unwrap();
         let key = crate::ProjectKey::new(&root, crate::StoreChannel::Dev).unwrap();
         let store = Store::open(key, crate::OpenMode::Initialize).unwrap();
-        lifecycle::TaskMachine::new(&store).create("t", "g", "o").unwrap();
+        lifecycle::TaskMachine::new(&store)
+            .create("t", "g", "o")
+            .unwrap();
         store
             .write(|db| {
                 db.execute("UPDATE runtime_tasks SET revision=1 WHERE task_id='t'", [])?;
+                domain::state_tx(db, "t", TaskState::Recovering, None)?;
                 for free_text in ["Продовжити", "Do whatever you think best", "Продолжай"] {
                     domain::state_tx(db, "t", TaskState::Executing, None)?;
                     domain::legacy_stop_question_tx(db, "t", "native_session_start_failed")?;
@@ -564,6 +645,7 @@ mod coordinator_card_tests {
                     if let Some(language) = settings {
                         lifecycle::event_tx(db, task, "NATIVE_TASK_SETTINGS", json!({"settings":{"language":language}}))?;
                     }
+                    domain::state_tx(db, task, TaskState::Recovering, None)?;
                     domain::state_tx(db, task, TaskState::Executing, None)?;
                     // The runtime itself never asks: the stop is a continuation.
                     assert_eq!(domain::stop_tx(db, task, "native_session_start_failed")?, TaskState::Recovering);
@@ -1377,7 +1459,7 @@ pub fn recover_owner_close_as_is_tx(db: &Transaction<'_>, task: &str) -> CoreRes
     // The legacy question is already answered, so the ordinary cancellation
     // helper rejects its stale wait projection with `question_state`. Reconcile
     // the same terminal effects directly while preserving that durable answer.
-    domain::cancel_nodes_tx(db, task, "owner_resolved_without_certification")?;
+    domain::cancel_nodes_tx(db, task, domain::CancellationCause::OwnerResolvedWithoutCertification)?;
     domain::revoke_tx(db, task, None)?;
     db.execute(
         "UPDATE pending_questions SET status='cancelled',answered_at=?
@@ -1565,13 +1647,14 @@ pub fn rework(
             rework_allowed(db, &b.task, closed || result_bound, false)?;
             checked_owner_text(request)?;
             let generation = format!("{}:rework:{}", b.task, key(request)?);
+            let mut shared_reuse = None;
             let base = super::worktrees::rework_checkout(
                 db, store.key(), project, &b, &generation, disposition.worktree_root,
-                disposition.target, disposition.integrated, &mut replacement,
+                disposition.target, disposition.integrated, &mut replacement, &mut shared_reuse,
             )?;
             let mut change = json!({"request":key(request)?,"baseRevision":base,"closed":disposition.history,
                 "targetBranch":disposition.target,"resetChangesBase":disposition.integrated});
-            if let Some((tree, witness)) = &replacement {
+            if let Some((tree, witness)) = replacement.as_ref().or(shared_reuse.as_ref()) {
                 change["worktree"] = serde_json::to_value(tree)?;
                 change["worktreeWitness"] = serde_json::to_value(witness)?;
             }
@@ -1683,6 +1766,57 @@ pub(super) fn owner_message_tx(
     Ok(())
 }
 
+/// Retry of a delayed node only wakes the current execution. Admit and finish
+/// together: there is no process to settle or coordinator route to qualify.
+/// Other phases require the ordinary restart admission and its own state check.
+pub fn retry_delayed_execution(
+    store: &Store,
+    project: &str,
+    actor: &str,
+    request: &Value,
+) -> CoreResult<Option<(Binding, Value)>> {
+    if request["action"] != "retry" || request.get("capture").is_some() {
+        return refuse("invalid_request");
+    }
+    store.write(|db| {
+        let b = binding(
+            db,
+            &store.key().checkout_root().to_string_lossy(),
+            project,
+            actor,
+            request["executionId"]
+                .as_str()
+                .ok_or(CoreError::Refused("invalid_execution"))?,
+        )?;
+        if prior(db, &b, request)?.is_some() {
+            return refuse("native_control_already_recorded");
+        }
+        let (state, revision) = domain::task_tx(db, &b.task)?;
+        if state != TaskState::Executing {
+            return Ok(None);
+        }
+        let now = crate::scheduler::policy::NativePolicy::default().now_seconds;
+        if crate::scheduler::policy::ready_retry_deadline_tx(
+            db, &b.task, revision, "execution", now,
+        )?
+        .is_none()
+        {
+            return refuse("retry_not_expected");
+        }
+        let key = key(request)?;
+        lifecycle::request_tx(db, &b.task, &b.owner.owner, key, "native_desktop_control", request, || {
+            crate::deliverables::continue_tx(store, db, &b.task)?;
+            lifecycle::event_tx(db, &b.task, "OWNER_RETRY_REQUESTED", json!({"request":key,"revision":revision}))?;
+            Ok(json!({"admitted":true}))
+        })?;
+        let receipt = lifecycle::request_tx(db, &b.task, "native-desktop-finish", key, "native_desktop_finished", request, || {
+            let version = domain::pause_version_tx(db, &b.task)?;
+            Ok(json!({"outcome":"recorded","native":true,"state":state,"entityVersion":version.to_string()}))
+        })?;
+        Ok(Some((b, receipt)))
+    })
+}
+
 /// Admit a canonical request from `canonical_request`. Captured attachments
 /// become the next source revision in the same transaction as steering and
 /// transcript rows. Replay and finish must receive this same request.
@@ -1734,38 +1868,33 @@ pub fn admit_input(
                     domain::owner_pause_tx(db,&b.task,&b.owner,&format!("desktop:{}",key(request)?),true,version)?;
                 },
                 "retry" => {
-                    // A node waiting out an infrastructure retry delay retries at once on
-                    // the owner's Retry: the delay only spares model calls, never the owner.
-                    if state==TaskState::Executing {
-                        crate::deliverables::continue_tx(store, db, &b.task)?;
-                        let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0,|d|d.as_secs_f64());
-                        let waiting:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM runtime_events e JOIN runtime_tasks t USING(task_id)
-                            WHERE e.task_id=?1 AND e.type='ASSIGNMENT_RETRIED' AND json_extract(e.payload_json,'$.revision')=t.revision
-                            AND json_extract(e.payload_json,'$.retry_not_before')>?2
-                            AND e.id>coalesce((SELECT max(id) FROM runtime_events WHERE task_id=?1 AND type='OWNER_RETRY_REQUESTED'),0))",
-                            (&b.task, now), |r| r.get(0))?;
-                        if !waiting { return refuse("retry_not_expected"); }
-                        lifecycle::event_tx(db,&b.task,"OWNER_RETRY_REQUESTED",json!({"request":key(request)?}))?;
-                    } else {
+                    // Executing retries are handled in place by retry_delayed_execution.
+                    // A race into EXECUTING cannot turn a wake into a restart.
                     if !matches!(state,TaskState::Recovering|TaskState::WaitingUser|TaskState::Blocked) { return refuse("retry_not_expected"); }
+                    lifecycle::automatic::require_commands_settled(db, &b.task)?;
                     crate::deliverables::require_available(store, db, &b.task)?;
-                    // Retry is the owner's explicit acknowledgement of effects whose outcome
-                    // stayed unknown (e.g. a command interrupted by a restart). Record them as
-                    // settled-unknown, never as success, so recovery stops re-raising them on
-                    // every service restart.
+                    // Retry can acknowledge a synchronous effect with an unknown
+                    // outcome. Only the command monitor may settle a command.
                     let acknowledged=db.execute("UPDATE runtime_requests SET result_json=json_set(CASE WHEN json_valid(result_json) THEN result_json ELSE '{}' END,
                         '$.settled',1,'$.outcome_unknown',1,'$.settled_by','owner_retry','$.settled_at',?)
-                        WHERE task_id=? AND operation IN ('outside_command','outside_write','command_run','project_write','project_edit','project_mkdir','project_delete','project_skill_link','draft_write','external_call')
+                        WHERE task_id=? AND operation IN ('outside_write','project_write','project_edit','project_mkdir','project_delete','project_skill_link','draft_write','external_call')
                         AND json_extract(result_json,'$.complete') IS NOT 1 AND json_extract(result_json,'$.status') IS NOT 'complete' AND json_extract(result_json,'$.settled') IS NOT 1",
                         (crate::now(),&b.task))?;
                     if acknowledged>0 {
                         lifecycle::event_tx(db,&b.task,"OWNER_ACKNOWLEDGED_UNKNOWN_EFFECTS",json!({"count":acknowledged,"request":key(request)?}))?;
                     }
                     domain::interrupt_tx(db,&b.task)?;
-                    }
                 },
                 "prompt" | "incoming_prompt" => {
                     checked_owner_text(request)?;
+                    // A queued follow-up taken by the settling driver can resume an
+                    // answered task. The boundary check below still protects questions.
+                    if request["queued"]==true && state==TaskState::WaitingUser
+                        && lifecycle::reconciliation::answered(db,&b.task)? {
+                        state=TaskState::Planning;
+                        domain::state_tx(db,&b.task,state,None)?;
+                        db.execute("UPDATE runtime_tasks SET synthesis=NULL WHERE task_id=?", [&b.task])?;
+                    }
                     let boundary=lifecycle::steering::boundary_tx(db,&b.task,state)?;
                     if request["queued"]==true && !boundary {return refuse("queued_message_not_at_boundary");}
                     if state==TaskState::Paused {
@@ -1825,7 +1954,12 @@ pub fn finish(
             let boundary=request["action"]=="allow_write" || matches!(request["action"].as_str(),Some("prompt"|"incoming_prompt"))
                 && lifecycle::steering::delivery(db,&b.task,key(request)?)?.as_deref()==Some(lifecycle::steering::BOUNDARY);
             if unsettled && !(closing && state.terminal()) && !boundary {return refuse("native_shutdown_unconfirmed");}
-            if restart && !boundary {domain::native_continue_tx(db,&b.task)?;}
+            if restart && !boundary {
+                if request["action"]=="retry" {
+                    lifecycle::automatic::require_commands_settled(db, &b.task)?;
+                }
+                domain::native_continue_tx(db,&b.task)?;
+            }
             if closing {
                 let acknowledged: bool = db.query_row(
                     "SELECT EXISTS(SELECT 1 FROM runtime_requests WHERE task_id=?
@@ -1835,7 +1969,8 @@ pub fn finish(
                 )?;
                 let certified = state == TaskState::Completed
                     && !acknowledged
-                    && lifecycle::automatic::unknown_effects(db, &b.task)?.is_empty();
+                    && lifecycle::effects::assess(db, &b.task, lifecycle::effects::Purpose::Audit)?
+                        == lifecycle::effects::Verdict::Clear;
                 let mut resolved=json!({"certified":certified});
                 if unsettled {resolved["processes_unconfirmed"]=json!(true);}
                 lifecycle::event_tx(db,&b.task,"OWNER_TASK_RESOLVED",resolved)?;
@@ -2039,7 +2174,9 @@ fn decision_items(db: &Transaction<'_>, b: &Binding, open_only: bool) -> CoreRes
         }
         let w=waits.iter().rev().find(|w|w["question_id"]==id||w["questions"].as_array().is_some_and(|qs|qs.iter().any(|q|q["question_id"]==id)));
         let resumable=match w {Some(w)=>waits::valid_tx(db,w)?,None=>false};
-        let retain_answer=match w { Some(w)=>waits::restart_question_current(db,w)?,None=>false };
+        use lifecycle::transition::question::RestartDecision;
+        let restart = match w { Some(w)=>waits::restart_question_decision(db,w)?,None=>RestartDecision::NotRestart };
+        let retain_answer = restart.current();
         let interrupted=w.is_some_and(|w| w["reason"]=="native_session_lost"
             && matches!(w["status"].as_str(),Some("open"|"ready"))
             && w["continuation_required"]==true) && !resumable;
@@ -2060,7 +2197,11 @@ fn decision_items(db: &Transaction<'_>, b: &Binding, open_only: bool) -> CoreRes
         } else if node_question {
             lifecycle::obstacles::node_question_is_current(db,&b.task,&id)?
         } else {
-            match w {Some(w)=>retain_answer || w["status"]=="open"&&(interrupted||resumable),None=>assignment.is_none()&&(state==TaskState::WaitingUser||paused_question)}
+            match w {
+                Some(_) if restart != RestartDecision::NotRestart => retain_answer,
+                Some(w) => w["status"]=="open"&&(interrupted||resumable),
+                None => assignment.is_none()&&(state==TaskState::WaitingUser||paused_question)
+            }
         };
         let status=match status.as_str() {"answered"=>"answered","open" if valid=>"pending",_=>"superseded"};
         let legacy = if node_question && matches!(status,"pending"|"answered") {
@@ -2098,7 +2239,7 @@ fn decision_items(db: &Transaction<'_>, b: &Binding, open_only: bool) -> CoreRes
             Ok(wire)
         }).collect::<CoreResult<Vec<_>>>()?;
         let opening: Option<(i64,String)> = if w.is_none() {
-            db.query_row("SELECT id,payload_json FROM runtime_events WHERE task_id=? AND type='USER_QUESTION_REQUESTED'
+            db.query_row("SELECT id,payload_json FROM runtime_events WHERE task_id=? AND type IN ('USER_QUESTION_REQUESTED','RUNTIME_DELIVERY_INPUT_REQUESTED')
                 AND (json_extract(payload_json,'$.question_id')=?2 OR EXISTS(SELECT 1 FROM json_each(json_extract(payload_json,'$.questions'))
                     WHERE json_extract(value,'$.question_id')=?2)) ORDER BY id DESC LIMIT 1",
                 (&b.task,&id),|r|Ok((r.get(0)?,r.get(1)?))).optional()?
@@ -2215,7 +2356,7 @@ fn opening_orders(
 ) -> CoreResult<std::collections::HashMap<String, Option<(i64, String)>>> {
     let mut stmt = db.prepare(
         "SELECT id,payload_json FROM runtime_events WHERE task_id=? AND type IN
-         ('USER_QUESTION_REQUESTED','NATIVE_PERMISSION_DECISION_OPENED','WORKER_WAIT_CHANGED')
+         ('USER_QUESTION_REQUESTED','RUNTIME_DELIVERY_INPUT_REQUESTED','NATIVE_PERMISSION_DECISION_OPENED','WORKER_WAIT_CHANGED')
          ORDER BY id",
     )?;
     let mut rows = stmt.query([&b.task])?;

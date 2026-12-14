@@ -94,8 +94,9 @@ fn checked(shell: &Shell, label: &str) -> bool {
 
 #[test]
 fn the_defaults_page_shows_the_seeded_values_on_read_only_controls() {
-    // A 1920 x 1800 window keeps every group of the page inside it.
-    let shell = shell(1920., 1800., &seed::demo());
+    // A 1920 x 2400 window keeps every group of the page inside it (each row also says
+    // why its control is off).
+    let shell = shell(1920., 2400., &seed::demo());
     let reads = recorder(&shell);
     shell.open_href(ADDRESS);
     advance(50);
@@ -104,11 +105,9 @@ fn the_defaults_page_shows_the_seeded_values_on_read_only_controls() {
 
     one(&shell, settings::TITLE, AccessibleRole::Text);
     // Connected, the webview shows no status lane (orch-shared.tsx `Shell` lists only
-    // offline, remote and scope items): the read-only reason stays on each control.
-    assert!(
-        shown(&shell, settings::READ_ONLY, AccessibleRole::Text).is_empty(),
-        "no connected-state lane"
-    );
+    // offline, remote and scope items): the read-only reason stays on each control and
+    // reads under each row's description (settings-kit.tsx `Srow` reason slot).
+    reasons_only_in_rows(&shell);
     for heading in ["Default preset", "Coordinator", "Language", "New tasks"] {
         one(&shell, heading, AccessibleRole::Text);
     }
@@ -174,8 +173,11 @@ fn the_defaults_page_shows_the_seeded_values_on_read_only_controls() {
         Some(settings::READ_ONLY)
     );
 
+    // The levels of its ranges in Coordinator models (Frontier high to max, Deep
+    // medium to high).
+    assert!(shown(&shell, "Low", AccessibleRole::RadioButton).is_empty());
     for (group, current, others) in [
-        ("Effort", "High", &["Low", "Medium", "Max"][..]),
+        ("Effort", "High", &["Medium", "Max"][..]),
         (
             "Auto routing for new tasks",
             "Balanced",
@@ -220,12 +222,19 @@ fn the_defaults_page_shows_the_seeded_values_on_read_only_controls() {
 
     // An off control keeps its value under a press and its default action.
     click(&shell, &one(&shell, "Russian", AccessibleRole::RadioButton));
-    one(&shell, "Low", AccessibleRole::RadioButton).invoke_accessible_default_action();
+    one(&shell, "Medium", AccessibleRole::RadioButton).invoke_accessible_default_action();
     escalation.invoke_accessible_default_action();
     click(&shell, &escalation);
     advance(50);
     assert!(checked(&shell, "Automatic") && !checked(&shell, "Russian"));
-    assert!(checked(&shell, "High") && !checked(&shell, "Low"));
+    assert!(checked(&shell, "High") && !checked(&shell, "Medium"));
+
+    // Status: bound to the saved coordinator (`coordinatorResolution`).
+    one(
+        &shell,
+        "Bound to Claude · Claude Opus 4.1",
+        AccessibleRole::Text,
+    );
     assert_eq!(
         one(
             &shell,
@@ -396,6 +405,23 @@ fn other_settings_addresses_stay_placeholders() {
     }
 }
 
+/// The read-only reason shows only inside the groups' rows (under each row's
+/// description), never as a lane above the page.
+fn reasons_only_in_rows(shell: &Shell) {
+    let preset = one(shell, "Default preset", AccessibleRole::Text);
+    let reasons = shown(shell, settings::READ_ONLY, AccessibleRole::Text);
+    assert!(
+        !reasons.is_empty(),
+        "the rows say why their controls are off"
+    );
+    for reason in reasons {
+        assert!(
+            reason.absolute_position().y > preset.absolute_position().y,
+            "no connected-state lane"
+        );
+    }
+}
+
 /// The radio buttons of one segmented group (its options by label).
 fn segments(shell: &Shell, labels: &[&str]) -> Vec<ElementHandle> {
     labels
@@ -431,9 +457,15 @@ fn the_desktop_page_keeps_the_pointer_sizes_with_controls_beside_their_names() {
             model.absolute_position().x > title.absolute_position().x + 200.,
             "{width}: the control sits beside its name, not below it"
         );
-        // Settings-row segments are the webview's 20 px (an 18 px line and its border).
-        for segment in segments(&shell, &["Low", "Medium", "High", "Max"]) {
-            assert_eq!(segment.size().height, 20., "{width}: a pointer segment");
+        // Settings-page segments (forms.css `.set-main .seg`, `.seg.tall`): 28 px in the
+        // 32 px track, each as wide as the widest.
+        let effort_segments = segments(&shell, &["Medium", "High", "Max"]);
+        for segment in &effort_segments {
+            assert_eq!(segment.size().height, 28., "{width}: a pointer segment");
+            assert!(
+                (segment.size().width - effort_segments[0].size().width).abs() <= 0.5,
+                "{width}: equal segments"
+            );
         }
         let effort = one(&shell, "Effort", AccessibleRole::RadioGroup);
         let end = effort.absolute_position().x + effort.size().width;
@@ -456,10 +488,7 @@ fn the_phone_page_uses_the_touch_sizes_with_each_control_below_its_name() {
     assert_eq!(w.get_page(), ShellPage::Settings);
     let title = one(&shell, settings::TITLE, AccessibleRole::Text);
     // Connected, as on the desktop: no read-only lane; each control says why it is off.
-    assert!(
-        shown(&shell, settings::READ_ONLY, AccessibleRole::Text).is_empty(),
-        "no connected-state lane"
-    );
+    reasons_only_in_rows(&shell);
     // The 48 px touch field, below its name at the row's start edge (8 px inside the form).
     let model = one(
         &shell,
@@ -474,7 +503,7 @@ fn the_phone_page_uses_the_touch_sizes_with_each_control_below_its_name() {
     assert!((model.absolute_position().x - (title.absolute_position().x + 8.)).abs() <= 0.5);
     // 44 px segments, each at least a 44 px square, side by side without overlap and
     // inside the window.
-    let effort = segments(&shell, &["Low", "Medium", "High", "Max"]);
+    let effort = segments(&shell, &["Medium", "High", "Max"]);
     for segment in &effort {
         assert_eq!(segment.size().height, 44., "a touch segment");
         assert!(segment.size().width >= 44., "a 44 px target");

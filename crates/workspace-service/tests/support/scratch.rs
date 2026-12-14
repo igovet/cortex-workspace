@@ -82,9 +82,13 @@ fn pick(
 pub fn scratch_parent() -> PathBuf {
     // The hermetic module replaces HOME and the XDG roots with private ones before `main`
     // and keeps the originals under `CORTEX_TEST_REAL_*`.
+    scratch_for(std::env::temp_dir())
+}
+
+fn scratch_for(temp: PathBuf) -> PathBuf {
     let var = |name: &str| std::env::var_os(name).map(PathBuf::from);
     pick(
-        std::env::temp_dir(),
+        temp,
         var("CORTEX_TEST_SCRATCH"),
         var("CORTEX_TEST_REAL_XDG_CACHE_HOME").or_else(|| var("XDG_CACHE_HOME")),
         var("CORTEX_TEST_REAL_HOME").or_else(|| var("HOME")),
@@ -104,12 +108,7 @@ mod tests {
 
     #[test]
     fn never_system_temp_or_project() {
-        let dir = pick(
-            PathBuf::from("/tmp"),
-            std::env::var_os("CORTEX_TEST_SCRATCH").map(PathBuf::from),
-            std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from),
-            std::env::var_os("HOME").map(PathBuf::from),
-        );
+        let dir = scratch_for(PathBuf::from("/tmp"));
         assert!(!system_temp(&dir), "{}", dir.display());
         assert!(!inside_project(&dir), "{}", dir.display());
     }

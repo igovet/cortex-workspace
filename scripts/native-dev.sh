@@ -9,7 +9,9 @@ cd "$root"
 if [[ ${1:-} == --driver ]]; then
   shift
   backend=$1 display=$2 auth=$3 wayland=$4 runtime=$5 binary=$6; shift 6
-  export DISPLAY="$display" XAUTHORITY="$auth" WAYLAND_DISPLAY="$wayland" XDG_RUNTIME_DIR="$runtime"
+  export DISPLAY="$display" XAUTHORITY="$auth" WAYLAND_DISPLAY="$wayland"
+  # A real Wayland session needs its compositor socket; Xvfb uses private runtime data.
+  if [[ $backend == wayland ]]; then export XDG_RUNTIME_DIR="$runtime"; fi
   [[ -n $auth ]] || unset XAUTHORITY
   export SLINT_BACKEND=winit WINIT_UNIX_BACKEND="$backend"
   if [[ $backend == x11 ]]; then unset WAYLAND_DISPLAY; else unset DISPLAY; fi

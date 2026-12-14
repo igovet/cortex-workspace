@@ -13,6 +13,22 @@ receipt incomplete; a correctly restricted list is complete.
 
 ## Additive, not an evaluator
 
+Discovery lists the batch members available on the current channel. For
+outstanding required reports and sections, use direct `read_report` calls
+through every continuation page. Only optional reports can be batched.
+For peer coordination, discovery
+lists other tasks in the project. A context request needs one exact peer ID.
+Command status and wait resolve one exact receipt on the issuing channel,
+including an older wrapped reply. A historical reference in a handoff
+identifies evidence. A new channel can use only its authorized report and
+output reads. An unconfirmed monitor leaves the outcome unknown.
+
+Code index preparation records a bounded cause for a failed attempt.
+A startup timeout or unavailable connection can trigger one background
+attempt after initialization. A recognized abort ends that attempt sequence.
+The service authenticates the original channel again before publishing the
+background result to its context.
+
 `tools_discover` returns a bounded names-first catalogue or one exact effective
 Cortex `tools/list` record, including current role/stage narrowing and engine
 metadata. Unknown and unoffered names have the same value-free error. Discovery
@@ -20,16 +36,26 @@ never inspects external MCP servers or grants permission to call a tool.
 The Codex code-mode cheat sheet lists every tool served on the channel within
 its byte budget. Use `tools_discover` for the live schema of an entry without a
 signature.
+The advertised `result_submit` guidance follows the current assignment stage.
+Execution workers report objective status and cite current-attempt evidence.
+Reviewers submit a verdict with the applicable coverage, findings or blockers.
+When the same channel offers `write_report`, its guidance explains how to pass
+the returned report ID to `result_submit`.
 For external tools, consult the engine's session tool list or search if offered.
 Use the name, description and schema advertised there, not the Cortex namespace
 or a tool's display title. An absent code-index tool calls for the applicable
 project-read fallback, not a guessed alias.
 The runtime itself applies the bundled code-memory graph, so nothing depends on a model remembering to ask:
 
-- At session start the runtime indexes the session's checkout (a linked worktree is its own project) and records a `NATIVE_CODE_INDEX` event. The channel's capsule carries `code_index`: the project name to query and `state` `fresh`, `stale` (files changed after the index was taken) or `unavailable` with a reason. An index that cannot be built never stops the session. When the server returns a recognized abort status before publication, the event and the worker's index status carry a bounded reason. Once the worker's writes have been quiet for the early-check debounce, the runtime re-indexes the checkout itself through that session's own code-memory connection, serialized with the worker's calls (never overlapping a mutating one), and `state` returns to `fresh`; a later write makes it `stale` again. A refresh that cannot run (no live connection, a failed or aborted index) leaves it `stale` and records `NATIVE_CODE_INTEL_SKIPPED` with section `code_index_refresh`.
-- A review packet carries `affected_symbols`: at most 60 lines, each changed symbol with a risk (derived from its direct caller count) and its direct callers, taken from the graph's `detect_changes` on the task's diff against its execution baseline.
+- At session start the runtime indexes the session's checkout (a linked worktree is its own project) and records a `NATIVE_CODE_INDEX` event. The channel's capsule carries `code_index`: the project name to query and `state` `fresh`, `stale` (files changed after the index was taken) or `unavailable` with a reason. An index that cannot be built never stops the session. A recognized abort reports `before_publication`. The explicit tool reply also reports whether the catalogue confirms a previous index. The runtime adds `semantic_manifest_failed` only when bounded journal evidence supports that cause; it never includes raw journal text or input paths. Once the worker's writes have been quiet for the early-check debounce, the runtime re-indexes the checkout itself through that session's own code-memory connection, serialized with the worker's calls (never overlapping a mutating one), and `state` returns to `fresh`; a later write makes it `stale` again. A refresh that cannot run (no live connection, a failed or aborted index) leaves it `stale` and records `NATIVE_CODE_INTEL_SKIPPED` with section `code_index_refresh`.
+- A review packet carries `affected_symbols` with at most 60 lines from the
+  graph's `detect_changes`. A task-file review uses changed symbols in required
+  files from the current slice, then ranks them by their direct callers.
+  Callers can come from elsewhere in the checkout. Whole-checkout bindings
+  retain the wider graph.
 - A worker's capsule carries `test_impact_hint` once its writes have been quiet for the early-check debounce, and only when the graph selected a subset of tests. It is a suggestion for targeted runs; the final runtime verification is complete and unchanged.
 - When the graph is missing, not built or times out, the section is omitted and a `NATIVE_CODE_INTEL_SKIPPED` event records the section and the reason.
+- Optional affected symbols and test hints share one graph session slot. They wait up to one second for it. A longer wait records `code_index_queue_timeout` and skips the requested sections. Time spent waiting counts toward the 60-second session budget. Review and final verification still run.
 
 Existing individual tools and ordinary engine loading remain available to the authenticated role.
 This is not a Cortex-owned Code Mode sandbox or a two-tool replacement for MCP.
@@ -42,7 +68,10 @@ A direct gateway call with an unexpected property in a closed argument object
 returns `-32602` (`invalid_arguments`), with reason `unexpected_property`
 and the offending path in `error.data.field`, for example `arguments.artifacts`
 or `arguments.checks[0].closed_by`. The unknown key segment is bounded and
-quoted when needed; its value is not echoed.
+quoted when needed. The gateway omits the argument value and includes the field,
+reason and correction hint in the message as well as structured error data.
+Authority refusals also carry their stable code and correction hint in the
+message, so clients that display only the message can relay both.
 
 `read_batch` is offered to every role whose catalogue lists it (every
 coordinator, worker and consultant catalogue), and discovery entries mark the
@@ -117,6 +146,17 @@ There is no `large_output_id`, and the metadata grants no write or review covera
 
 ## Bounds and delivery
 
+Gateway discovery and native `tools_discover` derive the batch's member schemas,
+paging guidance and examples after the final channel capability filter. A
+restricted channel receives only its offered members, with each member's exact
+direct argument schema. The mechanically rendered Codex supplement uses that
+same native catalogue. Required predecessor reports still need direct report
+reads, including their continuation pages.
+
+The bundled graph search also states its name-pattern constraints in the tool
+description, so code mode can see them when it lists only names and descriptions.
+The full property descriptions retain the same constraint.
+
 Argument contracts and units live in the advertised schemas. Current limits:
 
 - Discovery previews: at most 50 entries and 16,384 compact UTF-8 bytes per page;
@@ -176,6 +216,12 @@ coverage. For a write precondition or review coverage, use `project_read`
 directly or request smaller inline pages.
 
 ## Authority, cancellation and evidence
+
+Batch discovery derives its member list and retained-output paging advice from
+the final channel catalogue. It never recommends a removed batch member.
+Required predecessor reports and required report sections use direct
+`read_report` calls, including continuation pages; only optional reports may be
+batched. The batch's corresponding member schema carries the same restriction.
 
 These two tools require current channel/owner authority. The channel's exact
 identity (task, attempt, owner epoch, role, profile, stage) is rechecked before
@@ -262,6 +308,10 @@ supervisor's finished receipt before continuing. A later `command_status` or
 `command_wait` can recover the same receipt when its monitor is gone. No worker
 status loop is needed. A host command
 started through `outside_command` can opt into this behavior with `allow_wait`.
+After a synchronous `outside_command` has settled, the same task and channel can
+read its exact recorded reply through `command_status` even without `allow_wait`.
+This does not admit a wait for an unfinished synchronous command or launch a new
+command; failed exits and unknown outcomes remain failed or unknown.
 If the worker reply is still pending when its budget expires, Cortex returns the original request key and delivers the terminal receipt in a continuation of that assignment.
 The original host permission applies to the foreground process. A failed exit,
 cancellation or lost outcome stays visible. An execution with an unknown
@@ -352,11 +402,12 @@ command; the stale wake below covers a producer that died.
   When a pending or running source is older than the staleness limit, counted from no
   earlier than the parking, the watch wakes with outcome `stale` and reason
   `status_stale` and records `EXTERNAL_JOB_WATCH_STALE`. The fresh attempt checks the job
-  directly. Consecutive stale wakes of the same node back off: the limit doubles each time.
-  After 3 consecutive stale wakes the runtime pauses the task itself
-  (`TASK_PAUSED_BY_RUNTIME`, situation `external_job_status_stale`) with what it tried and
-  which status file stopped updating; the watch stays parked. A Resume or a message starts
-  the count afresh, and so does a non-stale wake of the node.
+  directly. The limit doubles after each consecutive stale wake for the same node
+  and revision. After three such wakes the next stale reading alone keeps the
+  watch parked. Cortex records `EXTERNAL_JOB_WATCH_POLLING` and shows one notice
+  per watch with the deadline. The service keeps reading the status file once
+  a minute. A changed or terminal status, probe failure or the original deadline
+  still wakes the node. Other work can proceed. A non-stale wake resets the count.
 - **Resume.** The wake releases the node (`EXTERNAL_JOB_WATCH_WOKEN`); the scheduler starts
   a fresh attempt of the same node. Its brief carries `external_job_watch_continuation`
   with the retained outcome and last observation. The status is the producer's stated
@@ -399,6 +450,18 @@ reply, the transport cannot infer the next tool or its arguments.
 ## Tool rows are never empty
 
 A collapsed tool row in the Conversation, in a worker page and in Work details shows its target (a path, a command, a report) after the icon. A call with no target shows its readable name instead: the role and MCP prefix are removed and underscores become words (`mcp__codebase-memory-mcp__search_graph` reads `Search Graph`). The shared helpers are `readableToolName` (workspace-domain) and `stepWords` (workspace-ui).
+
+In the web UI, Conversation and worker activity count distinct recorded file
+paths separately from read operations. Four reads with no recorded paths show
+`Performed 4 reads`. Four distinct file paths show `Read 4 files`.
+
+An OpenCode Code Mode script can contain several calls. Each collapsed call
+uses one line, with an ellipsis for a long target. A question mark identifies
+a call found only in the script. Expand the script with a click, Enter or
+Space to see the action names, retained targets and `Unconfirmed` labels.
+The outcome belongs to the whole script. Only calls linked to runtime events
+contribute to the script’s activity totals. The service records successful
+project reads [separately](../observability/index.md#bounded-acp-event-projections).
 
 ## Tool paths are shown from the project root
 

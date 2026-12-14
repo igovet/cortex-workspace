@@ -132,38 +132,54 @@ fn the_frame_starts_in_place_with_the_webview_band_geometry() {
         at(&band_button(&shell, "Inspector")),
         (1280. - 6. - 3. * 28. - 4. - 28., 8., 28., 28.)
     );
-    // `.nav` rows: 30 px, inside the sidebar's 8 px padding; Search is the third.
+    // `.sb-head`: New task takes the line inside the sidebar's 8 px padding, then the
+    // 32 px Search and Settings, 2 px apart.
     assert_eq!(
         at(&button_in(&shell, "New task", 44., 800.)),
-        (8., 52., 256., 30.)
+        (8., 52., 188., 32.)
     );
     assert_eq!(
         at(&button_in(&shell, "Search", 44., 800.)),
-        (8., 112., 256., 30.)
+        (198., 52., 32., 32.)
     );
     assert_eq!(
-        at(&button_in(&shell, "Home", 44., 800.)),
-        (8., 142., 256., 30.)
+        at(&button_in(&shell, "Settings", 44., 800.)),
+        (232., 52., 32., 32.)
+    );
+    // `.sb-nav`: four equal 42 px places, 2 px apart, 6 px below the head.
+    let place = |label: &str| at(&button_in(&shell, label, 44., 800.));
+    assert_eq!(place("Inbox"), (8., 90., 62.5, 42.));
+    assert_eq!(place("Home"), (72.5, 90., 62.5, 42.));
+    assert_eq!(place("Board"), (137., 90., 62.5, 42.));
+    assert_eq!(place("Archive"), (201.5, 90., 62.5, 42.));
+    // `.sb-view-head`: 4 px below, 36 px with its rule and 2 px 8 px padding: the switch
+    // takes the room before the 28 px Sort projects and Add project, centred.
+    assert_eq!(place("Add project"), (272. - 8. - 28., 139.5, 28., 28.));
+    assert_eq!(
+        place("Sort projects"),
+        (272. - 8. - 28. - 2. - 28., 139.5, 28., 28.)
     );
 }
 
-/// The sidebar's foot (`.sidebar-e .sb-foot`) is anchored at the column's bottom with
-/// Add project at its start and Settings and Help at its end; Add project, Search, Sort
-/// projects and Help are off with their reasons, and Settings opens the settings.
+/// The sidebar's foot (`.sidebar-e .sb-foot`) is one 36 px line anchored at the column's
+/// bottom with Help 4 px above the bottom at its start; Add project, Search, Sort
+/// projects and Help are off with their reasons, and Settings (in the head) opens the
+/// settings.
 #[test]
 fn the_sidebar_foot_is_anchored_and_offers_only_what_the_native_app_can_do() {
     for height in [540., 800., 1080.] {
         let shell = open(1280., height);
-        let foot = |label: &str| button_in(&shell, label, height - 42., height);
-        let add = foot("Add project");
-        let settings = foot("Settings");
-        let help = foot("Help and shortcuts");
-        assert!(add.absolute_position().x < settings.absolute_position().x);
-        assert!(settings.absolute_position().x < help.absolute_position().x);
-        assert!(
-            help.absolute_position().x + help.size().width <= 272. - 8. + 0.5,
-            "inside the column"
+        let help = button_in(&shell, "Help and shortcuts", height - 36., height);
+        assert_eq!(
+            (
+                help.absolute_position().x,
+                help.absolute_position().y,
+                help.size().width
+            ),
+            (0., height - 4. - 28., 28.)
         );
+        let add = button_in(&shell, "Add project", 44., 200.);
+        let settings = button_in(&shell, "Settings", 44., 100.);
         for off in [&add, &help] {
             assert_eq!(off.accessible_enabled(), Some(false));
             assert!(
@@ -479,8 +495,24 @@ fn at_1280_by_800_sidebar_and_inspector_dock_with_a_668_px_conversation() {
 fn at_1920_by_1080_sidebar_inspector_and_work_panel_dock() {
     let shell = open(1920., 1080.);
     let w = shell.window();
-    click(&band_button(&shell, "Inspector"));
-    click(&band_button(&shell, "Work panel"));
+    // `inspectorVisible` (prefs.ts): with no choice yet, a window of 1440 px or more
+    // shows the Inspector beside a page that is not a task's.
+    settle();
+    assert_eq!(w.get_inspector_presentation(), P::Docked);
+    assert!(!w.get_inspector_chosen());
+    // The machine section's `.kv` rows: 18 px lines 4 px apart, a 22 px pitch.
+    let row_y = |name: &str| {
+        ElementHandle::find_by_accessible_label(w, name)
+            .find(|e| e.accessible_role() == Some(AccessibleRole::Text) && e.size().width > 0.)
+            .unwrap_or_else(|| panic!("no Inspector row {name:?}"))
+            .absolute_position()
+            .y
+    };
+    assert_eq!(row_y("Connection") - row_y("Kind"), 22.);
+    assert_eq!(row_y("Projects") - row_y("Connection"), 22.);
+    // The band offers the work panel's toggle on a task only (TaskWorkToggle).
+    assert!(buttons(&shell, "Work panel").is_empty());
+    shell.open_pane(KitPane::Detail);
     settle();
     assert_eq!(
         (
@@ -493,6 +525,42 @@ fn at_1920_by_1080_sidebar_inspector_and_work_panel_dock() {
     assert_eq!(w.get_conversation_width(), 1920. - 272. - 340. - 560.);
     assert_eq!(w.get_laid_out_conversation(), 1920. - 272. - 340. - 560.);
     assert_eq!(w.get_laid_out_detail(), 560.);
+}
+
+/// The owner's first press on the Inspector's toggle is the choice
+/// (`cw.ws.inspectorHidden`): it is kept, and a later window starts with it instead
+/// of the width default; a task's page never shows the default Inspector.
+#[test]
+fn the_inspector_choice_overrides_the_wide_default_and_is_remembered() {
+    let shell = open(1920., 1080.);
+    let w = shell.window();
+    settle();
+    assert!(w.get_inspector_open());
+    click(&band_button(&shell, "Inspector"));
+    settle();
+    assert!(w.get_inspector_chosen() && !w.get_inspector_open());
+    assert_eq!(w.get_inspector_presentation(), P::Hidden);
+    assert_eq!(
+        shell.state.borrow().prefs.get(INSPECTOR_HIDDEN_KEY),
+        serde_json::json!(true)
+    );
+    let mut prefs = MemoryStorage::default();
+    prefs.set(INSPECTOR_HIDDEN_KEY, "true").unwrap();
+    let again = open_with(
+        1920.,
+        1080.,
+        ShellStorage {
+            state: Box::new(MemoryStorage::default()),
+            prefs: Box::new(prefs),
+        },
+    );
+    settle();
+    assert!(again.window().get_inspector_chosen());
+    assert_eq!(again.window().get_inspector_presentation(), P::Hidden);
+    // Below 1440 px the default is closed.
+    let narrow = open(1280., 800.);
+    settle();
+    assert_eq!(narrow.window().get_inspector_presentation(), P::Hidden);
 }
 
 #[test]
@@ -740,7 +808,10 @@ fn shell_controls_carry_accessible_roles_and_names() {
         "Back",
         "Forward",
         "New task",
-        "Work panel",
+        "Search",
+        "Settings",
+        "Sort projects",
+        "Add project",
         "Inspector",
         "Minimize",
         "Maximize",
@@ -1004,7 +1075,7 @@ fn the_window_controls_stay_inside_the_window_with_the_offline_facts() {
         assert_eq!(controls[1].1, controls[2].0);
         // The rest of the band keeps its order before the controls, none cut.
         let mut previous = 0.;
-        for label in ["Back", "Forward", "New task", "Work panel", "Inspector"] {
+        for label in ["Back", "Forward", "New task", "Inspector"] {
             let control = in_band(&shell, label, AccessibleRole::Button, 44.)
                 .unwrap_or_else(|| panic!("no {label} control at {width}x{height}"));
             let (start, end) = inside(&control, label, width);
@@ -1115,7 +1186,7 @@ fn the_sidebar_list_starts_right_under_the_destinations_at_every_height() {
             "the list starts {} px under Archive at {width}x{height}",
             top - below
         );
-        let alpha = row(&shell, "Alpha");
+        let alpha = row(&shell, "Alpha, Needs you 1");
         assert!(alpha.absolute_position().y > top && alpha.absolute_position().y - top <= 60.);
         tops.push((top, alpha.absolute_position().y));
     }
@@ -1155,15 +1226,18 @@ fn the_sidebar_shows_the_project_tree_and_opens_projects_and_tasks() {
     let shell = seeded(1280., 800.);
     let w = shell.window();
     // Rows below the destinations, in the docked 272 px column.
-    let alpha = row(&shell, "Alpha");
-    assert_eq!(
-        alpha.size().height,
-        30. - 2.,
-        "a 30 px row with 2 px above it"
-    );
+    // `.sidebar-e .proj`: 32 px, with its signal (`.proj .sig`) in its name.
+    let alpha = row(&shell, "Alpha, Needs you 1");
+    assert_eq!(alpha.size().height, 32.);
     assert!(alpha.absolute_position().x < 272.);
+    // `.sb-scroll > section { margin-inline-end: 10px }`: rows end 18 px before the
+    // column's edge.
     let task = row(&shell, "Fix the login form — Working");
-    assert_eq!(task.size().height, 30.);
+    assert_eq!(task.size().height, 32.);
+    assert_eq!(
+        task.absolute_position().x + task.size().width,
+        272. - 8. - 10.
+    );
     let nested = row(&shell, "Answer the schema question — Needs you");
     assert!(
         nested.absolute_position().y < task.absolute_position().y,
@@ -1186,7 +1260,7 @@ fn the_sidebar_shows_the_project_tree_and_opens_projects_and_tasks() {
             .next()
             .is_none()
     );
-    click(&row(&shell, "Beta"));
+    click(&row(&shell, "Beta, In review 1"));
     assert_eq!(w.get_address(), "/m/local/p/beta/board");
     assert_eq!(w.get_crumb(), "Beta");
     let review = row(&shell, "Review the cache change — Review");
@@ -1202,6 +1276,37 @@ fn the_sidebar_shows_the_project_tree_and_opens_projects_and_tasks() {
     // "All 4" opens the project board.
     click(&row(&shell, "All 4 tasks of Alpha"));
     assert_eq!(w.get_address(), "/m/local/p/alpha/board");
+}
+
+#[test]
+fn consecutive_project_groups_keep_2_px_apart() {
+    // sidebar-e.css `.proj-group + .proj-group { margin-top: 2px }`: Beta's group
+    // starts 2 px under the last row of Alpha's group (its "All 4").
+    let shell = seeded(1280., 800.);
+    let all = row(&shell, "All 4 tasks of Alpha");
+    let beta = row(&shell, "Beta, In review 1");
+    assert_eq!(beta.size().height, 32.);
+    assert_eq!(
+        beta.absolute_position().y,
+        all.absolute_position().y + all.size().height + 2.
+    );
+}
+
+#[test]
+fn the_archive_tab_keeps_its_count_off_a_badge() {
+    // sidebar-e.css `.nav.sb-tab[data-tooltip="Archive"] .count { display: none }`.
+    let shell = seeded(1280., 800.);
+    let w = shell.window();
+    let badges = || ElementHandle::find_by_element_id(w, "ShellNavTab::count").count();
+    assert!(badges() > 0, "the Inbox count is a badge");
+    let mut items: Vec<ShellNavItem> = w.get_nav_items().iter().collect();
+    assert_eq!(items[1].id, "inbox");
+    assert_eq!(items[5].id, "archive");
+    items[1].count = SharedString::new();
+    items[5].count = "128".into();
+    w.set_nav_items(ModelRc::new(VecModel::from(items)));
+    advance(0);
+    assert_eq!(badges(), 0, "no badge on the Archive tab");
 }
 
 #[test]
@@ -1436,17 +1541,13 @@ fn the_phone_frame_lists_projects_on_the_first_page_with_touch_rows() {
     click(&button_in(&shell, "Menu", 0., 56.));
     settle();
     assert_eq!(w.get_top_page(), KitPane::Sidebar);
-    // The sidebar page starts with the machine (PhoneDrawerHead) and keeps the foot.
+    // The sidebar page starts with the machine (PhoneDrawerHead); Settings is in its head
+    // (`.sb-head`) as a 44 px control.
     assert!(
         ElementHandle::find_by_accessible_label(w, "Machines. This computer, Connected")
             .any(|element| element.size().height > 0. && element.absolute_position().y < 56.)
     );
-    assert_eq!(
-        button_in(&shell, "Settings", 844. - 60., 844.)
-            .size()
-            .height,
-        44.
-    );
+    assert_eq!(button_in(&shell, "Settings", 0., 200.).size().height, 44.);
     let task = row(&shell, "Fix the login form — Working");
     assert_eq!(task.size().height, 52., "the enlarged touch row");
     assert!(row(&shell, "Hide tasks of Alpha").size().width >= 44.);

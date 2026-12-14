@@ -1,8 +1,9 @@
 //! Reconciled lost-worker retries. Python: orchestration/recovery.py:110-252;
 //! engine/retry_policy.py:134-155. No prompt/process action runs in this module.
+pub use crate::lifecycle::transition::worker_retry::action_outcome_known;
 use crate::{
     error::refuse,
-    lifecycle::{domain, event_tx, waits},
+    lifecycle::{domain, effects, event_tx, waits},
     ports::ProcessObservation,
     CoreError, CoreResult, TaskState,
 };
@@ -86,7 +87,7 @@ fn interruption(class: &str) -> bool {
 }
 /// Restart-caused retries of one node lineage, counted since the task last made
 /// progress (`TASK_PROGRESS`), was reopened or the owner asked for a retry, that run
-/// at once. The next one waits ([`infrastructure_wait`]) and asks the owner: a service
+/// at once. The next one waits ([`infrastructure_wait`]) before handoff: a service
 /// that keeps dying under the same node would otherwise restart it cold forever.
 pub const RESTART_RETRY_CAP: usize = 3;
 /// Dedup-key prefix of the owner question a persistent infrastructure failure of a
@@ -145,9 +146,9 @@ fn infrastructure_failure_words(class: &str, ru: bool) -> &'static str {
 }
 
 /// Growing waits (5, 10, 20 minutes) a node lineage takes after its infrastructure
-/// retry budget is spent, before the runtime pauses the task itself.
+/// retry budget is spent, before a delivery decision.
 pub const INFRASTRUCTURE_WAITS_BEFORE_PAUSE: usize = 3;
-/// Waits after [`RESTART_RETRY_CAP`] restarts without progress before the pause.
+/// Waits after [`RESTART_RETRY_CAP`] restarts without progress before handoff.
 pub const RESTART_WAITS_BEFORE_PAUSE: usize = 2;
 /// The runtime's record that a node whose infrastructure budget is spent keeps
 /// retrying on a growing delay: never an owner question.
@@ -157,9 +158,8 @@ pub const INFRASTRUCTURE_WAIT_DECIDED: &str = "INFRASTRUCTURE_WAIT_DECIDED_BY_RU
 /// the number of losses past the budget, 0 for the first). Waiting for engine capacity
 /// keeps waiting (`CAPACITY_WAIT_DECIDED_BY_RUNTIME`); any other class retries on the
 /// growing delay, recorded once per series (`INFRASTRUCTURE_WAIT_DECIDED_BY_RUNTIME`),
-/// and once `limit` such waits were used the task is paused by the runtime with a
-/// report (returned for the caller to apply after its retry is recorded). The owner is
-/// never asked.
+/// and once the final wait has been used the exhausted node is held until
+/// independent work drains and the driver can request a delivery decision.
 fn infrastructure_decision_tx(
     db: &Transaction<'_>,
     task: &str,
@@ -168,7 +168,7 @@ fn infrastructure_decision_tx(
     count: usize,
     over: usize,
     limit: usize,
-) -> CoreResult<Option<crate::lifecycle::runtime_pause::Report>> {
+) -> CoreResult<Option<Value>> {
     let (state, revision) = domain::task_tx(db, task)?;
     if state.terminal() || matches!(state, TaskState::Paused) {
         return Ok(None);
@@ -204,7 +204,7 @@ fn infrastructure_decision_tx(
                 INFRASTRUCTURE_WAIT_DECIDED,
                 json!({"key":key,"node":node_base(node),"class":class,"count":count,
                     "revision":revision,"decided_by":"runtime","decision":"retry_on_growing_delay",
-                    "waits_before_pause":limit}),
+                    "waits_before_handoff":limit}),
             )?;
         }
         return Ok(None);
@@ -224,15 +224,11 @@ fn infrastructure_decision_tx(
             format!("retries after waits of {} minutes", waits.join(", ")),
         ]
     };
-    Ok(Some(crate::lifecycle::runtime_pause::Report {
-        situation: "worker_infrastructure".into(),
-        reason: class.into(),
-        node: node_base(node).into(),
-        tried,
-        blocked: infrastructure_failure_words(class, ru).into(),
-        evidence: json!({"key":key,"class":class,"count":count,"revision":revision,
-            "waits_after_budget":over}),
-    }))
+    Ok(Some(json!({
+        "reason":class, "tried":tried, "blocked":infrastructure_failure_words(class, ru),
+        "items":[node], "details":{"key":key,"node_id":node,"class":class,"count":count,
+            "revision":revision,"waits_after_budget":over}
+    })))
 }
 
 /// The owner's answer to the infrastructure question (called by the generic answer
@@ -377,41 +373,6 @@ pub fn windowed_retry(times: &[f64], now: f64, window: RetryWindow) -> CoreResul
             0.0
         },
     })
-}
-/// Whether a lost worker's dispatched action has a known end, so that a fresh
-/// attempt of its node may run. A complete receipt has one. A settled receipt has
-/// one when the runtime observed how its process ended (the supervisor's final
-/// status: an exit code, a signal, an owner stop or a timeout), when it provably
-/// never launched (`launched: false`, outcome `not_started`), when the supervisor
-/// finished but its output could not be verified (`supervisor_finished`), or when a
-/// read-only command's PID namespace ended with its supervisor
-/// (`supervisor_gone_pid_namespace`: it could not write). A receipt settled only on
-/// proof that its process is gone, without an observed end (outcome `unknown`:
-/// an earlier boot, an empty process group, an owner acknowledgement), and a
-/// receipt that is not settled, still block: the action may have taken effect,
-/// and repeating the node could repeat it. The coordinator decides those.
-pub fn action_outcome_known(receipt: &Value) -> bool {
-    if receipt["complete"] == true || receipt["status"] == "complete" {
-        return true;
-    }
-    if receipt["settled"] != true
-        || receipt["outcome_unknown"] == true
-        || receipt["failure"] == "command_outcome_unknown"
-    {
-        return false;
-    }
-    match receipt["outcome"].as_str() {
-        None => true,
-        Some("not_started") => receipt["launched"] == false,
-        Some("unknown") => {
-            receipt["exit_code"].is_i64()
-                || matches!(
-                    receipt["settlement_evidence"].as_str(),
-                    Some("supervisor_finished" | "supervisor_gone_pid_namespace")
-                )
-        }
-        Some(_) => false,
-    }
 }
 /// Observation is for this exact provisioned attempt, collected by EngineDriver
 /// before entering the transaction. Unknown is never absence.
@@ -606,9 +567,7 @@ pub fn retry_lost_tx(
     if failure["ending"].is_object() {
         retry["ending"] = failure["ending"].clone();
     }
-    // A bounded infrastructure wait that is used up: the task is paused with the
-    // runtime's report once this retry is recorded.
-    let mut pause: Option<crate::lifecycle::runtime_pause::Report> = None;
+    let mut exhaustion = None;
     if continuing {
         retry["owner_wait_continuation"] = json!(true);
     } else if auth {
@@ -636,7 +595,7 @@ pub fn retry_lost_tx(
             if routed == INFRASTRUCTURE_RETRY_CAP {
                 loop_broken_tx(db, task, &node, class, routed + 1, delay)?;
             }
-            pause = infrastructure_decision_tx(
+            exhaustion = infrastructure_decision_tx(
                 db,
                 task,
                 &node,
@@ -654,7 +613,7 @@ pub fn retry_lost_tx(
         if class == "runtime_restart" {
             // Counted and capped (never toward the lineage budget): the restarts
             // since the task last progressed. Past the cap the node waits on a growing
-            // delay, and a bounded series of those waits pauses the task.
+            // delay, then the driver routes the exhausted node after siblings finish.
             let restarts = restart_retries_without_progress(db, task, &node)?;
             retry["restart_retry"] = json!(restarts + 1);
             if restarts >= RESTART_RETRY_CAP {
@@ -664,7 +623,7 @@ pub fn retry_lost_tx(
                 if restarts == RESTART_RETRY_CAP {
                     loop_broken_tx(db, task, &node, class, restarts + 1, delay)?;
                 }
-                pause = infrastructure_decision_tx(
+                exhaustion = infrastructure_decision_tx(
                     db,
                     task,
                     &node,
@@ -697,7 +656,7 @@ pub fn retry_lost_tx(
             if lineage == INFRASTRUCTURE_RETRY_CAP {
                 loop_broken_tx(db, task, &node, class, lineage + 1, delay)?;
             }
-            pause = infrastructure_decision_tx(
+            exhaustion = infrastructure_decision_tx(
                 db,
                 task,
                 &node,
@@ -720,45 +679,7 @@ pub fn retry_lost_tx(
         return refuse("worker_retry_limit");
     }
     if let Some(attempt) = observed.attempt {
-        let receipts = db
-            .prepare(
-                "SELECT r.request_key,r.operation,r.result_json FROM runtime_requests r JOIN trusted_channels c ON c.channel_id=r.actor
-            WHERE r.task_id=? AND c.attempt_id=? AND r.operation IN
-            ('command_run','project_write','project_edit','project_mkdir','project_delete','project_skill_link','draft_write','external_call')
-            AND coalesce(json_extract(r.result_json,'$.complete'),0)!=1 AND coalesce(json_extract(r.result_json,'$.status'),'')!='complete'",
-            )?
-            .query_map((task, attempt), |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut reverify = Vec::new();
-        for (request, operation, raw) in receipts {
-            // An unparsable receipt is never a known outcome.
-            let Ok(receipt) = serde_json::from_str::<Value>(&raw) else {
-                return refuse("lost_worker_action_outcome_unknown");
-            };
-            if action_outcome_known(&receipt) {
-                continue;
-            }
-            // After a service restart the runtime settled what the gone session left
-            // open for re-verification (`settled_by: runtime_reverify`): the same node
-            // resumes and its fresh attempt re-verifies these before redoing anything.
-            if class == "runtime_restart" && receipt["settled_by"] == "runtime_reverify" {
-                let mut item = json!({"request":request,"operation":operation});
-                for key in ["path", "argv", "cwd", "tool_call_ref"] {
-                    if !receipt[key].is_null() {
-                        item[key] = receipt[key].clone();
-                    }
-                }
-                reverify.push(item);
-                continue;
-            }
-            return refuse("lost_worker_action_outcome_unknown");
-        }
+        let reverify = effects::retry_evidence(db, task, assignment, attempt, class)?;
         if !reverify.is_empty() {
             retry["reverify"] = json!(reverify);
         }
@@ -806,12 +727,84 @@ pub fn retry_lost_tx(
     if changed != 1 {
         return refuse("lost_worker_result_changed");
     }
-    event_tx(db, task, "ASSIGNMENT_RETRIED", retry)?;
-    if let Some(report) = pause {
-        crate::lifecycle::runtime_pause::pause_tx(db, task, report)?;
+    if let Some(report) = exhaustion {
+        // The last wait has already been consumed. Keep this exact node out
+        // of paid dispatch while healthy siblings finish. The driver takes
+        // the retained facts through its ordinary delivery decision at idle.
+        retry["infrastructure_exhausted"] = report;
+        if let Some(record) = retry.as_object_mut() {
+            record.remove("infrastructure_wait");
+            record.remove("retry_not_before");
+        }
     }
+    event_tx(db, task, "ASSIGNMENT_RETRIED", retry)?;
     Ok(())
 }
+
+pub(crate) fn exhausted(
+    db: &Connection,
+    task: &str,
+    revision: i64,
+    node: &str,
+) -> CoreResult<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=? AND type='ASSIGNMENT_RETRIED'
+          AND json_extract(payload_json,'$.revision')=? AND json_extract(payload_json,'$.node')=?
+          AND json_type(payload_json,'$.infrastructure_exhausted')='object')",
+        (task, revision, node),
+        |r| r.get(0),
+    )?)
+}
+
+/// Only after ordinary claims, independent timers, checkout transfers and
+/// owner input have had priority. No worker attempt is launched here.
+pub fn route_exhausted_tx(db: &Transaction<'_>, task: &str) -> CoreResult<bool> {
+    use crate::lifecycle::{automatic, loop_guard, stall, steering};
+    let (state, revision) = domain::task_tx(db, task)?;
+    if !matches!(state, TaskState::Executing | TaskState::Reviewing) {
+        return Ok(false);
+    }
+    let raw: Option<String> = db
+        .query_row(
+            "SELECT json_extract(e.payload_json,'$.infrastructure_exhausted')
+         FROM runtime_events e JOIN runtime_nodes n ON n.task_id=e.task_id
+           AND n.revision=?2 AND n.node_id=json_extract(e.payload_json,'$.node')
+         WHERE e.task_id=?1 AND e.type='ASSIGNMENT_RETRIED'
+           AND json_extract(e.payload_json,'$.revision')=?2
+           AND json_type(e.payload_json,'$.infrastructure_exhausted')='object'
+           AND n.status='pending' AND n.assignment_ref IS NULL AND n.result_json IS NULL
+         ORDER BY e.id LIMIT 1",
+            (task, revision),
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(raw) = raw else { return Ok(false) };
+    let mut facts: Value = serde_json::from_str(&raw)?;
+    let node = facts["details"]["node_id"]
+        .as_str()
+        .ok_or(CoreError::Refused("automatic_evidence_missing"))?;
+    if !steering::pending(db, task)?.is_empty()
+        || domain::owner_stop_unhandled_tx(db, task)?
+        || domain::coordinator_stop_pending(db, task)?
+        || !stall::handoff_ready(
+            db,
+            task,
+            revision,
+            &std::collections::BTreeSet::from([node.to_owned()]),
+        )?
+    {
+        return Ok(false);
+    }
+    let unfinished = stall::unfinished(db, task, revision, Some(node))?;
+    facts["details"]["undelivered"] = json!(unfinished);
+    let key = facts["details"]["key"]
+        .as_str()
+        .ok_or(CoreError::Refused("automatic_evidence_missing"))?;
+    let history = loop_guard::history(db, task, key, false)?;
+    automatic::delivery::stage_tx(db, task, &history, facts)?;
+    Ok(true)
+}
+
 /// The delay of the `n`-th (0-based) loss after a lineage's infrastructure budget
 /// is spent: [`INFRASTRUCTURE_WAIT_FIRST`] doubling up to [`INFRASTRUCTURE_WAIT_MAX`].
 pub fn infrastructure_wait(n: usize) -> f64 {
@@ -924,6 +917,69 @@ fn worker_refusal_observed(
          AND json_extract(payload_json,'$.observation') IN ('acp_refusal','codex_warning'))",
         (task, assignment, attempt), |r| r.get(0),
     )?)
+}
+
+/// Retire only a known failed claim while another branch can still progress.
+/// The driver routes the original reason after independent work drains. A
+/// failure is neither a worker result nor an owner request to stop work.
+pub fn fail_parallel_claim_tx(
+    db: &Transaction<'_>,
+    task: &str,
+    revision: i64,
+    assignment: &str,
+    reason: &str,
+) -> CoreResult<bool> {
+    if !(crate::lifecycle::automatic::route_blocked(reason)
+        || matches!(
+            reason,
+            "worker_retry_limit"
+                | "visual_evidence_unavailable"
+                | "visual_evidence_engine_unavailable"
+                | "visual_evidence_scope_refused"
+                | "visual_evidence_budget_exceeded"
+        ))
+        || domain::task_tx(db, task)? != (TaskState::Executing, revision)
+    {
+        return Ok(false);
+    }
+    let claim: Option<(String, Option<String>)> = db.query_row(
+        "SELECT n.node_id,p.attempt_id FROM runtime_nodes n LEFT JOIN delegation_provisioning p
+           ON p.task_id=n.task_id AND p.idempotency_key=n.assignment_ref
+         WHERE n.task_id=?1 AND n.revision=?2 AND n.assignment_ref=?3
+           AND n.status='running' AND n.result_json IS NULL
+           AND (p.idempotency_key IS NULL OR (p.status='terminated' AND p.attempt_id IS NOT NULL))
+           AND NOT EXISTS(SELECT 1 FROM capacity_reservations r WHERE r.task_id=?1
+             AND (r.attempt_id=p.attempt_id OR r.assignment_ref=n.assignment_ref) AND r.state!='released')
+           AND NOT EXISTS(SELECT 1 FROM task_stopped s WHERE s.task_id=?1)
+           AND NOT EXISTS(SELECT 1 FROM task_events e WHERE e.task_id=?1 AND e.event_type='worker_result'
+             AND e.superseded=0 AND e.assignment_ref IN (?3,p.attempt_id))",
+        (task,revision,assignment), |r| Ok((r.get(0)?,r.get(1)?)),
+    ).optional()?;
+    let Some((node, attempt)) = claim else {
+        return Ok(false);
+    };
+    if !waits::dependency::independent_work(db, task, revision, Some(&node))?
+        || waits::current_tx(db, task, assignment)?.is_some()
+        || effects::claim_blocked(db, task, assignment, attempt.as_deref())?
+    {
+        return Ok(false);
+    }
+    domain::revoke_tx(db, task, Some(assignment))?;
+    domain::graph_attempt_tx(db, task, assignment, "failed", Some(reason))?;
+    db.execute(
+        "UPDATE runtime_nodes SET status='failed' WHERE task_id=? AND revision=? AND node_id=? AND assignment_ref=?",
+        (task,revision,&node,assignment),
+    )?;
+    event_tx(
+        db,
+        task,
+        "WORKER_FAILED",
+        json!({
+            "revision":revision,"node":node,"assignment_ref":assignment,"attempt_id":attempt,
+            "reason":reason,"deferred_handoff":true
+        }),
+    )?;
+    Ok(true)
 }
 
 /// Record why an attempt of `assignment` ended without an accepted result, as the
@@ -1047,20 +1103,27 @@ fn stall_words(class: &str, ru: bool) -> &'static str {
     }
 }
 
-/// A task that made no progress and has no next action after the runtime's bounded
-/// strategies (`class` names why: `dependency_no_progress` after the step's replan,
-/// [`NO_PLAN_CLASS`] after the ladder's consultation, `stall` after the idle task's
-/// technical stop) is paused by the runtime itself with a report
-/// ([`crate::lifecycle::runtime_pause`]); the owner is never asked. Returns whether the
-/// task was paused now.
+/// A report alone cannot authorize recovery. The watchdog and the dependency
+/// coordinator supply a current observation through `stall_delivery_tx`.
 pub fn stall_pause_tx(
     db: &Transaction<'_>,
     task: &str,
     node: &str,
     class: &str,
 ) -> CoreResult<bool> {
+    stall_delivery_tx(db, task, node, class, None)
+}
+
+pub(crate) fn stall_delivery_tx(
+    db: &Transaction<'_>,
+    task: &str,
+    node: &str,
+    class: &str,
+    details: Option<Value>,
+) -> CoreResult<bool> {
+    use crate::lifecycle::{automatic, loop_guard};
     let (state, revision) = domain::task_tx(db, task)?;
-    if state.terminal() || matches!(state, TaskState::Paused) {
+    if state.terminal() || matches!(state, TaskState::Paused | TaskState::WaitingUser) {
         return Ok(false);
     }
     let ru = domain::task_language_tx(db, task)? == "ru";
@@ -1090,6 +1153,23 @@ pub fn stall_pause_tx(
             "техническая остановка с передачей задачи координатору".into(),
         ],
     };
+    if let Some(details) = details {
+        let history =
+            loop_guard::history(db, task, &loop_key("stall_question", node, class), false)?;
+        let items: Vec<_> = details["undelivered"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|row| row["id"].as_str())
+            .collect();
+        return Ok(automatic::delivery::stage_tx(
+            db,
+            task,
+            &history,
+            json!({"reason":class,"items":items,"tried":tried,
+                "blocked":stall_words(class, ru),"details":details}),
+        )? == TaskState::WaitingUser);
+    }
     let paused = crate::lifecycle::runtime_pause::pause_tx(
         db,
         task,

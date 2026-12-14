@@ -47,6 +47,10 @@ export global Theme {
     out property <color> diff-add-surface: dark ? #4ade8017 : #15803d14;
     out property <color> diff-delete-surface: dark ? #ef44441a : #b91c1c12;
     out property <color> scroll-thumb: dark ? #ffffff21 : #00000029;
+    // `scrollbar-width: thin` (the conversation's `.timeline`): the engine's own thin bar,
+    // its painted track and its mid-grey thumb and step arrows, as the webview draws them.
+    out property <color> thin-scroll-track: dark ? #2c2c2c : #fcfcfc;
+    out property <color> thin-scroll-thumb: dark ? #9f9f9f : #8b8b8b;
     out property <color> scrim: dark ? #0000008c : #14141866;
     out property <color> syntax-keyword: dark ? #c3aeea : #7347af;
     out property <color> syntax-string: dark ? #8fd1a0 : #24733d;
@@ -113,6 +117,10 @@ export global Metrics {
     out property <length> card-bar-end-padding: 5px;
     out property <length> scroll-track: 11px;
     out property <length> narrow-scroll-track: 8px;
+    // The thin bar: 10 px wide, a 6 px thumb 2 px in, a 10 px step arrow at each end.
+    out property <length> thin-scroll-track: 10px;
+    out property <length> thin-scroll-arrow: 10px;
+    out property <length> thin-scroll-thumb-min: 14px;
     out property <length> phone-scroll-track: 0px;
     out property <length> scroll-thumb-radius: 8px;
     out property <length> scroll-thumb-inset: 3px;
@@ -135,8 +143,9 @@ export global Metrics {
     out property <length> tab-new-gap: 2px;
     out property <length> settings-top-padding: 16px;
     out property <length> settings-inline-padding: 24px;
-    out property <length> settings-form-width: 860px;
-    out property <length> settings-wide-width: 1120px;
+    // forms.css `.set-in, .set-in.wide { max-width: 920px }`: one settings column.
+    out property <length> settings-form-width: 920px;
+    out property <length> settings-wide-width: 920px;
     out property <length> settings-bottom-padding: 28px;
     out property <length> settings-row-height: 48px;
     out property <length> settings-row-block-padding: 7px;
@@ -246,8 +255,10 @@ export global Typography {
         return text-scale <= 1 ? base : round(base * text-scale / 1px) * 1px;
     }
     out property <string> ui-family: "Inter";
-    out property <string> prose-family: "Charter";
-    out property <string> prose-fallback-family: "Noto Serif";
+    // The webview sets all text, authored prose included, in Inter (mockup-styles.css
+    // `--font`); Charter and Noto Serif stay bundled for documents that name them.
+    out property <string> prose-family: "Inter";
+    out property <string> prose-fallback-family: "Noto Sans";
     out property <string> ui-fallback-family: "Noto Sans";
     out property <string> mono-family: "JetBrains Mono";
     out property <length> small-size: 11px * text-scale;

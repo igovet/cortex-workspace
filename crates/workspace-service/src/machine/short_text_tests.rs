@@ -764,35 +764,58 @@ struct HeldPeer {
     dispatches: Arc<std::sync::atomic::AtomicUsize>,
 }
 
-fn held() -> &'static StdMutex<Vec<(PathBuf, HeldPeer)>> {
-    static HELD: std::sync::OnceLock<StdMutex<Vec<(PathBuf, HeldPeer)>>> =
-        std::sync::OnceLock::new();
-    HELD.get_or_init(Default::default)
+#[derive(Clone)]
+pub(super) struct TitleFixture {
+    pub choose: Arc<dyn Fn() -> TitleAttempt + Send + Sync>,
+    pub wait: Arc<dyn Fn(Duration) + Send + Sync>,
 }
-/// The route a title job of `root` takes when a test holds that project's model.
-pub(super) fn held_route(root: &Path) -> Option<std::result::Result<Chosen, &'static str>> {
-    let peer = held()
-        .lock()
-        .unwrap()
-        .iter()
-        .find(|(r, _)| r == root)
-        .map(|(_, peer)| peer.clone())?;
-    Some(Ok(Chosen {
-        route: route(),
-        run: Box::new(move |_, budget| {
-            use std::sync::atomic::Ordering::SeqCst;
 
-            peer.dispatches.fetch_add(1, SeqCst);
-            let until = Instant::now() + budget;
-            while !peer.release.load(SeqCst) {
-                if Instant::now() >= until {
-                    return Err("timeout");
+fn fixtures() -> &'static StdMutex<BTreeMap<PathBuf, TitleFixture>> {
+    static FIXTURES: OnceLock<StdMutex<BTreeMap<PathBuf, TitleFixture>>> = OnceLock::new();
+    FIXTURES.get_or_init(Default::default)
+}
+
+pub(super) fn title_fixture(root: &Path) -> Option<TitleFixture> {
+    fixtures().lock().unwrap().get(root).cloned()
+}
+
+struct FixtureGuard(PathBuf);
+impl FixtureGuard {
+    fn install(root: &Path, fixture: TitleFixture) -> Self {
+        assert!(fixtures()
+            .lock()
+            .unwrap()
+            .insert(root.into(), fixture)
+            .is_none());
+        Self(root.into())
+    }
+}
+impl Drop for FixtureGuard {
+    fn drop(&mut self) {
+        fixtures().lock().unwrap().remove(&self.0);
+    }
+}
+
+fn held_attempt(peer: HeldPeer) -> TitleAttempt {
+    (
+        Ok(Chosen {
+            route: route(),
+            run: Box::new(move |_, budget| {
+                use std::sync::atomic::Ordering::SeqCst;
+
+                peer.dispatches.fetch_add(1, SeqCst);
+                let until = Instant::now() + budget;
+                while !peer.release.load(SeqCst) {
+                    if Instant::now() >= until {
+                        return Err("timeout");
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
                 }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            Err("timeout")
+                Err("timeout")
+            }),
         }),
-    }))
+        None,
+    )
 }
 
 /// A title job whose model never answers holds nothing the saved task, the board, its facts or the next save need: each
@@ -822,7 +845,14 @@ async fn a_title_job_without_an_answer_delays_no_read_and_no_save() {
         event_capacity: 128,
     };
     let peer = HeldPeer::default();
-    held().lock().unwrap().push((root.clone(), peer.clone()));
+    let fake = peer.clone();
+    let _fixture = FixtureGuard::install(
+        &root,
+        TitleFixture {
+            choose: Arc::new(move || held_attempt(fake.clone())),
+            wait: Arc::new(|_| panic!("an uncertain prompt must not be retried")),
+        },
+    );
     let service =
         crate::Service::bind_native(config, Arc::new(crate::native_runtime::UnqualifiedRoutes))
             .await
@@ -981,8 +1011,728 @@ async fn a_title_job_without_an_answer_delays_no_read_and_no_save() {
     );
     assert_eq!(product["result"]["tasks"][&task]["titleState"], "failed");
     assert_eq!(peer.dispatches.load(SeqCst), 1);
-    held().lock().unwrap().retain(|(r, _)| r != &root);
     service.stop().await.unwrap();
+}
+
+#[derive(Clone, Copy, Debug)]
+enum TitleScenario {
+    RecoverMemory,
+    RecoverSlot,
+    Memory,
+    BusyCombined,
+    Exhausted,
+    Renamed,
+    Purged,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum TitlePause {
+    Admission,
+    Backoff(Duration),
+}
+
+fn wait_for_title_socket_release(slot: &std::os::unix::net::SocketAddr) {
+    use std::os::unix::net::UnixDatagram;
+
+    // A parallel fork/exec may still hold a copied descriptor after close.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match UnixDatagram::unbound().unwrap().connect_addr(slot) {
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => break,
+            Err(error) => panic!("checking admission socket release failed: {error}"),
+            Ok(()) => {
+                assert!(Instant::now() < deadline, "admission socket not released");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+}
+
+fn recover_title_admission(
+    namespace: &str,
+    busy: bool,
+    observe_pending: impl FnOnce(),
+) -> std::result::Result<(), &'static str> {
+    use crate::native_resources::short_text_admission_fixture;
+    use std::{
+        cell::Cell,
+        future::Future,
+        os::{
+            linux::net::SocketAddrExt,
+            unix::net::{SocketAddr, UnixDatagram},
+        },
+        task::{Context, Waker},
+    };
+    use tokio::time::Instant;
+
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .unwrap()
+        .block_on(async {
+            let slot = SocketAddr::from_abstract_name(format!("{namespace}.engine.0")).unwrap();
+            let held = busy.then(|| UnixDatagram::bind_addr(&slot).unwrap());
+            let ample = 16 * 1024 * 1024;
+            let available = Cell::new(if busy { ample } else { 64 * 1024 });
+            let sampled = Cell::new(false);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut admission = Box::pin(short_text_admission_fixture(
+                namespace,
+                || {
+                    sampled.set(true);
+                    available.get()
+                },
+                deadline,
+            ));
+            assert!(admission
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending());
+            assert_eq!(sampled.get(), !busy);
+            // Keep the first admission future and its clock parked while the
+            // service is polled on the outer runtime.
+            observe_pending();
+            drop(held);
+            wait_for_title_socket_release(&slot);
+            available.set(ample);
+            let permit = admission.await?;
+            assert!(Instant::now() < deadline);
+            drop(permit);
+            Ok(())
+        })
+}
+
+struct TitleScratch(PathBuf);
+impl Drop for TitleScratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+async fn title_retry_scenario(scenario: TitleScenario) {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    let scratch = TitleScratch(temp(&format!("retry-{scenario:?}")));
+    let base = &scratch.0;
+    let root = base.join("project");
+    std::fs::create_dir(&root).unwrap();
+    if matches!(scenario, TitleScenario::Purged) {
+        sh(&root, &["init", "-q", "-b", "main"]);
+        sh(&root, &["commit", "-q", "--allow-empty", "-m", "Fixture"]);
+    }
+    let state = base.join("state");
+    let config = crate::Config {
+        runtime_dir: base.join("run"),
+        state_dir: state.clone(),
+        allowed_root: base.clone(),
+        launch: crate::LaunchSpec::bare(),
+        request_timeout: Duration::from_secs(5),
+        shutdown_timeout: Duration::from_millis(150),
+        event_capacity: 128,
+    };
+    let (pause_tx, mut pause_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+    let resume_rx = Arc::new(StdMutex::new(resume_rx));
+    let admission_pause = pause_tx.clone();
+    let admission_resume = resume_rx.clone();
+    let recovers = matches!(
+        scenario,
+        TitleScenario::RecoverMemory | TitleScenario::RecoverSlot
+    );
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted_attempts = attempts.clone();
+    let counted_calls = calls.clone();
+    let namespace = format!("title-retry-{}", new_id());
+    let combined_key = format!("classification-{namespace}");
+    let key = combined_key.clone();
+    let is_combined = matches!(scenario, TitleScenario::BusyCombined);
+    let _fixture = FixtureGuard::install(
+        &root,
+        TitleFixture {
+            choose: Arc::new(move || {
+                let attempt = counted_attempts.fetch_add(1, SeqCst);
+                let calls = counted_calls.clone();
+                let namespace = namespace.clone();
+                let admission_pause = admission_pause.clone();
+                let admission_resume = admission_resume.clone();
+                let chosen = Chosen {
+                    route: route(),
+                    run: Box::new(move |prompt, _| {
+                        if recovers {
+                            recover_title_admission(
+                                &namespace,
+                                matches!(scenario, TitleScenario::RecoverSlot),
+                                || {
+                                    admission_pause.send(TitlePause::Admission).unwrap();
+                                    admission_resume
+                                        .lock()
+                                        .unwrap()
+                                        .recv_timeout(Duration::from_secs(10))
+                                        .unwrap();
+                                },
+                            )?;
+                        }
+                        if matches!(
+                            scenario,
+                            TitleScenario::Memory | TitleScenario::BusyCombined
+                        ) {
+                            use crate::native_resources::short_text_admission_fixture;
+                            use tokio::time::Instant;
+                            tokio::runtime::Builder::new_current_thread()
+                                .enable_time()
+                                .start_paused(true)
+                                .build()
+                                .unwrap()
+                                .block_on(async {
+                                    let healthy = || 16 * 1024 * 1024;
+                                    let pressure = !is_combined && attempt == 0;
+                                    // Observe the pressure sample before the first resample can
+                                    // contend with a concurrent test process's fork/exec.
+                                    let deadline = Instant::now()
+                                        + if pressure {
+                                            Duration::from_millis(10)
+                                        } else {
+                                            Duration::from_secs(2)
+                                        };
+                                    let occupied = if is_combined && attempt == 0 {
+                                        Some(
+                                            short_text_admission_fixture(
+                                                &namespace, healthy, deadline,
+                                            )
+                                            .await
+                                            .unwrap(),
+                                        )
+                                    } else {
+                                        None
+                                    };
+                                    let result = short_text_admission_fixture(
+                                        &namespace,
+                                        || if pressure { 64 * 1024 } else { healthy() },
+                                        deadline,
+                                    )
+                                    .await;
+                                    drop(occupied);
+                                    result.map(drop)
+                                })?;
+                        }
+                        calls.fetch_add(1, SeqCst);
+                        assert_eq!(prompt.contains("trace.log"), is_combined);
+                        match scenario {
+                            TitleScenario::Memory if attempt == 1 => Err("no_answer"),
+                            TitleScenario::BusyCombined if attempt == 1 => {
+                                Ok("Not a classification".into())
+                            }
+                            TitleScenario::Exhausted if attempt < 3 => Err("no_answer"),
+                            TitleScenario::Renamed | TitleScenario::Purged if attempt == 0 => {
+                                Err("no_answer")
+                            }
+                            TitleScenario::BusyCombined => Ok(CLASSIFIED_TITLE.into()),
+                            _ => Ok("Retry failed uploads".into()),
+                        }
+                    }),
+                };
+                (Ok(chosen), is_combined.then(|| combined(&key)))
+            }),
+            wait: Arc::new(move |delay| {
+                pause_tx.send(TitlePause::Backoff(delay)).unwrap();
+                resume_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(10))
+                    .unwrap();
+            }),
+        },
+    );
+    let service =
+        crate::Service::bind_native(config, Arc::new(crate::native_runtime::UnqualifiedRoutes))
+            .await
+            .unwrap();
+    let id = service.register(&root, "Title retries").await.unwrap()["projectId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    service.activate(&id).await.unwrap();
+    let create = |request: &str| {
+        json!({"protocol":{"major":1,"minor":8},
+        "projectId":id,"actorId":"owner","requestId":request,"operation":"tasks.create",
+        "target":id,"expectedVersion":"0","ownerEpoch":null,
+        "payload":{"description":"Uploads fail. Retry them.","checkout":{"kind":"main"}}})
+    };
+    let receipt = service.workspace(create("title-retry")).await.unwrap();
+    let task = receipt["target"].as_str().unwrap();
+    let machine = |op: &str, params: Value| {
+        let call = serde_json::from_value(json!({"op":op,"projectId":id,"params":params})).unwrap();
+        service.machine(call)
+    };
+    let title = json!({"action":"generate_title","taskId":task});
+    let start = machine("product.task", title.clone()).await.unwrap();
+    let job = &start["result"]["jobId"];
+    assert!(job.is_string(), "{start}");
+    let mut poll = json!({"action":"short_text_poll","taskId":task,"jobId":job});
+    let assert_pending = |poll: Value| async {
+        assert_eq!(
+            machine("product.task", poll).await.unwrap()["result"],
+            json!({"state":"running"})
+        );
+        for op in ["product.read", "product.board"] {
+            let reply = machine(op, Value::Null).await.unwrap();
+            let record = &reply["result"]["tasks"][task];
+            assert_eq!(record["title"], "Uploads fail", "{reply}");
+            assert_eq!(record["titleState"], "pending");
+        }
+    };
+    if recovers {
+        let seen = tokio::time::timeout(Duration::from_secs(10), pause_rx.recv())
+            .await
+            .unwrap();
+        assert_eq!(seen, Some(TitlePause::Admission));
+        assert_pending(poll.clone()).await;
+        assert_eq!(attempts.load(SeqCst), 1);
+        assert_eq!(calls.load(SeqCst), 0);
+        resume_tx.send(()).unwrap();
+    }
+    let delays = if recovers {
+        &TITLE_BACKOFF[..0]
+    } else if matches!(scenario, TitleScenario::Renamed | TitleScenario::Purged) {
+        &TITLE_BACKOFF[..1]
+    } else {
+        &TITLE_BACKOFF[..]
+    };
+    for (index, &delay) in delays.iter().enumerate() {
+        let seen = tokio::time::timeout(Duration::from_secs(10), pause_rx.recv())
+            .await
+            .unwrap();
+        assert_eq!(seen, Some(TitlePause::Backoff(delay)));
+        assert_eq!(attempts.load(SeqCst), index + 1);
+        assert_eq!(machine("product.task", title.clone()).await.unwrap(), start);
+        assert_pending(poll.clone()).await;
+        if index == 0 {
+            match scenario {
+                TitleScenario::Memory | TitleScenario::BusyCombined => {
+                    assert_eq!(calls.load(SeqCst), 0);
+                    let reason = if is_combined {
+                        "engine_start_busy"
+                    } else {
+                        "waiting_for_memory"
+                    };
+                    let log = log_text(&state);
+                    assert!(log.contains(&format!("\"outcome\":\"{reason}\"")), "{log}");
+                }
+                TitleScenario::Renamed => {
+                    let result = machine(
+                        "product.task",
+                        json!({
+                            "action":"rename", "taskId":task,"title":"Owner title"
+                        }),
+                    )
+                    .await
+                    .unwrap();
+                    assert_eq!(result["ok"], true, "{result}");
+                }
+                TitleScenario::Purged => {
+                    for action in ["archive", "confirm_discard", "purge"] {
+                        let result = machine(
+                            "product.task",
+                            json!({
+                                "action":action,"taskId":task,"confirmed":true
+                            }),
+                        )
+                        .await
+                        .unwrap();
+                        assert_eq!(result["ok"], true, "{result}");
+                    }
+                }
+                TitleScenario::Exhausted => {}
+                TitleScenario::RecoverMemory | TitleScenario::RecoverSlot => unreachable!(),
+            }
+        }
+        resume_tx.send(()).unwrap();
+    }
+    let finished = |poll: Value| async {
+        let poll = poll;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let reply = machine("product.task", poll.clone()).await.unwrap();
+                assert_eq!(reply["ok"], true, "{reply}");
+                if reply["result"]["state"] == "done" {
+                    break reply["result"].clone();
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap()
+    };
+    let done = finished(poll.clone()).await;
+    let read = machine("product.read", Value::Null).await.unwrap();
+    let record = &read["result"]["tasks"][task];
+    match scenario {
+        TitleScenario::RecoverMemory | TitleScenario::RecoverSlot => {
+            assert_eq!(done["source"], "model");
+            assert_eq!(done["saved"], true);
+            assert_eq!(record["titleState"], "generated");
+            assert_eq!(record["title"], "Retry failed uploads");
+            assert_eq!(attempts.load(SeqCst), 1);
+            assert_eq!(calls.load(SeqCst), 1);
+            assert!(pause_rx.try_recv().is_err(), "unexpected title backoff");
+        }
+        TitleScenario::Memory | TitleScenario::BusyCombined => {
+            assert_eq!(done["source"], "model");
+            assert_eq!(done["saved"], true);
+            assert_eq!(record["titleState"], "generated");
+            assert_eq!(
+                record["title"],
+                if is_combined {
+                    "Fix flaky upload retries"
+                } else {
+                    "Retry failed uploads"
+                }
+            );
+            assert_eq!(attempts.load(SeqCst), 3);
+            assert_eq!(calls.load(SeqCst), 2);
+            if is_combined {
+                assert_eq!(
+                    crate::native_routes::classify::get(&combined_key)
+                        .unwrap()
+                        .intent,
+                    "debugging"
+                );
+            }
+        }
+        TitleScenario::Exhausted => {
+            assert_eq!(done["source"], "fallback");
+            assert_eq!(done["reason"], "no_answer");
+            assert_eq!(record["title"], "Uploads fail");
+            assert_eq!(record["titleState"], "failed");
+            assert_eq!(attempts.load(SeqCst), 3);
+            assert_eq!(calls.load(SeqCst), 3);
+            // Lose the volatile receipt, as on restart; replaying the initial RPC
+            // still points at the completed job rather than dispatching a prompt.
+            jobs().remove(job.as_str().unwrap());
+            assert_eq!(machine("product.task", title.clone()).await.unwrap(), start);
+            assert_eq!(finished(poll.clone()).await["source"], "fallback");
+            let mut retry = title.clone();
+            retry["retryOf"] = job.clone();
+            let restarted = machine("product.task", retry.clone()).await.unwrap();
+            assert_ne!(restarted["result"]["jobId"], *job);
+            poll["jobId"] = restarted["result"]["jobId"].clone();
+            assert_eq!(finished(poll.clone()).await["source"], "model");
+            assert_eq!(machine("product.task", retry).await.unwrap(), restarted);
+            assert_eq!(attempts.load(SeqCst), 4);
+        }
+        TitleScenario::Renamed => {
+            assert_eq!(done["saved"], false);
+            assert_eq!(record["titleState"], "user");
+            assert_eq!(record["title"], "Owner title");
+            assert_eq!(attempts.load(SeqCst), 1);
+        }
+        TitleScenario::Purged => {
+            assert_eq!(done["saved"], false);
+            assert!(record["purged"] == true || record.is_null(), "{record}");
+            assert_eq!(attempts.load(SeqCst), 1);
+        }
+    }
+    // A pre-dispatch claim is on disk before the engine runs. A new process
+    // cannot tell which side of dispatch a lost job reached and must not replay it.
+    if matches!(scenario, TitleScenario::Exhausted) {
+        let orphan = service.workspace(create("interrupted")).await.unwrap();
+        let other = orphan["target"].as_str().unwrap();
+        let lost = new_id();
+        assert!(claim_title(&state, &id, other, &lost, None, "Uploads fail", || false).unwrap());
+        let reply = machine(
+            "product.task",
+            json!({"action":"generate_title","taskId":other}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply["result"]["jobId"], lost);
+        let poll = machine(
+            "product.task",
+            json!({"action":"short_text_poll","taskId":other,"jobId":lost}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(poll["code"], "unknown_job");
+        assert_eq!(attempts.load(SeqCst), 4);
+    }
+    service.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn task_title_recovers_from_memory_pressure_without_retry() {
+    title_retry_scenario(TitleScenario::RecoverMemory).await;
+}
+
+#[tokio::test]
+async fn task_title_recovers_from_occupied_startup_slot_without_retry() {
+    title_retry_scenario(TitleScenario::RecoverSlot).await;
+}
+
+#[tokio::test]
+async fn three_task_titles_stay_pending_under_memory_pressure_and_finish_on_the_first_attempt() {
+    use crate::{
+        native_resources::short_text_admission_fixture,
+        short_text_engine::{with_text_capacity, MAX_TEXT_RUNS},
+    };
+    use std::{
+        cell::Cell,
+        future::Future,
+        os::{linux::net::SocketAddrExt, unix::net::SocketAddr},
+        sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+        task::{Context, Poll, Waker},
+    };
+    use tokio::sync::Semaphore;
+
+    const CASES: [(&str, &str); 3] = [
+        ("Images", "Retry image uploads"),
+        ("Videos", "Retry video uploads"),
+        ("Archives", "Retry archive uploads"),
+    ];
+    let scratch = TitleScratch(temp("title-capacity"));
+    let base = &scratch.0;
+    let root = base.join("project");
+    std::fs::create_dir(&root).unwrap();
+    let state = base.join("state");
+    let config = crate::Config {
+        runtime_dir: base.join("run"),
+        state_dir: state.clone(),
+        allowed_root: base.clone(),
+        launch: crate::LaunchSpec::bare(),
+        request_timeout: Duration::from_secs(5),
+        shutdown_timeout: Duration::from_millis(150),
+        event_capacity: 128,
+    };
+    let namespace = format!("title-capacity-{}", new_id());
+    let capacity = Arc::new(Semaphore::new(MAX_TEXT_RUNS));
+    let healthy = Arc::new(AtomicBool::new(false));
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let dispatches = Arc::new(CASES.map(|_| AtomicUsize::new(0)));
+    let (observed, mut observations) = tokio::sync::mpsc::unbounded_channel();
+    let _fixture = FixtureGuard::install(
+        &root,
+        TitleFixture {
+            choose: Arc::new({
+                let (namespace, capacity, healthy, attempts, dispatches) = (
+                    namespace.clone(),
+                    capacity.clone(),
+                    healthy.clone(),
+                    attempts.clone(),
+                    dispatches.clone(),
+                );
+                move || {
+                    attempts.fetch_add(1, SeqCst);
+                    let (namespace, capacity, healthy, dispatches, observed) = (
+                        namespace.clone(),
+                        capacity.clone(),
+                        healthy.clone(),
+                        dispatches.clone(),
+                        observed.clone(),
+                    );
+                    let chosen = Chosen {
+                        route: route(),
+                        run: Box::new(move |prompt, _| {
+                            let index = CASES
+                                .iter()
+                                .position(|(tag, _)| prompt.contains(tag))
+                                .unwrap();
+                            tokio::runtime::Builder::new_current_thread()
+                                .enable_time()
+                                .start_paused(true)
+                                .build()
+                                .unwrap()
+                                .block_on(async {
+                                    let sampled = Cell::new(false);
+                                    let mut run =
+                                        Box::pin(with_text_capacity(&capacity, async |deadline| {
+                                            let startup = short_text_admission_fixture(
+                                                &namespace,
+                                                || {
+                                                    sampled.set(true);
+                                                    if healthy.load(SeqCst) {
+                                                        16 * 1024 * 1024
+                                                    } else {
+                                                        64 * 1024
+                                                    }
+                                                },
+                                                deadline,
+                                            )
+                                            .await?;
+                                            assert!(tokio::time::Instant::now() < deadline);
+                                            dispatches[index].fetch_add(1, SeqCst);
+                                            drop(startup);
+                                            Ok(CASES[index].1.into())
+                                        }));
+                                    let first_poll =
+                                        run.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+                                    let (resume, ready) = std::sync::mpsc::channel();
+                                    observed
+                                        .send((
+                                            index,
+                                            sampled.get(),
+                                            first_poll.is_pending(),
+                                            resume,
+                                        ))
+                                        .unwrap();
+                                    match first_poll {
+                                        Poll::Ready(result) => result,
+                                        Poll::Pending => {
+                                            // Freeze this attempt's clock until the service
+                                            // has observed all three jobs pending.
+                                            ready.recv_timeout(Duration::from_secs(10)).unwrap();
+                                            run.await
+                                        }
+                                    }
+                                })
+                        }),
+                    };
+                    (Ok(chosen), None)
+                }
+            }),
+            wait: Arc::new(|_| panic!("unexpected capacity backoff")),
+        },
+    );
+    let service =
+        crate::Service::bind_native(config, Arc::new(crate::native_runtime::UnqualifiedRoutes))
+            .await
+            .unwrap();
+    let project = service.register(&root, "Title capacity").await.unwrap()["projectId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    service.activate(&project).await.unwrap();
+    let machine = |op: &str, params: Value| {
+        let call =
+            serde_json::from_value(json!({"op":op,"projectId":project,"params":params})).unwrap();
+        service.machine(call)
+    };
+
+    let mut pending = Vec::new();
+    for (index, (tag, _)) in CASES.iter().enumerate() {
+        let receipt = service
+            .workspace(json!({"protocol":{"major":1,"minor":8},
+            "projectId":project,"actorId":"owner","requestId":format!("title-capacity-{index}"),
+            "operation":"tasks.create","target":project,"expectedVersion":"0","ownerEpoch":null,
+            "payload":{"description":format!("{tag} uploads fail. Retry them."),
+                "checkout":{"kind":"main"}}}))
+            .await
+            .unwrap();
+        let task = receipt["target"].as_str().unwrap().to_owned();
+        let start = machine(
+            "product.task",
+            json!({"action":"generate_title","taskId":task}),
+        )
+        .await
+        .unwrap();
+        let job = start["result"]["jobId"].as_str().unwrap().to_owned();
+        let (seen, sampled, waiting, resume) =
+            tokio::time::timeout(Duration::from_secs(5), observations.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(seen, index);
+        assert!(waiting, "job {index} refused instead of waiting");
+        assert_eq!(
+            sampled,
+            index == 0,
+            "the first job holds the host admission turn"
+        );
+        assert_eq!(capacity.available_permits(), 1_usize.saturating_sub(index));
+        pending.push((task, job, resume));
+    }
+
+    assert_eq!(attempts.load(SeqCst), 3);
+    assert!(dispatches.iter().all(|count| count.load(SeqCst) == 0));
+    for (task, job, _) in &pending {
+        let reply = machine(
+            "product.task",
+            json!({"action":"short_text_poll","taskId":task,"jobId":job}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply["result"], json!({"state":"running"}));
+    }
+    for op in ["product.read", "product.board"] {
+        let read = machine(op, Value::Null).await.unwrap();
+        for ((task, job, _), (tag, _)) in pending.iter().zip(CASES) {
+            let row = &read["result"]["tasks"][task];
+            assert_eq!(row["title"], format!("{tag} uploads fail"));
+            assert_eq!(row["titleState"], "pending");
+            assert_eq!(row["titleJobId"], *job);
+        }
+    }
+    assert!(!log_text(&state).contains("short_text_fallback"));
+
+    healthy.store(true, SeqCst);
+    for (task, job, resume) in &pending {
+        resume.send(()).unwrap();
+        let done = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let reply = machine(
+                    "product.task",
+                    json!({"action":"short_text_poll","taskId":task,"jobId":job}),
+                )
+                .await
+                .unwrap();
+                assert_eq!(reply["ok"], true, "{reply}");
+                if reply["result"]["state"] == "done" {
+                    break reply["result"].clone();
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(done["source"], "model");
+        assert_eq!(done["saved"], true);
+        assert!(done["reason"].is_null());
+        for name in ["engine.0", "engine.turn"] {
+            wait_for_title_socket_release(
+                &SocketAddr::from_abstract_name(format!("{namespace}.{name}")).unwrap(),
+            );
+        }
+    }
+
+    for op in ["product.read", "product.board"] {
+        let read = machine(op, Value::Null).await.unwrap();
+        for ((task, job, _), (_, title)) in pending.iter().zip(CASES) {
+            let row = &read["result"]["tasks"][task];
+            assert_eq!(row["title"], title);
+            assert_eq!(row["titleState"], "generated");
+            assert_eq!(row["titleJobId"], *job);
+        }
+    }
+    assert_eq!(attempts.load(SeqCst), 3);
+    assert!(dispatches.iter().all(|count| count.load(SeqCst) == 1));
+    assert_eq!(capacity.available_permits(), 2);
+    let log = log_text(&state);
+    assert!(
+        !log.contains("short_text_fallback") && !log.contains("short_text_retry"),
+        "{log}"
+    );
+    service.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn memory_exhaustion_and_no_answer_retry_through_task_title_readback() {
+    title_retry_scenario(TitleScenario::Memory).await;
+}
+
+#[tokio::test]
+async fn busy_slot_and_unusable_combined_answer_retry_through_task_title_readback() {
+    title_retry_scenario(TitleScenario::BusyCombined).await;
+}
+
+#[tokio::test]
+async fn task_title_exhaustion_is_terminal_and_duplicate_calls_do_not_replay() {
+    title_retry_scenario(TitleScenario::Exhausted).await;
+}
+
+#[tokio::test]
+async fn task_title_retries_stop_after_an_owner_rename_or_purge() {
+    title_retry_scenario(TitleScenario::Renamed).await;
+    title_retry_scenario(TitleScenario::Purged).await;
 }
 
 fn sprint_state(name: &str, sprints: Value) -> (PathBuf, PathBuf) {
@@ -1229,10 +1979,15 @@ fn one_call_writes_the_title_and_caches_the_classification_for_start() {
         "project",
         "task_c",
         "uploads fail",
-        Ok(c),
+        {
+            let mut chosen = Some(c);
+            let key = &key;
+            move || (Ok(chosen.take().unwrap()), Some(combined(key)))
+        },
         || false,
         Duration::from_secs(10),
-        Some(combined(&key)),
+        &[],
+        |_| unreachable!(),
     );
     assert_eq!(reply["source"], "model");
     assert_eq!(reply["saved"], true);
@@ -1268,10 +2023,15 @@ fn a_combined_answer_without_a_valid_classification_is_a_failed_title_and_caches
         "project",
         "task_d",
         "uploads fail again. Please look.",
-        Ok(c),
+        {
+            let mut chosen = Some(c);
+            let key = &key;
+            move || (Ok(chosen.take().unwrap()), Some(combined(key)))
+        },
         || false,
         Duration::from_secs(10),
-        Some(combined(&key)),
+        &[],
+        |_| unreachable!(),
     );
     assert_eq!(reply["source"], "fallback");
     assert_eq!(reply["reason"], "unusable_answer");

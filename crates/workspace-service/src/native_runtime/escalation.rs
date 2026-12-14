@@ -197,8 +197,10 @@ impl Runtime {
         // provisional route loses its authority; a running route is left as it is.
         let runs = request::resolution_runs(&pin["resolution"])
             && pin["route_id"].is_string()
-            && profile_scope::scoped(&state.profile, || self.routes.pinned_route(&self.host.root, &pin, None))
-                .is_ok();
+            && profile_scope::scoped(&state.profile, || {
+                self.routes.pinned_route(&self.host.root, &pin, None)
+            })
+            .is_ok();
         if !runs {
             if !reselect {
                 self.commit_held_pin(task, pin, state.settings_id, &marks)
@@ -282,7 +284,9 @@ impl Runtime {
             .await?;
         ask["target_tier"] = pending["target_tier"].clone();
         ask["evidence"] = json!(pending["evidence"].as_array().map_or(0, Vec::len));
-        let decided = match profile_scope::scoped(&state.profile, || self.routes.coordinator_escalation(&self.host.root, &ask)) {
+        let decided = match profile_scope::scoped(&state.profile, || {
+            self.routes.coordinator_escalation(&self.host.root, &ask)
+        }) {
             Ok(d) if d["accepted"] == true => d,
             other => {
                 let code = match &other {
@@ -297,8 +301,11 @@ impl Runtime {
                     .await;
             }
         };
-        if profile_scope::scoped(&state.profile, || self.routes.pinned_route(&self.host.root, &decided["pin"], None))
-            .is_err()
+        if profile_scope::scoped(&state.profile, || {
+            self.routes
+                .pinned_route(&self.host.root, &decided["pin"], None)
+        })
+        .is_err()
         {
             return self
                 .refuse_then_availability(task, "route_unavailable", detail, state, Some(&marks))
@@ -368,7 +375,9 @@ impl Runtime {
         if trigger == "contradictory_results" {
             detail["contradiction"] = json!(state.contradiction);
         }
-        let decision = profile_scope::scoped(&state.profile, || self.routes.coordinator_escalation(&self.host.root, &ask));
+        let decision = profile_scope::scoped(&state.profile, || {
+            self.routes.coordinator_escalation(&self.host.root, &ask)
+        });
         let decided = match decision {
             Ok(d) if d["accepted"] == true => d,
             other => {
@@ -384,8 +393,11 @@ impl Runtime {
                 return Ok(None);
             }
         };
-        if profile_scope::scoped(&state.profile, || self.routes.pinned_route(&self.host.root, &decided["pin"], None))
-            .is_err()
+        if profile_scope::scoped(&state.profile, || {
+            self.routes
+                .pinned_route(&self.host.root, &decided["pin"], None)
+        })
+        .is_err()
         {
             self.refuse_route(
                 task,
@@ -425,7 +437,9 @@ impl Runtime {
         let Asked { ask, marks } = self
             .ask_for(state, "availability", "runtime", json!("availability"))
             .await?;
-        let Ok(decided) = profile_scope::scoped(&state.profile, || self.routes.coordinator_escalation(&self.host.root, &ask)) else {
+        let Ok(decided) = profile_scope::scoped(&state.profile, || {
+            self.routes.coordinator_escalation(&self.host.root, &ask)
+        }) else {
             return Ok(None);
         };
         if decided["accepted"] != true {
@@ -445,8 +459,11 @@ impl Runtime {
             }
             return Ok(None);
         }
-        if profile_scope::scoped(&state.profile, || self.routes.pinned_route(&self.host.root, &decided["pin"], None))
-            .is_err()
+        if profile_scope::scoped(&state.profile, || {
+            self.routes
+                .pinned_route(&self.host.root, &decided["pin"], None)
+        })
+        .is_err()
         {
             return Ok(None);
         }
@@ -665,11 +682,12 @@ impl Runtime {
         };
         if let Some(running) = &running {
             let (holds, _) = self.read_holds().await?;
-            let blocked = self
-                .routes
-                .automatic_coordinator_health_held(&self.host.root, running, &holds)
-                .err()
-                .is_some_and(|e| cortex_core::lifecycle::automatic::route_blocked(e.code()));
+            let blocked = profile_scope::scoped(&state.profile, || {
+                self.routes
+                    .automatic_coordinator_health_held(&self.host.root, running, &holds)
+            })
+            .err()
+            .is_some_and(|e| cortex_core::lifecycle::automatic::route_blocked(e.code()));
             if !blocked {
                 return Ok(None);
             }
@@ -708,7 +726,9 @@ impl Runtime {
         }) else {
             return Ok((Step::Stopped, None));
         };
-        let Ok(route) = profile_scope::scoped(&state.profile, || self.routes.pinned_route(&self.host.root, &pin, None)) else {
+        let Ok(route) = profile_scope::scoped(&state.profile, || {
+            self.routes.pinned_route(&self.host.root, &pin, None)
+        }) else {
             return Ok((Step::Stopped, None));
         };
         let selection = &pin["resolution"]["selection"];
@@ -753,7 +773,9 @@ impl Runtime {
         ) {
             holds.push(hold);
         }
-        let decided = match profile_scope::scoped(&state.profile, || self.routes.coordinator_escalation(&self.host.root, &ask)) {
+        let decided = match profile_scope::scoped(&state.profile, || {
+            self.routes.coordinator_escalation(&self.host.root, &ask)
+        }) {
             Ok(decided) if decided["accepted"] == true => decided,
             Ok(decided) => {
                 // The gap is recorded; it does not restart the trigger counters.
@@ -775,8 +797,10 @@ impl Runtime {
             }
             Err(_) => return Ok(Step::Stopped),
         };
-        let Ok(route) = profile_scope::scoped(&state.profile, || self.routes.pinned_route(&self.host.root, &decided["pin"], None))
-        else {
+        let Ok(route) = profile_scope::scoped(&state.profile, || {
+            self.routes
+                .pinned_route(&self.host.root, &decided["pin"], None)
+        }) else {
             return Ok(Step::Stopped);
         };
         let record = escalation_record(

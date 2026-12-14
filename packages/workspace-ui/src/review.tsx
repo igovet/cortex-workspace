@@ -22,6 +22,8 @@ const FILE_HEAD_ESTIMATE = 72;
 type TaskRoute = Extract<Route, { name: "task" }>;
 const sourceLabel = (c: Check, none: string) => c.source === "runtime" ? "Recorded by runtime" : c.source === "worker" ? "Reported by worker" : none;
 const OUTCOME_WORD = { passed: "Passed", failed: "Failed", not_run: "Not run", unverified: "Unverified" } as const;
+/** Keep an unverified observation visibly separate from a command that failed. */
+export const checkSection = (outcome: Check["outcome"]) => OUTCOME_WORD[outcome];
 /** The runtime identifies observations that do not block this result. */
 const advisoryCheck = (c: Check) => c.blocking === false;
 const visibleChecks = (checks: Check[], _automaticAccepted: boolean) => checks.filter(c => !advisoryCheck(c));
@@ -56,7 +58,10 @@ export function CheckRows(props: { checks: Check[]; taskId?: string; all?: boole
   const ws = useWs();
   const advisory = () => props.checks.filter(advisoryCheck);
   const manual = () => props.checks.filter(c => !advisoryCheck(c) && c.kind === "manual");
-  const open = () => [...openChecks(props.checks)].sort((a, b) => (a.outcome === "failed" ? 0 : 1) - (b.outcome === "failed" ? 0 : 1));
+  const open = createMemo(() => openChecks(props.checks));
+  const failed = createMemo(() => open().filter(c => c.outcome === "failed"));
+  const notRun = createMemo(() => open().filter(c => c.outcome === "not_run"));
+  const unverified = createMemo(() => open().filter(c => c.outcome === "unverified"));
   const passed = () => props.checks.filter(c => !advisoryCheck(c) && c.kind !== "manual" && c.outcome === "passed" && (props.all || !!c.output));
   // A check has no id: its name, numbered when two share one, names it across reads, so a background read that changes a check
   // updates its row in place and an opened output or detail stays open.
@@ -67,6 +72,13 @@ export function CheckRows(props: { checks: Check[]; taskId?: string; all?: boole
     ? <ReportText text={checkWhy(c)} /> : c.detail || c.technicalReason ? <><ReportText text={c.detail} /><Show when={c.technicalReason}>{c.detail ? " " : ""}{c.kind === "policy" ? "Not run: " : "Could not check: "}<ReportText text={c.technicalReason} /></Show></> : undefined;
   const source = (c: Check) => `${OUTCOME_WORD[c.outcome]}, ${sourceLabel(c, ws.t("unsourcedCheck")).toLowerCase()}`;
   const passedRows = () => <Keyed each={passed()} by={key}>{c => <><Row lead={icon(c())} title={<ReportText text={c().name} />} detail={detail(c())} end={<span>{sourceLabel(c(), ws.t("unsourcedCheck"))}</span>} /><CommandOutput c={c()} /></>}</Keyed>;
+  const openRows = (items: () => Check[], askToFix: boolean) => <Keyed each={items()} by={key}>{c => <>
+    <Row lead={icon(c())} title={<ReportText text={c().name} />} detail={detail(c())} end={<>
+      <Show when={props.taskId}>{id => <RerunCheck taskId={id()} check={c()} readOnly={props.readOnly} />}</Show>
+      <Show when={askToFix && props.onAsk} fallback={<span>{source(c())}</span>}><button class="btn btn-line btn-sm" {...ws.needs("request_changes")} onClick={() => props.onAsk!(c())}>Ask to fix</button></Show>
+    </>} />
+    <CommandOutput c={c()} />
+  </>}</Keyed>;
   return <>
     <Show when={advisory().length > 0}><LazyDetails class="rv-checks rv-advisory" summary={<summary class="rv-adv-h"><SectionHead lead={<I n="chevron-right" s={12} class="faint rv-adv-chev" />} title="Informational evidence" count={advisory().length} /></summary>}>
       <Keyed each={advisory()} by={key}>{c => <Row lead={icon(c())} title={<ReportText text={c().name} />} detail={detail(c()) || "Recorded as informational evidence; it does not block this result."} end={<span>{source(c())}</span>} />}</Keyed>
@@ -74,14 +86,14 @@ export function CheckRows(props: { checks: Check[]; taskId?: string; all?: boole
     <Show when={manual().length > 0}><section class="rv-checks" aria-label="Check manually"><SectionHead title="Check manually" count={manual().length} />
       <Keyed each={manual()} by={key}>{c => <Row lead={<I n="eye" s={14} class="faint" />} title={<ReportText text={c().name} />} detail={<ReportText text={c().detail || "Needs a person’s judgement. Not counted as passed or failed; does not block Accept."} />} />}</Keyed>
     </section></Show>
-    <Show when={open().length > 0}><section class="rv-checks" aria-label="Not passed"><SectionHead title="Not passed" count={open().length} />
-      <Keyed each={open()} by={key}>{c => <>
-        <Row lead={icon(c())} title={<ReportText text={c().name} />} detail={detail(c())} end={<>
-          <Show when={props.taskId}>{id => <RerunCheck taskId={id()} check={c()} readOnly={props.readOnly} />}</Show>
-          <Show when={c().outcome === "failed" && props.onAsk} fallback={<span>{source(c())}</span>}><button class="btn btn-line btn-sm" {...ws.needs("request_changes")} onClick={() => props.onAsk!(c())}>Ask to fix</button></Show>
-        </>} />
-        <CommandOutput c={c()} />
-      </>}</Keyed>
+    <Show when={failed().length > 0}><section class="rv-checks" aria-label={checkSection("failed")}><SectionHead title={checkSection("failed")} count={failed().length} />
+      {openRows(failed, true)}
+    </section></Show>
+    <Show when={notRun().length > 0}><section class="rv-checks" aria-label={checkSection("not_run")}><SectionHead title={checkSection("not_run")} count={notRun().length} />
+      {openRows(notRun, false)}
+    </section></Show>
+    <Show when={unverified().length > 0}><section class="rv-checks" aria-label={checkSection("unverified")}><SectionHead title={checkSection("unverified")} count={unverified().length} />
+      {openRows(unverified, false)}
     </section></Show>
     <Show when={passed().length > 0}><Show when={props.foldPassed} fallback={<section class="rv-checks" aria-label="Passed">
       <SectionHead title="Passed" count={passed().length} />{passedRows()}

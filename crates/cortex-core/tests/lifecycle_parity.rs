@@ -193,11 +193,82 @@ fn publish(db: &Transaction<'_>, a: &str, report: &str) -> CoreResult<()> {
     Ok(())
 }
 
-#[test]
-fn worker_failure_replan_keeps_thirteen_accepted_reports_for_fresh_review() {
+fn published_assignment_report(
+    store: &Store,
+    channel: &str,
+    template: &str,
+    title: &str,
+    summary: &str,
+    body: &str,
+) -> cortex_core::store::documents::Published {
     use cortex_core::store::documents::{Publication, Publisher};
-    use sha2::{Digest, Sha256};
 
+    let publisher = Publisher::new(store);
+    let draft = publisher
+        .create_draft("t", channel, template, "draft")
+        .unwrap();
+    publisher
+        .write_draft(
+            "t",
+            channel,
+            &draft.draft_id,
+            &format!("Cortex draft ID: `{}`\n\n{body}", draft.draft_id),
+        )
+        .unwrap();
+    publisher
+        .publish(
+            "t",
+            channel,
+            &draft.draft_id,
+            "publish",
+            Publication {
+                title,
+                summary,
+                author: "worker",
+                source_revision: 0,
+                artifacts: json!([]),
+            },
+        )
+        .unwrap()
+}
+
+fn record_execution(store: &Store, node: &str, failed: bool) {
+    let assignment = format!("assignment-{node}");
+    let channel = format!("channel-{node}");
+    let attempt = format!("attempt-{node}");
+    store
+        .write(|db| bind(db, node, &assignment, &attempt, &channel))
+        .unwrap();
+    let report = published_assignment_report(
+        store,
+        &channel,
+        "implementation",
+        "Execution report",
+        "Observed execution",
+        &format!("Report for {node}"),
+    );
+    let mut observed = EvidenceSnapshot::default();
+    observed
+        .artifacts
+        .insert(report.report_id.clone(), report.sha256.clone());
+    let mut result = json!({"report_ref":report.report_id,"summary":"Observed execution",
+        "objective_status":"complete","checks":[]});
+    if failed {
+        result["objective_status"] = json!("partial");
+        result["assignment_outcome"] = json!("failed");
+        result["blocker"] = json!({"kind":"tool_unavailable","capability":"Fixture operation",
+            "detail":"The final fixture operation was unavailable."});
+        result["remaining"] = json!(["Repair the final part"]);
+    }
+    store.write(|db| {
+        db.execute("INSERT INTO task_events(task_id,event_type,assignment_ref,dedup_key,payload_json,origin,created_at)
+            VALUES ('t','worker_result',?,?,?,'runtime','now')",
+            (&assignment,format!("report:{node}"),json!({"report_ref":report.report_id}).to_string()))?;
+        record_result_tx(db, "t", &assignment, &result, &observed)
+    }).unwrap();
+}
+
+fn failed_worker_replan() -> (Project, Store, Value) {
     let project = Project::new();
     let store = project.open();
     TaskMachine::new(&store)
@@ -236,64 +307,10 @@ fn worker_failure_replan_keeps_thirteen_accepted_reports_for_fresh_review() {
         })
         .unwrap();
 
-    let record = |node: &str, failed: bool| {
-        let assignment = format!("assignment-{node}");
-        let channel = format!("channel-{node}");
-        let attempt = format!("attempt-{node}");
-        store
-            .write(|db| bind(db, node, &assignment, &attempt, &channel))
-            .unwrap();
-        let publisher = Publisher::new(&store);
-        let draft = publisher
-            .create_draft("t", &channel, "implementation", "draft")
-            .unwrap();
-        publisher
-            .write_draft(
-                "t",
-                &channel,
-                &draft.draft_id,
-                &format!("Cortex draft ID: `{}`\n\nReport for {node}", draft.draft_id),
-            )
-            .unwrap();
-        let report = publisher
-            .publish(
-                "t",
-                &channel,
-                &draft.draft_id,
-                "publish",
-                Publication {
-                    title: "Execution report",
-                    summary: "Observed execution",
-                    author: "worker",
-                    source_revision: 0,
-                    artifacts: json!([]),
-                },
-            )
-            .unwrap();
-        let mut observed = EvidenceSnapshot::default();
-        observed
-            .artifacts
-            .insert(report.report_id.clone(), report.sha256.clone());
-        let mut result = json!({"report_ref":report.report_id,"summary":"Observed execution",
-            "objective_status":"complete","checks":[]});
-        if failed {
-            result["objective_status"] = json!("partial");
-            result["assignment_outcome"] = json!("failed");
-            result["blocker"] = json!({"kind":"tool_unavailable","capability":"Fixture operation",
-                "detail":"The final fixture operation was unavailable."});
-            result["remaining"] = json!(["Repair the final part"]);
-        }
-        store.write(|db| {
-            db.execute("INSERT INTO task_events(task_id,event_type,assignment_ref,dedup_key,payload_json,origin,created_at)
-                VALUES ('t','worker_result',?,?,?,'runtime','now')",
-                (&assignment,format!("report:{node}"),json!({"report_ref":report.report_id}).to_string()))?;
-            record_result_tx(db, "t", &assignment, &result, &observed)
-        }).unwrap();
-    };
     for index in 0..13 {
-        record(&format!("independent_{index}"), false);
+        record_execution(&store, &format!("independent_{index}"), false);
     }
-    record("blocked", true);
+    record_execution(&store, "blocked", true);
     store
         .write(|db| {
             assert!(return_to_coordinator_tx(db, "t", "worker_failed")?);
@@ -301,7 +318,90 @@ fn worker_failure_replan_keeps_thirteen_accepted_reports_for_fresh_review() {
             Ok(())
         })
         .unwrap();
+    (project, store, replacement)
+}
 
+#[test]
+fn worker_failure_replan_invalidates_dynamic_and_transitive_consumers() {
+    let (_project, store, mut replacement) = failed_worker_replan();
+    store.write(|db| {
+        let (event, report): (i64, String) = db.query_row(
+            "SELECT id,json_extract(payload_json,'$.result.report_ref') FROM runtime_events
+             WHERE task_id='t' AND type='WORKER_COMPLETED'
+               AND json_extract(payload_json,'$.assignment_ref')='assignment-independent_0'",
+            [], |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        // 11 consumed 0 through a handoff, then 12 consumed 11 through the plan.
+        change_tx(db, &mut json!({
+            "task_id":"t","revision":1,"wait_id":"handoff","kind":"dependency",
+            "node_id":"independent_11","assignment_ref":"assignment-independent_11",
+            "status":"resumed","decision":"linked","producer":"independent_0",
+            "producer_result":{"node":"independent_0","assignment_ref":"assignment-independent_0",
+                "event_id":event,"report_ref":report,"status":"completed"}
+        }))?;
+        db.execute_batch("SAVEPOINT unchanged_producer")?;
+        let kept = plan::accept_tx(db, "t", "coordinator", "unchanged", &replacement)?;
+        assert_eq!(kept["retained_execution"].as_array().unwrap().len(), 13);
+        db.execute_batch("ROLLBACK TO unchanged_producer; RELEASE unchanged_producer")?;
+        replacement["tasks"][0]["objective"] = json!("Produce a different input");
+        let reply = plan::accept_tx(db, "t", "coordinator", "changed", &replacement)?;
+        let kept = reply["retained_execution"].as_array().unwrap();
+        assert_eq!(kept.len(), 10);
+        for id in ["independent_0", "independent_11", "independent_12"] {
+            assert!(!kept.contains(&json!(id)));
+        }
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
+fn worker_failure_replan_required_read_binds_original_report_and_current_attempt() {
+    use cortex_core::required_reports::{selected, unread};
+
+    let (_project, store, mut replacement) = failed_worker_replan();
+    replacement["tasks"][13]["required_reports"] = json!([{"from_node":"independent_12"}]);
+    let original: (i64, String, String) = store
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT id,json_extract(payload_json,'$.result.report_ref'),
+                    json_extract(payload_json,'$.result.report_digest') FROM runtime_events
+             WHERE task_id='t' AND type='WORKER_COMPLETED'
+               AND json_extract(payload_json,'$.assignment_ref')='assignment-independent_12'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?)
+        })
+        .unwrap();
+    let page = cortex_core::store::documents::Publisher::new(&store)
+        .read_report("t", &original.1, None, 1024)
+        .unwrap();
+    assert!(page.next_cursor.is_none());
+    store.write(|db| {
+        plan::accept_tx(db, "t", "coordinator", "required", &replacement)?;
+        let entries = selected(db, "t", "repair")?;
+        assert_eq!(entries, vec![json!({"from_node":"independent_12","available":true,
+            "binding_event":original.0,"report_id":original.1,"sha256":original.2})]);
+        bind(db, "repair", "repair-assignment", "repair-attempt", "repair-channel")?;
+        let missing = |attempt| unread(db, "t", "repair-assignment", "repair-channel", attempt);
+        assert_eq!(missing("repair-attempt")?, entries);
+        event_tx(db, "t", "REPORT_PAGE_READ", json!({
+            "assignment_ref":"repair-assignment","channel_id":"repair-channel","attempt":"repair-attempt",
+            "report_id":original.1,"sha256":page.sha256,"required_inline":true,
+            "start_character":0,"end_character":page.markdown.chars().count(),
+            "total_characters":page.total_characters
+        }))?;
+        assert!(missing("repair-attempt")?.is_empty());
+        assert_eq!(missing("other-attempt")?, entries);
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
+fn worker_failure_replan_keeps_thirteen_accepted_reports_for_fresh_review() {
+    use sha2::{Digest, Sha256};
+
+    let (project, store, replacement) = failed_worker_replan();
+    let baseline = evidence('a');
     // Independent edits land between recovery revisions. Older reports remain
     // available, while their acceptance still needs a review of the current inputs.
     std::fs::write(project.0.join("other-work.txt"), "A separate edit").unwrap();
@@ -343,7 +443,7 @@ fn worker_failure_replan_keeps_thirteen_accepted_reports_for_fresh_review() {
             Ok(())
         })
         .unwrap();
-    record("repair", false);
+    record_execution(&store, "repair", false);
     store
         .write(|db| {
             db.execute_batch("SAVEPOINT unchanged_checkout")?;
@@ -631,6 +731,80 @@ fn changed_work_requires_independent_review_before_verification() {
     s.write(|db| complete_tx(db, "t", &e)).unwrap();
     assert_eq!(state(&s), "COMPLETED");
 }
+#[test]
+fn historical_command_completion_requires_fresh_review_and_verification() {
+    let (_p, store, owner) = setup();
+    let mut snapshot = evidence('b');
+    let receipt = json!({"tool_call_ref":"old-command","settled":true,"complete":false,
+        "failure":"outcome_not_recorded","settlement_evidence":"supervisor_and_process_group_gone",
+        "outcome":"unknown"});
+    store.write(|db| {
+        event_tx(db,"t","ASSIGNMENT_CREATED",json!({"revision":1,"assignment_ref":"old"}))?;
+        db.execute("INSERT INTO trusted_channels(channel_id,secret_hash,task_id,principal_thread_id,role,attempt_id,assignment_id,owner_epoch,issued_at,revoked_at)
+            VALUES ('old','hash','t','thread','worker','old-x','old',1,'now','now')",[])?;
+        db.execute("INSERT INTO delegation_provisioning(idempotency_key,task_id,attempt_id,role_id,step,status,channel_id,owner_epoch,created_at,updated_at)
+            VALUES ('old','t','old-x','worker-backend-dev','ready','terminated','old',1,'now','now')",[])?;
+        db.execute("INSERT INTO capacity_reservations VALUES ('old','engine','t','old','old-x','worker','released','now','now','process_exited')",[])?;
+        db.execute("INSERT INTO runtime_requests VALUES ('t','key','old','outside_command','-',?)",[receipt.to_string()])?;
+        assert_eq!(automatic::settle_unknown_effects_tx(db,"t")?.len(),1);
+        db.execute("UPDATE runtime_tasks SET revision=2,plan_json=? WHERE task_id='t'",
+            [json!({"verification":[["cargo","test"]]}).to_string()])?;
+        db.execute("UPDATE runtime_nodes SET revision=2 WHERE task_id='t'",[])?;
+        event_tx(db,"t","PLAN_ACCEPTED",json!({"revision":2}))?;
+        Ok(())
+    }).unwrap();
+    finish_execution(&store, &mut snapshot);
+    snapshot.artifacts.insert("review".into(), "e".repeat(64));
+    for attempt in ["old-x", "xa", "xr"] {
+        snapshot
+            .workers
+            .insert(attempt.into(), ProcessObservation::ConfirmedExited);
+    }
+    store.write(|db| {
+        add_review_tx(db, "t", &snapshot)?;
+        bind(db,"_review_1","ar","xr","cr")?;
+        start_review_tx(db,"t","ar",&snapshot)?;
+        publish(db,"ar","review")?;
+        record_result_tx(db,"t","ar",&json!({"report_ref":"review","summary":"Approved","checks":[],"verdict":"APPROVE"}),&snapshot)?;
+        db.execute("UPDATE runtime_tasks SET state='VERIFYING' WHERE task_id='t'",[])?;
+        retain_check_tx(db,"t",&owner,"fresh",&["cargo".into(),"test".into()],
+            &CommandObservation{complete:true,exit_code:Some(0),receipt_ref:"fresh-check".into()},&snapshot)?;
+        assert!(record_verification_tx(db,"t",&["fresh".into()],&snapshot)?);
+        db.execute("UPDATE runtime_tasks SET synthesis='Done' WHERE task_id='t'",[])?;
+        Ok(())
+    }).unwrap();
+    for invalid in [
+        "UPDATE runtime_requests SET result_json=json_set(result_json,'$.settled',json('false')) WHERE actor='old'",
+        "UPDATE runtime_requests SET result_json=json_set(result_json,'$.tool_call_ref','different') WHERE actor='old'",
+        "UPDATE runtime_events SET payload_json=json_set(payload_json,'$.revision',2) WHERE type='ASSIGNMENT_CREATED'",
+        "INSERT INTO runtime_events(task_id,type,actor,payload_json,created_at) SELECT task_id,type,actor,payload_json,created_at FROM runtime_events WHERE type='ASSIGNMENT_CREATED'",
+        "DELETE FROM runtime_events WHERE type='RUNTIME_UNCERTAINTY_RECORDED'",
+        "UPDATE runtime_events SET payload_json=json_set(payload_json,'$.binding','task_files') WHERE type='REVIEW_STARTED'",
+        "UPDATE runtime_events SET payload_json=json_set(payload_json,'$.result.verdict','INCOMPLETE') WHERE type='WORKER_COMPLETED'",
+        "DELETE FROM runtime_requests WHERE actor='runtime-verifier'",
+        "INSERT INTO runtime_requests VALUES ('t','current','other','draft_write','-','{}')",
+    ] {
+        store.write(|db| {
+            db.execute_batch("SAVEPOINT invalid_history")?;
+            assert!(db.execute(invalid,[])? > 0);
+            assert_eq!(complete_tx(db,"t",&snapshot).unwrap_err().code(),"completion_effect_unsettled","{invalid}");
+            db.execute_batch("ROLLBACK TO invalid_history; RELEASE invalid_history")?;
+            Ok(())
+        }).unwrap();
+    }
+    store.write(|db| complete_tx(db, "t", &snapshot)).unwrap();
+    assert_eq!(state(&store), "COMPLETED");
+    store.read(|db| {
+        assert_eq!(automatic::unknown_effects(db,"t")?.len(),1);
+        assert_eq!(db.query_row("SELECT count(*) FROM runtime_events WHERE task_id='t' AND type='HISTORICAL_COMMANDS_REVIEWED'
+            AND json_extract(payload_json,'$.historical_commands')=1 AND json_extract(payload_json,'$.outcomes_known')=0",
+            [],|r|r.get::<_,i64>(0))?,1);
+        let unchanged:String=db.query_row("SELECT result_json FROM runtime_requests WHERE actor='old'",[],|r|r.get(0))?;
+        assert_eq!(unchanged,receipt.to_string());
+        Ok(())
+    }).unwrap();
+}
+
 // Mirrors tests/test_runtime_task_machine.py::test_an_unobservable_project_always_requires_review.
 #[test]
 fn unavailable_project_is_never_a_no_change_waiver() {
@@ -1738,7 +1912,10 @@ fn resume_after_claimed_command_delivers_recorded_exit_to_same_branch() {
         bind(db, "n", "replacement", "new-attempt", "new-channel")?;
         let capsule = recovery_context::snapshot_for(db, "t", Some("replacement"))?;
         let outcome = &capsule["command_wait_history"]["recent"][0];
-        assert_eq!(outcome["tool_call_ref"], "selected");
+        assert_eq!(outcome["historical_command_ref"], "selected");
+        assert_eq!(outcome["command_reference_available"], false);
+        assert!(outcome.get("tool_call_ref").is_none());
+        assert!(outcome["outcome"].get("tool_call_ref").is_none());
         assert_eq!(outcome["attempt"], "xa");
         assert_eq!(outcome["outcome"]["exit_code"], 1);
         assert_eq!(outcome["outcome"]["large_output_id"], "retained-output");
@@ -2489,6 +2666,173 @@ fn a_finding_naming_a_sibling_file_is_split_to_the_branch_that_owns_each_file() 
     }
 }
 
+#[test]
+fn historical_repair_for_replan_requires_local_evidence_and_respects_current_owners() {
+    let (_p, store, _) = setup();
+    TaskMachine::new(&store)
+        .create("peer", "Document the same project", "owner")
+        .unwrap();
+    let mut e = evidence('b');
+    finish_execution(&store, &mut e);
+    let path = "docs/guide.md";
+    let finding = json!({"node":"old_docs","type":"repair","files":[path],
+        "fix":"Correct the guide","cross_cutting":false});
+    store.write(|db| {
+        // Both tasks have a completed node with the same name, revision, path and bytes.
+        let receipt = |task: &str| -> CoreResult<Value> {
+            let channel = format!("{task}-channel");
+            let assignment = format!("{task}-prior");
+            db.execute("INSERT INTO runtime_nodes VALUES (?,0,'old_docs','worker-general','Docs','[]','[\"docs\"]','execution','completed',?,'{}')",
+                (task, &assignment))?;
+            db.execute("INSERT INTO trusted_channels(channel_id,secret_hash,task_id,principal_thread_id,role,assignment_id,owner_epoch,issued_at)
+                VALUES (?,'fixture',?,'thread','worker',?,1,'now')", (&channel, task, &assignment))?;
+            let write = event_tx(db, task, "NATIVE_PROJECT_WRITTEN",
+                json!({"channel_id":channel,"path":path,"sha256":"a".repeat(64)}))?;
+            Ok(json!({"path":path,"required":true,"provenance":"write_receipt",
+                "current_sha256":"a".repeat(64),"last_write":{"node":"old_docs","revision":0,
+                "event_id":write,"matches_current":true,"sha256":"a".repeat(64)}}))
+        };
+        let local = receipt("t")?;
+        let foreign = receipt("peer")?;
+        add_review_tx(db, "t", &e)?;
+        db.execute("UPDATE runtime_nodes SET assignment_ref='review',status='running' WHERE task_id='t' AND node_id='_review_1'", [])?;
+        let validate = |files: Value| {
+            event_tx(db, "t", "REVIEW_PACKET", json!({
+                "assignment_ref":"review","node":"_review_1","packet":{
+                "finding_references":["old_docs"],"changed_files":{"files":files}}}))?;
+            review::finding_scope_errors(db, "t", "review", std::slice::from_ref(&finding), true)
+        };
+        // Exactly one valid join is insufficient when the packet repeats the path.
+        for files in [json!([foreign]), json!([local,foreign]), json!([foreign,local])] {
+            let errors = validate(files)?;
+            assert!(errors.references.is_empty());
+            assert_eq!(errors.files.len(), 1);
+            assert!(errors.files[0].contains("no current repair node"));
+        }
+        let unowned = validate(json!([local]))?;
+        assert!(unowned.files.is_empty() && unowned.references.is_empty());
+        db.execute("INSERT INTO runtime_nodes VALUES ('t',1,'docs','worker-general','Docs','[]','[\"docs\"]','execution','completed',NULL,'{}')", [])?;
+        db.execute_batch("SAVEPOINT overlapping_owner")?;
+        db.execute("INSERT INTO runtime_nodes VALUES ('t',1,'guide','worker-general','Guide','[]','[\"docs/guide.md\"]','execution','completed',NULL,'{}')", [])?;
+        let ambiguous = validate(json!([local]))?;
+        assert!(ambiguous.references.is_empty());
+        assert_eq!(ambiguous.files.len(), 1);
+        assert!(ambiguous.files[0].contains("matching current repair nodes: docs, guide"));
+        db.execute_batch("ROLLBACK TO overlapping_owner; RELEASE overlapping_owner")?;
+        let unique = validate(json!([local]))?;
+        assert!(unique.files.is_empty() && unique.references.is_empty());
+        db.execute("UPDATE runtime_nodes SET status='completed',result_json=? WHERE task_id='t' AND node_id='_review_1'",
+            [json!({"verdict":"REQUEST_CHANGES","report_ref":"review-report","summary":"Correct the guide","findings":[finding]}).to_string()])?;
+        review::advance_tx(db, "t")?;
+        Ok(())
+    }).unwrap();
+    assert_eq!(state(&store), "EXECUTING");
+    let requested = latest_payload(&store, "REVIEW_CHANGES_REQUESTED");
+    assert_eq!(requested["targeted"], true);
+    assert_eq!(requested["fixes"], json!(["_fix_1_docs"]));
+}
+
+#[test]
+fn historical_repair_for_replan_preserves_the_first_submission() {
+    check_historical_repair_for_replan(false);
+}
+
+#[test]
+fn historical_repair_for_replan_survives_a_different_representative_slice() {
+    check_historical_repair_for_replan(true);
+}
+
+fn check_historical_repair_for_replan(parallel: bool) {
+    for exhausted in [false, true] {
+        let (_p, s, _) = setup();
+        let mut e = evidence('b');
+        finish_execution(&s, &mut e);
+        let path = "docs/guide.md";
+        let finding = json!({"node":"old_docs","type":"repair","files":[path],
+            "fix":"Correct the guide","cross_cutting":false});
+        s.write(|db| {
+            db.execute("INSERT INTO runtime_nodes VALUES ('t',0,'old_docs','worker-general','Docs','[]','[\"docs\"]','execution','completed','prior','{}')", [])?;
+            db.execute("INSERT INTO trusted_channels(channel_id,secret_hash,task_id,principal_thread_id,role,assignment_id,owner_epoch,issued_at)
+                VALUES ('prior-channel','fixture','t','thread','worker','prior',1,'now')", [])?;
+            let write = event_tx(db, "t", "NATIVE_PROJECT_WRITTEN",
+                json!({"channel_id":"prior-channel","path":path,"sha256":"a".repeat(64)}))?;
+            add_review_tx(db, "t", &e)?;
+            db.execute("UPDATE runtime_nodes SET assignment_ref='review',status='running' WHERE task_id='t' AND node_id='_review_1'", [])?;
+            let mut file = json!({"path":path,"required":true,"provenance":"write_receipt",
+                "current_sha256":"b".repeat(64),"last_write":{"node":"old_docs","revision":0,
+                "event_id":write,"matches_current":false,"sha256":"a".repeat(64)}});
+            let packet = |files:Value| event_tx(db, "t", "REVIEW_PACKET", json!({
+                "assignment_ref":"review","node":"_review_1","packet":{
+                "finding_references":["old_docs"],"changed_files":{"files":files}}}));
+            let validate = |f:&Value| review::finding_scope_errors(db,"t","review",std::slice::from_ref(f),true);
+            packet(json!([file,file]))?;
+            assert_eq!(validate(&finding)?.files.len(),1);
+            file["last_write"]["event_id"] = json!(0);
+            packet(json!([file]))?;
+            assert_eq!(validate(&finding)?.files.len(),1);
+            file["last_write"]["event_id"] = json!(write);
+            packet(json!([file]))?;
+            let valid = validate(&finding)?;
+            assert!(valid.references.is_empty() && valid.files.is_empty());
+            for files in [json!(["docs/other.md"]),json!([path,"src/lib.rs"]),json!(["../unsafe"])] {
+                let mut other = finding.clone();
+                other["files"] = files;
+                let errors = validate(&other)?;
+                assert!(!errors.references.is_empty() || !errors.files.is_empty());
+            }
+            if exhausted {
+                for _ in 0..MAX_COORDINATOR_RETURNS {
+                    event_tx(db,"t","RETURNED_TO_COORDINATOR",json!({}))?;
+                }
+            }
+            db.execute("UPDATE runtime_nodes SET status='completed',result_json=? WHERE task_id='t' AND node_id='_review_1'",
+                [json!({"verdict":"REQUEST_CHANGES","report_ref":"review-report","summary":"Correct the guide","findings":[finding]}).to_string()])?;
+            if parallel {
+                // Equal severity selects the later slice as representative. It
+                // reviewed only src/lib.rs and cannot attest to the old write.
+                let local = json!({"node":"n","type":"repair","files":["src/lib.rs"],
+                    "fix":"Correct the implementation","cross_cutting":false});
+                db.execute(
+                    "INSERT INTO runtime_nodes VALUES ('t',1,'_review_2','worker-code-reviewer','Review','[]','[]','review','completed','second',?)",
+                    [json!({"verdict":"REQUEST_CHANGES","report_ref":"second-report",
+                        "summary":"Correct the implementation","findings":[local]}).to_string()],
+                )?;
+                for (index, node) in ["_review_1", "_review_2"].iter().enumerate() {
+                    event_tx(db, "t", "REVIEW_RERUN", json!({
+                        "revision":1,"rerun":node,"slice_group":"parallel",
+                        "group_size":2,"group_index":index,"required_gap":250
+                    }))?;
+                }
+                event_tx(db, "t", "REVIEW_PACKET", json!({
+                    "assignment_ref":"second","node":"_review_2","packet":{
+                        "finding_references":["n"],"changed_files":{"files":[
+                            {"path":"src/lib.rs","required":true}
+                        ]}
+                    }
+                }))?;
+                let errors = review::finding_scope_errors(db,"t","second",&[local],true)?;
+                assert!(errors.files.is_empty() && errors.references.is_empty());
+            }
+            review::advance_tx(db,"t")?;
+            let fixes:i64=db.query_row("SELECT count(*) FROM runtime_nodes WHERE task_id='t' AND node_id GLOB '_fix_*'",[],|r|r.get(0))?;
+            assert_eq!(fixes,0);
+            Ok(())
+        }).unwrap();
+        if parallel {
+            let merged = latest_payload(&s, "REVIEW_SLICES_MERGED");
+            assert_eq!(merged["review"], "_review_2");
+            assert_eq!(merged["findings"], 2);
+        }
+        if !exhausted {
+            assert_eq!(state(&s), "RECOVERING");
+            let requested = latest_payload(&s, "REVIEW_CHANGES_REQUESTED");
+            assert_eq!(requested["findings"][usize::from(parallel)], finding);
+            assert_eq!(requested["unowned_files"], json!([path]));
+            assert_eq!(requested["returned"], true);
+        }
+    }
+}
+
 /// Review findings at plan revision 1 against a node replanned away in revision 0
 /// whose file no current branch owns. Returns the scheduled `_fix_` nodes.
 fn review_with_orphaned_finding(cross_cutting: bool) -> (Project, Store, Vec<String>) {
@@ -2586,6 +2930,29 @@ fn a_finding_no_current_branch_owns_goes_to_the_coordinator_not_every_branch() {
     }
 }
 // Mirrors tests/test_worker_wait_continuation.py::test_complete_batch_resumes_same_worker_session_without_blocking_sibling.
+#[test]
+fn sessionless_worker_question_is_rejected_without_pausing_siblings() {
+    for session in [None, Some("")] {
+        let (_p, s, _) = setup();
+        s.write(|db| {
+            db.execute("UPDATE delegation_provisioning SET engine_session_ref=? WHERE channel_id='c'", [session])?;
+            Ok(())
+        }).unwrap();
+        let error = s.write(|db| request_tx_bound(db, "t", "c", "unbound", &[QuestionForm {
+            question: "Choose?".into(), description: None, options: vec!["A".into(), "B".into()],
+        }])).unwrap_err();
+        assert_eq!(error.code(), "worker_question_session_required");
+        s.write(|db| {
+            assert_eq!(domain::task_tx(db, "t")?.0, TaskState::Executing);
+            assert!(projection_tx(db, "t")?.is_empty());
+            let events: i64 = db.query_row("SELECT count(*) FROM runtime_events WHERE task_id='t' AND type='USER_QUESTION_REQUESTED'", [], |r| r.get(0))?;
+            assert_eq!(events, 0);
+            assert!(check_mutation_tx(db, "t", "sibling").is_ok());
+            Ok(())
+        }).unwrap();
+    }
+}
+
 #[test]
 fn complete_question_batch_readies_one_continuation_without_blocking_siblings() {
     let (_p, s, _) = setup();
@@ -3086,22 +3453,32 @@ fn expected_nonzero_worker_check_completes_after_reverification() {
     e.artifacts.insert("expected".into(), "b".repeat(64));
     let check = json!({"name":"marker absent","outcome":"passed","tool_call_ref":"expected",
         "expected_exit_code":1});
-    let checks = s.read(|db| {
-        let mut runs = worker_checks::load_runs(db, "t", "c")?;
-        worker_checks::observe_outputs(db, "t", &mut runs, &e.artifacts)?;
-        worker_checks::evaluate(&[check], &runs, e.project_digest.as_deref())
-    }).unwrap();
+    let checks = s
+        .read(|db| {
+            let mut runs = worker_checks::load_runs(db, "t", "c")?;
+            worker_checks::observe_outputs(db, "t", &mut runs, &e.artifacts)?;
+            worker_checks::evaluate(&[check], &runs, e.project_digest.as_deref())
+        })
+        .unwrap();
     assert_eq!(checks[0]["outcome"], "passed", "{}", checks[0]);
     assert_eq!(checks[0]["evidence_strength"], "verified");
     e.artifacts.insert("r".into(), "f".repeat(64));
     s.write(|db| {
         publish(db, "a", "r")?;
-        record_result_tx(db, "t", "a", &json!({"report_ref":"r","summary":"done","checks":checks}), &e)?;
+        record_result_tx(
+            db,
+            "t",
+            "a",
+            &json!({"report_ref":"r","summary":"done","checks":checks}),
+            &e,
+        )?;
         add_review_tx(db, "t", &e)?;
         Ok(())
-    }).unwrap();
+    })
+    .unwrap();
     verified(&s, &o, &e);
-    e.workers.insert("xa".into(), ProcessObservation::ConfirmedExited);
+    e.workers
+        .insert("xa".into(), ProcessObservation::ConfirmedExited);
     s.write(|db| complete_tx(db, "t", &e)).unwrap();
     assert_eq!(state(&s), "COMPLETED");
 }
@@ -3429,6 +3806,179 @@ fn an_approved_stage_that_misses_the_goal_is_never_verified() {
         s.write(|db| complete_tx(db, "t", &e)).unwrap();
         assert_eq!(state(&s), "COMPLETED");
     }
+}
+
+#[test]
+fn revision_37_carries_only_the_18_approved_outcomes_and_keeps_all_three_checks() {
+    let project = Project::new();
+    let store = project.open();
+    TaskMachine::new(&store)
+        .create("t", "Prepare, verify and publish the package", "owner")
+        .unwrap();
+    let approved: Vec<_> = (1..=18).map(|i| format!("part{i}")).collect();
+    let mut outcomes: Vec<_> = approved
+        .iter()
+        .map(|id| json!({"id":id,"statement":format!("Package contains {id}")}))
+        .collect();
+    outcomes.push(json!({"id":"manifest","statement":"The manifest lists all parts"}));
+    outcomes.push(json!({"id":"publish","statement":"Publish the package",
+        "deferred":"Requires a verified package","after_verification":true}));
+    let mut preparation = approved.clone();
+    preparation.push("manifest".to_owned());
+    let checks = json!([["cargo", "check"], ["cargo", "test"], ["cargo", "build"]]);
+    let initial = json!({
+        "outcomes":outcomes,"verification":checks,"verification_requires_outcomes":preparation,
+        "tasks":[{"id":"prepare","role":"general","objective":"Prepare all parts and the manifest",
+            "scope":["src"],"dependencies":[],"competencies":["backend"],"delivers":preparation}]
+    });
+    store
+        .write(|db| {
+            db.execute(
+                "UPDATE runtime_tasks SET state='PLANNING',revision=35 WHERE task_id='t'",
+                [],
+            )?;
+            plan::accept_tx(db, "t", "coordinator", "plan36", &initial)?;
+            assert_eq!(task_tx(db, "t")?, (TaskState::PlanReady, 36));
+            execution_baseline_tx(db, "t", &evidence('a'))?;
+            Ok(())
+        })
+        .unwrap();
+    record_execution(&store, "prepare", false);
+    let mut observed = evidence('b');
+    store
+        .write(|db| {
+            add_review_tx(db, "t", &observed)?;
+            bind(db, "_review_1", "ar", "xr", "cr")?;
+            start_review_tx(db, "t", "ar", &observed)
+        })
+        .unwrap();
+    let summary =
+        "All 18 parts are present. The manifest is incomplete and publication awaits verification.";
+    let report = published_assignment_report(
+        &store,
+        "cr",
+        "verification",
+        "Package review",
+        summary,
+        summary,
+    );
+    observed
+        .artifacts
+        .insert(report.report_id.clone(), report.sha256.clone());
+    let coverage: Vec<_> = outcomes
+        .iter()
+        .enumerate()
+        .map(|(i, outcome)| json!({"id":outcome["id"],"delivered":i < approved.len()}))
+        .collect();
+    store.write(|db| {
+        db.execute("INSERT INTO task_events(task_id,event_type,assignment_ref,dedup_key,payload_json,origin,created_at)
+            VALUES ('t','worker_result','ar','review36',?,'runtime','now')",
+            [json!({"report_ref":report.report_id}).to_string()])?;
+        record_result_tx(db, "t", "ar", &json!({
+            "report_ref":report.report_id,"summary":summary,"checks":[],
+            "verdict":"APPROVE","goal_coverage":coverage
+        }), &observed)?;
+        review::advance_tx(db, "t")?;
+        assert_eq!(task_tx(db, "t")?, (TaskState::Recovering, 36));
+        let missed: String = db.query_row(
+            "SELECT json_extract(payload_json,'$.undelivered') FROM runtime_events
+             WHERE task_id='t' AND type='REVIEW_GOAL_NOT_MET'", [], |row| row.get(0))?;
+        assert_eq!(serde_json::from_str::<Value>(&missed)?, json!([outcomes[18]]));
+        settle_recovery_tx(db, "t", TaskState::Planning)?;
+        Ok(())
+    }).unwrap();
+
+    let capsule = store
+        .read(|db| cortex_core::recovery_context::snapshot(db, "t"))
+        .unwrap();
+    let carry = &capsule["plan_summary"]["carry_forward_available"];
+    let expected: Vec<_> = approved
+        .iter()
+        .map(|id| json!({"id":id,"report_ref":report.report_id}))
+        .collect();
+    assert_eq!(carry, &json!(expected));
+    let required: Vec<_> = checks
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|argv| json!({"argv":argv,"reason":"goal_not_met"}))
+        .collect();
+    assert_eq!(
+        capsule["plan_summary"]["required_verification"],
+        json!(required)
+    );
+    let next = json!({
+        "outcomes":outcomes,"carried_outcomes":carry,
+        "verification":[checks[0]],"verification_requires_outcomes":preparation,
+        "tasks":[{"id":"repair_manifest","role":"general","objective":"List missing parts in the manifest",
+            "scope":["src"],"dependencies":[],"competencies":["backend"],"delivers":["manifest"]}]
+    });
+    let mut unapproved = next.clone();
+    unapproved["carried_outcomes"][0]["id"] = json!("manifest");
+    unapproved["tasks"][0]["delivers"] = json!([approved[0]]);
+    assert_eq!(
+        store
+            .write(|db| plan::accept_tx(db, "t", "coordinator", "unapproved", &unapproved))
+            .unwrap_err()
+            .code(),
+        "plan_carry_forward_unbound"
+    );
+    let mut premature = next.clone();
+    premature["outcomes"][19] = json!({"id":"publish"});
+    premature["tasks"][0]["delivers"] = json!(["manifest", "publish"]);
+    assert_eq!(
+        store
+            .write(|db| plan::accept_tx(db, "t", "coordinator", "early", &premature))
+            .unwrap_err()
+            .code(),
+        "plan_outcome_verification_pending"
+    );
+    store
+        .write(|db| {
+            let receipt = plan::accept_tx(db, "t", "coordinator", "plan37", &next)?;
+            assert_eq!(task_tx(db, "t")?, (TaskState::PlanReady, 37));
+            assert_eq!(
+                receipt["verification_kept_by_runtime"],
+                json!(&required[1..])
+            );
+            let stored: Value = serde_json::from_str(&db.query_row(
+                "SELECT plan_json FROM runtime_tasks WHERE task_id='t'",
+                [],
+                |row| row.get::<_, String>(0),
+            )?)?;
+            assert_eq!(stored["verification"], checks);
+            assert_eq!(stored["outcomes"], json!(outcomes));
+            let bound: Vec<_> = approved
+                .iter()
+                .map(|id| {
+                    json!({
+                        "id":id,"report_ref":report.report_id,"report_digest":report.sha256,
+                        "review_node":"_review_1","plan_revision":36
+                    })
+                })
+                .collect();
+            assert_eq!(stored["carried_outcomes"], json!(bound));
+            let steps: String = db.query_row(
+                "SELECT group_concat(node_id) FROM runtime_nodes WHERE task_id='t' AND revision=37",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(steps, "repair_manifest");
+            assert_eq!(stored["tasks"][0]["delivers"], json!(["manifest"]));
+            assert_eq!(
+                complete_tx(db, "t", &observed).unwrap_err().code(),
+                "completion_not_expected"
+            );
+            let passed: i64 = db.query_row(
+                "SELECT count(*) FROM runtime_events WHERE task_id='t' AND type IN
+             ('VERIFICATION_PASSED','VERIFIED_OUTCOMES_PENDING','SYNTHESIS_SUBMITTED')",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(passed, 0);
+            Ok(())
+        })
+        .unwrap();
 }
 
 #[test]

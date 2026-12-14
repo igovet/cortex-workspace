@@ -8,7 +8,7 @@ use cortex_core::{CoreError, CoreResult};
 use cortex_engine::{
     broker::{Broker, RelayEntry},
     environment::EngineKind,
-    external::{Containment, ExternalCore, ExternalLaunch, ExternalProxy, Grants},
+    external::{CodeIndexLog, Containment, ExternalCore, ExternalLaunch, ExternalProxy, Grants},
     gateway::{Channel, Credentials},
     Error,
 };
@@ -107,6 +107,26 @@ fn without_builtins(raw: &mut Option<Value>) {
     }
 }
 
+// Project-private inputs also denied by the external sandbox. Keep the
+// template exceptions in sync with native_sandbox::secret_name.
+const CBM_PRIVATE_EXCLUDES: &str = "\
+.env
+.env.*
+!.env.*.example
+!.env.*.sample
+!.env.*.template
+!.env.*.dist
+.netrc
+.npmrc
+.pypirc
+.git-credentials
+.credentials.json
+/.cortex/
+/.cortex-dev/
+/.cortex-dev-owner.json
+/.cortex-workspace-dev.json
+";
+
 const PLAYWRIGHT_SOCKET_DIRECTORY_BUDGET: usize = 72;
 
 fn codebase_memory_runtime_budget(uid: libc::uid_t) -> usize {
@@ -168,8 +188,8 @@ fn codebase_memory_runtime(
     if !trusted_codebase_runtime_ancestors(&root, uid) {
         return Err("runtime_directory_unavailable");
     }
-    let project = cortex_core::project_tmp::ensure(&root)
-        .map_err(|_| "runtime_directory_unavailable")?;
+    let project =
+        cortex_core::project_tmp::ensure(&root).map_err(|_| "runtime_directory_unavailable")?;
     runtime_candidate(&project, name, budget).ok_or("runtime_endpoint_path_too_long")
 }
 
@@ -804,11 +824,9 @@ impl Registry {
             serde_json::json!({"repo_path":root,"mode":"fast","persistence":false}),
         )];
         all.extend(calls);
-        let mut results = code_session(&launch, sandbox, all, deadline).await?;
-        let project = code_payload(&results[0])
-            .filter(|p| p["status"] == "indexed")
-            .and_then(|p| p["project"].as_str().map(str::to_owned))
-            .ok_or_else(|| code_index_abort_reason(&results[0]).unwrap_or("code_index_unavailable"))?;
+        let log = open_code_index_log(&runtime);
+        let mut results = code_session(&launch, sandbox, all, deadline, log.as_ref()).await?;
+        let project = index_project(&results[0])?;
         results.remove(0);
         Ok((project, results))
     }
@@ -855,6 +873,8 @@ impl Registry {
             runtime,
             entry: None,
             index: None,
+            index_generation: 0,
+            late_index: Default::default(),
             root: root.to_path_buf(),
             tools: grants.allowed_tools.len(),
             stderr_secrets: server
@@ -876,23 +896,29 @@ impl Registry {
         let credentials = credentials().map_err(|_| "launch_failed")?;
         let sandbox = sandbox.map(Arc::new);
         if server.built_in && server.name == "codebase-memory-mcp" {
-            // Runtime-owned preparation, not a tool grant. It is bounded (10 s), and never withholds the tool: a failed or late index is
-            // only recorded, and the runtime indexes on demand once the worker's
-            // connection is up (see `index_on_demand`).
+            // Runtime-owned preparation is bounded and never withholds the tool.
+            // A startup timeout or unavailable process can be retried once on
+            // the initialized connection. A known index abort is final.
             core.authorize(&credentials, &server.name)
                 .await
                 .map_err(|_| "launch_failed")?;
+            // Open the log directory before either child can change it.
+            let log = open_code_index_log(&attachment.runtime);
+            attachment.index_generation =
+                crate::native_early_checks::shared().index_generation(&channel.task, root);
             let indexed = match sandbox.as_ref() {
-                Some(sandbox) => prepare_code_index(&launch, sandbox.clone()).await,
+                Some(sandbox) => prepare_code_index(&launch, sandbox.clone(), log.as_ref()).await,
                 None => Err("containment_unavailable"),
             };
             let proxy = match sandbox {
                 Some(sandbox) => {
-                    ExternalProxy::launch_contained(launch, credentials, core, grants, sandbox).await
+                    ExternalProxy::launch_contained(launch, credentials, core, grants, sandbox)
+                        .await
                 }
                 None => ExternalProxy::launch(launch, credentials, core, grants).await,
             };
             attachment.index = Some(indexed);
+            let proxy = proxy.map(|proxy| proxy.with_code_index_log(log));
             return finish_attachment(attachment, server, parent, relay, proxy);
         }
         let proxy = match sandbox {
@@ -923,6 +949,26 @@ impl Registry {
                 "CBM_ALLOWED_ROOT".into(),
                 root.to_string_lossy().into_owned(),
             );
+            // CBM discovers untracked JSON before hashing it. A checkout-local
+            // credential file is visible to discovery but not readable under
+            // Landlock, so its manifest aborts the entire index. Apply the
+            // same private-file exclusions through CBM's Git discovery, only
+            // inside this attachment's private HOME and XDG config. An
+            // override that includes denied inputs still fails under Landlock.
+            let git_config = runtime.join("git");
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&git_config)
+                .and_then(|_| std::fs::write(git_config.join("ignore"), CBM_PRIVATE_EXCLUDES))
+                .map_err(|_| "code_index_exclusions_unavailable")?;
+            environment.insert("HOME".into(), runtime.to_string_lossy().into_owned());
+            // Only the private, bounded log reader uses these structured events.
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(runtime.join("logs"))
+                .map_err(|_| "runtime_directory_unavailable")?;
+            environment.insert("CBM_LOG_FORMAT".into(), "json".into());
+            environment.insert("CBM_LOG_LEVEL".into(), "warn".into());
         }
         let sandbox = match server.containment {
             // As the owner runs it outside Cortex: the owner's PATH and runtime
@@ -1038,6 +1084,12 @@ fn finish_attachment(
     Ok(())
 }
 
+fn open_code_index_log(runtime: &Path) -> Option<CodeIndexLog> {
+    std::fs::File::open(runtime.join("logs"))
+        .ok()
+        .map(CodeIndexLog::from_private_directory)
+}
+
 /// The CBM project name and the call results of one runtime-owned, supervised stdio session.
 /// The vendor CLI is not used: it can start a detached coordination daemon.
 async fn code_session(
@@ -1045,6 +1097,7 @@ async fn code_session(
     sandbox: Arc<Sandbox>,
     calls: Vec<(&'static str, Value)>,
     deadline: Duration,
+    log: Option<&CodeIndexLog>,
 ) -> Result<Vec<Value>, &'static str> {
     use cortex_engine::wire::{read_frame, write_frame};
     use serde_json::json;
@@ -1080,15 +1133,23 @@ async fn code_session(
     let result = tokio::time::timeout(deadline, async {
         let mut input = child.stdin.take().ok_or(Error::Io)?;
         let mut output = BufReader::new(child.stdout.take().ok_or(Error::Io)?);
-        write_frame(&mut input, &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
-            "protocolVersion":"2025-06-18","capabilities":{},
-            "clientInfo":{"name":"cortex-index-bootstrap","version":"1"}
-        }})).await?;
+        write_frame(
+            &mut input,
+            &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+                "protocolVersion":"2025-06-18","capabilities":{},
+                "clientInfo":{"name":"cortex-index-bootstrap","version":"1"}
+            }}),
+        )
+        .await?;
         let init = read_frame(&mut output).await?.ok_or(Error::Protocol)?;
         if init["id"] != 1 || init["result"]["serverInfo"]["name"] != "codebase-memory-mcp" {
             return Err(Error::Protocol);
         }
-        write_frame(&mut input, &json!({"jsonrpc":"2.0","method":"notifications/initialized"})).await?;
+        write_frame(
+            &mut input,
+            &json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        )
+        .await?;
         let mut results = Vec::new();
         let mut project: Option<String> = None;
         for (n, (name, mut arguments)) in calls.into_iter().enumerate() {
@@ -1097,25 +1158,37 @@ async fn code_session(
             if let (Some(project), Some(object)) = (&project, arguments.as_object_mut()) {
                 object.entry("project").or_insert_with(|| json!(project));
             }
-            write_frame(&mut input, &json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
-                "params":{"name":name,"arguments":arguments}})).await?;
+            let start = log
+                .filter(|_| name == "index_repository")
+                .and_then(|log| log.checkpoint().map(|cursor| (log, cursor)));
+            write_frame(
+                &mut input,
+                &json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
+                "params":{"name":name,"arguments":arguments}}),
+            )
+            .await?;
             let reply = read_frame(&mut output).await?.ok_or(Error::Protocol)?;
             if reply["id"] != id {
                 return Err(Error::Protocol);
             }
+            let mut result = reply["result"].clone();
+            if name == "index_repository" {
+                cortex_engine::external::annotate_runtime_index(&mut result, start);
+            }
             if project.is_none() {
-                project = code_payload(&reply["result"])
+                project = code_payload(&result)
                     .filter(|p| p["status"] == "indexed")
                     .and_then(|p| p["project"].as_str().map(str::to_owned));
             }
-            results.push(reply["result"].clone());
+            results.push(result);
         }
         drop(input);
         if !child.wait().await?.success() {
             return Err(Error::Io);
         }
         Ok(results)
-    }).await;
+    })
+    .await;
 
     drop(group);
     if !matches!(result, Ok(Ok(_))) {
@@ -1128,20 +1201,13 @@ async fn code_session(
     }
 }
 
-/// A tool result's JSON body: the structured content, or the JSON text of the first block.
+/// A tool result's JSON body: structured content or one complete text block.
 /// `None` for an error result.
 pub(crate) fn code_payload(result: &Value) -> Option<Value> {
     if result["isError"] == true {
         return None;
     }
-    code_payload_any(result)
-}
-
-fn code_payload_any(result: &Value) -> Option<Value> {
-    if result["structuredContent"].is_object() {
-        return Some(result["structuredContent"].clone());
-    }
-    serde_json::from_str(result["content"][0]["text"].as_str()?).ok()
+    cortex_engine::external::code_index_payload(result)
 }
 
 /// Prime the pinned server's private cache over a separate, supervised stdio
@@ -1150,33 +1216,71 @@ fn code_payload_any(result: &Value) -> Option<Value> {
 async fn prepare_code_index(
     launch: &ExternalLaunch,
     sandbox: Arc<Sandbox>,
+    log: Option<&CodeIndexLog>,
 ) -> Result<String, &'static str> {
     #[cfg(test)]
     if tests::FAIL_INDEX.load(std::sync::atomic::Ordering::SeqCst) {
         return Err("code_index_unavailable");
     }
-    let call = ("index_repository",
-        serde_json::json!({"repo_path":launch.cwd,"mode":"fast","persistence":false}));
-    let results = code_session(launch, sandbox, vec![call], Duration::from_secs(10)).await?;
-    code_payload(&results[0])
+    let call = (
+        "index_repository",
+        serde_json::json!({"repo_path":launch.cwd,"mode":"fast","persistence":false}),
+    );
+    let results = code_session(launch, sandbox, vec![call], Duration::from_secs(10), log).await?;
+    index_project(&results[0])
+}
+
+fn index_project(result: &Value) -> Result<String, &'static str> {
+    code_payload(result)
         .filter(|p| p["status"] == "indexed")
-        .and_then(|p| p["project"].as_str().map(str::to_owned))
-        .ok_or_else(|| code_index_abort_reason(&results[0]).unwrap_or("code_index_unavailable"))
+        .and_then(|p| {
+            p["project"]
+                .as_str()
+                .filter(|name| {
+                    !name.trim().is_empty()
+                        && name.len() <= 512
+                        && !name.chars().any(char::is_control)
+                })
+                .map(str::to_owned)
+        })
+        .ok_or_else(|| code_index_abort_reason(result).unwrap_or("code_index_unavailable"))
+}
+
+pub(crate) fn runtime_index_project(reply: Result<Value, Error>) -> Result<String, &'static str> {
+    let result = reply.map_err(|error| match error {
+        Error::Busy => "code_index_not_ready",
+        Error::Unknown => "code_index_timeout",
+        Error::Closed => "code_index_session_unavailable",
+        Error::Forbidden => "code_index_authority_refused",
+        Error::Protocol => "code_index_protocol_error",
+        _ => "code_index_unavailable",
+    })?;
+    index_project(&result)
 }
 
 /// Preserve only the indexer's bounded status and stage when bootstrap aborts.
 /// Raw diagnostics can contain paths or credentials and are intentionally not
 /// carried into the runtime event or worker capsule.
 fn code_index_abort_reason(result: &Value) -> Option<&'static str> {
-    let payload = code_payload_any(result)?;
+    let payload = cortex_engine::external::code_index_payload(result)?;
     let status = payload["status"].as_str()?;
     match (status, payload["stage"].as_str()) {
-        ("index_bootstrap_aborted", Some("before_publication")) =>
-            Some("code_index_bootstrap_aborted_before_publication"),
-        ("index_refresh_aborted", Some("before_publication")) =>
-            Some("code_index_refresh_aborted_before_publication"),
-        ("index_aborted", None | Some("before_publication")) =>
-            Some("code_index_aborted_before_publication"),
+        ("aborted_previous_preserved", None) if result["isError"] == true => {
+            if payload["cause"] == "semantic_manifest_failed" {
+                Some("code_index_semantic_manifest_failed_before_publication")
+            } else {
+                Some("code_index_aborted_before_publication")
+            }
+        }
+        ("index_bootstrap_aborted", Some("before_publication")) => {
+            Some("code_index_bootstrap_aborted_before_publication")
+        }
+        ("index_refresh_aborted", Some("before_publication")) => {
+            Some("code_index_refresh_aborted_before_publication")
+        }
+        ("index_aborted", None | Some("before_publication")) => {
+            Some("code_index_aborted_before_publication")
+        }
         _ => None,
     }
 }
@@ -1523,6 +1627,8 @@ pub(crate) struct Attachment {
     /// The runtime's checkout index of this session (CBM project name, or why none), set
     /// for the bundled code-memory server only.
     index: Option<Result<String, &'static str>>,
+    index_generation: u64,
+    late_index: std::sync::OnceLock<tokio::task::JoinHandle<()>>,
     root: PathBuf,
     /// How many tools the owner's grants allow this session on the server.
     tools: usize,
@@ -1533,27 +1639,35 @@ impl Attachment {
     /// under (a linked worktree is its own project) and `fresh` at session start, or the
     /// stable reason there is none.
     pub(crate) fn code_index(&self) -> Option<Value> {
-        let root = self.root.to_string_lossy();
-        Some(match self.index.as_ref()? {
-            Ok(project) => serde_json::json!({"state":"fresh","project":project,"root":root}),
-            Err(reason) => serde_json::json!({"state":"unavailable","reason":reason,"root":root}),
-        })
-    }
-    /// The live connection and checkout of the session's bundled code-memory server, once indexed.
-    pub(crate) fn code_session(&self) -> Option<(Arc<ExternalProxy>, PathBuf)> {
-        self.index.as_ref()?.as_ref().ok()?;
-        Some((self.proxy.clone()?, self.root.clone()))
-    }
-    /// The live connection and checkout of a bundled code-memory server whose attach-time
-    /// index failed: the runtime indexes it on demand, in the background.
-    pub(crate) fn unindexed_session(&self) -> Option<(Arc<ExternalProxy>, PathBuf)> {
-        self.index.as_ref()?.as_ref().err()?;
-        Some((self.proxy.clone()?, self.root.clone()))
+        Some(index_event(&self.root, self.index.as_ref()?))
     }
     /// Secret-free record of what this session is offered: the name and allowed-tool count.
     pub(crate) fn offered(&self) -> Option<Value> {
         Some(serde_json::json!({"server": self.name()?, "tools": self.tools}))
     }
+}
+
+fn index_event(root: &Path, index: &Result<String, &'static str>) -> Value {
+    let root = root.to_string_lossy();
+    match index {
+        Ok(project) => serde_json::json!({"state":"fresh","project":project,"root":root}),
+        Err(reason) => {
+            let mut event = serde_json::json!({"state":"unavailable","reason":reason,"root":root});
+            if reason.ends_with("_aborted_before_publication") {
+                event["stage"] = serde_json::json!("before_publication");
+            } else if *reason == "code_index_semantic_manifest_failed_before_publication" {
+                event["stage"] = serde_json::json!("before_publication");
+                event["cause"] = serde_json::json!("semantic_manifest_failed");
+            }
+            event
+        }
+    }
+}
+
+fn background_index_needed(reason: &str) -> bool {
+    // Only the transition from the bootstrap process to an initialized
+    // session justifies a second attempt. A known abort needs changed input.
+    matches!(reason, "code_index_timeout" | "code_index_unavailable")
 }
 /// Durable `NATIVE_EXTERNAL_MCP_OFFERED` event: the servers a session actually runs with, by
 /// name and tool count only (never environment, arguments or paths). Nothing when none.
@@ -1566,11 +1680,12 @@ pub(crate) async fn record_offered(
     if servers.is_empty() {
         return Ok(());
     }
-    let indexes: Vec<Value> = attachments.iter().filter_map(Attachment::code_index).collect();
-    let sessions: Vec<_> = attachments.iter().filter_map(Attachment::code_session).collect();
-    let late: Vec<_> = attachments.iter().filter_map(Attachment::unindexed_session).collect();
+    let indexes: Vec<Value> = attachments
+        .iter()
+        .filter_map(Attachment::code_index)
+        .collect();
     let c = credential.clone();
-    let result = executor
+    let identity = executor
         .write(move |db| {
             let i = cortex_core::channels::authenticate(db, &c.channel_id, c.secret(), false)?;
             cortex_core::lifecycle::event_tx(
@@ -1579,49 +1694,99 @@ pub(crate) async fn record_offered(
                 "NATIVE_EXTERNAL_MCP_OFFERED",
                 serde_json::json!({"channel_id":c.channel_id,"servers":servers}),
             )?;
-            for (proxy, root) in &sessions {
-                crate::native_code_intel::register_session(&i.task, proxy, root);
-            }
             // A failed index is a recorded fact, never a stop: the session runs without it.
             for index in indexes {
                 let mut event = index;
                 event["channel_id"] = serde_json::json!(c.channel_id);
                 cortex_core::lifecycle::event_tx(db, &i.task, "NATIVE_CODE_INDEX", event)?;
             }
-            Ok(())
+            Ok(i)
         })?
         .await
-        .map_err(|_| CoreError::Refused("session_host_closed"))?;
-    for (proxy, root) in late {
-        index_on_demand(Arc::downgrade(&proxy), root);
-    }
-    result
-}
-/// Index a checkout whose attach-time index failed, once the worker's own connection is up.
-/// Background, bounded and yielding to the worker's calls; a failure is final and silent
-/// (the tool stays offered and the worker may call `index_repository` itself).
-fn index_on_demand(proxy: std::sync::Weak<ExternalProxy>, root: PathBuf) {
-    tokio::spawn(async move {
-        for _ in 0..5 {
-            // Held weakly: the session ending must still shut its server down.
-            let Some(proxy) = proxy.upgrade() else { return };
-            if proxy.exited() {
-                return;
+        .map_err(|_| CoreError::Refused("session_host_closed"))??;
+    for attachment in attachments {
+        let Some(proxy) = &attachment.proxy else {
+            continue;
+        };
+        match &attachment.index {
+            Some(Ok(project)) => crate::native_code_intel::register_session(
+                &identity.task,
+                &credential.channel_id,
+                proxy,
+                &attachment.root,
+                project,
+                attachment.index_generation,
+            ),
+            Some(Err(reason)) if background_index_needed(reason) => {
+                attachment.late_index.get_or_init(|| {
+                    tokio::spawn(index_on_demand(
+                        Arc::downgrade(proxy),
+                        attachment.root.clone(),
+                        executor.clone(),
+                        credential.clone(),
+                        identity.clone(),
+                    ))
+                });
             }
-            let call = proxy
-                .runtime_call(
-                    "index_repository",
-                    serde_json::json!({"repo_path":root,"mode":"fast","persistence":false}),
-                    Duration::from_secs(10),
-                )
-                .await;
-            if call.as_ref().is_ok_and(|r| code_payload(r).is_some_and(|p| p["status"] == "indexed")) {
-                return;
-            }
-            drop(proxy);
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            _ => {}
         }
-    });
+    }
+    Ok(())
+}
+
+fn record_background_index(
+    db: &rusqlite::Connection,
+    credential: &cortex_core::channels::Credential,
+    expected: &cortex_core::channels::Identity,
+    mut event: Value,
+) -> CoreResult<()> {
+    let channel = &credential.channel_id;
+    let current = cortex_core::channels::authenticate(db, channel, credential.secret(), true)?;
+    if current.task != expected.task
+        || current.attempt != expected.attempt
+        || current.epoch != expected.epoch
+        || current.session != expected.session
+    {
+        return Err(CoreError::Refused("channel_identity_changed"));
+    }
+    event["channel_id"] = serde_json::json!(channel);
+    event["source"] = serde_json::json!("background");
+    cortex_core::lifecycle::event_tx(db, &current.task, "NATIVE_CODE_INDEX", event)?;
+    Ok(())
+}
+
+/// One bounded attempt through the attached connection. Publish its result
+/// to the same channel and register only the committed, successful index.
+async fn index_on_demand(
+    proxy: std::sync::Weak<ExternalProxy>,
+    root: PathBuf,
+    executor: Arc<cortex_core::store::executor::StoreExecutor>,
+    credential: cortex_core::channels::Credential,
+    identity: cortex_core::channels::Identity,
+) {
+    let Some(proxy) = proxy.upgrade() else { return };
+    let generation = crate::native_early_checks::shared().index_generation(&identity.task, &root);
+    let call = proxy
+        .runtime_call(
+            "index_repository",
+            serde_json::json!({"repo_path":root,"mode":"fast","persistence":false}),
+            Duration::from_secs(10),
+        )
+        .await;
+    let index = runtime_index_project(call);
+    let event = index_event(&root, &index);
+    let task = identity.task.clone();
+    let channel = credential.channel_id.clone();
+    let Ok(write) =
+        executor.write(move |db| record_background_index(db, &credential, &identity, event))
+    else {
+        return;
+    };
+    if let (Ok(Ok(())), Ok(project)) = (write.await, index) {
+        crate::native_code_intel::register_session(
+            &task, &channel, &proxy, &root, &project, generation,
+        );
+    }
 }
 impl Attachment {
     pub fn entry(&self) -> RelayEntry {
@@ -1650,6 +1815,10 @@ impl Attachment {
         self.broker.as_ref().unwrap().bind_engine(pid)
     }
     pub async fn shutdown(mut self) -> Result<(), Error> {
+        if let Some(job) = self.late_index.take() {
+            job.abort();
+            let _ = job.await;
+        }
         if let Some(b) = self.broker.take() {
             b.shutdown().await?;
         }
@@ -1664,6 +1833,9 @@ impl Attachment {
 }
 impl Drop for Attachment {
     fn drop(&mut self) {
+        if let Some(job) = self.late_index.take() {
+            job.abort();
+        }
         let _ = std::fs::remove_dir_all(&self.runtime);
     }
 }
@@ -1812,7 +1984,8 @@ mod tests {
         std::fs::remove_dir_all(base).unwrap();
     }
 
-    pub(super) static FAIL_INDEX: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    pub(super) static FAIL_INDEX: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
 
     fn attachment(index: Option<Result<String, &'static str>>) -> Attachment {
         Attachment {
@@ -1821,25 +1994,167 @@ mod tests {
             runtime: PathBuf::from("/nonexistent/cortex-test-runtime"),
             entry: None,
             index,
+            index_generation: 0,
+            late_index: Default::default(),
             root: PathBuf::from("/work/tree"),
             tools: 0,
             stderr_secrets: Vec::new(),
         }
     }
 
-    #[tokio::test]
-    async fn an_on_demand_index_holds_the_session_weakly_and_ends_when_it_is_gone() {
-        // A session that ended leaves nothing for the background index to keep alive.
-        index_on_demand(std::sync::Weak::new(), PathBuf::from("/work/tree"));
-        assert!(attachment(Some(Err("code_index_timeout"))).unindexed_session().is_none());
-        assert!(attachment(Some(Ok("p".into()))).unindexed_session().is_none());
+    #[test]
+    fn background_index_does_not_repeat_a_known_abort() {
+        assert!(background_index_needed("code_index_timeout"));
+        assert!(background_index_needed("code_index_unavailable"));
+        for reason in [
+            "code_index_aborted_before_publication",
+            "code_index_semantic_manifest_failed_before_publication",
+            "code_index_bootstrap_aborted_before_publication",
+            "containment_unavailable",
+        ] {
+            assert!(!background_index_needed(reason));
+        }
+    }
+
+    #[test]
+    fn background_index_updates_only_the_bound_capsule_and_rejects_late_results() {
+        use cortex_core::{
+            channels::{self, Principal},
+            lifecycle::{event_tx, TaskMachine},
+            OpenMode, ProjectKey, Store, StoreChannel,
+        };
+        struct Checkout(PathBuf);
+        impl Drop for Checkout {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let checkout = Checkout(scratch("background-index"));
+        let root = checkout.0.join("project");
+        let store = Store::open(
+            ProjectKey::new(&root, StoreChannel::Dev).unwrap(),
+            OpenMode::Initialize,
+        )
+        .unwrap();
+        let task = "background-index";
+        let owner = TaskMachine::new(&store)
+            .create(task, "working", "owner")
+            .unwrap();
+        let (credential, identity) = store
+            .write(|db| {
+                db.execute(
+                    "UPDATE runtime_tasks SET state='PLANNING' WHERE task_id=?",
+                    [task],
+                )?;
+                let c = channels::issue_tx(db, task, &owner, Principal::Coordinator)?;
+                channels::bind_session_tx(db, &c, "wire")?;
+                let identity = channels::authenticate(db, &c.channel_id, c.secret(), true)?;
+                for id in [c.channel_id.as_str(), "other"] {
+                    event_tx(
+                        db,
+                        task,
+                        "NATIVE_CODE_INDEX",
+                        json!({
+                            "channel_id":id,"state":"unavailable","reason":"code_index_timeout",
+                        }),
+                    )?;
+                }
+                Ok((c, identity))
+            })
+            .unwrap();
+        let read = |channel: &str| {
+            crate::native_context_tools::code_index(&store, channel, task)
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!(read(&credential.channel_id)["state"], "unavailable");
+        let publish = |project: &str| {
+            store.write(|db| {
+                record_background_index(
+                    db,
+                    &credential,
+                    &identity,
+                    index_event(&root, &Ok(project.to_owned())),
+                )
+            })
+        };
+        publish("indexed-checkout").unwrap();
+        assert_eq!(
+            read(&credential.channel_id),
+            json!({
+                "state":"fresh","project":"indexed-checkout","source":"background",
+            })
+        );
+        assert_eq!(read("other")["state"], "unavailable");
+        store
+            .write(|db| channels::revoke_tx(db, &credential.channel_id))
+            .unwrap();
+        assert!(publish("revoked").is_err());
+        assert_eq!(read(&credential.channel_id)["project"], "indexed-checkout");
+    }
+
+    #[test]
+    fn ambiguous_index_errors_cannot_bypass_manifest_log_validation() {
+        let body = json!({"status":"aborted_previous_preserved","project":"p",
+            "cause":"semantic_manifest_failed"})
+        .to_string();
+        for blocks in [
+            json!([{"type":"text","text":body},{"type":"text","text":"extra"}]),
+            json!([{"type":"other","text":body}]),
+        ] {
+            let mut result = json!({"isError":true,"content":blocks});
+            cortex_engine::external::annotate_runtime_index(&mut result, None);
+            assert_eq!(code_index_abort_reason(&result), None);
+            assert_eq!(
+                runtime_index_project(Ok(result)),
+                Err("code_index_unavailable")
+            );
+        }
+    }
+
+    #[test]
+    fn runtime_index_reports_only_bounded_causes_and_requires_a_project() {
+        for (error, expected) in [
+            (Error::Busy, "code_index_not_ready"),
+            (Error::Closed, "code_index_session_unavailable"),
+            (Error::Unknown, "code_index_timeout"),
+            (Error::Protocol, "code_index_protocol_error"),
+        ] {
+            assert_eq!(runtime_index_project(Err(error)), Err(expected));
+        }
+        let result = json!({"isError":true,"structuredContent":{
+            "status":"aborted_previous_preserved","project":"p",
+            "cause":"semantic_manifest_failed","detail":"private fixture"}});
+        let event = index_event(Path::new("/checkout"), &runtime_index_project(Ok(result)));
+        assert_eq!(event["stage"], "before_publication");
+        assert_eq!(event["cause"], "semantic_manifest_failed");
+        assert!(!event.to_string().contains("private fixture"));
+        for name in [
+            json!(""),
+            json!("bad\nname"),
+            json!("a".repeat(513)),
+            Value::Null,
+        ] {
+            let result = json!({"structuredContent":{"status":"indexed","project":name}});
+            assert_eq!(
+                runtime_index_project(Ok(result)),
+                Err("code_index_unavailable")
+            );
+        }
     }
 
     #[test]
     fn code_index_records_the_project_of_the_exact_checkout_or_why_there_is_none() {
-        let fresh = attachment(Some(Ok("work-tree".into()))).code_index().unwrap();
-        assert_eq!(fresh, json!({"state":"fresh","project":"work-tree","root":"/work/tree"}));
-        let failed = attachment(Some(Err("code_index_timeout"))).code_index().unwrap();
+        let fresh = attachment(Some(Ok("work-tree".into())))
+            .code_index()
+            .unwrap();
+        assert_eq!(
+            fresh,
+            json!({"state":"fresh","project":"work-tree","root":"/work/tree"})
+        );
+        let failed = attachment(Some(Err("code_index_timeout")))
+            .code_index()
+            .unwrap();
         assert_eq!(
             failed,
             json!({"state":"unavailable","reason":"code_index_timeout","root":"/work/tree"})
@@ -2408,6 +2723,265 @@ mod tests {
         std::fs::write(base.join("project/src/file"), "x").unwrap();
         base
     }
+    struct IndexTestPort(Channel);
+    impl ExternalCore for IndexTestPort {
+        fn authorize<'a>(
+            &'a self,
+            _: &'a Credentials,
+            _: &'a str,
+        ) -> cortex_engine::FutureResult<'a, Channel> {
+            Box::pin(async { Ok(self.0.clone()) })
+        }
+        fn reserve<'a>(
+            &'a self,
+            _: &'a Credentials,
+            _: &'a Channel,
+            _: &'a str,
+            _: Value,
+            _: String,
+        ) -> cortex_engine::FutureResult<'a, cortex_engine::external::Reservation> {
+            Box::pin(async { Ok(cortex_engine::external::Reservation::Dispatch) })
+        }
+        fn complete<'a>(
+            &'a self,
+            _: &'a Credentials,
+            _: &'a str,
+            _: Value,
+            _: Value,
+        ) -> cortex_engine::FutureResult<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    /// Exercise the pinned binary under the real bundled launch policy.
+    #[tokio::test]
+    #[ignore = "requires the bundled codebase-memory-mcp binary and Landlock"]
+    async fn pinned_index_private_inputs_preserve_publication() {
+        use cortex_engine::broker::Handler;
+
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let base = Cleanup(scratch("index-private-inputs"));
+        let root = base.0.join("project");
+        let home = base.0.join("home");
+        std::fs::create_dir(&home).unwrap();
+        // Keep this untracked and deliberately not ignored by the repository.
+        // Its contents must never enter the graph (even though the source should).
+        let private = "src/.credentials.json";
+        let fixture = r#"{"cortex_index_private_fixture":"not a real credential"}"#;
+        std::fs::write(root.join(private), fixture).unwrap();
+        std::fs::write(
+            root.join("src/lib.rs"),
+            "pub fn cortex_index_public_fixture() {}\n",
+        )
+        .unwrap();
+        let git = |args: &[&str]| {
+            assert!(
+                std::process::Command::new("/usr/bin/git")
+                    .env_clear()
+                    .env("HOME", &home)
+                    .current_dir(&root)
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success(),
+                "{args:?}"
+            );
+        };
+        git(&["init", "-q"]);
+        git(&["add", "src/lib.rs"]);
+
+        let binary = PathBuf::from(std::env::var_os("CORTEX_TEST_BUNDLED_CBM").unwrap());
+        let mut specs = builtin_specs(Path::new("/fixture/package/engines"));
+        specs["codebase-memory-mcp"]["command"] = json!(binary);
+        specs.as_object_mut().unwrap().remove("playwright");
+        let mut registry = Registry::parse(Some(&json!({"servers":specs})), home.clone()).unwrap();
+        registry.servers[0].built_in = true;
+        let server = &registry.servers[0];
+        let channel = worker();
+        let new_runtime = || {
+            let id = crate::native_effects::identity().unwrap();
+            let runtime = codebase_memory_runtime(
+                &root,
+                std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
+                &format!("cbi-{}", &id[..12]),
+            )
+            .unwrap();
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&runtime)
+                .unwrap();
+            Cleanup(runtime)
+        };
+
+        // The worker's explicit fast and moderate requests each bootstrap a
+        // fresh cache. Neither relies on automatic preparation having run.
+        for mode in ["fast", "moderate"] {
+            let runtime = new_runtime();
+            let (launch, sandbox) = registry
+                .prepare(server, binary.clone(), &channel, &root, &[], &runtime.0)
+                .unwrap();
+            let log = open_code_index_log(&runtime.0);
+            let proxy = ExternalProxy::launch_contained(
+                launch,
+                Credentials::new(
+                    "ch_0123456789ab".into(),
+                    root.clone(),
+                    "fixture-credentials-0001".into(),
+                )
+                .unwrap(),
+                Arc::new(IndexTestPort(channel.clone())),
+                server.grants(),
+                Arc::new(sandbox.unwrap()),
+            )
+            .await
+            .unwrap()
+            .with_code_index_log(log);
+            let proxy = Arc::new(proxy);
+            let ask = |id, name, arguments| {
+                json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
+                "params":{"name":name,"arguments":arguments}})
+            };
+            let index = |id| {
+                ask(
+                    id,
+                    "index_repository",
+                    json!({"repo_path":root,"mode":mode,"persistence":false}),
+                )
+            };
+            let query = |id, project: &str, pattern: &str| {
+                ask(
+                    id,
+                    "search_graph",
+                    json!({"project":project,"name_pattern":pattern}),
+                )
+            };
+            let actions = async {
+                proxy
+                    .handle(
+                        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+                            "protocolVersion":"2025-06-18","capabilities":{},
+                            "clientInfo":{"name":"fixture","version":"1"}
+                        }}),
+                    )
+                    .await
+                    .unwrap();
+                proxy
+                    .handle(json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
+                    .await
+                    .unwrap();
+                proxy
+                    .handle(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}))
+                    .await
+                    .unwrap();
+                let indexed = proxy.handle(index(3)).await.unwrap().unwrap();
+                let indexed = code_payload(&indexed["result"]).expect("explicit index succeeded");
+                assert_eq!(indexed["status"], "indexed");
+                let project = indexed["project"].as_str().unwrap();
+                let task = "pinned-index";
+                crate::native_code_intel::register_session(task, mode, &proxy, &root, project, 2);
+                assert_eq!(
+                    crate::native_code_intel::index_coverage(task, mode, &root),
+                    2
+                );
+                assert_eq!(
+                    crate::native_code_intel::index_coverage(task, "other", &root),
+                    0
+                );
+                assert_eq!(
+                    crate::native_code_intel::index_coverage(task, mode, &home),
+                    0
+                );
+                let hit = proxy
+                    .handle(query(4, project, "^cortex_index_public_fixture$"))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(hit["result"]["isError"], false);
+                assert!(hit["result"]
+                    .to_string()
+                    .contains("cortex_index_public_fixture"));
+                let hidden = proxy
+                    .handle(query(5, project, "^cortex_index_private_fixture$"))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(hidden["result"]["isError"], false);
+                assert!(!hidden["result"]
+                    .to_string()
+                    .contains("src/.credentials.json"));
+
+                // The pinned indexer's project-local negation overrides the
+                // global ignore, but not the Landlock read denial.
+                std::fs::write(root.join(".cbmignore"), "!src/.credentials.json\n").unwrap();
+                let aborted = proxy.handle(index(6)).await.unwrap().unwrap();
+                let failure = &aborted["result"]["structuredContent"];
+                assert_eq!(failure["status"], "index_refresh_aborted", "{failure}");
+                assert_eq!(failure["stage"], "before_publication");
+                assert_eq!(failure["cause"], "semantic_manifest_failed", "{failure}");
+                assert_eq!(failure["previous_index_available"], true);
+                let refreshed = proxy
+                    .runtime_call(
+                        "index_repository",
+                        json!({"repo_path":root,"mode":mode,"persistence":false}),
+                        Duration::from_secs(10),
+                    )
+                    .await;
+                assert_eq!(
+                    runtime_index_project(refreshed),
+                    Err("code_index_semantic_manifest_failed_before_publication")
+                );
+                let graph = proxy
+                    .handle(query(7, project, "^cortex_index_public_fixture$"))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(graph["result"]["isError"], false);
+                assert!(graph["result"]
+                    .to_string()
+                    .contains("cortex_index_public_fixture"));
+                std::fs::remove_file(root.join(".cbmignore")).unwrap();
+            };
+            let result = tokio::time::timeout(Duration::from_secs(30), actions).await;
+            Arc::try_unwrap(proxy)
+                .ok()
+                .unwrap()
+                .shutdown()
+                .await
+                .unwrap();
+            result.expect("bounded explicit index exchange");
+        }
+
+        // Cold automatic failure has no prior graph. Its bounded cause is what
+        // record_offered puts on NATIVE_CODE_INDEX and the capsule reads back.
+        std::fs::write(root.join(".cbmignore"), "!src/.credentials.json\n").unwrap();
+        let runtime = new_runtime();
+        let (launch, sandbox) = registry
+            .prepare(server, binary, &channel, &root, &[], &runtime.0)
+            .unwrap();
+        let log = open_code_index_log(&runtime.0);
+        let failed = prepare_code_index(&launch, Arc::new(sandbox.unwrap()), log.as_ref()).await;
+        assert_eq!(
+            failed,
+            Err("code_index_semantic_manifest_failed_before_publication")
+        );
+        let index = attachment(Some(failed)).code_index().unwrap();
+        assert_eq!(index["state"], "unavailable");
+        assert_eq!(index["stage"], "before_publication");
+        assert_eq!(index["cause"], "semantic_manifest_failed");
+        assert!(!index.to_string().contains(".credentials.json"));
+        assert_eq!(
+            std::fs::read_to_string(root.join(private)).unwrap(),
+            fixture
+        );
+        assert!(!root.join(".codebase-memory").exists());
+    }
+
     /// Run with the staged package executable, not an owner installation or account.
     #[tokio::test]
     #[ignore = "requires the bundled codebase-memory-mcp binary and Landlock"]
@@ -2464,16 +3038,25 @@ mod tests {
         specs.as_object_mut().unwrap().remove("playwright");
         let mut registry = Registry::parse(Some(&json!({"servers": specs})), home).unwrap();
         registry.servers[0].built_in = true;
-        let facts = crate::native_code_intel::facts(&registry, &root, Some(head.trim()), true, true).await;
-        let affected = facts.affected.unwrap_or_else(|| panic!("skipped: {:?}", facts.skipped));
+        let facts =
+            crate::native_code_intel::facts(&registry, &root, Some(head.trim()), true, true).await;
+        let affected = facts
+            .affected
+            .unwrap_or_else(|| panic!("skipped: {:?}", facts.skipped));
         let lines = affected["lines"].as_array().unwrap();
         assert_eq!(lines.len(), 1, "{affected}");
         let line = lines[0].as_str().unwrap();
-        assert!(line.contains("helper") && line.contains("caller_a") && line.contains("caller_b"), "{line}");
+        assert!(
+            line.contains("helper") && line.contains("caller_a") && line.contains("caller_b"),
+            "{line}"
+        );
         assert!(line.starts_with("low "), "{line}");
         // The pinned server selects no tests without coverage data: no hint, and a reason.
         assert!(facts.tests.is_none());
-        assert_eq!(facts.skipped, [("test_impact_hint", "test_selection_unavailable")]);
+        assert_eq!(
+            facts.skipped,
+            [("test_impact_hint", "test_selection_unavailable")]
+        );
         // The session's private runtime is gone and the checkout holds no index files.
         assert!(!root.join(".codebase-memory").exists());
     }
@@ -2501,7 +3084,11 @@ mod tests {
         let root = base.0.join("project");
         let home = base.0.join("home");
         std::fs::create_dir(&home).unwrap();
-        std::fs::write(root.join("src/lib.rs"), "pub fn cortex_search_fixture() {}\n").unwrap();
+        std::fs::write(
+            root.join("src/lib.rs"),
+            "pub fn cortex_search_fixture() {}\n",
+        )
+        .unwrap();
         let binary =
             PathBuf::from(std::env::var_os("CORTEX_TEST_BUNDLED_CBM").expect("staged CBM path"));
         let mut specs = builtin_specs(Path::new("/fixture/package/engines"));
@@ -2522,8 +3109,16 @@ mod tests {
         // 0.13.0 alike), which containment refuses. While this holds search_code stays
         // out of the grants; when it starts working contained, grant it and flip this.
         assert_eq!(results[0]["isError"], true, "{}", results[0]);
-        assert!(results[0].to_string().contains("cannot create temp file"), "{}", results[0]);
-        assert_eq!(listing(), before, "search_code wrote to the host's system temp");
+        assert!(
+            results[0].to_string().contains("cannot create temp file"),
+            "{}",
+            results[0]
+        );
+        assert_eq!(
+            listing(),
+            before,
+            "search_code wrote to the host's system temp"
+        );
     }
 
     /// Run with the staged package executable, not an owner installation or account.
@@ -2531,37 +3126,7 @@ mod tests {
     #[ignore = "requires the bundled codebase-memory-mcp binary and Landlock"]
     async fn cold_read_only_review_resolves_a_checkout_symbol() {
         use cortex_engine::broker::Handler;
-        use cortex_engine::external::Reservation;
 
-        struct Port;
-        impl ExternalCore for Port {
-            fn authorize<'a>(
-                &'a self,
-                _: &'a Credentials,
-                _: &'a str,
-            ) -> cortex_engine::FutureResult<'a, Channel> {
-                Box::pin(async { Ok(reviewer()) })
-            }
-            fn reserve<'a>(
-                &'a self,
-                _: &'a Credentials,
-                _: &'a Channel,
-                _: &'a str,
-                _: Value,
-                _: String,
-            ) -> cortex_engine::FutureResult<'a, Reservation> {
-                Box::pin(async { Ok(Reservation::Dispatch) })
-            }
-            fn complete<'a>(
-                &'a self,
-                _: &'a Credentials,
-                _: &'a str,
-                _: Value,
-                _: Value,
-            ) -> cortex_engine::FutureResult<'a, ()> {
-                Box::pin(async { Ok(()) })
-            }
-        }
         fn reviewer() -> Channel {
             Channel {
                 profile: Some("worker-code-reviewer".into()),
@@ -2582,6 +3147,11 @@ mod tests {
         let source = root.join("src/lib.rs");
         let body = "pub fn cortex_cold_review_fixture() {}\n";
         std::fs::write(&source, body).unwrap();
+        std::fs::write(
+            root.join("src/.credentials.json"),
+            r#"{"private_fixture":true}"#,
+        )
+        .unwrap();
         for args in [&["init", "-q"][..], &["add", "src/lib.rs"][..]] {
             assert!(std::process::Command::new("/usr/bin/git")
                 .env_clear()
@@ -2629,7 +3199,7 @@ mod tests {
         let bad = ExternalProxy::launch_contained(
             launch,
             credentials().unwrap(),
-            Arc::new(Port),
+            Arc::new(IndexTestPort(channel.clone())),
             registry.servers[0].grants(),
             Arc::new(sandbox.unwrap()),
         )
@@ -2666,7 +3236,7 @@ mod tests {
                 &root,
                 Path::new("/usr/bin/true"),
                 &credentials,
-                Arc::new(Port),
+                Arc::new(IndexTestPort(channel.clone())),
                 &mut attachments,
             )
             .await;
@@ -2749,7 +3319,9 @@ mod tests {
                     }}),
                 ))
                 .await?;
-            if after.as_ref().map(|r| &r["result"]["isError"]) == Some(&json!(true)) || after.is_none() {
+            if after.as_ref().map(|r| &r["result"]["isError"]) == Some(&json!(true))
+                || after.is_none()
+            {
                 return Err(Error::Protocol);
             }
             Ok::<_, Error>((listed, query))
@@ -2772,7 +3344,7 @@ mod tests {
                 &root,
                 Path::new("/usr/bin/true"),
                 &credentials,
-                Arc::new(Port),
+                Arc::new(IndexTestPort(channel.clone())),
                 &mut unindexed,
             )
             .await;
@@ -2780,7 +3352,10 @@ mod tests {
         outcome.expect("a failed index must not withhold the server");
         let unindexed = unindexed.pop().unwrap();
         assert_eq!(unindexed.code_index().unwrap()["state"], "unavailable");
-        assert_eq!(unindexed.offered().unwrap()["server"], "codebase-memory-mcp");
+        assert_eq!(
+            unindexed.offered().unwrap()["server"],
+            "codebase-memory-mcp"
+        );
         unindexed.shutdown().await.unwrap();
         let (listed, query) = checked
             .expect("cold review exchange timed out")

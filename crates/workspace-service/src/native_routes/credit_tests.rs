@@ -917,11 +917,17 @@ fn the_assistant_sets_an_opencode_route_aside_and_takes_the_next_codex_or_claude
     let mut asked = Vec::new();
     let chosen = super::first_without_opencode(4, |holds| {
         asked.push(holds.unavailable.len());
-        Ok(Some(if holds.unavailable.iter().any(|h| h["connection_id"] == "cn_oc") {
-            route("cn_codex", "codex-acp")
-        } else {
-            route("cn_oc", "opencode")
-        }))
+        Ok(Some(
+            if holds
+                .unavailable
+                .iter()
+                .any(|h| h["connection_id"] == "cn_oc")
+            {
+                route("cn_codex", "codex-acp")
+            } else {
+                route("cn_oc", "opencode")
+            },
+        ))
     })
     .unwrap()
     .unwrap();
@@ -937,5 +943,7 @@ fn the_assistant_sets_an_opencode_route_aside_and_takes_the_next_codex_or_claude
     assert!(none.is_none());
     assert!(count <= 3);
     // A strategy with no route stays no route.
-    assert!(super::first_without_opencode(2, |_| Ok(None)).unwrap().is_none());
+    assert!(super::first_without_opencode(2, |_| Ok(None))
+        .unwrap()
+        .is_none());
 }

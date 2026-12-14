@@ -108,6 +108,31 @@ verification and completion. Review and verification bind to the integrated
 state of the intended checkout. An eligible independent reviewer blocked by a
 canonical writer can inspect a verified, read-only snapshot instead. The
 runtime rechecks the review input before accepting the canonical result.
+Before provisioning a new copy, Cortex checks recorded write paths, command
+changes and review dependencies against the copy’s scope. For an ignored input
+outside that scope, Cortex can copy the exact regular file when the reviewer
+has read access and the latest worker write and successful request agree on
+the path and SHA-256. A missing receipt or insufficient access defers the copy
+(`review_worktree_ignored_input_outside_scope`). Different bytes trigger
+`review_worktree_ignored_input_changed`. The review then rejoins the queue
+for the canonical checkout. The runtime checks the copied files and their
+modes against the journal and rechecks the originals before binding.
+Whole-checkout review still requires the complete inventory to match.
+When a private review copy is rejected, its deferral names the failed observation,
+binding, head, inventory or bound-path guard. The fallback to live review
+checks the exact nonempty lease when available and can proceed alongside a
+writer on disjoint paths. When that lease is unavailable, the fallback waits
+for canonical writers. The admission recheck can release the wait without a
+new plan, owner answer or spent review attempt. The original comparison guards
+still apply. Inventory and
+bound-path deferrals include aggregate difference counts. After external
+drift exhausts the live review budget, one more capture can run when a
+recorded writer has released the checkout or a later live review has become
+unstable. Selection consumes the retry and records which input changed.
+The private input preserves the visible empty-directory inventory, including
+removal of empty clone directories left by deleted tracked files. The retained
+source digest binds that inventory. A later unrecorded directory change keeps
+the private copy in custody instead of allowing cleanup or acceptance.
 If the source changes during capture, a single fresh attempt is available
 while the canonical writer still holds the checkout.
 [Shared offline verification](../../project/shared-verification.md) describes
@@ -144,6 +169,28 @@ is settled as follows:
 
 When the runtime settles every unresolved copy this way, the plan is judged
 in the same submission instead of being held.
+
+A cancelled assignment whose checkout was rebound at a dependency checkpoint
+uses the same exact runtime lineage as an original binding. Its unaccepted
+changes are kept separately, so a cleared assignment reference does not leave
+that copy blocking later plans. Completed copies waiting for transfer keep
+their transfer requirement.
+Both ordinary retry records and dependency-checkpoint records bind the exact
+relinquished assignment. A dependency record using its direct assignment field
+is eligible only with the recorded dependency-checkpoint reason and matching
+creation, binding, node and revision; ambiguous identities remain unresolved.
+
+When a submission still has to wait for runtime-owned copy settlement,
+`PLAN_SUBMISSION_HELD` records the affected copies, task revision and owner
+epoch. The driver rechecks the normal disposition route without another model
+turn. This wait consumes neither the coordinator continuation budget nor the
+post-consultation plan budget. Once the wait settles,
+`PLAN_SUBMISSION_WAIT_SETTLED` lets ordinary planning resume with a fresh
+continuation budget. A changed owner, revision or non-planning task state cannot
+reuse the old wait. A specific owner decision, when required by existing custody
+rules, keeps its normal question route. If a recheck discovers lost accepted work,
+the settlement retains the refused submission and lost-work details in the fresh
+coordinator capsule; ending the wait supplies no completion credit.
 
 A recorded assignment copy that the runtime can no longer reach is settled by
 the runtime before it judges the next plan; the owner is never asked to repair
@@ -213,11 +260,12 @@ and connection capacity allow. Nodes over a configured per-task ceiling remain
 pending. A connection's `max_concurrent_sessions` setting ranges from 1 through
 64. Coordinators never take a worker slot. One writer holds an overlapping
 scope on each checkout. When a project-change review has a complete authoritative path
-binding, its lease covers those literal checkout-relative paths from review
-admission through verdict; disjoint writers may proceed, while overlapping
-workers and owner Code edits wait. Incomplete attribution, unsafe or excessive
-path sets, observed unresolved effects and legacy review bindings keep the
-checkout-root lease. Runtime verification and reconciliation retain full-checkout
+binding, its lease covers those literal checkout-relative paths and observed
+input dependencies from admission through verdict. Disjoint writers may
+proceed, while overlapping workers and owner Code edits wait. When the exact
+lease is unavailable, the runtime can fall back to effective execution scopes
+or the checkout root. An unresolved effect still requires reconciliation.
+Runtime verification and reconciliation retain full-checkout
 holds, since host commands can read the whole project.
 Verification that runs host commands needs a stable checkout even without
 recorded changes. Sprint plan reviews, sprint revision reviews and reviews with

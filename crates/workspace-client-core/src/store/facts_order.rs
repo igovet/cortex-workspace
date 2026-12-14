@@ -81,7 +81,12 @@ impl FactsReadOrder {
             position.tasks.insert(task.task_id.clone(), order);
             update.repository = previous.map_or(ReadState::Unread, |old| old.repository.clone());
             let mut rows = previous.map_or_else(Vec::new, |old| old.tasks.clone());
-            replace(&mut rows, &task.task_id, update.tasks.pop());
+            let overlay = update.tasks.pop();
+            // An execution read without a bound overlay observes workers, not
+            // the absence of an already confirmed task or result overlay.
+            if overlay.is_some() || !matches!(&authority, FactsAuthority::Execution(_)) {
+                replace(&mut rows, &task.task_id, overlay);
+            }
             update.tasks = rows;
         } else {
             position.full = Some(order);

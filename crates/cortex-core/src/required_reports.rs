@@ -64,21 +64,31 @@ fn hex(value: &str, len: usize) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-fn exact_edition(db: &Connection, task: &str, id: &str, sha: &str) -> CoreResult<bool> {
-    Ok(db.query_row(
-        "SELECT count(*)=1 AND min(e.digest)=?3 FROM reports r JOIN editions e ON e.report_id=r.id
+fn edition_size(db: &Connection, task: &str, id: &str, sha: &str) -> CoreResult<Option<u64>> {
+    Ok(db
+        .query_row(
+            "SELECT CASE WHEN count(*)=1 AND min(e.digest)=?3 THEN min(e.size_bytes) END
+         FROM reports r JOIN editions e ON e.report_id=r.id
          WHERE r.task_id=?1 AND r.id=?2 AND r.kind='report'",
-        (task, id, sha),
-        |r| r.get(0),
-    )?)
+            (task, id, sha),
+            |r| r.get::<_, Option<i64>>(0),
+        )?
+        .and_then(|bytes| u64::try_from(bytes).ok()))
 }
 
 pub(crate) fn validate_existing(db: &Connection, task: &str, plan: &Value) -> CoreResult<()> {
     for node in plan["tasks"].as_array().into_iter().flatten() {
         for entry in node["required_reports"].as_array().into_iter().flatten() {
             if let (Some(id), Some(sha)) = (entry["report_id"].as_str(), entry["sha256"].as_str()) {
-                if !exact_edition(db, task, id, sha)? {
-                    return refuse("required_report_unavailable");
+                let bytes = edition_size(db, task, id, sha)?
+                    .ok_or(CoreError::Refused("required_report_unavailable"))?;
+                // A UTF-8 character occupies at least one byte. Reject only a
+                // provably impossible range. The reader checks actual characters.
+                if entry["section"]["end"]
+                    .as_u64()
+                    .is_some_and(|end| end > bytes)
+                {
+                    return refuse("required_report_section_unavailable");
                 }
             }
         }
@@ -122,6 +132,13 @@ pub fn selected(db: &Connection, task: &str, node: &str) -> CoreResult<Vec<Value
                  HAVING count(*)=1",
                 (task, revision, source), |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
             ).optional()?;
+            let identity = match identity {
+                Some(_) => identity,
+                None => crate::lifecycle::plan::recovery_execution::retained_dependency(
+                    db, task, revision, source,
+                )?
+                .map(|r| (r.report, r.digest, r.event)),
+            };
             if let Some((id, sha, event)) = identity {
                 bound["report_id"] = json!(id);
                 bound["sha256"] = json!(sha);
@@ -129,7 +146,7 @@ pub fn selected(db: &Connection, task: &str, node: &str) -> CoreResult<Vec<Value
             }
         }
         let available = match (bound["report_id"].as_str(), bound["sha256"].as_str()) {
-            (Some(id), Some(sha)) => exact_edition(db, task, id, sha)?,
+            (Some(id), Some(sha)) => edition_size(db, task, id, sha)?.is_some(),
             _ => false,
         };
         bound["binding_event"] = json!(after);

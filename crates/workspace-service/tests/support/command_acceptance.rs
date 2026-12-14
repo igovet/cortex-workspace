@@ -28,6 +28,11 @@ const CHECK_BODY: &str = r#"
                 # Read-only commands cannot write the checkout.
                 if (: > checkout-output) 2>/dev/null; then exit 32; fi
                 case "$TMPDIR" in /*) ;; *) exit 33;; esac
+                test "$CARGO_TARGET_DIR" = "$TMPDIR/target" || exit 34
+                test "$CARGO_BUILD_BUILD_DIR" = "$CARGO_TARGET_DIR" || exit 35
+                test "$CARGO_INCREMENTAL" = 0 || exit 36
+                mkdir -p "$CARGO_TARGET_DIR/debug"
+                : > "$CARGO_TARGET_DIR/debug/.cargo-lock"
                 cc src/main.c -o "$TMPDIR/fixture"
                 "$TMPDIR/fixture"
             "#;
@@ -602,6 +607,170 @@ pub(super) async fn auto_outside_matrix() {
         d.shutdown().await.unwrap();
         close(h).await;
     }
+    bound_task_outside_command().await;
+}
+
+// Use the saved-draft Start path, not running_worker's injected access event.
+// The fake engine receives a route, but the owner chose only task access.
+pub(super) async fn bound_task_outside_command() {
+    use cortex_core::{access, ownership::OwnerEpoch, permission_decisions, workspace};
+
+    let p = Project::new();
+    let h = p.host().await;
+    let store = p.store();
+    store
+        .write(|db| {
+            db.execute(
+                "INSERT INTO workspace_projects VALUES ('p',?,'owner','now',1)",
+                [p.0.to_str().unwrap()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let protocol = json!({"major":1,"minor":workspace_protocol::WIRE_MINOR});
+    let drafted = workspace::create_draft(&store, "p", "owner", &json!({
+        "protocol":protocol,"projectId":"p","actorId":"owner","operation":"tasks.create",
+        "requestId":"create","target":"p","expectedVersion":"0","ownerEpoch":null,
+        "payload":{"description":"Bound outside command","checkout":{"kind":"main"},
+                   "settings":{"model":"","effort":"","mode":"guarded","language":"en"}}
+    })).unwrap();
+    let draft = drafted.receipt["target"].as_str().unwrap();
+    let settings = json!({"settings":{"model":"","effort":"","mode":"auto","language":"en"}});
+    let version = cortex_core::workspace::edits::change(
+        &store, "p", draft,
+        cortex_core::workspace::edits::Change::Edit { expected: "1", payload: &settings },
+    ).unwrap().unwrap();
+    let started = workspace::start_native(&store, "p", "owner", &json!({
+        "protocol":protocol,"projectId":"p","actorId":"owner","operation":"tasks.start",
+        "requestId":"start","target":drafted.receipt["target"],"expectedVersion":version,
+        "ownerEpoch":null,"payload":{}
+    })).unwrap();
+    let task = started["task"].as_str().unwrap();
+    let owner = OwnerEpoch {
+        owner: started["owner"]["owner"].as_str().unwrap().into(),
+        epoch: started["owner"]["epoch"].as_i64().unwrap(),
+    };
+    let session = store.write(|db| {
+        let session: String = db.query_row(
+            "SELECT acp_session_id FROM workspace_executions WHERE runtime_task_id=?",
+            [task],
+            |r| r.get(0),
+        )?;
+        assert_eq!(access::current(db, task)?, "auto");
+        db.execute("UPDATE runtime_tasks SET state='EXECUTING',revision=1 WHERE task_id=?", [task])?;
+        db.execute("INSERT INTO runtime_nodes VALUES (?,1,'n','worker-backend-dev','Work','[]','[]','execution','running','a',NULL)", [task])?;
+        Ok(session)
+    }).unwrap();
+    let mut route = p.route();
+    route.launch.credential_directory = p.0.join("fixture-account");
+    fs::create_dir(&route.launch.credential_directory).unwrap();
+    let d = h
+        .dispatch(
+            task.into(),
+            owner,
+            SessionRole::Worker {
+                assignment: "a".into(),
+            },
+            route,
+        )
+        .await
+        .unwrap();
+
+    let marker = p.0.join("count");
+    let args = |key| json!({"argv":["/bin/sh","-ec","printf run >> count"],"request_key":key});
+    let complete = json!({"/result/isError":false,
+        "/result/structuredContent/profile":"outside_confirmed",
+        "/result/structuredContent/exit_code":0});
+    let denied = json!({"/result/isError":true,
+        "/result/content/0/text":"outside_action_not_confirmed"});
+    checked(&d, "outside_command", &args("bound-auto"), complete.clone()).await;
+    assert_eq!(fs::read_to_string(&marker).unwrap(), "run");
+    store.read(|db| {
+        let count: i64 = db.query_row(
+            "SELECT count(*) FROM runtime_events WHERE task_id=? AND type='NATIVE_PERMISSION_DECISION_OPENED'",
+            [task], |r| r.get(0),
+        )?;
+        assert_eq!(count, 0, "saved Auto opened a Workspace permission card");
+        let (mode, decider): (String, String) = db.query_row(
+            "SELECT json_extract(payload_json,'$.mode'), json_extract(payload_json,'$.decider')
+             FROM runtime_events WHERE task_id=? AND type='NATIVE_OUTSIDE_SETTLED'
+             AND json_extract(payload_json,'$.request_key')='bound-auto'",
+            [task], |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!((mode.as_str(), decider.as_str()), ("auto", "mode:auto"));
+        Ok(())
+    }).unwrap();
+
+    // The normal command entry point derives a host request in Auto; replay must not execute twice.
+    let reroute = json!({"argv":["/bin/sh","-ec","printf run >> rerouted"],"request_key":"bound-reroute"});
+    let rerouted = json!({"/result/isError":false,
+        "/result/structuredContent/rerouted/reason":"auto_host",
+        "/result/structuredContent/exit_code":0});
+    checked(&d, "command_run", &reroute, rerouted.clone()).await;
+    checked(&d, "command_run", &reroute, rerouted).await;
+    assert_eq!(fs::read_to_string(p.0.join("rerouted")).unwrap(), "run");
+    store.read(|db| {
+        let count: i64 = db.query_row(
+            "SELECT count(*) FROM runtime_events WHERE task_id=? AND type='NATIVE_OUTSIDE_SETTLED'
+             AND json_extract(payload_json,'$.request_key')='bound-reroute.host'
+             AND json_extract(payload_json,'$.mode')='auto'", [task], |r| r.get(0))?;
+        assert_eq!(count, 1);
+        let cards: i64 = db.query_row(
+            "SELECT count(*) FROM runtime_events WHERE task_id=? AND type='NATIVE_PERMISSION_DECISION_OPENED'",
+            [task], |r| r.get(0))?;
+        assert_eq!(cards, 0);
+        Ok(())
+    }).unwrap();
+
+    store
+        .write(|db| access::switch_tx(db, task, "guarded", &session, "native_owner_settings"))
+        .unwrap();
+    for (key, allow, before, expected) in [
+        ("bound-allow", true, "run", complete),
+        ("bound-deny", false, "runrun", denied.clone()),
+    ] {
+        let request = args(key);
+        let turn = checked(&d, "outside_command", &request, expected);
+        let decide = async {
+            let question = loop {
+                let question = store.read(|db| {
+                    let mut rows = db.prepare(
+                        "SELECT id FROM pending_questions WHERE task_id=? AND status='open'
+                         AND dedup_key LIKE 'native_permission:%'",
+                    )?;
+                    let mut rows = rows.query([task])?;
+                    Ok(rows.next()?.map(|row| row.get::<_, String>(0)).transpose()?)
+                }).unwrap();
+                if let Some(question) = question {
+                    break question;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            };
+            assert_eq!(fs::read_to_string(&marker).unwrap(), before);
+            store.write(|db| {
+                let (details, _) = permission_decisions::details_tx(db, task, &question)?;
+                assert_eq!(details["access"], "guarded");
+                assert_eq!(details["rule"], "outside_command");
+                assert_eq!(details["operation"], "run");
+                assert_eq!(details["reason_text"], "it runs outside the sandbox");
+                assert!(permission_decisions::answer_tx(db, task, &question, allow)?);
+                Ok(())
+            }).unwrap();
+        };
+        tokio::join!(turn, decide);
+        assert_eq!(fs::read_to_string(&marker).unwrap(), "runrun");
+    }
+
+    // A later mode selection is not consent for an exact, previously denied request.
+    store
+        .write(|db| access::switch_tx(db, task, "auto", &session, "native_owner_settings"))
+        .unwrap();
+    checked(&d, "outside_command", &args("bound-deny"), denied).await;
+    assert_eq!(fs::read_to_string(&marker).unwrap(), "runrun");
+    d.shutdown().await.unwrap();
+    drop(store);
+    close(h).await;
+    println!("saved Workspace Auto and guarded outside-command card and denial replay passed");
 }
 
 type Card = (String, Value, oneshot::Sender<&'static str>);

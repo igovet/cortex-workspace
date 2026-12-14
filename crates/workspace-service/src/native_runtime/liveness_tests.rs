@@ -19,7 +19,10 @@ async fn open(root: &std::path::Path) -> Arc<Runtime> {
 /// How long the fixture task has been idle: past the liveness grace and well under the stall threshold, so a slow
 /// restart between setup and the sweep never turns the liveness recovery under test into a stall question.
 const IDLE: i64 = 300;
-const _: () = assert!(IDLE > cortex_core::lifecycle::liveness::GRACE_SECS && IDLE + 120 < cortex_core::lifecycle::stall::STALL_SECS);
+const _: () = assert!(
+    IDLE > cortex_core::lifecycle::liveness::GRACE_SECS
+        && IDLE + 120 < cortex_core::lifecycle::stall::STALL_SECS
+);
 
 /// An EXECUTING task whose recorded events are `age` seconds old.
 async fn executing(runtime: &Runtime, age: i64) {
@@ -111,7 +114,8 @@ async fn an_executing_task_without_a_driver_is_handed_to_its_coordinator_and_rep
 
 #[tokio::test]
 async fn a_recovery_that_returns_the_task_to_executing_waits_out_its_backoff() {
-    let root = std::env::temp_dir().join(format!("liveness-backoff-{}", crate::identity().unwrap()));
+    let root =
+        std::env::temp_dir().join(format!("liveness-backoff-{}", crate::identity().unwrap()));
     std::fs::create_dir(&root).unwrap();
     let runtime = open(&root).await;
     executing(&runtime, IDLE).await;
@@ -178,7 +182,8 @@ async fn a_task_waiting_on_the_owner_or_driven_is_left_alone() {
 
 #[tokio::test]
 async fn a_restart_finds_the_violation_again() {
-    let root = std::env::temp_dir().join(format!("liveness-restart-{}", crate::identity().unwrap()));
+    let root =
+        std::env::temp_dir().join(format!("liveness-restart-{}", crate::identity().unwrap()));
     std::fs::create_dir(&root).unwrap();
     let first = open(&root).await;
     executing(&first, IDLE).await;

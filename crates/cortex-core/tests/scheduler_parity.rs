@@ -111,8 +111,13 @@ fn peer_messages_bind_both_tasks_and_reply_without_owner_steering() {
             assert_eq!(scoped["tasks"].as_array().unwrap().len(),1);
             assert_eq!(scoped["tasks"][0]["task_id"],expected);
         }
-        let context=call("t",json!({"action":"context","target_task_id":"wt_b"}))?;
+        let context=call("t",json!({"action":"context","target_task_id":discover["tasks"][0]["task_id"]}))?;
+        assert_eq!(context["task_id"],"b");
         assert_eq!(context["summary"]["goal"],"Objective of b");
+        for id in ["wt_t", "t"] {
+            assert_eq!(call("t",json!({"action":"context","target_task_id":id})).unwrap_err().code(),"peer_target_self");
+        }
+        assert_eq!(call("t",json!({"action":"context","target_task_id":"unknown"})).unwrap_err().code(),"peer_target_outside_project");
         let message=json!({"action":"send","request_key":"ask","target_task_id":"wt_b","body":"Ready?"});
         let sent=call("t",message.clone())?;
         assert_eq!(sent,call("t",message.clone())?);
@@ -2115,178 +2120,531 @@ fn peer_yield_keeps_exact_custody_and_honors_owner_pause_across_reopen() {
 }
 
 #[test]
-fn early_dependency_checkpoint_releases_only_after_settlement_and_resumes_once() {
+fn parallel_scope_request_checkpoints_only_the_caller_and_preserves_coordinator_input() {
     use cortex_core::channels::{self, Principal};
-    use cortex_core::lifecycle::waits::dependency;
-    let (project, store, owner) = setup();
-    let (consumer, worker_channel, reservation, wait_id) = store
+    use cortex_core::lifecycle::{domain, waits::dependency};
+    let (_project, store, owner) = setup();
+    store
         .write(|db| {
-            node(db, "t", "consumer", "worker-backend-dev", &["src"], &[])?;
-            let consumer = claim_ready_tx(db, "t", &owner, "native-host", &Allow)?
-                .pop()
-                .unwrap();
-            node(db, "t", "producer", "worker-backend-dev", &["api"], &[])?;
-            node(
-                db,
-                "t",
-                "circular",
-                "worker-backend-dev",
-                &["tests"],
-                &["consumer"],
-            )?;
-            let worker = channels::issue_tx(
-                db,
-                "t",
-                &owner,
-                Principal::Worker {
-                    assignment: &consumer,
-                },
-            )?;
-            channels::bind_session_tx(db, &worker, "worker-session")?;
-            let i = channels::authenticate(db, &worker.channel_id, worker.secret(), true)?;
-            db.execute(
-                "INSERT INTO large_outputs VALUES ('lo_checkpoint','t',?,'terminal',NULL,
-                 'checkpoint.bin',3,0,0,NULL,NULL,'now')",
-                [&worker.channel_id],
-            )?;
-            db.execute(
-                "INSERT INTO runtime_requests VALUES ('t','check',?,'command_run','bound',?)",
-                (
-                    &worker.channel_id,
-                    json!({"tool_call_ref":"native-command:checkpoint",
-                    "complete":true,"settled":true,"exit_code":0,
-                    "large_output_id":"lo_checkpoint"})
-                    .to_string(),
-                ),
-            )?;
-            let reservation = reserve_tx(
-                db,
-                &Reservation {
-                    task: "t",
-                    connection: "engine",
-                    assignment: Some(&consumer),
-                    attempt: &i.attempt,
-                    kind: ReservationKind::Worker,
-                    connection_limit: 1,
-                },
-            )?
-            .unwrap();
-            let signal = json!({"request_key":"signal","completed_work":"Read the caller",
-            "needed_result":"API schema","blocker_evidence":"Schema is absent",
-            "verification":"Check the schema version","next_action":"Use schema v2"});
-            let requested = dependency::request(db, &i, &worker.channel_id, &signal)?;
-            assert_eq!(
-                dependency::request(db, &i, &worker.channel_id, &signal)?,
-                requested
-            );
-            assert_eq!(requested["status"], "signalled");
-            assert!(current_tx(db, "t", &consumer)?.is_none());
-            let wait_id = requested["wait_id"].as_str().unwrap().to_owned();
-            let checkpoint = json!({"request_key":"checkpoint","wait_id":wait_id,
-            "completed_work":"Read both callers","next_action":"Use schema v2"});
-            assert_eq!(
-                dependency::checkpoint(db, &i, &worker.channel_id, &checkpoint)?,
-                dependency::checkpoint(db, &i, &worker.channel_id, &checkpoint)?
-            );
-            dependency::park_settled(db, "t", None)?;
-            assert_eq!(
-                current_tx(db, "t", &consumer)?.unwrap()["status"],
-                "checkpoint"
-            );
-            assert!(!worker_capacity_available(db, "t", "engine", 1)?);
-            Ok((consumer, worker.channel_id, reservation, wait_id))
-        })
-        .unwrap();
-
-    let (coordinator, decision) = store
-        .write(|db| {
-            let checkpoint = dependency::pending(db, "t")?.unwrap();
-            let snapshot = dependency::prompt(db, "t", checkpoint)?;
-            let decision = json!({"request_key":"choose","wait_id":wait_id,
-            "expected_plan":snapshot["expected_plan"],"producer":"producer"});
-            let snapshot = snapshot["decision_snapshot"].as_str().unwrap();
-            let issue = || {
-                channels::issue_tx(
+            let launch = |id: &str, path: &str| -> CoreResult<_> {
+                node(db, "t", id, "worker-backend-dev", &[path], &[])?;
+                let assignment = claim_ready_tx(db, "t", &owner, "native-host", &Allow)?
+                    .pop()
+                    .unwrap();
+                let channel = channels::issue_tx(
                     db,
                     "t",
                     &owner,
-                    Principal::DependencyHandoff {
-                        wait: &wait_id,
-                        snapshot,
-                        repair: false,
+                    Principal::Worker {
+                        assignment: &assignment,
                     },
-                )
+                )?;
+                channels::bind_session_tx(db, &channel, id)?;
+                Ok((assignment, channel))
             };
-            let abandoned = issue()?;
-            let i = channels::authenticate(db, &abandoned.channel_id, abandoned.secret(), false)?;
+            let (consumer, caller) = launch("consumer", "src")?;
+            let (producer, sibling) = launch("producer", "api")?;
+            let identity = channels::authenticate(db, &caller.channel_id, caller.secret(), true)?;
             let slot = reserve_tx(
                 db,
                 &Reservation {
                     task: "t",
                     connection: "engine",
-                    assignment: None,
-                    attempt: &i.attempt,
-                    kind: ReservationKind::Coordinator,
-                    connection_limit: 1,
+                    assignment: Some(&consumer),
+                    attempt: &identity.attempt,
+                    kind: ReservationKind::Worker,
+                    connection_limit: 2,
                 },
             )?
             .unwrap();
-            assert!(dependency::pending(db, "t")?.is_none());
-            channels::revoke_tx(db, &abandoned.channel_id)?;
+            let proposal =
+                json!({"reason":"A separate step must publish the API contract","scope":["api"]});
+            let propose = |args: &serde_json::Value| {
+                domain::propose_replan_tx(
+                    db,
+                    "t",
+                    &caller.channel_id,
+                    "scope",
+                    "scope_request",
+                    args,
+                )
+            };
+            assert_eq!(
+                propose(&json!({"scope":["../escape"]})).unwrap_err().code(),
+                "invalid_scope"
+            );
+            db.execute(
+                "INSERT INTO runtime_requests VALUES ('t','check',?,'command_run','bound',?)",
+                (
+                    &caller.channel_id,
+                    json!({"outcome_unknown":true,"settled":true,"complete":true}).to_string(),
+                ),
+            )?;
+            assert_eq!(
+                propose(&proposal).unwrap_err().code(),
+                "dependency_handoff_effects_unsettled"
+            );
+            assert!(current_tx(db, "t", &consumer)?.is_none());
+            db.execute(
+                "UPDATE runtime_requests SET result_json=? WHERE request_key='check'",
+                [json!({"settled":true,"complete":true,"exit_code":0}).to_string()],
+            )?;
+            let response = propose(&proposal)?;
+            assert_eq!(response, propose(&proposal)?);
+            assert_eq!(response["decision"], "dependency_handoff");
+            assert_eq!(response["status"], "checkpoint_requested");
+            assert_eq!(response["scope_granted"], false);
+            assert_eq!(
+                domain::task_tx(db, "t")?,
+                (cortex_core::TaskState::Executing, 1)
+            );
+            dependency::park_settled(db, "t", None)?;
+            let wait = current_tx(db, "t", &consumer)?.unwrap();
+            assert_eq!(wait["status"], "checkpoint");
+            assert_eq!(wait["command_receipts"][0]["exit_code"], 0);
+            assert!(current_tx(db, "t", &producer)?.is_none());
+            channels::revoke_tx(db, &caller.channel_id)?;
             settle_tx(db, &slot, ProcessObservation::ConfirmedExited)?;
             db.execute(
                 "UPDATE delegation_provisioning SET status='terminated' WHERE channel_id=?",
-                [&abandoned.channel_id],
-            )?;
-            dependency::unresolved(db, "t", &wait_id, snapshot)?;
-            assert!(dependency::pending(db, "t")?.is_some());
-            let coordinator = issue()?;
-            assert!(dependency::pending(db, "t")?.is_none());
-            channels::bind_session_tx(db, &coordinator, "coord-session")?;
-            Ok((coordinator, decision))
-        })
-        .unwrap();
-    let mut circular = decision.clone();
-    circular["producer"] = json!("circular");
-    let resolve = |db: &Transaction<'_>, args: &serde_json::Value| {
-        let i = channels::authenticate(db, &coordinator.channel_id, coordinator.secret(), true)?;
-        dependency::resolve(db, &i, &coordinator.channel_id, args)
-    };
-    assert_eq!(
-        store.write(|db| resolve(db, &circular)).unwrap_err().code(),
-        "dependency_cycle"
-    );
-    let mut stale = decision.clone();
-    stale["expected_plan"] = json!("stale");
-    assert_eq!(
-        store.write(|db| resolve(db, &stale)).unwrap_err().code(),
-        "active_plan_changed"
-    );
-    store
-        .write(|db| {
-            assert_eq!(resolve(db, &decision)?, resolve(db, &decision)?);
-            channels::revoke_tx(db, &worker_channel)?;
-            assert!(settle_tx(
-                db,
-                &reservation,
-                ProcessObservation::ConfirmedExited
-            )?);
-            db.execute(
-                "UPDATE delegation_provisioning SET status='terminated' WHERE channel_id=?",
-                [&worker_channel],
+                [&caller.channel_id],
             )?;
             dependency::park_settled(db, "t", None)?;
-            assert!(worker_capacity_available(db, "t", "engine", 1)?);
+            let parked = dependency::pending(db, "t")?.unwrap();
+            assert_eq!(parked["status"], "parked");
+            assert_eq!(parked["assignment_ref"], consumer);
+            let prompt = dependency::prompt(db, "t", parked)?;
+            assert_eq!(prompt["wait_id"], response["wait_id"]);
+            assert_eq!(prompt["checkpoint"]["scope"], proposal["scope"]);
+            assert_eq!(prompt["checkpoint"]["blocker_evidence"], proposal["reason"]);
+            let coordinator = channels::issue_tx(
+                db,
+                "t",
+                &owner,
+                Principal::DependencyHandoff {
+                    wait: response["wait_id"].as_str().unwrap(),
+                    snapshot: prompt["decision_snapshot"].as_str().unwrap(),
+                    repair: false,
+                },
+            )?;
+            channels::bind_session_tx(db, &coordinator, "decision")?;
+            let authorized =
+                channels::authenticate(db, &coordinator.channel_id, coordinator.secret(), true)?;
+            let args = json!({"request_key":"resolve","wait_id":response["wait_id"],
+             "expected_plan":prompt["expected_plan"],"producer":"producer"});
+            assert_eq!(
+                dependency::resolve(db, &authorized, &coordinator.channel_id, &args)?["status"],
+                "linked"
+            );
             assert_eq!(
                 dependency::parked_predecessor(db, "t", 1, "consumer")?,
-                Some(consumer.clone())
+                Some(consumer)
+            );
+            assert_eq!(
+                channels::authenticate(db, &sibling.channel_id, sibling.secret(), true)?.assignment,
+                Some(producer)
+            );
+            assert_eq!(
+                db.query_row(
+                    "SELECT count(*) FROM runtime_events WHERE task_id='t' AND type IN
+            ('LIVE_ASSIGNMENTS_CANCELLED','REPLAN_REQUEST_ACCEPTED')",
+                    [],
+                    |row| row.get::<_, i64>(0)
+                )?,
+                0
+            );
+            assert_eq!(
+                db.query_row(
+                    "SELECT scope_json FROM runtime_nodes WHERE node_id='consumer'",
+                    [],
+                    |r| r.get::<_, String>(0)
+                )?,
+                json!(["src"]).to_string()
             );
             Ok(())
         })
         .unwrap();
-    drop(store);
-    let store = project.open();
+}
+
+#[test]
+fn parallel_scope_request_keeps_solo_worker_replan() {
+    use cortex_core::channels::{self, Principal};
+    use cortex_core::lifecycle::domain;
+    let (_project, store, owner) = setup();
     store
+        .write(|db| {
+            node(db, "t", "consumer", "worker-backend-dev", &["src"], &[])?;
+            let assignment = claim_ready_tx(db, "t", &owner, "native-host", &Allow)?
+                .pop()
+                .unwrap();
+            let caller = channels::issue_tx(
+                db,
+                "t",
+                &owner,
+                Principal::Worker {
+                    assignment: &assignment,
+                },
+            )?;
+            channels::bind_session_tx(db, &caller, "solo")?;
+            let receipt = domain::propose_replan_tx(
+                db,
+                "t",
+                &caller.channel_id,
+                "scope",
+                "scope_request",
+                &json!({"reason":"The original decomposition is invalid","scope":["api"]}),
+            )?;
+            assert_eq!(receipt["decision"], "replan");
+            assert_eq!(receipt["scope_granted"], false);
+            assert_eq!(
+                domain::task_tx(db, "t")?.0,
+                cortex_core::TaskState::Recovering
+            );
+            assert!(current_tx(db, "t", &assignment)?.is_none());
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn parallel_worker_replan_preserves_independent_work_and_consultation() {
+    use cortex_core::channels::{self, Principal};
+    use cortex_core::lifecycle::{domain, plan, waits::dependency};
+    use cortex_core::TaskState;
+    for (operation, stage, exhausted) in [
+        ("scope_request", "execution", false),
+        ("replan_request", "execution", false),
+        ("replan_request", "execution", true),
+        ("escalation_request", "execution", false),
+        ("scope_request", "outcome_review", false),
+        ("replan_request", "review", false),
+    ] {
+        let (_project, store, owner) = setup();
+        store.write(|db|{
+            let role=if stage=="execution" {"worker-backend-dev"} else {"worker-code-reviewer"};
+            node(db,"t","requester",role,&["src"],&[])?;
+            let assignment=claim_ready_tx(db,"t",&owner,"native-host",&Allow)?.pop().unwrap();
+            db.execute("UPDATE runtime_nodes SET stage=? WHERE node_id='requester'",[stage])?;
+            if stage=="review" {db.execute("UPDATE runtime_tasks SET state='REVIEWING'",[])?;}
+            let caller=channels::issue_tx(db,"t",&owner,Principal::Worker{assignment:&assignment})?;
+            channels::bind_session_tx(db,&caller,"requesting-session")?;
+            let identity=channels::authenticate(db,&caller.channel_id,caller.secret(),true)?;
+            let slot=reserve_tx(db,&Reservation{task:"t",connection:"engine",assignment:Some(&assignment),
+                attempt:&identity.attempt,kind:ReservationKind::Worker,connection_limit:1})?.unwrap();
+            node(db,"t","independent","worker-backend-dev",&["docs"],&[])?;
+            node(db,"t","blocked","worker-backend-dev",&["tests"],&["requester"])?;
+            if stage=="review" {db.execute("UPDATE runtime_nodes SET stage='review'",[])?;}
+            let mut proposal=json!({"reason":"The original decomposition cannot meet the contract."});
+            if operation=="scope_request" {proposal["scope"]=json!(["api"]);}
+            if operation=="escalation_request" {
+                assert_eq!(domain::propose_replan_tx(db,"t",&caller.channel_id,"invalid",operation,&proposal)
+                    .unwrap_err().code(),"consultation_question_and_reason_required");
+                proposal["question"]=json!("Which schema permits the required callback?");
+            }
+            if exhausted {
+                for i in 0..3 {
+                    let old = format!("failed-{i}");
+                    db.execute("INSERT INTO runtime_nodes VALUES ('t',0,?,'worker-general','Blocked','[]','[]','execution','failed',?,NULL)",(&old,&old))?;
+                    let id = event_tx(db,"t","RETURNED_TO_COORDINATOR",json!({"handoff":{"assignment_ref":old}}))?;
+                    event_tx(db,"t","REPLAN_REQUEST_ACCEPTED",json!({"operation":"replan_request","handoff_id":id,"forward_progress":false}))?;
+                }
+            }
+            let request=||domain::propose_replan_tx(db,"t",&caller.channel_id,"proposal",operation,&proposal);
+            let receipt=request()?;
+            assert_eq!(receipt,request()?);
+            assert_eq!(receipt["status"],"checkpoint_requested");
+            assert_eq!(receipt["scope_granted"],false);
+            assert!(!domain::resume_deferred_replan_tx(db,"t")?);
+            channels::revoke_tx(db,&caller.channel_id)?;
+            settle_tx(db,&slot,ProcessObservation::ConfirmedExited)?;
+            db.execute("UPDATE delegation_provisioning SET status='terminated' WHERE channel_id=?",[&caller.channel_id])?;
+            dependency::park_settled(db,"t",None)?;
+            assert!(projection_tx(db,"t")?.iter().any(|w| w["status"]=="parked"
+                && w["wait_id"]==receipt["wait_id"] && w["assignment_ref"]==assignment
+                && w["node_id"]=="requester"));
+            assert!(!domain::resume_deferred_replan_tx(db,"t")?);
+            let claims=claim_ready_tx(db,"t",&owner,"native-host",&Allow)?;
+            assert_eq!(claims.len(),1,"{operation} {stage}");
+            assert_eq!(db.query_row("SELECT node_id FROM runtime_nodes WHERE assignment_ref=?",[&claims[0]],|r|r.get::<_,String>(0))?,"independent");
+            assert!(!domain::resume_deferred_replan_tx(db,"t")?);
+            db.execute("UPDATE runtime_nodes SET status='completed' WHERE node_id='independent'",[])?;
+            if operation=="scope_request" && stage=="execution" {
+                assert!(dependency::pending(db,"t")?.is_some());
+                assert!(!domain::resume_deferred_replan_tx(db,"t")?);
+                return Ok(());
+            }
+            assert!(dependency::pending(db,"t")?.is_none());
+            db.execute("INSERT INTO runtime_requests VALUES ('t','late','sibling','command_run','bound',?)",
+                [json!({"complete":true,"settled":true,"outcome_unknown":true}).to_string()])?;
+            assert!(!domain::resume_deferred_replan_tx(db,"t")?);
+            db.execute("UPDATE runtime_requests SET result_json=? WHERE request_key='late'",
+                [json!({"complete":true,"settled":true,"exit_code":0}).to_string()])?;
+            assert!(domain::resume_deferred_replan_tx(db,"t")?);
+            assert!(!domain::resume_deferred_replan_tx(db,"t")?);
+            assert_eq!(domain::task_tx(db,"t")?.0,TaskState::Recovering);
+            assert_eq!(db.query_row("SELECT status FROM runtime_nodes WHERE node_id='independent'",[],|r|r.get::<_,String>(0))?,"completed");
+            let accepted=db.query_row("SELECT count(*) FROM runtime_events WHERE type='REPLAN_REQUEST_ACCEPTED'",[],|r|r.get::<_,i64>(0))?;
+            if exhausted {
+                assert_eq!(accepted,3);
+                assert_eq!(receipt["decision"],"technical_consultation");
+                assert_eq!(receipt["accepted"],false);
+                assert!(cortex_core::lifecycle::automatic::owed(db,"t")?.is_some());
+                return Ok(());
+            }
+            assert_eq!(accepted,1);
+            if operation=="escalation_request" {
+                assert_eq!(receipt["decision"],"senior_consultation");
+                domain::settle_recovery_tx(db,"t",TaskState::Planning)?;
+                plan::accept_tx(db,"t","coordinator","new-plan",&with_goal(&json!({
+                    "tasks":[{"id":"work","role":"backend-dev","objective":"Proceed","dependencies":[],"scope":["src"]}],
+                    "verification":[["cargo","test"]]
+                })))?;
+                let objective:String=db.query_row("SELECT objective FROM runtime_nodes WHERE revision=2 AND node_id='_consultation'",[],|r|r.get(0))?;
+                assert!(objective.contains(proposal["question"].as_str().unwrap()));
+            }
+            Ok(())
+        }).unwrap();
+    }
+}
+
+#[test]
+fn parallel_worker_replan_preserves_owner_obstacle_for_multiple_requesters() {
+    use cortex_core::channels::{self, Principal};
+    use cortex_core::lifecycle::{domain, obstacles, waits::dependency};
+    let (_project, store, owner) = setup();
+    store.write(|db|{
+        node(db,"t","guarded","worker-backend-dev",&["credential"],&[])?;
+        db.execute("UPDATE runtime_nodes SET status='failed',assignment_ref='asg-blocked' WHERE node_id='guarded'",[])?;
+        event_tx(db,"t","OWNER_ACTION_REQUIRED",json!({"id":"oa","kind":"access","service":"sudo","node":"guarded","revision":1}))?;
+        event_tx(db,"t","FAILURE_CLASSIFIED",json!({"assignment_ref":"asg-blocked","obstacle":"oa","class":"access","node":"guarded","revision":1}))?;
+        for name in ["first","second"] {
+            node(db,"t",name,"worker-backend-dev",&[name],&[])?;
+            let assignment=claim_ready_tx(db,"t",&owner,"native-host",&Allow)?.pop().unwrap();
+            let caller=channels::issue_tx(db,"t",&owner,Principal::Worker{assignment:&assignment})?;
+            channels::bind_session_tx(db,&caller,name)?;
+            let identity=channels::authenticate(db,&caller.channel_id,caller.secret(),true)?;
+            let slot=reserve_tx(db,&Reservation{task:"t",connection:"engine",assignment:Some(&assignment),
+                attempt:&identity.attempt,kind:ReservationKind::Worker,connection_limit:2})?.unwrap();
+            let receipt=domain::propose_replan_tx(db,"t",&caller.channel_id,name,"replan_request",
+                &json!({"reason":"Changed decomposition"}))?;
+            assert_eq!(receipt["status"],"checkpoint_requested");
+            channels::revoke_tx(db,&caller.channel_id)?;
+            settle_tx(db,&slot,ProcessObservation::ConfirmedExited)?;
+            db.execute("UPDATE delegation_provisioning SET status='terminated' WHERE channel_id=?",[&caller.channel_id])?;
+            dependency::park_settled(db,"t",None)?;
+            assert!(!domain::resume_deferred_replan_tx(db,"t")?);
+            assert_eq!(obstacles::parked(db,"t")?.len(),1);
+        }
+        event_tx(db,"t","OWNER_ACTION_RESOLVED",json!({"id":"oa"}))?;
+        assert!(!domain::resume_deferred_replan_tx(db,"t")?);
+        assert_eq!(obstacles::retry_unblocked_tx(db,"t")?,["guarded"]);
+        assert!(!domain::resume_deferred_replan_tx(db,"t")?);
+        db.execute("UPDATE runtime_nodes SET status='completed' WHERE node_id='guarded'",[])?;
+        assert!(domain::resume_deferred_replan_tx(db,"t")?);
+        assert!(!domain::resume_deferred_replan_tx(db,"t")?);
+        assert_eq!(db.query_row("SELECT json_array_length(payload_json,'$.request_events') FROM runtime_events
+            WHERE type='DEFERRED_REPLAN_STARTED'",[],|r|r.get::<_,i64>(0))?,2);
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
+fn early_dependency_checkpoint_releases_only_after_settlement_and_resumes_once() {
+    use cortex_core::channels::{self, Principal};
+    use cortex_core::lifecycle::waits::dependency;
+    for (operation, wrapped) in [
+        ("command_run", false),
+        ("outside_command", false),
+        ("outside_command", true),
+    ] {
+        let (project, store, owner) = setup();
+        let (consumer, worker_channel, reservation, wait_id) = store
+            .write(|db| {
+                node(db, "t", "consumer", "worker-backend-dev", &["src"], &[])?;
+                let consumer = claim_ready_tx(db, "t", &owner, "native-host", &Allow)?
+                    .pop()
+                    .unwrap();
+                node(db, "t", "producer", "worker-backend-dev", &["api"], &[])?;
+                node(
+                    db,
+                    "t",
+                    "circular",
+                    "worker-backend-dev",
+                    &["tests"],
+                    &["consumer"],
+                )?;
+                let worker = channels::issue_tx(
+                    db,
+                    "t",
+                    &owner,
+                    Principal::Worker {
+                        assignment: &consumer,
+                    },
+                )?;
+                channels::bind_session_tx(db, &worker, "worker-session")?;
+                let i = channels::authenticate(db, &worker.channel_id, worker.secret(), true)?;
+                let reference = "native-command:checkpoint";
+                db.execute(
+                    "INSERT INTO runtime_requests VALUES ('t','check',?,?,'bound',?)",
+                    (&worker.channel_id, operation, json!({"tool_call_ref":reference,
+                        "wait_supported":true,"settled":false,"complete":false}).to_string()),
+                )?;
+                let waiting = request_command_tx(
+                    db, &i, &worker.channel_id, "worker-session", reference, "command-wait",
+                )?;
+                assert_eq!(waiting["state"], "waiting");
+                db.execute(
+                    "INSERT INTO large_outputs VALUES ('lo_checkpoint','t',?,'terminal',NULL,
+                 'checkpoint.bin',3,0,0,NULL,NULL,'now')",
+                    [&worker.channel_id],
+                )?;
+                let mut receipt = json!({"tool_call_ref":reference,"complete":true,
+                    "settled":true,"wait_supported":true,"exit_code":0,
+                    "large_output_id":"lo_checkpoint"});
+                if wrapped {
+                    receipt = json!({"complete":true,"reply":{
+                        "isError":false,"structuredContent":receipt}});
+                }
+                db.execute(
+                    "UPDATE runtime_requests SET result_json=? WHERE task_id='t' AND actor=? AND request_key='check'",
+                    (receipt.to_string(), &worker.channel_id),
+                )?;
+                let mut wait = current_tx(db, "t", &consumer)?.unwrap();
+                refresh_command_tx(db, &mut wait, false)?;
+                let delivery = claim_tx(db, "t", &consumer, "worker-session")?.unwrap();
+                assert_eq!(delivery["wait"]["command_outcome"]["large_output_id"], "lo_checkpoint");
+                assert!(finish_tx(db, "t", waiting["wait_id"].as_str().unwrap(),
+                    delivery["wait"]["delivery_id"].as_str().unwrap(), None)?);
+                let reservation = reserve_tx(
+                    db,
+                    &Reservation {
+                        task: "t",
+                        connection: "engine",
+                        assignment: Some(&consumer),
+                        attempt: &i.attempt,
+                        kind: ReservationKind::Worker,
+                        connection_limit: 1,
+                    },
+                )?
+                .unwrap();
+                let signal = json!({"request_key":"signal","completed_work":"Read the caller",
+            "needed_result":"API schema","blocker_evidence":"Schema is absent",
+            "verification":"Check the schema version","next_action":"Use schema v2"});
+                let requested = dependency::request(db, &i, &worker.channel_id, &signal)?;
+                assert_eq!(
+                    dependency::request(db, &i, &worker.channel_id, &signal)?,
+                    requested
+                );
+                assert_eq!(requested["status"], "signalled");
+                assert!(current_tx(db, "t", &consumer)?.is_none());
+                let wait_id = requested["wait_id"].as_str().unwrap().to_owned();
+                let checkpoint = json!({"request_key":"checkpoint","wait_id":wait_id,
+            "completed_work":"Read both callers","next_action":"Use schema v2"});
+                assert_eq!(
+                    dependency::checkpoint(db, &i, &worker.channel_id, &checkpoint)?,
+                    dependency::checkpoint(db, &i, &worker.channel_id, &checkpoint)?
+                );
+                dependency::park_settled(db, "t", None)?;
+                assert_eq!(
+                    current_tx(db, "t", &consumer)?.unwrap()["status"],
+                    "checkpoint"
+                );
+                assert!(!worker_capacity_available(db, "t", "engine", 1)?);
+                Ok((consumer, worker.channel_id, reservation, wait_id))
+            })
+            .unwrap();
+
+        let (coordinator, decision) = store
+            .write(|db| {
+                let checkpoint = dependency::pending(db, "t")?.unwrap();
+                let snapshot = dependency::prompt(db, "t", checkpoint)?;
+                let decision = json!({"request_key":"choose","wait_id":wait_id,
+            "expected_plan":snapshot["expected_plan"],"producer":"producer"});
+                let snapshot = snapshot["decision_snapshot"].as_str().unwrap();
+                let issue = || {
+                    channels::issue_tx(
+                        db,
+                        "t",
+                        &owner,
+                        Principal::DependencyHandoff {
+                            wait: &wait_id,
+                            snapshot,
+                            repair: false,
+                        },
+                    )
+                };
+                let abandoned = issue()?;
+                let i =
+                    channels::authenticate(db, &abandoned.channel_id, abandoned.secret(), false)?;
+                let slot = reserve_tx(
+                    db,
+                    &Reservation {
+                        task: "t",
+                        connection: "engine",
+                        assignment: None,
+                        attempt: &i.attempt,
+                        kind: ReservationKind::Coordinator,
+                        connection_limit: 1,
+                    },
+                )?
+                .unwrap();
+                assert!(dependency::pending(db, "t")?.is_none());
+                channels::revoke_tx(db, &abandoned.channel_id)?;
+                settle_tx(db, &slot, ProcessObservation::ConfirmedExited)?;
+                db.execute(
+                    "UPDATE delegation_provisioning SET status='terminated' WHERE channel_id=?",
+                    [&abandoned.channel_id],
+                )?;
+                dependency::unresolved(db, "t", &wait_id, snapshot)?;
+                assert!(dependency::pending(db, "t")?.is_some());
+                let coordinator = issue()?;
+                assert!(dependency::pending(db, "t")?.is_none());
+                channels::bind_session_tx(db, &coordinator, "coord-session")?;
+                Ok((coordinator, decision))
+            })
+            .unwrap();
+        let mut circular = decision.clone();
+        circular["producer"] = json!("circular");
+        let resolve = |db: &Transaction<'_>, args: &serde_json::Value| {
+            let i =
+                channels::authenticate(db, &coordinator.channel_id, coordinator.secret(), true)?;
+            dependency::resolve(db, &i, &coordinator.channel_id, args)
+        };
+        assert_eq!(
+            store.write(|db| resolve(db, &circular)).unwrap_err().code(),
+            "dependency_cycle"
+        );
+        let mut stale = decision.clone();
+        stale["expected_plan"] = json!("stale");
+        assert_eq!(
+            store.write(|db| resolve(db, &stale)).unwrap_err().code(),
+            "active_plan_changed"
+        );
+        store
+            .write(|db| {
+                assert_eq!(resolve(db, &decision)?, resolve(db, &decision)?);
+                channels::revoke_tx(db, &worker_channel)?;
+                assert!(settle_tx(
+                    db,
+                    &reservation,
+                    ProcessObservation::ConfirmedExited
+                )?);
+                db.execute(
+                    "UPDATE delegation_provisioning SET status='terminated' WHERE channel_id=?",
+                    [&worker_channel],
+                )?;
+                dependency::park_settled(db, "t", None)?;
+                assert!(worker_capacity_available(db, "t", "engine", 1)?);
+                assert_eq!(
+                    dependency::parked_predecessor(db, "t", 1, "consumer")?,
+                    Some(consumer.clone())
+                );
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
+        let store = project.open();
+        store
         .write(|db| {
             assert_eq!(
                 dependency::parked_predecessor(db, "t", 1, "consumer")?,
@@ -2343,7 +2701,9 @@ fn early_dependency_checkpoint_releases_only_after_settlement_and_resumes_once()
                     assignment: &resumed[0],
                 },
             )?;
-            let inherited = brief["command_receipts"][0]["tool_call_ref"]
+            assert!(brief["command_receipts"][0].get("tool_call_ref").is_none());
+            assert_eq!(brief["command_receipts"][0]["command_reference_available"], false);
+            let inherited = brief["command_receipts"][0]["historical_command_ref"]
                 .as_str()
                 .unwrap()
                 .to_owned();
@@ -2398,19 +2758,20 @@ fn early_dependency_checkpoint_releases_only_after_settlement_and_resumes_once()
             Ok(())
         })
         .unwrap();
-    let timings = cortex_core::observability::task_timings(&store, "t").unwrap();
-    for category in [
-        "dependency_decision",
-        "dependency_checkpoint",
-        "dependency_handoff",
-    ] {
-        assert!(
-            timings
-                .intervals
-                .iter()
-                .any(|interval| interval.category == category && interval.source.len() == 2),
-            "missing {category}"
-        );
+        let timings = cortex_core::observability::task_timings(&store, "t").unwrap();
+        for category in [
+            "dependency_decision",
+            "dependency_checkpoint",
+            "dependency_handoff",
+        ] {
+            assert!(
+                timings
+                    .intervals
+                    .iter()
+                    .any(|interval| interval.category == category && interval.source.len() == 2),
+                "missing {category}"
+            );
+        }
     }
 }
 
@@ -2692,7 +3053,7 @@ fn dependency_coordinator_restart_reconciles_exact_attempt_before_repair() {
                     )?;
                     // Two turns ended without a decision on this snapshot: the
                     // runtime starts no third identical turn. Its one replan of this
-                    // node was already used, so the runtime pauses the task with its report.
+                    // node was already used, so the runtime routes the checkpoint.
                     assert!(
                         dependency::pending(db, "t")?.is_none(),
                         "no third identical coordinator turn"
@@ -2704,9 +3065,9 @@ fn dependency_coordinator_restart_reconciles_exact_attempt_before_repair() {
                         json!({"reason":dependency::REPLAN_REASON,"dependency":{"node":"consumer"}}),
                     )?;
                     assert!(dependency::no_progress_tx(db, "t")?);
-                    assert_eq!(cortex_core::lifecycle::domain::task_tx(db, "t")?.0, cortex_core::TaskState::Paused);
-                    // The owner's message resumes the paused task (the resume path itself
-                    // is covered in stall_dead_ends); here only the restored state matters.
+                    assert_eq!(cortex_core::lifecycle::domain::task_tx(db, "t")?.0, cortex_core::TaskState::WaitingUser);
+                    assert!(cortex_core::lifecycle::question_routing::pending(db, "t")?);
+                    // Simulate restored execution before checking the new snapshot.
                     db.execute("UPDATE runtime_tasks SET state='EXECUTING' WHERE task_id='t'", [])?;
                 }
                 event_tx(db, "t", "USER_STEERING", json!({}))?;
@@ -2728,5 +3089,83 @@ fn dependency_coordinator_restart_reconciles_exact_attempt_before_repair() {
                 Ok(())
             })
             .unwrap();
+    }
+}
+
+#[test]
+fn interrupted_review_upgrade_restores_only_the_stopped_reviewer() {
+    use cortex_core::lifecycle::{automatic, domain};
+    for scenario in [
+        "prior",
+        "resolved",
+        "current",
+        "steering",
+        "question",
+        "pause",
+        "work",
+        "wrong_attempt",
+    ] {
+        let (_project, store, _owner) = setup();
+        store.write(|db|{
+            node(db,"t","review","worker-code-reviewer",&[],&[])?;
+            node(db,"t","delivered","worker-backend-dev",&[],&[])?;
+            db.execute("UPDATE runtime_tasks SET state='REVIEWING',revision=2",[])?;
+            db.execute("UPDATE runtime_nodes SET revision=2,stage='review' WHERE node_id='review'",[])?;
+            db.execute("UPDATE runtime_nodes SET revision=2,status='completed',result_json='{}' WHERE node_id='delivered'",[])?;
+            bind(db,"t","review","a","attempt","reviewer")?;
+            db.execute("UPDATE delegation_provisioning SET status='terminated',role_id='worker-code-reviewer'",[])?;
+            db.execute("UPDATE trusted_channels SET assignment_id='a',revoked_at='now'",[])?;
+            db.execute("INSERT INTO trusted_channels(channel_id,secret_hash,task_id,principal_thread_id,role,attempt_id,assignment_id,owner_epoch,issued_at,revoked_at)
+                VALUES ('old','older','t','thread','worker','old-attempt','old-assignment',1,'now','now')",[])?;
+            event_tx(db,"t","ASSIGNMENT_CREATED",json!({"revision":1,"assignment_ref":"old-assignment"}))?;
+            let slot=reserve_tx(db,&Reservation{task:"t",connection:"engine",assignment:Some("a"),
+                attempt:"attempt",kind:ReservationKind::Worker,connection_limit:1})?.unwrap();
+            assert!(settle_tx(db,&slot,ProcessObservation::ConfirmedExited)?);
+            assert!(record_attempt_ending_tx(db,"t","a","attempt","native_service_stopped","runtime_restart",&json!({}))?);
+            event_tx(db,"t","TASK_STATE_CHANGED",json!({"previous":"PAUSED","state":"PAUSED","blocker":"native_outside_outcome_unknown"}))?;
+            db.execute("INSERT INTO runtime_requests VALUES ('t','r',?,'outside_command','-',?)",
+               (if scenario=="current" {"reviewer"} else {"old"},json!({"settled":true,"complete":false,"failure":"outcome_not_recorded","outcome_unknown":true}).to_string()))?;
+            assert!(automatic::continue_unsettled_tx(db,"t","native_outside_outcome_unknown")?);
+            event_tx(db,"t","NATIVE_RECOVERY_REQUIRED",json!({"reason":"native_outside_outcome_unknown","previous":"REVIEWING","continued":true,"replayed":false}))?;
+            let owed=automatic::owed(db,"t")?.unwrap();
+            assert_eq!(owed.evidence["unknown_effects"].as_array().unwrap().len(),1);
+            match scenario {
+                "resolved"=>{db.execute("UPDATE runtime_requests SET result_json=? WHERE request_key='r'",[json!({"settled":true,"complete":true,"exit_code":0}).to_string()])?;}
+                "question"=>{db.execute("INSERT INTO pending_questions(id,task_id,dedup_key,text,options_json,status,created_at)
+                    VALUES('q','t','q','Confirm?','[]','open','now')",[])?;}
+                "pause"=>{db.execute("UPDATE runtime_tasks SET state='PAUSED',blocker='owner_paused'",[])?;}
+                "steering"=>{event_tx(db,"t","USER_STEERING",json!({}))?;}
+                "work"=>{event_tx(db,"t","ASSIGNMENT_CREATED",json!({"revision":2,"assignment_ref":"new"}))?;}
+                "wrong_attempt"=>{db.execute("UPDATE delegation_provisioning SET attempt_id='other'",[])?;}
+                _=>{}
+            }
+            if scenario=="wrong_attempt" {
+                assert_eq!(automatic::resume_tx(db,"t",owed.event).unwrap_err().code(),"lost_worker_termination_unconfirmed");
+                assert_eq!(domain::task_tx(db,"t")?.0,cortex_core::TaskState::Recovering);
+                return Ok(());
+            }
+            let resumed=automatic::resume_tx(db,"t",owed.event)?;
+            if matches!(scenario,"pause"|"question") {
+                assert!(resumed.is_none());
+                assert_eq!(domain::task_tx(db,"t")?.0,if scenario=="pause" {cortex_core::TaskState::Paused} else {cortex_core::TaskState::Recovering});
+                return Ok(());
+            }
+            let evidence=resumed.unwrap();
+            assert!(evidence["unknown_effects"].is_null());
+            if scenario=="resolved" {assert!(evidence["uncertainty"].is_null());}
+            else {assert_eq!(evidence["uncertainty"][0]["request"],"r");}
+            if matches!(scenario,"prior"|"resolved"){
+                assert_eq!(evidence["resume"],"reviewing");
+                assert_eq!(domain::task_tx(db,"t")?,(cortex_core::TaskState::Reviewing,2));
+                retry_lost_tx(db,"t",&RetryObservation{assignment:"a",attempt:Some("attempt"),process:ProcessObservation::ConfirmedExited,now:1.,window:RetryWindow::default()})?;
+                assert!(db.query_row("SELECT status='pending' AND assignment_ref IS NULL FROM runtime_nodes WHERE node_id='review'",[],|r|r.get::<_,bool>(0))?);
+            } else {
+                assert_ne!(evidence["resume"],"reviewing");
+                assert!(db.query_row("SELECT status='cancelled' FROM runtime_nodes WHERE node_id='review'",[],|r|r.get::<_,bool>(0))?);
+            }
+            assert!(automatic::resume_tx(db,"t",owed.event)?.is_none());
+            assert!(db.query_row("SELECT status='completed' AND result_json='{}' FROM runtime_nodes WHERE revision=2 AND node_id='delivered'",[],|r|r.get::<_,bool>(0))?);
+            Ok(())
+        }).unwrap();
     }
 }

@@ -19,6 +19,8 @@ pub mod plan_context;
 pub mod ports;
 pub mod project_tmp;
 pub mod projections;
+/// Rebuildable, non-authoritative read-side projections for the event log.
+pub mod read_model;
 pub mod question_narration;
 pub mod recovery_context;
 pub mod report_digest;
@@ -34,6 +36,7 @@ pub mod test_observations;
 pub mod visual_evidence;
 pub mod worker_checkpoint;
 pub mod workspace;
+pub mod workspace_task_options;
 pub use error::{CoreError, CoreResult};
 pub use store::{OpenMode, ProjectKey, Store, StoreChannel};
 pub use workspace_protocol::core::{AssignmentState, TaskState};

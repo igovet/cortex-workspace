@@ -345,6 +345,283 @@ fn final_packet(store: &Store, hashes: &BTreeMap<String, String>) -> Value {
 }
 
 #[test]
+fn upgraded_node_review_does_not_dispatch_twice_for_one_execution() {
+    for (running, parallel, already_queued) in [
+        (false, true, false),
+        (true, true, false),
+        (false, false, false),
+        (false, false, true),
+        (true, true, true),
+    ] {
+        let project = Project::new();
+        let store = project.open();
+        let nodes = ["a", "b"];
+        accept_plan(&store, &nodes);
+        start_nodes(&store, &project.0, &nodes);
+        finish(&store, &project.0, &nodes, "a");
+        store.write(|db| {
+            if already_queued {
+                outcome_review::queue_tx(db, TASK)?;
+            }
+            let event: i64 = db.query_row(
+                "SELECT id FROM runtime_events WHERE task_id=? AND type='WORKER_COMPLETED'",
+                [TASK], |row| row.get(0))?;
+            // Before the upgrade, a shared listing also bound b's file.
+            let old = "_node_review_legacy";
+            let paths = json!(["a.txt", "b.txt"]);
+            db.execute(
+                "INSERT INTO runtime_nodes VALUES (?,1,?,'worker-code-reviewer','Review a',
+                  '[\"a\"]',?,'outcome_review','pending',NULL,NULL)",
+                (TASK, old, paths.to_string()))?;
+            event_tx(db, TASK, node_review::QUEUED, json!({
+                "revision":1,"node":old,"node_review":true,"producer_node":"a",
+                "execution_event":event,"source_event":event,"execution_assignment":"exec-a",
+                "paths":paths
+            }))?;
+            if running {
+                bind_attempt(db, old, "existing-review", "worker-code-reviewer")?;
+            }
+            if !parallel {
+                db.execute("UPDATE runtime_nodes SET status='failed' WHERE task_id=? AND node_id='b'", [TASK])?;
+            }
+            for _ in 0..2 {
+                outcome_review::queue_tx(db, TASK)?;
+            }
+            let (owner, epoch) = db.query_row(
+                "SELECT owner_ref,epoch FROM task_owners WHERE task_id=?", [TASK],
+                |row| Ok((row.get(0)?,row.get(1)?)))?;
+            let owner = cortex_core::ownership::OwnerEpoch { owner, epoch };
+            let claimed = cortex_core::scheduler::claim_ready_tx(
+                db, TASK, &owner, "fixture", &cortex_core::scheduler::policy::NativePolicy::default())?;
+            assert_eq!(claimed.len(), usize::from((parallel || already_queued) && !running));
+            let active: Vec<(String, String)> = db.prepare(
+                "SELECT node_id,scope_json FROM runtime_nodes WHERE task_id=? AND stage='outcome_review'")?
+                .query_map([TASK], |row| Ok((row.get(0)?,row.get(1)?)))?
+                .collect::<Result<_,_>>()?;
+            if running {
+                assert_eq!(active, vec![(old.to_owned(), paths.to_string())]);
+            } else if parallel || already_queued {
+                assert_eq!(active.len(), 1);
+                assert_eq!(active[0].1, json!(["a.txt"]).to_string());
+            } else {
+                assert!(active.is_empty(), "final review covers the last finished producer");
+            }
+            Ok(())
+        }).unwrap();
+        assert_eq!(
+            count(&store, "NODE_REVIEW_SUPERSEDED"),
+            i64::from(!running || already_queued)
+        );
+    }
+}
+
+#[test]
+fn cancelled_node_review_only_blocks_the_same_accepted_execution() {
+    for (assignment, event_offset, blocked) in [
+        ("exec-a", 0, true),
+        ("previous-assignment", 0, false),
+        ("exec-a", -1, false),
+    ] {
+        let project = Project::new();
+        let store = project.open();
+        let nodes = ["a", "b"];
+        accept_plan(&store, &nodes);
+        start_nodes(&store, &project.0, &nodes);
+        finish(&store, &project.0, &nodes, "a");
+        store
+            .write(|db| {
+                let event: i64 = db.query_row(
+                    "SELECT id FROM runtime_events WHERE task_id=? AND type='WORKER_COMPLETED'",
+                    [TASK],
+                    |row| row.get(0),
+                )?;
+                for (node, status, execution, producer_assignment) in [
+                    (
+                        "_node_review_cancelled",
+                        "cancelled",
+                        event + event_offset,
+                        assignment,
+                    ),
+                    (
+                        "_node_review_other_completion",
+                        "pending",
+                        event - 2,
+                        "exec-a",
+                    ),
+                ] {
+                    db.execute(
+                        "INSERT INTO runtime_nodes VALUES (?,1,?,'worker-code-reviewer','Review a',
+                      '[\"a\"]','[\"a.txt\",\"b.txt\"]','outcome_review',?,NULL,NULL)",
+                        (TASK, node, status),
+                    )?;
+                    event_tx(
+                        db,
+                        TASK,
+                        node_review::QUEUED,
+                        json!({
+                            "revision":1,"node":node,"node_review":true,"producer_node":"a",
+                            "execution_event":execution,"source_event":execution,
+                            "execution_assignment":producer_assignment,"paths":["a.txt","b.txt"]
+                        }),
+                    )?;
+                }
+                for _ in 0..2 {
+                    outcome_review::queue_tx(db, TASK)?;
+                }
+                let retained: i64 = db.query_row(
+                    "SELECT count(*) FROM runtime_nodes WHERE task_id=? AND stage='outcome_review'
+                 AND ((node_id='_node_review_cancelled' AND status='cancelled') OR
+                      (node_id='_node_review_other_completion' AND status='pending'))",
+                    [TASK],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(retained, 2);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(count(&store, "NODE_REVIEW_SUPERSEDED"), 0);
+        assert_eq!(count(&store, node_review::QUEUED), 2 + i64::from(!blocked));
+    }
+}
+
+#[test]
+fn shared_listing_excludes_only_proven_sibling_writes_from_node_review() {
+    let project = Project::new();
+    let store = project.open();
+    let nodes = ["a", "b"];
+    accept_plan(&store, &nodes);
+    start_nodes(&store, &project.0, &nodes);
+    store.write(|db| {
+        event_tx(db, TASK, "ACCESS_GRANTED", json!({
+            "assignment_ref":"exec-b","added_paths":["extra.txt"]
+        }))?;
+        event_tx(db, TASK, "NATIVE_WRITER_TURN_STARTED", json!({
+            "channel_id":"channel-exec-a","turn":"continued"
+        }))?;
+        for path in ["b.txt", "extra.txt"] {
+            let body = format!("updated {path}");
+            fs::write(project.0.join(path), &body).unwrap();
+            event_tx(db, TASK, "NATIVE_PROJECT_WRITTEN", json!({
+                "channel_id":"channel-exec-b","path":path,"sha256":format!("{:x}", Sha256::digest(body))
+            }))?;
+        }
+        event_tx(db, TASK, "NATIVE_WRITER_TURN_CHANGES", json!({
+            "channel_id":"channel-exec-a","turn":"continued","native_mutation":true,
+            "changed_paths":["b.txt","extra.txt"],"changed_paths_complete":true,
+            "changed_paths_source":"listing_after_engine_exit"
+        }))?;
+        Ok(())
+    }).unwrap();
+    let files = ["a", "b", "extra"];
+    finish(&store, &project.0, &files, "a");
+    // Both the queued lease and the actual packet must leave b's work alone.
+    assert_eq!(node_status(&store, "b"), "running");
+    store
+        .write(|db| {
+            use cortex_core::scheduler::{policy::NativePolicy, SchedulingPolicy};
+            outcome_review::queue_tx(db, TASK)?;
+            let review: String = db.query_row(
+                "SELECT node_id FROM runtime_nodes WHERE task_id=? AND stage='outcome_review'",
+                [TASK],
+                |row| row.get(0),
+            )?;
+            let policy = NativePolicy::default();
+            assert!(policy.may_claim(db, TASK, &review)?);
+            // An actual overlap with the sibling's grant must still prevent dispatch.
+            db.execute_batch("SAVEPOINT overlap")?;
+            db.execute(
+                "UPDATE runtime_nodes SET scope_json=? WHERE task_id=? AND node_id=?",
+                (json!(["a.txt", "extra.txt"]).to_string(), TASK, &review),
+            )?;
+            assert!(!policy.may_claim(db, TASK, &review)?);
+            db.execute_batch("ROLLBACK TO overlap; RELEASE overlap")?;
+            Ok(())
+        })
+        .unwrap();
+    review_node(&store, &project.0, &files, "a", 1, approve("a"));
+    let snapshot = finish(&store, &project.0, &files, "b");
+    begin_final(&store, &snapshot);
+    let packet = final_packet(&store, &observe(&project.0, &files).1);
+    for path in ["b.txt", "extra.txt"] {
+        let file = packet["changed_files"]["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["path"] == path)
+            .unwrap();
+        assert!(file["node_review_approved"].is_null());
+    }
+}
+
+#[test]
+fn shared_listing_keeps_ambiguous_private_and_producer_evidence() {
+    let project = Project::new();
+    let store = project.open();
+    let nodes = ["a", "b"];
+    accept_plan(&store, &nodes);
+    start_nodes(&store, &project.0, &nodes);
+    store.write(|db| {
+        event_tx(db, TASK, "ACCESS_GRANTED", json!({
+            "assignment_ref":"exec-a","added_paths":["granted.txt"]
+        }))?;
+        event_tx(db, TASK, "ACCESS_GRANTED", json!({
+            "assignment_ref":"exec-b","added_paths":["direct.txt","private.txt","granted.txt","private-turn.txt"]
+        }))?;
+        for (turn, paths) in [
+            ("shared", vec!["b.txt","direct.txt","private.txt","granted.txt","unknown.txt"]),
+            ("isolated", vec!["private-turn.txt"]),
+        ] {
+            let mut start = json!({"channel_id":"channel-exec-a","turn":turn});
+            if turn == "isolated" {
+                start["checkout"] = json!({"id":"private-a"});
+            }
+            event_tx(db, TASK, "NATIVE_WRITER_TURN_STARTED", start)?;
+            // b.txt was written before this interval. A listing alone cannot
+            // establish which worker wrote it during the observed turn.
+            for path in paths.iter().filter(|p| !matches!(**p, "b.txt" | "unknown.txt")) {
+                let mut receipt = json!({"channel_id":"channel-exec-b","path":path,"sha256":"b".repeat(64)});
+                if *path == "private.txt" {
+                    receipt["checkout"] = json!({"id":"private-b"});
+                }
+                event_tx(db, TASK, "NATIVE_PROJECT_WRITTEN", receipt)?;
+            }
+            event_tx(db, TASK, "NATIVE_WRITER_TURN_CHANGES", json!({
+                "channel_id":"channel-exec-a","turn":turn,"native_mutation":true,
+                "changed_paths":paths,"changed_paths_complete":true,"changed_paths_source":"listing"
+            }))?;
+        }
+        event_tx(db, TASK, "NATIVE_PROJECT_WRITTEN", json!({
+            "channel_id":"channel-exec-a","path":"direct.txt"
+        }))?;
+        Ok(())
+    }).unwrap();
+    finish(&store, &project.0, &nodes, "a");
+    store
+        .write(|db| {
+            outcome_review::queue_tx(db, TASK)?;
+            let scope: String = db.query_row(
+                "SELECT scope_json FROM runtime_nodes WHERE task_id=? AND stage='outcome_review'",
+                [TASK],
+                |row| row.get(0),
+            )?;
+            assert_eq!(
+                serde_json::from_str::<Value>(&scope).unwrap(),
+                json!([
+                    "a.txt",
+                    "b.txt",
+                    "direct.txt",
+                    "granted.txt",
+                    "private-turn.txt",
+                    "private.txt",
+                    "unknown.txt"
+                ])
+            );
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
 fn two_nodes_get_a_parallel_node_review_and_the_final_review_retains_it() {
     let project = Project::new();
     let store = project.open();

@@ -94,6 +94,41 @@ fn an_interrupted_workers_replacement_receives_its_checkpoint_and_recorded_comma
         Ok(())
     })
     .unwrap();
+    // A restart marker alone cannot establish that the interrupted command
+    // ended. Require a real settlement before allowing a replacement.
+    assert_eq!(
+        s.write(|db| {
+            record_attempt_ending_tx(
+                db,
+                "t",
+                "a1",
+                "x1",
+                "native_service_stopped",
+                "runtime_restart",
+                &json!({}),
+            )?;
+            retry_lost_tx(
+                db,
+                "t",
+                &RetryObservation {
+                    assignment: "a1",
+                    attempt: Some("x1"),
+                    process: ProcessObservation::ConfirmedExited,
+                    now: 100.0,
+                    window: RetryWindow::default(),
+                },
+            )
+        })
+        .unwrap_err()
+        .code(),
+        "lost_worker_action_outcome_unknown"
+    );
+    s.write(|db| {
+        db.execute("UPDATE runtime_requests SET result_json=? WHERE task_id='t' AND actor='c1' AND request_key='k3'",
+            [json!({"argv":["sleep","99"],"complete":false,"settled":true,
+                "failure":"command_not_started","launched":false,"outcome":"not_started","settlement_evidence":"no_supervisor_bound"}).to_string()])?;
+        Ok(())
+    }).unwrap();
     lose(
         &s,
         "a1",
@@ -130,7 +165,10 @@ fn an_interrupted_workers_replacement_receives_its_checkpoint_and_recorded_comma
         .contains("Do not rerun a command listed under completed_commands"));
     // Restart recovery states the same receipt eligibility as a dependency continuation.
     let rules = checkpoint["rules"].as_str().unwrap();
-    assert!(rules.contains("needs a receipt from this attempt"), "{rules}");
+    assert!(
+        rules.contains("needs a receipt from this attempt"),
+        "{rules}"
+    );
     assert!(rules.contains("evidence_gap foreign_attempt"));
 
     // A second interruption keeps the first attempt's commands.

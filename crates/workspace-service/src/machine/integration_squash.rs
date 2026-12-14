@@ -14,6 +14,8 @@ pub(super) fn replay(reply: Value) -> Result<Value> {
     }
     // Only fixed internal codes/messages are read from the private intent.
     let code = match reply["code"].as_str() {
+        Some("stale_result") => "stale_result",
+        Some("operation_in_progress") => "operation_in_progress",
         Some("payload_conflict") => "payload_conflict",
         Some("outcome_unknown") => "outcome_unknown",
         Some("integration_failed") => "integration_failed",

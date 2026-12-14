@@ -106,6 +106,11 @@ async fn retry_path_limit(runtime: &Arc<Runtime>, _execution: &str, report: &Val
             |r| Ok(OwnerEpoch { owner: r.get(0)?, epoch: r.get(1)? }))?;
         let version = lifecycle::domain::pause_version_tx(db, &task)?;
         lifecycle::domain::owner_pause_tx(db, &task, &owner, &key, true, version)?;
+        let owed = lifecycle::automatic::owed(db, &task)?.expect("pending path recheck");
+        assert_eq!(owed.evidence["strategy"], "retry_unblocked");
+        assert_eq!(owed.evidence["runtime_pause"], true);
+        assert!(owed.evidence["path_observation"].is_object());
+        assert!(owed.evidence["owner_choice"].is_null());
         Ok(())
     }).unwrap().await.unwrap().unwrap();
     runtime.continue_owed_tasks().await.unwrap();

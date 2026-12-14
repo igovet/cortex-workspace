@@ -30,7 +30,9 @@ pub struct Host {
 fn unavailable(reason: &str) -> Value {
     error(
         "config_api_unavailable",
-        format!("{reason} This shape is not available while Cortex runs from the native owner tools."),
+        format!(
+            "{reason} This shape is not available while Cortex runs from the native owner tools."
+        ),
         None,
     )
 }

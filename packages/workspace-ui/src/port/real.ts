@@ -471,7 +471,20 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
   const wireResults = new Map<string, Map<string, WireResult>>();
   const projectAsked = (id: string) => [...(wireDecisions.get(id)?.values() ?? [])].flat();
   const projectResultRows = (id: string) => [...(wireResults.get(id)?.values() ?? [])];
+  // An answer receipt can precede both the board and transcript reads. Do
+  // not put an older version back into the command index or the task badge.
+  function currentDecision(projectId: string, incoming: WireDecision) {
+    const saved = decisions.get(incoming.decisionId);
+    if (saved?.projectId !== projectId) return incoming;
+    const prior = saved.wire;
+    if (prior === incoming || prior.executionId !== incoming.executionId || prior.questionId !== incoming.questionId
+      || prior.batchId !== incoming.batchId || prior.acpSessionId !== incoming.acpSessionId
+      || prior.ownerEpoch !== incoming.ownerEpoch || prior.requirementRevision !== incoming.requirementRevision) return incoming;
+    const reopened = incoming.status === "pending" && (prior.status === "answered" || prior.status === "superseded");
+    return reopened || sequenceOrder(prior.version, incoming.version) > 0 ? prior : incoming;
+  }
   function rememberDecisions(projectId: string, executionId: string, items: WireDecision[]) {
+    if (items.length) items = items.map(d => currentDecision(projectId, d));
     let byExecution = wireDecisions.get(projectId);
     if (!byExecution) wireDecisions.set(projectId, byExecution = new Map());
     for (const prior of byExecution.get(executionId) ?? []) decisions.delete(prior.decisionId);
@@ -2136,18 +2149,15 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
     // an actionable question or restore an answered one after the board read a newer list.
     if (decisionsAhead(asked.find(d => d.executionId === task.executionId), held?.coverage)) {
       session.decisions = asked.filter(d => d.executionId === task.executionId).map(mapDecision);
-    }
-    // A recorded answer is never undone: when the board already has a decision answered (the owner's own acknowledged answer,
-    // or a newer decision read) and the transcript's held cards still list it open, the answer is shown. Otherwise the worker
-    // reads "waiting for you" until the conversation's cards are read again.
-    const answered = new Map(asked.filter(d => d.executionId === task.executionId && d.status === "answered" && Array.isArray(d.options)).map(d => [d.decisionId, d]));
-    if (answered.size && session.decisions.some(d => !d.answer && answered.has(d.id))) {
-      session.decisions = session.decisions.map(d => {
-        const wire = d.answer ? undefined : answered.get(d.id);
-        if (!wire) return d;
-        const { held: _held, suspended: _suspended, ...rest } = d;
-        return { ...rest, answer: mapDecision(wire).answer, withdrawn: false };
+    } else if (held?.cards && !held.provisional) {
+      // The timeline keeps its verified ordering. Apply a later receipt only
+      // to the exact card it settled, including the requirement revision.
+      let updated: typeof session.decisions | undefined;
+      own.forEach((card, i) => {
+        const latest = currentDecision(projectId, card);
+        if (latest !== card) (updated ??= session.decisions.slice())[i] = mapDecision(latest);
       });
+      if (updated) session.decisions = updated;
     }
     if (held?.later) session.historyLater = {...(laterReads.get(task.taskId) ?? {state:"available"}), until:historyStamp(held.rows) ?? null};
     if (partial) session.historyEarlier = {...(earlierReads.get(task.taskId) ?? {state:"available" as const}), since:projected.since};
@@ -2389,7 +2399,7 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
     }
     const freshAsked = boardOnly ? projectAsked(project.projectId) : project.activated === false || away ? [] : await projectDecisions(project, selected, coverage);
     const unchangedExecutions = new Set(items.filter(t => changed && !changed.has(t.taskId)).map(t => t.executionId));
-    const asked = [...(!boardOnly && changed ? projectAsked(project.projectId).filter(d => unchangedExecutions.has(d.executionId)) : []), ...freshAsked];
+    const readDecisions = [...(!boardOnly && changed ? projectAsked(project.projectId).filter(d => unchangedExecutions.has(d.executionId)) : []), ...freshAsked];
     // Native boards hydrate result bodies through their separate task reads.
     // Read the latest held entries after the decision read has settled.
     const retainResults = boardOnly || onDemandResults();
@@ -2425,6 +2435,7 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
     // Questions and results read here are at least as new as the snapshot they were read for, so they are kept even when a
     // newer snapshot supersedes this details read. A running task moves the watermark all the time: discarding them made an
     // answered question stay "Needs you" on the board and in the sidebar for as long as the task kept streaming.
+    const asked = readDecisions.map(d => currentDecision(project.projectId, d));
     for (const execution of wireDecisions.get(project.projectId)?.keys() ?? []) rememberDecisions(project.projectId, execution, []);
     const byExecution = new Map<string, WireDecision[]>();
     for (const wire of asked) {
@@ -3034,7 +3045,14 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
       // settle in another task's transaction before the waiting task's next driver event.
       const checkoutChanged = (prior?.warnings.some(isCheckoutWait) || task.warnings.some(isCheckoutWait))
         && (prior?.waitReason !== task.waitReason || !same(prior?.filesWait, task.filesWait) || !same(prior?.warnings, task.warnings));
-      if (scope.card || executionMoved || checkoutChanged) {
+      // Warnings are part of the task card, even when the native event was classified
+      // as history-only.  Omitting this edge leaves the old activity warning installed
+      // while the worker/session confirmation has already arrived in the same delta.
+      // Compare the complete warning list so removal (including an empty list) is
+      // published just like insertion.  Checkout warnings are retained explicitly for
+      // older servers whose scope did not classify their holder update as a card change.
+      const warningsChanged = !same(prior?.warnings, task.warnings);
+      if (scope.card || executionMoved || checkoutChanged || warningsChanged) {
         cards.add(taskId);
         if (shownTasks.get(id)?.has(taskId)) factsMoved.add(taskId);
       }
@@ -3237,7 +3255,7 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
       if (command.draftTitle !== undefined && !initialTaskTitle) return null;
       const selectedBranch = command.checkout.existingBranch;
       if (selectedBranch !== undefined && !existingTaskBranch) return null;
-      return { operation: "tasks.create", message: { ...base, projectId: command.projectId, target: command.projectId, operation: "tasks.create", expectedVersion: "0", ownerEpoch: null, payload: { description: command.description, ...(command.draftTitle !== undefined ? { draftTitle: command.draftTitle } : {}), ...(command.projectReleaseQualification ? {projectReleaseQualification:command.projectReleaseQualification} : {}), ...(command.releaseQualification ? {releaseQualification:command.releaseQualification} : {}), ...(command.attachments?.length ? {attachments:wireAttachments(command.attachments)} : {}), ...(command.settings?.model ? { settings: command.settings } : {}), checkout: { kind: command.checkout.kind, ...(selectedBranch !== undefined ? { existingBranch: selectedBranch } : {}) } } } };
+      return { operation: "tasks.create", message: { ...base, projectId: command.projectId, target: command.projectId, operation: "tasks.create", expectedVersion: "0", ownerEpoch: null, payload: { description: command.description, ...(command.draftTitle !== undefined ? { draftTitle: command.draftTitle } : {}), ...(command.projectReleaseQualification ? {projectReleaseQualification:command.projectReleaseQualification} : {}), ...(command.releaseQualification ? {releaseQualification:command.releaseQualification} : {}), ...(command.attachments?.length ? {attachments:wireAttachments(command.attachments)} : {}), ...(command.settings ? { settings: command.settings } : {}), checkout: { kind: command.checkout.kind, ...(selectedBranch !== undefined ? { existingBranch: selectedBranch } : {}) } } } };
     }
     if (command.type === "start_task") {
       const task = tasks.get(command.taskId);
@@ -3261,7 +3279,6 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
       if (wire.batchId !== null && members.length > 1 && command.answers) {
         // The owner's one action carries every answer of the batch, so nothing waits in the app. The batch the machine
         // asked must be exactly the batch answered: a question added, missing or closed since refuses the whole send.
-        held.delete(wire.batchId);
         const given = command.answers;
         if (given.length !== members.length || new Set(given.map(a => a.decisionId)).size !== given.length) return null;
         const built = members.map(d => { const a = given.find(x => x.decisionId === d.wire.decisionId); return a && d.wire.status === "pending" && d.wire.allowedOperations.includes("decisions.answer") ? wireAnswer(d.wire, a.answer, a.optionId, a.attachments) : null; });
@@ -3432,7 +3449,7 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
       // Bound to the result the owner reviewed; the machine merges the target into the task branch, never the other way.
       case "update_from_target": await machine("product.integrate", task(command.taskId), { requestId, taskId: command.taskId, method: "update", confirmed: command.confirmed, digest: command.digest }); return ok();
       // The owner withdraws the merge Cortex was to run by itself once another task released the files.
-      case "cancel_queued_merge": await machine("product.integrate", task(command.taskId), { requestId, taskId: command.taskId, method: "release_queued" }); return ok();
+      case "cancel_queued_merge": await machine("product.integrate", task(command.taskId), { requestId, taskId: command.taskId, method: "release_queued", queuedSquashRef: command.queuedSquashRef }); return ok();
       case "abort_merge":
         await taskCall(task(command.taskId), {action:"abort_merge",taskId:command.taskId,
           ...(command.discardLegacy === true ? {discardLegacy:true,requestId} : {})});
@@ -3480,7 +3497,7 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
       case "edit_task": {
         const id = task(command.taskId);
         const reply = await machine<{version:string}>("product.task", id, {action:"edit",taskId:command.taskId,expectedVersion:command.expectedVersion,
-          payload:{title:command.title,description:command.description,attachments:wireAttachments(command.attachments),...(command.settings.model ? {settings:command.settings} : {}),checkout:command.checkout}});
+          payload:{title:command.title,description:command.description,attachments:wireAttachments(command.attachments),settings:command.settings,checkout:command.checkout}});
         const current = tasks.get(command.taskId);
         if (current) tasks.set(command.taskId, {...current,version:reply.version});
         return ok();
@@ -3509,7 +3526,7 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
             : (reply.reason ?? "Deletion is incomplete. Retry Delete sprint.") + (reply.keptPaths?.length ? " Kept worktrees: " + reply.keptPaths.join(", ") : ""),
           deletedTaskIds:reply.taskIds,keptPaths:reply.keptPaths};
       }
-      case "merge_sprint": { const reply = await machine<{merged?:boolean;ownerIntegration?:boolean;reason?:string}>("product.integrate", await projectOfSprint(command.sprintId), {method:"sprint_merge",sprintId:command.sprintId,confirmed:command.confirmed}); if (!reply.merged) throw new Refusal("sprint_merge_declined", reply.reason ?? "The sprint branch was not merged."); return ok(); }
+      case "merge_sprint": { const reply = await machine<{merged?:boolean;ownerIntegration?:boolean;reason?:string}>("product.integrate", await projectOfSprint(command.sprintId), {method:"sprint_merge",sprintId:command.sprintId,confirmed:command.confirmed,requestId}); if (!reply.merged) throw new Refusal("sprint_merge_declined", reply.reason ?? "The sprint branch was not merged."); return ok(); }
       case "close_sprint": await machine("product.sprint", command.projectId ?? await projectOfSprint(command.sprintId), {action:"close",sprintId:command.sprintId,confirmed:command.confirmed}); return ok();
       case "rename_task": {
         const reply = await machine<{version?:string}>("product.task", task(command.taskId), {action:"rename",taskId:command.taskId,title:command.title});
@@ -3626,7 +3643,7 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
         }
         return ok();
       }
-      case "integrate": { const reply = await machine("product.integrate", task(command.taskId), { taskId: command.taskId, method: command.method, confirmed: command.confirmed, digest: command.digest, targetBranch: command.targetBranch, message: command.method === "pr" ? command.title ?? "" : command.message ?? "", body: command.message ?? "", draft: command.draft, deleteWorktree: command.deleteWorktree }) as { updating?: boolean; queued?: boolean; reason?: string; holder?: string; holderTitle?: string; files?: number } | null;
+      case "integrate": { const reply = await machine("product.integrate", task(command.taskId), { requestId, taskId: command.taskId, method: command.method, confirmed: command.confirmed, digest: command.digest, targetBranch: command.targetBranch, message: command.method === "pr" ? command.title ?? "" : command.message ?? "", body: command.message ?? "", draft: command.draft, deleteWorktree: command.deleteWorktree }) as { updating?: boolean; queued?: boolean; reason?: string; holder?: string; holderTitle?: string; files?: number } | null;
         // The squash waits for files another task still writes: the screens word the wait from these fields, never the service sentence.
         if (reply?.queued) {
           const holder = reply.holder ?? "", holderTitle = reply.holderTitle || holder, files = reply.files ?? 0;
@@ -3842,7 +3859,7 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
           const batch = command.answers && command.answers.length > 1 ? command.answers : undefined;
           const receipt = await send({ requestId, operation: "answer_decision", expectedVersion: null, payload: { type: "answer_decision", taskId, decisionId: asked.wire.decisionId, answer: text, attachments: command.attachments, ...(command.optionId === undefined ? {} : { optionId: command.optionId }), ...(batch ? { answers: batch } : {}) } });
           // The machine has the answers by now: a conversation copy that cannot be saved must not turn them into a failed send.
-          if (receipt.ok) for (const a of batch ?? [{ answer: text, attachments: command.attachments }]) await machine("product.sprint", id, {action:"note",sprintId:command.sprintId,kind:"answer",text:a.answer,attachments:wireAttachments(a.attachments)}).catch(() => undefined);
+          if (receipt.ok && receipt.outcome !== "local") for (const a of batch ?? [{ answer: text, attachments: command.attachments }]) await machine("product.sprint", id, {action:"note",sprintId:command.sprintId,kind:"answer",text:a.answer,attachments:wireAttachments(a.attachments)}).catch(() => undefined);
           return {...receipt,requestId};
         }
         await machine("product.sprint", id, {action:"note",sprintId:command.sprintId,kind:"message",text,attachments:wireAttachments(command.attachments)});
@@ -3859,13 +3876,14 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
     const wire = wireCommand(envelope);
     if (envelope.payload.type === "answer_decision") historyChanged(envelope.payload.taskId);
     if (!wire) return unsupported(envelope.requestId);
-    if (wire === "held") return done(envelope.requestId);
+    // A partial batch is only held in this window. It is not a machine
+    // acknowledgement: callers must not close the question or write a note.
+    if (wire === "held") return { requestId: envelope.requestId, ok: true, outcome: "local", message: "Answer held until the rest of this batch is answered." };
     // The wire names files by reference; the machine checks each reference and reads its body before its own
     // schema check. Here the rest of the command is checked with each reference standing in as an empty body.
     validate("Command", referencesAsBodies(wire.message));
     // Whatever the machine says, a batch was sent, so its questions read as themselves again until a projection says otherwise.
     const sentBatch = (wire.message as { payload?: { batchId?: string | null } }).payload?.batchId;
-    if (sentBatch) held.delete(sentBatch);
     let reply: unknown;
     try { reply = await transport.request(wire.operation, wire.message); }
     catch (error) {
@@ -3888,6 +3906,9 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
     const receipt = decodeResponse("Receipt", reply).value;
     if (receipt.requestId !== envelope.requestId) return {requestId:envelope.requestId,ok:false,outcome:"unknown_outcome",message:OUTCOME_WORDS.unknown_outcome};
     const result = toReceipt(envelope.requestId, receipt, wire.operation);
+    // Keep a partial batch until the complete answer is actually recorded.
+    // This also leaves an explicitly refused final batch retryable.
+    if (sentBatch && result.ok) held.delete(sentBatch);
     // A task just created can be started before its first projection, so its version is kept from the receipt.
     if (result.ok && envelope.payload.type === "create_task") tasks.set(receipt.target, { projectId: envelope.payload.projectId, version: receipt.entityVersion });
     // The machine recorded these answers: the questions read as answered at once, so the board, the sidebar and the Inbox
@@ -4739,6 +4760,9 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
       const stop = transport.subscribe(event => {
         if (event.type === "connection") {
           if (event.state !== "connected") {
+            // Partial answers are window-local and cannot be safely resumed
+            // after the transport has gone away.
+            held.clear();
             invalidateStream();
             relocationReset = ++relocationEventRevision;
             relocationEvents.clear();

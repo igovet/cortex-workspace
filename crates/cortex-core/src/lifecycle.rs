@@ -13,6 +13,7 @@ pub mod capability_claim;
 pub mod completion;
 pub mod diagnosis;
 pub mod domain;
+pub mod effects;
 pub mod liveness;
 pub mod loop_guard;
 pub mod no_progress;
@@ -21,8 +22,8 @@ pub mod obstacles;
 pub mod outcome_readiness;
 pub mod outcome_review;
 pub mod owner_gate;
-mod peer_verification;
 pub mod owner_retirement;
+mod peer_verification;
 pub mod pinned_checks;
 pub mod plan;
 pub mod plan_merge;
@@ -34,19 +35,20 @@ pub mod reconciliation;
 pub mod release_qualification;
 pub mod repair_checks;
 pub mod review;
-pub mod verification_repair;
 pub mod runtime;
-pub mod scheduling_watchdog;
 pub mod runtime_pause;
+pub mod scheduling_watchdog;
 pub mod scope_reduction;
 pub mod shared_conflict;
 pub mod skill_proposals;
 pub mod sprint_impact;
 pub mod sprint_planning;
-pub mod steering;
 pub mod stale_questions;
 pub mod stall;
+pub mod steering;
 pub mod stop_notice;
+pub mod transition;
+pub mod verification_repair;
 pub mod waits;
 pub mod worker_checks;
 
@@ -57,40 +59,7 @@ pub const MAX_VERIFICATION_REPAIRS: usize = 3;
 pub const MAX_COORDINATOR_RETURNS: usize = 3;
 pub const MAX_AUTONOMOUS_COORDINATOR_RETURNS: usize = 6;
 
-/// Graph only; stage-specific evidence gates are separate and must not be skipped.
-pub fn allowed(source: TaskState, target: TaskState) -> bool {
-    use TaskState::*;
-    if source == Paused {
-        return target == Cancelled;
-    }
-    if source.terminal() {
-        return false;
-    }
-    if matches!(target, Blocked | Failed | Cancelled | Recovering) {
-        return true;
-    }
-    match source {
-        Created => target == Planning,
-        // Reviewing: the runtime review of a submitted sprint plan (`sprint_planning`).
-        Planning => matches!(
-            target,
-            PlanReady | AnswerReady | WaitingUser | Verifying | Reviewing
-        ),
-        AnswerReady => target == Completed,
-        PlanReady => target == Executing,
-        Executing => matches!(target, Reviewing | Verifying | WaitingUser),
-        Reviewing => matches!(target, Executing | Verifying | WaitingUser),
-        // Executing: a targeted repair of a failed verification (`verification_repair`).
-        Verifying => matches!(target, Reconciling | Planning | Reviewing | Executing),
-        Reconciling => matches!(target, Completed | WaitingUser | Reviewing | Verifying),
-        WaitingUser => matches!(target, Planning | Reconciling | Executing | Reviewing),
-        Recovering => matches!(
-            target,
-            Planning | PlanReady | AnswerReady | Executing | Reviewing | Verifying | Reconciling
-        ),
-        Blocked | Paused | Failed | Cancelled | Completed => false,
-    }
-}
+pub use transition::task::allowed;
 pub fn attempt_allowed(source: AssignmentState, target: AssignmentState) -> bool {
     use AssignmentState::*;
     match source {

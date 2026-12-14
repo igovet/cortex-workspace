@@ -275,6 +275,11 @@ pub(super) async fn check(f: &Fixture) {
             assert!(regex::Regex::new(r"^\d+-\d+-\d+$").unwrap().is_match(id));
             let notice = json!({"id":id,"models":[{"engine":"codex-acp","model":"exact",
                 "count":3,"active":true,"profiles":[]}]});
+            // The complete catalogue offered both inventory models from the only
+            // qualified connection, so the recorded state names that exposure
+            // beside the inventory it was observed with.
+            let exposure = json!({"codex-acp":{
+                "model-a":["cn_000000000001"],"model-b":["cn_000000000001"]}});
             let routing_file = &mut expected_files["config/cortex/routing.json"];
             let mut routing: Value =
                 serde_json::from_str(routing_file["content"].as_str().unwrap()).unwrap();
@@ -298,7 +303,7 @@ pub(super) async fn check(f: &Fixture) {
                 .replace("@ROOT@", f.root.to_str().unwrap());
             let revision = format!("sha256:{:x}", Sha256::digest(registry));
             let content = format!(
-                r#"{{"disabled":{{}},"inventory":{{"codex-acp":["model-a","model-b"]}},"registry_revision":"{revision}","notice":{notice},"previous_notices":[]}}"#
+                r#"{{"disabled":{{}},"inventory":{{"codex-acp":["model-a","model-b"]}},"exposure":{exposure},"registry_revision":"{revision}","notice":{notice},"previous_notices":[]}}"#
             );
             expected_files["config/cortex/model-cleanup.json"] =
                 json!({"content":content,"mode":0o600});
@@ -326,7 +331,10 @@ pub(super) async fn check(f: &Fixture) {
             assert!(binary_literal.starts_with('\'') && binary_literal.ends_with('\''));
             let binary = &binary_literal[1..binary_literal.len() - 1];
             let native = workspace_service::native_codex_runtime::artifact(
-                Path::new(env!("CARGO_BIN_EXE_workspace-service")),
+                Path::new(
+                    &std::env::var_os("CARGO_BIN_EXE_workspace-service")
+                        .expect("Cargo test binary: workspace-service"),
+                ),
                 Path::new(&binary.replace("@ROOT@", f.root.to_str().unwrap())),
             )
             .unwrap();

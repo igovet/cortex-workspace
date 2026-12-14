@@ -9,7 +9,10 @@ const BATCH: &str = "service-regression-answer-files";
 const SPRINT: &str = "service-regression-sprint-questions";
 const NO_PROGRESS: &str = "service-regression-planning-no-progress";
 const CORRECTION: &str = "service-regression-planning-correction";
+const DIRECT_INPUT: &str = "service-regression-direct-input";
+const FOLLOWUP: &str = "Also give the release date.";
 const NEW_EVIDENCE: &str = "The disposable measurement is now available.";
+const REPAIR_GUIDANCE: &str = "Return to ordinary planning and ask for the actual missing measurement, not permission to retry the same turn.";
 const FAILED: [&str; 3] = ["/usr/bin/cmp", "expected.txt", "work.txt"];
 const FIXED: [&str; 3] = ["/usr/bin/cmp", "correct-expected.txt", "work.txt"];
 const QUESTIONS: [&str; 3] = ["Which output?", "Which language?", "Which format?"];
@@ -28,7 +31,7 @@ fn question() -> Value {
 }
 
 pub(super) fn run(mode: &str) -> bool {
-    if !matches!(mode, VERIFY | BATCH | SPRINT | NO_PROGRESS) {
+    if !matches!(mode, VERIFY | BATCH | SPRINT | NO_PROGRESS | DIRECT_INPUT) {
         return false;
     }
     tokio::runtime::Runtime::new().unwrap().block_on(async {
@@ -41,6 +44,7 @@ pub(super) fn run(mode: &str) -> bool {
                 verification().await;
             }
             BATCH => batch().await,
+            DIRECT_INPUT => direct_input().await,
             SPRINT => sprint().await,
             NO_PROGRESS => {
                 planning_no_progress().await;
@@ -241,37 +245,95 @@ async fn completed(store: &Store, execution: &str) {
     .await
 }
 
+/// The task conversation read through a fresh client connection, as a desktop does.
+async fn planning_history(service: &Service, project: &str, task: &str) -> Value {
+    let mut stream = workspace_service::connect(service.socket_path())
+        .await
+        .unwrap();
+    workspace_service::write_frame(
+        &mut stream,
+        &json!({
+            "jsonrpc":"2.0","id":1,"method":"native.query","params":{
+                "protocol":{"major":2,"mapping":2},"requestId":"planning-history",
+                "projectId":project,"operation":"history.page",
+                "payload":{"target":task,"cursor":null,"limit":100}
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    let reply = workspace_service::read_frame(&mut stream).await.unwrap();
+    assert!(reply.get("error").is_none(), "{reply}");
+    let page = reply["result"]["data"]["value"].clone();
+    assert_eq!(page["nextCursor"], Value::Null);
+    page
+}
 pub(super) async fn planning_no_progress() {
     let (f, service, project, runner) = setup(NO_PROGRESS).await;
     let execution = start(&service, &project).await;
     let store = f.store();
 
-    // Two distinct planning prompts end without progress. The runtime then
-    // consults the coordinator once about its own stop; that consultation is the
-    // third prompt, and the owner question follows from the coordinator's decision.
-    until("one runtime question", || async {
-        (state(&store, &execution).0 == "WAITING_USER").then_some(())
-    })
+    // Two empty planning turns lead to a scoped diagnosis. It resumes ordinary
+    // planning; only the real missing work input can then become an owner question.
+    // The question commits before the prompt records its exit. Observe both
+    // before checking exact turn counts or restarting the service.
+    until(
+        "the ordinary work question and its settled turn",
+        || async {
+            (state(&store, &execution).0 == "WAITING_USER"
+                && events(&store, &execution, "NATIVE_TURN_SETTLED").len() >= 4)
+                .then_some(())
+        },
+    )
     .await;
     let prompts = engine_prompts(&f);
     assert_eq!(
         (state(&store, &execution).0.as_str(), prompts.len()),
-        ("WAITING_USER", 3),
-        "two distinct planning prompts and one technical consultation, not conversation replay"
+        ("WAITING_USER", 4),
+        "two planning prompts, one diagnosis and one ordinary work question"
     );
     let questions = open_questions(&service, &project, &execution, 1).await;
-    assert!(questions[0]["prompt"]
-        .as_str()
-        .unwrap()
-        .contains("still incomplete"));
+    assert_eq!(
+        questions[0]["prompt"], "What is the measured value for the requested comparison?",
+        "{questions:?}"
+    );
     let requested = events(&store, &execution, "USER_QUESTION_REQUESTED");
     assert_eq!(requested.len(), 1);
+    assert_eq!(requested[0]["asked_by"], "coordinator");
+    assert_eq!(requested[0]["question_id"], questions[0]["questionId"]);
+    assert_eq!(requested[0]["recommended"], json!(1));
+    assert!(requested[0]["consultation_request"].is_null());
+    assert!(events(&store, &execution, "TASK_PAUSED_BY_RUNTIME").is_empty());
+    assert!(events(&store, &execution, "OWNER_TASK_PAUSED").is_empty());
     assert_eq!(
-        requested[0]["option_ids"],
-        json!(["retry_now", "other_approach", "retry_later"])
+        events(
+            &store,
+            &execution,
+            "AUTOMATIC_TECHNICAL_CONSULTATION_SETTLED"
+        )[0]["decision"],
+        "retry"
+    );
+    let continuations = events(&store, &execution, "AUTOMATIC_CONTINUATION");
+    assert_eq!(
+        continuations
+            .iter()
+            .map(|row| row["strategy"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec!["technical_consultation", "repair"]
+    );
+    assert!(continuations[1]["owner_question"].is_null());
+    let loop_broken = events(&store, &execution, "LOOP_BROKEN");
+    assert!(loop_broken.iter().all(|row| row["action"] != "ask_owner"));
+    assert_eq!(
+        decisions(&service, &project, &execution)
+            .await
+            .iter()
+            .filter(|row| row["status"] == "pending")
+            .count(),
+        1
     );
     assert_eq!(events(&store, &execution, "PLAN_ACCEPTED").len(), 0);
-    assert_eq!(events(&store, &execution, "NATIVE_TURN_SETTLED").len(), 3);
+    assert_eq!(events(&store, &execution, "NATIVE_TURN_SETTLED").len(), 4);
     assert!(events(&store, &execution, "NATIVE_DRIVER_STOPPED").is_empty());
 
     let (draft,): (String,) = store
@@ -283,31 +345,7 @@ pub(super) async fn planning_no_progress() {
             )?)
         })
         .unwrap();
-    let history = || async {
-        // A new connection on each read exercises client reconnect independently
-        // of a new dispatch to the engine.
-        let mut stream = workspace_service::connect(service.socket_path())
-            .await
-            .unwrap();
-        workspace_service::write_frame(
-            &mut stream,
-            &json!({
-                "jsonrpc":"2.0","id":1,"method":"native.query","params":{
-                    "protocol":{"major":2,"mapping":2},"requestId":"planning-history",
-                    "projectId":project,"operation":"history.page",
-                    "payload":{"target":draft,"cursor":null,"limit":100}
-                }
-            }),
-        )
-        .await
-        .unwrap();
-        let reply = workspace_service::read_frame(&mut stream).await.unwrap();
-        assert!(reply.get("error").is_none(), "{reply}");
-        let page = reply["result"]["data"]["value"].clone();
-        assert_eq!(page["nextCursor"], Value::Null);
-        page
-    };
-    let before = history().await;
+    let before = planning_history(&service, &project, &draft).await;
     let text = before["items"]
         .as_array()
         .unwrap()
@@ -325,49 +363,74 @@ pub(super) async fn planning_no_progress() {
         );
     }
     tokio::time::sleep(Duration::from_millis(650)).await;
-    assert_eq!(history().await, before);
-    assert_eq!(engine_prompts(&f).len(), 3);
+    assert_eq!(planning_history(&service, &project, &draft).await, before);
+    assert_eq!(engine_prompts(&f).len(), 4);
     assert_eq!(
         events(&store, &execution, "USER_QUESTION_REQUESTED").len(),
         1
     );
-    assert!(events(&store, &execution, "ANSWER_SUBMITTED").is_empty());
 
-    // A real service restart must not turn this durable decision into recovery
-    // redispatch. Apply owner input only after seeing the same pending question.
+    // A real service restart must not turn the durable owner question into a
+    // redispatch, a duplicate question or a lost answer. The owner answers only
+    // afterwards.
     service.stop().await.unwrap();
     runner.await.unwrap().unwrap();
     drop(service);
+    // The test reader also owns a storage lease. Release it before startup's
+    // exclusive activation, just as a real exited client would.
+    drop(store);
     let service = Service::bind_native(f.config(), Arc::new(Routes))
         .await
         .unwrap();
     service.activate(&project).await.unwrap();
     let runner = tokio::spawn(service.clone().serve());
-    let restored = open_questions(&service, &project, &execution, 1).await;
-    assert_eq!(restored[0]["questionId"], questions[0]["questionId"]);
-    assert_eq!(engine_prompts(&f).len(), 3);
+    let store = f.store();
+    assert_eq!(state(&store, &execution).0, "WAITING_USER");
+    assert_eq!(engine_prompts(&f).len(), 4);
     assert_eq!(
         events(&store, &execution, "USER_QUESTION_REQUESTED").len(),
         1
     );
+    let restored = open_questions(&service, &project, &execution, 1).await;
+    assert_eq!(restored[0]["questionId"], questions[0]["questionId"]);
+    assert_eq!(planning_history(&service, &project, &draft).await, before);
 
+    // The owner answers the coordinator's question with new evidence: the task
+    // resumes, records the answer, and the coordinator produces the single result.
+    let choice = restored[0]["options"][0]["optionId"].as_str().unwrap();
+    let reply = format!(
+        "{}\n\n{NEW_EVIDENCE}",
+        restored[0]["options"][0]["label"].as_str().unwrap()
+    );
     answer(
         &service,
         &project,
         &execution,
         &restored,
-        Some(restored[0]["options"][0]["optionId"].as_str().unwrap()),
-        &["Retry now: continue on the current approach\n\nThe disposable measurement is now available."],
+        Some(choice),
+        &[reply.as_str()],
         &[vec![]],
     )
     .await;
     completed(&store, &execution).await;
-    assert_eq!(engine_prompts(&f).len(), 4);
+    assert_eq!(engine_prompts(&f).len(), 5);
     assert_eq!(events(&store, &execution, "USER_ANSWER_RECEIVED").len(), 1);
     assert_eq!(events(&store, &execution, "ANSWER_SUBMITTED").len(), 1);
+    assert!(events(&store, &execution, "TASK_PAUSED_BY_RUNTIME").is_empty());
+    assert_eq!(
+        events(&store, &execution, "USER_QUESTION_REQUESTED").len(),
+        1
+    );
+    let prompts = engine_prompts(&f);
+    assert!(
+        serde_json::to_string(&prompts[4])
+            .unwrap()
+            .contains(NEW_EVIDENCE),
+        "the resumed coordinator turn carries the owner's new evidence"
+    );
     service.stop().await.unwrap();
     runner.await.unwrap().unwrap();
-    println!("planning stall: two prompts, one durable question across reconnect and restart, one answer after new evidence");
+    println!("planning stall: scoped diagnosis resumes ordinary work, one real input question survives restart and its exact answer yields one result");
 }
 
 pub(super) async fn planning_correction() {
@@ -383,6 +446,83 @@ pub(super) async fn planning_correction() {
     println!(
         "planning correction: second prompt published one valid answer, without an owner question"
     );
+}
+
+pub(super) async fn direct_input() {
+    for queued in [false, true] {
+        let (f, service, project, runner) = setup(DIRECT_INPUT).await;
+        let execution = start(&service, &project).await;
+        let store = f.store();
+        let root = f.0.join("project");
+        until("first Direct prompt", || async {
+            root.join("direct-ready").exists().then_some(())
+        })
+        .await;
+        if queued {
+            let draft: String = store
+                .read(|db| {
+                    Ok(db.query_row(
+                        "SELECT task_id FROM workspace_executions WHERE execution_id=?",
+                        [&execution],
+                        |row| row.get(0),
+                    )?)
+                })
+                .unwrap();
+            machine(
+                &service,
+                "product.message",
+                &project,
+                json!({"action":"add","message":{
+                "id":"followup","taskId":draft,"workerId":null,"text":FOLLOWUP,
+                "mode":"queue","delivery":"queued","at":1,"deliveredAt":null,"failure":null}}),
+            )
+            .await;
+            assert!(events(&store, &execution, "USER_STEERING").is_empty());
+        } else {
+            service
+                .prompt_execution(&project, &execution, FOLLOWUP, Some("followup"), json!([]))
+                .await
+                .unwrap();
+            assert_eq!(events(&store, &execution, "USER_STEERING").len(), 1);
+        }
+        std::fs::write(root.join("direct-release"), "").unwrap();
+        until("Direct follow-up delivery", || async {
+            (!events(&store, &execution, "STEERING_DELIVERED").is_empty()).then_some(())
+        })
+        .await;
+        completed(&store, &execution).await;
+        let prompts = engine_prompts(&f);
+        assert_eq!(prompts.len(), 2);
+        assert!(!prompts[0].to_string().contains(FOLLOWUP));
+        assert!(prompts[1].to_string().contains(FOLLOWUP));
+        for kind in [
+            "USER_STEERING",
+            "STEERING_APPLIED",
+            "STEERING_HANDED",
+            "STEERING_DELIVERED",
+        ] {
+            let rows = events(&store, &execution, kind);
+            assert_eq!(rows.len(), 1, "{kind}");
+            assert_eq!(rows[0]["request"], "followup");
+        }
+        assert!(events(&store, &execution, "TURN_INTERRUPTED").is_empty());
+        let answers = events(&store, &execution, "ANSWER_SUBMITTED");
+        assert_eq!(answers.len(), if queued { 2 } else { 1 });
+        assert_eq!(
+            answers.last().unwrap()["text"],
+            "The release date is Monday."
+        );
+        assert_eq!(
+            events(&store, &execution, "TASK_ANSWERED").len(),
+            answers.len()
+        );
+        assert_eq!(
+            state(&store, &execution).1.as_deref(),
+            Some("answer_delivered")
+        );
+        service.stop().await.unwrap();
+        runner.await.unwrap().unwrap();
+    }
 }
 
 pub(super) async fn verification() {
@@ -659,6 +799,7 @@ pub(super) async fn peer() {
                     writeln!(log, "{}", json!({"prompt":prompt})).unwrap();
                 }
                 let recovered = body.contains(NEW_EVIDENCE)
+                    || body.contains(REPAIR_GUIDANCE)
                     || (scenario == CORRECTION && body.contains("Do not repeat its prose."));
                 if matches!(scenario.as_str(), NO_PROGRESS | CORRECTION)
                     && !recovered
@@ -693,9 +834,8 @@ pub(super) async fn peer() {
                 let call = if matches!(scenario.as_str(), NO_PROGRESS | CORRECTION)
                     && body.contains("Resolve this exact technical stop in the current task")
                 {
-                    // The runtime consults the coordinator about its own stop. Only
-                    // the owner can supply the missing measurement, so the fixture
-                    // asks with the exact action IDs the runtime offered.
+                    // A technical diagnosis cannot ask permission to retry. It
+                    // returns the actual work decision to ordinary planning.
                     let packet = prompt
                         .as_array()
                         .unwrap()
@@ -705,24 +845,30 @@ pub(super) async fn peer() {
                         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
                         .find(|value| value["owner_question_actions"].is_array())
                         .expect("the consultation packet");
-                    let options = packet["owner_question_actions"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .map(|action| {
-                            let action = action.as_str().unwrap();
-                            let label = match action {
-                                "retry_now" => "Retry now: continue on the current approach".to_owned(),
-                                other => format!("Choose {other}"),
-                            };
-                            json!({"action":action,"label":label})
-                        })
-                        .collect::<Vec<_>>();
+                    assert_eq!(packet["coordinator_recovery"], true);
+                    assert_eq!(packet["owner_question_actions"], json!([]));
                     json!({"name":"runtime_recovery_decide","arguments":{
-                        "decision":"ask_owner",
-                        "reason":"Only the owner can supply the missing measurement.",
-                        "question":{"text":"The planning answer is still incomplete without the measurement. How should it continue?",
-                            "options":options}}})
+                        "decision":"retry","reason":REPAIR_GUIDANCE}})
+                } else if scenario == DIRECT_INPUT {
+                    let text = if body.contains(FOLLOWUP) {
+                        "The release date is Monday."
+                    } else {
+                        std::fs::write("direct-ready", "").unwrap();
+                        until("owner input", || async {
+                            std::path::Path::new("direct-release")
+                                .exists()
+                                .then_some(())
+                        })
+                        .await;
+                        "The release is scheduled."
+                    };
+                    json!({"name":"answer_submit","arguments":{"request_key":"direct","text":text,
+                        "informational":true,"informational_reason":"The question asks for a date."}})
+                } else if scenario == NO_PROGRESS && !body.contains(NEW_EVIDENCE) {
+                    json!({"name":"user_question_request","arguments":{"request_key":"missing-measurement",
+                        "question":"What is the measured value for the requested comparison?",
+                        "recommended":1,"options":["Provide measurement","Use the baseline"],
+                        "owner_decision_kind":"product_choice","why_only_owner":"The requested value is an owner-provided input."}})
                 } else if matches!(scenario.as_str(), NO_PROGRESS | CORRECTION) {
                     json!({"name":"answer_submit","arguments":{"request_key":"new-evidence-answer",
                         "text":"The disposable measurement was received.","informational":true,"informational_reason":"fixture"}})

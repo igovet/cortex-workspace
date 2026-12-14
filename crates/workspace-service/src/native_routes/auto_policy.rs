@@ -39,10 +39,9 @@ const FLAGSHIP: usize = 3;
 pub const POLICY_VERSION: u32 = 1;
 /// Version of the classifier prompt and schema; part of every cache key.
 pub const PROMPT_VERSION: u32 = 1;
-/// Bounded wait for one classification (the title job keeps its own budget). A
-/// warm light-route call took 5.7 to 7.3 seconds from launch to answer, so the
-/// earlier 8 seconds left no room for a cold start or for waiting out the one
-/// engine start another short text of the same task may hold.
+/// Run budget for one classification, after the shared short-text admission
+/// wait. A warm light-route call took 5.7 to 7.3 seconds from launch to answer;
+/// the remaining time allows for a cold start.
 pub const CLASSIFIER_BUDGET: Duration = Duration::from_secs(20);
 /// A route at or above this plan usage (percent) goes last.
 pub const HOT: f64 = 95.0;

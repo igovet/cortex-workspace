@@ -17,6 +17,10 @@ For defect work the coordinator carries the observed failure and expected behavi
 
 A test-first baseline (a regression that must fail before the fix) is a node marked `test_first_baseline` (see [test-first baseline nodes](#test-first-baseline-nodes)) whose check passes only when the expected failure holds. Its worker runs the test through the runtime's assertion helper `scripts/expect-failure.sh`, which executes the inner command, requires the expected nonzero exit and the named failure text, prints the retained output, and exits 0 only then; the helper run is an ordinary check, while an inverted inline shell (`! cmd`) or a bare nonzero run is not one. The script exits nonzero when the inner run passes or fails differently, so neither a premature pass nor another failure is accepted. The raw failing run is never the baseline's passed check: the `open_failed_check` refusal names this route. The source fix and the later passing regression stay separate dependent nodes, so the planned sequence needs no coordinator handoff.
 
+## Coordinator decisions
+
+The coordinator develops the diagnosis, selects an approach, proposes how to divide the work and identifies checks that can demonstrate the result. It can revise a failed assumption, keep completed independent work, and choose a different implementation on the same routes. A consultant supplies advice. The coordinator assesses which recommendations still apply. The runtime validates dependencies and scope, grants access through the existing permission rules, schedules work and requires evidence for review and completion. See [recovery decisions](../task-lifecycle/index.md#no-stop-policy-and-the-strategy-ladder).
+
 ## Adaptive orchestration
 
 A request is either asking for an answer (an analysis, an investigation, a reply
@@ -62,7 +66,8 @@ contains only its declared output obligations, so a later consumer can depend on
 specific published version rather than on an ambiguous worker report.
 
 Review findings are checked against the task's current nodes and recorded scopes.
-Unknown nodes, missing file targets for source changes and paths outside the assigned scope produce a correctable refusal. A finding about missing execution evidence can identify the assignment that owes the observations. Cross-cutting findings are
+A verified earlier writer can identify an unowned repair for replanning.
+Otherwise, unknown nodes, missing file targets for source changes and paths outside the assigned scope produce a correctable refusal. A finding about missing execution evidence can identify the assignment that owes the observations. Cross-cutting findings are
 allocated to every affected branch; an unassignable finding keeps the task on the
 coordinator recovery path with the original verdict retained.
 
@@ -74,6 +79,20 @@ effect or make an unobserved wait look complete.
 Workspace presents the detailed wait projection in Work details; the conversation
 keeps actionable owner questions and decisions visible without a persistent
 technical wait list.
+
+Small current-state read projections are rebuildable caches over the runtime event
+log. Each row carries an event watermark. A reader uses it only when the watermark
+matches the task's event tail and otherwise falls back to the event log. The
+projection cannot accept a result, advance a plan or settle a wait. This keeps a
+fast board or worker summary from presenting an older recovery decision as the
+current state after reconnect.
+
+A planning submission held for runtime-owned assignment checkout settlement is
+also a runtime wait. Ending the coordinator turn on that reply is not a failure
+to produce a plan: the driver rechecks the copies without more model turns and
+resumes planning after settlement. The ordinary no-progress and consultation
+limits still apply to later coordinator turns that make no progress. See
+[assignment checkout custody](../workspaces-and-integration/index.md).
 
 `PLAN_ACCEPTED` and `PLAN_AMENDED` record the selected depth. An amended
 graph, a replacement plan or newly observed high review risk can raise it.
@@ -106,6 +125,30 @@ so no task is reviewed twice back to back. Review-repair and other runtime-creat
 nodes are not node-reviewed. The packet of a node review includes the early-check
 report of the task (passed, failed or not run, with reasons); it is never a
 verification pass.
+
+On a shared checkout, a command or writing turn can observe another worker’s
+edits. For the node review, the runtime excludes an observed path outside the
+producer’s scope and additional grants only when direct write receipts from
+that interval identify one other worker assignment on the same task and
+checkout. An earlier write or a private checkout receipt cannot establish
+this. Ambiguous changes, the producer’s own direct writes and integrated
+files still count. This keeps the review from reserving a sibling’s files
+while that sibling is working. Handoff evidence and final review are unchanged.
+
+Before dispatch, the runtime reconciles queued packets for the same accepted
+execution. It records `NODE_REVIEW_SUPERSEDED` when it cancels an obsolete
+unassigned packet. A running, finished or cancelled review keeps its original
+binding and prevents a second dispatch. A new accepted execution of the same
+node has its own completion event and can receive its own review. If parallel
+work has ended, a matching queued packet keeps its place and any new coverage
+falls to final review.
+
+During execution, the scheduler includes queued node reviews when it selects
+the next retry deadline and checks whether independent work remains after an
+owner stops a worker. It applies the same prerequisites added during execution
+and excludes steps waiting on a dependency decision or an external job.
+If a writer or pending integration overlaps the review, the scheduler reports
+that conflict and checks again before dispatch.
 
 A node review that requests changes about only that node's own files returns that
 node, and only that node, to a worker with the findings (`NODE_REVIEW_SETTLED`
@@ -360,7 +403,13 @@ inputs. Worker check receipts, typed outputs and authorized outcome actions
 follow their own evidence paths. Runtime verification still runs on the
 current plan.
 
-The review packet lists paths changed against the current execution baseline and paths recorded by this task across its plans. For each listed task write, the packet identifies its latest event, node and plan revision. A matching SHA-256 confirms the currently observed bytes. A mismatch calls for a fresh read. A missing comparison or incomplete baseline remains explicit. The reviewer examines the objective and material changes. Each listed file is marked `required` when this task changed it (see [review of the task's own changes](#review-of-the-tasks-own-changes)); approval and verification bind those files' bytes (with the files under the task's declared scopes when attribution is incomplete, and the whole checkout only when no narrower set exists).
+The review packet uses the execution baseline and this task's recorded changes
+across plans. For each listed write, it identifies the latest event, node and
+revision. A matching SHA-256 confirms the currently observed bytes. A mismatch
+calls for a fresh read. A missing comparison or incomplete baseline remains
+explicit. The reviewer examines the objective and material changes. The
+recorded binding covers required changes and exact input dependencies, or a wider
+scope when the evidence requires it. [Review of the task's own changes](#review-of-the-tasks-own-changes)
 
 ## Review of the task's own changes
 
@@ -399,33 +448,55 @@ task's own changes.
   disallowed and asks for every other tool, so its turn counts only when the
   runtime allowed a request in it other than a Cortex gateway tool or a read.
 
-A path that changed during a command or a counted turn is attributed to that
-node even when another actor changed it at the same time: attribution is
-conservative, never narrowed by guessing who made a concurrent edit. The packet
-names the writer in `by`, marks the file `required: true`, and counts
-`changed_files.required`; `change_boundary.command_changed_paths` counts the paths
-attributed this way.
+A dirty-listing change observed in the shared checkout during a command or a
+counted turn is a candidate change for that node only within its effective write
+scope, including recorded access grants. When that scope covers the whole
+checkout, uncertain candidates can still be required. A concurrent write receipt
+from another task in the same checkout can exclude a broad-scope candidate
+when its hash matches the observed file. The same applies when another
+task directly transfers a file from a private worktree during the observed
+interval and the integration record matches both the destination checkout
+and the current file hash. Partial transfers, merges, conflict resolutions,
+recovered intents and files already present provide no such exclusion.
+Independent evidence of this task's own writes still counts.
+An out-of-scope change with no
+confirmed author is disclosed as unresolved. An exact gateway write receipt or a verified private
+checkout change gives stronger evidence and is retained even when the shared
+listing omits it. The packet records the node in `by` and sets
+`required: true` for changes the review must cover.
 
-**Coverage.** `review_coverage_missing_tx` asks only for required files. Every
-other changed file stays listed with `required: false` as context, with the
-packet's guidance that it has no writer from this task, and is never a missing
-item, an outside-read-scope item (`outside_read_scope` lists required files only)
-or a `Changed files without reviewable text` limit. A listing longer than the
-packet's 200 entries keeps the task's own changes first; `more.required` counts
+**Coverage.** `review_coverage_missing_tx` asks only for required files. A
+task-file packet drops unrelated checkout changes before it counts, sorts or
+slices the list. A changed bound input can still be listed with
+`required: false` for context. Context entries never count as missing required
+coverage. A listing longer than the packet's 200 entries keeps the task's own
+changes first. `more.required` counts
 the required files beyond the list, and only those become the `Changed files
 beyond the review list` limit. Deletions, ignored files, binary, image and opaque
-content, long-line segment coverage and `review_lines` ranges are handled as
-before, for required files.
+content and long-line segments keep their existing coverage rules.
+
+For required text files, `review_lines` lists the exact inclusive ranges to
+read, including context. Without ranges the reviewer reads the whole file.
+Optional `read_windows` group nearby ranges into fewer reads. Lines between
+ranges add no coverage obligation and do not count toward the bulk limit.
+When space is tight, a coverage page can omit the windows. If the file
+changes, the old ranges no longer establish coverage for the new bytes.
 
 **Binding.** The host records the packet's binding with the recorded packet
 (`REVIEW_PACKET.binding`, not in the reviewer's brief) before the review starts:
 
-- `{"kind": "task_files", "paths": [...]}`: every required path. `REVIEW_STARTED`
+- `{"kind": "task_files", "paths": [...]}` binds required paths and exact
+  reported inputs. A literal checkout-relative input from a completed execution
+  assignment's scope or recorded check work set binds when the same assignment
+  has a complete, observed file read for it. Directory listings, globs and
+  incidental reads do not add dependencies. These input files participate in
+  drift detection without acquiring write attribution or mandatory changed-file
+  coverage. `REVIEW_STARTED`
   (`binding: "task_files"`), each re-binding, the verdict's `review_digest` and
   final verification and completion bind a digest of those paths' current states
   only: content hash and mode, link target or `absent`, identified by the host at
   each observation (`EvidenceSnapshot.task_files`; past a 256 MiB hashing budget a
-  file is identified by its metadata including ctime). An edit of a required file,
+  file is identified by its metadata including ctime). An edit of a bound file,
   by anyone, still refuses the verdict with `review_project_revision_changed` and
   re-binds, and after approval still refuses verification with
   `verification_review_revision_changed` and schedules a fresh review. An edit of
@@ -434,8 +505,10 @@ before, for required files.
   makes the binding unavailable (`review_revision_unavailable`), never satisfied.
 - `{"kind": "task_files", "scope": "declared_scopes", "scopes": [...], "paths":
   [...], "reason": ...}`: when attribution is incomplete (reasons below), the
-  task's attributed files plus every file under a write scope its execution nodes
-  declared, as present at packet time or at the execution baseline. The digest,
+  task's attributed files and literal read dependencies plus every file under
+  the effective execution scopes, as present at packet time or at the execution
+  baseline. Investigation-only reviews also use this binding when an observed
+  scope can be bounded. The digest,
   re-binding and verification rules are those of the task-file binding above: a
   change of any of these files refuses the verdict with
   `review_project_revision_changed` and re-binds, while another task's edits
@@ -447,7 +520,9 @@ before, for required files.
 - `{"kind": "checkout", "reason": ...}`: the whole checkout, exactly as before.
   This is the conservative fallback when attribution is incomplete and no narrower
   declared set exists: no current manifest, a node that declared no scope or the
-  whole project (`.`), or more than 20,000 files under the scopes. Attribution is
+  whole project (`.`), or more than 20,000 files under the scopes. Broad
+  investigation reviews and private handoff reviews can require this binding.
+  Attribution is
   incomplete for a command
   or counted turn since the baseline without a complete change record (a receipt
   or turn from an earlier build, `command_without_change_record`,
@@ -459,10 +534,11 @@ before, for required files.
   `turn_outcome_unknown`; a command or turn started and never settled,
   `command_unsettled`, `turn_unsettled`). The packet then sets
   `changed_files.attribution_complete: false` with `attribution.reason`. The
-  required set stays the task's recorded changes; unattributed files stay context, and `attribution.note` tells the
-  reviewer so (owner store 2026-11-21: one
-  writer turn with an unknown outcome had made all 197 changed files of a dirty
-  checkout required, 92 of them other actors' work). A task-file
+  required set is derived from recorded changes and the candidates retained by
+  the effective scope. Out-of-scope observations with no confirmed author
+  are disclosed as unverified, independently of the files the review binds.
+  An unsettled command or turn must still pass the ordinary reconciliation gates.
+  A task-file
   set past 20,000 paths also binds the whole checkout (`too_many_task_files`) while
   requiring only the task's files. A packet recorded by an earlier build has no
   binding and binds the whole checkout.
@@ -488,12 +564,10 @@ that digest. A stopped check can therefore be rerun while a task awaits the
 owner, with its exact argv and source. A changed checkout or superseded check
 receipt makes the rerun request stale.
 
-The guarantee and its limit are exact. Approval and verification certify that the
-bytes of every file this task wrote or changed are the reviewed bytes, and that
-the plan's commands passed on the checkout as it was when they ran. They do not
-certify other actors' concurrent changes: those were not reviewed, and a checkout
-that also contains them was verified, not reviewed. Attribution sees what the
-listings see: a path changed and restored to the same status record and metadata
+Approval binds the reviewed changes and exact read dependencies. Runtime
+verification records whether the plan's commands passed on the checkout
+observed for the run, which can contain unrelated concurrent changes. A path
+changed and restored to the same status record and metadata
 within one run, a Git-ignored file and the inside of a nested checkout are
 invisible (a nested checkout makes the record incomplete); between two turns of a
 writing worker no listing runs, so an engine-native background process that
@@ -504,16 +578,18 @@ observation of the whole checkout keeps its own bounds.
 
 **Scheduling leases.** Before a review enters and until its verdict commits,
 the scheduler leases the literal checkout-relative paths in a complete,
-authoritative review-file binding. Tasks with disjoint review inputs can proceed
-in parallel. When attribution is incomplete, or a legacy review has no
-file-level binding, the lease covers the write scopes the task's execution nodes
-declared (a pattern cut back to its literal directory) until the recorded packet
+authoritative review-file binding, including its exact input dependencies. Tasks
+with disjoint review inputs can proceed in parallel. When attribution is incomplete,
+or a legacy review has no file-level binding, the lease covers the effective
+execution scopes (a pattern cut back to its literal directory) until the recorded packet
 binds the files under them; from then on the lease covers those files. It covers
 the checkout root only when no narrower set exists (a node declared no scope or the
 whole project, or a pattern has no literal directory). A reviewer waiting for
-admission waits only for writers under that set, even when its running review binds
-the whole checkout and so keeps holding the root (owner store 2026-12-11: a
-reviewer waited 0.7 h behind another task's writer of unrelated files). Runtime
+admission normally waits for writers under that set. After a private snapshot
+is rejected or external drift exhausts the review budget, live review can
+still proceed alongside a disjoint writer if the exact lease is known and
+nonempty. A fallback without that exact lease waits for the checkout's writers
+to finish. Runtime
 verification and reconciliation keep their full-checkout hold because their
 commands and evidence can depend on the whole project. A plan using only the
 explicit offline container route can verify a sealed snapshot while a live writer
@@ -544,10 +620,11 @@ recorded with a digest of every copied file (`REVIEW_WORKTREE_BOUND`). A review
 that runs in it never takes the write holds of other tasks and never waits for
 their writers. Capture does not need the project to stand still. A file another
 writer changes while it is copied is read again, and only a file that keeps
-changing fails the capture. Afterwards the project may keep changing outside the
-reviewed task's declared scope: those files and the project's own index are not
-part of what is reviewed, so the snapshot stays valid. A change under the task's
-declared scope, or to the Git head, refuses the snapshot
+changing fails the capture. The private copy still has to match its entire
+journal. With an exact, nonempty lease, the canonical recheck uses the leased
+paths. It can tolerate edits to other paths, even inside a declared directory.
+Without that lease, the capture rechecks the applicable declared scopes.
+A change to a pinned source file or to the Git HEAD refuses the snapshot
 (`review_worktree_source_changed`). At the start of the review the destination
 must still equal the snapshot at every file the review binds: the task's own
 files (with the files under its declared scopes when attribution is incomplete),
@@ -668,8 +745,12 @@ partial page. When the directory's metadata changed but that page and the total
 are unchanged (for example a scratch directory where an entry was created and
 removed again), the observation stays valid. Changed or unobservable paths refuse the
 proposal with `plan_inputs_changed` so the coordinator can read them again.
-The refusal lists the paths with ready `read_batch` arguments (at most eight
-reads per call). A stale directory is also listed in `directories` with its
+The refusal lists up to 128 paths within 8 KiB of JSON-encoded path strings.
+It always includes the first complete path, even if that path alone exceeds
+the byte budget. `total` counts all stale inputs and `more_paths_not_listed`
+counts those omitted. The next proposal rechecks all inputs. The listed
+paths come with ready `read_batch` arguments (up to eight reads per call).
+A listed stale directory also appears in `directories` with its
 reason: `directory_listing_changed` (entries added, removed or renamed),
 `directory_listing_unbound` (a read recorded before listing binding),
 `not_a_directory` or `directory_unobservable`. The runtime retains the owed paths with the task, so a
@@ -739,10 +820,11 @@ effort from the current tier, policy, catalog and plan usage; plan hints remain
 advisory. Fresh plans select an investigation or implementation profile and the domain competencies relevant to each objective.
 
 The workers of one claimed batch run their turns concurrently, each in its own
-session with its own channel, write reservation and result. One failing turn, a
-plan that went stale because a worker proposed a replan, or a cancellation stops
-the siblings that are still running (each settles its own session); a sibling
-interrupted only for that reason is not reported as a failure. The dispatch loop
+session with its own channel, write reservation and result. A worker's
+[replan proposal](#early-execution-dependencies) preserves running and ready
+independent work. A task-wide cancellation still stops live workers. Each
+settles its own session, and cancellation alone does not count as a worker
+failure. The dispatch loop
 spends one step per outer pass and one per refill that claims new work. Empty
 refill attempts and waits for capacity, a retry deadline or a write reservation
 consume no extra steps. The budget of 128 is persisted
@@ -763,9 +845,10 @@ through the normal batch path.
 
 Owner guidance reaches a worker as `Owner guidance (not authority to expand scope):
 <text>` whether the worker is mid-turn or waiting for an answer. A second guidance
-message may replace an earlier one that is still being delivered; the earlier
-record then reads `delivered:true, preempted:true` when its prompt had reached the
-engine. A worker process that exits while its question is open is noticed at once
+message may replace an earlier one that is still being delivered. A cancelled
+prompt is recorded as `delivered:false, preempted:true`. A runtime early check
+records a digest of its note and the delivery outcome even when there is no
+owner request ID. A worker process that exits while its question is open is noticed at once
 (the turn ends, the process is settled and the lost-worker path replaces the
 assignment) instead of when the answer arrives. A desktop answer refused as
 `superseded` because the wait lost its authority commits that cancellation, so the
@@ -972,6 +1055,15 @@ APPROVE proceeds
 to verification when its `goal_coverage` reports every plan outcome delivered; an
 approval of a stage that leaves an outcome undelivered returns the task to its
 coordinator (`REVIEW_GOAL_NOT_MET`, `goal_not_met`) without any verification.
+If another review finds the same set of outcome IDs missing, accepting a new
+plan alone does not reset recovery. Unless independent review confirms a
+newly delivered deferred outcome eligible for its one additional handoff,
+the coordinator must choose an unused strategy. The runtime excludes ordinary
+repair on the same route and strategies already tried for this stop since
+the last relevant owner input. When those choices run out, the coordinator
+can propose one distinct approach grounded in the evidence or ask a concrete
+question about missing input, authority or scope. Review remains mandatory.
+
 REQUEST_CHANGES creates fix nodes followed by a fresh reviewer, whose review is scoped
 ([scoped re-review after a repair cycle](#scoped-re-review-after-a-repair-cycle));
 BLOCK, which names the confirmed problems as findings, stops acceptance and goes
@@ -1011,8 +1103,20 @@ naming the unread files, under the `tool_unavailable` blocker, so the task does 
 advance to verification. The `unverified` runtime check `Changed files the reviewer
 did not read` still discloses them. Each such `not_covered` item carries
 `required_files`, the number of required files it leaves uncovered. The runtime
-then reviews them in further review slices by itself, never as an owner question:
-each slice is a `REVIEW_RERUN` with `coverage_chunk: true`, `required_gap` and
+then schedules follow-up reviews without asking the owner. Each reviewer uses the current packet and
+pages through `read_capsule` coverage to find the remaining reads. Earlier
+gap lists describe the previous review, even when an older saved objective
+included those lists. The runtime refreshes that objective for the active
+slice and leaves the original report intact.
+
+When `result_submit` finds missing file coverage, the runtime checks the
+authenticated review binding before returning `review_file_coverage_required`.
+If the bound revision has changed, it refreshes the packet and asks the
+reviewer to reassess the changed inputs. For an unchanged revision the
+coverage refusal still applies. A `check_only` preview reports coverage
+against the existing packet and leaves revision comparison to submission.
+
+Each slice is a `REVIEW_RERUN` with `coverage_chunk: true`, `required_gap` and
 `slice`, routed like the earlier follow-up review (the lineage's earlier refusals do
 not excuse its files). Slices continue while each leaves fewer required files
 uncovered, up to the number of 200-file packets the first gap needs plus two and at
@@ -1038,16 +1142,30 @@ completed review read first, so a large change is reviewed in slices (owner stor
 asked whether to continue in parts). A count of
 unattributed changes beyond the list stays a disclosed limit only (owner store
 2026-11-21: one review was refused five times for 32 small generated SVG files and
-the task waited on the owner). A coverage refusal also delivers: its `inline_reads` holds the current pages of the missing changed files (continuing after the lines this channel already read, at most about 64 KB per refusal, never a protected path or a file outside the reviewer's read scope), read on the reviewer's channel and recorded exactly as the same `project_read` would be, so the next identical submission passes; a `review_predecessor_reports_required` refusal delivers the required reports through their last page the same way (the `REPORT_PAGE_READ` receipt). A `read_batch` page is cut to fit the batch's inline item bound so a batched read always records its coverage. The count belongs to the review lineage and the file's exact
-bytes, not to one assignment: refusals of every review assignment of the task since
-it was last reopened (reassignments, later review cycles and later plan revisions
-alike) count together per path and `current_sha256`, so once a file's bytes were
-named in two refusals, or an approval already disclosed them as unread, no later
-review of the task is required to read those bytes again; they are disclosed the
-same way (`settled_unread_tx`, `crates/cortex-core/src/lifecycle/completion.rs`;
-owner store 2026-11-21: three assignments were each refused twice for the same 32
-files). Changed bytes are a new file to read. The refusal hint points to
-`read_batch`, up to eight inline `project_read` items per call. An accepted INCOMPLETE
+the task waited on the owner). A coverage refusal includes current pages of missing
+changed files in `inline_reads`, continuing after the lines this channel already
+read. Each refusal delivers up to about 64 KB within the reviewer's read scope
+and excludes protected paths. The runtime records the delivered coverage on the
+reviewer's channel as it would for `project_read`. If a delivered file page is
+incomplete, `inline_reads.next_reads` lists up to eight exact `project_read`
+arguments with a path, offset and column. Read those continuations on the same
+channel and check the remaining coverage before resubmitting. A
+`review_predecessor_reports_required` refusal delivers required report pages
+using `REPORT_PAGE_READ` receipts. Continue unfinished report pages with
+direct `read_report` calls. For project files, only inline batch results
+can add coverage. A deferred result leaves the read outstanding.
+
+The refusal count belongs to the review lineage and the file's exact bytes. Refusals since the
+task was last reopened count across reassignments, later review cycles and plan
+revisions. Each refusal is matched to the path and `current_sha256` in the
+packet active when it occurred. A later packet can therefore give the reviewer
+up to two more refusals to read changed bytes, with a cap of four refusals per
+assignment. Earlier refusals for unchanged bytes retain their count. When
+required coverage is still missing after the budget runs out, the runtime
+records a proposed approval as `INCOMPLETE` and routes the gap to a follow-up
+review. The follow-up reviewer checks each outstanding item in the current
+packet and can group up to eight independent `project_read` calls in a
+`read_batch`. An accepted INCOMPLETE
 never leads to verification by itself. Any findings start their fixes first, a
 `cross_cutting` one included (it is routed as described under
 [targeted review fixes](#targeted-review-fixes);
@@ -1120,6 +1238,8 @@ third change-requesting review in their lineage, a further round needs a finding
 with previously unseen files and normalized fix. Twelve change-requesting rounds
 exhaust that lineage budget. The runtime stops with
 `review_cycle_limit` (`LOOP_OBSERVED`, `kind: review_cycle`, with both counts).
+At this limit, the coordinator receives the current findings, a bounded history and prior decisions when a local correction is available. It can choose a different plan or continue the existing one. For a local correction the runtime uses ordinary repair routing, appends the coordinator’s guidance and records `TARGETED_REVIEW_REPAIR_ASSIGNED` with the revision, review, cycle and exact repair nodes. Only those repairs keep the current routing without a cycle-based escalation. After they finish, that record permits the next independent delta review even at the cycle cap. The lineage count and per-revision count stay intact. A new review can require a new decision. An intervening owner instruction, changed binding or uncertain effect sends the work back to planning.
+
 The per-revision limit is about the same problem coming back, not about the number of
 reviews: when the review that would reach it raises a finding no earlier review of the
 lineage raised, the runtime records `REVIEW_CYCLE_RESET` (`revision`, `base`: the
@@ -1177,8 +1297,9 @@ work. The loop never treats an ordinary final model message as a worker result.
 
 The reviewer can ask `read_capsule` for current file-coverage status before
 submitting a verdict. Follow the returned cursor to page through the listed
-paths. Reads bound to current bytes come first, and prior same-byte coverage
-remains usable. The status distinguishes changed files, deletions, directories,
+paths. Each outstanding entry gives the next step. Where a matching partial
+read exists, `resume_project_read` can identify the next page or segment.
+The status distinguishes changed files, deletions, directories,
 scope limits and historical paths without a file version in the packet. Only
 coverage for the whole packet can establish that every listed requirement is
 current and read. Read outstanding paths in bounded `project_read` pages. The
@@ -1187,7 +1308,7 @@ independently when it receives the verdict.
 
 Reviewers default to publishing their complete Markdown report inline with
 `result_submit`. The same immutable publication and shared decision brief apply;
-verdicts remain APPROVE, REQUEST_CHANGES or BLOCK. Draft publication stays
+verdicts are APPROVE, REQUEST_CHANGES, BLOCK or INCOMPLETE. Draft publication stays
 available for genuine incremental editing and other roles. This is guidance,
 not a claim that either engine necessarily follows it.
 
@@ -1320,6 +1441,15 @@ findings to the coordinator (`RETURNED_TO_COORDINATOR`, `review_findings_unowned
 `REVIEW_CHANGES_REQUESTED` records `returned: true`, `unowned_files` and the
 `finding_routes`), so the coordinator plans the repair by the role that owns the
 file instead of every task receiving findings about files it does not own.
+
+A reviewer requesting changes can name a removed execution node for one
+unowned file if the assigned review packet lists that exact required file
+once and its last write receipt matches the completed node in an earlier
+revision. This requires a non-cross-cutting repair with a specific fix and
+no output references. Cortex returns all findings to the coordinator even
+with one remaining branch. If the return budget is exhausted, Cortex stops
+with `review_findings_unowned` and leaves that branch untouched.
+
 Otherwise, absent findings or unconfinable findings (a cross-cutting finding with
 one affected task, an unknown reference, or findings too long for one objective)
 produce the
@@ -1604,6 +1734,13 @@ consulted. A result receipt, and a `check_only` reply with `would_accept: true`,
 list each claimed pass the runtime records as unverified, with why, in
 `unverified_claims`.
 
+When checkout validation excludes the only receipt with a cited reference in
+this attempt, `native_results` reports `checkout_mismatch`. The receipt may lack
+a checkout binding or its binding or working directory may differ from the
+assignment's. Multiple excluded receipts with that reference give `ambiguous_ref`.
+The claimed pass remains unverified. Reconcile any earlier effects before deciding
+whether a fresh check is safe and necessary.
+
 ### Verification runs after approval
 
 Verification is not run concurrently with review. The native driver starts the
@@ -1639,7 +1776,8 @@ An outcome caused by the verifier's environment (an incomplete run, exit 126 or 
 a full disk, or a failure of a command a worker passed identically on the same
 checkout) can be transient. The runtime retries a transient outcome once,
 rechecks it after 1, 2, 5 and 10 minutes, then runs the bounded technical recovery
-consultation and pauses the task itself with a report, never an owner question
+consultation. Exhaustion goes to a bounded delivery decision about the
+remaining work without asking the owner to choose retry mechanics
 (see the verifier environment in
 [task lifecycle](../task-lifecycle/index.md#no-stop-policy-and-the-strategy-ladder)).
 If an earlier command in the same run has already produced a genuine failure,
@@ -1673,9 +1811,9 @@ only while no other heavy command holds a heavy slot and the host is not under m
 pressure (it waits, with the usual recorded resource wait, until then). A rerun that
 passes counts and the run continues; a failing test that passed on its rerun is also
 recorded as flaky (`VERIFICATION_FLAKY_TEST {argv, first_receipt, rerun_receipt,
-scenarios}`) and opens no repair cycle. Only a repeat failure is recorded and counts as
-a product failure. `VERIFICATION_FAILED` carries `failure_classes` (and each diagnostic its
-`class`).
+scenarios}`) and opens no repair cycle. A failed rerun records `VERIFICATION_FAILED` with the observed failure classes.
+
+A repeated memory-pressure signal on the exclusive rerun requires diagnosis before product changes. The recovery context identifies the original command and rerun receipts, their reviewed snapshot and the latest confirmed matching failure in the current owner input window. Missing measurements stay explicitly unobserved. The marker alone cannot establish the cause. When the same command and exit code recur, the coordinator chooses the next approach and the first repeated scenario requires a read-only diagnosis. Earlier successful checks on other snapshots cannot discharge any of the required suite on the final revision.
 
 **Broken verifier.** The first time a plan-supplied command fails as a `product` or
 `test_failure` in a task (after its rerun), the runtime runs that same command once
@@ -1776,7 +1914,11 @@ A verification command the kernel stopped inside its own memory budget (see
 is recorded as `failure: command_out_of_memory` with `complete: false`. The runtime
 classifies it as the environmental reason `out_of_memory` (the host ran out, not the
 reviewed work): one identical rerun, then the environment wait and the runtime's own
-pause, never a replan of the work.
+pause, never a replan of the work. Only the kernel's own counter is that evidence. A
+userspace memory-pressure killer (`systemd-oomd`) sends SIGKILL without setting the
+counter, and its decision names a cgroup rather than the dead member, so a signalled
+direct child is not attributed: it keeps `failure: command_signalled` with its signal
+number (a deadline keeps `command_timeout`).
 
 A command's **identity** is its operation, exact `argv` and effective `cwd`;
 `command_run` also includes its profile: `restricted` (a Guarded writing worker), `development`
@@ -2102,17 +2244,24 @@ accepted plan and owns what follows:
 - One more answer plan for the same question is accepted only with
   `plan.missing_piece`, which names what the first could not establish. A third
   is refused (`answer_plan_replan_limit`) and the coordinator is told to answer
-  from what is known. The count restarts when the owner writes again.
+  from what is known. `plan.missing_piece` is refused on a first answer plan or a
+  changes plan; a blank value is invalid. The count restarts when the owner writes again.
 - When a read-only worker of the last allowed answer plan failed (every node
   ended and at least one failed), `answer_submit` is accepted on the grounds
   `answer_plan_partial` instead of leaving the coordinator in a dead end. The
-  answer must list each failed node id in `not_verified` (an unlisted one is
+  answer must list each failed node and each cancelled, never-started dependent
+  by its exact case-sensitive ID in `not_verified` (an unlisted one is
   refused `synthesis_gaps_undisclosed`) and the runtime appends the usual "Not
   verified" section. A failure in the first answer plan keeps the ordinary route
   (a second answer plan) and the direct answer stays refused.
-- A plan for `changes` that follows an answer starts from the goal: it carries
-  none of the answer plan's outcomes and has every gate (independent review,
-  verification, synthesis).
+- Returning to `changes` preserves mandatory outcomes inherited from earlier
+  changes unless the owner excluded them. Investigation-only outcomes can
+  fall away. Independent review, verification and synthesis still apply.
+  Automatic continuation requires a changes plan.
+- A partial answer and its informational follow-ups disclose missing work
+  separately from gaps in checks. Closing through an answer still requires
+  confirmation for claimed external results. An explicit owner decision to
+  close unfinished work can leave that result marked incomplete.
 
 A request that asks for an answer and for changes is planned as `changes`.
 
@@ -2135,6 +2284,9 @@ ordinary steering path (the state is not a boundary, so the message restarts the
 coordinator with it). A follow-up question may be answered again with
 `answer_submit` and `informational: true`; a follow-up that asks for changes gets
 a fresh plan with `deliverable` `changes` and full review and verification.
+New steering received during a direct answer takes precedence over that
+answer. A queued follow-up can continue an answered task at the turn boundary
+without reopening an unrelated wait for a question.
 
 ### Closing after verification
 
@@ -2259,10 +2411,10 @@ the interrupted execution or review phase and delivers the answer on the new cha
 
 A recovered, current-epoch worker channel can lack retained engine-session
 metadata. Ordinary tools remain available under their normal authority checks.
-Its question then uses the existing task-global `WAITING_USER` fallback and
-resumes the saved execution/review phase after an exact answer; it does not
-register an assignment-local wait or promise same-session continuation.
-Access requests still require a retained session for their decision continuation.
+A question on that channel is refused with `worker_question_session_required`
+before creating a request or changing task state. Owner-wide decisions use the
+coordinator's `user_question_request` or `question_routing` route instead. Access
+requests also require a retained session for their decision continuation.
 
 Without active node waits, the execution/review scheduler skips question delivery
 and access reconciliation, reusing its single-snapshot context and cheap change
@@ -2506,7 +2658,7 @@ output, the consumer needs a fresh execution plan to adopt the new binding.
 
 At a planning continuation, the coordinator can deliver an evidenced Direct answer for an eligible informational request or assign collection of missing observations. Recovery guidance asks the coordinator to check an earlier worker's prerequisites against current owner decisions and provider requirements. An unavailable verification sandbox is reported as an infrastructure failure.
 
-For an ordinary task awaiting its first plan, the first coordinator turn that ends without recording a plan, answer or question gets one corrective continuation. If the second turn also ends without a result, the runtime opens a single question. Reconnecting to the conversation and automatic session replacement preserve the count. New owner input can resume the same task.
+For an ordinary task awaiting its first plan, the first coordinator turn that ends without recording a plan, answer or question gets one corrective continuation. If the second turn also ends without a result, the runtime requests a technical diagnosis from the same task's coordinator. A changed authenticated diagnosis renews planning while retaining the original outcomes and checks; it does not ask the owner to approve another attempt. Reconnecting to the conversation and automatic session replacement preserve the count. Runtime-owned checkout waits consume no model turns or planning budget.
 
 During final reconciliation the coordinator submits its result through the synthesis tool. The native session withholds its ordinary draft chat text while keeping tool activity, owner questions and replies to active steering visible. The runtime publishes the accepted result once. Recorded check names retain their original wording, and the coordinator supplies the explanation in the selected chat language.
 
@@ -2520,6 +2672,28 @@ result or add one producer through active-plan validation. The runtime binds
 the decision to the exact wait and validates the combined graph, including
 earlier dependency signals. The plan revision and the issued worker brief
 stay in force.
+
+When an execution worker requests a new decomposition through `scope_request`
+while independent work is running or ready, Cortex checks the requested paths and records the
+reason and paths in that worker's dependency checkpoint. The coordinator can
+link or add the missing prerequisite without cancelling the sibling. Repeating
+the same accepted request returns its recorded decision. With no independent
+work left and no outstanding owner obstacle, the worker's scope proposal
+enters ordinary recovery for replanning. An open owner decision, access action
+or external wait keeps the proposal parked. Resolving the obstacle lets the
+affected worker retry first.
+Neither path grants additional write access.
+
+Worker requests for a new plan or senior advice and review requests for
+changed scope use the same checkpoint to let independent steps finish.
+The scheduler keeps dependents blocked. Once independent work and command
+effects settle, the runtime starts one replan with references to every
+deferred request and any exhausted dependency checkpoints. The validated
+consultation question stays attached to that request. A proposal that has
+already reached the repeated-handoff limit stays refused. The technical
+consultation for that limit also waits for independent work to finish.
+The checkpoint itself
+does not pass the review or complete the blocked step.
 
 A worker that reaches the blocker can record a checkpoint. The runtime
 reconciles command receipts and observes the worker process exit before
@@ -2538,6 +2712,19 @@ recorded unverified with `evidence_gap: foreign_attempt`. A restored isolated ch
 checkpoint. Scoped producer file reads verify canonical content before
 returning it to the worker.
 
+An outstanding dependency signal blocks parking for an external job. A worker
+that parks for an external job can reclaim its isolated checkout after the
+runtime observes the job. A tracked status file may change only when the
+complete bounded observation matches that file in the checkout. The index,
+mode and unrelated inputs must still match. Clipped observations and older
+checkpoints require an exact match. A cancelled watch retains its checkout
+lineage for settlement.
+
+When a plan changes, reuse follows both declared and dynamically linked
+dependencies. A retained producer's required report is bound to the original
+completion and the new reader's attempt. An added worker waits for the same
+mandatory diagnostic step as the original workers.
+
 Idempotent requests record the signal, checkpoint and decision transactionally.
 A missing decision keeps the node parked. After an unresolved decision turn,
 the runtime admits one scoped coordinator repair for the same plan, graph and
@@ -2549,8 +2736,10 @@ session is started again once its process has settled. Each decision turn has a
 `limits` section, which also marks the repair turn as `last_decision_turn`. After
 two turns on one snapshot end without a decision, the runtime returns the task to
 its coordinator for a replan with the checkpoint (`dependency_no_progress`, see
-[dead ends](../task-lifecycle/index.md#dead-ends-never-loop)); the runtime pauses
-the task with its report only when that replan was already used for the node. A new owner message or a changed
+[dead ends](../task-lifecycle/index.md#dead-ends-never-loop)). When that replan
+has already been used for the node or the return budget runs out, the runtime
+routes the checkpoint and unfinished work for a delivery decision after the
+other activity settles. A new owner message or a changed
 graph lets the runtime reconsider the dependency. Earlier parked checkpoints
 with a recorded unresolved decision are eligible for the same repair.
 A failed producer follows the existing recovery path.

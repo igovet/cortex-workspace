@@ -2,7 +2,7 @@
 // These import the real helpers; the smoke body only runs when the file is the main module.
 import test from "node:test";
 import assert from "node:assert/strict";
-import {createDispatcher, createStackProbe, createCaptureLifetime, createStallCapture, allocateCaptureEvidence, teardownTerminalEvidence, pausedFrameSummary, collectDraftFailureDiagnostics, failDraftSave, TEARDOWN_BUDGET_MS, SIGTERM_GRACE_MS, SIGKILL_GRACE_MS} from "./web-dev-check.mjs";
+import {createDispatcher, createStackProbe, createCaptureLifetime, createStallCapture, allocateCaptureEvidence, teardownTerminalEvidence, pausedFrameSummary, collectDraftFailureDiagnostics, failDraftSave, seededHistoryCapture, TEARDOWN_BUDGET_MS, SIGTERM_GRACE_MS, SIGKILL_GRACE_MS} from "./web-dev-check.mjs";
 import {mkdtemp, readFile as readFileAsync, rm, writeFile as writeFileAsync} from "node:fs/promises";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
@@ -734,4 +734,43 @@ test("a second run cannot replace the first run's authoritative captures", async
   } finally {
     await rm(root,{recursive:true,force:true});
   }
+});
+
+test("the seeded history capture needs drawn transcript rows, not the accepted-scope card", () => {
+  const feed={top:100,bottom:700,height:600}, viewport={top:0,bottom:800,height:800};
+  const row=(text,top,height=40)=>({text,top,bottom:top+height,width:600,height});
+  const ready=seededHistoryCapture({feed,viewport,rows:[
+    row("Synthetic conversation 0 message 1196",120),row("Synthetic conversation 0 message 1197",170),
+    row("Synthetic conversation 0 message 1198",220),row("Synthetic conversation 0 message 1199",270)]});
+  assert.equal(ready.ready,true,"drawn rows in the upper feed make a history frame");
+  assert.equal(ready.upper,4);
+  assert.deepEqual(ready.texts,["Synthetic conversation 0 message 1196","Synthetic conversation 0 message 1197",
+    "Synthetic conversation 0 message 1198","Synthetic conversation 0 message 1199"]);
+
+  const clipped=seededHistoryCapture({feed,viewport,rows:[
+    row("Synthetic conversation 0 message 1196",120),row("Synthetic conversation 0 message 1197",170),
+    {text:"Synthetic conversation 0 message 1198",top:690,bottom:730,width:600,height:40},
+    {text:"Synthetic conversation 0 message 1199",top:220,bottom:260,width:0,height:40}]});
+  assert.equal(clipped.ready,false,"a row cut by the feed edge or not drawn is not in the frame");
+  assert.deepEqual(clipped.texts,["Synthetic conversation 0 message 1196","Synthetic conversation 0 message 1197"]);
+
+  const lower=seededHistoryCapture({feed,viewport,rows:[
+    row("Synthetic conversation 0 message 1197",420),row("Synthetic conversation 0 message 1198",470),
+    row("Synthetic conversation 0 message 1199",520)]});
+  assert.equal(lower.upper,0);
+  assert.equal(lower.ready,false,"rows below the feed's upper half are not a history frame");
+
+  const covered=seededHistoryCapture({feed,viewport,rows:[
+    row("Synthetic conversation 0 message 1196",120),row("Synthetic conversation 0 message 1197",170),
+    row("Synthetic conversation 0 message 1198",220)],scopeCard:{top:400,bottom:700,width:600,height:300}});
+  assert.equal(covered.scopeOverlap,300);
+  assert.equal(covered.ready,false,"the accepted-scope card covering half the feed is not history evidence");
+
+  const elsewhere=seededHistoryCapture({feed,viewport,rows:[
+    row("Synthetic conversation 0 message 1196",120),row("Synthetic conversation 0 message 1197",170),
+    row("Synthetic conversation 0 message 1198",220)],scopeCard:{top:720,bottom:900,width:600,height:180}});
+  assert.equal(elsewhere.scopeOverlap,0);
+  assert.equal(elsewhere.ready,true,"a card below the frame does not block a history frame");
+
+  assert.equal(seededHistoryCapture({}).ready,false,"a missing feed is never a captured history frame");
 });

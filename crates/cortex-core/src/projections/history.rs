@@ -471,8 +471,22 @@ const COMPACT_OVER: usize = 600;
 const COMPACT_COMMAND: usize = 400;
 /// Input arguments a collapsed row reads its target from (`toolTarget`, `reportArgument` in the Workspace).
 const TARGET_KEYS: [&str; 16] = [
-    "file_path", "path", "query", "pattern", "report_id", "draft_id", "skill", "source_ref",
-    "large_output_id", "tool_call_ref", "node_key", "task_id", "url", "kind", "name", "report_ref",
+    "file_path",
+    "path",
+    "query",
+    "pattern",
+    "report_id",
+    "draft_id",
+    "skill",
+    "source_ref",
+    "large_output_id",
+    "tool_call_ref",
+    "node_key",
+    "task_id",
+    "url",
+    "kind",
+    "name",
+    "report_ref",
 ];
 fn text_lines(t: &str) -> Vec<&str> {
     if t.is_empty() {
@@ -482,7 +496,9 @@ fn text_lines(t: &str) -> Vec<&str> {
         .strip_suffix('\n')
         .map(|x| x.strip_suffix('\r').unwrap_or(x))
         .unwrap_or(t);
-    t.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).collect()
+    t.split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .collect()
 }
 /// The lines an edit adds and removes, counted as the Workspace's `editDiff` does.
 fn edit_counts(old: &str, new: &str) -> Option<(usize, usize)> {
@@ -600,21 +616,25 @@ pub fn tool_step_from(
     call: &str,
     updates: &[String],
 ) -> CoreResult<Option<(String, Option<String>)>> {
-    let read = display_with(raw, |parsed| {
-        if parsed != call {
-            return prior_updates(db, session, seq, parsed);
-        }
-        let prior = updates
-            .iter()
-            .rev()
-            .take(PRIOR)
-            .cloned()
-            .collect::<Vec<_>>();
-        let initial = (prior.len() >= PRIOR)
-            .then(|| updates.first().cloned())
-            .flatten();
-        Ok((prior, initial))
-    }, |u| super::code_mode::calls(db, session, u))?;
+    let read = display_with(
+        raw,
+        |parsed| {
+            if parsed != call {
+                return prior_updates(db, session, seq, parsed);
+            }
+            let prior = updates
+                .iter()
+                .rev()
+                .take(PRIOR)
+                .cloned()
+                .collect::<Vec<_>>();
+            let initial = (prior.len() >= PRIOR)
+                .then(|| updates.first().cloned())
+                .flatten();
+            Ok((prior, initial))
+        },
+        |u| super::code_mode::calls(db, session, u),
+    )?;
     Ok(match read {
         Some((kind, text, status)) if kind == "tool" => Some((text, status)),
         _ => None,
@@ -680,13 +700,15 @@ fn from_worker(
     }
     let exists: bool = db.prepare("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='delegation_provisioning')")?.query_row([], |r| r.get(0))?;
     let answer = if exists {
-        let roles = db
-            .prepare(
-                "SELECT DISTINCT role_id FROM delegation_provisioning WHERE task_id=? AND attempt_id=?",
-            )?
-            .query_map(rusqlite::params![task, attempt], |r| r.get::<_, String>(0))?
-            .collect::<Result<Vec<_>, _>>()?;
-        !roles.is_empty() && roles.iter().all(|r| r != "orchestrator")
+        // Only two facts are needed.  Do not collect every retained role row
+        // for an old attempt just to answer this boolean compatibility check.
+        let (has_role, has_orchestrator): (bool, bool) = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM delegation_provisioning WHERE task_id=?1 AND attempt_id=?2),
+                    EXISTS(SELECT 1 FROM delegation_provisioning WHERE task_id=?1 AND attempt_id=?2 AND role_id='orchestrator')",
+            (task, attempt),
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        has_role && !has_orchestrator
     } else {
         false
     };
@@ -703,6 +725,14 @@ type Source = (
     Option<String>,
 );
 
+// This query intentionally returns one scalar instead of the full set of
+// published texts. It is used by the legacy compatibility path on retained
+// history, where the event stream is not a bounded display page.
+const PUBLISHED_EXISTS_SQL: &str = "SELECT EXISTS(SELECT 1 FROM runtime_events
+    WHERE task_id=?1 AND type IN ('ANSWER_SUBMITTED','SYNTHESIS_RUNTIME_COMPOSED','SYNTHESIS_SUBMITTED')
+      AND json_type(payload_json,'$.text')='text'
+      AND json_extract(payload_json,'$.text')=?2 LIMIT 1)";
+
 /// Recover the result identity written by pre-snapshot runtimes. This is deliberately
 /// task/row scoped: it never scans projects or loads transcript bodies, and only
 /// accepts an exact synthesis publication in the completion cycle represented by
@@ -718,26 +748,27 @@ fn legacy_result_snapshot(
         return Ok(None);
     };
     let plain_text = text.strip_prefix(PARAGRAPH).unwrap_or(text);
-    // A conversation has thousands of assistant rows and a task a handful of publications: the texts the runtime published
-    // are read once per read, and a row whose text is none of them cannot match (the query below needs an exact match on
-    // one), so it does not run. This was most of the time a page of a completed task's conversation took.
-    if !known.contains_key("published:loaded") {
-        let texts = db
-            .prepare(
-                "SELECT DISTINCT json_extract(payload_json,'$.text') FROM runtime_events
-                 WHERE task_id=?1 AND type IN ('ANSWER_SUBMITTED','SYNTHESIS_RUNTIME_COMPOSED','SYNTHESIS_SUBMITTED')
-                   AND json_type(payload_json,'$.text')='text'",
-            )?
-            .query_map([task], |row| row.get::<_, String>(0))?
-            .collect::<Result<Vec<_>, _>>()?;
-        for published in texts {
-            known.insert(format!("published:{published}"), true);
-        }
-        known.insert("published:loaded".into(), true);
+    // Do not materialize every publication in a task. Long-lived tasks can
+    // retain thousands of runtime events; an exact, scalar existence lookup
+    // preserves the old match semantics while keeping this compatibility path
+    // bounded in both rows and memory. Cache each exact candidate for this page.
+    let mut published = false;
+    for candidate in [text, plain_text] {
+        let key = format!("published:{candidate}");
+        let matches = if let Some(matches) = known.get(&key) {
+            *matches
+        } else {
+            let matches: bool = db.query_row(
+                PUBLISHED_EXISTS_SQL,
+                (task, candidate),
+                |row| row.get(0),
+            )?;
+            known.insert(key, matches);
+            matches
+        };
+        published |= matches;
     }
-    if !known.contains_key(&format!("published:{text}"))
-        && !known.contains_key(&format!("published:{plain_text}"))
-    {
+    if !published {
         return Ok(None);
     }
     // Work out the lifecycle interval first. A text match alone is not enough:
@@ -774,7 +805,7 @@ fn legacy_result_snapshot(
                AND json_extract(c.payload_json,'$.state')='COMPLETED'
                AND json_extract(c.payload_json,'$.previous') IS NOT 'COMPLETED'
                AND c.created_at<=?4
-             ORDER BY c.id, p.id",
+               ORDER BY c.id, p.id LIMIT 2",
         )?
         .query_map((task, text, plain_text, at), |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))?
         .collect::<Result<Vec<_>, _>>()?;
@@ -1277,7 +1308,8 @@ fn display_row(
     // A worker's or reviewer's narration is not the task's conversation: it is read on that worker's own page. A row
     // left out is consumed like a hidden update, so paging never stalls on it.
     if is_legacy_language_notice(kind, text.as_deref())
-        || (kind == "agent_message" && from_worker(db, runtime, message.as_deref(), closed_replies)?)
+        || (kind == "agent_message"
+            && from_worker(db, runtime, message.as_deref(), closed_replies)?)
     {
         return Ok(None);
     }
@@ -2015,10 +2047,18 @@ pub(super) fn step(
     if seq > maximum {
         return refuse("not_found");
     }
-    let source = sources(db, [TRANSCRIPT_SQL, UPDATES_SQL], session, seq - 1, seq, 1, false)?
-        .into_iter()
-        .find(|row| row.0 == seq)
-        .ok_or(CoreError::Refused("not_found"))?;
+    let source = sources(
+        db,
+        [TRANSCRIPT_SQL, UPDATES_SQL],
+        session,
+        seq - 1,
+        seq,
+        1,
+        false,
+    )?
+    .into_iter()
+    .find(|row| row.0 == seq)
+    .ok_or(CoreError::Refused("not_found"))?;
     let legacy_enabled = legacy_history_available(db, &runtime)?;
     let item = display_row(
         db,
@@ -2113,7 +2153,11 @@ mod tests {
             let raw = json!({"sessionUpdate":"tool_call_update","status":"completed","kind":"other",
                 "title":"worker-code-reviewer: execute","toolCallId":format!("xa_w:call-{seq}"),"rawInput":{"code":code}});
             seq += 1;
-            db.execute("INSERT INTO host_updates VALUES ('s',?,?,'now')", (seq, raw.to_string())).unwrap();
+            db.execute(
+                "INSERT INTO host_updates VALUES ('s',?,?,'now')",
+                (seq, raw.to_string()),
+            )
+            .unwrap();
             let (text, _) = tool_step(&db, "s", seq, &raw.to_string()).unwrap().unwrap();
             serde_json::from_str::<Value>(text.strip_prefix(STEP_PREFIX).unwrap()).unwrap()
         };
@@ -2126,7 +2170,11 @@ mod tests {
         assert!(pure.get("calls").is_none());
         // Codex and Claude shell calls (kind execute) are not wrappers.
         let raw = json!({"sessionUpdate":"tool_call","kind":"execute","title":"worker-x: execute","toolCallId":"xa_w:c2","rawInput":{"command":"ls"}});
-        db.execute("INSERT INTO host_updates VALUES ('s',9,?,'now')", [raw.to_string()]).unwrap();
+        db.execute(
+            "INSERT INTO host_updates VALUES ('s',9,?,'now')",
+            [raw.to_string()],
+        )
+        .unwrap();
         let (text, _) = tool_step(&db, "s", 9, &raw.to_string()).unwrap().unwrap();
         assert!(!text.contains("\"script\""));
     }
@@ -3442,13 +3490,24 @@ mod tests {
             )
             .unwrap();
         }
-        let request = Page { target: "t".into(), cursor: None, limit: 10 };
+        let request = Page {
+            target: "t".into(),
+            cursor: None,
+            limit: 10,
+        };
         let full = page(&db, "p", &request).unwrap();
         let compact = page_with(&db, "p", &request, true).unwrap();
         assert_eq!(full.items.len(), 3);
         assert_eq!(full.items.len(), compact.items.len());
         let step = |row: &HistoryRow| -> Value {
-            serde_json::from_str(row.text.as_deref().unwrap().strip_prefix(STEP_PREFIX).unwrap()).unwrap()
+            serde_json::from_str(
+                row.text
+                    .as_deref()
+                    .unwrap()
+                    .strip_prefix(STEP_PREFIX)
+                    .unwrap(),
+            )
+            .unwrap()
         };
         let report = step(&compact.items[1]);
         assert_eq!(report["lazy"], true);
@@ -3465,7 +3524,10 @@ mod tests {
         let whole = super::step(
             &db,
             "p",
-            &workspace_protocol::core::StepTarget { target: "t".into(), sequence: compact.items[1].sequence },
+            &workspace_protocol::core::StepTarget {
+                target: "t".into(),
+                sequence: compact.items[1].sequence,
+            },
         )
         .unwrap();
         assert_eq!(whole.items.len(), 1);
@@ -3473,7 +3535,10 @@ mod tests {
         assert!(super::step(
             &db,
             "p",
-            &workspace_protocol::core::StepTarget { target: "t".into(), sequence: ver(99).unwrap() }
+            &workspace_protocol::core::StepTarget {
+                target: "t".into(),
+                sequence: ver(99).unwrap()
+            }
         )
         .is_err());
     }
@@ -4036,5 +4101,35 @@ mod tests {
         assert!(tail_inert(&row("Display update: tool")));
         assert!(!tail_inert(&row("Display update: Reply closed")));
         assert!(!tail_inert(&row("Context compacted")));
+    }
+
+    #[test]
+    fn legacy_compatibility_lookups_keep_scalar_limits() {
+        assert!(PUBLISHED_EXISTS_SQL.contains("LIMIT 1"));
+
+        // A retained attempt may have many provisioning rows. The boolean
+        // projection must remain correct without materializing that history.
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE runtime_events(task_id TEXT, actor TEXT, type TEXT, payload_json TEXT);
+             CREATE TABLE delegation_provisioning(task_id TEXT, attempt_id TEXT, role_id TEXT);",
+        )
+        .unwrap();
+        for i in 0..1024 {
+            db.execute(
+                "INSERT INTO delegation_provisioning VALUES (?1, 'attempt', ?2)",
+                rusqlite::params!["task", format!("worker-{i}")],
+            )
+            .unwrap();
+        }
+        assert!(legacy_history_available(&db, "task").unwrap() == false);
+
+        db.execute(
+            "INSERT INTO runtime_events VALUES ('task','runtime','TASK_STATE_CHANGED',
+             '{\"state\":\"COMPLETED\"}')",
+            [],
+        )
+        .unwrap();
+        assert!(legacy_history_available(&db, "task").unwrap() == true);
     }
 }

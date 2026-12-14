@@ -218,11 +218,29 @@ mod tests {
     #[test]
     fn the_setting_is_off_unless_a_whole_number_of_minutes_is_stored() {
         assert_eq!(configured_minutes(&state("{}").0), None);
-        assert_eq!(configured_minutes(&state(r#"{"technical_question_timeout_minutes":null}"#).0), None);
-        assert_eq!(configured_minutes(&state(r#"{"technical_question_timeout_minutes":0}"#).0), None);
-        assert_eq!(configured_minutes(&state(r#"{"technical_question_timeout_minutes":1.5}"#).0), None);
-        assert_eq!(configured_minutes(&state(r#"{"technical_question_timeout_minutes":"9"}"#).0), None);
-        assert_eq!(configured_minutes(&state(r#"{"technical_question_timeout_minutes":99999}"#).0), None);
-        assert_eq!(configured_minutes(&state(r#"{"technical_question_timeout_minutes":30}"#).0), Some(30));
+        assert_eq!(
+            configured_minutes(&state(r#"{"technical_question_timeout_minutes":null}"#).0),
+            None
+        );
+        assert_eq!(
+            configured_minutes(&state(r#"{"technical_question_timeout_minutes":0}"#).0),
+            None
+        );
+        assert_eq!(
+            configured_minutes(&state(r#"{"technical_question_timeout_minutes":1.5}"#).0),
+            None
+        );
+        assert_eq!(
+            configured_minutes(&state(r#"{"technical_question_timeout_minutes":"9"}"#).0),
+            None
+        );
+        assert_eq!(
+            configured_minutes(&state(r#"{"technical_question_timeout_minutes":99999}"#).0),
+            None
+        );
+        assert_eq!(
+            configured_minutes(&state(r#"{"technical_question_timeout_minutes":30}"#).0),
+            Some(30)
+        );
     }
 }

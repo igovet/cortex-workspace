@@ -290,12 +290,35 @@ impl Host {
     }
 }
 
+/// A measurement that was available during pressure must still be observable
+/// before a quiet interval counts. Hosts without PSI can recover on headroom.
+#[derive(Clone, Copy, Default)]
+struct RecoveryMetrics {
+    headroom: bool,
+    full: bool,
+    some: bool,
+}
+
+impl RecoveryMetrics {
+    fn observe(&mut self, headroom: bool, [full, some]: [Option<f64>; 2]) {
+        self.headroom |= headroom;
+        self.full |= full.is_some();
+        self.some |= some.is_some();
+    }
+
+    fn present(self, headroom: bool, [full, some]: [Option<f64>; 2]) -> bool {
+        (!self.headroom || headroom)
+            && (!self.full || full.is_some())
+            && (!self.some || some.is_some())
+    }
+}
+
 /// Shared by all launch paths and project stores in this service. PSI's avg10
 /// already reports sustained stalls; latch on entry, require a quiet window
 /// before reopening. Concurrent waiters reuse the same sample.
 struct PressureAdmission {
     cached: Option<(Instant, Host)>,
-    held: bool,
+    held: Option<RecoveryMetrics>,
     quiet_since: Option<Instant>,
 }
 
@@ -303,7 +326,7 @@ impl PressureAdmission {
     const fn new() -> Self {
         Self {
             cached: None,
-            held: false,
+            held: None,
             quiet_since: None,
         }
     }
@@ -326,20 +349,29 @@ impl PressureAdmission {
             || m.full_avg10.is_some_and(|p| p >= 25.0)
             || m.available_kib.is_some_and(|kib| kib < limits.heavy_kib)
         {
-            self.held = true;
+            self.held
+                .get_or_insert_default()
+                .observe(m.available_kib.is_some(), [m.full_avg10, m.some_avg10]);
             self.quiet_since = None;
-        } else if self.held {
-            let quiet = (ample || m.full_avg10.is_none_or(|p| p < 1.0) && m.some_avg10.is_none_or(|p| p < 5.0))
+        } else if let Some(required) = self.held {
+            let quiet = required.present(m.available_kib.is_some(), [m.full_avg10, m.some_avg10])
+                && (ample
+                    || m.full_avg10.is_none_or(|p| p < 1.0)
+                        && m.some_avg10.is_none_or(|p| p < 5.0))
                 && m.full_avg10.is_none_or(|p| p < 25.0)
                 && m.available_kib.is_none_or(|kib| kib >= limits.heavy_kib);
             if quiet {
-                self.held = now.duration_since(*self.quiet_since.get_or_insert(now))
-                    < Duration::from_secs(10);
+                if now.duration_since(*self.quiet_since.get_or_insert(now))
+                    >= Duration::from_secs(10)
+                {
+                    self.held = None;
+                    self.quiet_since = None;
+                }
             } else {
                 self.quiet_since = None;
             }
         }
-        host.memory.pressure_hold = self.held;
+        host.memory.pressure_hold = self.held.is_some();
         self.cached = Some((now, host));
         host
     }
@@ -359,36 +391,188 @@ pub(super) enum Work {
 
 /// Programs that never need more than a few megabytes and finish in moments.
 const LIGHT_PROGRAMS: &[&str] = &[
-    "rg", "grep", "egrep", "fgrep", "cat", "ls", "pwd", "printf", "echo", "true", "false", "test",
-    "[", "stat", "wc", "head", "tail", "sort", "uniq", "cut", "tr", "diff", "cmp", "sha256sum",
-    "sha1sum", "sha512sum", "md5sum", "b3sum", "basename", "dirname", "realpath", "readlink",
-    "which", "whoami", "date", "uname", "id", "env", "file", "jq", "find", "sed", "awk", "xxd",
-    "od", "less", "tree", "du", "df", "ps", "nproc", "free",
+    "rg",
+    "grep",
+    "egrep",
+    "fgrep",
+    "cat",
+    "ls",
+    "pwd",
+    "printf",
+    "echo",
+    "true",
+    "false",
+    "test",
+    "[",
+    "stat",
+    "wc",
+    "head",
+    "tail",
+    "sort",
+    "uniq",
+    "cut",
+    "tr",
+    "diff",
+    "cmp",
+    "sha256sum",
+    "sha1sum",
+    "sha512sum",
+    "md5sum",
+    "b3sum",
+    "basename",
+    "dirname",
+    "realpath",
+    "readlink",
+    "which",
+    "whoami",
+    "date",
+    "uname",
+    "id",
+    "env",
+    "file",
+    "jq",
+    "find",
+    "sed",
+    "awk",
+    "xxd",
+    "od",
+    "less",
+    "tree",
+    "du",
+    "df",
+    "ps",
+    "nproc",
+    "free",
 ];
 
 /// Compilers, build systems and test runners: the work that really needs memory and cores.
 const HEAVY_PROGRAMS: &[&str] = &[
-    "cargo", "rustc", "rustdoc", "clippy-driver", "cc", "gcc", "g++", "c++", "clang", "clang++",
-    "ld", "make", "gmake", "cmake", "ninja", "meson", "bazel", "gradle", "gradlew", "mvn", "ant",
-    "go", "tsc", "vite", "webpack", "rollup", "esbuild", "turbo", "nx", "next", "jest", "vitest",
-    "mocha", "playwright", "cypress", "pytest", "tox", "nox", "dotnet", "swift", "swiftc",
-    "flutter", "dart", "docker", "podman", "buildah", "blender", "slint-compiler", "tauri",
-    "wasm-pack", "trunk", "xcodebuild", "msbuild", "npm", "pnpm", "yarn", "npx", "bun", "bunx",
-    "deno", "pip", "pip3", "uv", "poetry", "gem", "bundle", "composer", "apt", "apt-get", "dpkg",
+    "cargo",
+    "rustc",
+    "rustdoc",
+    "clippy-driver",
+    "cc",
+    "gcc",
+    "g++",
+    "c++",
+    "clang",
+    "clang++",
+    "ld",
+    "make",
+    "gmake",
+    "cmake",
+    "ninja",
+    "meson",
+    "bazel",
+    "gradle",
+    "gradlew",
+    "mvn",
+    "ant",
+    "go",
+    "tsc",
+    "vite",
+    "webpack",
+    "rollup",
+    "esbuild",
+    "turbo",
+    "nx",
+    "next",
+    "jest",
+    "vitest",
+    "mocha",
+    "playwright",
+    "cypress",
+    "pytest",
+    "tox",
+    "nox",
+    "dotnet",
+    "swift",
+    "swiftc",
+    "flutter",
+    "dart",
+    "docker",
+    "podman",
+    "buildah",
+    "blender",
+    "slint-compiler",
+    "tauri",
+    "wasm-pack",
+    "trunk",
+    "xcodebuild",
+    "msbuild",
+    "npm",
+    "pnpm",
+    "yarn",
+    "npx",
+    "bun",
+    "bunx",
+    "deno",
+    "pip",
+    "pip3",
+    "uv",
+    "poetry",
+    "gem",
+    "bundle",
+    "composer",
+    "apt",
+    "apt-get",
+    "dpkg",
 ];
 
 /// Git subcommands that only read the repository.
 const GIT_READ_ONLY: &[&str] = &[
-    "status", "diff", "log", "show", "rev-parse", "ls-files", "ls-tree", "cat-file", "rev-list",
-    "describe", "blame", "grep", "merge-base", "check-ignore", "diff-tree", "diff-files",
-    "diff-index", "show-ref", "name-rev", "symbolic-ref", "var", "shortlog", "whatchanged",
-    "for-each-ref", "count-objects", "check-attr", "version",
+    "status",
+    "diff",
+    "log",
+    "show",
+    "rev-parse",
+    "ls-files",
+    "ls-tree",
+    "cat-file",
+    "rev-list",
+    "describe",
+    "blame",
+    "grep",
+    "merge-base",
+    "check-ignore",
+    "diff-tree",
+    "diff-files",
+    "diff-index",
+    "show-ref",
+    "name-rev",
+    "symbolic-ref",
+    "var",
+    "shortlog",
+    "whatchanged",
+    "for-each-ref",
+    "count-objects",
+    "check-attr",
+    "version",
 ];
 
 /// npm-family subcommands that only print information.
 const PACKAGE_READ_ONLY: &[&str] = &[
-    "--version", "-v", "version", "help", "ls", "list", "config", "view", "info", "root", "prefix",
-    "bin", "whoami", "ping", "outdated", "audit", "pack", "explain", "why", "docs", "search",
+    "--version",
+    "-v",
+    "version",
+    "help",
+    "ls",
+    "list",
+    "config",
+    "view",
+    "info",
+    "root",
+    "prefix",
+    "bin",
+    "whoami",
+    "ping",
+    "outdated",
+    "audit",
+    "pack",
+    "explain",
+    "why",
+    "docs",
+    "search",
 ];
 
 fn program_name(token: &str) -> &str {
@@ -414,10 +598,7 @@ fn unwrap_command(argv: &[String]) -> &[String] {
                 .map(|i| i + 1),
             "timeout" => rest[1..]
                 .iter()
-                .position(|a| {
-                    !a.starts_with('-')
-                        && !a.starts_with(|c: char| c.is_ascii_digit())
-                })
+                .position(|a| !a.starts_with('-') && !a.starts_with(|c: char| c.is_ascii_digit()))
                 .map(|i| i + 1),
             _ => None,
         };
@@ -470,15 +651,19 @@ impl Work {
         match program {
             "git" => match git_subcommand(&argv[1..]) {
                 Some(name) if GIT_READ_ONLY.contains(&name) => Self::Light,
-                Some("clone" | "gc" | "repack" | "fetch" | "pull" | "submodule" | "worktree"
-                    | "lfs") => Self::Heavy,
+                Some(
+                    "clone" | "gc" | "repack" | "fetch" | "pull" | "submodule" | "worktree" | "lfs",
+                ) => Self::Heavy,
                 _ => Self::Standard,
             },
             "npm" | "pnpm" | "yarn" | "npx" | "bun" | "bunx" | "deno" | "pip" | "pip3" | "uv"
             | "poetry" | "gem" | "bundle" | "composer" | "apt" | "apt-get" | "dpkg" => {
                 match sub() {
                     Some(name) if PACKAGE_READ_ONLY.contains(&name) => Self::Light,
-                    None if argv[1..].iter().any(|a| PACKAGE_READ_ONLY.contains(&a.as_str())) => {
+                    None if argv[1..]
+                        .iter()
+                        .any(|a| PACKAGE_READ_ONLY.contains(&a.as_str())) =>
+                    {
                         Self::Light
                     }
                     _ => Self::Heavy,
@@ -548,7 +733,9 @@ impl Limits {
         let ample = sample
             .available_kib
             .is_some_and(|kib| kib >= self.heavy_kib.saturating_mul(4).max(AMPLE_KIB));
-        if sample.full_avg10.is_some_and(|avg| avg >= if ample { 25.0 } else { 10.0 })
+        if sample
+            .full_avg10
+            .is_some_and(|avg| avg >= if ample { 25.0 } else { 10.0 })
             || sample
                 .available_kib
                 .is_some_and(|available| available < self.critical_kib)
@@ -602,7 +789,9 @@ fn engine_start_slots_for(cpus: usize, total_kib: Option<u64>, configured: Optio
 
 fn engine_start_slots() -> u8 {
     #[cfg(test)]
-    return ENGINE_START_SLOTS_FIXTURE.try_with(|slots| *slots).unwrap_or(1);
+    return ENGINE_START_SLOTS_FIXTURE
+        .try_with(|slots| *slots)
+        .unwrap_or(1);
     #[cfg(not(test))]
     {
         static HOST: std::sync::OnceLock<(usize, Option<u64>)> = std::sync::OnceLock::new();
@@ -652,6 +841,36 @@ fn bind_slot(namespace: &str, name: &str) -> CoreResult<Option<UnixDatagram>> {
     }
 }
 
+// The head short text holds this turn while it waits for headroom or a start
+// slot. Ordinary starts take the same turn only long enough to claim a slot.
+// Neither the turn nor a failed slot attempt holds up an ongoing handshake.
+const ENGINE_ADMISSION_TURN: &str = "engine.turn";
+
+fn try_engine_start(namespace: &str, _turn: &UnixDatagram) -> CoreResult<Option<UnixDatagram>> {
+    for index in 0..engine_start_slots() {
+        if let Some(slot) = bind_slot(namespace, &format!("engine.{index}"))? {
+            return Ok(Some(slot));
+        }
+    }
+    Ok(None)
+}
+
+fn engine_headroom(
+    slot: UnixDatagram,
+    sample: Host,
+    limits: Limits,
+) -> Result<Permit, &'static str> {
+    // Drop the slot on a memory refusal. Startup still measures headroom
+    // under the same cross-process slot as the handshake it will authorize.
+    if let Some(reason) = limits.pressure(sample.memory, Work::Engine) {
+        return Err(reason);
+    }
+    Ok(Permit {
+        _slot: Some(slot),
+        launch: None,
+    })
+}
+
 fn try_admit(
     source: impl FnOnce() -> Host,
     limits: Limits,
@@ -671,28 +890,22 @@ fn try_admit_mode(
     namespace: &str,
     exclusive: bool,
 ) -> CoreResult<Result<Permit, &'static str>> {
-    // Bound concurrent measurements and starts across services of this user
-    // ([`engine_start_slots`]). A later startup sees a fresh sample after a handshake.
-    let slot = if work == Work::Engine {
-        let mut taken = None;
-        for index in 0..engine_start_slots() {
-            if let Some(slot) = bind_slot(namespace, &format!("engine.{index}"))? {
-                taken = Some(slot);
-                break;
-            }
-        }
-        let Some(slot) = taken else {
+    if work == Work::Engine {
+        let Some(turn) = bind_slot(namespace, ENGINE_ADMISSION_TURN)? else {
             return Ok(Err("engine_start_slot"));
         };
-        Some(slot)
-    } else {
-        None
-    };
+        let slot = try_engine_start(namespace, &turn)?;
+        drop(turn);
+        return Ok(match slot {
+            Some(slot) => engine_headroom(slot, source(), limits),
+            None => Err("engine_start_slot"),
+        });
+    }
     let sample = source();
     if let Some(reason) = limits.pressure(sample.memory, work) {
         return Ok(Err(reason));
     }
-    if work == Work::Heavy || (exclusive && work != Work::Engine) {
+    if work == Work::Heavy || exclusive {
         let Some(_decision) = bind_slot(namespace, "command.admission")? else {
             return Ok(Err("heavy_command_slot"));
         };
@@ -718,7 +931,7 @@ fn try_admit_mode(
         }));
     }
     Ok(Ok(Permit {
-        _slot: slot,
+        _slot: None,
         launch: None,
     }))
 }
@@ -775,6 +988,17 @@ const COMMAND_RECOVERY: Duration = Duration::from_secs(2);
 /// request keeps its own, shorter launch budget and ends with
 /// `command_request_expired_before_start` when that runs out first.
 const COMMAND_ADMISSION_BOUND: Duration = Duration::from_secs(20 * 60);
+
+/// [`COMMAND_ADMISSION_BOUND`], or a test's shorter bound: how long a parked command
+/// (one whose call already answered "queued") may still wait for launch admission.
+pub(super) fn command_admission_bound() -> Duration {
+    #[cfg(test)]
+    return COMMAND_ADMISSION_BOUND_FIXTURE
+        .try_with(|bound| *bound)
+        .unwrap_or(COMMAND_ADMISSION_BOUND);
+    #[cfg(not(test))]
+    COMMAND_ADMISSION_BOUND
+}
 const STARTUP_RESERVE_KIB: u64 = 128 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -798,17 +1022,6 @@ enum HardLimit {
     Malformed,
     Unbounded,
     Finite { bytes: u64, current: Option<u64> },
-}
-
-/// [`COMMAND_ADMISSION_BOUND`], or a test's shorter bound: how long a parked command
-/// (one whose call already answered "queued") may still wait for launch admission.
-pub(super) fn command_admission_bound() -> Duration {
-    #[cfg(test)]
-    return COMMAND_ADMISSION_BOUND_FIXTURE
-        .try_with(|bound| *bound)
-        .unwrap_or(COMMAND_ADMISSION_BOUND);
-    #[cfg(not(test))]
-    COMMAND_ADMISSION_BOUND
 }
 
 impl HardLimit {
@@ -1080,6 +1293,8 @@ impl From<&'static str> for WaitReason {
 struct Recovery {
     last: Option<String>,
     quiet_since: Option<Instant>,
+    host: RecoveryMetrics,
+    groups: std::collections::BTreeMap<usize, RecoveryMetrics>,
 }
 
 impl Recovery {
@@ -1091,31 +1306,55 @@ impl Recovery {
         work: Work,
         reserved: u64,
     ) -> Option<WaitReason> {
-        if let Some(reason) = sample.reason(limits, work, reserved) {
-            // A finishing startup reservation is not persistent memory pressure.
+        let refusal = sample.reason(limits, work, reserved);
+        if let Some(reason) = &refusal {
+            // A startup reservation alone cannot latch pressure, but a pending
+            // recovery still needs to observe this sample before we return it.
             if reserved == 0 || sample.reason(limits, work, 0).is_some() {
                 self.last = Some(reason.detail.clone());
                 self.quiet_since = None;
+                self.host
+                    .observe(sample.host_headroom.is_some(), sample.host_pressure);
+                for group in &sample.groups {
+                    self.groups
+                        .entry(group.level)
+                        .or_default()
+                        .observe(group.limit.known().is_some(), group.pressure);
+                }
+                return refusal;
             }
-            return Some(reason);
         }
         if let Some(last) = &self.last {
-            let stable = if sample.quiet() {
+            let complete = self
+                .host
+                .present(sample.host_headroom.is_some(), sample.host_pressure)
+                && self.groups.iter().all(|(level, required)| {
+                    sample.groups.iter().any(|g| {
+                        g.level == *level
+                            && required.present(
+                                g.limit.known().is_some() || g.limit == HardLimit::Unbounded,
+                                g.pressure,
+                            )
+                    })
+                });
+            let stable = if complete && sample.quiet() {
                 now.duration_since(*self.quiet_since.get_or_insert(now)) >= COMMAND_RECOVERY
             } else {
                 self.quiet_since = None;
                 false
             };
             if !stable {
+                if refusal.is_some() {
+                    return refusal;
+                }
                 return Some(WaitReason::new(
                     "memory_recovering",
                     format!("Waiting for stable memory readings (2 s); last measurement: {last}",),
                 ));
             }
         }
-        self.last = None;
-        self.quiet_since = None;
-        None
+        *self = Self::default();
+        refusal
     }
 }
 
@@ -1335,12 +1574,12 @@ pub(super) async fn shared_command(
     let limits = Limits::host();
     loop {
         if *cancel.borrow() {
-            return Err(CoreError::Refused("owner_stopped"));
+            return Err(CoreError::Refused("runtime_stopped"));
         }
         let retry = match try_admit(Host::sample, limits, Work::Heavy, &namespace)? {
             Ok(permit) => {
                 if *cancel.borrow() {
-                    return Err(CoreError::Refused("owner_stopped"));
+                    return Err(CoreError::Refused("runtime_stopped"));
                 }
                 return Ok(permit);
             }
@@ -1349,7 +1588,7 @@ pub(super) async fn shared_command(
         };
         tokio::select! {
             _ = tokio::time::sleep(retry) => {},
-            changed = cancel.changed() => { if changed.is_err() { return Err(CoreError::Refused("owner_stopped")); } }
+            changed = cancel.changed() => { if changed.is_err() { return Err(CoreError::Refused("stop_origin_unknown")); } }
         }
     }
 }
@@ -1440,9 +1679,8 @@ where
         } else {
             Host::sample
         };
-        try_admit_mode(source, limits, work, &namespace, exclusive).map(|admitted| {
-            admitted.map_err(|code| slot_wait(code, &namespace, limits, exclusive))
-        })
+        try_admit_mode(source, limits, work, &namespace, exclusive)
+            .map(|admitted| admitted.map_err(|code| slot_wait(code, &namespace, limits, exclusive)))
     })
     .await
 }
@@ -1672,6 +1910,28 @@ tokio::task_local! {
     pub(super) static ENGINE_START_SLOTS_FIXTURE: u8;
 }
 
+/// Keeps a test's admission fixtures for a launch the caller moves onto its own task.
+#[cfg(test)]
+pub(super) fn carry_fixtures<F>(
+    launch: F,
+) -> std::pin::Pin<Box<dyn Future<Output = F::Output> + Send>>
+where
+    F: Future + Send + 'static,
+{
+    let namespace = COMMAND_NAMESPACE_FIXTURE.try_with(Clone::clone).ok();
+    let bound = COMMAND_ADMISSION_BOUND_FIXTURE
+        .try_with(|bound| *bound)
+        .ok();
+    let launch: std::pin::Pin<Box<dyn Future<Output = F::Output> + Send>> = match bound {
+        Some(bound) => Box::pin(COMMAND_ADMISSION_BOUND_FIXTURE.scope(bound, launch)),
+        None => Box::pin(launch),
+    };
+    match namespace {
+        Some(namespace) => Box::pin(COMMAND_NAMESPACE_FIXTURE.scope(namespace, launch)),
+        None => launch,
+    }
+}
+
 #[cfg(test)]
 pub(super) fn hold_command_cycle_for_test(namespace: &str) -> UnixDatagram {
     bind_slot(namespace, "command.launch").unwrap().unwrap()
@@ -1697,33 +1957,18 @@ async fn wait_wire_launch_closed(
     }
 }
 
-async fn wait_cancellation(mut cancel: Option<tokio::sync::watch::Receiver<bool>>) {
-    if let Some(cancel) = &mut cancel {
+type CommandCancellation = (
+    tokio::sync::watch::Receiver<bool>,
+    crate::native_owner_controls::StopOrigin,
+);
+
+async fn wait_cancellation(cancel: Option<CommandCancellation>) -> &'static str {
+    if let Some((mut cancel, origin)) = cancel {
         if cancel.wait_for(|pending| *pending).await.is_ok() {
-            return;
+            return crate::native_owner_controls::requested_stop(&origin).code();
         }
     }
-    std::future::pending::<()>().await;
-}
-
-/// Keeps a test's admission fixtures for a launch the caller moves onto its own task.
-#[cfg(test)]
-pub(super) fn carry_fixtures<F>(
-    launch: F,
-) -> std::pin::Pin<Box<dyn Future<Output = F::Output> + Send>>
-where
-    F: Future + Send + 'static,
-{
-    let namespace = COMMAND_NAMESPACE_FIXTURE.try_with(Clone::clone).ok();
-    let bound = COMMAND_ADMISSION_BOUND_FIXTURE.try_with(|bound| *bound).ok();
-    let launch: std::pin::Pin<Box<dyn Future<Output = F::Output> + Send>> = match bound {
-        Some(bound) => Box::pin(COMMAND_ADMISSION_BOUND_FIXTURE.scope(bound, launch)),
-        None => Box::pin(launch),
-    };
-    match namespace {
-        Some(namespace) => Box::pin(COMMAND_NAMESPACE_FIXTURE.scope(namespace, launch)),
-        None => launch,
-    }
+    std::future::pending().await
 }
 
 pub(super) async fn command_channel<F>(
@@ -1733,7 +1978,7 @@ pub(super) async fn command_channel<F>(
     placement: &crate::native_command_scope::Placement,
     payload_pid: Option<u32>,
     wire_cancel: Option<cortex_engine::broker::CommandRequest>,
-    owner_cancel: Option<tokio::sync::watch::Receiver<bool>>,
+    cancellation: Option<CommandCancellation>,
     authorize: impl Fn() -> F,
 ) -> CoreResult<Permit>
 where
@@ -1753,9 +1998,11 @@ where
 
     let work = Work::command(argv);
     let planned = Destination::from(placement);
-    let destination = payload_pid
+    let observed = payload_pid
         .and_then(crate::native_command_scope::observed_group)
-        .filter(|group| cgroup_relative(group).is_some())
+        .filter(|group| cgroup_relative(group).is_some());
+    let destination = observed
+        .clone()
         .map_or_else(
             || planned.clone(),
             |group| Destination {
@@ -1771,6 +2018,13 @@ where
         identity.epoch,
         authorize,
         || {
+            if work != Work::Light
+                && !placement.isolates_controller(payload_pid.is_some(), observed.as_deref())
+            {
+                return Err(CoreError::Refused(
+                    crate::native_command_scope::PLACEMENT_UNAVAILABLE,
+                ));
+            }
             let decide = |cycle: &mut SampleCycle| {
                 try_command_launch(placement, limits, work, &namespace, cycle, || {
                     CommandSample::read(&destination)
@@ -1799,7 +2053,7 @@ where
     tokio::select! {
         biased;
         code = wait_wire_launch_closed(wire_cancel) => Err(CoreError::Refused(code)),
-        _ = wait_cancellation(owner_cancel) => Err(CoreError::Refused("owner_stopped")),
+        reason = wait_cancellation(cancellation) => Err(CoreError::Refused(reason)),
         result = tokio::time::timeout(bound, waiting) => {
             result.map_err(|_| CoreError::Refused("command_admission_timeout"))?
         },
@@ -1889,9 +2143,251 @@ pub(super) fn auxiliary_engine() -> Result<Permit, &'static str> {
     })
 }
 
+/// Admit a short text that has already cleared its provider policy. Keep the
+/// same monotonic deadline when the wait changes from slot to memory (or back).
+pub(super) async fn short_text_engine_until(
+    deadline: tokio::time::Instant,
+) -> Result<Permit, &'static str> {
+    short_text_engine_with(
+        &admission_namespace(),
+        Limits::host(),
+        Host::sample_engine,
+        deadline,
+    )
+    .await
+}
+
+async fn short_text_engine_with(
+    namespace: &str,
+    limits: Limits,
+    sample: impl Fn() -> Host,
+    deadline: tokio::time::Instant,
+) -> Result<Permit, &'static str> {
+    use tokio::time::{sleep_until, Instant};
+    let mut reason = "engine_start_busy";
+    let unavailable = |_| "resource_admission_unavailable";
+    let mut turn = None;
+    while Instant::now() < deadline {
+        if turn.is_none() {
+            turn = bind_slot(namespace, ENGINE_ADMISSION_TURN).map_err(unavailable)?;
+        }
+        reason = match &turn {
+            Some(turn) => match try_engine_start(namespace, turn).map_err(unavailable)? {
+                Some(slot) => match engine_headroom(slot, sample(), limits) {
+                    Ok(permit) => return Ok(permit),
+                    Err(_) => "waiting_for_memory",
+                },
+                None => "engine_start_busy",
+            },
+            None => "engine_start_busy",
+        };
+        let retry = if reason == "engine_start_busy" {
+            START_SLOT_RETRY
+        } else {
+            SAMPLE_CYCLE
+        };
+        sleep_until((Instant::now() + retry).min(deadline)).await;
+    }
+    Err(reason)
+}
+
+#[cfg(test)]
+pub(crate) async fn short_text_admission_fixture(
+    namespace: &str,
+    available_kib: impl Fn() -> u64,
+    deadline: tokio::time::Instant,
+) -> Result<Permit, &'static str> {
+    short_text_engine_with(
+        namespace,
+        Limits {
+            critical_kib: 512 * 1024,
+            heavy_kib: 1536 * 1024,
+            slots: None,
+            auto_max: DEFAULT_AUTO_MAX,
+        },
+        || Host {
+            memory: Memory {
+                available_kib: Some(available_kib()),
+                ..Memory::default()
+            },
+            cpus: 8,
+            cpu_pressure: Some(0.0),
+        },
+        deadline,
+    )
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn poll_pending(future: std::pin::Pin<&mut impl Future>) {
+        use std::task::{Context, Waker};
+        assert!(future
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending());
+    }
+
+    // Wait for the kernel address to clear, including copies inherited by
+    // other tests' fork/exec. A connect probe never binds the address itself.
+    fn wait_for_socket_release(namespace: &str, name: &str) {
+        let address = SocketAddr::from_abstract_name(format!("{namespace}.{name}")).unwrap();
+        assert!(
+            eventually(|| {
+                match UnixDatagram::unbound().unwrap().connect_addr(&address) {
+                    Ok(()) => None,
+                    Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => Some(()),
+                    Err(error) => panic!("checking {name} failed: {error}"),
+                }
+            })
+            .is_some(),
+            "{name} was not released"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn short_text_reaches_its_prompt_after_slot_or_memory_recovers() {
+        use std::cell::Cell;
+        use tokio::time::{sleep, Instant};
+
+        for busy in [true, false] {
+            let namespace = format!("cortex.test.{}", crate::native_effects::identity().unwrap());
+            let mut held = busy.then(|| bind_slot(&namespace, "engine.0").unwrap().unwrap());
+            let ample = 16 * 1024 * 1024;
+            let available = Cell::new(if busy { ample } else { 64 * 1024 });
+            let asked = Cell::new(false);
+            let budget = Duration::from_secs(2);
+            let started = Instant::now();
+            let mut answer = Box::pin(async {
+                let startup = short_text_admission_fixture(
+                    &namespace,
+                    || available.get(),
+                    started + Duration::from_secs(120),
+                )
+                .await?;
+                // This fake handshake/prompt is called only after the actual
+                // admission policy has granted its real startup permit.
+                drop(startup);
+                asked.set(true);
+                tokio::time::timeout(budget, async {
+                    sleep(Duration::from_secs(1)).await;
+                    "Recover the title"
+                })
+                .await
+                .map_err(|_| "timeout")
+            });
+            poll_pending(answer.as_mut());
+            assert!(!asked.get());
+            if !busy {
+                // Memory refusal must not keep the engine start slot locked.
+                wait_for_socket_release(&namespace, "engine.0");
+            }
+            tokio::time::advance(Duration::from_secs(30)).await;
+            drop(held.take());
+            wait_for_socket_release(&namespace, "engine.0");
+            available.set(ample);
+            assert_eq!(answer.await, Ok("Recover the title"));
+            assert!(asked.get());
+            assert!(started.elapsed() > budget);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn short_text_uses_one_deadline_for_both_wait_reasons() {
+        use tokio::time::{advance, Instant};
+        let namespace = format!("cortex.test.{}", crate::native_effects::identity().unwrap());
+        let held = bind_slot(&namespace, "engine.0").unwrap().unwrap();
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(120);
+        let mut waiting = Box::pin(short_text_admission_fixture(
+            &namespace,
+            || 64 * 1024,
+            deadline,
+        ));
+        poll_pending(waiting.as_mut());
+        advance(Duration::from_secs(110)).await;
+        drop(held);
+        wait_for_socket_release(&namespace, "engine.0");
+        poll_pending(waiting.as_mut());
+        advance(Duration::from_secs(10)).await;
+        assert_eq!(waiting.await.err(), Some("waiting_for_memory"));
+        assert_eq!(Instant::now(), deadline);
+        wait_for_socket_release(&namespace, "engine.0");
+        wait_for_socket_release(&namespace, ENGINE_ADMISSION_TURN);
+        let limits = Limits {
+            critical_kib: 512 * 1024,
+            heavy_kib: 1536 * 1024,
+            slots: None,
+            auto_max: DEFAULT_AUTO_MAX,
+        };
+        assert!(try_admit(
+            || sample(16, 0.0, 8, None),
+            limits,
+            Work::Engine,
+            &namespace
+        )
+        .unwrap()
+        .is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn short_text_priority_blocks_only_new_starts_and_cancellation_releases_it() {
+        use tokio::time::Instant;
+        ENGINE_START_SLOTS_FIXTURE
+            .scope(2, async {
+                let namespace =
+                    format!("cortex.test.{}", crate::native_effects::identity().unwrap());
+                let limits = Limits {
+                    critical_kib: 512 * 1024,
+                    heavy_kib: 1536 * 1024,
+                    slots: None,
+                    auto_max: DEFAULT_AUTO_MAX,
+                };
+                let start = || {
+                    try_admit(
+                        || sample(16, 0.0, 8, None),
+                        limits,
+                        Work::Engine,
+                        &namespace,
+                    )
+                    .unwrap()
+                };
+                let ongoing = start().ok().unwrap();
+                wait_for_socket_release(&namespace, ENGINE_ADMISSION_TURN);
+                let mut short = Box::pin(short_text_admission_fixture(
+                    &namespace,
+                    || 64 * 1024,
+                    Instant::now() + Duration::from_secs(120),
+                ));
+                poll_pending(short.as_mut());
+                assert!(bind_slot(&namespace, "engine.0").unwrap().is_none());
+                wait_for_socket_release(&namespace, "engine.1");
+                assert!(matches!(start(), Err("engine_start_slot")));
+                drop(short);
+                wait_for_socket_release(&namespace, ENGINE_ADMISSION_TURN);
+                assert!(start().is_ok());
+                drop(ongoing);
+            })
+            .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn permanent_short_text_admission_error_does_not_wait() {
+        let started = tokio::time::Instant::now();
+        let invalid_namespace = "x".repeat(128);
+        assert_eq!(
+            short_text_admission_fixture(
+                &invalid_namespace,
+                || panic!("a failed admission must not sample"),
+                started + Duration::from_secs(120),
+            )
+            .await
+            .err(),
+            Some("resource_admission_unavailable")
+        );
+        assert_eq!(started.elapsed(), Duration::ZERO);
+    }
 
     #[test]
     fn engine_start_slot_is_acquired_before_sampling_resource_headroom() {
@@ -1923,17 +2419,29 @@ mod tests {
             Err("engine_start_slot")
         ));
         drop(startup);
-        assert!(matches!(
-            try_admit(
+        // Parallel tests can fork with a copy of the just-closed socket until
+        // exec. Retry only that transient contention, not a headroom decision.
+        let refused = eventually(|| {
+            match try_admit(
                 || sample(1, 0.0, 16, Some(0.0)),
                 limits,
                 Work::Engine,
                 &namespace,
             )
-            .unwrap(),
-            Err("memory_headroom")
+            .unwrap()
+            {
+                Err("engine_start_slot") => None,
+                decision => Some(decision.err()),
+            }
+        });
+        assert_eq!(refused, Some(Some("memory_headroom")));
+        assert!(matches!(
+            eventually(|| match start() {
+                Err("engine_start_slot") => None,
+                decision => Some(decision),
+            }),
+            Some(Ok(_))
         ));
-        assert!(start().is_ok());
     }
 
     #[tokio::test]
@@ -2082,7 +2590,11 @@ mod tests {
         )
         .await;
         stop.store(true, std::sync::atomic::Ordering::SeqCst);
-        drop(admitted.expect("a queued engine start lost every freed start slot").unwrap());
+        drop(
+            admitted
+                .expect("a queued engine start lost every freed start slot")
+                .unwrap(),
+        );
         competitor.join().unwrap();
         // Authority is rechecked on the sample cycle, not on every slot retry, and
         // once more after admission.
@@ -2344,17 +2856,25 @@ mod tests {
         // Alone on the host, both a heavy and a standard rerun are admitted.
         drop(exclusive(Work::Heavy).ok().expect("alone on the host"));
         assert!(eventually(|| exclusive(Work::Standard).ok()).is_some());
-        // Another heavy command, though slots remain free, holds the rerun back.
-        let other = try_admit(quiet, limits, Work::Heavy, &namespace)
-            .unwrap()
+        let ordinary = || {
+            // The just-finished exclusive check may still have a copy of the
+            // command decision socket in a fork/exec. It cannot own it forever.
+            eventually(
+                || match try_admit(quiet, limits, Work::Heavy, &namespace).unwrap() {
+                    Err("heavy_command_slot") => None,
+                    decision => Some(decision),
+                },
+            )
+            .expect("ordinary admission stayed busy despite free slots")
             .ok()
-            .unwrap();
+            .expect("a quiet host must admit ordinary work")
+        };
+        // Another heavy command, though slots remain free, holds the rerun back.
+        let other = ordinary();
         assert_eq!(exclusive(Work::Heavy).err(), Some("heavy_command_slot"));
         assert_eq!(exclusive(Work::Standard).err(), Some("heavy_command_slot"));
         // An ordinary admission still shares the free slots.
-        assert!(try_admit(quiet, limits, Work::Heavy, &namespace)
-            .unwrap()
-            .is_ok());
+        drop(ordinary());
         // The memory-pressure gate still applies to an exclusive rerun.
         drop(other);
         let low = || sample(1, 0.0, 8, Some(0.0));
@@ -2415,6 +2935,134 @@ mod tests {
             admit(observe(20, 11.0, 12.0), Work::Light),
             Err("memory_critical")
         ));
+    }
+
+    #[test]
+    fn host_memory_admission_requires_observed_recovery_after_missing_samples() {
+        let limits = Limits {
+            critical_kib: 512 * 1024,
+            heavy_kib: 1536 * 1024,
+            slots: Some(1),
+            auto_max: 4,
+        };
+        let mut gate = PressureAdmission::new();
+        let start = Instant::now();
+        let mut held = |second: u64, host| {
+            gate.sample(start + Duration::from_secs(second), limits, || host)
+                .memory
+                .pressure_hold
+        };
+        let quiet = sample(16, 0.0, 8, None);
+        let mut missing_psi = quiet;
+        missing_psi.memory.full_avg10 = None;
+        let mut missing_headroom = quiet;
+        missing_headroom.memory.available_kib = None;
+        assert!(!held(0, Host::default()));
+        assert!(held(1, sample(16, 7.0, 8, None)));
+        assert!(held(2, quiet));
+        assert!(held(12, Host::default()));
+        assert!(held(22, missing_psi));
+        assert!(held(32, missing_headroom));
+        assert!(held(42, quiet));
+        assert!(held(51, quiet));
+        assert!(!held(52, quiet));
+
+        // A system that never exposed PSI can still recover on headroom.
+        let mut low = missing_psi;
+        low.memory.available_kib = Some(1);
+        assert!(held(53, low));
+        assert!(held(54, missing_psi));
+        assert!(!held(64, missing_psi));
+    }
+
+    #[test]
+    fn command_admission_startup_reservation_cannot_hide_missing_psi_during_recovery() {
+        let limits = Limits {
+            critical_kib: 512 * 1024,
+            heavy_kib: 1536 * 1024,
+            slots: Some(1),
+            auto_max: 4,
+        };
+        let start = Instant::now();
+        let mut recovery = Recovery::default();
+        let mut reason = |second: u64, full, reserved| {
+            let sample = CommandSample {
+                host_headroom: Some(limits.critical_kib + STARTUP_RESERVE_KIB / 2),
+                host_pressure: [full, Some(0.0)],
+                groups: Vec::new(),
+                configured_max: None,
+            };
+            recovery
+                .evaluate(
+                    start + Duration::from_secs(second),
+                    &sample,
+                    limits,
+                    Work::Light,
+                    reserved,
+                )
+                .map(|r| r.code)
+        };
+        assert_eq!(reason(0, Some(11.0), 0), Some("memory_psi"));
+        assert_eq!(reason(1, Some(0.0), 0), Some("memory_recovering"));
+        assert_eq!(reason(2, None, STARTUP_RESERVE_KIB), Some("memory_reserve"));
+        assert_eq!(reason(3, Some(0.0), 0), Some("memory_recovering"));
+        assert_eq!(reason(4, Some(0.0), 0), Some("memory_recovering"));
+        assert_eq!(reason(5, Some(0.0), 0), None);
+        // A reservation on its own still ends immediately when released.
+        assert_eq!(reason(6, None, STARTUP_RESERVE_KIB), Some("memory_reserve"));
+        assert_eq!(reason(7, Some(0.0), 0), None);
+    }
+
+    #[test]
+    fn command_admission_missing_ancestor_measurements_restart_the_quiet_window() {
+        let limits = Limits {
+            critical_kib: 512,
+            heavy_kib: 1024,
+            slots: Some(1),
+            auto_max: 4,
+        };
+        let start = Instant::now();
+        let mut recovery = Recovery::default();
+        let mut reason = |second: u64, sample: &CommandSample| {
+            recovery
+                .evaluate(
+                    start + Duration::from_secs(second),
+                    sample,
+                    limits,
+                    Work::Heavy,
+                    0,
+                )
+                .map(|r| r.code)
+        };
+        let mut sample = CommandSample {
+            host_headroom: Some(8192),
+            host_pressure: [Some(0.0), Some(0.0)],
+            groups: vec![ControlGroup {
+                level: 1,
+                limit: HardLimit::Finite {
+                    bytes: 4096 * 1024,
+                    current: Some(0),
+                },
+                pressure: [Some(8.0), None],
+                high: [None, None],
+            }],
+            configured_max: None,
+        };
+        assert_eq!(reason(0, &sample), Some("memory_psi"));
+        sample.groups[0].pressure = [Some(0.0), None];
+        assert_eq!(reason(1, &sample), Some("memory_recovering"));
+        sample.groups[0].pressure = [None, None];
+        assert_eq!(reason(3, &sample), Some("memory_recovering"));
+        sample.groups[0].pressure = [Some(0.0), None];
+        sample.groups[0].limit = HardLimit::Malformed;
+        assert_eq!(reason(5, &sample), Some("memory_recovering"));
+        sample.groups[0].limit = HardLimit::Unbounded;
+        assert_eq!(reason(7, &sample), Some("memory_recovering"));
+        sample.host_headroom = None;
+        assert_eq!(reason(9, &sample), Some("memory_recovering"));
+        sample.host_headroom = Some(8192);
+        assert_eq!(reason(11, &sample), Some("memory_recovering"));
+        assert_eq!(reason(13, &sample), None);
     }
 
     #[test]
@@ -2792,7 +3440,12 @@ some avg10=24.0
     }
 
     fn work(command: &str) -> Work {
-        Work::command(&command.split_whitespace().map(str::to_owned).collect::<Vec<_>>())
+        Work::command(
+            &command
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect::<Vec<_>>(),
+        )
     }
 
     #[test]
@@ -2922,7 +3575,9 @@ some avg10=24.0
         })
         .expect("the first heavy command is admitted");
         assert_eq!(
-            try_admit(quiet, limits, Work::Heavy, &namespace).unwrap().err(),
+            try_admit(quiet, limits, Work::Heavy, &namespace)
+                .unwrap()
+                .err(),
             Some("heavy_command_slot")
         );
         for other in [Work::Standard, Work::Light] {
@@ -2931,10 +3586,14 @@ some avg10=24.0
         // A standard command keeps the heavy memory floor.
         let low = || sample(1, 0.0, 32, Some(0.0));
         assert_eq!(
-            try_admit(low, limits, Work::Standard, &namespace).unwrap().err(),
+            try_admit(low, limits, Work::Standard, &namespace)
+                .unwrap()
+                .err(),
             Some("memory_headroom")
         );
-        assert!(try_admit(low, limits, Work::Light, &namespace).unwrap().is_ok());
+        assert!(try_admit(low, limits, Work::Light, &namespace)
+            .unwrap()
+            .is_ok());
         // The refused heavy admission reports the slots in use and offered.
         let reason = eventually(|| {
             let reason = slot_wait("heavy_command_slot", &namespace, limits, false);
@@ -2944,7 +3603,12 @@ some avg10=24.0
         assert_eq!(reason.observations["slots_in_use"], 1);
         // Dropping the permit frees the slot at once.
         drop(build);
-        assert!(eventually(|| try_admit(quiet, limits, Work::Heavy, &namespace).unwrap().ok()).is_some());
+        assert!(
+            eventually(|| try_admit(quiet, limits, Work::Heavy, &namespace)
+                .unwrap()
+                .ok())
+            .is_some()
+        );
     }
 
     /// A new budgeted slice waits while the host reports memory pressure for heavy work,
@@ -3028,7 +3692,11 @@ some avg10=24.0
         assert_eq!(engine_start_slots_for(4, gib(8), Some("3")), 3);
         assert_eq!(engine_start_slots_for(32, gib(64), Some(" 1 ")), 1);
         for invalid in ["0", "5", "two", ""] {
-            assert_eq!(engine_start_slots_for(32, gib(64), Some(invalid)), 2, "{invalid}");
+            assert_eq!(
+                engine_start_slots_for(32, gib(64), Some(invalid)),
+                2,
+                "{invalid}"
+            );
         }
     }
 

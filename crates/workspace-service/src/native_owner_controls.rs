@@ -93,33 +93,35 @@ fn worker_plan(
     }
 }
 
+use crate::native_command_supervisor::StopReason;
+
 pub(super) struct RunningCommand {
     pub(super) task: String,
     pub(super) channel: String,
     pub(super) cancel: watch::Sender<bool>,
     pub(super) done: watch::Receiver<bool>,
-    /// Who asked for the stop: unset for the owner's own stop, set to
-    /// [`RUNTIME_STOPPED`] by a stop the runtime makes (`request_command_stop`).
     pub(super) origin: StopOrigin,
 }
-/// The stop origin a running command's monitor reads when it settles the receipt.
-pub(super) type StopOrigin = Arc<std::sync::OnceLock<&'static str>>;
-/// The receipt failure of a command the runtime stopped (automatic recovery, a
-/// superseded or coordinator-stopped worker), never attributed to the owner.
-pub(super) const RUNTIME_STOPPED: &str = "runtime_stopped";
-/// The failure a stopped command's receipt records. The supervisor reports any stop
-/// marker as `owner_stopped`; a marker written because the command lost its authority
-/// (`authority_lost`, no stop was requested) is `authority_changed`, and one the
-/// runtime requested carries its origin. Only an owner stop keeps `owner_stopped`.
-pub(super) fn stop_failure(failure: &mut Value, authority_lost: bool, origin: &StopOrigin) {
-    if *failure != "owner_stopped" {
-        return;
-    }
-    if authority_lost {
-        *failure = json!("authority_changed");
-    } else if let Some(origin) = origin.get() {
-        *failure = json!(origin);
-    }
+pub(super) type StopOrigin = Arc<std::sync::OnceLock<StopReason>>;
+
+/// Publish the first request before waking its monitor. A bare cancellation
+/// signal carries no evidence of an owner action.
+pub(super) fn request_stop(cancel: &watch::Sender<bool>, origin: &StopOrigin, reason: StopReason) {
+    cancel.send_if_modified(|stopped| {
+        if *stopped {
+            return false;
+        }
+        let _ = origin.set(reason);
+        *stopped = true;
+        true
+    });
+}
+
+pub(super) fn requested_stop(origin: &StopOrigin) -> StopReason {
+    origin
+        .get()
+        .copied()
+        .unwrap_or(StopReason::StopOriginUnknown)
 }
 fn refused<T>(code: &'static str) -> CoreResult<T> {
     Err(CoreError::Refused(code))
@@ -181,8 +183,15 @@ fn validate(r: &Value) -> CoreResult<()> {
             if s.as_object().is_none_or(|m| {
                 m.len() != 4 + usize::from(coordinator.is_some()) + usize::from(profile.is_some())
                     || m.keys().any(|k| {
-                        !["model", "effort", "mode", "language", "coordinator", "profile"]
-                            .contains(&k.as_str())
+                        ![
+                            "model",
+                            "effort",
+                            "mode",
+                            "language",
+                            "coordinator",
+                            "profile",
+                        ]
+                        .contains(&k.as_str())
                     })
             }) || coordinator
                 .is_some_and(|c| workspace_protocol::validate("CoordinatorSettings", c).is_err())
@@ -233,10 +242,12 @@ pub(super) struct GuidancePreemption {
     pub(super) cancel_initiated: bool,
     pub(super) cancel_sent: bool,
     pub(super) original_prompt: Option<&'static str>,
+    pub(super) original_stop_reason: Option<String>,
 }
 
 impl GuidancePreemption {
     fn observe(&mut self, result: &CoreResult<crate::native_sessions::Turn>) {
+        self.original_stop_reason = result.as_ref().ok().map(|turn| turn.stop_reason.clone());
         self.original_prompt = Some(match result {
             Ok(_) => "turn_returned",
             Err(_) => "turn_error",
@@ -263,20 +274,18 @@ async fn preempt_guidance(
             }
         } => {}
     }
+    let mut cancel_initiated = false;
+    let mut cancel_sent = false;
     let result = tokio::time::timeout(Duration::from_secs(3), async {
         let send = async {
-            observation.cancel_initiated = true;
+            cancel_initiated = true;
             let result = driver.cancel().await;
-            observation.cancel_sent = result.is_ok();
+            cancel_sent = result.is_ok();
             result
         };
         let settle = async {
             let result = pending.await;
-            observation.original_prompt = Some(if result.is_ok() {
-                "turn_returned"
-            } else {
-                "turn_error"
-            });
+            observation.observe(&result);
             result
         };
         let (sent, reply) = tokio::join!(send, settle);
@@ -285,6 +294,8 @@ async fn preempt_guidance(
     })
     .await
     .unwrap_or(Err(CoreError::Refused(GUIDANCE_PREEMPTION_UNCONFIRMED)));
+    observation.cancel_initiated = cancel_initiated;
+    observation.cancel_sent = cancel_sent;
     (result, observation)
 }
 
@@ -321,11 +332,17 @@ impl Runtime {
         loop {
             let (prompt, delivery) = match input {
                 TurnInput::Settled(turn) => {
-                    if driver.worker_refused() { return Ok(()); }
-                    if execution_worker {
-                        driver.forward_coordinator_guidance(driver.coordinator_guidance(false).await?).await?;
+                    if driver.worker_refused() {
+                        return Ok(());
                     }
-                    let Some(prompt) = driver.compaction_continuation(&turn).await? else { return Ok(()); };
+                    if execution_worker {
+                        driver
+                            .forward_coordinator_guidance(driver.coordinator_guidance(false).await?)
+                            .await?;
+                    }
+                    let Some(prompt) = driver.compaction_continuation(&turn).await? else {
+                        return Ok(());
+                    };
                     input = TurnInput::Prompt(prompt.into());
                     continue;
                 }
@@ -334,16 +351,20 @@ impl Runtime {
             };
             let pending = async {
                 match &delivery {
-                    Some(message) => driver.prompt_owner_guidance(&prompt, message).await,
+                    Some(_) => driver.prompt_owner_guidance(&prompt).await,
                     None => driver.prompt(&prompt).await,
                 }
             };
             tokio::pin!(pending);
             let result = tokio::select! {
-                result = &mut pending => result,
+                result = &mut pending => {
+                    driver.guidance_delivery_result(delivery.as_ref(), &result, false).await?;
+                    result
+                },
                 Some(message) = guidance.recv() => {
                     let (result, observed) = preempt_guidance(driver, pending.as_mut()).await;
-                    driver.guidance_preemption(Some(&message), &[], observed).await?;
+                    driver.guidance_delivery_result(delivery.as_ref(), &result, observed.cancel_sent).await?;
+                    driver.guidance_preemption(Some(&message), &[], observed, result.is_ok()).await?;
                     result?;
                     if driver.worker_refused() { return Ok(()); }
                     input = TurnInput::Guidance(message);
@@ -352,7 +373,8 @@ impl Runtime {
                 next = driver.coordinator_guidance(true), if execution_worker => {
                     let next = next?;
                     let (result, observed) = preempt_guidance(driver, pending.as_mut()).await;
-                    driver.guidance_preemption(None, &next, observed).await?;
+                    driver.guidance_delivery_result(delivery.as_ref(), &result, observed.cancel_sent).await?;
+                    driver.guidance_preemption(None, &next, observed, result.is_ok()).await?;
                     result?;
                     if driver.worker_refused() { return Ok(()); }
                     return driver.forward_coordinator_guidance(next).await;
@@ -389,7 +411,6 @@ impl Runtime {
             Ok(bound) => bound,
             Err(receipt) => return Ok(receipt),
         };
-        let mut r = r;
         let (routes, root, settings) = (
             self.routes.clone(),
             self.host.root.clone(),
@@ -397,7 +418,9 @@ impl Runtime {
         );
         // A settings profile named without its pinned content (a new pick, or re-applying
         // the profile) is pinned now, before the settings are qualified and recorded.
-        r["settings"] = tokio::task::spawn_blocking(move || {
+        // Replay hashes the original owner request. Only the settings event
+        // carries the snapshot digest added during preparation.
+        let settings = tokio::task::spawn_blocking(move || {
             let mut settings = settings;
             routes.pin_profile_settings(&mut settings)?;
             // An Auto task is qualified as Auto: it needs an automatic route, never its
@@ -411,13 +434,15 @@ impl Runtime {
                 let strategy = coordinator["strategy"].as_str().unwrap_or("balanced");
                 let adaptive = coordinator["adaptiveEscalation"].as_bool().unwrap_or(true);
                 if matches!(
-                    routes.auto_coordinator_pin(
-                        &root,
-                        &probe,
-                        strategy,
-                        adaptive,
-                        "auto_provisional"
-                    ),
+                    crate::native_routes::profile_scope::scoped(&settings["profile"], || {
+                        routes.auto_coordinator_pin(
+                            &root,
+                            &probe,
+                            strategy,
+                            adaptive,
+                            "auto_provisional",
+                        )
+                    }),
                     Ok(Some(_))
                 ) {
                     return Ok(settings);
@@ -440,7 +465,6 @@ impl Runtime {
             lifecycle::request_tx(db, &b.task, &b.owner.owner, request, "native_desktop_control", &r,
                 || Ok(json!({"admitted":true})))?;
             lifecycle::request_tx(db, &b.task, "native-desktop-finish", request, "native_desktop_finished", &r, || {
-                let settings = &r["settings"];
                 let mode = settings["mode"].as_str().ok_or(CoreError::Refused("invalid_settings"))?;
                 if cortex_core::access::current(db, &b.task)? != mode {
                     cortex_core::access::switch_tx(db, &b.task, mode, &b.session, "native_owner_settings")?;
@@ -540,7 +564,7 @@ impl Runtime {
                 .get(text(&r, "toolCallRef")?)
                 .filter(|c| c.task == b.task && !*c.done.borrow())
                 .ok_or(CoreError::Refused("native_command_not_live"))?;
-            Some((c.cancel.clone(), c.done.clone()))
+            Some((c.cancel.clone(), c.done.clone(), c.origin.clone()))
         } else {
             None
         };
@@ -623,8 +647,8 @@ impl Runtime {
                 .map_err(|_| CoreError::Refused("native_worker_stop_unknown"))??;
             }
             "command_stop" => {
-                let (cancel, mut done) = command.unwrap();
-                cancel.send_replace(true);
+                let (cancel, mut done, origin) = command.unwrap();
+                request_stop(&cancel, &origin, StopReason::OwnerStopped);
                 tokio::time::timeout(Duration::from_secs(5), async {
                     while !*done.borrow_and_update() {
                         done.changed()
@@ -696,72 +720,49 @@ const STEP_PREFIX: &str = "Workspace step: ";
 /// Rows of one worker-page read. Older rows are reached with the `activityCursor` it returns.
 const PAGE: usize = 200;
 
-fn worker_refusal_summary(
+// Group only roster attempts. Code order follows the first occurrence, while the
+// displayed code and missing items both come from the very last refusal.
+fn worker_refusal_summaries(
     db: &rusqlite::Connection,
     task: &str,
-    attempt: &str,
-) -> CoreResult<Value> {
-    let mut recent = db.prepare(
-        "SELECT json_extract(payload_json,'$.code'),
-                CASE WHEN json_type(payload_json,'$.missing')='array'
-                THEN json_extract(payload_json,'$.missing') END
-         FROM runtime_events WHERE task_id=? AND type='WORKER_RESULT_REFUSED'
-           AND json_extract(payload_json,'$.attempt')=? AND json_type(payload_json,'$.code')='text'
-         ORDER BY id LIMIT 101",
-    )?;
-    let recent = recent
-        .query_map((task, attempt), |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    if recent.len() < 101 {
-        let Some((latest, missing)) = recent.last() else {
-            return Ok(Value::Null);
-        };
-        let mut codes = Vec::new();
-        for (code, _) in &recent {
-            if !codes.contains(&code) {
-                codes.push(code);
-            }
-        }
-        return Ok(refusal_summary(
-            recent.len() as i64,
-            latest,
-            codes,
-            missing.as_deref(),
-        ));
+    roster: &[(&str, &str)],
+) -> CoreResult<std::collections::HashMap<String, Value>> {
+    let mut summaries = std::collections::HashMap::new();
+    if roster.is_empty() {
+        return Ok(summaries);
     }
-
     let mut query = db.prepare(
         "WITH grouped AS (
-            SELECT json_extract(payload_json,'$.code') AS code, count(*) AS n,
-                   min(id) AS first, max(id) AS last
-            FROM runtime_events WHERE task_id=? AND type='WORKER_RESULT_REFUSED'
-              AND json_extract(payload_json,'$.attempt')=? AND json_type(payload_json,'$.code')='text'
-            GROUP BY 1
+            SELECT json_extract(payload_json,'$.attempt') AS attempt,
+                   json_extract(payload_json,'$.code') AS code,
+                   count(*) AS n, min(id) AS first, max(id) AS last
+            FROM runtime_events WHERE task_id=?1 AND type='WORKER_RESULT_REFUSED'
+              AND json_extract(payload_json,'$.attempt') IN
+                  (SELECT json_extract(value,'$[1]') FROM json_each(?2))
+              AND json_type(payload_json,'$.code')='text'
+            GROUP BY 1,2
+         ), totals AS (
+            SELECT attempt,sum(n) AS n,json_group_array(code ORDER BY first) AS codes,
+                   max(last) AS last
+            FROM grouped GROUP BY attempt
          )
-         SELECT g.code,g.n,g.last,
+         SELECT t.attempt,t.n,t.codes,json_extract(e.payload_json,'$.code'),
                 CASE WHEN json_type(e.payload_json,'$.missing')='array'
                 THEN json_extract(e.payload_json,'$.missing') END
-         FROM grouped g JOIN runtime_events e ON e.id=g.last ORDER BY g.first",
+         FROM totals t JOIN runtime_events e ON e.id=t.last AND e.task_id=?1",
     )?;
-    let mut rows = query.query((task, attempt))?;
-    let mut count = 0_i64;
-    let mut codes = Vec::new();
-    let mut latest = None;
+    let mut rows = query.query((task, serde_json::to_string(roster)?))?;
     while let Some(row) = rows.next()? {
-        let code: String = row.get(0)?;
-        count += row.get::<_, i64>(1)?;
-        let id: i64 = row.get(2)?;
-        if latest.as_ref().is_none_or(|(last, _, _)| id > *last) {
-            latest = Some((id, code.clone(), row.get::<_, Option<String>>(3)?));
-        }
-        codes.push(code);
+        let codes: Vec<String> = serde_json::from_str(&row.get::<_, String>(2)?)?;
+        let summary = refusal_summary(
+            row.get(1)?,
+            &row.get::<_, String>(3)?,
+            codes,
+            row.get::<_, Option<String>>(4)?.as_deref(),
+        );
+        summaries.insert(row.get(0)?, summary);
     }
-    let Some((_, code, missing)) = latest else {
-        return Ok(Value::Null);
-    };
-    Ok(refusal_summary(count, &code, &codes, missing.as_deref()))
+    Ok(summaries)
 }
 
 fn refusal_summary(
@@ -1145,6 +1146,9 @@ fn completed_result_count(
     task: &str,
     upto: Option<i64>,
 ) -> CoreResult<u64> {
+    if let Some(count) = cortex_core::read_model::completed_result_count(db, task, upto)? {
+        return Ok(count);
+    }
     let completed: i64 = db.query_row(
         "SELECT count(*) FROM runtime_events WHERE task_id=? AND type='TASK_STATE_CHANGED' AND id<=?
          AND json_extract(payload_json,'$.state')='COMPLETED'
@@ -1206,11 +1210,19 @@ fn project_owner_fields_on(
     }
     let mut ordinals = Vec::new();
     let filter = crate::machine::task_scope_sql(scope, 4);
+    let has_hot: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='workspace_task_options_hot')",
+        [], |r| r.get(0),
+    )?;
+    let options = if has_hot { "COALESCE(h.options_json,json_remove(o.options_json,'$.attachments'))" } else { "json_remove(o.options_json,'$.attachments')" };
+    let hot_join = if has_hot { "LEFT JOIN workspace_task_options_hot h USING(task_id)" } else { "" };
     let mut query = db.prepare(&format!(
             "SELECT t.task_id, e.runtime_task_id,
-                    o.options_json -> '$.settings', json_extract(o.options_json, '$.draftTitle')
+                    coalesce({options} -> '$.settings', {options} -> '$.sprintMemberDefaults'),
+                    json_extract({options}, '$.draftTitle')
              FROM workspace_tasks t JOIN workspace_projects p USING(project_id)
              LEFT JOIN workspace_task_options o USING(task_id)
+             {hot_join}
              LEFT JOIN workspace_executions e ON e.execution_id=t.execution_id AND e.task_id=t.task_id
              WHERE t.project_id=? AND p.project_root=? AND p.activated_by=?
              {filter} ORDER BY t.sequence LIMIT 10001",
@@ -1238,13 +1250,25 @@ fn project_owner_fields_on(
             (None, Some(saved)) => Some(serde_json::from_str::<Value>(&saved)?),
             (None, None) => None,
         };
-        if settings.is_some() || title.is_some() {
+        if runtime.is_some() || settings.is_some() || title.is_some() {
             let record = &mut product["tasks"][&draft];
             if !record.is_object() {
                 *record = json!({});
             }
             if let Some(settings) = settings {
                 record["settings"] = settings;
+            }
+            // Once bound, the access journal is the same authority used for
+            // command admission, even when route settings or a cached record disagree.
+            if let Some(task) = runtime.as_deref() {
+                if !record["settings"].is_object() {
+                    record["settings"] = json!({"language":"auto"});
+                }
+                record["settings"]["mode"] = json!(cortex_core::access::current(db, task)?);
+            }
+            if let Some(settings) = record["settings"].as_object_mut() {
+                settings.entry("model").or_insert_with(|| json!(""));
+                settings.entry("effort").or_insert_with(|| json!(""));
             }
             if let Some(title) = title {
                 record["title"] = json!(title);
@@ -1376,25 +1400,50 @@ fn external_job_displays(
 /// record its session start wrote once the engine confirmed them, newest session of this
 /// worker first. Null while no session of it was configured (not started yet, an older
 /// store without the record): never another session's route, such as the coordinator's.
-pub(super) fn worker_route(
+fn worker_routes(
     db: &rusqlite::Connection,
     task: &str,
-    assignment: &str,
-    attempt: Option<&str>,
-) -> CoreResult<Value> {
-    let Some(attempt) = attempt else {
-        return Ok(Value::Null);
-    };
-    let raw: Option<String> = db.query_row("SELECT e.payload_json FROM runtime_events e JOIN trusted_channels c
-        ON c.task_id=e.task_id AND json_valid(e.payload_json) AND c.channel_id=json_extract(e.payload_json,'$.channel_id')
-        WHERE e.task_id=? AND e.type='NATIVE_SESSION_CONFIGURED' AND json_valid(e.payload_json) AND c.role='worker' AND c.assignment_id=? AND c.attempt_id=? ORDER BY e.id DESC LIMIT 1",
-        (task, assignment, attempt), |r| r.get(0)).optional()?;
-    let Some(p) = raw
-        .map(|raw| serde_json::from_str::<Value>(&raw))
-        .transpose()?
-    else {
-        return Ok(Value::Null);
-    };
+    roster: &[(&str, &str)],
+) -> CoreResult<std::collections::HashMap<(String, String), Value>> {
+    let mut routes = std::collections::HashMap::new();
+    if roster.is_empty() {
+        return Ok(routes);
+    }
+    let mut query = db.prepare(
+        "WITH wanted AS MATERIALIZED (
+            SELECT json_extract(value,'$[0]') AS assignment,json_extract(value,'$[1]') AS attempt
+            FROM json_each(?2)
+         ), configured AS (
+            SELECT c.assignment_id,c.attempt_id,max(e.id) AS last
+            FROM runtime_events e JOIN trusted_channels c
+              ON c.task_id=e.task_id AND json_valid(e.payload_json)
+              AND c.channel_id=json_extract(e.payload_json,'$.channel_id')
+            WHERE e.task_id=?1 AND e.type='NATIVE_SESSION_CONFIGURED' AND json_valid(e.payload_json)
+              AND c.role='worker' AND (c.assignment_id,c.attempt_id) IN
+                  (SELECT assignment,attempt FROM wanted)
+            GROUP BY c.assignment_id,c.attempt_id
+         ), decisions AS (
+            SELECT json_extract(payload_json,'$.assignment_ref') AS assignment,max(id) AS last
+            FROM runtime_events WHERE task_id=?1 AND type='NATIVE_ROUTE_SELECTED'
+              AND json_extract(payload_json,'$.assignment_ref') IN (SELECT assignment FROM wanted)
+            GROUP BY 1
+         )
+         SELECT c.assignment_id,c.attempt_id,e.payload_json,
+                json_extract(r.payload_json,'$.decision.review_route.rule')
+         FROM configured c JOIN runtime_events e ON e.id=c.last AND e.task_id=?1
+         LEFT JOIN decisions d ON d.assignment=c.assignment_id
+         LEFT JOIN runtime_events r ON r.id=d.last AND r.task_id=?1",
+    )?;
+    let mut rows = query.query((task, serde_json::to_string(roster)?))?;
+    while let Some(row) = rows.next()? {
+        let route = configured_route(row)?;
+        routes.insert((row.get(0)?, row.get(1)?), route);
+    }
+    Ok(routes)
+}
+
+fn configured_route(row: &rusqlite::Row<'_>) -> CoreResult<Value> {
+    let p: Value = serde_json::from_str(&row.get::<_, String>(2)?)?;
     let (Some(engine), Some(model)) = (
         p["engine"].as_str(),
         p["model"].as_str().filter(|m| !m.is_empty()),
@@ -1412,9 +1461,7 @@ pub(super) fn worker_route(
         route["modelLabel"] = json!(label);
     }
     // Why a reviewer got its route, from the recorded route decision.
-    let rule: Option<String> = db.query_row("SELECT json_extract(payload_json,'$.decision.review_route.rule') FROM runtime_events
-        WHERE task_id=? AND type='NATIVE_ROUTE_SELECTED' AND json_extract(payload_json,'$.assignment_ref')=? ORDER BY id DESC LIMIT 1",
-        (task, assignment), |r| r.get(0)).optional()?.flatten();
+    let rule: Option<String> = row.get(3)?;
     let why = match rule.as_deref() {
         Some("different_from_all_authors") => {
             Some("A model you prefer for review, different from every model that wrote the work")
@@ -1437,7 +1484,12 @@ pub(super) fn worker_route(
     Ok(route)
 }
 /// A worker whose session ended at a dependency checkpoint waits for the coordinator: it is not an unconfirmed worker.
-fn at_dependency_checkpoint(shown: &str, historical: bool, parked: &std::collections::HashSet<String>, id: &str) -> bool {
+fn at_dependency_checkpoint(
+    shown: &str,
+    historical: bool,
+    parked: &std::collections::HashSet<String>,
+    id: &str,
+) -> bool {
     shown == "unknown" && !historical && parked.contains(id)
 }
 pub(super) fn worker_status(node: &str, process: &str, task_state: &str) -> &'static str {
@@ -1786,6 +1838,10 @@ impl Runtime {
                 if !workers_only {product["messages"].as_array_mut().ok_or(CoreError::Refused("state_unreadable"))?.extend(queued);}
                 if !wanted {continue;}
                 let usage = crate::notifier::progress::attempt_tokens(db, &task)?;
+                // The verification projection and each worker's activity view use the same
+                // task-wide command rows. Keep this cache at task scope so a board refresh does
+                // not repeat the expensive historical request/event grouping query.
+                let mut command_rows: Option<Vec<WorkerCommandRow>> = None;
                 // What the task spent and since when it has made no progress, for the task page (`native_progress`).
                 if !workers_only && product["tasks"][&draft].is_object() {
                     product["tasks"][&draft]["spend"]=crate::notifier::progress::read(db,&task,crate::notifier::progress::now_ms())?.json();
@@ -1795,8 +1851,19 @@ impl Runtime {
                     product["tasks"][&draft]["coordinatorMetrics"] = json!({"elapsedMs":elapsed,"runningSince":running_since,"usage":tokens});
                     // The runtime's own verification commands belong to no worker; the Runtime verification page lists them.
                     let compact = params["verificationSummaryOnly"] == true;
-                    let unowned=present_worker_commands(&worker_command_rows_with_details(db,&task,!compact)?,None);
-                    let summaries = verification_summaries(&unowned);
+                    let mut unowned = Vec::new();
+                    let summaries = if compact {
+                        verification_summaries_compact(db, &task)?
+                    } else {
+                        if command_rows.is_none() {
+                            command_rows = Some(worker_command_rows(db, &task)?);
+                        }
+                        unowned = present_worker_commands(
+                            command_rows.as_deref().unwrap_or_default(),
+                            None,
+                        );
+                        verification_summaries(&unowned)
+                    };
                     product["tasks"][&draft]["verificationRuns"] = json!(summaries);
                     // Existing clients still consume this field. New clients opt into the
                     // compact projection and read a run only when its disclosure opens.
@@ -1863,7 +1930,6 @@ impl Runtime {
                     }
                 }
                 // The task's command receipts, read once for all its workers (each worker filters its own below).
-                let mut command_rows=None;
                 // Each channel's write receipts by (path, content), oldest first (see the edit rows below).
                 let mut receipts=std::collections::HashMap::<String,std::collections::HashMap<(String,String),Vec<i64>>>::new();
                 // The plan revisions the workers ran under: a superseded worker names the one that replaced it.
@@ -1876,14 +1942,13 @@ impl Runtime {
                     .filter(|w| w["kind"] == "dependency" && w["status"] == "parked")
                     .filter_map(|w| w["assignment_ref"].as_str().map(str::to_owned))
                     .collect();
+                let roster = nodes.iter().filter_map(|n| Some((n.0.as_str(), n.8.as_deref()?))).collect::<Vec<_>>();
+                let refusal_summaries = worker_refusal_summaries(db, &task, &roster)?;
+                let routes = worker_routes(db, &task, &roster)?;
                 for (id,role,goal,status,process,scope,node_result,revision,attempt,node,started,updated,delivery,historical) in nodes {
                     if params["workerId"].as_str().is_some_and(|w|w!=id) {continue;}
                     let superseded=historical || revision<current_revision || reopened.is_some_and(|r|revision<=r);
-                    let refusals = if let Some(attempt) = attempt.as_deref() {
-                        worker_refusal_summary(db, &task, attempt)?
-                    } else {
-                        Value::Null
-                    };
+                    let refusals = attempt.as_ref().and_then(|a| refusal_summaries.get(a)).unwrap_or(&Value::Null);
                     let (mut activity, edits, worker_messages, page_cursor) = if compact_workers {
                         (Vec::new(), Vec::new(), Vec::new(), None)
                     } else {
@@ -1980,6 +2045,10 @@ impl Runtime {
                     // With each code, the outstanding items it named (paths, report ids or parts), if any.
 
                     if let (Some(session),Some(own))=(&session,attempt.as_deref().and_then(|a|calls.get(a))) {
+                        let receipts=activity.iter().filter_map(|row| {
+                            let reference=&row["commandOutputRef"];
+                            (reference["attemptId"].as_str()==attempt.as_deref()).then(|| reference["toolCallRef"].as_str()).flatten()
+                        }).collect::<std::collections::HashSet<_>>();
                         let mut steps=Vec::new();
                         for (call,first,last,stamp) in own {
                             if cursor.is_some_and(|(a,s)|(stamp.unwrap_or(0),STEP_SEQUENCE+first)>=(a,s)) {continue;}
@@ -1994,7 +2063,8 @@ impl Runtime {
                                 let mut d:Value=serde_json::from_str(body)?;
                                 let title=d["title"].as_str().unwrap_or("").to_owned();
                                 let operation=title.rsplit("__").next().unwrap_or("").rsplit('.').next().unwrap_or("").trim().to_lowercase();
-                                if matches!(operation.as_str(),"command_run"|"project_edit"|"project_write") && d["failure"].as_str().is_none_or(|f|f.trim().is_empty()) {continue;}
+                                if matches!(operation.as_str(),"project_edit"|"project_write") && d["failure"].as_str().is_none_or(|f|f.trim().is_empty()) {continue;}
+                                if worker_command_already_shown(&mut d,&receipts) {continue;}
                                 // Edit text and command output share one bound per read; beyond it a step names its target only.
                                 let size=body.len();
                                 if size>step_budget { for key in ["oldText","newText","output","input"] { if let Some(m)=d.as_object_mut() {m.remove(key);} } }
@@ -2102,7 +2172,7 @@ impl Runtime {
                         }
                         if info.is_empty() { Value::Null } else { Value::Object(info) }
                     } else { Value::Null };
-                    let route=worker_route(db,&task,&id,attempt.as_deref())?;
+                    let route = attempt.as_ref().and_then(|a| routes.get(&(id.clone(), a.clone())));
                     let live = matches!(process.as_str(), "ready" | "starting");
                     let (elapsed, running_since) = crate::notifier::progress::attempt_elapsed(
                         started, if live {None} else {updated}, live);
@@ -2150,7 +2220,7 @@ impl Runtime {
                         if let Some(ended) = ended {worker["endedReason"]=json!(ended);}
                     }
                     if !refusals.is_null() {
-                        worker["resultRefusals"] = refusals;
+                        worker["resultRefusals"] = refusals.clone();
                     }
                     // A worker the coordinator cancelled whose session is still being stopped.
                     if status=="cancelled" && !matches!(process.as_str(),"terminated"|"ambiguous") {worker["stopping"]=json!(true);}
@@ -2335,7 +2405,21 @@ fn fit_scoped_facts(facts: &mut Value, scoped: bool) -> CoreResult<()> {
 /// status, scope or result to fill an older attempt.
 fn worker_rows_sql() -> String {
     format!(
-        "WITH projected AS (
+        "WITH events AS MATERIALIZED (
+            SELECT id,type,actor,task_id,payload_json,
+                json_extract(payload_json,'$.assignment_ref') AS assignment_ref,
+                json_extract(payload_json,'$.brief.assignment_ref') AS brief_assignment_ref,
+                json_extract(payload_json,'$.attempt_id') AS attempt_id,
+                json_extract(payload_json,'$.attempt') AS attempt,
+                json_type(payload_json,'$.node') AS node_type,
+                json_type(payload_json,'$.revision') AS revision_type,
+                json_extract(payload_json,'$.role') AS role_value
+            FROM runtime_events
+            WHERE task_id=?1 AND actor='runtime' AND json_valid(payload_json)
+              AND type IN ('ASSIGNMENT_CREATED','NATIVE_WORKER_BRIEF_RETAINED',
+                           'WORKER_FAILED','WORKER_COMPLETED','ATTEMPT_ENDED',
+                           'NATIVE_ATTEMPT_DELIVERY')
+        ), projected AS (
             SELECT n.assignment_ref,n.role AS role_id,n.objective,n.status AS node_status,p.status AS process,
                 n.scope_json,n.result_json,n.revision,p.attempt_id,n.node_id,p.created_at,p.updated_at,
                 p.instruction_delivery,0 AS historical,p.rowid AS position
@@ -2359,38 +2443,37 @@ fn worker_rows_sql() -> String {
                 json_extract(created.payload_json,'$.node'),p.created_at,p.updated_at,
                 p.instruction_delivery,1,p.rowid
             FROM delegation_provisioning p
-            JOIN runtime_events created ON created.id=(
-                SELECT min(id) FROM runtime_events WHERE task_id=p.task_id
-                  AND type='ASSIGNMENT_CREATED' AND actor='runtime' AND json_valid(payload_json)
-                  AND json_extract(payload_json,'$.assignment_ref')=p.idempotency_key
-                  AND json_type(payload_json,'$.revision')='integer'
-                  AND json_type(payload_json,'$.node')='text')
-            LEFT JOIN runtime_events b ON b.id=(
-                SELECT max(id) FROM runtime_events WHERE task_id=p.task_id
-                  AND type='NATIVE_WORKER_BRIEF_RETAINED' AND actor='runtime' AND json_valid(payload_json) AND id>created.id
-                  AND json_extract(payload_json,'$.brief.assignment_ref')=p.idempotency_key)
-            LEFT JOIN runtime_events result ON result.id=(
-                SELECT min(id) FROM runtime_events WHERE task_id=p.task_id AND actor='runtime'
-                  AND type IN ('WORKER_FAILED','WORKER_COMPLETED') AND json_valid(payload_json)
-                  AND json_extract(payload_json,'$.assignment_ref')=p.idempotency_key
-                  AND json_extract(payload_json,'$.attempt_id')=p.attempt_id
+            JOIN events created ON created.id=(
+                SELECT min(id) FROM events WHERE task_id=p.task_id
+                  AND type='ASSIGNMENT_CREATED'
+                  AND assignment_ref=p.idempotency_key
+                  AND revision_type='integer'
+                  AND node_type='text')
+            LEFT JOIN events b ON b.id=(
+                SELECT max(id) FROM events WHERE task_id=p.task_id
+                  AND type='NATIVE_WORKER_BRIEF_RETAINED' AND id>created.id
+                  AND brief_assignment_ref=p.idempotency_key)
+            LEFT JOIN events result ON result.id=(
+                SELECT min(id) FROM events WHERE task_id=p.task_id
+                  AND type IN ('WORKER_FAILED','WORKER_COMPLETED')
+                  AND assignment_ref=p.idempotency_key
+                  AND attempt_id=p.attempt_id
                 HAVING count(*)=1)
-            LEFT JOIN runtime_events ending ON ending.id=(
-                SELECT min(id) FROM runtime_events WHERE task_id=p.task_id AND actor='runtime'
-                  AND type='ATTEMPT_ENDED' AND json_valid(payload_json)
-                  AND json_extract(payload_json,'$.assignment_ref')=p.idempotency_key
-                  AND json_extract(payload_json,'$.attempt')=p.attempt_id
+            LEFT JOIN events ending ON ending.id=(
+                SELECT min(id) FROM events WHERE task_id=p.task_id
+                  AND type='ATTEMPT_ENDED'
+                  AND assignment_ref=p.idempotency_key
+                  AND attempt=p.attempt_id
                 HAVING count(*)=1)
             WHERE p.task_id=?1 AND p.role_id!='orchestrator'
               AND (?2 IS NULL OR p.idempotency_key=?2) AND (?3 IS NULL OR p.attempt_id=?3)
               AND NOT EXISTS(SELECT 1 FROM runtime_nodes n
                     WHERE n.task_id=p.task_id AND n.assignment_ref=p.idempotency_key)
-              AND EXISTS(SELECT 1 FROM runtime_events delivery WHERE delivery.task_id=p.task_id
-                  AND delivery.type='NATIVE_ATTEMPT_DELIVERY' AND delivery.actor='runtime'
-                  AND json_valid(delivery.payload_json)
-                  AND json_extract(delivery.payload_json,'$.attempt')=p.attempt_id
-                  AND json_extract(delivery.payload_json,'$.assignment_ref')=p.idempotency_key
-                  AND json_extract(delivery.payload_json,'$.role')='worker')
+              AND EXISTS(SELECT 1 FROM events delivery WHERE delivery.task_id=p.task_id
+                  AND delivery.type='NATIVE_ATTEMPT_DELIVERY'
+                  AND delivery.attempt=p.attempt_id
+                  AND delivery.assignment_ref=p.idempotency_key
+                  AND delivery.role_value='worker')
         )
         SELECT assignment_ref,role_id,objective,node_status,process,scope_json,result_json,revision,
             attempt_id,node_id,{},{},instruction_delivery,historical
@@ -2490,6 +2573,62 @@ pub(crate) fn worker_commands(
     ))
 }
 
+/// A tool result can identify an existing command row, never grant output
+/// access. Keep failures and script hints, even when their text is identical.
+fn worker_command_already_shown(
+    detail: &mut Value,
+    receipts: &std::collections::HashSet<&str>,
+) -> bool {
+    if receipts.is_empty()
+        || detail["status"] == "failed"
+        || detail["failure"]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty())
+    {
+        return false;
+    }
+    if detail["script"] == true {
+        let Some(calls) = detail["calls"].as_array_mut() else {
+            return false;
+        };
+        let before = calls.len();
+        calls.retain(|call| {
+            !(call["source"] == "linked"
+                && matches!(
+                    call["tool"].as_str(),
+                    Some("command_run" | "outside_command")
+                )
+                && call["toolCallRef"]
+                    .as_str()
+                    .is_some_and(|r| receipts.contains(r)))
+        });
+        return before > 0 && calls.is_empty();
+    }
+    let title = detail["title"]
+        .as_str()
+        .unwrap_or("")
+        .rsplit(": ")
+        .next()
+        .unwrap_or("");
+    if !matches!(
+        title,
+        "mcp__cortex__command_run"
+            | "mcp.cortex.command_run"
+            | "mcp__cortex__outside_command"
+            | "mcp.cortex.outside_command"
+    ) {
+        return false;
+    }
+    detail["output"]
+        .as_str()
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .is_some_and(|receipt| {
+            receipt["tool_call_ref"]
+                .as_str()
+                .is_some_and(|r| receipts.contains(r))
+        })
+}
+
 fn present_worker_commands(rows: &[WorkerCommandRow], worker: Option<&str>) -> Vec<Value> {
     let mut result = Vec::new();
     let mut started = std::collections::HashMap::new();
@@ -2513,13 +2652,31 @@ fn present_worker_commands(rows: &[WorkerCommandRow], worker: Option<&str>) -> V
                     v["verificationRun"].as_str(),
                     v["verificationIndex"].as_u64(),
                     v["revision"].as_i64(),
+                    &v["argv"],
                 ),
             );
         }
-        let (started_event, owner, on_channel, started_at, attempt, run, index, revision) = started
-            .get(key)
-            .copied()
-            .unwrap_or((*event, None, false, stamp, None, None, None, None));
+        let (
+            started_event,
+            owner,
+            on_channel,
+            started_at,
+            attempt,
+            run,
+            index,
+            revision,
+            start_argv,
+        ) = started.get(key).copied().unwrap_or((
+            *event,
+            None,
+            false,
+            stamp,
+            None,
+            None,
+            None,
+            None,
+            &Value::Null,
+        ));
         // Coordinator calls are not worker activity. Unowned host verification
         // retains its existing worker and never gets a broker-output reference.
         let own = worker.is_some() && owner == worker;
@@ -2530,47 +2687,12 @@ fn present_worker_commands(rows: &[WorkerCommandRow], worker: Option<&str>) -> V
         if !running {
             result.retain(|a: &Value| a["toolCallRef"] != *reference);
         }
-        let argv = if running {
-            &v["argv"]
-        } else {
-            &v["receipt"]["argv"]
-        };
-        let text: String = if own {
-            argv.as_array()
-                .filter(|a| !a.is_empty() && a.iter().all(Value::is_string))
-                .map(|a| {
-                    a.iter()
-                        .filter_map(Value::as_str)
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                        .chars()
-                        .take(2000)
-                        .collect::<String>()
-                })
-                .map(|t| crate::machine::redact_display_text(&t))
-                .unwrap_or_else(|| "Command".into())
-        } else {
-            {
-                let argv = if running {
-                    &v["argv"]
-                } else {
-                    &v["receipt"]["argv"]
-                };
-                argv.as_array()
-                    .filter(|a| !a.is_empty() && a.iter().all(Value::is_string))
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(Value::as_str)
-                            .collect::<Vec<_>>()
-                            .join(" ")
-                            .chars()
-                            .take(2000)
-                            .collect::<String>()
-                    })
-                    .map(|t| crate::machine::redact_display_text(&t))
-                    .unwrap_or_else(|| "Host verification".into())
-            }
-        };
+        let text = v["receipt"]["argv"]
+            .as_array()
+            .or_else(|| start_argv.as_array())
+            .and_then(|a| cortex_core::projections::command_argv_text(a))
+            .map(|t| crate::machine::redact_display_text(&t.chars().take(2000).collect::<String>()))
+            .unwrap_or_else(|| (if own { "Command" } else { "Host verification" }).into());
         let observation = &v["receipt"]["observation"];
         let state = if running {
             "running"
@@ -2637,6 +2759,156 @@ fn verification_summaries(commands: &[Value]) -> Vec<Value> {
     groups
 }
 
+/// Build the verification-run projection without materialising command argv or
+/// receipts.  The compact facts request only needs counts and the worst state
+/// of each run, but it must retain the same authority rules as
+/// `present_worker_commands`: channel-owned starts are hidden, unmatched
+/// receipts remain visible, and ambiguous references are not attached to a
+/// worker.  Keeping this as a scalar event pass avoids allocating one JSON
+/// object per historical command on every board refresh.
+fn verification_summaries_compact(
+    db: &rusqlite::Connection,
+    task: &str,
+) -> CoreResult<Vec<Value>> {
+    struct Start {
+        sequence: i64,
+        at: Option<i64>,
+        owner: Option<String>,
+        on_channel: bool,
+        run: Option<String>,
+    }
+    struct Command {
+        reference: Option<String>,
+        sequence: i64,
+        at: Option<i64>,
+        run: Option<String>,
+        state: &'static str,
+    }
+    let mut query = db.prepare(&format!(
+        "WITH broker AS MATERIALIZED (
+            SELECT actor, json_extract(result_json,'$.tool_call_ref') AS ref
+            FROM runtime_requests WHERE task_id=?1 AND operation IN ('command_run','outside_command')
+                AND json_type(result_json,'$.tool_call_ref')='text'
+            GROUP BY actor,ref HAVING count(*)=1
+         ), starts AS MATERIALIZED (
+            SELECT json_extract(payload_json,'$.ref') AS ref FROM runtime_events
+            WHERE task_id=?1 AND type='NATIVE_COMMAND_STARTED'
+            GROUP BY ref HAVING count(*)=1
+         )
+         SELECT e.id,e.type,
+                CASE WHEN e.type='NATIVE_COMMAND_STARTED'
+                     THEN json_extract(e.payload_json,'$.ref')
+                     ELSE json_extract(e.payload_json,'$.receipt.tool_call_ref') END,
+                CASE WHEN e.type='NATIVE_COMMAND_STARTED'
+                     THEN json_extract(e.payload_json,'$.verificationRun') END,
+                c.assignment_id,c.channel_id IS NOT NULL,
+                {stamp},
+                json_type(e.payload_json,'$.receipt.observation.complete') IS 'true',
+                json_extract(e.payload_json,'$.receipt.observation.exit_code'),
+                json_extract(e.payload_json,'$.receipt.observation.failure')
+         FROM runtime_events e
+         LEFT JOIN trusted_channels c ON e.type='NATIVE_COMMAND_STARTED'
+             AND c.task_id=e.task_id AND c.channel_id=json_extract(e.payload_json,'$.channel_id')
+         LEFT JOIN broker b ON b.actor=c.channel_id AND b.ref=json_extract(e.payload_json,'$.ref')
+         LEFT JOIN starts s ON s.ref=b.ref
+         WHERE e.task_id=?1 AND e.type IN ('NATIVE_COMMAND_STARTED','NATIVE_COMMAND_FINISHED')
+         ORDER BY e.id",
+        stamp = ms("e.created_at")
+    ))?;
+    let rows = query.query_map([task], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, Option<String>>(2)?,
+            r.get::<_, Option<String>>(3)?,
+            r.get::<_, Option<String>>(4)?,
+            r.get::<_, bool>(5)?,
+            r.get::<_, Option<i64>>(6)?,
+            r.get::<_, bool>(7)?,
+            r.get::<_, Option<i64>>(8)?,
+            r.get::<_, Option<String>>(9)?,
+        ))
+    })?;
+    let mut starts = std::collections::HashMap::<String, Start>::new();
+    let mut commands = Vec::<Command>::new();
+    for row in rows {
+        let (sequence, kind, reference, run, owner, on_channel, at, complete, exit, failure) = row?;
+        // Full details use an empty key for absent references during start
+        // lookup, but distinguish null from "" when replacing receipts.
+        let key = reference.as_deref().unwrap_or_default();
+        let running = kind == "NATIVE_COMMAND_STARTED";
+        if running {
+            starts.insert(
+                key.to_owned(),
+                Start {
+                    sequence,
+                    at,
+                    owner,
+                    on_channel,
+                    run,
+                },
+            );
+        }
+        let start = starts.get(key);
+        let hidden = start.is_some_and(|s| s.on_channel || s.owner.is_some());
+        if hidden {
+            continue;
+        }
+        let (sequence, command_at, command_run) = start
+            .map(|s| (s.sequence, s.at.or(at), s.run.clone()))
+            .unwrap_or((sequence, at, None));
+        let state = if running {
+            "running"
+        } else if complete && exit == Some(0) {
+            "passed"
+        } else if failure.as_deref() == Some("owner_stopped")
+            || failure.as_deref() == Some("runtime_stopped")
+        {
+            "stopped"
+        } else {
+            "failed"
+        };
+        if !running {
+            // `present_worker_commands` removes every prior presentation with
+            // this reference when a receipt arrives. A receipt that precedes
+            // its start therefore remains alongside the later running start;
+            // retain that ordering instead of collapsing by reference.
+            commands.retain(|command| command.reference != reference);
+        }
+        commands.push(Command {
+            reference,
+            sequence,
+            at: command_at,
+            run: command_run,
+            state,
+        });
+    }
+    commands.sort_by_key(|c| (c.at.unwrap_or(0), c.sequence));
+    let mut groups = Vec::new();
+    for command in commands {
+        let run = command.run.map(Value::String).unwrap_or(Value::Null);
+        let i = match groups.iter().position(|g: &Value| g["runId"] == run) {
+            Some(i) => i,
+            None => {
+                groups.push(json!({"runId":run,"count":0,"at":command.at,"state":"passed"}));
+                groups.len() - 1
+            }
+        };
+        let group = &mut groups[i];
+        group["count"] = json!(group["count"].as_u64().unwrap_or(0) + 1);
+        let rank = |state: &str| match state {
+            "failed" => 3,
+            "stopped" => 2,
+            "running" => 1,
+            _ => 0,
+        };
+        if rank(command.state) > rank(group["state"].as_str().unwrap_or("passed")) {
+            group["state"] = json!(command.state);
+        }
+    }
+    Ok(groups)
+}
+
 fn verification_run_page(commands: &[Value], run: Option<&str>, cursor: i64) -> CoreResult<Value> {
     let mut matching: Vec<Value> = commands
         .iter()
@@ -2691,7 +2963,79 @@ fn mark_worker_checks(activity: &mut [Value], attempt: &str, checks: &[Value]) {
 }
 
 #[cfg(test)]
+#[path = "native_owner_controls_read_fanout_tests.rs"]
+mod read_fanout_scale_tests;
+#[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn task_access_board_readback_uses_the_bound_access_journal() {
+        use super::*;
+        use cortex_core::workspace;
+        struct Scratch(std::path::PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "cortex-access-readback-{}",
+            native_effects::identity().unwrap()
+        )));
+        std::fs::create_dir(&scratch.0).unwrap();
+        let root = scratch.0.clone();
+        let runtime = tokio::task::spawn_blocking(move || {
+            Runtime::open(
+                &root,
+                "p",
+                Arc::new(crate::native_runtime::UnqualifiedRoutes),
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        recv(runtime.host.executor.publication(move |store| {
+            let actor = actor();
+            let protocol = json!({"major":1,"minor":workspace_protocol::WIRE_MINOR});
+            let created = workspace::create_draft(store, "p", &actor, &json!({
+                "protocol":protocol,"projectId":"p","actorId":actor,"operation":"tasks.create",
+                "requestId":"create","target":"p","expectedVersion":"0","ownerEpoch":null,
+                "payload":{"description":"Inherited access"}
+            }))?.receipt;
+            let draft = created["target"].as_str().unwrap();
+            let inherited = json!({"mode":"auto","language":"ru"});
+            store.write(|db| {
+                db.execute(
+                    "UPDATE workspace_task_options SET options_json=json_set(options_json,'$.sprintMemberDefaults',json(?1)) WHERE task_id=?2",
+                    (inherited.to_string(), draft),
+                )?;
+                Ok(())
+            })?;
+            let read = |store: &cortex_core::Store| -> CoreResult<Value> {
+                let mut product = json!({"tasks":{}});
+                project_board_owner_fields(store, "p", &mut product)?;
+                Ok(product["tasks"][draft]["settings"].clone())
+            };
+            assert_eq!(read(store)?, json!({"mode":"auto","language":"ru","model":"","effort":""}));
+            let started = workspace::start_native(store, "p", &actor, &json!({
+                "protocol":protocol,"projectId":"p","actorId":actor,"operation":"tasks.start",
+                "requestId":"start","target":draft,"expectedVersion":"1","ownerEpoch":null,"payload":{}
+            }))?;
+            let task = started["task"].as_str().unwrap();
+            let execution = started["receipt"]["target"].as_str().unwrap();
+            assert_eq!(read(store)?["mode"], "auto");
+            store.write(|db| {
+                let session: String = db.query_row("SELECT acp_session_id FROM workspace_executions WHERE execution_id=?",
+                    [execution], |row| row.get(0))?;
+                cortex_core::access::switch_tx(db, task, "guarded", &session, "native_owner_settings")?;
+                assert_eq!(cortex_core::access::current(db, task)?, "guarded");
+                Ok(())
+            })?;
+            // Fresh board reads keep the access edit, even with an older route record.
+            assert_eq!(read(store)?, json!({"mode":"guarded","language":"ru","model":"","effort":""}));
+            Ok(())
+        }).unwrap()).await.unwrap();
+    }
+
     #[tokio::test]
     async fn workers_read_historical_result_and_activity_after_a_replacement() {
         use super::*;
@@ -2908,6 +3252,89 @@ mod tests {
         assert!(verification_run_page(&commands, Some("unknown"), 0).is_err());
     }
 
+    fn verification_summary_db() -> rusqlite::Connection {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE runtime_events(id INTEGER PRIMARY KEY, task_id TEXT, type TEXT, payload_json TEXT, created_at TEXT);
+             CREATE TABLE runtime_requests(task_id TEXT, actor TEXT, operation TEXT, result_json TEXT);
+             CREATE TABLE trusted_channels(task_id TEXT, channel_id TEXT, assignment_id TEXT, attempt_id TEXT);",
+        )
+        .unwrap();
+        db
+    }
+
+    fn assert_summary_parity(db: &rusqlite::Connection) -> Vec<Value> {
+        let rows = worker_command_rows(db, "t").unwrap();
+        let full = verification_summaries(&present_worker_commands(&rows, None));
+        let compact = verification_summaries_compact(db, "t").unwrap();
+        assert_eq!(compact, full);
+        compact
+    }
+
+    #[test]
+    fn compact_verification_summary_matches_receipt_types_and_start_order() {
+        let db = verification_summary_db();
+        db.execute_batch(
+            r#"INSERT INTO runtime_events VALUES
+               (1,'t','NATIVE_COMMAND_STARTED','{"ref":"a","verificationRun":"first"}','2026-01-01T00:00:01Z'),
+               (2,'t','NATIVE_COMMAND_STARTED','{"ref":"b","verificationRun":"second"}','2026-01-01T00:00:01Z'),
+               (3,'t','NATIVE_COMMAND_FINISHED','{"receipt":{"tool_call_ref":"b","observation":{"complete":2,"exit_code":0}}}','2026-01-01T00:00:02Z'),
+               (4,'t','NATIVE_COMMAND_FINISHED','{"receipt":{"tool_call_ref":"a","observation":{"complete":1,"exit_code":0}}}','2026-01-01T00:00:03Z'),
+               (5,'t','NATIVE_COMMAND_STARTED','{"ref":"c","verificationRun":"third"}','unknown'),
+               (6,'t','NATIVE_COMMAND_FINISHED','{"receipt":{"tool_call_ref":"c","observation":{"complete":true,"exit_code":0}}}','2026-01-01T00:00:04Z'),
+               (7,'t','NATIVE_COMMAND_FINISHED','{"receipt":{"tool_call_ref":"","observation":{"complete":false,"exit_code":1}}}','2026-01-01T00:00:05Z'),
+               (8,'t','NATIVE_COMMAND_FINISHED','{"receipt":{"observation":{"complete":true,"exit_code":0}}}','2026-01-01T00:00:06Z');"#,
+        )
+        .unwrap();
+        let compact = assert_summary_parity(&db);
+        assert_eq!(compact.len(), 4);
+        assert_eq!(compact[0]["runId"], "first");
+        assert_eq!(compact[0]["state"], "failed");
+        assert_eq!(compact[1]["runId"], "second");
+        assert_eq!(compact[1]["state"], "failed");
+        assert_eq!(compact[2]["at"], 1767225604000i64);
+        assert_eq!(compact[2]["state"], "passed");
+        assert_eq!(compact[3]["runId"], Value::Null);
+        assert_eq!(compact[3]["count"], 2);
+        assert_eq!(compact[3]["state"], "failed");
+    }
+
+    #[test]
+    fn compact_verification_summary_preserves_unmatched_and_ambiguous_receipts() {
+        let db = verification_summary_db();
+        db.execute_batch(
+            "INSERT INTO runtime_events VALUES
+               (1,'t','NATIVE_COMMAND_STARTED','{\"ref\":\"a\",\"argv\":[\"a\"],\"verificationRun\":\"run-a\"}','2026-01-01T00:00:01Z'),
+               (2,'t','NATIVE_COMMAND_FINISHED','{\"receipt\":{\"tool_call_ref\":\"a\",\"observation\":{\"complete\":true,\"exit_code\":0}}}','2026-01-01T00:00:02Z'),
+               (3,'t','NATIVE_COMMAND_FINISHED','{\"receipt\":{\"tool_call_ref\":\"orphan\",\"observation\":{\"complete\":true,\"exit_code\":1}}}','2026-01-01T00:00:03Z'),
+               (4,'t','NATIVE_COMMAND_STARTED','{\"ref\":\"ambiguous\",\"verificationRun\":\"run-old\"}','2026-01-01T00:00:04Z'),
+               (5,'t','NATIVE_COMMAND_STARTED','{\"ref\":\"ambiguous\",\"verificationRun\":\"run-new\"}','2026-01-01T00:00:05Z'),
+               (6,'t','NATIVE_COMMAND_FINISHED','{\"receipt\":{\"tool_call_ref\":\"ambiguous\",\"observation\":{\"complete\":false,\"exit_code\":1}}}','2026-01-01T00:00:06Z'),
+               (7,'t','NATIVE_COMMAND_STARTED','{\"ref\":\"duplicate\",\"verificationRun\":\"run-dup\"}','2026-01-01T00:00:07Z'),
+               (8,'t','NATIVE_COMMAND_STARTED','{\"ref\":\"duplicate\",\"verificationRun\":\"run-dup\"}','2026-01-01T00:00:08Z'),
+               (9,'t','NATIVE_COMMAND_FINISHED','{\"receipt\":{\"tool_call_ref\":\"before\",\"observation\":{\"complete\":true,\"exit_code\":0}}}','2026-01-01T00:00:09Z'),
+               (10,'t','NATIVE_COMMAND_STARTED','{\"ref\":\"before\",\"verificationRun\":\"run-after\"}','2026-01-01T00:00:10Z');",
+        )
+        .unwrap();
+        let compact = assert_summary_parity(&db);
+        assert_eq!(compact.len(), 5);
+        // A completed command is timestamped by its start, as in the full
+        // presentation path (the receipt time is not used for ordering).
+        assert_eq!(compact[0], json!({"runId":"run-a","count":1,"at":1767225601000i64,"state":"passed"}));
+        assert_eq!(compact[1]["runId"], Value::Null);
+        assert_eq!(compact[1]["count"], 2);
+        assert_eq!(compact[1]["state"], "failed");
+        assert_eq!(compact[2]["runId"], "run-new");
+        assert_eq!(compact[2]["count"], 1);
+        assert_eq!(compact[2]["state"], "failed");
+        assert_eq!(compact[3]["runId"], "run-dup");
+        assert_eq!(compact[3]["count"], 2);
+        assert_eq!(compact[3]["state"], "running");
+        assert_eq!(compact[4]["runId"], "run-after");
+        assert_eq!(compact[4]["count"], 1);
+        assert_eq!(compact[4]["state"], "running");
+    }
+
     #[test]
     fn worker_history_keeps_a_failed_assignment_when_a_retry_reuses_its_node() {
         let db = rusqlite::Connection::open_in_memory().unwrap();
@@ -2974,6 +3401,26 @@ mod tests {
     }
 
     #[test]
+    fn worker_rows_sql_materializes_and_preextracts_runtime_event_fields() {
+        let sql = super::worker_rows_sql();
+        assert!(sql.contains("events AS MATERIALIZED"));
+        assert_eq!(sql.matches("FROM runtime_events").count(), 1);
+        for field in [
+            "AS assignment_ref",
+            "AS brief_assignment_ref",
+            "AS attempt_id",
+            "AS attempt",
+            "AS node_type",
+            "AS revision_type",
+            "AS role_value",
+        ] {
+            assert!(sql.contains(field), "missing projected event field: {field}");
+        }
+        assert!(sql.contains("JOIN events created"));
+        assert!(sql.contains("FROM events delivery"));
+    }
+
+    #[test]
     fn worker_route_requires_the_exact_attempt() {
         let db = rusqlite::Connection::open_in_memory().unwrap();
         db.execute_batch("CREATE TABLE trusted_channels(task_id TEXT, channel_id TEXT, role TEXT, assignment_id TEXT, attempt_id TEXT);
@@ -2982,19 +3429,22 @@ mod tests {
             INSERT INTO runtime_events VALUES
               (1,'t','NATIVE_SESSION_CONFIGURED',json_object('channel_id','old','engine','codex-acp','model','first','parameters',json_object('effort','low'))),
               (2,'t','NATIVE_SESSION_CONFIGURED',json_object('channel_id','new','engine','codex-acp','model','second','parameters',json_object('effort','high'))),
-              (3,'t','NATIVE_SESSION_CONFIGURED','not-json');").unwrap();
-        assert_eq!(
-            super::worker_route(&db, "t", "w", Some("a1")).unwrap()["model"],
-            "first"
-        );
-        assert_eq!(
-            super::worker_route(&db, "t", "w", Some("a2")).unwrap()["model"],
-            "second"
-        );
-        assert!(super::worker_route(&db, "t", "w", Some("missing"))
-            .unwrap()
-            .is_null());
-        assert!(super::worker_route(&db, "t", "w", None).unwrap().is_null());
+              (3,'t','NATIVE_SESSION_CONFIGURED','not-json'),
+              (4,'t','NATIVE_SESSION_CONFIGURED',json_object('channel_id','new','engine','codex-acp','model','latest')),
+              (5,'other','NATIVE_SESSION_CONFIGURED',json_object('channel_id','new','engine','codex-acp','model','wrong')),
+              (6,'t','NATIVE_ROUTE_SELECTED',json_object('assignment_ref','w','decision',json_object('review_route',json_object('rule','no_authors')))),
+              (7,'other','NATIVE_ROUTE_SELECTED',json_object('assignment_ref','w'));").unwrap();
+        let routes =
+            worker_routes(&db, "t", &[("w", "a1"), ("w", "a2"), ("w", "missing")]).unwrap();
+        assert_eq!(routes.len(), 2);
+        let first = &routes[&("w".into(), "a1".into())];
+        assert_eq!(first["model"], "first");
+        assert_eq!(first["effort"], "low");
+        assert_eq!(first["why"], "A model you prefer for review");
+        assert_eq!(routes[&("w".into(), "a2".into())]["model"], "latest");
+        let filtered = worker_routes(&db, "t", &[("w", "a1"), ("other", "a2")]).unwrap();
+        assert_eq!(filtered.len(), 1);
+        assert!(worker_routes(&db, "t", &[]).unwrap().is_empty());
     }
     #[test]
     fn verification_label_requires_matching_attempt_verified_receipt_and_outcome() {
@@ -3060,6 +3510,41 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn worker_command_identity_preserves_distinct_calls_failures_and_arguments() {
+        let mut rows = vec![(
+            1,
+            "NATIVE_COMMAND_STARTED".to_owned(),
+            json!({"ref":"native-command:a","argv":["echo","a b",""]}),
+            Some("w".to_string()),
+            Some(1),
+            true,
+            Some("xa_1".to_string()),
+        )];
+        let activity = present_worker_commands(&rows, Some("w"));
+        assert_eq!(activity[0]["text"], "echo 'a b' ''");
+        rows.push((2,"NATIVE_COMMAND_FINISHED".to_owned(),json!({"receipt":{"tool_call_ref":"native-command:a","observation":{"complete":true,"exit_code":1}}}),None,Some(2),false,None));
+        let finished = present_worker_commands(&rows, Some("w"));
+        assert_eq!(finished[0]["text"], activity[0]["text"]);
+        assert_eq!(finished[0]["command"]["state"], "failed");
+        let receipts = std::collections::HashSet::from(["native-command:a"]);
+        let linked = json!({"source":"linked","tool":"command_run","toolCallRef":"native-command:a","command":"echo 'a b' ''"});
+        let hint = json!({"source":"script","tool":"command_run","command":"echo 'a b' ''"});
+        let mut step = json!({"script":true,"status":"completed","calls":[linked,hint]});
+        assert!(!worker_command_already_shown(&mut step, &receipts));
+        assert_eq!(step["calls"], json!([hint]));
+        step["calls"] = json!([linked]);
+        assert!(worker_command_already_shown(&mut step, &receipts));
+        let mut direct = json!({"title":"worker: mcp.cortex.command_run","status":"completed",
+            "output":json!({"tool_call_ref":"native-command:a"}).to_string()});
+        assert!(worker_command_already_shown(&mut direct, &receipts));
+        direct["status"] = json!("failed");
+        assert!(!worker_command_already_shown(&mut direct, &receipts));
+        direct["status"] = json!("completed");
+        direct["output"] = json!(json!({"tool_call_ref":"native-command:b"}).to_string());
+        assert!(!worker_command_already_shown(&mut direct, &receipts));
+    }
 
     #[test]
     fn verification_command_run_identity_survives_completion_and_legacy() {
@@ -3169,9 +3654,9 @@ mod tests {
             db.execute("INSERT INTO runtime_events(task_id,type,payload_json) VALUES (?,'WORKER_RESULT_REFUSED',?)",
                 (task,json!({"attempt":attempt,"code":code,"missing":missing}).to_string())).unwrap();
         };
-        assert!(worker_refusal_summary(&db, "task", "attempt")
-            .unwrap()
-            .is_null());
+        let roster = [("w", "attempt"), ("w", "attempt"), ("w2", "second")];
+        let summaries = || worker_refusal_summaries(&db, "task", &roster).unwrap();
+        assert!(summaries().is_empty());
         insert(
             "task",
             "attempt",
@@ -3185,7 +3670,7 @@ mod tests {
             json!(["short history latest"]),
         );
         assert_eq!(
-            worker_refusal_summary(&db, "task", "attempt").unwrap(),
+            summaries()["attempt"],
             json!({
                 "count":2,"code":"open_failed_check",
                 "codes":["command_not_settled","open_failed_check"],"missing":["short history latest"]
@@ -3207,8 +3692,15 @@ mod tests {
         );
         insert("task", "other", "ignored", json!([]));
         insert("other", "attempt", "ignored", json!([]));
+        insert("task", "second", "separate", json!([]));
+        let result = summaries();
+        assert_eq!(result.len(), 2);
         assert_eq!(
-            worker_refusal_summary(&db, "task", "attempt").unwrap(),
+            result["second"],
+            json!({"count":1,"code":"separate","codes":["separate"]})
+        );
+        assert_eq!(
+            result["attempt"],
             json!({
                 "count":102,"code":"open_failed_check",
                 "codes":["command_not_settled","open_failed_check"],"missing":["latest item"]
@@ -3568,10 +4060,18 @@ mod tests {
         // An unsettled node keeps a non-terminal label until its outcome is recorded.
         assert_eq!(worker_status("running", "terminated", "RUNNING"), "unknown");
         let parked = std::collections::HashSet::from(["w".to_string()]);
-        assert!(super::at_dependency_checkpoint("unknown", false, &parked, "w"));
-        assert!(!super::at_dependency_checkpoint("unknown", false, &parked, "other"));
-        assert!(!super::at_dependency_checkpoint("unknown", true, &parked, "w"));
-        assert!(!super::at_dependency_checkpoint("failed", false, &parked, "w"));
+        assert!(super::at_dependency_checkpoint(
+            "unknown", false, &parked, "w"
+        ));
+        assert!(!super::at_dependency_checkpoint(
+            "unknown", false, &parked, "other"
+        ));
+        assert!(!super::at_dependency_checkpoint(
+            "unknown", true, &parked, "w"
+        ));
+        assert!(!super::at_dependency_checkpoint(
+            "failed", false, &parked, "w"
+        ));
         assert_eq!(
             worker_status("running", "ambiguous", "EXECUTING"),
             "unknown"
@@ -3669,7 +4169,7 @@ impl NativeHost {
                 || async {
                     verification::check_shutdown()?;
                     if *cancel.borrow() {
-                        return Err(CoreError::Refused("owner_stopped"));
+                        return Err(CoreError::Refused(requested_stop(&stop_origin).code()));
                     }
                     let (task, owner) = (task.to_owned(), owner.clone());
                     let intent = intent.clone();
@@ -3707,11 +4207,17 @@ impl NativeHost {
                 return Err(CoreError::Refused("stale_result"));
             }
             if *cancel.borrow() {
-                return Err(CoreError::Refused("owner_stopped"));
+                return Err(CoreError::Refused(requested_stop(&stop_origin).code()));
             }
             let rerun_version = rerun_source.map(|(_, version)| version);
             let shutdown = verification::shutdown_fence();
+            #[cfg(test)]
+            let before_start = verification::BEFORE_DURABLE_START.try_with(Clone::clone).ok();
             let (revision, expected_paths) = recv(self.executor.publication(move |store| {
+                #[cfg(test)]
+                if let Some(before_start) = before_start {
+                    before_start(&a);
+                }
                 let _admitted = verification::admit_launch(shutdown.as_ref())?;
                 store.write(|db| {
                     if let Some((intent, _)) = &run {
@@ -3906,8 +4412,7 @@ impl NativeHost {
         }
         if *cancel.borrow() {
             receipt["observation"]["complete"] = json!(false);
-            receipt["observation"]["failure"] =
-                json!(stop_origin.get().copied().unwrap_or("owner_stopped"));
+            receipt["observation"]["failure"] = json!(requested_stop(&stop_origin).code());
         }
         // The verifier sandbox mounts deliverable files read-only.
         crate::native_change_set::add(

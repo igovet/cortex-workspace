@@ -379,15 +379,27 @@ fn git_primary_stopped_pull_and_local_checkout_keep_precise_reasons() {
 #[test]
 fn needed_shortcut_requires_a_current_stopped_decision() {
     let scope = actions::ActionScope {
-        session: None, index: &WorkspaceIndex::default(), graph: None, repo: None,
-        inspectable: false, pinned: false, opener_blocked: None,
-        opener_label: "Open editor", confirm_stop_label: "Confirm stop",
+        session: None,
+        index: &WorkspaceIndex::default(),
+        graph: None,
+        repo: None,
+        inspectable: false,
+        pinned: false,
+        opener_blocked: None,
+        opener_label: "Open editor",
+        confirm_stop_label: "Confirm stop",
         delete_worktree_title: "Close and delete worktree folder",
-        worktree_unavailable: "Worktree unavailable", no_task_worktrees: "No task worktrees",
-        task_worktrees: false, gate: &|_| None, offered: &|_| false,
+        worktree_unavailable: "Worktree unavailable",
+        no_task_worktrees: "No task worktrees",
+        task_worktrees: false,
+        gate: &|_| None,
+        offered: &|_| false,
     };
-    let needed = |v: &TaskView| actions::task_actions_for(v, &scope)
-        .iter().any(|a| a.id == actions::TaskActionId::Needed);
+    let needed = |v: &TaskView| {
+        actions::task_actions_for(v, &scope)
+            .iter()
+            .any(|a| a.id == actions::TaskActionId::Needed)
+    };
     let mut v = view("task", "needs_you", &[]);
     Arc::make_mut(&mut v.task).projection = Some(decode(json!({
         "taskId":"task","description":"task","titleAvailability":"unavailable","version":"1",
@@ -401,7 +413,11 @@ fn needed_shortcut_requires_a_current_stopped_decision() {
     v.running = 1;
     assert!(!needed(&v));
     v.running = 0;
-    Arc::make_mut(&mut v.task).projection.as_mut().unwrap().automatic_continuation = None;
+    Arc::make_mut(&mut v.task)
+        .projection
+        .as_mut()
+        .unwrap()
+        .automatic_continuation = None;
     assert!(!needed(&v));
 }
 

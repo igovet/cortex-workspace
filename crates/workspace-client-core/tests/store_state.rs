@@ -154,6 +154,64 @@ fn dependency_owner_input_stops_the_sidebar_working_indicator() {
     assert_eq!(card.icon, "question");
 }
 
+/// The seeded Done card (board.tsx `Card` / selectors.ts `cardFact`): a completed run
+/// whose product record says `done` reads Done, not the runtime's "Runtime result"
+/// phase (port.ts `overlayTask` drops the phase once the product owns the status). A
+/// completed run with no product status still reads its phase.
+#[test]
+fn product_done_status_replaces_the_runtime_result_phase_on_the_card() {
+    let mut store = store();
+    let completed = |id: &str, title: &str| {
+        let mut task = native_task(id, title, 1);
+        task.execution_id = Some(format!("{id}-execution"));
+        task.phase = "result".into();
+        task.runtime_state = Some("COMPLETED".into());
+        task.execution_state = "completed".into();
+        task
+    };
+    let reply = workspace_protocol::read::BoardSnapshotReply {
+        projection: ReadReply {
+            protocol: Protocol::default(),
+            generation: "generation".into(),
+            project_id: "p".into(),
+            version: version(1),
+            high_watermark: version(1),
+            data: QueryReply::Board(ReadPage {
+                items: vec![completed("a", "Done task"), completed("b", "Review task")],
+                next_cursor: None,
+                high_watermark: version(1),
+                tail_cursor: None,
+                prev_cursor: None,
+                decision_revision: None,
+            }),
+        },
+        board_product: json!({"tasks":{"a":{"status":"done"}},"sprints":[]}),
+    };
+    reply.validate().unwrap();
+    let parsed = serde_json::from_slice(&serde_json::to_vec(&reply).unwrap()).unwrap();
+    store
+        .apply(StoreInput::Projection {
+            read: read(ReadScope::Project(key()), 1),
+            update: Box::new(ProjectionUpdate::Board(parsed)),
+        })
+        .unwrap();
+    let mut index = WorkspaceIndex::default();
+    index.reconcile(store.snapshot());
+    let done = index.task(&task_key()).unwrap();
+    assert_eq!(done.column, ColumnId::Done);
+    let card = card_fact(done);
+    assert_eq!(card.text, "Done");
+    assert_ne!(card.text, "Runtime result");
+    let review = index
+        .task(&TaskKey {
+            project: key(),
+            task_id: "b".into(),
+        })
+        .unwrap();
+    assert_eq!(review.column, ColumnId::Review);
+    assert_eq!(card_fact(review).text, "Runtime result");
+}
+
 #[test]
 fn runtime_activity_wait_clears_after_the_board_confirms_execution_again() {
     let mut store = store();
@@ -170,12 +228,190 @@ fn runtime_activity_wait_clears_after_the_board_confirms_execution_again() {
     assert_eq!(card_fact(view).text, "Waiting for runtime activity");
 
     task.version = version(2);
+    task.warnings
+        .push("activity_waiting_for_worker_session".into());
+    board(&mut store, 2, 2, vec![task.clone()]);
+    index.reconcile(store.snapshot());
+    let specific = index.task(&task_key()).unwrap();
+    assert_eq!(
+        card_fact(specific).text,
+        "Waiting for the runtime to start the worker session"
+    );
+
+    task.version = version(3);
     task.warnings.clear();
     board(&mut store, 3, 3, vec![task]);
     index.reconcile(store.snapshot());
     let resumed = index.task(&task_key()).unwrap();
     assert_eq!(side_word(resumed), "Working");
     assert!(resumed.resource_wait.is_none());
+}
+
+#[test]
+fn machine_board_push_obeys_generation_and_skips_duplicate_reconnect_reads() {
+    let mut store = store();
+    assert!(store.set_connection_generation(&key().machine_id, 2));
+    let mut push = |connection_generation, reason| {
+        store
+            .apply_board_push(StoreInput::Invalidate {
+                scope: ReadScope::Project(key()),
+                connection_generation,
+                reason,
+            })
+            .unwrap()
+            .effects
+    };
+    assert!(push(1, RefreshReason::Invalidated).is_empty());
+    assert!(push(2, RefreshReason::Reconnected).is_empty());
+    assert!(matches!(push(2, RefreshReason::Invalidated).as_slice(),
+        [StoreEffect::Refresh { scope: ReadScope::Project(project), .. }] if project == &key()));
+}
+
+#[test]
+fn current_worker_evidence_overrides_a_same_version_or_history_only_activity_warning() {
+    let mut store = store();
+    let mut task = native_task("a", "Active review", 1);
+    task.execution_id = Some("run".into());
+    task.phase = "execution".into();
+    task.runtime_state = Some("EXECUTING".into());
+    task.execution_state = "running".into();
+    task.warnings.push("execution_activity_unconfirmed".into());
+    board(&mut store, 1, 1, vec![task.clone()]);
+
+    let execution = ExecutionKey {
+        task: task_key(),
+        execution_id: "run".into(),
+    };
+    store
+        .apply_session(
+            &read(ReadScope::Execution(execution.clone()), 2),
+            TaskSession {
+                execution,
+                rows: Vec::new(),
+                workers: vec![Worker {
+                    id: "reviewer".into(),
+                    runtime_attempt_id: Some("attempt-1".into()),
+                    role: "code-reviewer".into(),
+                    role_label: Some("Code reviewer".into()),
+                    status: WorkerStatus::Working,
+                    goal: "Review the current revision".into(),
+                    now: None,
+                    waits_for: None,
+                    result: None,
+                }],
+                decisions: Vec::new(),
+            },
+        )
+        .unwrap();
+
+    // A same-version board refresh must retain the session evidence.
+    board(&mut store, 2, 1, vec![task.clone()]);
+    let mut index = WorkspaceIndex::default();
+    index.reconcile(store.snapshot());
+    let view = index.task(&task_key()).unwrap();
+    assert_eq!(view.running, 1);
+    assert_eq!(side_word(view), "Working");
+    assert_ne!(card_fact(view).text, "Waiting for runtime activity");
+
+    // A history-only delta advances the task projection and repeats the
+    // conservative warning, but must not make the active worker disappear.
+    task.version = version(2);
+    let delta_changes = delta(&mut store, 2, task.clone(), 1);
+    assert!(delta_changes.rows_changed());
+    index.reconcile(store.snapshot());
+    let view = index.task(&task_key()).unwrap();
+    assert_eq!(view.running, 1);
+    assert_eq!(side_word(view), "Working");
+    assert_ne!(card_fact(view).text, "Waiting for runtime activity");
+
+    // A replacement session has yet to bind. An old working row cannot override this.
+    task.version = version(3);
+    task.warnings
+        .push("activity_waiting_for_worker_session".into());
+    board(&mut store, 3, 3, vec![task]);
+    index.reconcile(store.snapshot());
+    let view = index.task(&task_key()).unwrap();
+    assert_eq!(view.running, 0);
+    assert_eq!(side_word(view), "Waiting");
+    let key_run = ExecutionKey {
+        task: task_key(),
+        execution_id: "run".into(),
+    };
+    let roster = store.snapshot().projects[&key()].session(&key_run).unwrap();
+    assert_eq!(
+        view.display_session(roster).workers[0].status,
+        WorkerStatus::Unknown
+    );
+    assert_eq!(roster.workers[0].status, WorkerStatus::Working);
+
+    // Completion may arrive before the last roster refresh.
+    let mut ended = native_task("a", "Active review", 4);
+    ended.execution_id = Some("run".into());
+    ended.phase = "result".into();
+    ended.runtime_state = Some("COMPLETED".into());
+    ended.execution_state = "completed".into();
+    board(&mut store, 4, 4, vec![ended]);
+    index.reconcile(store.snapshot());
+    assert_eq!(index.task(&task_key()).unwrap().running, 0);
+
+    let execution = ExecutionKey {
+        task: task_key(),
+        execution_id: "run".into(),
+    };
+    assert!(store.snapshot().projects[&key()].session(&execution).is_some());
+    assert!(store.set_connection_generation(&key().machine_id, 2));
+    assert!(store.snapshot().projects[&key()].session(&execution).is_none());
+}
+
+#[test]
+fn a_superseded_execution_worker_cannot_override_the_current_activity_wait() {
+    let mut store = store();
+    let mut task = native_task("a", "Reassigned", 1);
+    task.execution_id = Some("old-run".into());
+    task.phase = "execution".into();
+    task.runtime_state = Some("EXECUTING".into());
+    task.execution_state = "running".into();
+    task.warnings.push("execution_activity_unconfirmed".into());
+    board(&mut store, 1, 1, vec![task.clone()]);
+
+    let old_execution = ExecutionKey {
+        task: task_key(),
+        execution_id: "old-run".into(),
+    };
+    store
+        .apply_session(
+            &read(ReadScope::Execution(old_execution.clone()), 2),
+            TaskSession {
+                execution: old_execution,
+                rows: Vec::new(),
+                workers: vec![Worker {
+                    id: "old-worker".into(),
+                    runtime_attempt_id: None,
+                    role: "reviewer".into(),
+                    role_label: None,
+                    status: WorkerStatus::Working,
+                    goal: "Old execution".into(),
+                    now: None,
+                    waits_for: None,
+                    result: None,
+                }],
+                decisions: Vec::new(),
+            },
+        )
+        .unwrap();
+
+    // The task starts a new execution while the old worker read is still in
+    // the store.  Session pruning must prevent the old worker from masking the
+    // current execution's activity warning.
+    task.version = version(2);
+    task.execution_id = Some("new-run".into());
+    board(&mut store, 3, 2, vec![task]);
+    let mut index = WorkspaceIndex::default();
+    index.reconcile(store.snapshot());
+    let view = index.task(&task_key()).unwrap();
+    assert_eq!(view.running, 0);
+    assert_eq!(side_word(view), "Waiting");
+    assert_eq!(card_fact(view).text, "Waiting for runtime activity");
 }
 
 #[test]
@@ -228,13 +464,6 @@ fn same_confirmed_board_keeps_identity_and_notifies_only_the_changed_row() {
     diff.notify_tasks(&mut sink);
     assert_eq!(&*notifications.borrow(), &[2, 1]);
     assert!(Arc::ptr_eq(
-    task.warnings.push("activity_waiting_for_worker_session".into());
-    board(&mut store, 2, 2, vec![task.clone()]);
-    index.reconcile(store.snapshot());
-    let specific = index.task(&task_key()).unwrap();
-    assert_eq!(card_fact(specific).text, "Waiting for the runtime to start the worker session");
-
-    task.version = version(3);
         &first_a,
         store.snapshot().projects[&key()]
             .tasks
@@ -393,6 +622,25 @@ fn late_project_facts_preserve_newer_scoped_facts_and_absence() {
     );
     assert!(order
         .install(Some(&merged), &a, facts(&[("b", "foreign")]))
+        .is_none());
+}
+
+#[test]
+fn an_execution_read_without_an_overlay_preserves_confirmed_facts() {
+    let execution = ExecutionKey {
+        task: task_key(),
+        execution_id: "first".into(),
+    };
+    let mut order = FactsReadOrder::default();
+    let mut confirmed = facts(&[("a", "confirmed")]);
+    confirmed.tasks[0].execution_id = Some(execution.execution_id.clone());
+    let scope = ReadScope::Execution(execution);
+    let merged = order
+        .install(Some(&confirmed), &read(scope.clone(), 5), facts(&[]))
+        .unwrap();
+    assert_eq!(merged.aggregate, confirmed);
+    assert!(order
+        .install(Some(&merged.aggregate), &read(scope, 4), facts(&[]))
         .is_none());
 }
 
@@ -737,6 +985,9 @@ fn a_worker_with_failed_checks_does_not_read_as_finished() {
         receipt: None,
         running: None,
         technical_reason: None,
+        source: None,
+        command: None,
+        output: None,
     }];
     assert_eq!(
         verification_face(false, true, &checks).label,
@@ -756,6 +1007,9 @@ fn a_worker_with_failed_checks_does_not_read_as_finished() {
         }],
         acceptance_available: None,
         automatic_ready: None,
+        criteria: None,
+        open_checks: None,
+        criteria_partial: None,
     });
     assert_eq!(worker_state(&worker).label, "1 check failed");
 }
@@ -852,6 +1106,7 @@ fn older_board_preserves_a_newer_scoped_acceptance() {
     store
         .apply(StoreInput::Facts(ScopedProjectFacts {
             read: read(ReadScope::Task(task_key()), 5),
+            workers: None,
             facts: ProjectFacts {
                 repository: ReadState::Unread,
                 tasks: vec![TaskOverlay {
@@ -875,6 +1130,111 @@ fn older_board_preserves_a_newer_scoped_acceptance() {
     board(&mut store, 4, 2, vec![row]);
     let overlay = &store.snapshot().projects[&key()].overlays.rows()[0].1;
     assert_eq!(overlay.acceptance.as_ref(), Some(&acceptance));
+}
+
+#[test]
+fn scoped_workers_preserve_history_and_decisions_but_never_cross_executions() {
+    let mut store = store();
+    let mut task = native_task("a", "A", 1);
+    task.execution_id = Some("first".into());
+    board(&mut store, 1, 1, vec![task.clone()]);
+    let execution = |id: &str| ExecutionKey {
+        task: task_key(),
+        execution_id: id.into(),
+    };
+    let (first, second) = (execution("first"), execution("second"));
+    let decision = Decision::Permission(Permission {
+        id: "p1".into(),
+        text: "May I continue?".into(),
+        operation: None,
+        paths: None,
+        withdrawn: false,
+    });
+    let changes = store
+        .apply(StoreInput::Conversation(ConversationUpdate {
+            read: read(ReadScope::Execution(first.clone()), 6),
+            page: ReadPage {
+                items: vec![history("first-note", 1)],
+                next_cursor: None,
+                prev_cursor: None,
+                tail_cursor: None,
+                decision_revision: Some("first-revision".into()),
+                high_watermark: version(1),
+            },
+            decisions: Some(vec![decision.clone()]),
+        }))
+        .unwrap();
+    assert_eq!(changes.decisions_changed.as_ref(), Some(&first));
+
+    let facts = |execution: &ExecutionKey, order, id: &str| {
+        StoreInput::Facts(ScopedProjectFacts {
+            read: read(ReadScope::Execution(execution.clone()), order),
+            facts: ProjectFacts {
+                repository: ReadState::Unread,
+                tasks: Vec::new(),
+            },
+            workers: Some(vec![Worker {
+                id: id.into(),
+                runtime_attempt_id: None,
+                role: "general".into(),
+                role_label: None,
+                status: WorkerStatus::Completed,
+                goal: "Inspect the specimen".into(),
+                now: None,
+                waits_for: None,
+                result: None,
+            }]),
+        })
+    };
+    // This older worker read is independent of the newer decision snapshot.
+    let installed = store.apply(facts(&first, 4, "finished")).unwrap();
+    assert!(installed.rows_changed());
+    assert!(installed.decisions_changed.is_none());
+    let session = installed.session.unwrap();
+    assert_eq!(session.decisions, [decision]);
+    assert_eq!(session.workers[0].id.as_str(), "finished");
+    let held = &store.snapshot().projects[&key()];
+    assert_eq!(held.history(&first).unwrap().rows.rows().len(), 1);
+    assert!(!store
+        .apply(facts(&first, 3, "older"))
+        .unwrap()
+        .rows_changed());
+
+    task.version = version(2);
+    task.execution_id = Some("second".into());
+    board(&mut store, 7, 2, vec![task]);
+    let held = &store.snapshot().projects[&key()];
+    assert!(held.session(&first).is_none());
+    assert!(held.session(&second).is_none());
+    // Newer order alone cannot grant authority to a superseded execution.
+    assert!(!store
+        .apply(facts(&first, 8, "late"))
+        .unwrap()
+        .rows_changed());
+    let installed = store.apply(facts(&second, 9, "current")).unwrap();
+    let session = installed.session.unwrap();
+    assert_eq!(session.execution, second);
+    assert!(session.decisions.is_empty());
+    assert_eq!(session.workers[0].id.as_str(), "current");
+
+    // The same execution key can survive a service restart. Even an
+    // identical board must notify mirrors that the session disappeared.
+    let mut restarted = read(ReadScope::Project(key()), 10);
+    restarted.service_generation = Some("restarted".into());
+    let task = store.snapshot().projects[&key()].tasks.rows()[0].1.clone();
+    let changes = store
+        .apply(StoreInput::Projection {
+            read: restarted,
+            update: Box::new(ProjectionUpdate::Project(ProjectSlice {
+                project: project(),
+                tasks: vec![(*task).clone()],
+                sprints: Vec::new(),
+            })),
+        })
+        .unwrap();
+    assert_eq!(changes.reset_conversations, Some(key()));
+    assert!(changes.rows_changed());
+    assert!(store.snapshot().projects[&key()].session(&second).is_none());
 }
 
 #[test]
@@ -966,6 +1326,63 @@ fn a_history_prepend_keeps_the_existing_row_and_a_late_page_cannot_move_the_forw
     assert!(Arc::ptr_eq(&held, window.rows.get(&row()).unwrap()));
     assert_eq!(window.tail_cursor.as_deref(), Some("forward-2"));
     assert_eq!(window.earlier_cursor, None);
+}
+
+#[test]
+fn a_recorded_worker_dispatch_keeps_its_attempt_identity_in_the_retained_row() {
+    let mut store = store();
+    let mut task = native_task("a", "A", 1);
+    task.execution_id = Some("run".into());
+    task.phase = "execution".into();
+    task.execution_state = "running".into();
+    task.runtime_state = Some("EXECUTING".into());
+    board(&mut store, 1, 1, vec![task]);
+    let execution = ExecutionKey {
+        task: task_key(),
+        execution_id: "run".into(),
+    };
+    let dispatch: HistoryRow = serde_json::from_value(json!({
+        "historyId":"dispatch", "sequence":"2", "revision":"2", "kind":"system", "text":null,
+        "toolStatus":null, "recordedAt":"2026-01-01T00:00:00Z", "availability":"available",
+        "workerDispatch": {"workerId":"w1", "attemptId":"a1", "roleLabel":"Developer", "terminalStatus":"completed"}
+    }))
+    .unwrap();
+    store
+        .apply(StoreInput::Conversation(ConversationUpdate {
+            read: read(ReadScope::Execution(execution.clone()), 10),
+            decisions: None,
+            page: ReadPage {
+                items: vec![history("said", 1), dispatch],
+                next_cursor: None,
+                tail_cursor: Some("t".into()),
+                prev_cursor: None,
+                decision_revision: None,
+                high_watermark: version(2),
+            },
+        }))
+        .unwrap();
+    let window = store.snapshot().projects[&key()]
+        .history(&execution)
+        .unwrap();
+    let attempt = window
+        .rows
+        .get(&ConversationKey::History("dispatch".into()))
+        .unwrap()
+        .attempt
+        .clone()
+        .expect("the dispatch's attempt");
+    assert_eq!(attempt.worker_id.as_str(), "w1");
+    assert_eq!(attempt.attempt_id, "a1");
+    assert_eq!(attempt.role_label.as_deref(), Some("Developer"));
+    assert_eq!(attempt.terminal_status.as_deref(), Some("completed"));
+    assert!(!attempt.update_only);
+    // An ordinary row records no attempt.
+    assert!(window
+        .rows
+        .get(&ConversationKey::History("said".into()))
+        .unwrap()
+        .attempt
+        .is_none());
 }
 
 #[test]

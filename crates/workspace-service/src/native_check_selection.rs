@@ -100,7 +100,11 @@ pub(crate) fn select(
     if files.iter().all(|f| is_doc(f)) {
         // Documentation only: no code check can be affected. A check that names a
         // changed file or its directory still runs; every other one is not run.
-        let mut selection = Selection { selected: Vec::new(), not_run: Vec::new(), full_reason: None };
+        let mut selection = Selection {
+            selected: Vec::new(),
+            not_run: Vec::new(),
+            full_reason: None,
+        };
         for (index, argv) in checks.iter().enumerate() {
             let named: BTreeSet<String> = files
                 .iter()
@@ -108,7 +112,11 @@ pub(crate) fn select(
                 .map(|f| format!("declared_path:{f}"))
                 .collect();
             if named.is_empty() {
-                selection.not_run.push(Entry { index, argv: argv.clone(), reason: "docs_only".to_owned() });
+                selection.not_run.push(Entry {
+                    index,
+                    argv: argv.clone(),
+                    reason: "docs_only".to_owned(),
+                });
             } else {
                 selection.selected.push(Entry {
                     index,
@@ -191,8 +199,12 @@ fn relative(root: &Path, file: &str) -> Option<String> {
 }
 
 enum Kind {
-    Cargo { packages: Vec<String> },
-    Node { dir: Option<String> },
+    Cargo {
+        packages: Vec<String>,
+    },
+    Node {
+        dir: Option<String>,
+    },
     /// Paths named in the argv are the only evidence.
     Paths,
     Unknown,
@@ -273,7 +285,10 @@ fn stem(file: &str) -> String {
 
 fn is_test_name(file: &str) -> bool {
     let base = file.rsplit('/').next().unwrap_or(file);
-    base.contains(".test.") || base.contains(".spec.") || base.contains("_test.") || base.starts_with("test_")
+    base.contains(".test.")
+        || base.contains(".spec.")
+        || base.contains("_test.")
+        || base.starts_with("test_")
 }
 
 fn node_file(file: &str) -> bool {
@@ -281,21 +296,34 @@ fn node_file(file: &str) -> bool {
     matches!(
         base,
         "package.json" | "package-lock.json" | "pnpm-lock.yaml" | "yarn.lock" | "tsconfig.json"
-    ) || file
-        .rsplit_once('.')
-        .is_some_and(|(_, ext)| {
-            matches!(
-                ext,
-                "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "json" | "css" | "scss" | "vue" | "svelte"
-            )
-        })
+    ) || file.rsplit_once('.').is_some_and(|(_, ext)| {
+        matches!(
+            ext,
+            "ts" | "tsx"
+                | "js"
+                | "jsx"
+                | "mjs"
+                | "cjs"
+                | "json"
+                | "css"
+                | "scss"
+                | "vue"
+                | "svelte"
+        )
+    })
 }
 
 fn under(file: &str, dir: &str) -> bool {
     dir.is_empty() || file == dir || file.strip_prefix(dir).is_some_and(|r| r.starts_with('/'))
 }
 
-fn covers(root: &Path, crates: &Crates, kind: &Kind, argv: &[String], file: &str) -> Option<&'static str> {
+fn covers(
+    root: &Path,
+    crates: &Crates,
+    kind: &Kind,
+    argv: &[String],
+    file: &str,
+) -> Option<&'static str> {
     // 1. A declared path or scope.
     for path in paths_in(root, argv) {
         if under(file, &path) {
@@ -333,8 +361,7 @@ fn covers(root: &Path, crates: &Crates, kind: &Kind, argv: &[String], file: &str
         }
         Kind::Node { dir } => {
             let dir = dir.clone().unwrap_or_default();
-            (under(file, &dir) && node_file(file))
-                .then_some("node_package")
+            (under(file, &dir) && node_file(file)).then_some("node_package")
         }
         _ => None,
     }
@@ -489,14 +516,26 @@ pub(crate) fn derive_fast(root: &Path, changed: &[String]) -> Vec<FastCheck> {
     let mut out: BTreeMap<String, FastCheck> = BTreeMap::new();
     for file in changed.iter().filter_map(|f| relative(root, f)) {
         if let Some(name) = crates.owner(&file) {
-            if file.ends_with(".rs") || file.ends_with("Cargo.toml") || file == "Cargo.lock" || file.ends_with("build.rs") {
-                out.entry(format!("cargo:{name}")).or_insert_with(|| FastCheck {
-                    unit: format!("cargo:{name}"),
-                    argv: ["cargo", "check", "--locked", "--offline", "-p", name.as_str()]
+            if file.ends_with(".rs")
+                || file.ends_with("Cargo.toml")
+                || file == "Cargo.lock"
+                || file.ends_with("build.rs")
+            {
+                out.entry(format!("cargo:{name}"))
+                    .or_insert_with(|| FastCheck {
+                        unit: format!("cargo:{name}"),
+                        argv: [
+                            "cargo",
+                            "check",
+                            "--locked",
+                            "--offline",
+                            "-p",
+                            name.as_str(),
+                        ]
                         .map(String::from)
                         .to_vec(),
-                    cwd: root.to_owned(),
-                });
+                        cwd: root.to_owned(),
+                    });
             }
         }
         if node_file(&file) {
@@ -507,14 +546,19 @@ pub(crate) fn derive_fast(root: &Path, changed: &[String]) -> Vec<FastCheck> {
                     .and_then(|t| serde_json::from_str::<Value>(&t).ok())
                     .is_some_and(|v| v["scripts"]["typecheck"].is_string());
                 if has {
-                    let prefix = if dir.is_empty() { ".".to_owned() } else { dir.clone() };
-                    out.entry(format!("node:{dir}")).or_insert_with(|| FastCheck {
-                        unit: format!("node:{dir}"),
-                        argv: ["npm", "--prefix", prefix.as_str(), "run", "typecheck"]
-                            .map(String::from)
-                            .to_vec(),
-                        cwd: root.to_owned(),
-                    });
+                    let prefix = if dir.is_empty() {
+                        ".".to_owned()
+                    } else {
+                        dir.clone()
+                    };
+                    out.entry(format!("node:{dir}"))
+                        .or_insert_with(|| FastCheck {
+                            unit: format!("node:{dir}"),
+                            argv: ["npm", "--prefix", prefix.as_str(), "run", "typecheck"]
+                                .map(String::from)
+                                .to_vec(),
+                            cwd: root.to_owned(),
+                        });
                 }
             }
         }
@@ -524,7 +568,10 @@ pub(crate) fn derive_fast(root: &Path, changed: &[String]) -> Vec<FastCheck> {
 
 /// The nearest directory at or above the file with a `package.json`.
 fn node_package(root: &Path, file: &str) -> Option<String> {
-    let mut dir = file.rsplit_once('/').map(|(d, _)| d.to_owned()).unwrap_or_default();
+    let mut dir = file
+        .rsplit_once('/')
+        .map(|(d, _)| d.to_owned())
+        .unwrap_or_default();
     loop {
         if root.join(&dir).join("package.json").is_file() {
             return Some(dir);
@@ -532,7 +579,10 @@ fn node_package(root: &Path, file: &str) -> Option<String> {
         if dir.is_empty() {
             return None;
         }
-        dir = dir.rsplit_once('/').map(|(d, _)| d.to_owned()).unwrap_or_default();
+        dir = dir
+            .rsplit_once('/')
+            .map(|(d, _)| d.to_owned())
+            .unwrap_or_default();
     }
 }
 
@@ -550,7 +600,10 @@ mod tests {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, t).unwrap();
         };
-        w("Cargo.toml", "[workspace]\nmembers=[\"crates/a\",\"crates/b\"]\n");
+        w(
+            "Cargo.toml",
+            "[workspace]\nmembers=[\"crates/a\",\"crates/b\"]\n",
+        );
         w("crates/a/Cargo.toml", "[package]\nname = \"a\"\n");
         w("crates/a/src/lib.rs", "");
         w(
@@ -558,7 +611,10 @@ mod tests {
             "[package]\nname = \"b\"\n[dependencies]\na = { path = \"../a\" }\n",
         );
         w("crates/b/src/lib.rs", "");
-        w("web/package.json", "{\"scripts\":{\"typecheck\":\"tsc\",\"test\":\"vitest\"}}");
+        w(
+            "web/package.json",
+            "{\"scripts\":{\"typecheck\":\"tsc\",\"test\":\"vitest\"}}",
+        );
         w("web/src/x.ts", "");
         w("web/test/x.test.ts", "");
         w("docs/a.md", "");
@@ -578,11 +634,21 @@ mod tests {
     fn rust_file_selects_its_crate_and_its_path_dependents_only() {
         let root = fixture("rust");
         let checks = vec![argv(A), argv(B), argv(WEB)];
-        let s = select(Phase::Intermediate, &root, Some(&["crates/a/src/lib.rs".into()]), &checks);
+        let s = select(
+            Phase::Intermediate,
+            &root,
+            Some(&["crates/a/src/lib.rs".into()]),
+            &checks,
+        );
         assert_eq!(indexes(&s.selected), vec![0, 1]);
         assert_eq!(indexes(&s.not_run), vec![2]);
         assert_eq!(s.not_run[0].reason, "unrelated_to_changes");
-        let s = select(Phase::Intermediate, &root, Some(&["crates/b/src/lib.rs".into()]), &checks);
+        let s = select(
+            Phase::Intermediate,
+            &root,
+            Some(&["crates/b/src/lib.rs".into()]),
+            &checks,
+        );
         assert_eq!(indexes(&s.selected), vec![1]);
         assert!(s.full_reason.is_none());
     }
@@ -593,7 +659,12 @@ mod tests {
         let tsc = argv(&["tsc", "-p", "web"]);
         let one = argv(&["vitest", "run", "web/test/x.test.ts"]);
         let checks = vec![argv(A), argv(WEB), one, tsc];
-        let s = select(Phase::Intermediate, &root, Some(&["web/src/x.ts".into()]), &checks);
+        let s = select(
+            Phase::Intermediate,
+            &root,
+            Some(&["web/src/x.ts".into()]),
+            &checks,
+        );
         assert_eq!(indexes(&s.selected), vec![1, 2, 3]);
         assert_eq!(indexes(&s.not_run), vec![0]);
     }
@@ -602,26 +673,52 @@ mod tests {
     fn unmapped_file_or_unknown_changes_fall_back_to_full() {
         let root = fixture("full");
         let checks = vec![argv(A), argv(WEB)];
-        let s = select(Phase::Intermediate, &root, Some(&["scripts/x.sh".into()]), &checks);
-        assert_eq!(s.full_reason.as_deref(), Some("changed_file_unmapped:scripts/x.sh"));
+        let s = select(
+            Phase::Intermediate,
+            &root,
+            Some(&["scripts/x.sh".into()]),
+            &checks,
+        );
+        assert_eq!(
+            s.full_reason.as_deref(),
+            Some("changed_file_unmapped:scripts/x.sh")
+        );
         assert_eq!(indexes(&s.selected), vec![0, 1]);
         assert!(s.not_run.is_empty());
         let s = select(Phase::Intermediate, &root, None, &checks);
         assert_eq!(s.full_reason.as_deref(), Some("changed_files_unknown"));
-        let s = select(Phase::Intermediate, &root, Some(&["/elsewhere/x.rs".into()]), &checks);
-        assert_eq!(s.full_reason.as_deref(), Some("changed_file_outside_checkout"));
+        let s = select(
+            Phase::Intermediate,
+            &root,
+            Some(&["/elsewhere/x.rs".into()]),
+            &checks,
+        );
+        assert_eq!(
+            s.full_reason.as_deref(),
+            Some("changed_file_outside_checkout")
+        );
     }
 
     #[test]
     fn an_unknown_check_is_always_selected_and_the_final_run_is_full() {
         let root = fixture("unknown");
         let checks = vec![argv(A), argv(B), argv(&["make", "lint"])];
-        let s = select(Phase::Intermediate, &root, Some(&["crates/b/src/lib.rs".into()]), &checks);
+        let s = select(
+            Phase::Intermediate,
+            &root,
+            Some(&["crates/b/src/lib.rs".into()]),
+            &checks,
+        );
         // `a` is not affected by `b`; the unknown `make lint` still runs.
         assert_eq!(indexes(&s.selected), vec![1, 2]);
         assert_eq!(indexes(&s.not_run), vec![0]);
         assert_eq!(s.selected[1].reason, "mapping_unknown");
-        let s = select(Phase::Final, &root, Some(&["crates/b/src/lib.rs".into()]), &checks);
+        let s = select(
+            Phase::Final,
+            &root,
+            Some(&["crates/b/src/lib.rs".into()]),
+            &checks,
+        );
         assert_eq!(s.full_reason.as_deref(), Some("final_full_required"));
         assert_eq!(indexes(&s.selected), vec![0, 1, 2]);
         assert_eq!(s.to_json()["full"], true);
@@ -631,12 +728,22 @@ mod tests {
     fn a_docs_only_change_selects_no_check_unless_one_names_it_and_final_stays_full() {
         let root = fixture("docs");
         let checks = vec![argv(A), argv(WEB), argv(&["make", "lint"])];
-        let s = select(Phase::Intermediate, &root, Some(&["docs/a.md".into(), "crates/a/README.md".into()]), &checks);
+        let s = select(
+            Phase::Intermediate,
+            &root,
+            Some(&["docs/a.md".into(), "crates/a/README.md".into()]),
+            &checks,
+        );
         assert!(s.selected.is_empty() && s.full_reason.is_none());
         assert!(s.not_run.iter().all(|e| e.reason == "docs_only"));
         assert_eq!(s.not_run.len(), 3);
         let named = vec![argv(A), argv(&["bash", "scripts/x.sh", "docs"])];
-        let s = select(Phase::Intermediate, &root, Some(&["docs/a.md".into()]), &named);
+        let s = select(
+            Phase::Intermediate,
+            &root,
+            Some(&["docs/a.md".into()]),
+            &named,
+        );
         assert_eq!(indexes(&s.selected), vec![1]);
         assert_eq!(s.not_run[0].reason, "docs_only");
         let s = select(Phase::Final, &root, Some(&["docs/a.md".into()]), &checks);
@@ -647,8 +754,16 @@ mod tests {
     #[test]
     fn declared_paths_and_workspace_cargo_checks_cover_files() {
         let root = fixture("declared");
-        let checks = vec![argv(&["bash", "scripts/x.sh", "docs"]), argv(&["cargo", "test", "--workspace"])];
-        let s = select(Phase::Intermediate, &root, Some(&["docs/a.md".into()]), &checks);
+        let checks = vec![
+            argv(&["bash", "scripts/x.sh", "docs"]),
+            argv(&["cargo", "test", "--workspace"]),
+        ];
+        let s = select(
+            Phase::Intermediate,
+            &root,
+            Some(&["docs/a.md".into()]),
+            &checks,
+        );
         assert_eq!(indexes(&s.selected), vec![0]);
         assert!(s.selected[0].reason.starts_with("declared_path"));
         assert_eq!(indexes(&s.not_run), vec![1]);
@@ -659,11 +774,19 @@ mod tests {
         let root = fixture("fast");
         let fast = derive_fast(
             &root,
-            &["crates/a/src/lib.rs".into(), "crates/a/src/other.rs".into(), "web/src/x.ts".into(), "docs/a.md".into()],
+            &[
+                "crates/a/src/lib.rs".into(),
+                "crates/a/src/other.rs".into(),
+                "web/src/x.ts".into(),
+                "docs/a.md".into(),
+            ],
         );
         let units: Vec<_> = fast.iter().map(|f| f.unit.as_str()).collect();
         assert_eq!(units, vec!["cargo:a", "node:web"]);
-        assert_eq!(fast[1].argv, argv(&["npm", "--prefix", "web", "run", "typecheck"]));
+        assert_eq!(
+            fast[1].argv,
+            argv(&["npm", "--prefix", "web", "run", "typecheck"])
+        );
         assert!(derive_fast(&root, &["docs/a.md".into()]).is_empty());
     }
 }

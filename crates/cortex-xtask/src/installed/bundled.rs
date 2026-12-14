@@ -1,6 +1,7 @@
 //! Offline install + real Cortex launch/ACP initialize. Never sends a prompt or logs in.
 
 use super::discovery::{self, config_dir};
+use super::gate::build_checker_image;
 use super::seed_large::rpc;
 use super::util::*;
 use super::Cli;
@@ -25,6 +26,22 @@ fn depends_names(archive: &Path) -> Res<(String, Vec<String>)> {
     Ok((fields, names))
 }
 
+fn bundled_run_argv<'a>(image_id: &'a str, command: &'a str) -> [&'a str; 11] {
+    [
+        "docker",
+        "run",
+        "--rm",
+        "--network",
+        "none",
+        "--pull=never",
+        "--entrypoint",
+        "sh",
+        image_id,
+        "-c",
+        command,
+    ]
+}
+
 pub fn host(cli: &Cli) -> Res<()> {
     let archive = cli
         .path("archive")
@@ -47,6 +64,7 @@ pub fn host(cli: &Cli) -> Res<()> {
         "archive depends on a system Node",
     )?;
     let context = crate::proc::TempDir::new("cortex-offline-install-")?;
+    chmod(&context.0, 0o700)?;
     std::fs::copy(&archive, context.0.join("application.deb")).map_err(|e| e.to_string())?;
     std::fs::copy(
         std::env::current_exe().map_err(|e| e.to_string())?,
@@ -61,34 +79,12 @@ pub fn host(cli: &Cli) -> Res<()> {
             names.join(" ")
         ),
     )?;
-    let tag = format!("cortex-offline-engines:{}", &sha_file(&archive)?[..16]);
-    run(
-        &[
-            "docker",
-            "build",
-            "-q",
-            "-t",
-            &tag,
-            &context.0.to_string_lossy(),
-        ],
-        Duration::from_secs(1800),
-    )?;
+    let image_id = build_checker_image(&context.0, None, capture)?;
     let command = format!(
         "dpkg -i /application.deb >/dev/null && useradd --create-home smoke && runuser -u smoke -- env HOME=/home/smoke PATH=/usr/bin:/bin /check check-bundled-engines-session {package}"
     );
     run_inherit(
-        &[
-            "docker",
-            "run",
-            "--rm",
-            "--network",
-            "none",
-            "--entrypoint",
-            "sh",
-            &tag,
-            "-c",
-            &command,
-        ],
+        &bundled_run_argv(&image_id, &command),
         Duration::from_secs(600),
     )?;
     println!(
@@ -317,4 +313,31 @@ pub fn session(package: &str) -> Res<()> {
         ],
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn image_isolation_bundled_runs_offline_by_immutable_id() {
+        let id = format!("sha256:{}", "a".repeat(64));
+        let command = "fixture install and ACP initialize";
+        assert_eq!(
+            bundled_run_argv(&id, command),
+            [
+                "docker",
+                "run",
+                "--rm",
+                "--network",
+                "none",
+                "--pull=never",
+                "--entrypoint",
+                "sh",
+                &id,
+                "-c",
+                command,
+            ]
+        );
+    }
 }

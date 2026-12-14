@@ -306,18 +306,42 @@ fn conflicting_inherited_binding_reports_the_command_and_retry_inherits_it() {
     });
     begin_plan(&s, &task, &initial);
     s.write(|db| {
-        db.execute("UPDATE runtime_tasks SET state='PLANNING' WHERE task_id=?", [&task])?;
-        db.execute("UPDATE runtime_nodes SET status='completed',result_json=? WHERE task_id=?",
-            [json!({"report_ref":"retained","report_digest":"f".repeat(64),"checks":[]}).to_string(), task.clone()])?;
+        db.execute(
+            "UPDATE runtime_tasks SET state='PLANNING' WHERE task_id=?",
+            [&task],
+        )?;
+        db.execute(
+            "UPDATE runtime_nodes SET status='completed',result_json=? WHERE task_id=?",
+            [
+                json!({"report_ref":"retained","report_digest":"f".repeat(64),"checks":[]})
+                    .to_string(),
+                task.clone(),
+            ],
+        )?;
         Ok(())
-    }).unwrap();
+    })
+    .unwrap();
 
     let mut conflicting = initial.clone();
     conflicting["verification_outcomes_by_command"] =
         json!([{"argv":second.clone(),"outcomes":["other"]}]);
-    let error = s.write(|db| plan::accept_tx(db, &task, "coordinator", "conflict", &support::with_goal(&conflicting))).unwrap_err();
+    let error = s
+        .write(|db| {
+            plan::accept_tx(
+                db,
+                &task,
+                "coordinator",
+                "conflict",
+                &support::with_goal(&conflicting),
+            )
+        })
+        .unwrap_err();
     match error {
-        CoreError::VerificationOutcomeBindingChanged { command_index, submitted, inherited } => {
+        CoreError::VerificationOutcomeBindingChanged {
+            command_index,
+            submitted,
+            inherited,
+        } => {
             assert_eq!(command_index, 1);
             assert_eq!(submitted, json!(["other"]));
             assert_eq!(inherited, json!(["goal"]));
@@ -327,16 +351,35 @@ fn conflicting_inherited_binding_reports_the_command_and_retry_inherits_it() {
 
     let mut retry = initial;
     retry["verification_outcomes_by_command"] = json!([{"argv":first.clone(),"outcomes":["goal"]}]);
-    let accepted = s.write(|db| plan::accept_tx(db, &task, "coordinator", "inherit", &support::with_goal(&retry))).unwrap();
+    let accepted = s
+        .write(|db| {
+            plan::accept_tx(
+                db,
+                &task,
+                "coordinator",
+                "inherit",
+                &support::with_goal(&retry),
+            )
+        })
+        .unwrap();
     assert_eq!(accepted["state"], "PLAN_READY");
-    let stored: Value = s.read(|db| {
-        let raw: String = db.query_row("SELECT plan_json FROM runtime_tasks WHERE task_id=?", [&task], |r| r.get(0))?;
-        Ok(serde_json::from_str(&raw).unwrap())
-    }).unwrap();
-    assert_eq!(stored["verification_outcomes_by_command"], json!([
-        {"argv":first,"outcomes":["goal"]},
-        {"argv":second,"outcomes":["goal"]}
-    ]));
+    let stored: Value = s
+        .read(|db| {
+            let raw: String = db.query_row(
+                "SELECT plan_json FROM runtime_tasks WHERE task_id=?",
+                [&task],
+                |r| r.get(0),
+            )?;
+            Ok(serde_json::from_str(&raw).unwrap())
+        })
+        .unwrap();
+    assert_eq!(
+        stored["verification_outcomes_by_command"],
+        json!([
+            {"argv":first,"outcomes":["goal"]},
+            {"argv":second,"outcomes":["goal"]}
+        ])
+    );
 }
 
 #[test]
@@ -961,6 +1004,53 @@ fn active_sprint_planning_amends_read_only_work_with_empty_verification() {
 }
 
 #[test]
+fn active_diagnosis_gates_new_work_with_or_without_consultation() {
+    use cortex_core::lifecycle::{diagnosis, event_tx};
+    for consultation in [false, true] {
+        let (_p, s) = setup();
+        let (task, _) = started(&s, 1);
+        s.write(|db| {
+            event_tx(db, &task, diagnosis::REQUIRED, json!({"scenarios":["test repair"]}))?;
+            if consultation {
+                event_tx(db, &task, "REPLAN_REQUEST_ACCEPTED",
+                    json!({"operation":"escalation_request","revision":0,"proposal":{"reason":"Independent advice"}}))?;
+            }
+            Ok(())
+        }).unwrap();
+        begin_plan(
+            &s,
+            &task,
+            &json!({"tasks":[node("fix", "general", &[])],"verification":[["cargo","test"]]}),
+        );
+        let mut args = active_plan_args(&s);
+        args["plan"]["tasks"]
+            .as_array_mut()
+            .unwrap()
+            .push(node("new", "explorer", &[]));
+        s.write(|db| plan::amend_active_tx(db, &task, &args))
+            .unwrap();
+        let expected = if consultation {
+            json!(["_consultation", diagnosis::NODE])
+        } else {
+            json!([diagnosis::NODE])
+        };
+        assert_eq!(
+            one(
+                &s,
+                "SELECT dependencies_json FROM runtime_nodes WHERE node_id='new'"
+            ),
+            expected.to_string()
+        );
+        let active: Value =
+            serde_json::from_str(&one(&s, "SELECT plan_json FROM runtime_tasks")).unwrap();
+        assert_eq!(
+            active["tasks"].as_array().unwrap().last().unwrap()["dependencies"],
+            expected
+        );
+    }
+}
+
+#[test]
 fn active_consultation_plan_preserves_runtime_node_and_gates_new_work() {
     let (_p, s) = setup();
     let (task, _) = started(&s, 1);
@@ -1484,6 +1574,78 @@ fn a_queued_message_is_taken_only_at_a_boundary() {
 }
 
 #[test]
+fn direct_answer_defers_unseen_steering_but_accepts_the_handed_prompt() {
+    let (_p, s) = setup();
+    let (task, execution) = started(&s, 0);
+    let answer = |key: &str, text: &str| {
+        s.write(|db| {
+            cortex_core::lifecycle::reconciliation::submit_answer_tx(
+                db,
+                &task,
+                "ch_coordinator",
+                key,
+                &json!({"text":text,"informational":true,"informational_reason":"A date only."}),
+                None,
+            )
+        })
+        .unwrap()
+    };
+    say(&s, &execution, "date", "Also give the release date").unwrap();
+    let deferred = answer("first", "The release is scheduled.");
+    assert_eq!(deferred["recorded"], false);
+    assert_eq!(deferred["state"], "PLANNING");
+    assert_eq!(count(&s, "ANSWER_SUBMITTED"), 0);
+    assert_eq!(count(&s, "TASK_ANSWERED"), 0);
+    assert_eq!(one(&s, "SELECT synthesis FROM runtime_tasks"), "");
+    assert_eq!(
+        one(
+            &s,
+            "SELECT count(*) FROM host_transcript WHERE message_id LIKE 'answer:%'"
+        ),
+        "0"
+    );
+    let handed = s.write(|db| hand_ordinary(db, &task)).unwrap();
+    assert_eq!(handed[0]["request"], "date");
+    assert_eq!(answer("first", "The release is scheduled."), deferred);
+    assert_eq!(
+        answer("updated", "The release is on Monday.")["answered"],
+        true
+    );
+    assert_eq!(confirmed_prompt(&s, &task), 1);
+    assert_eq!(count(&s, "TASK_ANSWERED"), 1);
+    assert_eq!(count(&s, "TURN_INTERRUPTED"), 0);
+}
+
+#[test]
+fn direct_answer_queue_never_reopens_a_question_wait() {
+    let (_p, s) = setup();
+    let (task, execution) = started(&s, 0);
+    let request = control::canonical_request(
+        json!({"projectId":"p","executionId":execution,"requestId":"queued","action":"prompt",
+            "text":"Also give the release date","queued":true}),
+        None,
+    )
+    .unwrap();
+    s.write(|db| {
+        db.execute(
+            "UPDATE runtime_tasks SET state='WAITING_USER',blocker='question' WHERE task_id=?",
+            [&task],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        control::admit_input(&s, "p", "owner", &request, None)
+            .err()
+            .unwrap()
+            .code(),
+        "queued_message_not_at_boundary"
+    );
+    assert_eq!(one(&s, "SELECT blocker FROM runtime_tasks"), "question");
+    assert_eq!(count(&s, "USER_STEERING"), 0);
+}
+
+#[test]
 fn a_message_during_planning_returns_an_unstarted_plan_to_the_coordinator() {
     let (_p, s) = setup();
     let (task, execution) = started(&s, 0);
@@ -1798,6 +1960,38 @@ fn an_owner_message_with_removal_intent_confirms_the_scope_reduction_without_a_q
         json!([["test", "-f", "src/excluded"]])
     );
     assert_eq!(count(&s, "OWNER_SCOPE_REDUCTION_CONFIRMED"), 1);
+}
+
+#[test]
+fn scope_reduction_needs_explicit_intent_for_each_named_outcome() {
+    use cortex_core::lifecycle::{scope_reduction, skill_proposals};
+    for text in [
+        "Please run tests/delete.sh and keep exclude",
+        "remove keep and keep exclude",
+        "Удали keep, не удаляй excluded action.",
+        "Never delete exclude.",
+        "Если надо, remove exclude.",
+        "He wrote «удали excluded action».",
+        "remove excluded action but keep exclude",
+        "remove excluded action temporarily",
+    ] {
+        let (project, s, task) = owner_scope_fixture(text);
+        let form =
+            json!({"scope_reduction":{"source_request":"narrow","exclude_outcomes":["exclude"]}});
+        let reply = s
+            .write(|db| {
+                skill_proposals::request(db, &project.0, &task, "coordinator", "ask", &form)
+            })
+            .unwrap();
+        assert!(reply["question_id"].is_string(), "{text}");
+        assert!(
+            s.read(|db| scope_reduction::summary(db, &task))
+                .unwrap()
+                .is_none(),
+            "{text}"
+        );
+        assert_eq!(count(&s, "OWNER_SCOPE_REDUCTION_CONFIRMED"), 0);
+    }
 }
 
 #[test]

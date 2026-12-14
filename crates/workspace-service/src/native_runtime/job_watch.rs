@@ -27,17 +27,29 @@ pub(super) async fn read_status(
     path: String,
     run: String,
     deadline_ms: i64,
-) -> (&'static str, Option<&'static str>, Option<i64>) {
-    let budget = (deadline_ms - clock_ms()).clamp(1, 3_000) as u64;
+    bind_checkout: bool,
+) -> (
+    &'static str,
+    Option<&'static str>,
+    Option<i64>,
+    Option<(u32, String)>,
+) {
+    let budget = Duration::from_millis((deadline_ms - clock_ms()).clamp(1, 3_000) as u64);
+    let bind_until = bind_checkout.then(|| std::time::Instant::now() + budget);
     let observation = tokio::time::timeout(
-        Duration::from_millis(budget),
+        budget,
         tokio::task::spawn_blocking(move || {
-            external_job_artifact::observe_timed(std::path::Path::new(&root), &path, &run)
+            external_job_artifact::observe_timed(
+                std::path::Path::new(&root),
+                &path,
+                &run,
+                bind_until,
+            )
         }),
     )
     .await;
-    let Ok(Ok((observation, source))) = observation else {
-        return ("error", Some("external_job_probe_unavailable"), None);
+    let Ok(Ok((observation, source, file))) = observation else {
+        return ("error", Some("external_job_probe_unavailable"), None, None);
     };
     let (state, reason) = match observation {
         Observation::Pending(reason) => ("pending", Some(reason)),
@@ -46,7 +58,7 @@ pub(super) async fn read_status(
         Observation::Failure => ("failure", None),
         Observation::Error(reason) => ("error", Some(reason)),
     };
-    (state, reason, source)
+    (state, reason, source, file)
 }
 
 impl Runtime {
@@ -95,10 +107,19 @@ impl Runtime {
                 continue;
             };
             let deadline = wait["deadline_ms"].as_i64().unwrap_or(i64::MAX);
-            let (state, reason, source) = if clock_ms() >= deadline {
-                ("deadline", Some("external_job_deadline"), None)
+            let now = clock_ms();
+            let bind_checkout = wait["checkout_checkpoint"]["version"] == 3;
+            let (state, reason, source, file) = if now >= deadline && !bind_checkout {
+                ("deadline", Some("external_job_deadline"), None, None)
             } else {
-                read_status(root, path, run, deadline).await
+                // A deadline still wins in Core. A final bounded read can
+                // witness just the changed status file in an isolated copy.
+                let until = if now >= deadline {
+                    now.saturating_add(3_000)
+                } else {
+                    deadline
+                };
+                read_status(root, path, run, until, bind_checkout).await
             };
             let probe = waits::external_job_probe_version(&wait)?;
             let (t, o) = (task.to_owned(), owner.clone());
@@ -107,7 +128,7 @@ impl Runtime {
                 .executor
                 .write(move |db| {
                     cortex_core::ownership::check_tx(db, &t, &o)?;
-                    waits::observe_external_job_source_tx(
+                    waits::observe_external_job_probe_tx(
                         db,
                         &t,
                         &assignment,
@@ -116,6 +137,7 @@ impl Runtime {
                         state,
                         reason,
                         source,
+                        file,
                     )
                 })?
                 .await
@@ -152,12 +174,13 @@ mod tests {
                 "status.json".into(),
                 "run-1".into(),
                 deadline,
+                true,
             )
         };
         let far = clock_ms() + 600_000;
         assert_eq!(
             read(far).await,
-            ("pending", Some("external_job_artifact_missing"), None)
+            ("pending", Some("external_job_artifact_missing"), None, None)
         );
         for (body, expected) in [
             (r#"{"run_id":"run-1","status":"running"}"#, "running"),
@@ -165,9 +188,15 @@ mod tests {
             (r#"{"run_id":"run-1","status":"failure"}"#, "failure"),
         ] {
             std::fs::write(root.join("status.json"), body).unwrap();
-            assert_eq!(read(far).await.0, expected);
+            let (state, _, _, file) = read(far).await;
+            assert_eq!(state, expected);
+            assert!(file.is_some());
         }
-        std::fs::write(root.join("status.json"), r#"{"run_id":"other","status":"running"}"#).unwrap();
+        std::fs::write(
+            root.join("status.json"),
+            r#"{"run_id":"other","status":"running"}"#,
+        )
+        .unwrap();
         assert_eq!(read(far).await.0, "pending");
         // The source time is the record's own timestamp when it has one, else the mtime.
         std::fs::write(
@@ -176,9 +205,14 @@ mod tests {
         )
         .unwrap();
         let stamped = 1_797_000_498_000; // 2026-12-11T14:48:18Z
-        assert_eq!(read(far).await, ("running", None, Some(stamped)));
-        std::fs::write(root.join("status.json"), r#"{"run_id":"run-1","status":"running"}"#).unwrap();
-        let (_, _, modified) = read(far).await;
+        let (state, reason, time, _) = read(far).await;
+        assert_eq!((state, reason, time), ("running", None, Some(stamped)));
+        std::fs::write(
+            root.join("status.json"),
+            r#"{"run_id":"run-1","status":"running"}"#,
+        )
+        .unwrap();
+        let (_, _, modified, _) = read(far).await;
         assert!((clock_ms() - modified.unwrap()).abs() < 60_000);
         let _ = std::fs::remove_dir_all(&root);
     }

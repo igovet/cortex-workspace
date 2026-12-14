@@ -30,7 +30,12 @@ catalogue on the same authorized connection. It distinguishes a missing
 index from an existing listed index with graph nodes. An incomplete or
 unavailable catalogue leaves availability unknown. The reply retains the
 confirmed stage and a bounded diagnostic. Projects can use direct reads if
-index coverage is unavailable.
+index coverage is unavailable. The bundled attachment uses private Git discovery
+excludes for protected project inputs without changing owner Git configuration or
+the checkout. Repository overrides or tracked denied inputs can still cause a
+fail-closed abort: Landlock remains in force. A complete matching private journal
+record may identify `semantic_manifest_failed`; otherwise the cause remains
+unspecified. Diagnostics do not include the protected path or raw journal.
 
 ## Workspace draft proposals
 
@@ -345,6 +350,10 @@ exact argv and working directory to the owner. Allow runs that command with the
 current user’s permissions. Deny leaves it unexecuted. The separate
 `outside_write` file operation requires a writing assignment.
 
+Omitting `cwd` on `outside_command` uses the assigned checkout. A worker in a
+private worktree needs a receipt bound to that worktree to verify its check.
+Host authorization alone does not establish that binding.
+
 The broker checks the command's working directory or the write target and
 refuses symlink aliases; `outside_write` also refuses a target inside the project.
 The outside-effect decision classifies private, credential and control-plane paths;
@@ -616,7 +625,11 @@ explicit key retains the refusal with its structured code, field and hint; use a
 new explicit key for the corrected action. A declined or unavailable deletion
 confirmation (`deletion_not_confirmed`) is retained under either key, so an
 identical retry is refused again without asking twice. File operations use no-follow directory descriptors and
-reject symlinks and private components `.cortex` and `.git`. The
+reject symlinks and private components `.cortex` and `.git`.
+The retained `deletion_not_confirmed` receipt is also consumed by failure
+classification as evidence of an attempted operation. It changes neither the
+permission decision nor the file state: the delete remains refused and no
+success or path-change evidence is inferred.
 project's `.claude` and `.codex` follow ordinary project file rules. A private path is refused before anything else, so a deletion there
 never asks the user first. `draft_write` accepts only the exact owned, unpublished
 draft ID and marker. Publication rechecks channel authority inside its

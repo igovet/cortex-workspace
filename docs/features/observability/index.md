@@ -34,6 +34,12 @@ as a code for a matching `project_read` result. This narrow exception does not
 relax credential redaction or turn engine prose into a trusted diagnosis.
 These fields are display metadata, not permission or retry evidence.
 
+For OpenCode, a refused `result_submit` observed at the credential-checked
+Cortex gateway is retained as a separate attempt-bound failed activity row with
+its safe code. The outer execute wrapper retains its own status; neither runner
+text nor timing is used to associate or classify the inner call. The row does
+not retain the submission or refusal body.
+
 When a command reaches the
 [20-minute admission bound or its call's launch budget](../task-lifecycle/index.md#host-memory-and-heavy-commands),
 the model-facing `command_admission_timeout` hint says that no payload ran.
@@ -79,6 +85,13 @@ unchanged (`withoutShownResult` in `client/worker-panel-events.ts`).
 
 If there is no retained match, the reader cannot establish that a brief was sent.
 
+For noncompact task facts, the runtime materializes the task's command rows once
+and feeds that read to both the worker-activity projection and the
+verification-run summary. Each projection still applies its own attempt and
+display filtering, so this sharing cannot turn a command into activity or a
+verification pass; it only keeps identity, ordering and parity stable while
+avoiding duplicate task-wide reads.
+
 Status transitions move forward only (create as `pending`, start as `in_progress`, then `completed` or `failed`). Each is sent at once, and a stale earlier status never moves a card back. Any other change, such as a title or generic-client body, is a progress update. The first progress update is sent at once. Later ones are sent at most once per 30 seconds and at most 8 times per card. A settled card may be refined at most twice more, for example with a later outcome label or result, and these refinements are not delayed. A card therefore sends at most 13 updates, whatever its tool count, output or duration. A withheld change is not lost: the latest state is recomputed on every call and sent with the next permitted update, and always with the terminal one. Every worker-card title passes through one normalizer (300 characters, outcome suffix kept), so two code paths cannot send two spellings of the same title. A live qualification run found that alternating clipped and unclipped copies of one long title caused 296 worker-card updates for three workers, against 9 on the baseline. Workers' engine tool calls and context/usage updates are recorded only in durable task history for the Workers panel. They are never relayed to the host as separate events.
 
 Coordinator tool-call fields such as raw input, raw output, locations and
@@ -123,6 +136,14 @@ bounded.
 Each worker card sends 3 updates and 16,959 bytes for 10, 60 and 300 tools per worker, including with 20 KB writes, and for a 60-tool worker on a simulated clock that advances 20 s per card decision. The largest observed update was 16,108 bytes. An earlier run of this fixture at 10, 200 and 1,000 tools, with the title normalizer and event budget removed, sent about 60, 1,100 and 5,500 updates per worker. The same file drives a coordinator making 10, 500 and 1,500 distinct calls over four prompts: a question, its continuation, a follow-up turn and a follow-up after a runtime restart with `session/load`. Card updates were 20, 312 and 324, and card bytes 11,380, 185,337 and 187,517. The aggregate card sent 8 and 10 updates, and the bookkeeping maps stayed at or under 1,024 entries; the 1,500-call case fills them. An earlier 5,000-call run with the budget disabled sent 9,563 card updates and 5,846,291 bytes. A journal holding 501 legacy cards replayed as 403 updates. These are test workload results, not a bound on the whole daemon's memory or on durable history. Smaller and non-repeated events reduce the bytes Cortex contributes to that retained history. Tool cards are now bounded per task, but coordinator prose, relayed thought and plan updates, and usage updates still grow with the number of turns and the amount of text. None of this makes total host memory constant for other session data. Usage and thought updates can arrive between text chunks of one sentence; they do not insert paragraph breaks into worker prose. Tool calls remain observable message boundaries. Meaningful Cortex MCP, native, external MCP and private-store operations remain visible with readable action names. File and skill reads are static target/status rows; their result bodies are excluded from new display history, including worker activity, and projected out of old replay. The engine still receives the read result. Raw data is never displayed. Other calls expand only for readable output, diffs or, for a shell call, its command; a shell call titled with its own command line is never treated as a read. Thinking and exact protocol bookkeeping operations (including wait) are hidden by a shared presentation policy in both the main chat and worker panels, including old replayed history. Other input/output and display updates are retained subject to secret redaction. Missing, malformed or unavailable evidence is never converted into success. The runtime rewrite and its qualification gaps are tracked in [verification status](../../project/verification.md).
 
 A pending edit envelope with no retained text stays a compact `Edit · Preparing file…` row and never turns empty `{}`/`[]` transport placeholders into a raw JSON detail view; the panel does not infer a diff from the current file or from a status-only event.
+
+OpenCode Code Mode records successful `project_read` targets from the gateway
+response, including paths computed at runtime. Each distinct safe relative
+path returned inline by a `read_batch` appears once per batch. These rows carry
+the bound session and attempt identity and omit file contents. The service
+keeps the script separate because OpenCode supplies no shared call ID for
+its nested reads. Older scripts can still show literal hints or a generic
+read for an unknown path. Only an explicit root target gets the project-root label.
 
 New failed native ACP tool updates retain a bounded structured diagnostic:
 the reported code, if available, or a category such as `native_edit_failed`
@@ -198,6 +219,18 @@ the exact attempt, assignment, node and plan revision. The
 review-cycle counts use the first review binding per node and revision, with
 the assignment as the identity for older bindings. A binding without a
 retained risk is counted as `unobserved`.
+
+Projection latency diagnostics are opt-in and read-only. The ignored
+`copied_store_board_and_eager_history` and `copied_store_tail_walk` fixtures
+require `CORTEX_BENCH_COPY` to name an authorized copy and open it with
+`SQLITE_OPEN_READ_ONLY` plus `query_only`. `CORTEX_BENCH_LIMIT` bounds the tail
+page, `CORTEX_BENCH_TASK` narrows the walk to one task and
+`CORTEX_BENCH_COMPACT=1` selects the compact history projection. Their output
+reports rows, serialized bytes, page counts and timings. These fixtures never
+create indexes, migrate the copy or touch an owner store. The optional
+`test-observations` feature adds bounded in-process projection and broadcast
+measurements to disposable service fixtures only. It is not enabled by normal
+builds and does not change runtime authority.
 
 The runtime writes observed durations to the append-only
 `observability_events` table. The payload contains a millisecond count.

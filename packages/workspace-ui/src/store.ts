@@ -32,6 +32,25 @@ const UNKNOWN_OUTCOME = "The result of this action is not known. It was not sent
 /** The same command, whenever it was pressed. Its clock reading is not part of what it asks for. */
 const commandKey = (command: WorkspaceCommand) => JSON.stringify({ ...command, now: undefined });
 const RETRY_MS = 3000;
+// A conversation and a board enrichment may share a project version and arrive
+// in either order. Only durable outcomes survive a replay of the same question.
+function keepClosedQuestions<T extends { taskId: string; decisions: Decision[] }>(state: WorkspaceState, incoming: T): T {
+  if (!incoming.decisions.some(d => d.kind === "question" && isOpen(d) && d.draftBinding)) return incoming;
+  const prior = sessionInState(state, incoming.taskId)?.decisions;
+  if (!prior?.length || prior === incoming.decisions) return incoming;
+  const closed = new Map(prior.filter(d => d.kind === "question" && !d.held && !isOpen(d)).map(d => [d.id, d]));
+  if (!closed.size) return incoming;
+  let changed = false;
+  const decisions = incoming.decisions.map(d => {
+    const saved = closed.get(d.id);
+    if (!saved || d.kind !== "question" || !isOpen(d) || !d.draftBinding || saved.batchId !== d.batchId
+      || !same(saved.draftBinding, d.draftBinding)) return d;
+    changed = true;
+    return saved;
+  });
+  return changed ? { ...incoming, decisions } : incoming;
+}
+
 /** The longest a read the port answers late keeps "Updating confirmed state" on after the coherent read itself ended. */
 const LATE_CONFIRM_MS = 10_000;
 /** How long the machine's settings (models, efforts) may be slow before `loaded()` stops waiting for them. The frame no longer waits: it stands on `ready()`. */
@@ -61,14 +80,18 @@ const transientRead = (error: unknown) => /^(machine_busy|machine_tool_timeout|s
 const shownLocal = new WeakMap<WorkspaceState["machines"][number], WorkspaceState["machines"][number]>();
 /** How often an acknowledged answer is checked against the projection; it is kept while the projection still lists the decision open. */
 export const ANSWERED_CARD_HOLD_MS = 60_000;
+type AcknowledgedAnswer = { text: string; at: number; binding?: Decision["draftBinding"] };
 /** The state with every acknowledged-but-still-open decision marked sent. A permission card also reads as answered; a question
  *  form keeps its own answered state and only leaves the open set (`SessionModel.open`). The same object when nothing applies.
  *  A recorded answer never makes the same decision open again, so a projection that has not caught up yet never reads as
  *  "waiting for you". */
-export function withAnswered(state: WorkspaceState, answered: ReadonlyMap<string, { text: string; at: number }>): WorkspaceState {
+export function withAnswered(state: WorkspaceState, answered: ReadonlyMap<string, AcknowledgedAnswer>): WorkspaceState {
   if (!answered.size) return state;
   let changed = false;
-  const settles = (d: Decision) => isOpen(d) && !d.held && !d.sent && answered.has(d.id);
+  const settles = (d: Decision) => {
+    const receipt = answered.get(d.id);
+    return !!receipt && isOpen(d) && !d.held && !d.sent && (!receipt.binding || same(receipt.binding, d.draftBinding));
+  };
   const settled = (d: Decision): Decision => d.kind === "permission" ? { ...d, answer: { text: answered.get(d.id)!.text, at: null }, sent: true } : { ...d, sent: true };
   const sessions = state.sessions.map(session => {
     if (!session.decisions.some(settles)) return session;
@@ -78,7 +101,8 @@ export function withAnswered(state: WorkspaceState, answered: ReadonlyMap<string
   return changed ? { ...state, sessions } : state;
 }
 /** Whether a projection still lists this decision open: its acknowledged answer is kept over it until it does not. */
-export const listedOpen = (state: WorkspaceState, id: string) => state.sessions.some(s => s.decisions.some(d => d.id === id && isOpen(d)));
+export const listedOpen = (state: WorkspaceState, id: string, binding?: Decision["draftBinding"]) =>
+  state.sessions.some(s => s.decisions.some(d => d.id === id && isOpen(d) && (!binding || same(binding, d.draftBinding))));
 function withConnection(state: WorkspaceState, connection: PortConnection): WorkspaceState {
   const live = connection.state === "connected" ? "connected" : "disconnected";
   const local = state.machines.find(m => m.kind === "local");
@@ -163,20 +187,20 @@ export function createWorkspaceStore(port: WorkspacePort & LocalCodePort, option
    * open; it reads as answered here until the projection no longer lists it open, so neither the card nor a worker's
    * "waiting for you" comes back after the owner answered. A new decision (another id) is never covered.
    */
-  const [answeredCards, setAnsweredCards] = createSignal<ReadonlyMap<string, { text: string; at: number }>>(new Map());
+  const [answeredCards, setAnsweredCards] = createSignal<ReadonlyMap<string, AcknowledgedAnswer>>(new Map());
   const state = createMemo(() => withAnswered(port.mode === "real" ? withConnection(projected(), connection()) : projected(), answeredCards()));
-  const rememberAnswered = (command: WorkspaceCommand) => {
+  const rememberAnswered = (command: WorkspaceCommand, bindings: Map<string, Decision["draftBinding"]>) => {
     if (command.type !== "answer_decision" && command.type !== "answer_planning") return;
     const given = (command.answers?.length ? command.answers.map(a => ({ id: a.decisionId, text: a.answer })) : [{ id: command.decisionId, text: command.answer }]).flatMap(g => g.id ? [{ id: g.id, text: g.text }] : []);
     if (!given.length) return;
     const at = Date.now();
-    setAnsweredCards(prior => { const next = new Map(prior); for (const g of given) next.set(g.id, { text: g.text, at }); return next; });
+    setAnsweredCards(prior => { const next = new Map(prior); for (const g of given) next.set(g.id, { text: g.text, at, binding: bindings.get(g.id) }); return next; });
     const ids = given.map(g => g.id);
     const release = () => setAnsweredCards(prior => {
       const mine = ids.filter(id => prior.get(id)?.at === at);
       if (!mine.length) return prior;
       // Still listed open: the view has not caught up with the recorded answer, so it stays answered and is checked again.
-      const current = untrack(projected), done = mine.filter(id => !listedOpen(current, id));
+      const current = untrack(projected), done = mine.filter(id => !listedOpen(current, id, prior.get(id)?.binding));
       if (done.length < mine.length) setTimeout(release, ANSWERED_CARD_HOLD_MS);
       if (!done.length) return prior;
       const next = new Map(prior); for (const id of done) next.delete(id); return next;
@@ -223,7 +247,7 @@ export function createWorkspaceStore(port: WorkspacePort & LocalCodePort, option
   const indexInput = createMemo(() => {
     const current = projected();
     const board = textOnlyBoardSource.get(current) ?? current;
-    return port.mode === "real" ? withConnection(board, connection()) : board;
+    return withAnswered(port.mode === "real" ? withConnection(board, connection()) : board, answeredCards());
   });
   const boardIndex = createMemo<WorkspaceIndex>(prev => stableIndex(prev, buildIndex(indexInput(), now, orders(), revisionHolds())));
   const index = createMemo<WorkspaceIndex>(() => {
@@ -267,6 +291,14 @@ export function createWorkspaceStore(port: WorkspacePort & LocalCodePort, option
         }
       }
       setRejected(n => n + 1); return false;
+    }
+    if (!replaced) {
+      const current = untrack(projected);
+      if (update.scope === "project") {
+        update = { ...update, slice: { ...update.slice, sessions: update.slice.sessions.map(s => keepClosedQuestions(current, s)) } };
+      } else {
+        update = { ...update, state: { ...update.state, sessions: update.state.sessions.map(s => keepClosedQuestions(current, s)) } };
+      }
     }
     versions.set(key, update.version);
     if (generation !== undefined) projectGenerations.set(key, generation);
@@ -468,7 +500,8 @@ export function createWorkspaceStore(port: WorkspacePort & LocalCodePort, option
     if (registered && !registered.has(update.projectId)) return;
     if (versions.get(`project:${update.projectId}`) !== update.version) return;
     setHeld(current => {
-      const next = applyConversation(current, update, facts.get(update.projectId));
+      const conversation = keepClosedQuestions(current, update.conversation);
+      const next = applyConversation(current, { ...update, conversation }, facts.get(update.projectId));
       if (next === current) return current;
       const taskId = update.conversation.taskId;
       if (same(sessionInState(current, taskId)?.decisions, sessionInState(next, taskId)?.decisions)) {
@@ -852,8 +885,24 @@ export function createWorkspaceStore(port: WorkspacePort & LocalCodePort, option
      */
     interest: (projectId: string, kind: GitInterest, taskId?: string, conversation?: boolean) => {
       const release = port.interest?.(projectId, kind, taskId, conversation) ?? (() => {});
-      void self.refreshProjectFacts(projectId, kind !== "facts", kind !== "git" ? taskId : undefined, kind !== "git");
-      return release;
+      // Only a task's own facts read waits for startup. A project or Git screen keeps its read synchronous, so an
+      // opening screen still joins the read under way instead of issuing a second one after it.
+      if (taskId === undefined || kind !== "facts") {
+        void self.refreshProjectFacts(projectId, kind !== "facts", kind !== "git" ? taskId : undefined, kind !== "git");
+        return release;
+      }
+      let opened = true;
+      const readScoped = async () => {
+        // A restored task can already be visible from disk before the port has a registry or board.
+        // Keep its history interest now, but don't lose the first scoped facts request to startup.
+        const waited = !readProjects().has(projectId);
+        if (waited) await refreshing;
+        if (!opened) return;
+        // That startup read carried the repository too, so this follow-up does not ask for it again.
+        void self.refreshProjectFacts(projectId, false, taskId, waited ? false : true);
+      };
+      void readScoped();
+      return () => { opened = false; release(); };
     },
     /** When this app last heard from the machine, for a record with no stamp of its own. */
     lastRead: () => lastRead,
@@ -1033,6 +1082,9 @@ export function createWorkspaceStore(port: WorkspacePort & LocalCodePort, option
         ? projected().sprints.find(s => s.id === command.sprintId)?.automaticQueue?.holdId
         : undefined;
       const showPending = Object.hasOwn(REQUESTING, command.type);
+      const answerBindings = command.type === "answer_decision" || command.type === "answer_planning"
+        ? new Map(untrack(projected).sessions.flatMap(s => s.decisions.filter(isOpen).map(d => [d.id, d.draftBinding] as const)))
+        : undefined;
       const work = port.command(envelope).catch((): CommandReceipt => ({ requestId: id, ok: false, outcome: "unknown_outcome", message: UNKNOWN_OUTCOME })).then(result => {
         // A title job only starts: it changes nothing a read could confirm now. The task shows its description label until
         // the job ends, and then the port rereads that project (an ordinary refresh, never "Updating confirmed state").
@@ -1055,7 +1107,10 @@ export function createWorkspaceStore(port: WorkspacePort & LocalCodePort, option
             return s;
           }),
         }));
-        if (result.ok) rememberAnswered(command);
+        // A partial batch is acknowledged only locally by the real port. It
+        // must remain visible as an open question until the final batch is
+        // recorded by the machine.
+        if (result.ok && result.outcome !== "local" && answerBindings) rememberAnswered(command, answerBindings);
         if (result.ok && command.type === "create_sprint" && result.entityId && !projected().sprints.some(s => s.id === result.entityId)) setAwaitingSprints(held => new Map(held).set(result.entityId!, command.projectId));
         if (result.ok && command.type === "git_commit" && checkoutDrafts.get(command.checkoutId) === command.message) {
           checkoutDrafts.delete(command.checkoutId);

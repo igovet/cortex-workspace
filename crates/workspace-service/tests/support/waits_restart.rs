@@ -75,29 +75,52 @@ async fn snapshot(
     phase: &str,
     log: &mut Vec<Value>,
 ) -> Value {
-    let get = read(service, project, "tasks.get", json!({"id":card}))
+    // The recovery fallback or dependency completion may commit between the three
+    // reads. Keep the transition and compare a fresh set only if detail confirms
+    // that the wait changed. A discrepancy on a stable task still fails.
+    let mut transition = None;
+    let (get, page, board) = loop {
+        let get = read(service, project, "tasks.get", json!({"id":card}))
+            .await
+            .unwrap_or_else(|e| panic!("tasks.get ({phase}): {e}"));
+        let page = read(
+            service,
+            project,
+            "tasks.page",
+            json!({"target":project,"cursor":null,"limit":50}),
+        )
         .await
-        .unwrap_or_else(|e| panic!("tasks.get ({phase}): {e}"));
-    let page = read(
-        service,
-        project,
-        "tasks.page",
-        json!({"target":project,"cursor":null,"limit":50}),
-    )
-    .await
-    .unwrap_or_else(|e| panic!("tasks.page ({phase}): {e}"));
-    let board = read(service, project, "tasks.board", json!({"id":project}))
-        .await
-        .unwrap_or_else(|e| panic!("tasks.board ({phase}): {e}"));
-    for (name, reply) in [("tasks.page", &page), ("tasks.board", &board)] {
-        let listed = reply["data"]["value"]["items"]
-            .as_array()
-            .is_some_and(|items| items.iter().any(|item| item["taskId"] == card));
-        assert!(
-            listed,
-            "{name} ({phase}) does not list the task {card}: {reply}"
+        .unwrap_or_else(|e| panic!("tasks.page ({phase}): {e}"));
+        let board = read(service, project, "tasks.board", json!({"id":project}))
+            .await
+            .unwrap_or_else(|e| panic!("tasks.board ({phase}): {e}"));
+        for (name, reply) in [("tasks.page", &page), ("tasks.board", &board)] {
+            let listed = reply["data"]["value"]["items"]
+                .as_array()
+                .is_some_and(|items| items.iter().any(|item| item["taskId"] == card));
+            assert!(
+                listed,
+                "{name} ({phase}) does not list the task {card}: {reply}"
+            );
+        }
+        let expected = keys(&detail_waits(&get));
+        let page_keys = keys(&listed_waits(&page, card));
+        let board_keys = keys(&listed_waits(&board, card));
+        if transition.is_some() || (page_keys == expected && board_keys == expected) {
+            break (get, page, board);
+        }
+        let next = read(service, project, "tasks.get", json!({"id":card}))
+            .await
+            .unwrap();
+        let changed = keys(&detail_waits(&next));
+        assert_ne!(
+            expected, changed,
+            "waits disagree on a stable task ({phase})"
         );
-    }
+        assert!(page_keys == expected || page_keys == changed);
+        assert_eq!(board_keys, changed);
+        transition = Some(json!({"get":get,"page":page,"board":board,"next":next}));
+    };
     // The window loads the board and the task pages and never asks for the task detail: the waits it
     // shows are the ones those replies carry, so they must equal the detail's.
     let expected = keys(&detail_waits(&get));
@@ -117,7 +140,7 @@ async fn snapshot(
         listed_waits(&page, card).len(),
         listed_waits(&board, card).len()
     );
-    log.push(json!({"phase":phase,"get":get,"page":page,"board":board}));
+    log.push(json!({"phase":phase,"get":get,"page":page,"board":board,"transition":transition}));
     get
 }
 

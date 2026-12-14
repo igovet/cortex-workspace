@@ -390,7 +390,24 @@ fn page(
                     kind = "system";
                 } else {
                     status = update["status"].clone();
-                    let (d, args) = detail(&update)?;
+                    let (mut d, mut args) = detail(&update)?;
+                    if cortex_core::projections::is_code_mode_update(&update) {
+                        d["script"] = json!(true);
+                        let mut calls = cortex_core::projections::code_mode_calls(
+                            db,
+                            session.as_str().unwrap_or_default(),
+                            &update,
+                        );
+                        for call in &mut calls {
+                            if let Some(command) = call["command"].as_str() {
+                                call["command"] = json!(super::redact_display_text(command));
+                            }
+                        }
+                        if !calls.is_empty() {
+                            d["calls"] = json!(calls);
+                        }
+                        args = d.to_string();
+                    }
                     let title = update
                         .get("title")
                         .filter(|v| truthy(v))
@@ -772,6 +789,41 @@ mod tests {
         assert_eq!(items[1]["sequence"], 3);
         assert_eq!(result["activityPartial"], false);
         assert!(!result.to_string().contains("Часть сообщения скрыта"));
+    }
+
+    #[test]
+    fn split_coordinator_script_preserves_nested_arguments_and_wrapper_status() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(cortex_core::store::schema::SQL).unwrap();
+        db.execute_batch("PRAGMA foreign_keys=OFF;").unwrap();
+        for (seq, update) in [
+            json!({"sessionUpdate":"tool_call","toolCallId":"xa_c:script","title":"orchestrator: execute",
+                "kind":"other","status":"pending","cortexProjectReadRows":true}),
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"xa_c:script",
+                "rawInput":{"input":{"code":"await tools.cortex.project_read({path:'a'}); await tools.cortex.command_run({argv:['echo', 'a b', '']})"}}}),
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"xa_c:script","status":"failed"}),
+        ].into_iter().enumerate() {
+            db.execute("INSERT INTO host_updates VALUES ('s',?,?,'2026-11-24T01:00:00Z')",
+                (seq as i64, update.to_string())).unwrap();
+        }
+        let result = page(
+            &db,
+            "p",
+            "draft",
+            &json!("s"),
+            &Value::Null,
+            &json!("runtime"),
+        )
+        .unwrap();
+        let row = &result["activity"][2];
+        let args: Value = serde_json::from_str(row["args"].as_str().unwrap()).unwrap();
+        assert_eq!(row["error"], true);
+        assert_eq!(args["status"], "failed");
+        assert_eq!(args["script"], true);
+        assert_eq!(args["calls"].as_array().unwrap().len(), 1);
+        assert_eq!(args["calls"][0]["command"], "echo 'a b' ''");
+        assert_eq!(args["calls"][0]["source"], "script");
+        assert!(args["calls"][0].get("status").is_none());
     }
 
     #[test]

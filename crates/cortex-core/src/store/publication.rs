@@ -2,7 +2,7 @@
 //! NOT one transaction. Keep the intent until DB publication is confirmed; recovery
 //! checks editions before retaining a replacement or restoring its verified backup.
 use super::locks;
-use crate::{error::refuse, CoreResult};
+use crate::{CoreResult, error::refuse};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,

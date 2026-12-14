@@ -480,6 +480,22 @@ export async function teardownTerminalEvidence({
   }
 }
 
+// The seeded-history frame must show rendered transcript rows, not the accepted
+// result card that the accepted-scope frame records. The decision uses the row and
+// feed boxes observed in the page, never pixel or byte comparisons.
+export function seededHistoryCapture({rows=[], feed=null, viewport={top:0,bottom:0,height:0}, scopeCard=null}={}) {
+  if (!feed || !(feed.height > 0)) return {texts:[],upper:0,scopeOverlap:0,ready:false};
+  const shown = rows.filter(row => row.width > 0 && row.height > 0 &&
+    row.top >= feed.top && row.bottom <= feed.bottom &&
+    row.top >= viewport.top && row.bottom <= viewport.bottom);
+  const upper = shown.filter(row => row.top < feed.top + feed.height / 2);
+  const overlap = scopeCard
+    ? Math.max(0, Math.min(scopeCard.bottom, feed.bottom, viewport.bottom) - Math.max(scopeCard.top, feed.top, viewport.top))
+    : 0;
+  return {texts:shown.map(row => row.text), upper:upper.length, scopeOverlap:overlap,
+    ready:upper.length >= 3 && overlap < feed.height / 2};
+}
+
 const isMain = Boolean(process.argv[1]) && resolve(process.argv[1]) === fileURLToPath(new URL(import.meta.url));
 if (isMain) {
 const scratch = process.env.WEBDEV_SCRATCH;
@@ -791,23 +807,98 @@ try {
       await delay(100);
     }
     if(!scopeShown) throw Error("Accepted result scope did not render on the task conversation");
+    const scopeCard=`Array.from(document.querySelectorAll(".rcard")).find(e=>e.textContent.includes("Synthetic build 47"))`;
+    // The accepted-scope frame records the card itself, so the card must be drawn in the feed.
+    let scopeFrame=null;
+    for(let i=0;i<20;i++) {
+      scopeFrame=await read(`(() => {const card=${scopeCard};if(!card)return null;const r=card.getBoundingClientRect(),
+        feed=card.closest(".timeline")?.getBoundingClientRect()??{top:0,bottom:innerHeight};
+        const top=Math.max(r.top,feed.top,0),bottom=Math.min(r.bottom,feed.bottom,innerHeight);
+        return {width:r.width,height:r.height,visible:Math.max(0,bottom-top)};})()`);
+      if(scopeFrame?.width>0 && scopeFrame.height>0 && scopeFrame.visible>=200) break;
+      await evaluate(`(() => {const card=${scopeCard};if(card)card.scrollIntoView({block:"end"});return !!card;})()`);
+      await delay(100);
+      scopeFrame=null;
+    }
+    if(!scopeFrame) throw Error("Accepted result scope card was not drawn in the conversation for its capture");
     const scopeShot=await call("Page.captureScreenshot",{format:"png"},sessionId,1,"seeded-accepted-scope",{readOnly:true});
     await writeFile(capturePath("seeded-accepted-scope.png"),Buffer.from(scopeShot.data,"base64"),{mode:0o600});
     console.log("Accepted result scope projected and rendered on the task conversation; screenshot saved.");
     scenario("seeded-history");
+    // The documented history frame must show the rendered transcript. A wheel up over
+    // the feed is the reader's own move, so the feed stops pinning its end and the rows
+    // recorded here stay in view instead of repeating the accepted-scope card.
+    const feedBox=await read(`(() => {const feed=document.querySelector(".task-conversation .timeline");if(!feed)return null;
+      const r=feed.getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2};})()`);
+    if(!feedBox) throw Error("Seeded conversation feed unavailable for the history capture");
+    const seededRowPrefix="Synthetic conversation 0 message ";
+    const seededRows=`Array.from(document.querySelectorAll(".task-conversation .timeline *")).filter(e=>{if(e.children.length!==0)return false;
+      const t=e.textContent.trim();if(!t.startsWith(${JSON.stringify(seededRowPrefix)}))return false;
+      const n=t.slice(${JSON.stringify(seededRowPrefix.length)});return n.length>0 && !Number.isNaN(Number(n));})`;
+    const observeHistory=()=>read(`(() => {const feed=document.querySelector(".task-conversation .timeline");if(!feed)return null;
+      const f=feed.getBoundingClientRect(),card=${scopeCard},c=card?.getBoundingClientRect()??null;
+      return {feed:{top:f.top,bottom:f.bottom,height:f.height},viewport:{top:0,bottom:innerHeight,height:innerHeight},
+        rows:${seededRows}.map(e=>{const r=e.getBoundingClientRect();return {text:e.textContent.trim(),top:r.top,bottom:r.bottom,width:r.width,height:r.height};}),
+        scopeCard:c&&{top:c.top,bottom:c.bottom,width:c.width,height:c.height}};})()`);
+    let historyScene=seededHistoryCapture(await observeHistory()??{});
+    for(let i=0;i<20 && !historyScene.ready;i++) {
+      await call("Input.dispatchMouseEvent",{type:"mouseWheel",x:feedBox.x,y:feedBox.y,deltaX:0,deltaY:-600},sessionId);
+      await delay(300);
+      historyScene=seededHistoryCapture(await observeHistory()??{});
+    }
+    if(!historyScene.ready) throw Error("Seeded conversation history rows did not fill the visible feed for the history capture: "+JSON.stringify({upper:historyScene.upper,scopeOverlap:historyScene.scopeOverlap}));
     const historyShot=await call("Page.captureScreenshot",{format:"png"},sessionId,1,"seeded-history",{readOnly:true});
     await writeFile(capturePath("seeded-history.png"),Buffer.from(historyShot.data,"base64"),{mode:0o600});
-    console.log("Seeded history page and rendered conversation observed; screenshot saved.");
-    const pressTarget=async (expression, scroll = false) => {
-      let point=null;
+    console.log("Seeded history transcript observed in the conversation ("+historyScene.upper+" drawn rows in the upper feed: "+historyScene.texts.slice(0,3).join(" | ")+"); screenshot saved.");
+    // Return the feed to its end so the later frames keep the result card in view.
+    await evaluate(`(() => {const feed=document.querySelector(".task-conversation .timeline");if(!feed)return false;feed.scrollTop=feed.scrollHeight;return true;})()`);
+    for(let i=0;i<100;i++) {
+      if(await read(`(() => {const card=${scopeCard};if(!card)return false;const r=card.getBoundingClientRect();return r.width>0 && r.height>0 && r.bottom>0 && r.top<innerHeight;})()`)) break;
+      await delay(100);
+    }
+    let pointerSequence=0, lastPointer=null;
+    const pointerDiagnostic=async (kind, expected) => {
+      const observed=await cdpProbe({expression:"JSON.stringify({path:location.pathname,search:location.search,viewport:{width:innerWidth,height:innerHeight}})",returnByValue:true},500);
+      await writeFile(capturePath("pointer-failure.json"),JSON.stringify({kind,expected,lastPointer,observed:observed?.result?.value??null,unanswered:!observed},null,2),{mode:0o600});
+    };
+    const pressTarget=async (expression, scroll = true) => {
+      let point=null, previous=null, observation=null;
       for(let i=0;i<100;i++) {
-        point=await evaluate(`(() => {const e=${expression};if(!e)return null;if(${scroll})e.scrollIntoView({block:"nearest"});const r=e.getBoundingClientRect();return r.width && r.height ? {x:r.x+r.width/2,y:r.y+r.height/2}:null})()`);
-        if(point) break;
+        observation=await evaluate(`(() => {const e=${expression};if(!e)return null;if(${scroll})e.scrollIntoView({block:"nearest"});const r=e.getBoundingClientRect(),x=r.x+r.width/2,y=r.y+r.height/2,hit=document.elementFromPoint(x,y),u=e.getAttribute('href')?new URL(e.getAttribute('href'),location.href):null;
+          return {x,y,width:r.width,height:r.height,inside:x>=0&&y>=0&&x<innerWidth&&y<innerHeight,hitMatches:!!hit&&(hit===e||e.contains(hit)),target:e.tagName,hit:hit?{tag:hit.tagName,class:hit.getAttribute('class')}:null,path:location.pathname,search:location.search,href:u?{path:u.pathname,search:u.search}:null};})()`);
+        const valid=observation?.width>0 && observation.height>0 && observation.inside && observation.hitMatches;
+        if(valid && previous && ["x","y","width","height"].every(k=>Math.abs(previous[k]-observation[k])<.5) && previous.path===observation.path && previous.search===observation.search) {
+          point={x:observation.x,y:observation.y};
+          break;
+        }
+        previous=valid?observation:null;
         await delay(100);
       }
-      if(!point) throw Error("Pointer target unavailable: "+expression);
+      lastPointer={sequence:++pointerSequence,expression,previous,observation,point};
+      await writeFile(capturePath(`pointer-${String(pointerSequence).padStart(3,"0")}.json`),JSON.stringify(lastPointer,null,2),{mode:0o600});
+      if(!point) {
+        await pointerDiagnostic("target",expression);
+        throw Error("Pointer target unavailable, moving or occluded: "+expression);
+      }
       await call("Input.dispatchMouseEvent",{type:"mousePressed",button:"left",clickCount:1,...point},sessionId);
       await call("Input.dispatchMouseEvent",{type:"mouseReleased",button:"left",clickCount:1,...point},sessionId);
+    };
+    const navigateTarget=async (expression) => {
+      let target=null;
+      for(let i=0;i<100;i++) {
+        target=await read(`(() => {const e=${expression};if(!e||e.tagName!=='A'||!e.getBoundingClientRect().width)return null;const u=new URL(e.href,location.href);return {path:u.pathname,search:u.search};})()`);
+        if(target) break;
+        await delay(100);
+      }
+      if(!target) throw Error("Navigation target unavailable: "+expression);
+      await pressTarget(expression);
+      try {
+        await until(`location.pathname === ${JSON.stringify(target.path)} && location.search === ${JSON.stringify(target.search)}`,
+          "Pointer navigation did not commit its exact target route");
+      } catch(error) {
+        await pointerDiagnostic("navigation",target);
+        throw error;
+      }
     };
     const openWorkDetails = async () => {
       const closedToggle = "document.querySelector('.titlebar button[aria-label=\"Work panel\"][aria-pressed=false]')";
@@ -850,9 +941,12 @@ try {
     };
     const openWait=async () => {
       scenario("file-wait");
-      await pressTarget(`[...document.querySelectorAll('a.nav')].find(e=>e.textContent.trim()==='Home' && e.getBoundingClientRect().width>0)`);
-      await pressTarget(`[...document.querySelectorAll('a')].find(e=>e.textContent.trim()==='Web development' && e.getBoundingClientRect().width>0)`);
-      await pressTarget(`[...document.querySelectorAll("a,button")].find(e=>e.textContent.includes("Synthetic history 2"))`);
+      // Retained tabs can leave earlier anchors in the document. Click only
+      // a drawn target and observe each committed route before choosing the
+      // next one; queued clicks on the previous screen do not prove navigation.
+      await navigateTarget(`[...document.querySelectorAll('a.nav')].find(e=>e.textContent.trim()==='Home' && e.getBoundingClientRect().width>0)`);
+      await navigateTarget(`[...document.querySelectorAll('a')].find(e=>e.textContent.trim()==='Web development' && e.getBoundingClientRect().width>0)`);
+      await navigateTarget(`[...document.querySelectorAll("a")].find(e=>e.textContent.includes("Synthetic history 2") && e.getBoundingClientRect().width>0)`);
       for(let i=0;i<100;i++) {
         if(await evaluate(`!!document.querySelector('.ws-waiting .ws-file-wait-link')`)) return;
         await delay(100);
@@ -885,7 +979,7 @@ try {
     await openWait();
     const holderHref=await evaluate(`document.querySelector('.ws-waiting a:not(.ws-file-wait-link)').getAttribute('href')`);
     if(!holderHref?.includes('/t/webdev-draft-1')) throw Error('File-holder link does not target the synthetic holding task');
-    await pressTarget(`document.querySelector('.ws-waiting a:not(.ws-file-wait-link)')`);
+    await navigateTarget(`document.querySelector('.ws-waiting a:not(.ws-file-wait-link)')`);
     for(let i=0;i<100;i++) {
       if(await evaluate(`location.pathname+location.search===${JSON.stringify(holderHref)}`)) break;
       await delay(100);

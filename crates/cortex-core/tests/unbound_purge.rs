@@ -158,7 +158,10 @@ fn a_project_local_store_is_found_in_place_and_after_its_relocation_through_the_
     assert_eq!((report.candidates, report.bound_untouched), (1, 1));
     drop(reader);
     let writer = Store::open_for_workspace_retention(key).unwrap();
-    assert_eq!(writer.purge_unbound_tasks(false, 8, IDLE).unwrap().deleted, 1);
+    assert_eq!(
+        writer.purge_unbound_tasks(false, 8, IDLE).unwrap().deleted,
+        1
+    );
     assert!(exists(&writer, "old-bound"));
     assert!(!exists(&writer, "old-unbound"));
 }

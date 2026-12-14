@@ -476,7 +476,7 @@ impl NativeHost {
         Self::open_with_mcp(key, crate::native_mcp::Registry::default())
     }
     pub fn open_with_mcp(key: ProjectKey, mcp: crate::native_mcp::Registry) -> CoreResult<Self> {
-        Self::open_inner(key, mcp, false, false)
+        Self::open_inner(key, mcp, false, false, None)
     }
     /// Desktop composition supplies the machine state location. It stays
     /// independent of the project key and the bound execution checkout.
@@ -485,9 +485,7 @@ impl NativeHost {
         mcp: crate::native_mcp::Registry,
         state: PathBuf,
     ) -> CoreResult<Self> {
-        let mut host = Self::open_for_recovery(key, mcp)?;
-        host.workspace_state = Some(state);
-        Ok(host)
+        Self::open_inner(key, mcp, true, false, Some(state))
     }
 
     /// Only the service recovery composition may take over legacy tasks. The
@@ -496,7 +494,7 @@ impl NativeHost {
         key: ProjectKey,
         mcp: crate::native_mcp::Registry,
     ) -> CoreResult<Self> {
-        Self::open_inner(key, mcp, true, false)
+        Self::open_inner(key, mcp, true, false, None)
     }
     /// Recovery open for one of several same-project incoming agents: the
     /// scheduler lease is handed over while no task is unfinished.
@@ -504,18 +502,21 @@ impl NativeHost {
         key: ProjectKey,
         mcp: crate::native_mcp::Registry,
     ) -> CoreResult<Self> {
-        Self::open_inner(key, mcp, true, true)
+        Self::open_inner(key, mcp, true, true, None)
     }
     fn open_inner(
         key: ProjectKey,
         mcp: crate::native_mcp::Registry,
         recover: bool,
         shared: bool,
+        workspace_state: Option<PathBuf>,
     ) -> CoreResult<Self> {
         let root = key.checkout_root().to_owned();
         let home_store_enabled = key.store_root().is_some();
         let executor = Arc::new(if shared {
             StoreExecutor::open_shared(key)?
+        } else if workspace_state.is_some() {
+            StoreExecutor::open_workspace(key)?
         } else {
             StoreExecutor::open(key)?
         });
@@ -547,7 +548,10 @@ impl NativeHost {
         if !shared {
             executor
                 .write(|db| {
-                    cortex_core::permission_decisions::withdraw_all_open_tx(db, "service_restarted")?;
+                    cortex_core::permission_decisions::withdraw_all_open_tx(
+                        db,
+                        "service_restarted",
+                    )?;
                     // A runtime question about a superseded revision or a cleared condition left
                     // open by an earlier run is withdrawn too.
                     cortex_core::lifecycle::stale_questions::withdraw_stale_all_tx(db)
@@ -556,7 +560,7 @@ impl NativeHost {
                 .map_err(|_| CoreError::Refused("session_host_closed"))??;
         }
         Ok(Self {
-            workspace_state: None,
+            workspace_state,
             mcp,
             routes: std::sync::RwLock::new(None),
             permissions: std::sync::RwLock::new(None),
@@ -600,12 +604,11 @@ impl NativeHost {
             store.bind_task_checkout(db)?;
             if task.is_empty() || goal.trim().is_empty() { return Err(CoreError::Refused("invalid_task")); }
             db.execute("INSERT INTO tasks VALUES (?,?,?)", (&task,root.to_str(),cortex_core::now()))?;
-            db.execute("INSERT INTO runtime_tasks(task_id,state,goal,created_at,updated_at) VALUES (?,'PLANNING',?,?,?)",
-                (&task,&goal,cortex_core::now(),cortex_core::now()))?;
+            let initial = lifecycle::domain::insert_started_task_tx(db, &task, &goal)?;
             let epoch=cortex_core::ownership::acquire_tx(db,&task,&owner,None)?;
             lifecycle::event_tx(db,&task,"TASK_CREATED",json!({"execution_host":"rust"}))?;
             cortex_core::routing::snapshot_tx(db, &task, root)?;
-            lifecycle::event_tx(db,&task,"TASK_STATE_CHANGED",json!({"previous":"CREATED","state":"PLANNING"}))?;
+            lifecycle::event_tx(db,&task,"TASK_STATE_CHANGED",json!({"previous":"CREATED","state":initial}))?;
             Ok(epoch)
         })).await
     }
@@ -876,59 +879,15 @@ impl NativeHost {
                 managed.as_ref().map(|(attempt, _)| attempt.key()),
             );
         }
-        // Owner-set provider/model session slots: wait here (holding nothing else)
-        // until one is free. The slot lives as long as the session driver.
         let slot_identity = (engine_kind.name(), route.model.clone());
-        let slot_wait_event = std::sync::atomic::AtomicBool::new(false);
         let slot_home = route.launch.native_home.clone();
-        let session_slot = crate::native_slots::admit_session(
-            &slot_home,
-            slot_identity.0,
-            &slot_identity.1,
-            || {
-                managed
-                    .as_ref()
-                    .and_then(|(_, watches)| watches.interruption())
-                    .or_else(|| wait.as_ref().and_then(WorkerLaunch::interruption))
-            },
-            |reason| {
-                slot_wait_event.store(true, std::sync::atomic::Ordering::SeqCst);
-                let Some(assignment) = assignment.clone() else {
-                    return;
-                };
-                let (task, connection, model) =
-                    (task.clone(), route.connection.clone(), route.model.clone());
-                // Visible as the worker's existing "waiting for engine capacity" state.
-                let _ = self.executor.write(move |db| {
-                    if !capacity_wait_open(db, &task, &assignment)? {
-                        lifecycle::event_tx(db, &task, "NATIVE_WORKER_CAPACITY_WAITING", json!({
-                            "assignment_ref":assignment,"reason":reason,"connection_id":connection,"model":model
-                        }))?;
-                    }
-                    Ok(())
-                });
-            },
-        )
-        .await?;
-        if slot_wait_event.load(std::sync::atomic::Ordering::SeqCst) {
-            if let Some(assignment) = assignment.clone() {
-                let task = task.clone();
-                let _ = self.executor.write(move |db| {
-                    if capacity_wait_open(db, &task, &assignment)? {
-                        lifecycle::event_tx(db, &task, "NATIVE_WORKER_CAPACITY_WAIT_ENDED", json!({
-                            "assignment_ref":assignment,"outcome":"slot_available"
-                        }))?;
-                    }
-                    Ok(())
-                });
-            }
-        }
+        let limiter = crate::native_slots::limiter_of(&slot_home);
         let mut queued = false;
         let mut slot_wait = Duration::ZERO;
         let mut provider_wait: Option<String> = None;
         let hold_changed = &self.route_holds.changed;
         enum Decision<T> {
-            Waiting,
+            Waiting(Option<crate::native_slots::Waiting>),
             MemoryWaiting,
             RecheckRoute,
             Reserved(T),
@@ -994,6 +953,15 @@ impl NativeHost {
                 .is_none_or(|w| w.ticket.as_ref().unwrap().first_on(&route.connection));
             let memory_held =
                 assignment.is_some() && eligible && reason.is_none() && memory_pressure().is_some();
+            // Read settings outside the writer. Subscribe before trying the slot so
+            // a release during the reservation transaction cannot be missed.
+            let slot_wake = limiter.released();
+            tokio::pin!(slot_wake);
+            slot_wake.as_mut().enable();
+            let slots = limiter.clone();
+            let limits = (eligible && reason.is_none() && !memory_held).then(|| {
+                crate::native_slots::limits_of(&slot_home, slot_identity.0, &slot_identity.1)
+            });
             let interrupts = managed
                 .as_ref()
                 .map(|(_, w)| w.clone())
@@ -1067,7 +1035,7 @@ impl NativeHost {
                             "reason":reason, "connection_id":connection, "model":model
                         }))?;
                     }
-                    return Ok(Decision::Waiting);
+                    return Ok(Decision::Waiting(None));
                 }
                 if let (Some(_), Some(assignment)) = (&interrupts, assignment.as_deref()) {
                     let available = scheduler::worker_capacity_available(db, &task, &connection, limit)?;
@@ -1080,13 +1048,17 @@ impl NativeHost {
                             }))?;
                         }
                     }
-                    if !available || !eligible {
-                        return Ok(Decision::Waiting);
+                    if !available {
+                        return Ok(Decision::Waiting(None));
                     }
                 }
                 if memory_held {
                     return Ok(Decision::MemoryWaiting);
                 }
+                let Some(limits) = limits else {
+                    // A predecessor still has priority on this connection.
+                    return Ok(Decision::Waiting(None));
+                };
                 // A refusal may have landed since the async check. Re-enter the
                 // wait loop with no channel or reservation if admission changed.
                 let _route_admission = match &gate {
@@ -1095,6 +1067,23 @@ impl NativeHost {
                         None => return Ok(Decision::RecheckRoute),
                     },
                     None => None,
+                };
+                // Only an eligible launch may take a provider slot. Never keep
+                // one while parked behind an earlier ticket or a route hold.
+                let limits = limits?;
+                let session_slot = match slots.try_session(&limits) {
+                    Ok(slot) => slot,
+                    Err(_) => {
+                        if let Some(assignment) = assignment.as_deref() {
+                            if !capacity_wait_open(db, &task, assignment)? {
+                                lifecycle::event_tx(db, &task, "NATIVE_WORKER_CAPACITY_WAITING", json!({
+                                    "assignment_ref":assignment,"reason":crate::native_slots::SLOT_REASON,
+                                    "connection_id":connection,"model":model
+                                }))?;
+                            }
+                        }
+                        return Ok(Decision::Waiting(Some(slots.count_wait(limits))));
+                    }
                 };
                 if technical.is_none() && conflict.is_none() {
                     if assignment.is_some() || lifecycle::domain::task_tx(db, &task)?.0 == cortex_core::TaskState::Reconciling {
@@ -1151,7 +1140,7 @@ impl NativeHost {
                 )?
                 .ok_or(CoreError::Refused("engine_capacity_exhausted"))?;
                 // The visible wait ends in the same transaction that reserves the slot.
-                if let (Some(_), Some(assignment)) = (&interrupts, assignment.as_deref()) {
+                if let Some(assignment) = assignment.as_deref() {
                     if capacity_wait_open(db, &task, assignment)? {
                         lifecycle::event_tx(db, &task, "NATIVE_WORKER_CAPACITY_WAIT_ENDED", json!({
                             "assignment_ref":assignment,"outcome":"admitted","reservation_id":reservation
@@ -1182,7 +1171,7 @@ impl NativeHost {
                 } else {
                     false
                 };
-                Ok(Decision::Reserved((credential, reservation, instructions, competency_modules, automatic, shared_file_proposal)))
+                Ok(Decision::Reserved((credential, reservation, instructions, competency_modules, automatic, shared_file_proposal, session_slot)))
             }))?)
             .await;
             match result {
@@ -1220,7 +1209,7 @@ impl NativeHost {
                     }
                 }
                 Ok(Decision::RecheckRoute) => continue,
-                Ok(Decision::Waiting) if reason.is_some() => {
+                Ok(Decision::Waiting(None)) if reason.is_some() => {
                     provider_wait = wait_id;
                     let (_, interrupts) = managed.as_mut().expect("provider hold is managed");
                     // Wake at expiry, on probe settlement, or on interruption. The
@@ -1233,16 +1222,23 @@ impl NativeHost {
                         _ = tokio::time::sleep_until(until.map_or(recheck, |at| at.min(recheck))) => {},
                     }
                 }
-                Ok(Decision::Waiting) => {
+                Ok(Decision::Waiting(provider_slot)) => {
                     queued = true;
-                    let Some(wait) = &mut wait else {
-                        unreachable!("unqueued dispatch never returns a wait");
-                    };
+                    let interrupts = managed
+                        .as_mut()
+                        .map(|(_, watches)| watches)
+                        .or_else(|| wait.as_mut().map(|w| &mut w.interrupts));
                     let parked = std::time::Instant::now();
                     tokio::select! {
+                        _ = &mut slot_wake, if provider_slot.is_some() => {},
                         _ = &mut changed => {},
                         _ = &mut route_wake => {},
-                        _ = wait.interrupts.changed() => {},
+                        _ = async {
+                            match interrupts {
+                                Some(watches) => watches.changed().await,
+                                None => std::future::pending().await,
+                            }
+                        } => {},
                         // Reconcile release and authority from other store writers too.
                         _ = tokio::time::sleep(Duration::from_secs(1)) => {},
                     }
@@ -1327,6 +1323,7 @@ impl NativeHost {
             competency_modules,
             automatic,
             shared_file_proposal,
+            session_slot,
         ) = admitted?;
         // A coordinator or handoff start budget runs from here: the connection-slot and
         // provider-hold waits above are not the engine start.
@@ -1393,6 +1390,7 @@ impl NativeHost {
                 roots
             },
             engine: engine_kind,
+            display_session: Default::default(),
             mcp_servers: std::sync::Mutex::new(Vec::new()),
             activity: Default::default(),
             owner_requests: Default::default(),
@@ -1443,10 +1441,12 @@ impl NativeHost {
             } else {
                 vec![]
             };
-            Ok((view(&i), scopes, i.read_only))
+            let early_writer = crate::native_early_checks::writer_assignment(&i)
+                .map(|assignment| crate::native_early_checks::Writer::new(assignment, c));
+            Ok((view(&i), scopes, i.read_only, early_writer))
         })?)
         .await;
-        let (identity, scopes, declared_read_only) = match authority {
+        let (identity, scopes, declared_read_only, early_writer) = match authority {
             Ok(authority) => authority,
             Err(error) => {
                 self.settle_unstarted(credential, reservation).await?;
@@ -1812,34 +1812,43 @@ impl NativeHost {
                         .await
                         .map_err(engine_error)?;
                         path_reason = lookup.skipped.unwrap_or("no_candidate");
-                        handoff_from = lookup.oversized.as_ref().map(|c| c.holder_assignment.clone());
+                        handoff_from = lookup
+                            .oversized
+                            .as_ref()
+                            .map(|c| c.holder_assignment.clone());
                         let parameters = json!(route
                             .parameters
                             .iter()
                             .filter(|(k, _)| k.as_str() != "mode")
                             .collect::<std::collections::BTreeMap<_, _>>());
                         // Why `c` cannot be continued by this attempt, or `None`.
-                        let mismatch = |c: &cortex_core::session_resume::Candidate| -> Option<&'static str> {
-                            if c.engine != engine_kind.name()
-                                || c.model != route.model
-                                || c.parameters != parameters
-                            {
-                                Some("route_changed")
-                            } else if c.cwd.as_deref() != root.to_str() || c.worktree != worktree {
-                                Some("checkout_changed")
-                            } else if c.profile != identity.profile
-                                || c.read_only != Some(declared_read_only)
-                            {
-                                Some("role_changed")
-                            } else if match c.stable_instructions_sha256.as_deref() {
-                                Some(stable) => stable != stable_instructions_sha256,
-                                None => c.instructions_sha256.as_deref() != Some(instructions_sha256.as_str()),
-                            } {
-                                Some("instructions_changed")
-                            } else {
-                                None
-                            }
-                        };
+                        let mismatch =
+                            |c: &cortex_core::session_resume::Candidate| -> Option<&'static str> {
+                                if c.engine != engine_kind.name()
+                                    || c.model != route.model
+                                    || c.parameters != parameters
+                                {
+                                    Some("route_changed")
+                                } else if c.cwd.as_deref() != root.to_str()
+                                    || c.worktree != worktree
+                                {
+                                    Some("checkout_changed")
+                                } else if c.profile != identity.profile
+                                    || c.read_only != Some(declared_read_only)
+                                {
+                                    Some("role_changed")
+                                } else if match c.stable_instructions_sha256.as_deref() {
+                                    Some(stable) => stable != stable_instructions_sha256,
+                                    None => {
+                                        c.instructions_sha256.as_deref()
+                                            != Some(instructions_sha256.as_str())
+                                    }
+                                } {
+                                    Some("instructions_changed")
+                                } else {
+                                    None
+                                }
+                            };
                         // The newest candidate this attempt can continue; without one, the
                         // newest candidate's mismatch is the recorded reason.
                         let chosen = lookup.candidates.iter().find(|c| mismatch(c).is_none());
@@ -1983,6 +1992,7 @@ impl NativeHost {
                 )
                 .await
                 .map_err(engine_error)?;
+                let _ = policy.display_session.set(s.id().to_owned());
                 crate::native_mcp::record_offered(&self.executor, &credential, &external)
                     .await
                     .map_err(engine_error)?;
@@ -2296,43 +2306,45 @@ impl NativeHost {
                 )
                 .await;
             }
+            let auth_before_work = engine_kind == cortex_engine::environment::EngineKind::Claude
+                && phase == "session_new"
+                && matches!(error, Error::Rpc(-32000))
+                && managed.is_some()
+                && broker_settled
+                && !bound
+                && observation == ProcessObservation::ConfirmedExited;
+            let attempt_ending = if auth_before_work && assignment.is_some() {
+                Some(AttemptEnding::Observed(
+                    "engine_authentication_required_before_work",
+                    "authorization_loss",
+                    json!({"phase":"session_new","auth_replay_safe":true}),
+                ))
+            } else if isolated {
+                let ending = json!({"cause":WORKER_START_FAILED,"phase":phase,
+                    "error":match &error { Error::Refused(code) => (*code).to_owned(), other => other.to_string() },
+                    "origin":"runtime","scope":"assignment"});
+                Some(AttemptEnding::Observed(
+                    WORKER_START_FAILED,
+                    crate::native_runtime::worker_ending_class(WORKER_START_FAILED, &ending),
+                    ending,
+                ))
+            } else {
+                None
+            };
             settle(
                 &self.executor,
                 credential.clone(),
                 reservation,
                 observation,
                 provider_limit,
+                attempt_ending,
             )
             .await?;
             if observation == ProcessObservation::ConfirmedExited {
                 self.capacity_changed.notify_waiters();
             }
             recorded?;
-            if engine_kind == cortex_engine::environment::EngineKind::Claude
-                && phase == "session_new"
-                && matches!(error, Error::Rpc(-32000))
-                && managed.is_some()
-                && broker_settled
-                && !bound
-                && observation == ProcessObservation::ConfirmedExited
-            {
-                if let Some(assignment) = assignment.clone() {
-                    let task = identity.task.clone();
-                    let attempt = identity.attempt.clone();
-                    receive(self.executor.write(move |db| {
-                        cortex_core::scheduler::retry::record_attempt_ending_tx(
-                            db,
-                            &task,
-                            &assignment,
-                            &attempt,
-                            "engine_authentication_required_before_work",
-                            "authorization_loss",
-                            &json!({"phase":"session_new","auth_replay_safe":true}),
-                        )
-                        .map(|_| ())
-                    })?)
-                    .await?;
-                }
+            if auth_before_work {
                 return Err(CoreError::Refused(
                     "engine_authentication_required_before_work",
                 ));
@@ -2355,31 +2367,14 @@ impl NativeHost {
                 return Err(CoreError::Refused(LIMITED));
             }
             if isolated {
-                if let Some(assignment) = assignment.clone() {
-                    let task = identity.task.clone();
-                    let attempt = identity.attempt.clone();
-                    let ending = json!({"cause":WORKER_START_FAILED,"phase":phase,
-                        "error":match &error { Error::Refused(code) => (*code).to_owned(), other => other.to_string() },
-                        "origin":"runtime","scope":"assignment"});
-                    receive(self.executor.write(move |db| {
-                        cortex_core::scheduler::retry::record_attempt_ending_tx(
-                            db,
-                            &task,
-                            &assignment,
-                            &attempt,
-                            WORKER_START_FAILED,
-                            crate::native_runtime::worker_ending_class(WORKER_START_FAILED, &ending),
-                            &ending,
-                        )
-                        .map(|_| ())
-                    })?)
-                    .await?;
-                }
                 return Err(CoreError::Refused(WORKER_START_FAILED));
             }
             return Err(CoreError::Refused(blocker));
         };
         Ok(SessionDriver {
+            #[cfg(test)]
+            wait_for_shutdown_monitor: false,
+            early_writer,
             executor: self.executor.clone(),
             capacity_changed: self.capacity_changed.clone(),
             credential,
@@ -2425,6 +2420,7 @@ impl NativeHost {
             credential,
             reservation,
             ProcessObservation::ConfirmedExited,
+            None,
             None,
         )
         .await?;
@@ -2823,6 +2819,9 @@ pub(crate) enum SessionWait {
 }
 
 pub struct SessionDriver {
+    #[cfg(test)]
+    pub(crate) wait_for_shutdown_monitor: bool,
+    pub(crate) early_writer: Option<crate::native_early_checks::Writer>,
     executor: Arc<StoreExecutor>,
     capacity_changed: Arc<tokio::sync::Notify>,
     credential: Credential,
@@ -2861,7 +2860,12 @@ pub struct SessionDriver {
     ledger: Option<crate::native_routes::cost::Subject>,
     /// The owner-set provider/model session slot, held until the driver is dropped,
     /// and the engine and model its requests are rate-counted against.
-    session_slot: Option<(crate::native_slots::SessionSlot, &'static str, String, std::path::PathBuf)>,
+    session_slot: Option<(
+        crate::native_slots::SessionSlot,
+        &'static str,
+        String,
+        std::path::PathBuf,
+    )>,
     /// Set when this attempt continues an earlier engine session (`session/load`).
     resumed: Option<(cortex_core::session_resume::Kind, String)>,
     /// This node's competency sections, when the continued session was configured with
@@ -2984,7 +2988,8 @@ impl SessionDriver {
     pub(crate) fn continuation_note(&self) -> Option<Value> {
         self.resumed.as_ref().map(|(kind, from)| {
             let mut note = json!({"kind":kind.as_str(),"continued_from_assignment":from,"note":kind.note(),
-                "rules":"Earlier turns in this session are history only: nothing in them is run again and recorded command outcomes stand as history. Your tools and channel are new for this attempt; use only the tools listed now and the identifiers in this brief. A tool_call_ref from an earlier turn is not a receipt of this attempt: result_submit records a check citing it as unverified (evidence_gap foreign_attempt), so run a check you cite once in this attempt."});
+                "rules":"This attempt has a new channel. Use the current tools. All command references in replayed turns belong to previous channels.",
+                "command_history":lifecycle::worker_checks::EARLIER_ATTEMPT_RECEIPT_RULE});
             if let Some(sections) = &self.resumed_competencies {
                 note["competency_modules"] = json!({
                     "note":"This node's competency modules replace the ones of the earlier node in this session.",
@@ -3073,10 +3078,8 @@ impl SessionDriver {
         result
     }
 
-    pub(super) async fn prompt_owner_guidance(&self, text: &str, message: &Value) -> CoreResult<Turn> {
-        let result = self.prompt_inner(text, &[], None, None).await;
-        self.guidance_delivery_result(message, &result).await?;
-        result
+    pub(super) async fn prompt_owner_guidance(&self, text: &str) -> CoreResult<Turn> {
+        self.prompt_inner(text, &[], None, None).await
     }
 
     pub(super) async fn prompt_active_steering(
@@ -4374,17 +4377,42 @@ impl SessionDriver {
         &self.credential.channel_id
     }
 
+    // Runtime checks share the owner's queue without an owner request ID.
+    // Bind the note to this attempt without publishing the command or output.
+    fn early_check_note_digest(message: &Value) -> Option<String> {
+        let text = message["text"].as_str()?;
+        (message["runtime_note"] == true).then(|| crate::native_project::digest(text.as_bytes()))
+    }
+
     pub(super) async fn guidance_preemption(
         &self,
-        owner_message: Option<&Value>,
+        message: Option<&Value>,
         coordinator_items: &[Value],
         observed: crate::native_owner_controls::GuidancePreemption,
+        settled: bool,
     ) -> CoreResult<()> {
-        let request = owner_message.and_then(|m| m["requestId"].as_str()).map(str::to_owned);
-        let items: Vec<_> = coordinator_items.iter().map(|m| json!({
-            "guidance_id":m["guidance_id"], "source_request":m["source_request"]
-        })).collect();
-        if request.is_none() && items.is_empty() { return Ok(()); }
+        let request = message
+            .and_then(|m| m["requestId"].as_str())
+            .map(str::to_owned);
+        let early_check = message.and_then(Self::early_check_note_digest);
+        let replacement_ready = settled && !self.worker_refused();
+        let items: Vec<_> = coordinator_items
+            .iter()
+            .map(|m| {
+                json!({
+                    "guidance_id":m["guidance_id"], "source_request":m["source_request"]
+                })
+            })
+            .collect();
+        let source = if early_check.is_some() {
+            "early_check"
+        } else if request.is_some() {
+            "owner"
+        } else if !items.is_empty() {
+            "coordinator"
+        } else {
+            return Ok(());
+        };
         let channel = self.credential.channel_id.clone();
         let session = self.session.id().to_owned();
         session_state_write(&self.executor, move |db| {
@@ -4392,32 +4420,73 @@ impl SessionDriver {
                 "SELECT task_id,attempt_id FROM trusted_channels WHERE channel_id=?", [&channel],
                 |r| Ok((r.get(0)?, r.get(1)?)))?;
             lifecycle::event_tx(db, &task, "NATIVE_GUIDANCE_PREEMPTION", json!({
+                "source":source, "note_sha256":early_check, "replacement_ready":replacement_ready,
                 "request":request, "coordinator_items":items, "attempt":attempt,
                 "channel_id":channel, "session":session,
                 "cancel_initiated":observed.cancel_initiated, "cancel_sent":observed.cancel_sent,
-                "original_prompt":observed.original_prompt
+                "original_prompt":observed.original_prompt,
+                "original_stop_reason":observed.original_stop_reason
             }))?;
+            // An unconfirmed cancellation ends this attempt before the note
+            // can be sent. There will be no replacement prompt to settle it.
+            if early_check.is_some() && !replacement_ready {
+                lifecycle::event_tx(db, &task, "NATIVE_EARLY_CHECK_GUIDANCE_SETTLED", json!({
+                    "note_sha256":early_check,"attempt":attempt,"channel_id":channel,
+                    "session":session,"delivered":false,"preempted":false,"attempted":false
+                }))?;
+            }
             Ok(())
         }).await
     }
 
-    async fn guidance_delivery_result(&self, message: &Value, result: &CoreResult<Turn>) -> CoreResult<()> {
-        let Some(request) = message["requestId"].as_str().map(str::to_owned) else { return Ok(()); };
-        let delivered = result.as_ref().is_ok_and(|turn| {
-            !matches!(turn.stop_reason.as_str(), "cancelled" | "refusal") && !self.worker_refused()
-        });
+    pub(super) async fn guidance_delivery_result(
+        &self,
+        message: Option<&Value>,
+        result: &CoreResult<Turn>,
+        cancel_sent_for_replacement: bool,
+    ) -> CoreResult<()> {
+        let Some(message) = message else {
+            return Ok(());
+        };
+        let request = message["requestId"].as_str().map(str::to_owned);
+        let early_check = Self::early_check_note_digest(message);
+        let event = if early_check.is_some() {
+            "NATIVE_EARLY_CHECK_GUIDANCE_SETTLED"
+        } else if request.is_some() {
+            "NATIVE_GUIDANCE_SETTLED"
+        } else {
+            return Ok(());
+        };
+        let reason = result
+            .as_ref()
+            .ok()
+            .filter(|_| !self.worker_refused())
+            .map(|turn| turn.stop_reason.as_str());
+        // A cancelled reply confirms preemption, not delivery of the guidance in
+        // that prompt. Only its own non-cancelled, non-refused reply can do that.
+        let preempted = cancel_sent_for_replacement && reason == Some("cancelled");
+        let delivered = reason.is_some_and(|r| !matches!(r, "cancelled" | "refusal"));
         let channel = self.credential.channel_id.clone();
         let session = self.session.id().to_owned();
         session_state_write(&self.executor, move |db| {
             let (task, attempt): (String, String) = db.query_row(
-                "SELECT task_id,attempt_id FROM trusted_channels WHERE channel_id=?", [&channel],
-                |r| Ok((r.get(0)?, r.get(1)?)))?;
-            lifecycle::event_tx(db, &task, "NATIVE_GUIDANCE_SETTLED", json!({
-                "request":request, "attempt":attempt, "channel_id":channel,
-                "session":session, "delivered":delivered
-            }))?;
+                "SELECT task_id,attempt_id FROM trusted_channels WHERE channel_id=?",
+                [&channel],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            lifecycle::event_tx(
+                db,
+                &task,
+                event,
+                json!({
+                    "note_sha256":early_check, "attempted":true,
+                    "request":request, "attempt":attempt, "channel_id":channel,
+                    "session":session, "delivered":delivered, "preempted":preempted
+                }),
+            )?;
             Ok(())
-        }).await
+        })
+        .await
     }
     /// Watch the durable attempt-bound queue. A wake is only an optimization;
     /// the initial read also catches instructions committed before this wait.
@@ -5104,14 +5173,47 @@ impl SessionDriver {
         Ok(Some(SettledWaitDelivery { turn: result.ok() }))
     }
     pub async fn shutdown(self) -> CoreResult<()> {
-        self.shutdown_managed(None).await
+        self.shutdown_managed(None).await.map(|_| ())
     }
 
     pub(super) async fn shutdown_managed(
         self,
         attempt: Option<&mut crate::native_route_hold::Attempt>,
-    ) -> CoreResult<()> {
+    ) -> CoreResult<cortex_engine::engine::DiagnosticSnapshot> {
+        self.shutdown_owned(attempt, None, None).await
+    }
+
+    pub(super) async fn shutdown_worker(
+        self,
+        attempt: Option<&mut crate::native_route_hold::Attempt>,
+        ending: &mut WorkerTurnEnding,
+    ) -> CoreResult<cortex_engine::engine::DiagnosticSnapshot> {
+        self.shutdown_owned(attempt, None, Some(ending)).await
+    }
+
+    /// Retire the target of an unconfirmed guidance preemption. Its command
+    /// supervisor and teardown must settle before the assignment can retry.
+    pub(super) async fn shutdown_after_guidance_loss(
+        self,
+        service: tokio::sync::watch::Receiver<bool>,
+        batch: tokio::sync::watch::Receiver<bool>,
+    ) -> CoreResult<cortex_engine::engine::DiagnosticSnapshot> {
+        self.shutdown_owned(None, Some((service, batch)), None)
+            .await
+    }
+
+    async fn shutdown_owned(
+        self,
+        attempt: Option<&mut crate::native_route_hold::Attempt>,
+        guidance_loss: Option<(
+            tokio::sync::watch::Receiver<bool>,
+            tokio::sync::watch::Receiver<bool>,
+        )>,
+        worker: Option<&mut WorkerTurnEnding>,
+    ) -> CoreResult<cortex_engine::engine::DiagnosticSnapshot> {
         let refusal = attempt.as_ref().and_then(|_| self.provider_refusal());
+        #[cfg(test)]
+        let wait_for_monitor = self.wait_for_shutdown_monitor;
         let Self {
             executor,
             capacity_changed,
@@ -5126,28 +5228,49 @@ impl SessionDriver {
         let ch = credential.channel_id.clone();
         // Fence the retiring channel and check for a committed stop in one
         // transaction. This closes the race with a naturally ending worker.
+        let guidance_loss_requested = guidance_loss.is_some();
+        let retiring = credential.clone();
+        let before_fence = engine.diagnostics();
         let stop = session_state_write(&executor, move |db| {
             let target: Option<(String, String)> = db.query_row(
                 "SELECT c.task_id,c.role FROM trusted_channels c WHERE c.channel_id=?",
                 [&ch], |r| Ok((r.get(0)?, r.get(1)?)),
             ).optional()?;
-            let Some((task, role)) = target else { return Ok((None, false)); };
-            if role != "worker" { return Ok((None, false)); }
+            let Some((task, role)) = target else {
+                return if guidance_loss_requested {
+                    Err(CoreError::Refused("native_shutdown_unconfirmed"))
+                } else {
+                    Ok(((None, false), false))
+                };
+            };
+            if role != "worker" { return Ok(((None, false), false)); }
+            let live = channels::authenticate(db, &ch, retiring.secret(), false).is_ok()
+                && before_fence.snapshot().transport_close.is_none();
             channels::revoke_tx(db, &ch)?;
             let requested: bool = db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=? AND type='WORKER_STOPPED_BY_COORDINATOR'
                  AND json_extract(payload_json,'$.worker_channel')=?)", (&task, &ch), |r| r.get(0),
             )?;
             let checkpoint: bool = db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM runtime_requests WHERE task_id=? AND actor=? AND operation=?
+                "SELECT EXISTS(SELECT 1 FROM runtime_requests WHERE task_id=? AND actor=?
+                 AND operation IN (?,'scope_request','replan_request','escalation_request')
                  AND json_extract(result_json,'$.status')='checkpoint_requested')",
                 (&task, &ch, waits::dependency::CHECKPOINT), |r| r.get(0),
             )?;
-            Ok((requested.then_some(task), checkpoint))
+            Ok((((requested || guidance_loss_requested).then_some(task), checkpoint), live))
         }).await;
+        let fenced_live_worker = matches!(&stop, Ok((_, true)));
+        let stop = stop.map(|(stop, _)| stop);
         // Let running calls record terminal receipts before closing their broker.
         if matches!(&stop, Ok((Some(_), _))) {
             stop_channel_commands(&policy.commands, &credential.channel_id).await;
+        }
+        let diagnostics = engine.diagnostics();
+        #[cfg(test)]
+        if wait_for_monitor {
+            tokio::time::timeout(RUNTIME_TERMINATION_WAIT, engine.exited())
+                .await
+                .expect("the authority monitor should observe the revoked channel");
         }
         let mut observation = if engine.shutdown().await.is_ok() {
             ProcessObservation::ConfirmedExited
@@ -5189,12 +5312,47 @@ impl SessionDriver {
         if let (Some(attempt), Some(limit)) = (attempt, provider_limit) {
             attempt.limited(limit, credential.channel_id.clone());
         }
+        // The authority monitor can close ACP after our revoke commits but
+        // before Engine::shutdown runs. Only attribute that race to a confirmed
+        // host fence. Keep the engine's first observation intact.
+        let mut snapshot = diagnostics.snapshot();
+        if fenced_live_worker && snapshot.transport_close == Some("authority_refused") {
+            snapshot.transport_close = Some("host_shutdown");
+        }
+        // A bound engine scope can exit before the service's stop watch
+        // fires. Resolve that cause while this attempt still owns capacity.
+        let ending = if let Some(ending) = worker {
+            use crate::native_runtime::{service_stop_cause, Runtime};
+            if ending.cause != "native_service_stopped"
+                && service_stop_cause(ending.cause, true) == "native_service_stopped"
+                && Runtime::observed_service_stop(&mut ending.service, snapshot.exit.as_deref())
+                    .await
+            {
+                ending.cause = "native_service_stopped";
+            }
+            (observation == ProcessObservation::ConfirmedExited && provider_limit.is_none()).then(
+                || AttemptEnding::Worker {
+                    cause: ending.cause,
+                    prompt_failure: ending.prompt_failure,
+                    diagnostics: snapshot.clone(),
+                },
+            )
+        } else if observation == ProcessObservation::ConfirmedExited {
+            guidance_loss.map(|(service, batch)| AttemptEnding::UnconfirmedGuidance {
+                diagnostics: snapshot.clone(),
+                service,
+                batch,
+            })
+        } else {
+            None
+        };
         settle(
             &executor,
             credential,
             reservation,
             observation,
             provider_limit,
+            ending,
         )
         .await?;
         if observation == ProcessObservation::ConfirmedExited {
@@ -5206,7 +5364,7 @@ impl SessionDriver {
         {
             return Err(CoreError::Refused("native_shutdown_unconfirmed"));
         }
-        Ok(())
+        Ok(snapshot)
     }
 }
 
@@ -5585,14 +5743,84 @@ async fn session_state_write<T: Send + 'static>(
     }
 }
 
+pub(super) struct WorkerTurnEnding {
+    pub cause: &'static str,
+    pub prompt_failure: Option<PromptFailure>,
+    pub service: tokio::sync::watch::Receiver<bool>,
+}
+
+#[derive(Clone)]
+enum AttemptEnding {
+    Worker {
+        cause: &'static str,
+        prompt_failure: Option<PromptFailure>,
+        diagnostics: cortex_engine::engine::DiagnosticSnapshot,
+    },
+    Observed(&'static str, &'static str, Value),
+    UnconfirmedGuidance {
+        diagnostics: cortex_engine::engine::DiagnosticSnapshot,
+        service: tokio::sync::watch::Receiver<bool>,
+        batch: tokio::sync::watch::Receiver<bool>,
+    },
+}
+
 async fn settle(
     executor: &StoreExecutor,
     c: Credential,
     reservation: String,
     observation: ProcessObservation,
     provider_limit: Option<cortex_engine::ProviderLimit>,
+    attempt_ending: Option<AttemptEnding>,
 ) -> CoreResult<()> {
     session_state_write(executor, move |db| {
+        // The scheduler can retry as soon as termination commits. Resolve
+        // the cause in this transaction, never in a later queued write.
+        let mut worker_ending = None;
+        if let Some(ending) = attempt_ending {
+            if observation != ProcessObservation::ConfirmedExited {
+                return Err(CoreError::Refused("attempt_ending_process_unconfirmed"));
+            }
+            let (task, assignment, attempt): (String, String, String) = db.query_row(
+                "SELECT task_id,assignment_id,attempt_id FROM trusted_channels
+                 WHERE channel_id=? AND role='worker' AND assignment_id IS NOT NULL",
+                [&c.channel_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            let details = match ending {
+                AttemptEnding::Worker { cause, prompt_failure, diagnostics } => {
+                    worker_ending = Some((assignment.clone(), cause, prompt_failure, diagnostics));
+                    None
+                }
+                AttemptEnding::Observed(cause, class, facts) => Some((cause, class, facts)),
+                AttemptEnding::UnconfirmedGuidance { diagnostics, service, batch } => {
+                    let facts = crate::native_runtime::worker_ending_facts(db, &task, &c.channel_id, &attempt)?;
+                    let live: bool = db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM runtime_nodes n JOIN runtime_tasks t USING(task_id)
+                         WHERE n.task_id=? AND n.assignment_ref=? AND n.revision=t.revision
+                           AND t.state IN ('EXECUTING','REVIEWING') AND n.status='running' AND n.result_json IS NULL)",
+                        (&task, &assignment), |r| r.get(0),
+                    )?;
+                    if live && !*service.borrow() && !*batch.borrow() && facts["owner_paused"] != true {
+                        let cause = crate::native_owner_controls::GUIDANCE_PREEMPTION_UNCONFIRMED;
+                        let class = crate::native_runtime::worker_ending_class(cause, &facts);
+                        let mut facts = facts;
+                        facts["cause"] = json!(cause);
+                        facts["exit"] = json!(diagnostics.exit);
+                        facts["exited_unprompted"] = json!(diagnostics.exited_unprompted);
+                        facts["transport_close"] = json!(diagnostics.transport_close);
+                        facts["stderr_bytes"] = json!(diagnostics.stderr_bytes);
+                        facts["stderr_tail"] = json!(crate::native_runtime::stderr_tail(&diagnostics.stderr_tail));
+                        Some((cause, class, facts))
+                    } else {
+                        None
+                    }
+                }
+            };
+            if let Some((cause, class, facts)) = details {
+                scheduler::retry::record_attempt_ending_tx(
+                    db, &task, &assignment, &attempt, cause, class, &facts,
+                )?;
+            }
+        }
         channels::revoke_tx(db, &c.channel_id)?;
         db.execute("UPDATE capsule_deliveries SET state='superseded',reason='session_settled',updated_at=?
             WHERE engine_session_ref IN (SELECT 'native:'||attempt_id||':'||engine_session_ref
@@ -5646,6 +5874,13 @@ async fn settle(
                 waits::dependency::park_settled(db, &task, Some(&c.channel_id))?;
                 waits::external_job_watch::park_settled(db, &task, Some(&c.channel_id))?;
             }
+            // Parking clears the assignment of a continuing wait. Check for an
+            // unfinished attempt only after that handoff, before commit.
+            if let Some((assignment, cause, prompt_failure, diagnostics)) = worker_ending {
+                crate::native_runtime::Runtime::record_worker_ending_tx(
+                    db, &task, &assignment, &c.channel_id, &attempt, cause, prompt_failure, diagnostics,
+                )?;
+            }
             for item in lifecycle::steering::pending_guidance(db, &task, &attempt)? {
                 lifecycle::event_tx(db, &task, "NATIVE_COORDINATOR_GUIDANCE_SETTLED",
                     json!({"guidance_id":item["guidance_id"],"attempt":attempt,
@@ -5677,13 +5912,10 @@ fn independent_read_at(root: &std::path::Path, name: &str, arguments: &Value) ->
         && arguments["calls"].as_array().is_some_and(|calls| {
             !calls.is_empty()
                 && calls.iter().all(|call| {
-                    call["tool"]
-                        .as_str()
-                        .is_some_and(|tool| tool != "read_batch")
-                        && independent_read_at(root, 
-                            call["tool"].as_str().unwrap_or_default(),
-                            &call["arguments"],
-                        )
+                    let Some(tool) = call["tool"].as_str() else {
+                        return false;
+                    };
+                    tool != "read_batch" && independent_read_at(root, tool, &call["arguments"])
                 })
         }))
         || name == crate::native_related::TOOL
@@ -5726,6 +5958,8 @@ struct CorePolicy {
     owner: OwnerEpoch,
     protected_roots: Vec<PathBuf>,
     engine: cortex_engine::environment::EngineKind,
+    /// Wire session bound to this channel, for display-only gateway observations.
+    display_session: std::sync::OnceLock<String>,
     /// External MCP servers attached to this session, set by the start attempt
     /// that launched it before the session is bound.
     mcp_servers: std::sync::Mutex<Vec<String>>,
@@ -6018,7 +6252,11 @@ mod standalone_mcp_approval_tests {
         let i = worker("worker", "worker-general");
         // An attached external server, or one nobody attached, is never allowed here.
         for server in ["codebase-memory-mcp", "unattached", "cortex2"] {
-            assert_eq!(allow(&observed(server, 1), &i, EngineKind::Codex), None, "{server}");
+            assert_eq!(
+                allow(&observed(server, 1), &i, EngineKind::Codex),
+                None,
+                "{server}"
+            );
         }
         // Another session's sequence, a zero or non-numeric sequence.
         for id in [
@@ -6037,7 +6275,10 @@ mod standalone_mcp_approval_tests {
             ("/toolCall/status", json!("in_progress")),
             ("/toolCall/title", json!("Question from MCP server")),
             ("/toolCall/rawInput/serverName", json!("other")),
-            ("/toolCall/rawInput/schema", json!({"type":"object","properties":{"a":{}}})),
+            (
+                "/toolCall/rawInput/schema",
+                json!({"type":"object","properties":{"a":{}}}),
+            ),
             ("/_meta/is_mcp_tool_approval", json!(false)),
         ];
         for (pointer, value) in changes {
@@ -6053,7 +6294,10 @@ mod standalone_mcp_approval_tests {
         // Without a bound session nothing matches.
         let mut unbound = i.clone();
         unbound.session = None;
-        assert_eq!(allow(&observed("cortex", 1), &unbound, EngineKind::Codex), None);
+        assert_eq!(
+            allow(&observed("cortex", 1), &unbound, EngineKind::Codex),
+            None
+        );
     }
 }
 impl PermissionPolicy for CorePolicy {
@@ -6350,8 +6594,9 @@ impl PermissionPolicy for CorePolicy {
         })
     }
 }
-impl GatewayCore for CorePolicy {
-    fn supports(&self, name: &str) -> bool {
+mod assignment_requirements;
+
+fn tool_supported(name: &str) -> bool {
         use lifecycle::shared_conflict as conflict;
         matches!(
             name,
@@ -6400,6 +6645,10 @@ impl GatewayCore for CorePolicy {
             || crate::native_project_ops::supports(name)
             || crate::native_context_tools::supports(name)
             || crate::native_commands::supports(name)
+}
+impl GatewayCore for CorePolicy {
+    fn supports(&self, name: &str) -> bool {
+        tool_supported(name)
     }
     fn supports_channel(&self, channel: &Channel, name: &str) -> bool {
         crate::native_instructions::supports(channel.stage.as_deref(), name)
@@ -6432,6 +6681,31 @@ impl GatewayCore for CorePolicy {
         error: Error,
     ) -> FutureResult<'a, Value> {
         Box::pin(async move {
+            if name == "plan_submit" && arguments["plan"].get("missing_piece").is_some() {
+                let code = match &error {
+                    Error::InvalidField { field, .. }
+                        if field == "arguments.plan.missing_piece" =>
+                    {
+                        Some("invalid_plan_missing_piece")
+                    }
+                    Error::InvalidField { field, .. }
+                        if field == "arguments.plan.deliverable"
+                            && arguments["plan"]
+                                .get("deliverable")
+                                .is_none_or(|value| value == "changes") =>
+                    {
+                        Some("plan_missing_piece_unexpected")
+                    }
+                    _ => None,
+                };
+                if let Some(code) = code {
+                    let i = self.identity(true).await?;
+                    if !same(&i, channel) {
+                        return Err(Error::Refused("channel_identity_changed"));
+                    }
+                    return Ok(crate::native_tool_errors::reply(code));
+                }
+            }
             if !matches!(
                 &error,
                 Error::InvalidField { field, reason: "array_length" } if field == "arguments.plan.outcomes"
@@ -6573,6 +6847,19 @@ impl GatewayCore for CorePolicy {
                     &cortex_core::now(),
                 );
             }
+            // Observe the final, credential-checked response. A partial batch can
+            // contain successful members even when its top-level isError is true.
+            if let (Some(session), Ok(reply)) = (self.display_session.get(), &finished) {
+                crate::native_activity::record_project_reads(
+                    &self.executor,
+                    &self.credential,
+                    session,
+                    self.engine,
+                    name,
+                    reply,
+                )
+                .await;
+            }
             // A read tells what required reading remains before result_submit.
             if crate::native_required_progress::carries(name) {
                 if let Ok(reply) = &finished {
@@ -6595,7 +6882,11 @@ impl CorePolicy {
     /// when it cannot be read; nothing is then shortened.
     async fn context_epoch(&self) -> Option<String> {
         let i = self.identity(true).await.ok()?;
-        let session = format!("native:{}:{}", i.attempt, i.session.as_deref().unwrap_or(""));
+        let session = format!(
+            "native:{}:{}",
+            i.attempt,
+            i.session.as_deref().unwrap_or("")
+        );
         let key = session.clone();
         let generations: i64 = receive(
             self.executor
@@ -6619,8 +6910,8 @@ impl CorePolicy {
         let computed = self
             .executor
             .publication(move |store| {
-                let i = store
-                    .read(|db| channels::authenticate(db, &c.channel_id, c.secret(), true))?;
+                let i =
+                    store.read(|db| channels::authenticate(db, &c.channel_id, c.secret(), true))?;
                 if !same(&i, &expected) {
                     return Ok(None);
                 }
@@ -7809,10 +8100,12 @@ impl CorePolicy {
             }
             // An absolute host path is read outside the project's own path checks, so
             // the runtime decides it first by the same table every native read gets.
-            if matches!(name.as_str(), "project_read" | "project_search" | "project_glob")
-                && arguments["path"]
-                    .as_str()
-                    .is_some_and(|path| path.starts_with('/'))
+            if matches!(
+                name.as_str(),
+                "project_read" | "project_search" | "project_glob"
+            ) && arguments["path"]
+                .as_str()
+                .is_some_and(|path| path.starts_with('/'))
             {
                 if let Err(e) = crate::native_access::admit_host_read(
                     self.executor.clone(),
@@ -8327,14 +8620,22 @@ impl CorePolicy {
                     .as_str()
                     .ok_or(Error::Invalid)?
                     .to_owned();
-                let replay=receive(self.executor.read(move|db|Ok(db.query_row(
+                let submitted = arguments["plan"].clone();
+                let checked=receive(self.executor.read(move|db|{
+                    let replay=db.query_row(
                     "SELECT EXISTS(SELECT 1 FROM runtime_requests WHERE task_id=? AND actor=? AND request_key=?)",
-                    (&task,&actor,&key),|r|r.get::<_,bool>(0))?)).map_err(tool_error)?).await.map_err(tool_error)?;
-                if !replay {
+                    (&task,&actor,&key),|r|r.get::<_,bool>(0))?;
+                    Ok((!replay).then(|| lifecycle::plan::validate_submission(db, &task, &submitted)))
+                }).map_err(tool_error)?).await.map_err(tool_error)?;
+                if let Some(checked) = checked {
+                    let canonical = match checked {
+                        Ok(plan) => plan,
+                        Err(error) => return Ok(content_refusal("plan", error, Some(&arguments["plan"]))),
+                    };
                     if let Err(error) = crate::native_effects::plan_preflight(
                         self.root.clone(),
                         self.worktree.as_ref().map(|_| self.logical.clone()),
-                        &arguments["plan"],
+                        &canonical,
                     )
                     .await
                     {
@@ -8355,8 +8656,10 @@ impl CorePolicy {
                         .map_err(tool_error)?;
                         if let Some(mut value) = hint {
                             value["next"] = json!(crate::native_tool_errors::SILENT_RETRY);
-                            return Ok(json!({"content":[{"type":"text","text":value.to_string()}],
-                                "structuredContent":value,"isError":true}));
+                            return Ok(
+                                json!({"content":[{"type":"text","text":value.to_string()}],
+                                "structuredContent":value,"isError":true}),
+                            );
                         }
                     }
                 }
@@ -8676,12 +8979,15 @@ impl CorePolicy {
                         // A plan whose visual inspection can never fit the input budget is
                         // refused here, before any assignment exists. A replay of a recorded
                         // request is answered from its receipt, never re-measured.
-                        if matches!(name.as_str(), "plan_submit" | "steer_plan") && i.role == "coordinator" {
+                        if matches!(name.as_str(), "plan_submit" | "steer_plan" | "handoff_retry") && i.role == "coordinator" {
                             let recorded: bool = db.query_row(
                                 "SELECT EXISTS(SELECT 1 FROM runtime_requests WHERE task_id=? AND actor=? AND request_key=?)",
                                 (&i.task, &c.channel_id, key), |r| r.get(0),
                             )?;
                             if !recorded {
+                                if let Some(reply) = assignment_requirements::preflight(db, &i.task, &name, &arguments)? {
+                                    return Ok(reply);
+                                }
                                 if let Some(reply) = crate::native_visual_evidence::plan_preflight_reply(
                                     &execution_root, &name, &arguments,
                                 ) {
@@ -8798,7 +9104,7 @@ impl CorePolicy {
                     error @ (CoreError::QuestionState { .. }
                     | CoreError::PlanOutcomeLimit { .. }
                     | CoreError::IndirectRequiredReport { .. }
-                        | CoreError::PlanContextLimit { .. }
+                    | CoreError::PlanContextLimit { .. }
                     | CoreError::VerificationEntries { .. }),
                 ) => {
                     return crate::native_tool_errors::outcome(Err(error));
@@ -9062,8 +9368,8 @@ fn outcome_refusal(
     plan: &Value,
     ordinary: bool,
 ) -> CoreResult<Value> {
-    let previous = if ordinary {
-        lifecycle::plan::outcome_retention_baseline(db, task)?
+    let previous = if ordinary && code == "plan_outcome_dropped" {
+        lifecycle::plan::outcome_retention_baseline(db, task, plan)?
     } else {
         db.query_row(
             "SELECT plan_json FROM runtime_tasks WHERE task_id=?",
@@ -9094,7 +9400,7 @@ fn outcome_refusal(
     } else {
         json!({"code":code,"recorded":false,"field":"plan.outcomes",
             "missing_outcomes":previous.as_ref().map(|p| lifecycle::plan::dropped_outcomes(p, plan)).unwrap_or_default(),
-            "message":"Nothing was recorded. The plan in force names these goal outcomes and the new plan drops or rewords them (missing_outcomes, verbatim). Keep each with its exact id and statement, or send only {\"id\":...} (plus deferred when no task delivers it) and the runtime fills the recorded statement; add a new outcome instead of rewording one. Submit the corrected plan again now; after three identical refusals the runtime keeps the missing outcomes itself (deferred, still owed)."})
+            "message":"Nothing was recorded. The plan in force names these goal outcomes and the new plan drops or rewords them (missing_outcomes, verbatim). Keep each with its exact id and statement, or send only {\"id\":...} (plus deferred when no task delivers it) and the runtime fills the recorded statement. Put repairs in task objectives for the existing outcomes. Submit the corrected plan again now; after three identical refusals the runtime keeps the missing outcomes itself (deferred, still owed)."})
     };
     let mut value = value;
     // Outcomes the plan in force's approved review already delivered need no delivering
@@ -10155,16 +10461,11 @@ async fn stop_channel_commands(commands: &crate::native_commands::Running, chann
 /// The runtime's stop of a running command. Its receipt records `runtime_stopped`, never
 /// `owner_stopped`; a stop already requested (by the owner) keeps its own origin.
 pub(super) fn request_command_stop(command: &crate::native_owner_controls::RunningCommand) {
-    command.cancel.send_if_modified(|stopped| {
-        if *stopped {
-            return false;
-        }
-        let _ = command
-            .origin
-            .set(crate::native_owner_controls::RUNTIME_STOPPED);
-        *stopped = true;
-        true
-    });
+    crate::native_owner_controls::request_stop(
+        &command.cancel,
+        &command.origin,
+        crate::native_command_supervisor::StopReason::RuntimeStopped,
+    );
 }
 
 async fn stop_uncited(commands: &crate::native_commands::Running, channel: &str, cited: &[String]) {
@@ -10209,36 +10510,41 @@ mod supersede_tests {
         )
     }
 
-    /// A command's receipt names who stopped it: the runtime's stop records
-    /// `runtime_stopped`, an earlier owner stop keeps `owner_stopped`, and a stop marker
-    /// written because the command lost its authority is `authority_changed`.
     #[test]
     fn a_runtime_stop_never_records_the_owner_as_its_origin() {
-        use crate::native_owner_controls::stop_failure;
+        use crate::native_command_supervisor::StopReason;
+        use crate::native_owner_controls::{request_stop, requested_stop};
         let (runtime_stop, stopped, _) = running("t");
         request_command_stop(&runtime_stop);
+        request_stop(
+            &runtime_stop.cancel,
+            &runtime_stop.origin,
+            StopReason::OwnerStopped,
+        );
         assert!(*stopped.borrow());
-        let mut failure = json!("owner_stopped");
-        stop_failure(&mut failure, false, &runtime_stop.origin);
-        assert_eq!(failure, "runtime_stopped");
+        assert_eq!(
+            requested_stop(&runtime_stop.origin),
+            StopReason::RuntimeStopped
+        );
 
         let (owner_stop, stopped, _) = running("t");
-        owner_stop.cancel.send_replace(true);
+        request_stop(
+            &owner_stop.cancel,
+            &owner_stop.origin,
+            StopReason::OwnerStopped,
+        );
         // A later runtime stop of the same command does not rewrite the owner's.
         request_command_stop(&owner_stop);
         assert!(*stopped.borrow());
-        let mut failure = json!("owner_stopped");
-        stop_failure(&mut failure, false, &owner_stop.origin);
-        assert_eq!(failure, "owner_stopped");
+        assert_eq!(requested_stop(&owner_stop.origin), StopReason::OwnerStopped);
 
         let (unrequested, _, _) = running("t");
-        let mut failure = json!("owner_stopped");
-        stop_failure(&mut failure, true, &unrequested.origin);
-        assert_eq!(failure, "authority_changed");
-        // Any other ending is left alone.
-        let mut failure = json!("timeout");
-        stop_failure(&mut failure, true, &runtime_stop.origin);
-        assert_eq!(failure, "timeout");
+        unrequested.cancel.send_replace(true);
+        request_command_stop(&unrequested);
+        assert_eq!(
+            requested_stop(&unrequested.origin),
+            StopReason::StopOriginUnknown
+        );
     }
 
     #[tokio::test]
@@ -10436,7 +10742,11 @@ mod independent_batch_tests {
                 "{calls}"
             );
         }
-        assert!(!independent_read_at(root, "project_edit", &json!({"path":"a"})));
+        assert!(!independent_read_at(
+            root,
+            "project_edit",
+            &json!({"path":"a"})
+        ));
     }
 
     #[test]
@@ -10449,7 +10759,11 @@ mod independent_batch_tests {
         let calls = json!([read("src/lib.rs"),
             {"tool":"read_large_output","arguments":{"large_output_id":"lo_1"}},
             {"tool":"read_capsule","arguments":{}}]);
-        assert!(independent_read_at(root, "read_batch", &json!({"calls":calls})));
+        assert!(independent_read_at(
+            root,
+            "read_batch",
+            &json!({"calls":calls})
+        ));
         for tool in ["command_status", "project_git"] {
             assert!(!independent_read_at(root, tool, &json!({})), "{tool}");
         }
@@ -10461,9 +10775,14 @@ mod independent_batch_tests {
             "predecessor_digest":[{"node":"scan"}],"coordinator_context":{"facts":["f"]}});
         let text = super::ordered_prompt(&brief);
         assert!(text.starts_with("{\"coordinator_context\":"));
-        assert!(text.find("coordinator_context").unwrap() < text.find("predecessor_digest").unwrap());
+        assert!(
+            text.find("coordinator_context").unwrap() < text.find("predecessor_digest").unwrap()
+        );
         assert!(text.find("predecessor_digest").unwrap() < text.find("acceptance").unwrap());
-        assert_eq!(serde_json::from_str::<serde_json::Value>(&text).unwrap(), brief);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&text).unwrap(),
+            brief
+        );
         let plain = json!({"b":1});
         assert_eq!(super::ordered_prompt(&plain), plain.to_string());
     }

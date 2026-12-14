@@ -55,11 +55,20 @@ export function ComposerStatus(props: ComposerStatusProps) {
   const now = () => ({ tone: props.tone, who: props.who, what: props.what });
   const [shown, setShown] = createSignal(untrack(now));
   let hold: ReturnType<typeof setTimeout> | undefined;
+  // The tone whose move away from waiting is still being held. A prop that changes every second (the elapsed
+  // time) re-runs this effect; anchoring the hold to the transition, not to the last prop change, keeps it from
+  // being restarted forever, which left the capsule showing a wait that had already ended.
+  let holding: StatusTone | undefined;
   createEffect(on(now, next => {
-    clearTimeout(hold);
     const prev = untrack(shown);
-    if (prev.tone === "waiting" && FLAPPY.has(next.tone) && next.tone !== "waiting") hold = setTimeout(() => setShown(now()), STEADY_MS);
-    else setShown(next);
+    if (prev.tone === "waiting" && FLAPPY.has(next.tone) && next.tone !== "waiting") {
+      if (holding === next.tone) return;
+      clearTimeout(hold); holding = next.tone;
+      hold = setTimeout(() => { hold = undefined; holding = undefined; setShown(now()); }, STEADY_MS);
+      return;
+    }
+    clearTimeout(hold); hold = undefined; holding = undefined;
+    setShown(next);
   }, { defer: true }));
   onCleanup(() => clearTimeout(hold));
   const objective = () => props.objective ? sentenceCase(props.objective) : undefined;

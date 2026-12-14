@@ -43,7 +43,7 @@ fn scratch_output_name(name: &str) -> bool {
 fn scratch_trace(db: &Path, task: &str) -> Res<crate::json::Value> {
     let row = native::query(db, &format!("SELECT
         CASE json_extract(result_json,'$.handle.profile')
-          WHEN 'codex_scratch' THEN 'codex_scratch'
+          WHEN 'read_only' THEN 'read_only'
           WHEN 'development' THEN 'development'
           WHEN 'guarded' THEN 'guarded'
           ELSE CASE WHEN json_type(result_json,'$.handle') IS NULL THEN 'unbound' ELSE 'other' END
@@ -172,6 +172,7 @@ impl J {
             vec![("task", s(workspace_task))],
         );
         let mut task = String::new();
+        let mut reference = String::new();
         let ready = self.wait("scratch_payload_ready", 90, |_| {
             if task.is_empty() {
                 let id = native::query(&db, &format!("SELECT e.runtime_task_id
@@ -186,18 +187,25 @@ impl J {
                 }
                 task = id;
             }
-            let output = native::query(&db, &format!("SELECT json_extract(result_json,'$.handle.output')
-                FROM runtime_requests WHERE operation='command_run'
+            let binding = native::query(&db, &format!("SELECT json_extract(result_json,'$.handle.output'),
+                    hex(json_extract(result_json,'$.tool_call_ref'))
+                FROM runtime_requests q WHERE operation='command_run'
                 AND request_key='scratch-command-control' AND task_id='{task}'
-                AND json_extract(result_json,'$.handle.profile')='codex_scratch'
+                AND json_extract(result_json,'$.handle.profile')='read_only'
                 AND json_extract(result_json,'$.handle.reference')=json_extract(result_json,'$.tool_call_ref')
+                AND EXISTS(SELECT 1 FROM runtime_events s WHERE s.task_id=q.task_id
+                    AND s.type='NATIVE_SESSION_CONFIGURED'
+                    AND json_extract(s.payload_json,'$.channel_id')=q.actor
+                    AND json_extract(s.payload_json,'$.read_only')=1)
                 AND json_extract(result_json,'$.settled') IS NOT 1"))?;
-            if output.is_empty() {
+            if binding.is_empty() {
                 return Ok(false);
             }
-            if !scratch_output_name(&output) {
+            let (output, command) = binding.split_once('|').ok_or("scratch_payload_handle_invalid")?;
+            if !scratch_output_name(output) || command.is_empty() || !command.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return Err("scratch_payload_handle_invalid".into());
             }
+            reference = command.to_owned();
             let file = db.with_file_name(&task).join(".native-output").join(output);
             match File::open(file) {
                 Ok(file) => scratch_ready(file).map_err(|e| format!("scratch_payload_read:{}", e.kind())),
@@ -242,9 +250,11 @@ impl J {
             self.wait("scratch_payload_stopped", 30, |j| {
                 Ok(j.store_count(project, &format!("SELECT count(*) FROM runtime_requests WHERE operation='command_run'
                     AND request_key='scratch-command-control' AND task_id='{task}'
-                    AND json_extract(result_json,'$.profile')='codex_scratch' AND json_extract(result_json,'$.settled')=1
+                    AND hex(json_extract(result_json,'$.tool_call_ref'))='{reference}'
+                    AND json_extract(result_json,'$.profile')='read_only' AND json_extract(result_json,'$.settled')=1
+                    AND json_extract(result_json,'$.complete')=0
                     AND json_extract(result_json,'$.failure')='owner_stopped'
-                    AND trim(json_extract(result_json,'$.output'),char(10))='scratch-control-ready'"))? == 1)
+                    AND json_extract(result_json,'$.output')='scratch-control-ready'||char(10)"))? == 1)
             })?;
             self.step(
                 "command_stop",

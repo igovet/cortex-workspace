@@ -99,6 +99,95 @@ fn ask(
 
 const TECH: &str = "Run the full Storybook suite before closing?";
 
+#[test]
+fn owner_takeover_recovers_only_committed_routing_decisions() {
+    use cortex_core::{channels, lifecycle::question_routing as routing, ownership};
+
+    for outcome in ["ask_owner", "retry", "interrupted"] {
+        let project = Project::new();
+        let store = project.open();
+        let owner = TaskMachine::new(&store).create("t", "goal", "old").unwrap();
+        planning(&store, "t");
+        let key = store
+            .write(|db| {
+                routing::stage(
+                    db,
+                    "t",
+                    routing::Request {
+                        kind: "integration",
+                        facts: json!({}),
+                        ordered_actions: &[("retry", "Retry"), ("keep_both", "Keep both")],
+                        required_literals: vec![],
+                        opening: json!({}),
+                        retry: true,
+                    },
+                )?;
+                let attempt = routing::begin(db, "t", &owner)?.unwrap();
+                if outcome != "interrupted" {
+                    let channel = channels::issue_tx(
+                        db,
+                        "t",
+                        &owner,
+                        channels::Principal::TechnicalRecovery {
+                            request: &attempt.key,
+                            action: attempt.action,
+                        },
+                    )?;
+                    channels::bind_session_tx(db, &channel, "author")?;
+                    let identity =
+                        channels::authenticate(db, &channel.channel_id, channel.secret(), true)?;
+                    let mut args = json!({"decision":outcome,"reason":"Integration interrupted"});
+                    if outcome == "ask_owner" {
+                        args["question"] = json!({
+                            "text":"Which result should we keep?",
+                            "options":[
+                                {"action":"retry","label":"Retry integration"},
+                                {"action":"keep_both","label":"Keep both results"}
+                            ]
+                        });
+                    }
+                    channels::record_technical_recovery_tx(
+                        db,
+                        &identity,
+                        &channel.channel_id,
+                        &args,
+                    )?;
+                }
+                Ok(attempt.key)
+            })
+            .unwrap();
+        drop(store);
+        let store = project.open();
+        store
+            .write(|db| {
+                let next = ownership::acquire_tx(db, "t", "new", Some(owner.epoch))?;
+                assert!(!routing::admitted(db, "t", &key, "retry")?);
+                let resumed = routing::begin(db, "t", &next)?;
+                if outcome == "interrupted" {
+                    let fresh = resumed.unwrap();
+                    assert_ne!(fresh.key, key);
+                    assert!(routing::admitted(db, "t", &fresh.key, "retry")?);
+                } else {
+                    assert!(resumed.is_none());
+                    assert!(!routing::pending(db, "t")?);
+                    if outcome == "retry" {
+                        assert_eq!(domain::task_tx(db, "t")?.0, TaskState::Planning);
+                    }
+                }
+                assert!(routing::begin(db, "t", &next)?.is_none());
+                Ok(())
+            })
+            .unwrap();
+        let opened = events(&store, "t", "USER_QUESTION_REQUESTED");
+        if outcome == "ask_owner" {
+            assert_eq!(opened.len(), 1);
+            assert_eq!(opened[0]["technical_recovery_request"], key);
+        } else {
+            assert!(opened.is_empty());
+        }
+    }
+}
+
 fn tech_args() -> Value {
     json!({"question":TECH,"options":["Run the full suite","Skip it"],"recommended":2,"decision_kind":"technical"})
 }
@@ -222,7 +311,10 @@ fn a_process_question_is_refused_and_a_genuine_owner_decision_is_asked() {
             "coverage",
             "The independent review left 506 required files uncovered. Continue in parts or stop?",
         ),
-        ("uncommitted", "Commit the uncommitted files before closing?"),
+        (
+            "uncommitted",
+            "Commit the uncommitted files before closing?",
+        ),
         ("worktree", "Keep the worktree copy of the old attempt?"),
     ] {
         let args = json!({"question":question,"options":["Continue","Stop"],"recommended":1,
@@ -245,4 +337,57 @@ fn a_process_question_is_refused_and_a_genuine_owner_decision_is_asked() {
     let reply = ask(&s, &p, "t", "genuine", genuine).unwrap();
     assert_eq!(reply["state"], "WAITING_USER", "{reply}");
     assert_eq!(open_questions(&s, "t"), 1);
+}
+
+#[test]
+fn recovery_cards_are_refused_before_wait_but_owner_recovery_decisions_wait() {
+    use cortex_core::lifecycle::owner_gate;
+    for (i, question) in [
+        "Как продолжить работу после остановки?",
+        "Продолжить сейчас уже выбранным вами способом?",
+        "How should the task continue after the stop?",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let p = Project::new();
+        let s = p.open();
+        TaskMachine::new(&s).create("t", "goal", "owner").unwrap();
+        planning(&s, "t");
+        let args = json!({"question":question,"options":[{"label":"Retry now"},{"label":"Make a different plan"},{"label":"Retry later"}],"recommended":2,"owner_decision_kind":"ambiguous_goal","why_only_owner":"The task stopped."});
+        assert_eq!(
+            ask(&s, &p, "t", &format!("recovery{i}"), args)
+                .unwrap_err()
+                .code(),
+            owner_gate::PROCESS_MATTER
+        );
+        assert_eq!(open_questions(&s, "t"), 0);
+        assert!(events(&s, "t", "USER_QUESTION_REQUESTED").is_empty());
+        s.read(|db| {
+            assert_eq!(domain::task_tx(db, "t")?.0, TaskState::Planning);
+            Ok(())
+        })
+        .unwrap();
+    }
+    for (i, (question, kind)) in [
+        (
+            "Should the product retry recovery after a network failure?",
+            "product_choice",
+        ),
+        ("May I access the recovery account?", "access"),
+        ("Is it safe to restart the recovery system?", "legal_safety"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let p = Project::new();
+        let s = p.open();
+        TaskMachine::new(&s).create("t", "goal", "owner").unwrap();
+        planning(&s, "t");
+        let args = json!({"question":question,"options":["Retry now","Do not retry"],"recommended":2,"owner_decision_kind":kind,"why_only_owner":"Only the owner can decide."});
+        owner_gate::require_request(&args).unwrap();
+        let reply = ask(&s, &p, "t", &format!("owner{i}"), args).unwrap();
+        assert_eq!(reply["state"], "WAITING_USER");
+        assert_eq!(open_questions(&s, "t"), 1);
+    }
 }

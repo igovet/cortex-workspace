@@ -28,7 +28,9 @@ function machine(count = 1, options: { open?: boolean; beforeQuestion?: string }
   const rows = (task: string) => [row(task, 0, "user", `Owner words for ${task}`),
     row(task, 1, "assistant", options.beforeQuestion ?? `Before the question for ${task}.`), row(task, 2, "assistant", `Coordinator reply for ${task}.`)];
   const question = (exec: string) => options.open
-    ? wireDecision({ decisionId: `d-${exec}`, executionId: exec, prompt: `Which branch for ${exec}?`, createdAt: at(2), conversationSequence: position(1), conversationTieBreaker: "01" } as Partial<WireDecision>)
+    ? wireDecision({ decisionId: `d-${exec}`, executionId: exec, prompt: `Which branch for ${exec}?`, createdAt: at(2), conversationSequence: position(1), conversationTieBreaker: "01",
+      // A follow-up question has its own identity even if the prompt is repeated.
+      ...(snapshot.decisions === newer && { decisionId: `next-${exec}`, questionId: `next-q-${exec}` }) } as Partial<WireDecision>)
     : wireDecision({ decisionId: `d-${exec}`, executionId: exec, prompt: `Which branch for ${exec}?`, status: "answered", answerText: "main",
       createdAt: at(2), answeredAt: at(2), conversationSequence: position(1), conversationTieBreaker: "01", allowedOperations: [] } as Partial<WireDecision>);
   const holds: { history?: Promise<void>; byTask?: Record<string, Promise<void>>; decisions?: Promise<void>; facts?: Promise<void>; board?: Promise<void> } = {};
@@ -243,6 +245,44 @@ it("shows confirmed conversation and questions while worker and result facts are
   } finally { wait.release(); stop(); }
 });
 
+it("loads a cold restored task's own worker facts without reopening the route", async () => {
+  const svc = machine(2);
+  const capabilities = hold(), workerFacts = hold();
+  const caps = svc.s.answers["service.capabilities"]!;
+  svc.s.answers["service.capabilities"] = async raw => {
+    await capabilities.done;
+    return { ...await caps(raw) as object, nativeTaskDeltas: true };
+  };
+  const workerReads: string[][] = [];
+  const answer = svc.s.answers["machine.call"]!;
+  svc.s.answers["machine.call"] = async raw => {
+    const { op, params } = raw as { op: string; params?: { taskIds?: string[] } };
+    if (op === "workers" && params?.taskIds?.length) {
+      workerReads.push(params.taskIds);
+      await workerFacts.done;
+      return { ok: true, result: [workerOf("reviewer", "task-1", "exec-1", "code-reviewer")] };
+    }
+    return answer(raw);
+  };
+  writeBoards(localStorage, "owner", [{ project: { projectId: "p", name: "Project", repository: "/p",
+    openBranch: "", defaultBranch: "", activated: true }, items: svc.tasks, product: { tasks: {}, sprints: [] } }]);
+  const { root, stop } = open(svc, "task-1", localStorage);
+  try {
+    await vi.waitFor(() => expect(feed()?.getAttribute("aria-busy")).toBe("true"));
+    expect(workerReads).toEqual([]);
+    capabilities.release();
+    await waitForCoordinatorReply();
+    expect(feed()?.textContent).toContain("Loading workers and results");
+    expect(root.querySelector(".dock .mc-status")).toBeNull();
+    await vi.waitFor(() => expect(workerReads).toContainEqual(["task-1"]));
+    workerFacts.release();
+    await vi.waitFor(() => expect(root.querySelector(".dock .mc-status")?.textContent ?? "").toContain("Code reviewer"));
+    expect(feed()?.textContent).not.toContain("Loading workers and results");
+    expect(workerReads.flat()).not.toContain("task-2");
+    expect(location.pathname).toBe(`/m/${LOCAL_MACHINE_ID}/t/task-1`);
+  } finally { capabilities.release(); workerFacts.release(); stop(); }
+});
+
 it("does not reveal a cached-board conversation or combine mismatched native revisions", async () => {
   const svc = machine(1, { open: true });
   const board = hold(), history = hold();
@@ -316,6 +356,7 @@ it("uses a running conversation's confirmed revision before asking for its board
     await vi.waitFor(() => expect(updates.some(update => update.kind === "enrichment" && update.update.version === "5"
       && JSON.stringify(update.update).includes("Which branch for exec-1?"))).toBe(true));
     expect(feed()?.querySelector(".dc")?.textContent).toContain("Which branch for exec-1?");
+    expect(feed()?.querySelector("#decision-next-exec-1")).toBeTruthy();
     await settle();
     expect(svc.decisionCalls).toHaveLength(before + 1);
 

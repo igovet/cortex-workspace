@@ -5,6 +5,16 @@
 use crate::{broker, schema, Error, FutureResult, Result};
 use serde_json::{json, Value};
 use std::{path::PathBuf, sync::Arc};
+
+pub const VALIDATION_HINT: &str =
+    "Consult tools_discover for this tool and correct the indicated argument.";
+
+/// The service also reconstructs this message from schema validation before
+/// accepting a client-reported error as Cortex activity.
+pub fn invalid_field_message(field: &str, reason: &str) -> String {
+    format!("invalid_arguments: {field}: {reason}. {VALIDATION_HINT}")
+}
+
 pub struct Credentials {
     pub channel_id: String,
     pub project: PathBuf,
@@ -135,9 +145,9 @@ impl Gateway {
     /// Project file mutations queue behind commands and must not outlive their
     /// own request: they carry the wire cancellation and launch budget.
     pub(crate) fn request_bound_mutation(&self, request: &Value) -> bool {
-        request["params"]["name"]
-            .as_str()
-            .is_some_and(|name| matches!(name, "project_write" | "project_edit") && self.core.supports(name))
+        request["params"]["name"].as_str().is_some_and(|name| {
+            matches!(name, "project_write" | "project_edit") && self.core.supports(name)
+        })
     }
     pub(crate) async fn authorize_read_reply(&self, request: &Value) -> Result<()> {
         let channel = self.core.authenticate(&self.credentials).await?;
@@ -170,6 +180,7 @@ impl Gateway {
                 self.core.supports(name) && self.core.supports_channel(channel, name)
             })
         });
+        schema::describe_batch_members(&mut tools);
         Ok(tools)
     }
     pub(crate) async fn expected_tools(&self) -> Result<Vec<String>> {
@@ -207,18 +218,24 @@ impl Gateway {
         Some(match r {
             Ok(result) => json!({"jsonrpc":"2.0","id":id,"result":result}),
             Err(Error::Refused(code)) => {
-                // A named refusal keeps the authority code and adds its stable reason.
+                // MCP clients differ in whether they surface JSON-RPC `error.data`.
+                // Keep the structured code and put the same stable correction in the
+                // message so OpenCode can recover from tool refusals.
+                let hint = refusal_hint(code);
                 json!({"jsonrpc":"2.0","id":id,"error":{"code":-32001,
-                    "message":format!("authority_refused: {code}"),
-                    "data":{"code":code,"retryable":false,"hint":refusal_hint(code)}}})
+                    "message":format!("authority_refused: {code}: {hint}"),
+                    "data":{"code":code,"retryable":false,"hint":hint}}})
             }
             Err(Error::InvalidField { field, reason }) => {
-                json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":"invalid_arguments","data":{"code":"invalid_arguments","field":field,"reason":reason,"hint":"Consult tools_discover for this tool and correct the indicated argument."}}})
+                json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,
+                    "message":invalid_field_message(&field, reason),
+                    "data":{"code":"invalid_arguments","field":field,"reason":reason,"hint":VALIDATION_HINT}}})
             }
             Err(Error::Invalid) => {
-                json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":"invalid_arguments",
-                    "data":{"code":"invalid_arguments","retryable":false,
-                        "hint":"The arguments do not match this tool's advertised inputSchema. Read the tool's live schema (tools_discover with its name) and send only its exact properties within their bounds."}}})
+                let hint = "The arguments do not match this tool's advertised inputSchema. Read the tool's live schema (tools_discover with its name) and send only its exact properties within their bounds.";
+                json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,
+                    "message":format!("invalid_arguments: {hint}"),
+                    "data":{"code":"invalid_arguments","retryable":false,"hint":hint}}})
             }
             Err(e) => {
                 json!({"jsonrpc":"2.0","id":id,"error":{"code":match e{Error::Protocol=>-32601,_=>-32001},"message":e.to_string()}})

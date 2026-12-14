@@ -624,7 +624,14 @@ mod tests {
         let probe = PROBES.iter().find(|p| p.name == "nested_sandbox").unwrap();
         assert_eq!(probe.program, "bwrap");
         assert_eq!(probe.args.iter().filter(|a| **a == "bwrap").count(), 1);
-        assert_eq!(probe.args.iter().filter(|a| **a == "--unshare-user").count(), 2);
+        assert_eq!(
+            probe
+                .args
+                .iter()
+                .filter(|a| **a == "--unshare-user")
+                .count(),
+            2
+        );
     }
 
     #[test]

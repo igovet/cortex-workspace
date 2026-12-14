@@ -2,7 +2,7 @@
 //! was retried at once and never counted; a node whose infrastructure failure
 //! persisted waited hourly forever without the owner being told. Both are bounded:
 //! past the budget the runtime decides to keep retrying on a growing delay, and once a
-//! bounded series of those waits is used up it pauses the task itself with a report.
+//! bounded series of waits is used up it requests a grounded delivery decision.
 //! The owner is never asked a process question.
 mod support;
 use cortex_core::{
@@ -33,8 +33,11 @@ fn running(
     attempt: &str,
     channel: &str,
 ) -> CoreResult<()> {
-    db.execute("INSERT INTO runtime_nodes(task_id,revision,node_id,role,objective,dependencies_json,scope_json,stage,status,assignment_ref)
-        VALUES ('t',1,?,'worker-backend-dev','work','[]','[\".\"]','execution','running',?)",(node,assignment))?;
+    let claimed = db.execute("INSERT INTO runtime_nodes(task_id,revision,node_id,role,objective,dependencies_json,scope_json,stage,status,assignment_ref)
+        VALUES ('t',1,?,'worker-backend-dev','work','[]','[\".\"]','execution','running',?)
+        ON CONFLICT(task_id,revision,node_id) DO UPDATE SET status='running',assignment_ref=excluded.assignment_ref
+        WHERE status='pending' AND assignment_ref IS NULL AND result_json IS NULL",(node,assignment))?;
+    assert_eq!(claimed, 1, "retry must reclaim its original pending node");
     db.execute("INSERT INTO delegation_provisioning(idempotency_key,task_id,attempt_id,role_id,step,status,channel_id,engine_session_ref,owner_epoch,created_at,updated_at)
         VALUES (?,'t',?,'worker-backend-dev','ready','terminated',?,?,1,'now','now')",(assignment,attempt,channel,format!("es-{attempt}")))?;
     db.execute("INSERT INTO trusted_channels(channel_id,secret_hash,task_id,principal_thread_id,role,assignment_id,attempt_id,owner_epoch,issued_at)
@@ -80,21 +83,22 @@ fn events(s: &Store, kind: &str) -> Vec<Value> {
 fn seed_retries(s: &Store, class: &str, count: usize) {
     s.write(|db| {
         for i in 0..count {
-            event_tx(db,"t","ASSIGNMENT_RETRIED",json!({"failed_at":10.0+i as f64,"failure_class":class,"node":"n","revision":1,
-                "previous_assignment":format!("old-{i}"),"retry":i+1}))?;
+            event_tx(
+                db,
+                "t",
+                "ASSIGNMENT_RETRIED",
+                json!({"failed_at":10.0+i as f64,"failure_class":class,"node":"n","revision":1,
+                "previous_assignment":format!("old-{i}"),"retry":i+1}),
+            )?;
         }
         Ok(())
     })
     .unwrap();
 }
-/// Lose the running attempt `id` of node `n` (the previous holder of `n` is renamed).
+/// Each retry reclaims the same node. Earlier attempts retain their own provisioning and event history.
 fn lose_node(s: &Store, id: &str, class: &str, now: f64) {
     let (a, x, c) = (format!("a{id}"), format!("x{id}"), format!("c{id}"));
     s.write(|db| {
-        db.execute(
-            "UPDATE runtime_nodes SET node_id=node_id||'_old'||? WHERE node_id='n'",
-            [id],
-        )?;
         running(db, "n", &a, &x, &c)?;
         record_attempt_ending_tx(db, "t", &a, &x, "ended", class, &json!({"cause":"ended"}))?;
         Ok(())
@@ -116,14 +120,27 @@ fn paused_reports(s: &Store) -> Vec<Value> {
     events(s, cortex_core::lifecycle::runtime_pause::EVENT)
 }
 fn state(s: &Store) -> String {
-    s.read(|db| Ok(db.query_row("SELECT state FROM runtime_tasks WHERE task_id='t'", [], |r| r.get(0))?))
-        .unwrap()
+    s.read(|db| {
+        Ok(db.query_row(
+            "SELECT state FROM runtime_tasks WHERE task_id='t'",
+            [],
+            |r| r.get(0),
+        )?)
+    })
+    .unwrap()
 }
 fn resume(s: &Store) {
     s.write(|db| {
-        let owner = db.query_row("SELECT owner_ref,epoch FROM task_owners WHERE task_id='t'", [], |r| {
-            Ok(cortex_core::ownership::OwnerEpoch { owner: r.get(0)?, epoch: r.get(1)? })
-        })?;
+        let owner = db.query_row(
+            "SELECT owner_ref,epoch FROM task_owners WHERE task_id='t'",
+            [],
+            |r| {
+                Ok(cortex_core::ownership::OwnerEpoch {
+                    owner: r.get(0)?,
+                    epoch: r.get(1)?,
+                })
+            },
+        )?;
         let version = cortex_core::lifecycle::domain::pause_version_tx(db, "t")?;
         cortex_core::lifecycle::domain::owner_pause_tx(db, "t", &owner, "resume", true, version)?;
         Ok(())
@@ -133,7 +150,7 @@ fn resume(s: &Store) {
 
 /// Restarts are counted per node lineage since the task last made progress and
 /// capped; past the cap the node waits on a growing delay, and a bounded series of
-/// those waits pauses the task with the runtime's report, never an owner question.
+/// those waits leads to a delivery decision, never a process question.
 #[test]
 fn restart_retries_are_counted_capped_and_reset_by_progress() {
     let (_p, s) = setup();
@@ -167,11 +184,13 @@ fn restart_retries_are_counted_capped_and_reset_by_progress() {
         lose_node(&s, &format!("w{n}"), "runtime_restart", 300.0 + n as f64);
     }
     assert!(open_questions(&s).is_empty());
-    assert_eq!(state(&s), "PAUSED");
-    let report = paused_reports(&s).pop().unwrap();
-    assert_eq!(report["situation"], "worker_infrastructure");
-    assert_eq!(report["reason"], "runtime_restart");
-    assert_eq!(report["node"], "n");
+    assert!(s.write(|db| route_exhausted_tx(db, "t")).unwrap());
+    assert_eq!(state(&s), "WAITING_USER");
+    let report = events(&s, "OWNER_ROUTING_QUESTION_REQUESTED")
+        .pop()
+        .unwrap();
+    assert_eq!(report["facts"]["reason"], "runtime_restart");
+    assert_eq!(report["facts"]["items"], json!(["n"]));
 
     // Progress of the task starts the count again.
     let (_p, s) = setup();
@@ -192,12 +211,26 @@ fn restart_retries_are_counted_capped_and_reset_by_progress() {
     assert!(open_questions(&s).is_empty());
 }
 
-/// After the ordinary budget is spent the runtime keeps retrying on a growing delay
-/// (its recorded decision); after a bounded series of those waits it pauses the task
-/// itself with a report naming the step, the failure and what it tried. No owner
-/// question is opened. The owner's Resume starts a fresh budget.
+/// Prior stores have a pause immediately after the exhausted retry and
+/// retain a timer. Exercise Resume on that exact shape.
+fn legacy_pause(s: &Store, node: &str) {
+    use cortex_core::lifecycle::runtime_pause::{pause_tx, Report};
+    s.write(|db| {
+        db.execute("UPDATE runtime_events SET payload_json=json_set(json_remove(payload_json,'$.infrastructure_exhausted'),'$.infrastructure_wait',json('true'),'$.retry_not_before',?)
+            WHERE id=(SELECT max(id) FROM runtime_events WHERE task_id='t' AND type='ASSIGNMENT_RETRIED')",
+            [9000.0 + infrastructure_wait(INFRASTRUCTURE_WAITS_BEFORE_PAUSE)])?;
+        pause_tx(db, "t", Report {
+            situation:"worker_infrastructure".into(), reason:"worker_lost".into(),
+            node:"n".into(), tried: vec!["automatic retries".into(), "waits".into()],
+            blocked:"worker lost".into(), evidence:json!({"node_id":node}),
+        })?;
+        Ok(())
+    }).unwrap();
+}
+
 #[test]
-fn a_persistent_infrastructure_failure_is_paused_by_the_runtime_with_a_report() {
+fn infrastructure_exhaustion_routes_once_after_independent_work() {
+    use cortex_core::scheduler::{policy::NativePolicy, SchedulingPolicy};
     let (_p, s) = setup();
     seed_retries(&s, "worker_lost", INFRASTRUCTURE_RETRY_CAP);
     lose_node(&s, "1", "worker_lost", 1000.0);
@@ -213,22 +246,65 @@ fn a_persistent_infrastructure_failure_is_paused_by_the_runtime_with_a_report() 
         assert_eq!(state(&s), "EXECUTING", "wait {n} still retries");
     }
     lose_node(&s, "last", "worker_lost", 9000.0);
-    assert_eq!(state(&s), "PAUSED");
+    assert_eq!(state(&s), "EXECUTING");
+    assert!(paused_reports(&s).is_empty());
     assert!(open_questions(&s).is_empty());
+    s.write(|db| {
+        assert!(!NativePolicy::default().may_claim(db, "t", "n")?);
+        node(db, 1, "other", "pending");
+        assert!(!route_exhausted_tx(db, "t")?, "a ready sibling must run first");
+        running(
+            db,
+            "other",
+            "other-worker",
+            "other-attempt",
+            "other-channel",
+        )?;
+        assert!(!route_exhausted_tx(db, "t")?);
+        db.execute(
+            "UPDATE runtime_nodes SET status='completed',result_json='{}' WHERE node_id='other'",
+            [],
+        )?;
+        db.execute("INSERT INTO runtime_requests VALUES ('t','action','c','command_run','digest','{}')", [])?;
+        assert!(!route_exhausted_tx(db, "t")?);
+        db.execute("UPDATE runtime_requests SET result_json='{\"complete\":true}' WHERE task_id='t' AND request_key='action'", [])?;
+        assert!(route_exhausted_tx(db, "t")?);
+        assert!(!route_exhausted_tx(db, "t")?);
+        assert!(db.query_row(
+            "SELECT result_json='{}' FROM runtime_nodes WHERE node_id='other'",
+            [],
+            |row| row.get::<_, bool>(0)
+        )?);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(state(&s), "WAITING_USER");
+    let decisions = events(&s, "OWNER_ROUTING_QUESTION_REQUESTED");
+    assert_eq!(decisions.len(), 1);
+    let request = &decisions[0];
+    assert_eq!(request["kind"], "technical_delivery_scope");
+    assert_eq!(request["facts"]["details"]["node_id"], "n");
+    assert_eq!(
+        request["facts"]["details"]["undelivered"][0]["statement"],
+        "work"
+    );
+    assert_eq!(request["facts"]["reason"], "worker_lost");
+    assert_eq!(request["facts"]["tried"].as_array().unwrap().len(), 2);
+    assert_eq!(request["retry"], true);
     assert!(events(&s, "USER_QUESTION_REQUESTED").is_empty());
-    let report = paused_reports(&s);
-    assert_eq!(report.len(), 1);
-    let report = &report[0];
-    assert_eq!(report["situation"], "worker_infrastructure");
-    assert_eq!(report["node"], "n");
-    assert_eq!(report["decided_by"], "runtime");
-    assert_eq!(report["tried"].as_array().unwrap().len(), 2, "{report}");
-    let message = report["message"].as_str().unwrap();
-    assert!(message.contains("paused the task") && message.contains("What was tried"), "{message}");
-    let paused = events(&s, "OWNER_TASK_PAUSED").pop().unwrap();
-    assert_eq!(paused["initiator"], "runtime");
-    assert_eq!(paused["resumeState"], "EXECUTING");
+}
 
+#[test]
+fn legacy_infrastructure_pause_can_still_resume() {
+    let (_p, s) = setup();
+    seed_retries(
+        &s,
+        "worker_lost",
+        INFRASTRUCTURE_RETRY_CAP + INFRASTRUCTURE_WAITS_BEFORE_PAUSE,
+    );
+    lose_node(&s, "last", "worker_lost", 9000.0);
+    legacy_pause(&s, "n");
+    assert!(!s.write(|db| route_exhausted_tx(db, "t")).unwrap());
     // Resume restores the task and starts a fresh infrastructure budget.
     resume(&s);
     assert_eq!(state(&s), "EXECUTING");
@@ -237,6 +313,104 @@ fn a_persistent_infrastructure_failure_is_paused_by_the_runtime_with_a_report() 
     assert_eq!(r["lineage_infrastructure_retry"], 1, "{r}");
     assert!(r["infrastructure_wait"].is_null());
     assert_eq!(state(&s), "EXECUTING");
+}
+
+#[test]
+fn resume_clears_only_the_exhausted_nodes_timer() {
+    let (_p, s) = setup();
+    seed_retries(
+        &s,
+        "worker_lost",
+        INFRASTRUCTURE_RETRY_CAP + INFRASTRUCTURE_WAITS_BEFORE_PAUSE,
+    );
+    s.write(|db| {
+        db.execute(
+            "INSERT INTO runtime_nodes VALUES ('t',1,'sibling','worker-backend-dev','work','[]','[]','execution','pending',NULL,NULL)",
+            [],
+        )?;
+        event_tx(
+            db,
+            "t",
+            "ASSIGNMENT_RETRIED",
+            json!({"revision":1,"node":"sibling","retry_not_before":15000.0}),
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    lose_node(&s, "last", "worker_lost", 9000.0);
+    legacy_pause(&s, "n");
+    assert_eq!(state(&s), "PAUSED");
+    let deadline = || {
+        s.read(|db| {
+            cortex_core::scheduler::policy::ready_retry_deadline_tx(db, "t", 1, "execution", 9001.0)
+        })
+        .unwrap()
+    };
+    assert_eq!(
+        deadline(),
+        Some(9000.0 + infrastructure_wait(INFRASTRUCTURE_WAITS_BEFORE_PAUSE))
+    );
+    resume(&s);
+    assert_eq!(state(&s), "EXECUTING");
+    assert_eq!(deadline(), Some(15000.0));
+}
+
+#[test]
+fn resume_identifies_the_exact_fix_node_even_for_legacy_pause_reports() {
+    for legacy in [false, true] {
+        let (_p, s) = setup();
+        seed_retries(
+            &s,
+            "worker_lost",
+            INFRASTRUCTURE_RETRY_CAP + INFRASTRUCTURE_WAITS_BEFORE_PAUSE,
+        );
+        s.write(|db| {
+            // Both nodes share lineage n. Its original timer is unrelated.
+            db.execute(
+                "INSERT INTO runtime_nodes VALUES ('t',1,'n','worker-backend-dev','work','[]','[]','execution','pending',NULL,NULL)",
+                [],
+            )?;
+            event_tx(
+                db,
+                "t",
+                "ASSIGNMENT_RETRIED",
+                json!({"revision":1,"node":"n","retry_not_before":15000.0}),
+            )?;
+            running(db, "_fix_1_n", "a", "x", "c")?;
+            Ok(())
+        })
+        .unwrap();
+        retry(&s, "a", "x", 9000.0);
+        legacy_pause(&s, "_fix_1_n");
+        assert_eq!(state(&s), "PAUSED");
+        let report = paused_reports(&s).pop().unwrap();
+        assert_eq!(report["node"], "n");
+        assert_eq!(report["evidence"]["node_id"], "_fix_1_n");
+        if legacy {
+            s.write(|db| {
+                db.execute(
+                    "UPDATE runtime_events SET payload_json=json_remove(payload_json,'$.evidence.node_id')
+                     WHERE task_id='t' AND type='TASK_PAUSED_BY_RUNTIME'",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        }
+        resume(&s);
+        let deadline = s
+            .read(|db| {
+                cortex_core::scheduler::policy::ready_retry_deadline_tx(
+                    db,
+                    "t",
+                    1,
+                    "execution",
+                    9001.0,
+                )
+            })
+            .unwrap();
+        assert_eq!(deadline, Some(15000.0), "legacy={legacy}");
+    }
 }
 
 /// A stopped service records the engine session each running worker held, and the
@@ -319,8 +493,14 @@ fn ask(s: &Store, node_id: &str, class: &str) -> String {
     id
 }
 fn status(s: &Store, id: &str) -> String {
-    s.read(|db| Ok(db.query_row("SELECT status FROM pending_questions WHERE id=?", [id], |r| r.get(0))?))
-        .unwrap()
+    s.read(|db| {
+        Ok(db.query_row(
+            "SELECT status FROM pending_questions WHERE id=?",
+            [id],
+            |r| r.get(0),
+        )?)
+    })
+    .unwrap()
 }
 
 /// A runtime question about a plan revision that a later plan superseded is withdrawn
@@ -344,7 +524,10 @@ fn a_superseded_revision_withdraws_its_runtime_question() {
     .unwrap();
     assert_eq!(status(&s, &id), "superseded");
     let e = events(&s, "RUNTIME_QUESTION_WITHDRAWN");
-    assert_eq!((e[0]["question_id"].as_str(), e[0]["reason"].as_str()), (Some(id.as_str()), Some("plan_superseded")));
+    assert_eq!(
+        (e[0]["question_id"].as_str(), e[0]["reason"].as_str()),
+        (Some(id.as_str()), Some("plan_superseded"))
+    );
 }
 
 /// In the same revision the question stays while its node is unfinished and goes when the
@@ -363,9 +546,16 @@ fn a_cleared_condition_withdraws_its_runtime_question() {
         Ok(())
     })
     .unwrap();
-    assert_eq!(status(&s, &node_q), "open", "progress elsewhere does not clear a node's question");
+    assert_eq!(
+        status(&s, &node_q),
+        "open",
+        "progress elsewhere does not clear a node's question"
+    );
     s.write(|db| {
-        db.execute("UPDATE runtime_nodes SET status='completed' WHERE node_id='a'", [])?;
+        db.execute(
+            "UPDATE runtime_nodes SET status='completed' WHERE node_id='a'",
+            [],
+        )?;
         event_tx(db, "t", "TASK_PROGRESS", json!({}))?;
         Ok(())
     })
@@ -397,9 +587,15 @@ fn the_startup_pass_withdraws_questions_left_stale_in_a_store() {
         Ok(())
     })
     .unwrap();
-    assert_eq!(status(&s, &stale), "open", "no hook fired: the store is stale");
+    assert_eq!(
+        status(&s, &stale),
+        "open",
+        "no hook fired: the store is stale"
+    );
     let current = ask(&s, "live", "dependency_no_progress");
-    let n = s.write(|db| cortex_core::lifecycle::stale_questions::withdraw_stale_all_tx(db)).unwrap();
+    let n = s
+        .write(|db| cortex_core::lifecycle::stale_questions::withdraw_stale_all_tx(db))
+        .unwrap();
     assert_eq!(n, 1);
     assert_eq!(status(&s, &stale), "superseded");
     assert_eq!(status(&s, &current), "open");
@@ -413,8 +609,13 @@ fn waiting_for_capacity_is_decided_by_the_runtime_without_an_owner_question() {
     let (_p, s) = setup();
     s.write(|db| {
         for i in 0..INFRASTRUCTURE_RETRY_CAP {
-            event_tx(db,"t","ASSIGNMENT_RETRIED",json!({"failure_class":"capacity_unavailable","route_failure":true,
-                "node":"n","revision":1,"previous_assignment":format!("seed-{i}"),"retry":i+1}))?;
+            event_tx(
+                db,
+                "t",
+                "ASSIGNMENT_RETRIED",
+                json!({"failure_class":"capacity_unavailable","route_failure":true,
+                "node":"n","revision":1,"previous_assignment":format!("seed-{i}"),"retry":i+1}),
+            )?;
         }
         Ok(())
     })

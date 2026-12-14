@@ -422,7 +422,8 @@ async fn side_chat(home: &std::path::Path) {
         }
     };
     assert_eq!(
-        result("session-meta:{\"/claudeCode/options/tools\":[],\"disallowed:WebFetch\":true}").await,
+        result("session-meta:{\"/claudeCode/options/tools\":[],\"disallowed:WebFetch\":true}")
+            .await,
         Err("no_answer")
     );
     assert_eq!(

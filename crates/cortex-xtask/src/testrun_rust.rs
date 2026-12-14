@@ -17,6 +17,7 @@ pub(super) struct Diagnostics {
     failed_at: Option<usize>,
     failed: Vec<String>,
     cargo_test_failed: bool,
+    pub(super) witnesses: Witnesses,
 }
 
 fn valid_name(s: &str) -> bool {
@@ -41,6 +42,76 @@ fn cargo_harness(line: &str) -> Option<&str> {
     }
 }
 
+/// Names of the positive execution witnesses the guarded Cargo stage must emit.
+///
+/// These are the journeys the supplement must not lose: the planning stall and its
+/// correction (the former also covers the owner-question control assertions), the exact
+/// hold-term SIGTERM stop reached after the namespace guard, the selected route-consent
+/// test, and the in-Cargo pin test.
+pub(super) const WITNESS_NAMES: [&str; 5] = [
+    "planning-stall",
+    "planning-correction",
+    "hold-term-sigterm",
+    "route-consent",
+    "cargo-pin",
+];
+
+/// The stable parts of the hold-term line; its middle carries the measured duration.
+const HOLD_TERM_PREFIX: &str =
+    "service SIGTERM with a worker mid-turn on an engine ignoring SIGTERM: stopped in ";
+const HOLD_TERM_SUFFIX: &str =
+    "with every stage logged, attempt ended as runtime_restart, recovered on the next start";
+
+/// Which positive witnesses have appeared on the real test stream.
+///
+/// A witness is only ever set by a complete line the child process printed. This type
+/// records observations; it never prints or synthesizes a witness line.
+#[derive(Default)]
+pub(super) struct Witnesses {
+    seen: [bool; WITNESS_NAMES.len()],
+}
+
+impl Witnesses {
+    fn observe(&mut self, line: &str) {
+        for (index, seen) in self.seen.iter_mut().enumerate() {
+            if !*seen && witness_matches(index, line) {
+                *seen = true;
+            }
+        }
+    }
+
+    pub(super) fn observed(&self) -> Vec<&'static str> {
+        WITNESS_NAMES
+            .iter()
+            .zip(self.seen)
+            .filter(|(_, seen)| *seen)
+            .map(|(name, _)| *name)
+            .collect()
+    }
+
+    pub(super) fn missing(&self) -> Vec<&'static str> {
+        WITNESS_NAMES
+            .iter()
+            .zip(self.seen)
+            .filter(|(_, seen)| !*seen)
+            .map(|(name, _)| *name)
+            .collect()
+    }
+}
+
+fn witness_matches(index: usize, line: &str) -> bool {
+    match index {
+        0 => line
+            == "planning stall: scoped diagnosis resumes ordinary work, one real input question survives restart and its exact answer yields one result",
+        1 => line
+            == "planning correction: second prompt published one valid answer, without an owner question",
+        2 => line.starts_with(HOLD_TERM_PREFIX) && line.ends_with(HOLD_TERM_SUFFIX),
+        3 => line == "test recorded_route_option_comment_grants_only_the_selected_route ... ok",
+        4 => line == "test pins::tests::this_checkout_pins_are_consistent ... ok",
+        _ => false,
+    }
+}
+
 impl Diagnostics {
     fn line(&mut self, from_stderr: bool, line: &str) {
         static ANSI: OnceLock<regex::Regex> = OnceLock::new();
@@ -53,6 +124,7 @@ impl Diagnostics {
         } else {
             line
         };
+        self.witnesses.observe(line);
         if from_stderr {
             if line.starts_with("error: test failed, to rerun pass ") {
                 self.cargo_test_failed = true;
@@ -387,5 +459,37 @@ mod tests {
         assert!(!valid_name("../../secret"));
         assert!(!valid_name("case with spaces"));
         assert!(!valid_name(&"a".repeat(257)));
+    }
+
+    #[test]
+    fn the_guarded_cargo_witnesses_match_only_their_exact_lines() {
+        let mut witnesses = Witnesses::default();
+        assert_eq!(witnesses.missing().len(), WITNESS_NAMES.len());
+        for line in [
+            "planning stall: scoped diagnosis resumes ordinary work, one real input question survives restart and its exact answer yields one result",
+            "planning correction: second prompt published one valid answer, without an owner question",
+            "service SIGTERM with a worker mid-turn on an engine ignoring SIGTERM: stopped in 1.234s with every stage logged, attempt ended as runtime_restart, recovered on the next start",
+            "test recorded_route_option_comment_grants_only_the_selected_route ... ok",
+            "test pins::tests::this_checkout_pins_are_consistent ... ok",
+        ] {
+            witnesses.observe(line);
+        }
+        assert!(witnesses.missing().is_empty(), "{:?}", witnesses.missing());
+        assert_eq!(witnesses.observed(), WITNESS_NAMES.to_vec());
+    }
+
+    #[test]
+    fn a_near_miss_or_a_failed_line_is_not_a_witness() {
+        for near in [
+            "planning stall: scoped diagnosis resumes ordinary work",
+            "planning correction: second prompt published one valid answer",
+            "service SIGTERM with a worker mid-turn on an engine ignoring SIGTERM: stopped in 1.2s",
+            "test recorded_route_option_comment_grants_only_the_selected_route ... FAILED",
+            "test pins::tests::this_checkout_pins_are_consistent ... ignored",
+        ] {
+            let mut witnesses = Witnesses::default();
+            witnesses.observe(near);
+            assert!(witnesses.observed().is_empty(), "{near}");
+        }
     }
 }

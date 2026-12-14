@@ -81,6 +81,7 @@ slint::slint! {
         out property <bool> grip-focused: grip.has-focus;
         out property <bool> grip-line: grip.focus-shown;
         in-out property <length> scroll-content: 30px;
+        in-out property <bool> auto-gutter;
         out property <length> content-width: scroller.content-width;
         out property <length> track-width: scroller.track-width;
         out property <length> scroll-offset: scroller.offset;
@@ -239,6 +240,7 @@ slint::slint! {
             scroller := KitScroller {
                 x: 290px; y: 140px; width: 180px; height: 90px;
                 narrow: root.narrow-scroll;
+                auto-gutter: root.auto-gutter;
                 touch-layout: root.touch;
                 Rectangle {
                     height: root.scroll-content;
@@ -581,6 +583,20 @@ fn tooltip_delay_flip_keyboard_anchor_and_dismissal() {
     ui.set_hover_tip(true);
     advance(600);
     assert!(!ui.get_tip_shown());
+}
+
+#[test]
+fn thin_auto_gutter_only_takes_space_for_overflow() {
+    let ui = fixture();
+    ui.set_narrow_scroll(true);
+    ui.set_auto_gutter(true);
+    assert_eq!((ui.get_track_width(), ui.get_content_width()), (0., 156.));
+    ui.set_scroll_content(280.);
+    advance(0);
+    assert_eq!((ui.get_track_width(), ui.get_content_width()), (8., 148.));
+    ui.set_scroll_content(30.);
+    advance(0);
+    assert_eq!(ui.get_track_width(), 0.);
 }
 
 #[test]

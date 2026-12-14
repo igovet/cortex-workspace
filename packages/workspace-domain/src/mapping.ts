@@ -215,7 +215,8 @@ export function mapTask(task: WireTask, context: { projectId: string }, result?:
     conflict: "none", merge: null, resolvedBy: null, integration: null, closedAs: closedUnconfirmed ? "unconfirmed" : ownerResolved ? (task.warnings.includes("owner_completed_externally") ? "external" : "as_is") : null, notVerifiedByCortex: ownerResolved || closedUnconfirmed, doneAt: ownerResolved || closedUnconfirmed ? lastConfirmed(task.lastConfirmedAt) : null,
     archive: null, work: "unmerged",
     process: closedUnconfirmed || !known ? "unknown" : status === "working" || status === "needs_you" ? "live" : "stopped",
-    unexpectedChanges: false, purgeBlocker: null, settings: { model: "", effort: "", mode: "guarded", language: "auto" }, lastConfirmedAt: lastConfirmed(task.lastConfirmedAt),
+    unexpectedChanges: false, purgeBlocker: null, settingsPlaceholder: true,
+    settings: { model: "", effort: "", mode: "guarded", language: "auto" }, lastConfirmedAt: lastConfirmed(task.lastConfirmedAt),
   };
 }
 

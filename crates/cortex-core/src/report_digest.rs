@@ -16,7 +16,13 @@ const SECTIONS_LISTED: usize = 8;
 /// essential: the worker reads the part it needs.
 const ESSENTIAL_SECTION_CHARS: u64 = 6_000;
 const ESSENTIAL_SECTIONS: usize = 2;
-const OPEN_KEYWORDS: [&str; 5] = ["risk", "remaining", "blocker", "open question", "limitation"];
+const OPEN_KEYWORDS: [&str; 5] = [
+    "risk",
+    "remaining",
+    "blocker",
+    "open question",
+    "limitation",
+];
 
 fn cut(text: &str, cap: usize) -> String {
     if text.chars().count() <= cap {
@@ -63,7 +69,11 @@ pub fn section_anchors(markdown: &str) -> Vec<(String, u64, u64)> {
         .into_iter()
         .enumerate()
         .map(|(index, (heading, start))| {
-            (heading, start, starts.get(index + 1).copied().unwrap_or(total))
+            (
+                heading,
+                start,
+                starts.get(index + 1).copied().unwrap_or(total),
+            )
         })
         .collect()
 }
@@ -149,8 +159,10 @@ pub fn build(
             json!(unpassed
                 .iter()
                 .take(3)
-                .map(|c| json!({"name":cut(c["name"].as_str().unwrap_or_default(), 60),
-                    "outcome":c["outcome"]}))
+                .map(
+                    |c| json!({"name":cut(c["name"].as_str().unwrap_or_default(), 60),
+                    "outcome":c["outcome"]})
+                )
                 .collect::<Vec<_>>()),
         );
     }
@@ -169,7 +181,9 @@ pub fn build(
         out["sections"] = json!(anchors
             .iter()
             .take(SECTIONS_LISTED)
-            .map(|(heading, start, end)| json!({"heading":cut(heading, 50),"start":start,"end":end}))
+            .map(
+                |(heading, start, end)| json!({"heading":cut(heading, 50),"start":start,"end":end})
+            )
             .collect::<Vec<_>>());
         out["sections_total"] = json!(anchors.len());
         if has_open {
@@ -248,7 +262,8 @@ pub fn build(
             6 => {
                 out["verified_checks"] = json!({"passed":out["verified_checks"]["passed"]});
                 if out.get("open").is_some() {
-                    out["open"] = json!({"present":true,"read_with":"the report's open-items section"});
+                    out["open"] =
+                        json!({"present":true,"read_with":"the report's open-items section"});
                 }
                 dropped.push("verified_checks, open detail");
             }

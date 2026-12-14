@@ -74,7 +74,8 @@ pub fn registered_wait(db: &Connection, task: &str) -> CoreResult<Option<&'stati
     // During execution an unhandled owner message is input the runtime owes a steering
     // turn for: no parked node, worker wait or owner question makes the task wait while
     // it has reached no coordinator turn.
-    if domain::task_tx(db, task)?.0 == TaskState::Executing && super::steering::unhandled(db, task)? {
+    if domain::task_tx(db, task)?.0 == TaskState::Executing && super::steering::unhandled(db, task)?
+    {
         return Ok(None);
     }
     let open_question: bool = db.query_row(

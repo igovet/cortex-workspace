@@ -764,13 +764,22 @@ mod tests {
             a.limits("opencode", "openkodo/glm"),
             vec![(
                 "provider:opencode/openkodo".to_owned(),
-                Limits { max_slots: Some(20), rpm: None }
+                Limits {
+                    max_slots: Some(20),
+                    rpm: None
+                }
             )]
         );
         let both = a.limits("opencode", "openkodo/kimi");
         assert_eq!(both.len(), 2);
         assert_eq!(both[1].0, "model:opencode/openkodo/kimi");
-        assert_eq!(both[1].1, Limits { max_slots: Some(3), rpm: Some(30) });
+        assert_eq!(
+            both[1].1,
+            Limits {
+                max_slots: Some(3),
+                rpm: Some(30)
+            }
+        );
         // A limit alone is a rule in force, and the document round-trips.
         assert_eq!(Availability::from_value(&a.document()).unwrap(), a);
         for bad in [
@@ -780,7 +789,9 @@ mod tests {
             json!({"scope":"provider","target":"codex-acp","maxSlots":"20"}),
         ] {
             assert_eq!(
-                Availability::from_value(&doc(json!([bad]))).unwrap_err().code(),
+                Availability::from_value(&doc(json!([bad])))
+                    .unwrap_err()
+                    .code(),
                 CODE
             );
         }

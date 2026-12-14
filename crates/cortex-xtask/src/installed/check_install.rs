@@ -58,11 +58,8 @@ pub fn host(cli: &Cli) -> Res<()> {
         &format!("no {package}_*.deb in the artifacts directory"),
     )?;
     let tool = crate::proc::TempDir::new("check-install-")?;
-    std::fs::copy(
-        std::env::current_exe().map_err(|e| e.to_string())?,
-        tool.0.join("cortex-xtask"),
-    )
-    .map_err(|e| e.to_string())?;
+    std::fs::copy(super::gate::running_harness()?, tool.0.join("cortex-xtask"))
+        .map_err(|e| e.to_string())?;
     chmod(&tool.0.join("cortex-xtask"), 0o755)?;
     chmod(&tool.0, 0o755)?;
     let command = format!(

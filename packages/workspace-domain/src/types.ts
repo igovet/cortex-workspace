@@ -170,7 +170,7 @@ export type MergeState = MergeSeed & {
     /** The owner's Finish confirmation: while armed, Cortex accepts the fresh result and merges by itself once its checks pass. */
     confirmation?: { ref: string; state: "armed" | "released" | "used"; cycle?: number; reason?: string; targetBranch?: string; deleteWorktree?: boolean } | null } | null;
   /** The owner's confirmed squash waiting for files another task still writes: Cortex runs it by itself once they are released. */
-  queuedSquash?: { ref: string; state: "waiting" | "used" | "released"; holder: string; holderTitle: string; files: number; targetBranch: string; text: string; reason?: string } | null;
+  queuedSquash?: { ref: string; state: "waiting" | "used" | "released" | "unknown"; holder: string; holderTitle: string; files: number; targetBranch: string; text: string; reason?: string } | null;
   source: string; into: string; startedAt: number | null; handedAt: number | null; finishedAt: number | null;
   guidance: string | null; step: number; failure: string | null; finished: boolean;
   before: { status: TaskStatus; acceptance: Acceptance | null; result: Result | null; digest: string | null }; mock?: true;
@@ -257,6 +257,8 @@ export type Task = {
   workFacts?: { commits: number; files: number; sizeMb: number } | null;
   work: "unmerged" | "merged" | "discard_confirmed"; process: "live" | "stopped" | "unknown";
   unexpectedChanges: boolean; purgeBlocker: string | null; settings: TaskSettings; mock?: true;
+  /** The board supplied no settings. A saved overlay replaces the placeholders. */
+  settingsPlaceholder?: boolean;
   /** When the machine last confirmed this record. Absent on a record the machine has not reported. */
   lastConfirmedAt?: number | null;
   observedPhase?: string; warnings?: string[]; automaticContinuation?: AutomaticContinuation;
@@ -725,7 +727,7 @@ export type WorkspaceCommand =
   /** Merges the task's target branch into its own branch, once the owner confirmed it for the result they reviewed (`digest`). */
   | { type: "update_from_target"; taskId: string; confirmed: boolean; digest: string; now?: number }
   /** Withdraws the owner's queued merge; the task is back in Ready to merge. */
-  | { type: "cancel_queued_merge"; taskId: string; now?: number }
+  | { type: "cancel_queued_merge"; taskId: string; queuedSquashRef: string; now?: number }
   | { type: "retry_delivery"; messageId: string }
   | { type: "inspect_merge" | "request_merge_checks"; taskId: string; conflictId: string | null }
   | { type: "resolve_with_cortex"; taskId: string; conflictId?: string; guidance?: string; attachments?: AttachmentInput[]; now?: number }

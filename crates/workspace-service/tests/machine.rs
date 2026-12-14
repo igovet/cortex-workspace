@@ -520,7 +520,9 @@ async fn built_native_maintenance_worker_clones_and_refuses_replay() {
     )
     .unwrap();
     let run = || {
-        let mut c = tokio::process::Command::new(env!("CARGO_BIN_EXE_workspace-service"));
+        let mut c = tokio::process::Command::new(
+            std::env::var_os("CARGO_BIN_EXE_workspace-service").expect("Cargo test binary: workspace-service"),
+        );
         c.args([
             "--native-maintenance-worker",
             f.state.to_str().unwrap(),
@@ -1104,9 +1106,7 @@ async fn work_with_unmerged_work(f: &Fixture, name: &str) -> (PathBuf, Value) {
     run(&["add", "committed"]);
     run(&["commit", "-m", "unmerged"]);
     fs::write(dir.join("loose"), b"l").unwrap();
-    let id = f
-        .snapshot()
-        .await["checkouts"]
+    let id = f.snapshot().await["checkouts"]
         .as_array()
         .unwrap()
         .iter()
@@ -1117,18 +1117,25 @@ async fn work_with_unmerged_work(f: &Fixture, name: &str) -> (PathBuf, Value) {
 }
 
 #[tokio::test]
-async fn owner_discard_deletes_a_dirty_unmerged_worktree_and_its_branch_but_plain_delete_still_refuses() {
+async fn owner_discard_deletes_a_dirty_unmerged_worktree_and_its_branch_but_plain_delete_still_refuses(
+) {
     let f = Fixture::new().await;
     let (dir, id) = work_with_unmerged_work(&f, "keep-me").await;
     // Without the owner's discard choice nothing is forced.
     let refused = f
-        .call("git", json!({"action":"delete_worktree","checkoutId":id,"confirmed":true}))
+        .call(
+            "git",
+            json!({"action":"delete_worktree","checkoutId":id,"confirmed":true}),
+        )
         .await;
     assert_eq!(refused["code"], "dirty_worktree");
     assert!(dir.exists());
     // Unconfirmed discard is refused too.
     let refused = f
-        .call("git", json!({"action":"delete_worktree","checkoutId":id,"discard":true}))
+        .call(
+            "git",
+            json!({"action":"delete_worktree","checkoutId":id,"discard":true}),
+        )
         .await;
     assert_eq!(refused["code"], "confirmation_required");
     assert!(dir.exists());
@@ -1153,7 +1160,9 @@ async fn owner_discard_handles_a_locked_worktree_a_missing_folder_and_refuses_th
     f.action(json!({"action":"delete_worktree","checkoutId":id,"confirmed":true,"discard":true}))
         .await;
     assert!(!dir.exists());
-    assert!(!f.git(&["branch", "--list", "locked-one"]).contains("locked-one"));
+    assert!(!f
+        .git(&["branch", "--list", "locked-one"])
+        .contains("locked-one"));
 
     let (gone, id) = work_with_unmerged_work(&f, "gone-one").await;
     fs::remove_dir_all(&gone).unwrap();
@@ -1161,12 +1170,17 @@ async fn owner_discard_handles_a_locked_worktree_a_missing_folder_and_refuses_th
         .action(json!({"action":"delete_worktree","checkoutId":id,"confirmed":true,"discard":true}))
         .await;
     assert_eq!(done["discarded"]["folderWasMissing"], true);
-    assert!(!f.git(&["branch", "--list", "gone-one"]).contains("gone-one"));
+    assert!(!f
+        .git(&["branch", "--list", "gone-one"])
+        .contains("gone-one"));
     assert!(!f.git(&["worktree", "list"]).contains("gone-one"));
 
     let main = f.snapshot().await["checkouts"][0]["id"].clone();
     let refused = f
-        .call("git", json!({"action":"delete_worktree","checkoutId":main,"confirmed":true,"discard":true}))
+        .call(
+            "git",
+            json!({"action":"delete_worktree","checkoutId":main,"confirmed":true,"discard":true}),
+        )
         .await;
     assert_eq!(refused["code"], "confirmation_required");
     assert!(f.repo.exists());
@@ -1177,9 +1191,16 @@ async fn owner_discard_handles_a_locked_worktree_a_missing_folder_and_refuses_th
 async fn owner_discard_names_the_process_running_in_the_worktree_and_removes_nothing() {
     let f = Fixture::new().await;
     let (dir, id) = work_with_unmerged_work(&f, "busy-one").await;
-    let mut child = Command::new("sleep").arg("30").current_dir(&dir).spawn().unwrap();
+    let mut child = Command::new("sleep")
+        .arg("30")
+        .current_dir(&dir)
+        .spawn()
+        .unwrap();
     let refused = f
-        .call("git", json!({"action":"delete_worktree","checkoutId":id,"confirmed":true,"discard":true}))
+        .call(
+            "git",
+            json!({"action":"delete_worktree","checkoutId":id,"confirmed":true,"discard":true}),
+        )
         .await;
     assert_eq!(refused["code"], "worktree_in_use", "{refused}");
     assert!(refused["message"].as_str().unwrap().contains("sleep"));
@@ -2688,6 +2709,30 @@ async fn code_tree_of_a_folder_without_git_lists_its_unwalked_folders_on_demand(
         "{root:?}"
     );
     assert_eq!(listed(&r["folders"][1]), vec![("pkg".into(), json!(true))]);
+    f.stop().await;
+}
+
+#[tokio::test]
+async fn helper_refusal_logs_only_operation_origin_and_static_code() {
+    let f = Fixture::new().await;
+    let folder = f.ok("logs.folder", json!({})).await;
+    let reply = f
+        .call(
+            "maintenance",
+            json!({"action":"private-input-not-for-the-log"}),
+        )
+        .await;
+    assert_eq!(reply["ok"], false);
+    let log = fs::read_to_string(Path::new(folder["folder"].as_str().unwrap()).join("service.log"))
+        .unwrap();
+    assert!(!log.contains("private-input-not-for-the-log"));
+    let row: Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+    assert!(row["at"].is_number() && reply["code"].is_string());
+    assert_eq!(
+        row,
+        json!({"event":"helper_refused","at":row["at"],
+        "operation":"maintenance","code":reply["code"],"scheduler":false})
+    );
     f.stop().await;
 }
 

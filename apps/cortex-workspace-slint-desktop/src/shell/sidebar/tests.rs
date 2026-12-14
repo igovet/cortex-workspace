@@ -94,7 +94,18 @@ fn the_active_work_view_keeps_ongoing_work_and_owner_actions() {
         !titles.contains(&"Write the release notes"),
         "done is not active"
     );
-    assert!(titles.contains(&"Beta"));
+    // Active work is flat (`activeTasks`): task rows only, each with its project as a
+    // caption, never a project row.
+    assert!(items[1..]
+        .iter()
+        .all(|item| item.kind == Task && !item.caption.is_empty() && !item.nested));
+    let asks = items
+        .iter()
+        .find(|item| item.title == "Answer the schema question")
+        .unwrap();
+    assert_eq!(asks.caption, "Alpha");
+    assert_eq!(asks.icon, "question");
+    assert!(!titles.contains(&"Beta"), "no project rows");
     // Nothing active on a machine with only finished work.
     let mut quiet = Seed::new("local");
     quiet.projects = vec![project("gamma", "Gamma")];
@@ -151,7 +162,12 @@ fn a_folded_project_speaks_for_the_unseen_changes_of_its_rows() {
     let items = sidebar(&client, &at("/m/local"), &folded);
     let alpha = items.iter().find(|item| item.title == "Alpha").unwrap();
     assert!(alpha.unseen && !alpha.expanded);
-    assert_eq!(alpha.spoken, "Alpha, new updates");
+    // `.proj .sig`: the badge of the two tasks that need the owner, in the accent.
+    assert_eq!(alpha.spoken, "Alpha, Needs you 2, new updates");
+    assert_eq!(
+        (alpha.badge.as_str(), alpha.badge_icon, alpha.badge_tone),
+        ("2", "question", "question")
+    );
     assert!(
         items.iter().all(|item| item.id != "t1"),
         "folded: no task rows"

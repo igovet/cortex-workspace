@@ -46,7 +46,7 @@ model catalogue; no model runs and nothing is spent.
 | --- | --- | --- |
 | Minimal spend first, but quality must stay above average | `saving` | Flagship models (Opus, astra) are left out of automation; terra, luna and haiku carry the work, Sonnet reviews and is the backup for Codex implementation only when the primary is unavailable or excluded; efforts stay low to medium; coordinator terra or sol on medium effort. |
 | Balance between quality and spend | `balanced` | Codex implements, Claude Sonnet reviews, analyses and plans, Opus and astra design and consult; coordinator Opus or sol on medium effort. |
-| Quality first, spend doesn't matter | `quality` | The strongest models plan, design and review (flagships get a higher effort floor and `max` effort is reserved for them); the light and standard models (haiku, luna, terra) are left out of automation and stay manual-only while at least two deep or flagship models remain; coordinator astra or Opus on high effort. |
+| Quality first, spend doesn't matter | `quality` | The strongest models plan, design and review (flagship planning, design and consultation are the only generated work allowed to use `max`); the light and standard models (haiku, luna, terra) are left out of automation and stay manual-only while at least two deep or flagship models remain; coordinator astra or Opus on high effort. |
 
 Every goal produces, from the selected models, one complete routing proposal covering:
 
@@ -67,11 +67,21 @@ Every goal produces, from the selected models, one complete routing proposal cov
   (`insufficient_coordinator_models` when the selection lacks a model that advertises the goal's effort).
 - **Tiers and efforts.** Each automatic model gets tiers by class (light, standard, deep, flagship), a tier effort range,
   an effort ladder, an effort floor and a maximum effort inside its observed efforts. Light models never exceed the
-  second effort step; flagship models have no `low` floor; `max` effort is reserved for flagships
+  second effort step; flagship models have no `low` floor; `max` effort is reserved for flagships, and only the
+  flagship tier's emitted range can name it. In a generated profile the runtime also limits `max` by the kind of work:
+  it is allowed only on the flagship tier for planning, design and consultation; review (including an escalated
+  review), implementation and every other work kind stay below it even when the requested effort names `max`, and such
+  a pinned or owner-requested `max` is refused (`pinned_effort_unavailable`, `user_requested_effort_unavailable`).
+  A hand-written profile without the generated marker keeps its own effort choices
   (`insufficient_model_efforts`, `model_not_in_catalog` when the catalogue does not observe a selected model).
-- **Quota windows.** One window per observed provider window, with separate windows where the provider has per-model
-  quotas (Claude `seven_day_opus`, `seven_day_sonnet`, `seven_day_haiku`). Mappings use observed windows, never inferred
-  plan entitlements.
+- **Quota windows.** One window per observed provider window. When that passive view carries only Claude's shared
+  weekly window, validated separate family windows from the saved `infinity` reference (`seven_day_opus`,
+  `seven_day_sonnet`, `seven_day_haiku`) are kept next to it, with only the automatic models of that exact family. An
+  observed window is never overwritten, and one reference snapshot, checked against the same revision as the
+  comparison, supplies the mapping. That mapping is configured routing, not a usage reading or a plan entitlement:
+  unselected, switched-off, unknown or wrong-family reference entries are not copied, an empty family window is not
+  resurrected (Quality first without Haiku, or the obsolete `fable` window), and a reference family that cannot be
+  matched refuses the proposal (`quota_family_mapping_unavailable`) instead of silently keeping one shared window.
 - **Auxiliary models and connection limits.** Auxiliary jobs use the lightest model of the goal's automatic pool, never a
   selected model the goal leaves manual-only (Quality first therefore uses the lightest deep or flagship model, not
   `haiku`, `luna` or `terra`), and the effort is that model's lowest generated effort. Connection session limits
@@ -129,6 +139,20 @@ Targets and their rules:
 - **Unsaved sections.** `model_availability` and `auxiliary_models` are machine-wide and are not part of a saved profile.
   For a named profile they are reported as `global_only_not_saved` and are not written.
 
+### Read-only machine comparison
+
+An authenticated local Settings client can compare a preset without opening the chat or staging an on-screen **Preview**.
+It supplies an explicit goal (`saving`, `balanced` or `quality`) and a nonempty selection of enabled, catalogued
+models. The action does not use a model or accept a custom free-text goal. It defaults to the active settings and no
+OpenCode automation; the caller can name an inactive profile as the intended target and explicitly opt selected OpenCode
+models into automation. The named target affects the proposal, not the comparison baselines: those remain the current
+settings and `infinity`. If `infinity` is missing, the result says so rather than substituting another profile.
+
+The result shows the same six sections, work assignments, coordinator and reasons as the on-screen preview, with MCP
+counts and connection slots instead of private configuration details. It does not change chat history, replace a pending
+preview, or save or activate a profile. There is no preview ID to **Confirm**; applying still requires a separate staged
+preview and owner confirmation. See the [machine request and response](../../cortex-workspace/protocol.md#read-only-settings-comparison).
+
 ### Configured MCP usage
 
 The generator may narrow existing MCP usage settings of already configured servers and nothing else. It starts from the
@@ -142,8 +166,9 @@ validated, revision-checked MCP registry and changes only existing `allowed_tool
 
 It never adds a server, tool, permission, role, engine, launch command, argument, environment value, path, endpoint or
 credential, never enables a server or the network, and never touches `enabled`. A registry that cannot be validated, or a
-proposal that would expand a value, is refused with nothing written. An empty registry is reported as "not applicable:
-no configurable servers are registered" and is not counted as unchanged. Active applies keep every other registry value
+proposal that would expand a value, is refused with nothing written. An empty registry still yields an **unchanged** MCP
+section with zero changed servers (the row shows **No change**); the preview's reasons separately say "not applicable: no
+configurable servers are registered". Active applies keep every other registry value
 (launch configuration and unknown metadata) as it was; a named profile stores the existing launch-free portable form of the
 policy. Comparisons expose only counts of changed servers, never server names, tool names or launch data.
 

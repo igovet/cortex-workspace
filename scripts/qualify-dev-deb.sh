@@ -373,6 +373,7 @@ case ${1:-} in
         helper=/usr/local/sbin/cortex-install-local-deb
         helper_out="$evidence/install-helper.out"
         helper_safe=no
+        helper_path_refused=no
         if [[ -f $helper && ! -L $helper && $(stat -c %u -- "$helper") == 0 &&
               $(stat -c %a -- "$helper") == 755 ]]; then
             helper_safe=yes
@@ -385,7 +386,11 @@ case ${1:-} in
                 echo "Installed $archive via $helper"
                 exit 0
             fi
+            if grep -Fxq 'refused: path' "$helper_out"; then helper_path_refused=yes; fi
             if ! grep -Eq '^(refused: path|sudo: (a password is required|interactive authentication is required|.*not allowed|.*terminal is required))$' "$helper_out"; then
+                if grep -Eq '^cortex-install-local-deb: (signed checksum sidecar is missing\.|signed signature sidecar is missing\.|Dev archive is not owned by the authenticated invoking user\.|archive signature verification failed\.|checksum sidecar does not bind the staged archive\.)$' "$helper_out"; then
+                    die "package_admission_refused: helper rejected archive ownership or signed inputs (see $helper_out); refusing apt fallback."
+                fi
                 die "Passwordless helper failed unexpectedly (see $helper_out); refusing apt fallback."
             fi
         else
@@ -393,8 +398,25 @@ case ${1:-} in
         fi
         sudo_args=(-n)
         if [[ $askpass == yes ]]; then sudo_args=(-A); fi
-        record install "$evidence/install.out" sudo "${sudo_args[@]}" apt-get install -y --no-install-recommends -- "$candidate_deb" ||
-            die "Install failed (see $evidence/install.out); without SUDO_ASKPASS, sudo needs a passwordless rule."
+        if ! record install "$evidence/install.out" sudo "${sudo_args[@]}" apt-get install -y --no-install-recommends -- "$candidate_deb"; then
+            if [[ $helper_path_refused == yes ]]; then
+                # The root configuration names the helper's admission boundary, not
+                # permission to copy into it. Never stage or sign on this basis.
+                config=/etc/cortex-workspace/local-dev-build-root
+                supported='unavailable; inspect the administrator helper configuration'
+                if [[ -f $config && ! -L $config && -r $config && $(stat -c %u -- "$config") == 0 ]]; then
+                    configured_root=$(head -c 4097 -- "$config") || configured_root=
+                    if [[ ${#configured_root} -le 4096 && $configured_root == /* && $configured_root != *$'\n'* && -d $configured_root && ! -L $configured_root && $(realpath -e -- "$configured_root") == "$configured_root" ]]; then
+                        supported=$configured_root
+                    fi
+                fi
+                die "package_admission_path_refused: helper rejected the archive path (see $helper_out); apt fallback also failed (see $evidence/install.out). Configured Dev build root: $supported. Signed sidecars, ownership and authorization remain required."
+            fi
+            if grep -Eq '^sudo: (a password is required|interactive authentication is required|.*not allowed|.*terminal is required)$' "$evidence/install.out"; then
+                die "sudo: a password is required or authorization was denied; install failed (see $evidence/install.out)."
+            fi
+            die "Install failed (see $evidence/install.out; helper result: $helper_out)."
+        fi
         echo "Installed $archive"
         exit 0 ;;
     smoke|drive) mode=$1; shift ;;

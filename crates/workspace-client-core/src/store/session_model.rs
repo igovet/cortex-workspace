@@ -198,7 +198,10 @@ pub fn session_model(
             })
             .cloned()
     });
-    let workers = session
+    let displayed = session
+        .as_deref()
+        .map(|session| view.display_session(session));
+    let workers = displayed
         .as_ref()
         .map(|s| s.workers.clone())
         .unwrap_or_default();
@@ -233,7 +236,7 @@ pub fn session_model(
     let open = if view.task.status == Some(TaskStatus::ClosedUnverified) {
         Vec::new()
     } else {
-        session
+        displayed
             .iter()
             .flat_map(|s| &s.decisions)
             .filter(|d| decision_open(d))

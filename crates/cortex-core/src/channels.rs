@@ -281,6 +281,22 @@ pub(crate) fn technical_recovery_result(
     ).optional()?)
 }
 
+pub(crate) fn technical_recovery_strategy(
+    db: &Connection,
+    task: &str,
+    request: &str,
+) -> CoreResult<Option<String>> {
+    Ok(db
+        .query_row(
+            "SELECT json_extract(payload_json,'$.strategy') FROM runtime_events WHERE task_id=?1
+         AND type=?2 AND json_extract(payload_json,'$.request')=?3 ORDER BY id DESC LIMIT 1",
+            (task, RECOVERY_DECISION, request),
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten())
+}
+
 pub fn record_technical_recovery_tx(
     db: &Transaction<'_>,
     identity: &Identity,
@@ -324,6 +340,38 @@ pub fn record_technical_recovery_tx(
             if decision == "ask_owner" && request.starts_with("checkout:") {
                 return refuse(crate::lifecycle::owner_gate::PROCESS_MATTER);
             }
+            if decision == "ask_owner"
+                && request.starts_with("stop:")
+                && crate::lifecycle::automatic::owed(db, task)?.is_some_and(|o| {
+                    crate::lifecycle::automatic::consultation_is_coordinator_recovery(&o.evidence)
+                })
+            {
+                return refuse(crate::lifecycle::owner_gate::PROCESS_MATTER);
+            }
+            let recovery = if request.starts_with("stop:") {
+                crate::lifecycle::automatic::owed(db, task)?
+            } else {
+                None
+            };
+            let choice = recovery
+                .as_ref()
+                .is_some_and(|o| o.evidence["strategy_owner"] == "coordinator");
+            if choice && decision == "ask_owner" {
+                return refuse(crate::lifecycle::owner_gate::PROCESS_MATTER);
+            }
+            let strategy = arguments["strategy"].as_str();
+            if choice && decision == "retry" {
+                let available = recovery
+                    .as_ref()
+                    .and_then(|o| o.evidence["available_recovery_strategies"].as_array())
+                    .ok_or(CoreError::Refused("automatic_evidence_missing"))?;
+                if !strategy.is_some_and(|strategy| available.iter().any(|value| value == strategy))
+                {
+                    return refuse("technical_recovery_strategy_not_offered");
+                }
+            } else if arguments.get("strategy").is_some() {
+                return refuse("technical_recovery_strategy_not_offered");
+            }
             let question_required = request.starts_with("stop:")
                 && crate::lifecycle::automatic::owner_decision_required(db, task, &request)?;
             if decision == "retry" && question_required {
@@ -351,11 +399,16 @@ pub fn record_technical_recovery_tx(
                 }
                 None
             };
+            if request.starts_with("owner-routing:") {
+                crate::lifecycle::question_routing::validate_delivery_decision(
+                    db, task, &request, reason, question.as_ref(),
+                )?;
+            }
             crate::lifecycle::event_tx(
                 db,
                 task,
                 RECOVERY_DECISION,
-                serde_json::json!({"request":request,"decision":decision,"reason":reason,"channel_id":channel,"revision":revision,"question":question}),
+                serde_json::json!({"request":request,"decision":decision,"reason":reason,"channel_id":channel,"revision":revision,"question":question,"strategy":strategy}),
             )?;
             Ok(serde_json::json!({"decision":decision,"recorded":true}))
         },
@@ -824,9 +877,12 @@ mod recommendation_tests {
     fn labelled(actions: &[&str]) -> TechnicalRecoveryQuestion {
         let options: Vec<_> = actions
             .iter()
-            .map(|a| json!({"action":a,"label":format!("Label {a}"),"detail":format!("Detail {a}")}))
+            .map(
+                |a| json!({"action":a,"label":format!("Label {a}"),"detail":format!("Detail {a}")}),
+            )
             .collect();
-        serde_json::from_value(json!({"text":"Q?","options":options,"recommended":actions[0]})).unwrap()
+        serde_json::from_value(json!({"text":"Q?","options":options,"recommended":actions[0]}))
+            .unwrap()
     }
     fn allowed(actions: &[&str]) -> Vec<String> {
         actions.iter().map(|a| a.to_string()).collect()
@@ -856,7 +912,11 @@ mod recommendation_tests {
         ] {
             let mut q = labelled(given);
             match q.validate(&allowed(&["retry", "ask_owner"])).unwrap_err() {
-                CoreError::RecoveryQuestionActions { problem: p, expected, received } => {
+                CoreError::RecoveryQuestionActions {
+                    problem: p,
+                    expected,
+                    received,
+                } => {
                     assert_eq!(p, problem);
                     assert_eq!(expected, ["retry", "ask_owner"]);
                     assert_eq!(received, given);
@@ -871,15 +931,27 @@ mod recommendation_tests {
         let ids = allowed(&["retry", "ask_owner"]);
         let mut q = labelled(&["retry", "ask_owner"]);
         q.text = "two\nlines".into();
-        assert_eq!(q.validate(&ids).unwrap_err().code(), "technical_recovery_question_text");
+        assert_eq!(
+            q.validate(&ids).unwrap_err().code(),
+            "technical_recovery_question_text"
+        );
         let mut q = labelled(&["retry", "ask_owner"]);
         q.options[0].label = "  ".into();
-        assert_eq!(q.validate(&ids).unwrap_err().code(), "technical_recovery_question_option_text");
+        assert_eq!(
+            q.validate(&ids).unwrap_err().code(),
+            "technical_recovery_question_option_text"
+        );
         let mut q = labelled(&["retry", "ask_owner"]);
         q.options[1].label = q.options[0].label.clone();
-        assert_eq!(q.validate(&ids).unwrap_err().code(), "technical_recovery_question_duplicate_labels");
+        assert_eq!(
+            q.validate(&ids).unwrap_err().code(),
+            "technical_recovery_question_duplicate_labels"
+        );
         let mut q = labelled(&["retry", "ask_owner"]);
         q.recommended = Some("other".into());
-        assert_eq!(q.validate(&ids).unwrap_err().code(), "technical_recovery_question_recommended");
+        assert_eq!(
+            q.validate(&ids).unwrap_err().code(),
+            "technical_recovery_question_recommended"
+        );
     }
 }

@@ -410,6 +410,18 @@ fn a_dismissed_access_action_is_not_reopened_a_third_time() {
                 (&task, revision, format!("asg-{revision}"), failed.to_string()))?;
             obstacles::classify_failed_tx(db, &task)?;
             if revision < 3 {
+                assert!(obstacles::open_actions(db, &task)?.is_empty());
+                assert!(obstacles::return_handoff_to_coordinator_tx(db, &task)?);
+                let owner = db.query_row("SELECT owner_ref,epoch FROM task_owners WHERE task_id=?", [&task],
+                    |r| Ok(cortex_core::ownership::OwnerEpoch { owner:r.get(0)?,epoch:r.get(1)? }))?;
+                let channel = cortex_core::channels::issue_tx(db, &task, &owner,
+                    cortex_core::channels::Principal::Handoff { node:"publish" })?;
+                let decision = obstacles::coordinator_handoff_retry_tx(db, &task, &channel.channel_id,
+                    &format!("confirm-{revision}"), &json!({"node":"publish","previous_assignment":format!("asg-{revision}"),
+                        "objective":"PR","scope":["."],"owner_action_reason":"The required remote publication needs the owner's account access; local changes cannot create the requested remote result."}))?;
+                assert_eq!(decision["status"], "waiting_access");
+                db.execute("UPDATE delegation_provisioning SET status='terminated' WHERE channel_id=?", [&channel.channel_id])?;
+                db.execute("UPDATE trusted_channels SET revoked_at='now' WHERE channel_id=?", [&channel.channel_id])?;
                 let action = obstacles::open_actions(db, &task)?.pop().expect("an open action");
                 lifecycle::event_tx(db, &task, "OWNER_ACTION_RESOLVED", json!({"id":action["id"],"how":"dismissed"}))?;
             }
@@ -1004,6 +1016,417 @@ fn question_reuse_requires_exact_text_options_and_topic() {
 }
 
 #[test]
+fn twelfth_review_can_repair_only_the_affected_nodes_without_a_new_plan() {
+    use lifecycle::{automatic, completion};
+
+    let (_p, store, task) = started();
+    for revision in 17..28 {
+        review_round(
+            &store,
+            &task,
+            revision,
+            1,
+            "a",
+            &findings(&[(
+                &format!("docs/step-{revision}.md"),
+                "Document the exit code",
+            )]),
+        );
+    }
+    assert_eq!(count(&store, &task, "AUTOMATIC_CONTINUATION"), 0);
+    let verification = json!([["make", "docs"], ["make", "examples"]]);
+    let guidance = "The examples use a different default from the guide. Compare both against the shipped configuration and check a fresh installation.";
+    store.write(|db| {
+        let nodes = [("guide", "docs"), ("examples", "samples"), ("independent", "assets")];
+        let plan = json!({"tasks":nodes.iter().map(|(id, scope)| json!({
+            "id":id,"role":"worker-general","objective":id,"scope":[scope],"dependencies":[]
+        })).collect::<Vec<_>>(),"verification":verification});
+        db.execute("UPDATE runtime_tasks SET state='REVIEWING',revision=28,review_cycle=1,plan_json=? WHERE task_id=?",
+            (plan.to_string(), &task))?;
+        lifecycle::event_tx(db, &task, "PLAN_ACCEPTED", json!({"revision":28,"plan":plan}))?;
+        for (id, scope) in nodes {
+            db.execute("INSERT INTO runtime_nodes VALUES (?,28,?,'worker-general',?,'[]',?,'execution','completed',?,?)",
+                (&task,id,id,json!([scope]).to_string(),format!("w-{id}"),
+                    json!({"report_ref":format!("report-{id}"),"objective_status":"complete"}).to_string()))?;
+        }
+        let result = json!({"verdict":"REQUEST_CHANGES","report_ref":"r_aaaaaaaaaa28",
+            "project_digest":"b".repeat(64),"findings":[
+                {"node":"guide","files":["docs/deploy.md"],"cross_cutting":false,"fix":"Correct the default port"},
+                {"node":"guide","files":["docs/deploy.md"],"cross_cutting":false,"fix":"Document the local override"},
+                {"node":"examples","files":["samples/settings.toml"],"cross_cutting":false,"fix":"Use the shipped port"}
+            ]});
+        db.execute("INSERT INTO runtime_nodes VALUES (?,28,'_review_1','worker-code-reviewer','Review',
+            '[\"guide\",\"examples\",\"independent\"]','[\"**\"]','review','completed','rv28',?)",
+            (&task, result.to_string()))?;
+        lifecycle::event_tx(db, &task, "REVIEW_PACKET", json!({"assignment_ref":"rv28",
+            "packet":{"changed_files":{"files":[{"path":"docs/deploy.md","required":true},
+                {"path":"samples/settings.toml","required":true}]}}}))?;
+        lifecycle::event_tx(db, &task, "REVIEW_STARTED",
+            json!({"assignment_ref":"rv28","revision":28,"revision_digest":"b".repeat(64)}))?;
+        lifecycle::event_tx(db, &task, "WORKER_COMPLETED",
+            json!({"assignment_ref":"rv28","attempt_id":"review-attempt","result":result}))?;
+        review::advance_tx(db, &task)?;
+        let decision = automatic::owed(db, &task)?.expect("review recovery decision");
+        assert_eq!(decision.evidence["reason"], "review_cycle_limit");
+        assert_eq!(decision.evidence["review_recovery"]["revision"], 28);
+        assert_eq!(decision.evidence["review_recovery"]["review"], "_review_1");
+        assert_eq!(decision.evidence["review_recovery"]["report_ref"], "r_aaaaaaaaaa28");
+        assert!(decision.evidence["available_recovery_strategies"].as_array().unwrap()
+            .contains(&json!("targeted_repair")));
+        assert!(automatic::resume_tx(db, &task, decision.event)?.is_none());
+        support::coordinator_selects_strategy(db, &task, "targeted_repair", guidance)?;
+        let chosen = automatic::owed(db, &task)?.expect("accepted strategy");
+        assert_eq!(chosen.evidence["strategy"], "targeted_repair");
+        db.execute_batch("SAVEPOINT changed_requirements")?;
+        lifecycle::event_tx(db, &task, "USER_STEERING",
+            json!({"revision":28,"message":"Use a different deployment profile"}))?;
+        let stale = automatic::resume_tx(db, &task, chosen.event)?.expect("return to planning");
+        assert_eq!(stale["targeted_repair_withdrawn"], true);
+        assert_eq!(domain::task_tx(db, &task)?, (TaskState::Planning, 28));
+        assert_eq!(db.query_row("SELECT count(*) FROM runtime_nodes WHERE task_id=?
+            AND revision=28 AND status='pending'", [&task], |r| r.get::<_, i64>(0))?, 0);
+        db.execute_batch("ROLLBACK TO changed_requirements; RELEASE changed_requirements")?;
+        automatic::resume_tx(db, &task, chosen.event)?.expect("resume targeted repair");
+        assert_eq!(domain::task_tx(db, &task)?, (TaskState::Executing, 28));
+        assert!(automatic::resume_tx(db, &task, chosen.event)?.is_none());
+        Ok(())
+    }).unwrap();
+    assert_eq!(observed(&store, &task, "review_cycle")["count"], 12);
+    assert_eq!(count(&store, &task, "PLAN_ACCEPTED"), 1);
+    assert_eq!(count(&store, &task, "TARGETED_REVIEW_REPAIR_ASSIGNED"), 1);
+    assert_eq!(fixes(&store, &task, 28), 2);
+    store.write(|db| {
+        for (id, file, other) in [
+            ("_fix_1_guide", "docs/deploy.md", "samples/settings.toml"),
+            ("_fix_1_examples", "samples/settings.toml", "docs/deploy.md"),
+        ] {
+            let objective: String = db.query_row(
+                "SELECT objective FROM runtime_nodes WHERE task_id=? AND revision=28 AND node_id=?
+                 AND stage='execution' AND status='pending' AND json_extract(dependencies_json,'$[0]')='_review_1'",
+                (&task, id), |r| r.get(0))?;
+            assert!(objective.contains(guidance), "{objective}");
+            assert!(objective.contains(file) && !objective.contains(other), "{objective}");
+        }
+        let retained: String = db.query_row(
+            "SELECT json_extract(result_json,'$.report_ref') FROM runtime_nodes
+             WHERE task_id=? AND revision=28 AND node_id='independent'
+               AND status='completed' AND assignment_ref='w-independent'",
+            [&task], |r| r.get(0))?;
+        assert_eq!(retained, "report-independent");
+        let checks: String = db.query_row(
+            "SELECT json_extract(plan_json,'$.verification') FROM runtime_tasks WHERE task_id=?",
+            [&task], |r| r.get(0))?;
+        assert_eq!(checks, verification.to_string());
+        // The next boundary is independent review, even on the same revision.
+        assert_eq!(db.execute("UPDATE runtime_nodes SET status='completed' WHERE task_id=?
+            AND revision=28 AND stage='execution' AND status='pending'", [&task])?, 2);
+        completion::add_review_tx(db, &task, &completion::EvidenceSnapshot::default())?;
+        assert_eq!(domain::task_tx(db, &task)?, (TaskState::Reviewing, 28));
+        let dependencies: String = db.query_row(
+            "SELECT dependencies_json FROM runtime_nodes WHERE task_id=? AND revision=28
+             AND node_id='_review_2' AND role='worker-code-reviewer' AND status='pending'",
+            [&task], |r| r.get(0))?;
+        let dependencies: Vec<String> = serde_json::from_str(&dependencies)?;
+        for id in ["_fix_1_guide", "_fix_1_examples"] {
+            assert!(dependencies.iter().any(|dep| dep == id));
+        }
+        Ok(())
+    }).unwrap();
+    assert_eq!(count(&store, &task, "VERIFICATION_PASSED"), 0);
+}
+
+#[test]
+fn revision_28_repairs_files_and_evidence_together_then_scopes_the_fourth_review() {
+    revision_28_recovery(false);
+}
+
+#[test]
+fn historical_commands_do_not_block_targeted_repair() {
+    revision_28_recovery(true);
+}
+
+fn revision_28_recovery(historical: bool) {
+    use lifecycle::{automatic, completion, event_tx, plan, reconciliation};
+
+    let (_p, store, task) = started();
+    // Nine prior requests and three in revision 28 reach both limits together.
+    for revision in 18..27 {
+        review_round(
+            &store,
+            &task,
+            revision,
+            1,
+            "a",
+            &findings(&[(&format!("docs/part-{revision}.md"), "Describe the input")]),
+        );
+    }
+    let parts: Vec<_> = (1..=13).map(|i| format!("part{i}")).collect();
+    let checks: Vec<_> = parts
+        .iter()
+        .map(|id| json!(["cargo", "test", id]))
+        .collect();
+    let mut outcomes: Vec<_> = parts
+        .iter()
+        .map(|id| json!({"id":id,"statement":format!("The package contains {id}")}))
+        .collect();
+    outcomes.push(json!({"id":"index","statement":"The index and its reader agree"}));
+    for id in ["publish", "announce"] {
+        outcomes.push(json!({"id":id,"statement":format!("Complete {id}"),
+            "deferred":"Requires the verified package","after_verification":true}));
+    }
+    let files = ["src/index.rs", "src/reader.rs"];
+    let guidance = "The writer and reader use different offsets. Verify their round trip against the same indexed package.";
+    store.write(|db| {
+        // The previous review approved the parts. Plan intake binds their exact edition.
+        let prior = json!({"tasks":[{"id":"parts","scope":["src"],"delivers":parts}],
+            "outcomes":outcomes,"verification":checks});
+        db.execute("UPDATE runtime_tasks SET state='PLANNING',revision=27,plan_json=? WHERE task_id=?",
+            (prior.to_string(), &task))?;
+        db.execute("INSERT INTO reports VALUES ('r_aaaaaaaaaa27',?,'report','review27.md','now')", [&task])?;
+        db.execute("INSERT INTO editions(report_id,title,summary,author,updated_at,digest,size_bytes)
+            VALUES ('r_aaaaaaaaaa27','Review','Parts','reviewer','now',?,1)", ["d".repeat(64)])?;
+        let approval = json!({"verdict":"APPROVE","report_ref":"r_aaaaaaaaaa27","report_digest":"d".repeat(64),
+            "goal_coverage":parts.iter().map(|id| json!({"id":id,"delivered":true})).collect::<Vec<_>>()});
+        db.execute("INSERT INTO runtime_nodes VALUES (?,27,'_review_1','worker-code-reviewer','Review',
+            '[]','[\"**\"]','review','completed','approved27',?)", (&task,approval.to_string()))?;
+        let carried = plan::carry_forward_candidates(db, &task)?;
+        assert_eq!(carried.len(), 13);
+        let proposal = json!({"outcomes":outcomes,"carried_outcomes":carried,
+            "verification":checks,"verification_requires_outcomes":["index"],"tasks":[
+                {"id":"format","role":"explorer","objective":"Inspect the format","scope":["docs"],
+                    "read_only":true,"dependencies":[],"competencies":["backend"]},
+                {"id":"samples","role":"explorer","objective":"Inspect the examples","scope":["examples"],
+                    "read_only":true,"dependencies":[],"competencies":["testing"]},
+                {"id":"writer","role":"general","objective":"Implement the index and reader","scope":files,
+                    "dependencies":["format","samples"],"competencies":["backend"],"delivers":["index"]}
+            ]});
+        if historical {
+            for revision in 1..=7 {
+                let assignment=format!("old-{revision}");
+                event_tx(db,&task,"ASSIGNMENT_CREATED",json!({"revision":revision,"assignment_ref":assignment}))?;
+                db.execute("INSERT INTO trusted_channels(channel_id,secret_hash,task_id,principal_thread_id,role,attempt_id,assignment_id,owner_epoch,issued_at,revoked_at)
+                    VALUES (?1,?1,?2,'thread','worker',?1,?1,1,'now','now')",(&assignment,&task))?;
+                db.execute("INSERT INTO delegation_provisioning(idempotency_key,task_id,attempt_id,role_id,step,status,channel_id,owner_epoch,created_at,updated_at)
+                    VALUES (?1,?2,?1,'worker-backend-dev','ready','terminated',?1,1,'now','now')",(&assignment,&task))?;
+                db.execute("INSERT INTO capacity_reservations VALUES (?1,'engine',?2,?1,?1,'worker','released','now','now','process_exited')",(&assignment,&task))?;
+                db.execute("INSERT INTO runtime_requests VALUES (?,'same-key',?,'outside_command','-',?)",
+                    (&task,&assignment,json!({"settled":true,"complete":false,"failure":"outcome_not_recorded","outcome_unknown":true,"tool_call_ref":assignment}).to_string()))?;
+            }
+        }
+        plan::accept_tx(db, &task, "coordinator", "plan28", &proposal)?;
+        let snapshot = completion::EvidenceSnapshot {
+            project_digest:Some("0".repeat(64)), ..Default::default()
+        };
+        completion::execution_baseline_tx(db, &task, &snapshot)?;
+        let complete = |node: &str, report: &str| -> cortex_core::CoreResult<()> {
+            let result = json!({"report_ref":report,"objective_status":"complete","checks":[]});
+            assert_eq!(db.execute("UPDATE runtime_nodes SET status='completed',assignment_ref=?,result_json=?
+                WHERE task_id=? AND revision=28 AND node_id=? AND status='pending' AND stage='execution'",
+                (format!("w-{node}"),result.to_string(),&task,node))?, 1);
+            Ok(())
+        };
+        complete("format", "r_aaaaaaaaaa01")?;
+        complete("samples", "r_aaaaaaaaaa02")?;
+        complete("writer", "r_aaaaaaaaaa03")?;
+        let mixed = json!([
+            {"node":"writer","files":[files[0]],"cross_cutting":false,"fix":"Store absolute offsets"},
+            {"node":"writer","files":[files[1]],"cross_cutting":false,"fix":"Read absolute offsets"},
+            {"type":"evidence","node":"writer","files":[],"cross_cutting":false,
+             "report_ref":"r_aaaaaaaaaa03","fix":"Show a round trip for all thirteen parts"}
+        ]);
+        for cycle in 1..=4 {
+            let review_node = format!("_review_{cycle}");
+            let assignment = format!("review28-{cycle}");
+            let digest = cycle.to_string().repeat(64);
+            let hashes = files.map(|path| (path.to_owned(), digest.clone())).into_iter().collect();
+            for path in files {
+                event_tx(db, &task, "NATIVE_PROJECT_WRITTEN", json!({"path":path,"sha256":digest}))?;
+            }
+            completion::add_review_tx(db, &task, &snapshot)?;
+            assert_eq!(domain::task_tx(db, &task)?, (TaskState::Reviewing, 28));
+            assert_eq!(db.execute("UPDATE runtime_nodes SET status='running',assignment_ref=? WHERE task_id=?
+                AND revision=28 AND node_id=? AND role='worker-code-reviewer' AND status='pending'",
+                (&assignment,&task,&review_node))?, 1);
+            let mut packet = reconciliation::review_packet_tx(db, &task, &review_node, None, None, &hashes)?;
+            completion::mark_reviewed_before(db, &task, &assignment, &mut packet)?;
+            if cycle == 4 {
+                let scope = &packet["rereview"];
+                assert_eq!(scope["prior_reviews"][0]["review_node"], "_review_3");
+                assert_eq!(scope["prior_findings"].as_array().unwrap().len(), 3);
+                assert_eq!(scope["prior_findings"][2]["id"], "28:_review_3:3");
+                assert_eq!(scope["prior_findings"][2]["type"], "evidence");
+                let delta = scope["delta"]["paths"].as_array().unwrap();
+                assert_eq!(delta.len(), 2);
+                for (entry, path) in delta.iter().zip(files) {
+                    assert_eq!(entry["path"], path);
+                    assert_eq!(entry["reason"], "previous_finding");
+                    assert_eq!(entry["previous_sha256"], "3".repeat(64));
+                    assert_eq!(entry["current_sha256"], digest);
+                }
+                // A new problem after the delta review returns to the coordinator.
+                // Neither a new plan nor a route change was chosen by the runtime.
+                assert_eq!(db.query_row("SELECT count(*) FROM runtime_nodes WHERE task_id=?
+                    AND revision=28 AND stage='execution' AND status!='completed'", [&task],
+                    |row| row.get::<_,i64>(0))?, 0);
+            }
+            event_tx(db, &task, "REVIEW_PACKET", json!({"assignment_ref":assignment,"packet":packet}))?;
+            event_tx(db, &task, "REVIEW_STARTED",
+                json!({"assignment_ref":assignment,"revision":28,"revision_digest":digest}))?;
+            let findings = if cycle == 4 {
+                json!([{"node":"writer","files":[files[0]],"cross_cutting":false,"fix":"Reject a truncated offset table"},
+                    {"node":"writer","files":[files[1]],"cross_cutting":false,"fix":"Check bounds before reading an offset"}])
+            } else if cycle == 3 { mixed.clone() } else {
+                json!([{"node":"writer","files":[files[0]],"cross_cutting":false,
+                    "fix":if cycle==1 {"Check the header"} else {"Reject missing entries"}}])
+            };
+            let result = json!({"verdict":"REQUEST_CHANGES","report_ref":format!("r_bbbbbbbbbbb{cycle}"),
+                "project_digest":digest,"findings":findings});
+            db.execute("UPDATE runtime_nodes SET status='completed',result_json=? WHERE task_id=? AND assignment_ref=?",
+                (result.to_string(),&task,&assignment))?;
+            event_tx(db, &task, "WORKER_COMPLETED",
+                json!({"assignment_ref":assignment,"attempt_id":format!("x{cycle}"),"result":result}))?;
+            review::advance_tx(db, &task)?;
+            let fix = format!("_fix_{cycle}_writer");
+            if cycle == 4 {
+                let next = automatic::owed(db, &task)?.expect("new review must have its own decision");
+                assert_eq!(next.evidence["strategy_owner"],"coordinator");
+                assert_eq!(next.evidence["review_recovery"]["review"],"_review_4");
+                assert_eq!(next.evidence["review_recovery"]["finding_count"],2);
+                assert_eq!(next.evidence["previous_decisions"][0]["reason"],guidance);
+                assert_eq!(next.evidence["previous_decisions"][0]["strategy"],"targeted_repair");
+                assert_eq!(domain::task_tx(db, &task)?, (TaskState::Recovering,28));
+                break;
+            }
+            if cycle == 3 {
+                let decision = automatic::owed(db, &task)?.expect("review recovery decision");
+                let packet = &decision.evidence["review_recovery"];
+                assert_eq!(packet["review"], "_review_3");
+                assert_eq!(packet["findings"], mixed);
+                if historical {
+                    use cortex_core::scheduler;
+                    // Reproduce older versions that carried all seven commands
+                    // into each refusal, then restore their exact provenance.
+                    db.execute_batch("SAVEPOINT old_version")?;
+                    for attempt in 1..=automatic::CONSULTATION_ATTEMPT_LIMIT {
+                        db.execute("UPDATE trusted_channels SET assignment_id='unbound'
+                            WHERE task_id=? AND channel_id LIKE 'old-%'", [&task])?;
+                        support::legacy_coordinator_selects_strategy(db,&task,"targeted_repair",guidance)?;
+                        assert!(!automatic::recover_targeted_decision_tx(db,&task)?);
+                        db.execute("UPDATE trusted_channels SET assignment_id=channel_id
+                            WHERE task_id=? AND channel_id LIKE 'old-%'", [&task])?;
+                        let before=domain::task_tx(db,&task)?;
+                        assert_eq!(before.0,if attempt==4 {TaskState::Paused} else {TaskState::Recovering});
+                        db.execute_batch("SAVEPOINT changed")?;
+                        db.execute("INSERT INTO runtime_requests VALUES (?,'same-key','live','outside_command','-',?)",
+                            (&task,json!({"settled":false,"complete":false,"outcome_unknown":true}).to_string()))?;
+                        assert!(!automatic::recover_targeted_decision_tx(db,&task)?);
+                        db.execute_batch("ROLLBACK TO changed")?;
+                        if attempt==4 {
+                            db.execute("UPDATE runtime_events SET payload_json=json_set(payload_json,'$.initiator','owner')
+                                WHERE task_id=? AND type='OWNER_TASK_PAUSED'", [&task])?;
+                            assert!(!automatic::recover_targeted_decision_tx(db,&task)?);
+                            db.execute_batch("ROLLBACK TO changed")?;
+                        }
+                        event_tx(db,&task,"USER_STEERING",json!({}))?;
+                        assert!(!automatic::recover_targeted_decision_tx(db,&task)?);
+                        db.execute_batch("ROLLBACK TO changed")?;
+                        db.execute("UPDATE runtime_tasks SET review_cycle=5 WHERE task_id=?",[&task])?;
+                        assert!(!automatic::recover_targeted_decision_tx(db,&task)?);
+                        assert_eq!(domain::task_tx(db,&task)?,before);
+                        db.execute_batch("ROLLBACK TO changed")?;
+                        assert!(automatic::recover_targeted_decision_tx(db,&task)?,"attempt {attempt}");
+                        assert!(!automatic::recover_targeted_decision_tx(db,&task)?);
+                        let selected=automatic::owed(db,&task)?.unwrap();
+                        assert_eq!(selected.evidence["strategy"],"targeted_repair");
+                        assert_eq!(selected.evidence["consultation_guidance"],guidance);
+                        assert_eq!(db.query_row("SELECT count(*) FROM runtime_events WHERE task_id=?
+                            AND type='AUTOMATIC_TECHNICAL_CONSULTATION_STARTED'",[&task],|r|r.get::<_,i64>(0))?,attempt);
+                        assert_eq!(automatic::resume_tx(db,&task,selected.event)?.unwrap()["resume"],"execution");
+                        db.execute_batch("ROLLBACK TO changed; RELEASE changed")?;
+                        db.execute("UPDATE runtime_events SET payload_json=json_set(payload_json,'$.not_before',0)
+                            WHERE task_id=? AND type='AUTOMATIC_TECHNICAL_CONSULTATION_SETTLED'", [&task])?;
+                    }
+                    db.execute_batch("ROLLBACK TO old_version; RELEASE old_version")?;
+                    let old=automatic::settle_unknown_effects_tx(db,&task)?;
+                    assert_eq!(old.len(),7);
+                    // A previous version discarded this strategy after recording
+                    // the very same seven command identities in its settlement.
+                    event_tx(db,&task,"AUTOMATIC_TECHNICAL_CONSULTATION_SETTLED",json!({
+                        "continuation_event":decision.event,"decision":"unavailable",
+                        "reason":"consultation_effects_uncertain","uncertainty":old}))?;
+                    db.execute_batch("SAVEPOINT current_command")?;
+                    db.execute("INSERT INTO runtime_requests VALUES (?,'same-key','live','outside_command','-',?)",
+                        (&task,json!({"settled":true,"complete":false,"outcome_unknown":true}).to_string()))?;
+                    support::coordinator_selects_strategy(db,&task,"targeted_repair",guidance)?;
+                    let blocked:String=db.query_row("SELECT payload_json FROM runtime_events WHERE task_id=? AND type='AUTOMATIC_TECHNICAL_CONSULTATION_SETTLED' ORDER BY id DESC LIMIT 1",[&task],|r|r.get(0))?;
+                    let blocked:Value=serde_json::from_str(&blocked)?;
+                    assert_eq!(blocked["reason"],"consultation_effects_uncertain");
+                    assert_eq!(blocked["uncertainty"].as_array().unwrap().len(),1);
+                    assert_eq!(blocked["uncertainty"][0]["actor"],"live");
+                    db.execute_batch("ROLLBACK TO current_command; RELEASE current_command")?;
+                    support::coordinator_selects_strategy(db,&task,"targeted_repair",guidance)?;
+                    let chosen=automatic::owed(db,&task)?.unwrap();
+                    assert_eq!(chosen.evidence["strategy"],"targeted_repair");
+                    let resumed=automatic::resume_tx(db,&task,chosen.event)?.unwrap();
+                    assert_eq!(resumed["resume"],"execution");
+                    assert_eq!(domain::task_tx(db,&task)?,(TaskState::Executing,28));
+                    struct Allow;
+                    impl scheduler::SchedulingPolicy for Allow {
+                        fn may_claim(&self,_:&rusqlite::Transaction<'_>,_:&str,_:&str)->cortex_core::CoreResult<bool>{Ok(true)}
+                    }
+                    let owner=db.query_row("SELECT owner_ref,epoch FROM task_owners WHERE task_id=?",[&task],
+                        |r|Ok(cortex_core::ownership::OwnerEpoch{owner:r.get(0)?,epoch:r.get(1)?}))?;
+                    let claimed=scheduler::claim_ready_tx(db,&task,&owner,"native-host",&Allow)?;
+                    assert_eq!(claimed.len(),1);
+                    assert!(db.query_row("SELECT node_id=? AND status='running' FROM runtime_nodes WHERE task_id=? AND assignment_ref=?",
+                        (&fix,&task,&claimed[0]),|r|r.get::<_,bool>(0))?);
+                    assert!(automatic::settle_unknown_effects_tx(db,&task)?.is_empty());
+                    assert_eq!(automatic::unknown_effects(db,&task)?,old);
+                    assert_eq!(db.query_row("SELECT count(*) FROM runtime_events WHERE task_id=? AND type='RUNTIME_UNCERTAINTY_RECORDED'",[&task],|r|r.get::<_,i64>(0))?,1);
+                    return Ok(());
+                }
+                support::coordinator_selects_strategy(db, &task, "targeted_repair", guidance)?;
+                let chosen = automatic::owed(db, &task)?.unwrap();
+                automatic::resume_tx(db, &task, chosen.event)?.unwrap();
+                assert_eq!(domain::task_tx(db, &task)?, (TaskState::Executing, 28));
+                assert!(!automatic::node_escalated(db, &task, &fix, 28)?);
+                let (objective, scope): (String, String) = db.query_row(
+                    "SELECT objective,scope_json FROM runtime_nodes WHERE task_id=? AND revision=28 AND node_id=?",
+                    (&task,&fix), |r| Ok((r.get(0)?,r.get(1)?)))?;
+                assert_eq!(serde_json::from_str::<Value>(&scope)?, json!(files));
+                for text in [guidance, "r_aaaaaaaaaa03", "Store absolute offsets", "Read absolute offsets",
+                    "Show a round trip for all thirteen parts"] {
+                    assert!(objective.contains(text), "{objective}");
+                }
+            }
+            complete(&fix, &format!("r_ccccccccccc{cycle}"))?;
+        }
+        let stored: Value = serde_json::from_str(&db.query_row(
+            "SELECT plan_json FROM runtime_tasks WHERE task_id=?", [&task], |r| r.get::<_,String>(0))?)?;
+        assert_eq!(stored["verification"], json!(checks));
+        assert_eq!(stored["verification_requires_outcomes"], json!(["index"]));
+        assert_eq!(stored["carried_outcomes"], json!(carried));
+        assert_eq!(stored["outcomes"], json!(outcomes));
+        assert_eq!(plan::carry_forward_candidates(db, &task)?, carried);
+        assert_eq!(db.query_row("SELECT count(*) FROM runtime_nodes WHERE task_id=? AND revision=28
+            AND role='worker-explorer' AND status='completed' AND assignment_ref='w-'||node_id
+            AND json_extract(result_json,'$.report_ref')=CASE node_id WHEN 'format' THEN 'r_aaaaaaaaaa01'
+                WHEN 'samples' THEN 'r_aaaaaaaaaa02' END", [&task], |r| r.get::<_, i64>(0))?, 2);
+        Ok(())
+    }).unwrap();
+    if !historical {
+        assert_eq!(observed(&store, &task, "review_cycle")["count"], 13);
+    }
+    assert_eq!(
+        latest(&store, &task, "TARGETED_REVIEW_REPAIR_ASSIGNED")["fixes"],
+        json!(["_fix_3_writer"])
+    );
+    assert_eq!(count(&store, &task, "PLAN_ACCEPTED"), 1);
+    assert_eq!(count(&store, &task, "REVIEW_CYCLE_RESET"), 0);
+    assert_eq!(count(&store, &task, "VERIFICATION_PASSED"), 0);
+}
+
+#[test]
 fn verified_owner_stage_gives_only_new_reviewed_work_a_budget() {
     for case in [
         "new",
@@ -1012,6 +1435,7 @@ fn verified_owner_stage_gives_only_new_reviewed_work_a_budget() {
         "source_drift",
         "replan",
         "same_scope",
+        "unowned",
     ] {
         let (_p, store, task) = started();
         let old_fix = "Retain the original edit point";
@@ -1064,8 +1488,10 @@ fn verified_owner_stage_gives_only_new_reviewed_work_a_budget() {
         let new = findings(&[(
             if case == "same_scope" {
                 old_file
-            } else {
+            } else if case == "unowned" {
                 "cover/image.jpg"
+            } else {
+                "docs/cover.jpg"
             },
             "Fix a review finding in the current result",
         )]);
@@ -1080,9 +1506,15 @@ fn verified_owner_stage_gives_only_new_reviewed_work_a_budget() {
         assert_eq!(fixes(&store, &task, 13), i64::from(case == "new"), "{case}");
         assert_eq!(
             count(&store, &task, "REVIEW_BUDGET_STARTED"),
-            usize::from(case == "new") as i64,
+            i64::from(matches!(case, "new" | "unowned")),
             "{case}"
         );
+        if case == "unowned" {
+            // New work earns a budget, but a docs writer cannot repair the cover.
+            let request = latest(&store, &task, "REVIEW_CHANGES_REQUESTED");
+            assert_eq!(request["returned"], true);
+            assert_eq!(request["unowned_files"], json!(["cover/image.jpg"]));
+        }
         if case == "new" {
             review_round(&store, &task, 14, 1, "d", &exhausted);
             assert_eq!(fixes(&store, &task, 14), 0);

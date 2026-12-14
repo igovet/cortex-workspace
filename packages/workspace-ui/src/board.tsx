@@ -362,10 +362,17 @@ function ScopeMenu(props: { summary: ProjectSummary; route: Extract<Route, { nam
 
 function projectNotices(summary: () => ProjectSummary, isWork: () => boolean) {
   const ws = useWs();
-  const activate = () => ws.run({ type: "activate_project", projectId: summary().project.id });
+  const activation = () => ({ type: "activate_project" as const, projectId: summary().project.id });
+  // Both notices dispatch the same activation for the selected project.
+  const activationPending = () => ws.store.pendingRequest(activation());
+  const activate = (event: MouseEvent) => {
+    if (activationPending()) return;
+    void ws.busy(ws.run(activation()), event.currentTarget as HTMLButtonElement);
+  };
+  const activateButton = (label: string, primary = false) => <button class={primary ? "btn btn-primary btn-sm" : "btn btn-sm"} {...ws.needs("activate_project")} aria-busy={activationPending() ? "true" : undefined} disabled={activationPending()} onClick={activate}>{label}</button>;
   // Each strip is one item for the life of the page, so a change of words never redraws the rest of the lane.
-  const notActivated: StripItem = { id: "activate", tone: "info", text: "This project is not activated. Activating lets tasks run in this folder; it starts no task and keeps everything already here.", action: <button class="btn btn-primary btn-sm" {...ws.needs("activate_project")} onClick={activate}>Activate</button> };
-  const issue: StripItem = { id: "issue", tone: "fail", role: "alert", icon: <I n="help" s={14} class="faint" />, get text() { const cause = summary().project.issueCause; return <>{summary().project.issue}{cause ? <span class="cap muted ws-block">Cause: {cause}</span> : null}</>; }, action: <button class="btn btn-sm" {...ws.needs("activate_project")} onClick={activate}>Try again</button> };
+  const notActivated: StripItem = { id: "activate", tone: "info", text: "This project is not activated. Activating lets tasks run in this folder; it starts no task and keeps everything already here.", action: activateButton("Activate", true) };
+  const issue: StripItem = { id: "issue", tone: "fail", role: "alert", icon: <I n="help" s={14} class="faint" />, get text() { const cause = summary().project.issueCause; return <>{summary().project.issue}{cause ? <span class="cap muted ws-block">Cause: {cause}</span> : null}</>; }, action: activateButton("Try again") };
   const moving: StripItem = { id: "moving-history", tone: "info", role: "status", text: "Moving project history…" };
   const offline: StripItem = { id: "offline", tone: "info", icon: <I n="help" s={14} />, get text() { return `Last known state. ${summary().machine.name} is offline, last confirmed ${clock(summary().machine.lastConfirmedAt)}. Actions are unavailable until it reconnects.`; } };
   return () => [

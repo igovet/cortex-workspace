@@ -784,5 +784,8 @@ fn a_cancelled_or_expired_queued_edit_never_applies_and_its_outcome_is_recorded(
     late_cancel.send_replace(true);
     let replay = invoke(edit("live"), Some(&late)).unwrap();
     assert_eq!(replay["structuredContent"]["outcome"], "written");
-    assert_eq!(fs::read_to_string(root.join("source.txt")).unwrap(), "edited");
+    assert_eq!(
+        fs::read_to_string(root.join("source.txt")).unwrap(),
+        "edited"
+    );
 }

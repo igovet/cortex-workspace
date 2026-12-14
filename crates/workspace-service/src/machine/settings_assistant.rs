@@ -2734,6 +2734,7 @@ pub(super) fn run(config: &crate::Config, p: &Value) -> Result<Value> {
                 .unwrap_or(Value::Null);
             json!({"undo":r,"chat":chat})
         }),
+        "compare" => preview::compare(config, p),
         action @ ("start" | "send") => {
             if busy(state) {
                 return Err(refuse(

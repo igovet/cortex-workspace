@@ -46,10 +46,10 @@ pub(super) fn source_of(classification: &Classification) -> &'static str {
 }
 
 impl Runtime {
-    /// Classify one task description. Never fails and never waits beyond
-    /// `CLASSIFIER_BUDGET`: the deterministic fast path first, then a cache of
-    /// unchanged input, then one tool-free model call on the light auxiliary
-    /// route (never promoted to a heavier tier), then the safe fallback.
+    /// Classify one task description: the deterministic fast path first, then a
+    /// cache of unchanged input, then one tool-free call on the light auxiliary
+    /// route (never promoted to a heavier tier), then the safe fallback. The
+    /// engine applies `CLASSIFIER_BUDGET` after bounded short-text admission.
     pub(super) async fn classify_task(
         &self,
         description: &str,
@@ -73,24 +73,20 @@ impl Runtime {
             return Classification::fallback("classifier_launch_failed");
         };
         let prompt = auto::classifier_prompt(description, attachments, "en", false);
-        let answer = tokio::time::timeout(
+        let answer = crate::short_text_engine::classify(
+            launch,
+            route.model(),
+            &route.parameters,
+            SYSTEM,
+            &prompt,
             auto::CLASSIFIER_BUDGET,
-            crate::short_text_engine::result_answer(
-                launch,
-                route.model(),
-                &route.parameters,
-                SYSTEM,
-                &prompt,
-                auto::CLASSIFIER_BUDGET,
-            ),
         )
         .await;
         match answer {
-            Err(_) => Classification::fallback("classifier_timeout"),
             // Only the engine call's own safe category is kept (`engine_failed`,
             // `model_refused`, `engine_start_busy`, ...): its message never is.
-            Ok(Err(reason)) => Classification::fallback(auto::classifier_failure(reason)),
-            Ok(Ok(text)) => match Classification::parse(&text) {
+            Err(reason) => Classification::fallback(auto::classifier_failure(reason)),
+            Ok(text) => match Classification::parse(&text) {
                 Ok(classification) => {
                     classify::put(key, classification.clone());
                     classification
@@ -122,20 +118,20 @@ impl Runtime {
         classification: &Classification,
         generation: i64,
     ) -> Option<SessionRoute> {
-        let profile = self.task_profile(task).await.unwrap_or(Value::Null);
+        let profile = self.task_profile(task).await.ok()?;
         for _ in 0..escalation::CHECKPOINT_ATTEMPTS {
             let (holds, marks) = self.read_holds().await.ok()?;
-            let pin = crate::native_routes::profile_scope::scoped(&profile, || self
-                .routes
-                .auto_coordinator_resolution_held(
+            let pin = crate::native_routes::profile_scope::scoped(&profile, || {
+                self.routes.auto_coordinator_resolution_held(
                     &self.host.root,
                     &classification.to_json(),
                     settings.strategy,
                     settings.adaptive,
                     source_of(classification),
                     &holds,
-                ))
-                .ok()?;
+                )
+            })
+            .ok()?;
             // The decision is recorded whether or not a route can run: a pin that names
             // no route, or whose route does not cover the assessed requirement, keeps
             // the classification and ends the authority of the provisional pin (a
@@ -318,7 +314,7 @@ mod tests {
                 .unwrap_or(60),
         );
         let run = |launch| {
-            crate::short_text_engine::result_answer(
+            crate::short_text_engine::classify(
                 launch,
                 selected.model(),
                 &selected.parameters,

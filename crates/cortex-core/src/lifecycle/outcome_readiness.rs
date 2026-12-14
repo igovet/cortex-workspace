@@ -910,8 +910,24 @@ pub fn awaiting_provider(db: &Connection, task: &str, spec: &Spec) -> CoreResult
     }))
 }
 
-pub(super) fn require_provider_confirmation(db: &Connection, task: &str) -> CoreResult<()> {
+/// The owner can leave an outcome explicitly unfinished. Every claim of
+/// delivery, including an answer after steering, still needs provider evidence.
+pub(super) fn require_provider_confirmation(
+    db: &Connection,
+    task: &str,
+    owner_closed_outcomes: &[Value],
+) -> CoreResult<()> {
     for spec in specs(db, task)? {
+        let mut matching = owner_closed_outcomes
+            .iter()
+            .filter(|outcome| outcome["id"] == spec.id);
+        if matching
+            .next()
+            .is_some_and(|outcome| outcome["status"] == "not_done")
+            && matching.next().is_none()
+        {
+            continue;
+        }
         let current = execution(db, task, &spec)?.map(|(id, _)| id);
         let confirmed = latest_action(db, task, &spec.id)?.is_some_and(|(_, action)| {
             action["provider_state"] == "CLOSED"

@@ -198,7 +198,10 @@ fn project_write_offers_binary_content_as_base64() {
 #[test]
 fn plan_submit_declares_what_the_plan_delivers() {
     let tools = cortex_engine::schema::catalogue("coordinator", None, None).unwrap();
-    let plan = tools.iter().find(|tool| tool["name"] == "plan_submit").unwrap();
+    let plan = tools
+        .iter()
+        .find(|tool| tool["name"] == "plan_submit")
+        .unwrap();
     let properties = &plan["inputSchema"]["properties"]["plan"]["properties"];
     assert_eq!(
         properties["deliverable"]["enum"],
@@ -238,4 +241,49 @@ fn plan_submit_declares_what_the_plan_delivers() {
         .unwrap();
     let description = answer_tool["description"].as_str().unwrap();
     assert!(description.contains("answer plan") && description.contains("stays open"));
+}
+
+#[test]
+fn answer_submit_accepts_all_node_ids_plus_worker_and_runtime_gaps() {
+    use cortex_engine::schema::{catalogue, validate};
+    use serde_json::json;
+
+    let coordinator = catalogue("coordinator", None, None).unwrap();
+    let worker = catalogue("worker", Some("worker-explorer"), Some("execution")).unwrap();
+    let plan = coordinator
+        .iter()
+        .find(|t| t["name"] == "plan_submit")
+        .unwrap();
+    let answer = coordinator
+        .iter()
+        .find(|t| t["name"] == "answer_submit")
+        .unwrap();
+    let result = worker
+        .iter()
+        .find(|t| t["name"] == "result_submit")
+        .unwrap();
+    let nodes = plan["inputSchema"]["properties"]["plan"]["properties"]["tasks"]["maxItems"]
+        .as_u64()
+        .unwrap();
+    let checks = result["inputSchema"]["properties"]["checks"]["maxItems"]
+        .as_u64()
+        .unwrap();
+    let schema = &answer["inputSchema"];
+    let field = &schema["properties"]["not_verified"];
+    assert!(field["items"]["properties"]["item"]["description"]
+        .as_str()
+        .unwrap()
+        .contains("case-sensitive node ID"));
+    let mut entries = Vec::new();
+    for node in 0..nodes {
+        entries.push(json!({"item":format!("node{node}"),"blocker":"Investigation blocked"}));
+        for check in 0..checks {
+            entries.push(json!({"item":format!("check{node}_{check}"),"blocker":"No access"}));
+        }
+    }
+    entries.push(json!({"item":"Earlier runtime limit","blocker":"No deployment credentials"}));
+    let mut args = json!({"request_key":"ans","text":"Partial findings","not_verified":entries});
+    validate(schema, &args).unwrap();
+    args["not_verified"][0]["blocker"] = json!("");
+    assert!(validate(schema, &args).is_err());
 }

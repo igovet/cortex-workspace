@@ -14,16 +14,22 @@ use workspace_service::{connect, read_frame, write_frame};
 
 #[path = "support/config_catalog_producer.rs"]
 mod catalog_producer;
+#[path = "support/scratch.rs"]
+mod scratch;
 struct Fixture {
     root: PathBuf,
     child: Option<Child>,
+    /// Extra environment for this disposable service process only.
+    env: Vec<(&'static str, &'static str)>,
 }
 impl Fixture {
     fn new() -> Self {
         Self::named("cas")
     }
     fn named(tag: &str) -> Self {
-        let root = std::env::temp_dir().join(format!("cw-{tag}-{}", std::process::id()));
+        // Catalog producers refuse owner roots inside Git, including a runner's
+        // private TMPDIR when it lives below the checkout.
+        let root = scratch::scratch_parent().join(format!("cw-{tag}-{}", std::process::id()));
         fs::create_dir(&root).unwrap();
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
         for name in [
@@ -32,7 +38,16 @@ impl Fixture {
             fs::create_dir(root.join(name)).unwrap();
             fs::set_permissions(root.join(name), fs::Permissions::from_mode(0o700)).unwrap();
         }
-        Self { root, child: None }
+        Self {
+            root,
+            child: None,
+            env: Vec::new(),
+        }
+    }
+    /// Run the service with one more process setting (for this fixture only).
+    fn with_env(mut self, key: &'static str, value: &'static str) -> Self {
+        self.env.push((key, value));
+        self
     }
     fn config(&self) -> PathBuf {
         if workspace_protocol::channel::current().is_dev() {
@@ -96,28 +111,31 @@ impl Fixture {
             .parent()
             .unwrap()
             .to_owned();
-        self.child = Some(
-            Command::new(env!("CARGO_BIN_EXE_workspace-service"))
-                .arg(self.root.join("projects"))
-                .arg(assets)
-                .env_clear()
-                .env("HOME", self.root.join("home"))
-                .env("TMPDIR", std::env::temp_dir())
-                .env("PATH", self.root.join("bin"))
-                .env("XDG_CONFIG_HOME", self.root.join("config"))
-                .env("XDG_STATE_HOME", self.root.join("state"))
-                .env("XDG_DATA_HOME", self.root.join("data"))
-                .env("XDG_RUNTIME_DIR", self.root.join("runtime"))
-                // Python-parity captures compare the whole state tree and the
-                // scripted peers report through fixture files outside any engine
-                // view; engine views have their own fixtures (debug builds only).
-                .env("CORTEX_TEST_UNCONFINED_ENGINES", "1")
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .unwrap(),
+        let mut command = Command::new(
+            std::env::var_os("CARGO_BIN_EXE_workspace-service").expect("Cargo test binary: workspace-service"),
         );
+        command
+            .arg(self.root.join("projects"))
+            .arg(assets)
+            .env_clear()
+            .env("HOME", self.root.join("home"))
+            .env("TMPDIR", std::env::temp_dir())
+            .env("PATH", self.root.join("bin"))
+            .env("XDG_CONFIG_HOME", self.root.join("config"))
+            .env("XDG_STATE_HOME", self.root.join("state"))
+            .env("XDG_DATA_HOME", self.root.join("data"))
+            .env("XDG_RUNTIME_DIR", self.root.join("runtime"))
+            // Python-parity captures compare the whole state tree and the
+            // scripted peers report through fixture files outside any engine
+            // view; engine views have their own fixtures (debug builds only).
+            .env("CORTEX_TEST_UNCONFINED_ENGINES", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        for (key, value) in &self.env {
+            command.env(key, value);
+        }
+        self.child = Some(command.spawn().unwrap());
         tokio::time::timeout(Duration::from_secs(5), async {
             // The socket exists briefly before the service applies private permissions.
             let socket = self.socket();
@@ -772,6 +790,98 @@ async fn routing_cleanup_socket_persists_notices_and_reconciles_on_restart() {
     assert_eq!(history.len(), 2);
     assert_eq!(history[1], *notice);
     assert_eq!(history[0]["models"][0]["model"], "fable");
+    assert_ne!(history[0]["id"], history[1]["id"]);
+    let cleaned = fs::read(&routing_path).unwrap();
+    f.stop().await;
+
+    fs::remove_file(f.socket()).unwrap();
+    f.start().await;
+    let read = f
+        .rpc("machine.call", json!({"op":"config.read","params":{}}))
+        .await;
+    assert_eq!(read["result"]["modelCleanupHistory"], json!(history));
+    assert_eq!(fs::read(&routing_path).unwrap(), cleaned);
+    f.stop().await;
+}
+
+#[tokio::test]
+async fn routing_cleanup_socket_bootstraps_authoritative_inventory() {
+    let mut f = Fixture::named("rc-first");
+    let corpus: Value =
+        serde_json::from_str(include_str!("fixtures/config-catalog-producer-python.json")).unwrap();
+    let case = corpus["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "codex-success")
+        .unwrap();
+    let root = f.root.to_str().unwrap();
+    let folder = f.config().join("cortex");
+    fs::create_dir_all(&folder).unwrap();
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::create_dir(f.root.join("home/.codex")).unwrap();
+    fs::set_permissions(
+        f.root.join("home/.codex"),
+        fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    let put = |name: &str, body: &[u8]| {
+        let path = folder.join(name);
+        fs::write(&path, body).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    };
+    let registry = case["initial"]["config/cortex/connections.json"]["content"]
+        .as_str()
+        .unwrap()
+        .replace("@ROOT@", root);
+    put("connections.json", registry.as_bytes());
+    put("connections.lock", b"");
+    let peer = f.root.join("bin/peer");
+    hermetic::write_fixture_program(
+        &peer,
+        &case["peer"].as_str().unwrap().replace("@ROOT@", root),
+    );
+
+    let routing = json!({
+        "model_policy_version":2, "providers":["codex-acp"],
+        "enabled":{"codex-acp":["exact", "model-a"]},
+        "models":{"codex-acp":{"auto":["exact", "model-a"],
+            "tiers":{"exact":"standard", "model-a":"standard"}}},
+        "quota_windows":{"codex-acp":[{"window":"old","models":["exact"]}]}
+    });
+    put("routing.json", &serde_json::to_vec(&routing).unwrap());
+    let saved = json!({"format":1,"profiles":{"infinity":{"rules":routing}}});
+    put(
+        "routing-profiles.json",
+        &serde_json::to_vec(&saved).unwrap(),
+    );
+    let cleanup = folder.join("model-cleanup.json");
+    assert!(!cleanup.exists());
+
+    f.start().await;
+    // Do not call config.read or refresh: startup must initiate the observation.
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while !cleanup.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("startup did not commit authoritative catalog evidence");
+    let read = f
+        .rpc("machine.call", json!({"op":"config.read","params":{}}))
+        .await;
+    let history = read["result"]["modelCleanupHistory"].as_array().unwrap();
+    assert_eq!(history.len(), 1);
+    let notice = &history[0]["models"][0];
+    assert_eq!(notice["model"], "exact");
+    assert_eq!(notice["profiles"], json!(["infinity"]));
+    let active: Value =
+        serde_json::from_slice(&fs::read(folder.join("routing.json")).unwrap()).unwrap();
+    assert_eq!(active["models"]["codex-acp"]["auto"], json!(["model-a"]));
+    assert_eq!(active["quota_windows"]["codex-acp"], json!([]));
+    let profiles: Value =
+        serde_json::from_slice(&fs::read(folder.join("routing-profiles.json")).unwrap()).unwrap();
+    assert_eq!(profiles["profiles"]["infinity"]["rules"], active);
     f.stop().await;
 }
 
@@ -1285,5 +1395,183 @@ async fn action_socket_selects_complete_metadata_and_retains_every_other_action(
     assert!(!f.root.join("projects/.cortex").exists());
     catalog_refresh_oracles(&f).await;
     catalog_producer::check(&f).await;
+    f.stop().await;
+}
+
+/// Every file below `root` with its bytes, sorted, for before/after comparison.
+fn socket_file_tree(root: &std::path::Path) -> Vec<(PathBuf, Vec<u8>)> {
+    fn walk(dir: &std::path::Path, out: &mut Vec<(PathBuf, Vec<u8>)>) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
+                walk(&path, out);
+            } else if let Ok(bytes) = fs::read(&path) {
+                out.push((path, bytes));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, &mut out);
+    out.sort();
+    out
+}
+
+/// The real supported machine.call route: one successful comparison and one
+/// representative refusal, each leaving every owner file and the assistant chat
+/// untouched, and no model dispatched.
+#[tokio::test]
+async fn settings_assistant_compare_socket_is_display_only_and_writes_nothing() {
+    // The fixture's own settings files are the only inputs; no background
+    // catalogue bootstrap may write beside the comparison under test.
+    let mut f = Fixture::named("sa-compare")
+        .with_env("CORTEX_WORKSPACE_CATALOG_AUTOREFRESH", "off");
+    let folder = f.config().join("cortex");
+    // The channel roots and the catalogue chain are private, like the service's
+    // own state root; a wider parent mode is refused as unsafe storage.
+    for path in [f.config(), folder.clone()] {
+        fs::create_dir_all(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let catalog = f.credentials_state().join("cortex/catalog");
+    for path in [f.credentials_state(), catalog.parent().unwrap().to_owned(), catalog.clone()] {
+        fs::create_dir_all(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let suites: [(&str, &[&str]); 3] = [
+        ("claude-agent-acp", &["opus", "sonnet", "haiku"]),
+        (
+            "codex-acp",
+            &["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6-luna", "gpt-6.1-terra"],
+        ),
+        ("opencode", &["openkodo/demo"]),
+    ];
+    let mut registry = json!({"schema_version":1,"connections":{}});
+    let mut enabled = json!({});
+    let mut models = Vec::new();
+    for (i, (engine, engine_models)) in suites.into_iter().enumerate() {
+        let connection = format!("cn_{i:012x}");
+        let launch = json!(["/bin/true"]);
+        let fingerprint = format!(
+            "{:x}",
+            Sha256::digest(
+                serde_json::to_vec(&json!({
+                    "engine":engine,"provider":"oracle","endpoint":null,"launch_command":launch
+                }))
+                .unwrap()
+            )
+        );
+        registry["connections"][&connection] = json!({
+            "id":connection,"name":engine,"engine":engine,"provider":"oracle","endpoint":null,
+            "auth_mode":"native_account","key_kind":null,"launch_command":launch,"qualified":true,
+            "state":"configured","created_at":"2026-11-12T00:00:00Z",
+            "updated_at":"2026-11-12T00:00:00Z","approved_fingerprint":fingerprint,
+            "max_concurrent_sessions":4,
+            "credential_ref":{"kind":"engine_native_dir","path":f.root.join("credentials"),"owned":false}
+        });
+        enabled[engine] = json!(engine_models);
+        let snapshot = format!("cs_{i:012x}");
+        let mut rows = Vec::new();
+        for model in engine_models {
+            models.push(json!({"engine":engine,"id":model}));
+            let mut pairs: Vec<(String, String)> = ["low", "medium", "high", "xhigh", "max"]
+                .into_iter()
+                .map(|e| ("thought_level".to_owned(), e.to_owned()))
+                .collect();
+            pairs.sort();
+            let id = format!(
+                "xr_{}",
+                &format!(
+                    "{:x}",
+                    Sha256::digest(
+                        serde_json::to_vec(&json!({"engine":engine,"connection_id":&connection,
+                            "model":model,"supported_parameters":pairs}))
+                        .unwrap()
+                    )
+                )[..24]
+            );
+            rows.push(json!({
+                "route":{"id":id,"engine":engine,"connection_id":&connection,"model":model,
+                    "supported_parameters":pairs},
+                "connection_id":&connection,"catalog_snapshot_id":snapshot,
+                "model_name":model,"label":model,"disambiguated_label":model,
+                "evidence":{"catalog_obtained":{"source":"discovery","adapter_version":"fixture",
+                    "observed_at":"2026-11-12T00:00:00Z","evidence_ref":"no-paid-fixture"}}
+            }));
+        }
+        let dir = catalog.join(&connection);
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.join(format!("{snapshot}.json"));
+        fs::write(
+            &path,
+            serde_json::to_vec(&json!({"snapshot_id":snapshot,
+                "created_at":"2026-11-12T00:00:00Z","unavailable_reason":null,"entries":rows}))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    fs::create_dir(f.root.join("credentials")).unwrap();
+    fs::set_permissions(
+        f.root.join("credentials"),
+        fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    let put = |name: &str, value: &Value| {
+        let path = folder.join(name);
+        fs::write(&path, serde_json::to_vec(value).unwrap()).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    };
+    put("connections.json", &registry);
+    put(
+        "routing.json",
+        &json!({"model_policy_version":2,"providers":["claude-agent-acp","codex-acp"],
+            "enabled":enabled,"models":{}}),
+    );
+    f.start().await;
+    let before = socket_file_tree(&folder);
+    let chat = f.credentials_state().join("settings-assistant/chat.json");
+    assert!(!chat.exists(), "the fixture starts without an assistant chat");
+
+    let reply = f
+        .rpc(
+            "machine.call",
+            json!({"op":"settings.assistant","params":{
+                "action":"compare","goal":"balanced","models":models}}),
+        )
+        .await;
+    assert_eq!(reply["ok"], true, "{reply}");
+    let comparison = &reply["result"]["comparison"];
+    assert!(comparison.is_object(), "{reply}");
+    assert!(comparison.get("id").is_none(), "{comparison}");
+    assert_eq!(comparison["goal"], "balanced");
+    assert_eq!(comparison["models"].as_array().unwrap().len(), 8);
+    assert_eq!(comparison["reference"], "absent");
+    assert_eq!(comparison["sections"].as_array().unwrap().len(), 6);
+    assert_eq!(
+        socket_file_tree(&folder),
+        before,
+        "compare changed owner files"
+    );
+    assert!(!chat.exists(), "compare wrote the assistant chat");
+
+    let refused = f
+        .rpc(
+            "machine.call",
+            json!({"op":"settings.assistant","params":{
+                "action":"compare","goal":"cheap","models":models}}),
+        )
+        .await;
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert_eq!(refused["code"], "invalid_goal");
+    assert_eq!(socket_file_tree(&folder), before);
+    assert!(
+        !f.credentials_state().join("settings-assistant").exists(),
+        "a comparison created assistant run state"
+    );
+    assert!(!chat.exists());
     f.stop().await;
 }

@@ -101,10 +101,47 @@ it("shows a measured command wait only on the assigned worker", async () => {
   expect(workerState(worker({ status: "working", resourceWait: reason + " /untrusted/path" })).label).not.toContain("untrusted");
 });
 
+it("keeps the explicit session-start wait until current activity is confirmed, then names the actor at work", async () => {
+  const claimed = worker({ status: "working", runtimeAttemptId: "attempt", runningSince: 10 });
+  const live: Wire = { phase: "execution", runtimeState: "EXECUTING", executionState: "running" };
+  const admitted = world({ ...live, warnings: ["execution_activity_unconfirmed", "activity_waiting_for_worker_session"] }, { workers: [claimed] });
+  // The worker row's running claim is not a bind receipt: admission is still waiting.
+  expect(sideWord(view(admitted))).toBe("Waiting");
+  expect(model(admitted).running).toHaveLength(0);
+  expect(model(admitted).workers[0]).toMatchObject({ status: "unknown", runningSince: null });
+  expect(stateChip(model(admitted))).toMatchObject({ text: "Waiting for the runtime to start the worker session" });
+  expect(claimed.status).toBe("working");
+  // The same execution confirmed at work clears the runtime's generic activity warning.
+  const confirmed = world(live, { workers: [claimed] });
+  expect(view(confirmed).workerAdmissionPending).toBe(false);
+  expect(model(confirmed).running.map(w => w.id)).toEqual(["w"]);
+  expect(stateChip(model(confirmed))).toMatchObject({ text: "Working" });
+
+  const port = await mount(admitted);
+  const dock = () => document.querySelector(".dock .mc-status")?.textContent ?? "";
+  expect(dock()).toMatch(/waiting for the runtime to start the worker session/i);
+  port.emit(projection("2", confirmed));
+  // The capsule holds a change away from waiting until it has held (ComposerStatus STEADY_MS).
+  await new Promise(resolve => setTimeout(resolve, 2100));
+  await settle();
+  expect(dock()).toMatch(/QA engineer.*working/i);
+  // The reviewer runs under its own execution while the task still carries the execution's generic
+  // activity warning: a current reviewer at work outranks that stale warning.
+  const reviewer = worker({ id: "review", executionId: "review-exec", role: "code-reviewer", lane: "review", status: "working" });
+  const reviewing = world({ phase: "review", runtimeState: "REVIEWING", executionState: "running",
+    warnings: ["execution_activity_unconfirmed"] }, { workers: [{ ...claimed, status: "completed" }, reviewer] });
+  expect(stateChip(model(reviewing))).toMatchObject({ text: "Working" });
+  port.emit(projection("3", reviewing));
+  await settle();
+  expect(dock()).toMatch(/code reviewer.*working/i);
+  expect(dock()).not.toMatch(/start the worker session/i);
+});
+
 it("shows unconfirmed activity until the runtime confirms work, with specific waits taking priority", async () => {
   const running: Wire = { phase: "execution", runtimeState: "EXECUTING", executionState: "running" };
   const pending: Wire = { ...running, warnings: ["execution_activity_unconfirmed"] };
-  const options = { workers: [worker({ status: "working" })], automatic: true };
+  // A worker from an earlier execution must not clear the runtime's unconfirmed wait.
+  const options = { workers: [worker({ status: "working", executionId: "old" })], automatic: true };
   const state = world(pending, options);
   const port = await mount(state);
   expect(sideWord(view(state))).toBe("Waiting");
@@ -114,6 +151,17 @@ it("shows unconfirmed activity until the runtime confirms work, with specific wa
   expect(line()).toBe("Waiting for runtime activity");
   const specific = world({ ...running, warnings: ["execution_activity_unconfirmed", "activity_waiting_for_worker_session"] }, options);
   expect(stateChip(model(specific))).toMatchObject({ text: "Waiting for the runtime to start the worker session" });
+
+  // A confirmed worker for the same live execution makes the warning stale.  The
+  // board, status chip and running count must agree instead of showing a wait.
+  const confirmed = world(pending, { workers: [worker({ status: "working", executionId: "e" })], automatic: true });
+  expect(sideWord(view(confirmed))).toBe("Working");
+  expect(model(confirmed).running).toHaveLength(1);
+  expect(stateChip(model(confirmed))).toMatchObject({ text: "Working" });
+
+  // A revoked/superseded worker is not confirmation for the current assignment.
+  const revoked = world(pending, { workers: [worker({ status: "working", executionId: "e", superseded: true })], automatic: true });
+  expect(stateChip(model(revoked))).toMatchObject({ text: "Waiting for runtime activity" });
 
   const owner = world({ ...pending, orchestrationWaits: [{
     node: "consumer", assignmentRef: "w", revision: "3", reason: "dependency_handoff_owner_input",

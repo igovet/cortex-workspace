@@ -52,6 +52,64 @@ async fn planning_fixture(name: &str) -> (Scratch, Arc<Service>, Arc<Runtime>, S
     (scratch, service, runtime, project)
 }
 
+#[tokio::test]
+async fn standalone_finish_keeps_task_events_and_safety_tick_until_released() {
+    let (scratch, service, runtime, project) = planning_fixture("standalone-finish").await;
+    let draft = service
+        .workspace(json!({"protocol":{"major":1,"minor":8},
+            "requestId":"finish-draft","projectId":project,"actorId":actor(),
+            "operation":"tasks.create","target":project,"expectedVersion":"0","ownerEpoch":null,
+            "payload":{"description":"Sprint owner load hold","checkout":{"kind":"main"}}}))
+        .await
+        .unwrap();
+    let task = draft["target"].as_str().unwrap();
+    let started = service
+        .workspace(json!({"protocol":{"major":1,"minor":8},
+            "requestId":"finish-start","projectId":project,"actorId":actor(),
+            "operation":"tasks.start","target":task,"expectedVersion":draft["entityVersion"],
+            "ownerEpoch":null,"payload":{}}))
+        .await
+        .unwrap();
+    assert_eq!(started["outcome"], "recorded", "{started}");
+    let facts = service.native_tasks(&project).await.unwrap();
+    assert!(facts[task]["executionId"].is_string());
+    assert_ne!(facts[task]["phase"], "result");
+    let mut jobs = Jobs::default();
+    assert!(!service
+        .sprint_pass(&project, &runtime, &mut jobs, false)
+        .await
+        .unwrap());
+
+    // At the board boundary, the owner's Finish has requested fresh checks.
+    // The standalone task is still running and has no automatic policy.
+    let path = crate::machine::native::product_path(&scratch.0.join("state"), &project).unwrap();
+    let mut saved = crate::machine::settings::read_json(&path, json!({})).unwrap();
+    saved["tasks"][task]["merge"] = json!({"finished":true,"freshChecks":{"state":"requested"},
+        "finishUpdate":{"confirmation":{"state":"armed","ref":"fc-standalone"}}});
+    crate::machine::settings::write_json(&path, &saved).unwrap();
+    let mut schedule = Schedule::default();
+    schedule.known([project.as_str()]);
+    let now = tokio::time::Instant::now();
+    assert_eq!(schedule.due(now), [project.as_str()]);
+    let outcome = service
+        .sprint_pass(&project, &runtime, &mut jobs, false)
+        .await;
+    assert!(outcome.as_ref().is_ok_and(|live| *live), "{outcome:?}");
+    finish_pass(&mut schedule, &project, &runtime, outcome, false, now);
+    assert_eq!(schedule.next(), Some(now + SAFETY_TICK));
+    schedule.task_event(&project);
+    assert_eq!(schedule.due(now + PASS_FLOOR), [project.as_str()]);
+
+    saved["tasks"][task]["merge"]["finishUpdate"]["confirmation"]["state"] = json!("released");
+    crate::machine::settings::write_json(&path, &saved).unwrap();
+    assert!(!service
+        .sprint_pass(&project, &runtime, &mut jobs, false)
+        .await
+        .unwrap());
+    std::fs::write(scratch.0.join("project/load-release"), "").unwrap();
+    service.stop().await.unwrap();
+}
+
 /// A sprint created exactly as the desktop creates one.
 async fn task_sprint(service: &Service, project: &str, params: Value) -> Value {
     call(service, "product.sprint", project, params).await["sprintId"].clone()
@@ -68,7 +126,8 @@ async fn settled(runtime: &Runtime, draft: &str) -> String {
             Ok(db.query_row("SELECT e.runtime_task_id FROM workspace_tasks w JOIN workspace_executions e ON e.execution_id=w.execution_id
                 JOIN runtime_tasks r ON r.task_id=e.runtime_task_id WHERE w.task_id=?
                 AND (r.state IN ('WAITING_USER','FAILED','CANCELLED','BLOCKED','RECOVERING','COMPLETED')
-                  OR EXISTS(SELECT 1 FROM pending_questions q WHERE q.task_id=r.task_id AND q.status='open'))
+                  OR EXISTS(SELECT 1 FROM pending_questions q WHERE q.task_id=r.task_id AND q.status='open')
+                  OR (r.state='PAUSED' AND EXISTS(SELECT 1 FROM runtime_events p WHERE p.task_id=r.task_id AND p.type='TASK_PAUSED_BY_RUNTIME')))
                 AND NOT EXISTS(SELECT 1 FROM capacity_reservations c WHERE c.task_id=r.task_id AND c.state!='released')",
                 [&t], |r| r.get(0)).optional()?)
         }).unwrap().await.unwrap().unwrap();
@@ -2161,6 +2220,186 @@ async fn an_automatic_queue_start_binds_the_runtime_policy() {
     service.stop().await.unwrap();
 }
 
+/// Releases the held publication gate and the one held sprint link on every exit
+/// path, including a panic inside the fixture.
+struct OwnerLoadCleanup {
+    gate: Option<std::sync::mpsc::Sender<()>>,
+    link: Option<tokio::sync::oneshot::Sender<()>>,
+}
+impl OwnerLoadCleanup {
+    fn release_gate(&mut self) {
+        if let Some(gate) = self.gate.take() {
+            let _ = gate.send(());
+        }
+    }
+    fn release_link(&mut self) {
+        if let Some(link) = self.link.take() {
+            let _ = link.send(());
+        }
+    }
+}
+impl Drop for OwnerLoadCleanup {
+    fn drop(&mut self) {
+        self.release_gate();
+        self.release_link();
+    }
+}
+
+/// One request's state at the service's owner-call boundary. Slots 0..4 are the
+/// four drafts; 4..8 are the four settings requests (model, then effort).
+#[derive(Default)]
+struct OwnerRequestProgress {
+    ready: bool,
+    first: Option<Result<(), String>>,
+}
+enum OwnerRequestEvent {
+    Ready(usize),
+    Returned(usize, Result<(), String>),
+}
+fn apply_owner_event(progress: &mut [OwnerRequestProgress; 8], event: OwnerRequestEvent) {
+    match event {
+        OwnerRequestEvent::Ready(slot) => progress[slot].ready = true,
+        OwnerRequestEvent::Returned(slot, outcome) => progress[slot].first = Some(outcome),
+    }
+}
+fn describe_owner_requests(progress: &[OwnerRequestProgress; 8], advanced: u64) -> String {
+    let mut text = format!("writer tickets advanced {advanced} of the expected 5");
+    for (slot, request) in progress.iter().enumerate() {
+        let lane = if slot < 4 { "draft" } else { "settings" };
+        let index = slot % 4;
+        match &request.first {
+            Some(Ok(())) => text.push_str(&format!("; {lane}[{index}] returned recorded")),
+            Some(Err(code)) => text.push_str(&format!("; {lane}[{index}] refused {code}")),
+            None if request.ready => {
+                text.push_str(&format!("; {lane}[{index}] waiting in its owner call"))
+            }
+            None => text.push_str(&format!("; {lane}[{index}] not at its owner call")),
+        }
+    }
+    text
+}
+
+/// The unchanged owner-admission bound.
+const OWNER_ADMISSION_WINDOW: Duration = Duration::from_secs(1);
+/// The observation bound for the qualifying fifth ticket. It is deliberately
+/// larger than the admission bound: the slow-admission control releases its held
+/// lane after the deadline, and the window must then reject the ticket it sees.
+const OWNER_ADMISSION_OBSERVATION_BOUND: Duration = Duration::from_secs(5);
+
+/// Why a timed owner-admission window failed.
+#[derive(Debug, PartialEq, Eq)]
+enum OwnerAdmissionFailure {
+    /// A request task or the event stream failed before the window opened.
+    Setup(String),
+    /// The fifth ticket was first observed at or after the saved deadline.
+    Late {
+        /// Time from the window start to the observation sample.
+        observed_after: Duration,
+    },
+    /// No fifth ticket appeared within the observation bound.
+    NotObserved,
+}
+
+impl std::fmt::Display for OwnerAdmissionFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Setup(detail) => formatter.write_str(detail),
+            Self::Late { .. } | Self::NotObserved => {
+                formatter.write_str("the one-second owner admission bound elapsed")
+            }
+        }
+    }
+}
+
+/// The timed owner-admission window of the contention fixture, shared with its
+/// slow-admission control. Every request stands at the fixture gate after its
+/// non-owner work; the unchanged one-second bound is established before the gate
+/// opens, so setup and queueing can never consume it and a late ticket cannot pass.
+///
+/// The poll that observes the fifth ticket samples the monotonic clock in the same
+/// poll and succeeds only when that sample is before the saved deadline. Tokio
+/// polls an enclosed future before its timer, so a readiness-only predicate would
+/// accept a ticket that became ready at or after the deadline.
+///
+/// `expired` is the slow-admission control's release signal: it fires once the
+/// saved deadline has passed, so the control presents the fifth ticket on a later
+/// poll and the window must reject it.
+async fn owner_admission_window(
+    writer: &cortex_core::store::executor::StoreExecutor,
+    events: &mut tokio::sync::mpsc::UnboundedReceiver<OwnerRequestEvent>,
+    progress: &mut [OwnerRequestProgress; 8],
+    requests: &mut tokio::task::JoinSet<()>,
+    gate: &tokio::sync::watch::Sender<bool>,
+    spawned_at: tokio::time::Instant,
+    last_background_ticket: u64,
+    expired: Option<&tokio::sync::Notify>,
+) -> Result<(Duration, Duration), OwnerAdmissionFailure> {
+    let arrived = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            while let Ok(event) = events.try_recv() {
+                apply_owner_event(progress, event);
+            }
+            if progress.iter().all(|request| request.ready) {
+                return Ok(());
+            }
+            tokio::select! {
+                event = events.recv() => match event {
+                    Some(event) => apply_owner_event(progress, event),
+                    None => return Err("the request event stream ended before all eight requests arrived".to_owned()),
+                },
+                joined = requests.join_next() => match joined {
+                    Some(Err(error)) => {
+                        return Err(format!("a request task failed before its owner call: {error}"));
+                    }
+                    Some(Ok(())) => {}
+                    None => return Err("the request set ended before all eight requests arrived".to_owned()),
+                },
+            }
+        }
+    })
+    .await;
+    match arrived {
+        Ok(Ok(())) => {}
+        Ok(Err(detail)) => return Err(OwnerAdmissionFailure::Setup(detail)),
+        Err(_) => {
+            return Err(OwnerAdmissionFailure::Setup(
+                "timed out waiting for the eight requests to reach their owner call".to_owned(),
+            ))
+        }
+    }
+    let parked_after = spawned_at.elapsed();
+    let window = tokio::time::Instant::now();
+    let deadline = window + OWNER_ADMISSION_WINDOW;
+    let _ = gate.send(true);
+    let observed = tokio::time::timeout(OWNER_ADMISSION_OBSERVATION_BOUND, async {
+        loop {
+            while let Ok(event) = events.try_recv() {
+                apply_owner_event(progress, event);
+            }
+            if writer.submitted() >= last_background_ticket + 5 {
+                // Sample the clock immediately after observing the qualifying
+                // ticket; this sample, not the timer's own result, decides the
+                // window.
+                return tokio::time::Instant::now();
+            }
+            if let Some(expired) = expired {
+                if window.elapsed() >= OWNER_ADMISSION_WINDOW {
+                    expired.notify_one();
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    match observed {
+        Ok(observed_at) if observed_at < deadline => Ok((parked_after, observed_at - window)),
+        Ok(observed_at) => Err(OwnerAdmissionFailure::Late {
+            observed_after: observed_at - window,
+        }),
+        Err(_) => Err(OwnerAdmissionFailure::NotObserved),
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sprint_owner_writes_survive_sustained_contention() {
     let (_scratch, folder, service, runtime, project, sprint_id, _) =
@@ -2263,10 +2502,16 @@ async fn sprint_owner_writes_survive_sustained_contention() {
         .unwrap();
     let (entered, observed) = tokio::sync::oneshot::channel();
     let (release, gate) = std::sync::mpsc::channel();
+    let (release_link, held_link) = tokio::sync::oneshot::channel();
+    let mut cleanup = OwnerLoadCleanup {
+        gate: Some(release),
+        link: Some(release_link),
+    };
     let blocker = writer
         .publication(move |_| {
-            entered.send(()).unwrap();
-            gate.recv_timeout(Duration::from_secs(12)).unwrap();
+            let _ = entered.send(());
+            gate.recv_timeout(Duration::from_secs(12))
+                .map_err(|_| cortex_core::CoreError::Refused("owner_load_gate_timeout"))?;
             Ok(())
         })
         .unwrap();
@@ -2294,13 +2539,30 @@ async fn sprint_owner_writes_survive_sustained_contention() {
         .expect("SQLite permits BEGIN IMMEDIATE while executor is full")
         .unwrap();
 
+    // Control: this run deliberately slows the four desktop preflights by holding
+    // both saved-facts read slots. They finish before the gate below, so a slow
+    // setup must never consume the one-second owner-admission window.
+    const SETUP_HOLD: Duration = Duration::from_millis(1200);
+    let held_reads = crate::machine::project_read_slots(&project)
+        .acquire_many_owned(2)
+        .await
+        .expect("the fixture holds both saved-facts read slots");
+    let slow_setup = tokio::spawn(async move {
+        tokio::time::sleep(SETUP_HOLD).await;
+        drop(held_reads);
+    });
+    // Every request parks at this gate before its owner call. The one-second
+    // deadline is established before the gate opens, so only owner admission can
+    // consume it and a late ticket can never pass the check.
+    let (open_gate, start_gate) = tokio::sync::watch::channel(false);
     let start = tokio::time::Instant::now();
     let last_background_ticket = writer.submitted();
     let mut requests = tokio::task::JoinSet::new();
     let (send_ack, mut acks) = tokio::sync::mpsc::unbounded_channel();
+    let (send_event, mut events) = tokio::sync::mpsc::unbounded_channel::<OwnerRequestEvent>();
+    let mut progress: [OwnerRequestProgress; 8] = std::array::from_fn(|_| Default::default());
     // Hold one follow-up link until all acknowledgements have been collected.
     // The other links can still compete with the settings requests.
-    let (release_link, held_link) = tokio::sync::oneshot::channel();
     let mut held_link = Some(held_link);
     for (index, execution) in live.iter().enumerate() {
         let mut update = json!({"projectId":project,"executionId":execution,
@@ -2314,7 +2576,9 @@ async fn sprint_owner_writes_survive_sustained_contention() {
         let svc = service.clone();
         let (project_id, sprint) = (project.clone(), sprint_id.clone());
         let draft_ack = send_ack.clone();
+        let draft_events = send_event.clone();
         let held_link = held_link.take();
+        let mut draft_gate = start_gate.clone();
         requests.spawn(async move {
             let preflight = call(&svc, "product.read", &project_id, json!({})).await;
             let ready = preflight["sprints"]
@@ -2326,7 +2590,18 @@ async fn sprint_owner_writes_survive_sustained_contention() {
                 ready,
                 "desktop sprint preflight must succeed while saturated"
             );
+            // Ready only after the desktop read preflight: the request then parks at
+            // the fixture gate, so the one-second owner bound below measures the
+            // writer reserve, never this read path.
+            let _ = draft_events.send(OwnerRequestEvent::Ready(index));
+            if draft_gate.wait_for(|open| *open).await.is_err() {
+                return;
+            }
             let result = svc.workspace(draft.clone()).await;
+            let _ = draft_events.send(OwnerRequestEvent::Returned(
+                index,
+                result.as_ref().map(|_| ()).map_err(|e| e.to_string()),
+            ));
             // The acknowledgement time is the draft call's own: taken before the
             // separate sprint link below, which is not part of the bounded reply.
             let acknowledged = start.elapsed();
@@ -2356,10 +2631,23 @@ async fn sprint_owner_writes_survive_sustained_contention() {
         });
         let svc = service.clone();
         let settings_ack = send_ack.clone();
+        let settings_events = send_event.clone();
+        let mut settings_gate = start_gate.clone();
         requests.spawn(async move {
+            let _ = settings_events.send(OwnerRequestEvent::Ready(4 + index));
+            // Entering control_execution and acquiring its settings slot and serial
+            // lane is timed owner work for the first lookup: the gate holds until the
+            // one-second deadline exists.
+            if settings_gate.wait_for(|open| *open).await.is_err() {
+                return;
+            }
             // Each acknowledgement is stamped right after its own awaited call, before
             // the next request is prepared.
             let result = svc.control_execution(update.clone()).await;
+            let _ = settings_events.send(OwnerRequestEvent::Returned(
+                4 + index,
+                result.as_ref().map(|_| ()).map_err(|e| e.to_string()),
+            ));
             let model_acknowledged = start.elapsed();
             let mut effort = update.clone();
             effort["requestId"] = json!(format!("load-effort-{index}"));
@@ -2375,21 +2663,55 @@ async fn sprint_owner_writes_survive_sustained_contention() {
         });
     }
     drop(send_ack);
-    tokio::time::timeout(Duration::from_secs(1), async {
-        while writer.submitted() < last_background_ticket + 5 {
-            tokio::task::yield_now().await;
+    drop(send_event);
+    let window = owner_admission_window(
+        writer,
+        &mut events,
+        &mut progress,
+        &mut requests,
+        &open_gate,
+        start,
+        last_background_ticket,
+        None,
+    )
+    .await;
+    slow_setup.await.expect("the slow-setup control finished");
+    let admitted_in = match window {
+        Ok((parked_after, admitted_in)) => {
+            assert!(
+                parked_after >= SETUP_HOLD,
+                "the deliberately slow setup must finish before the gate: {parked_after:?}"
+            );
+            admitted_in
         }
-    })
-    .await
-    .expect("four draft jobs and the first settings lookup admitted while full");
-    let admitted_in = start.elapsed();
+        Err(detail) => {
+            let advanced = writer.submitted().saturating_sub(last_background_ticket);
+            let report = describe_owner_requests(&progress, advanced);
+            cleanup.release_gate();
+            let _ = blocker.await;
+            cleanup.release_link();
+            requests.abort_all();
+            while requests.join_next().await.is_some() {}
+            panic!(
+                "four draft jobs and the first settings lookup admitted while full: {detail}; {report}"
+            );
+        }
+    };
     let ordinary = writer.publication_wait(|_| panic!("refusal must not execute"));
     let ordinary: cortex_core::CoreResult<()> = ordinary.await;
     assert_eq!(ordinary.unwrap_err().code(), "busy");
     assert!(start.elapsed() >= Duration::from_secs(2));
-    assert_eq!(requests.len(), 8);
+    assert_eq!(
+        requests.len(),
+        8,
+        "{}",
+        describe_owner_requests(
+            &progress,
+            writer.submitted().saturating_sub(last_background_ticket)
+        )
+    );
     let held_for = start.elapsed();
-    release.send(()).unwrap();
+    cleanup.release_gate();
     blocker.await.unwrap().unwrap();
     for job in queued {
         assert_eq!(job.await.unwrap().unwrap(), 1);
@@ -2428,7 +2750,7 @@ async fn sprint_owner_writes_survive_sustained_contention() {
     assert!(max
         .iter()
         .all(|elapsed| *elapsed < held_for + Duration::from_secs(2)));
-    release_link.send(()).unwrap();
+    cleanup.release_link();
     while let Some(request) = requests.join_next().await {
         request.expect("sprint membership follow-up completed");
     }
@@ -2720,6 +3042,207 @@ async fn sprint_owner_writes_survive_sustained_contention() {
     service.stop().await.unwrap();
 }
 
+/// Control for the timed window: when the owner admission itself is slow, the same
+/// assertion must fail. The first settings binding read is held at the production
+/// settings serial lane, a real boundary on the way to its owner publication, while
+/// the writer stays saturated and the four draft admissions proceed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sprint_owner_admission_fails_when_the_owner_admission_itself_is_slow() {
+    let (_scratch, folder, service, runtime, project, sprint_id, _) =
+        automatic_fixture("dev", "main", "main").await;
+    let create = |request: String, description: &str| {
+        json!({"protocol":{"major":1,"minor":8},"requestId":request,
+            "projectId":project,"actorId":actor(),"operation":"tasks.create",
+            "target":project,"expectedVersion":"0","ownerEpoch":null,
+            "payload":{"description":description,"checkout":{"kind":"main"}}})
+    };
+    // One live turn owns the first settings binding read the window waits for.
+    let draft = service
+        .workspace(create("ctl-live".into(), "Sprint owner load hold"))
+        .await
+        .unwrap();
+    let task = draft["target"].as_str().unwrap().to_owned();
+    call(
+        &service,
+        "product.task",
+        &project,
+        json!({"action":"sprint","taskId":task,"sprintId":sprint_id,"dependencies":[]}),
+    )
+    .await;
+    assert_eq!(
+        service
+            .workspace(json!({"protocol":{"major":1,"minor":8},
+                "requestId":"ctl-start","projectId":project,"actorId":actor(),
+                "operation":"tasks.start","target":task,"expectedVersion":draft["entityVersion"],
+                "ownerEpoch":null,"payload":{}}))
+            .await
+            .unwrap()["outcome"],
+        "recorded"
+    );
+    let bound = task.clone();
+    let execution = runtime
+        .host
+        .executor
+        .read(move |db| {
+            Ok(db.query_row(
+                "SELECT execution_id FROM workspace_tasks WHERE task_id=?",
+                [bound],
+                |row| row.get::<_, String>(0),
+            )?)
+        })
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if std::fs::read_to_string(folder.join("load-entered")).is_ok_and(|s| !s.is_empty()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the control's live turn is held");
+
+    // The same saturation as the contention fixture: the gate occupies the writer
+    // thread before any transaction, then 128 read-only jobs fill its queue.
+    let writer = &runtime.host.executor;
+    let controls = runtime.controls.lock().await;
+    let generic_actions = service
+        .helper
+        .actions
+        .clone()
+        .try_acquire_many_owned(4)
+        .unwrap();
+    let (entered, observed) = tokio::sync::oneshot::channel();
+    let (release, gate) = std::sync::mpsc::channel();
+    let mut cleanup = OwnerLoadCleanup {
+        gate: Some(release),
+        link: None,
+    };
+    let blocker = writer
+        .publication(move |_| {
+            let _ = entered.send(());
+            gate.recv_timeout(Duration::from_secs(12))
+                .map_err(|_| cortex_core::CoreError::Refused("owner_load_gate_timeout"))?;
+            Ok(())
+        })
+        .unwrap();
+    observed.await.unwrap();
+    let mut queued = Vec::new();
+    for _ in 0..129 {
+        match writer
+            .publication(|s| s.read(|db| Ok(db.query_row("SELECT 1", [], |r| r.get::<_, i64>(0))?)))
+        {
+            Ok(job) => queued.push(job),
+            Err(error) => {
+                assert_eq!(error.code(), "busy");
+                break;
+            }
+        }
+    }
+    assert_eq!(queued.len(), 128, "the physical writer queue is full");
+
+    // The slow-admission gate: the production settings serial lane. The first
+    // settings request takes its slot and then waits here, so its owner publication
+    // cannot happen while the window is measured. The lane is released only after
+    // the saved deadline, so the fifth ticket is presented on a later poll and the
+    // window must reject it instead of accepting a late admission.
+    let slow_admission = runtime.settings_controls.clone().lock_owned().await;
+    let window_expired = std::sync::Arc::new(tokio::sync::Notify::new());
+    let release_slow_admission = {
+        let window_expired = window_expired.clone();
+        tokio::spawn(async move {
+            window_expired.notified().await;
+            drop(slow_admission);
+        })
+    };
+    let (open_gate, start_gate) = tokio::sync::watch::channel(false);
+    let start = tokio::time::Instant::now();
+    let last_background_ticket = writer.submitted();
+    let mut requests = tokio::task::JoinSet::new();
+    let (send_event, mut events) = tokio::sync::mpsc::unbounded_channel::<OwnerRequestEvent>();
+    let mut progress: [OwnerRequestProgress; 8] = std::array::from_fn(|_| Default::default());
+    for index in 0..4 {
+        let svc = service.clone();
+        let draft = create(format!("ctl-new-{index}"), "Created during the held sprint");
+        let events = send_event.clone();
+        let mut parked = start_gate.clone();
+        requests.spawn(async move {
+            let _ = events.send(OwnerRequestEvent::Ready(index));
+            if parked.wait_for(|open| *open).await.is_err() {
+                return;
+            }
+            let _ = svc.workspace(draft).await;
+        });
+        let svc = service.clone();
+        let update = json!({"projectId":project,"executionId":execution.clone(),
+            "requestId":format!("ctl-settings-{index}"),"action":"task_settings",
+            "settings":{"model":"load-model","effort":"high","mode":"guarded","language":"auto"}});
+        let events = send_event.clone();
+        let mut parked = start_gate.clone();
+        requests.spawn(async move {
+            let _ = events.send(OwnerRequestEvent::Ready(4 + index));
+            if parked.wait_for(|open| *open).await.is_err() {
+                return;
+            }
+            let _ = svc.control_execution(update).await;
+        });
+    }
+    drop(send_event);
+    let window = owner_admission_window(
+        writer,
+        &mut events,
+        &mut progress,
+        &mut requests,
+        &open_gate,
+        start,
+        last_background_ticket,
+        Some(window_expired.as_ref()),
+    )
+    .await;
+    let failure = window.expect_err("a slow owner admission must fail the window");
+    let advanced = writer.submitted().saturating_sub(last_background_ticket);
+    assert!(
+        advanced >= 5,
+        "the late fifth ticket must reach the writer: {}",
+        describe_owner_requests(&progress, advanced)
+    );
+    match &failure {
+        OwnerAdmissionFailure::Late { observed_after } => {
+            assert!(
+                *observed_after >= OWNER_ADMISSION_WINDOW,
+                "the fifth ticket must first be observed after the saved deadline: {observed_after:?}"
+            );
+            // The previous predicate was readiness-only: `timeout_at(deadline, ..)`
+            // returns `Ok` whenever the enclosed loop is ready, and Tokio polls that
+            // loop before its timer. The fifth ticket is present here, so that
+            // predicate had accepted this late admission; the sample taken at the
+            // observation is what rejects it.
+        }
+        other => panic!("the window must fail with a late admission, got {other:?}"),
+    }
+    assert_eq!(
+        failure.to_string(),
+        "the one-second owner admission bound elapsed"
+    );
+    release_slow_admission
+        .await
+        .expect("the slow-admission release task finished");
+    cleanup.release_gate();
+    blocker.await.unwrap().unwrap();
+    for job in queued {
+        assert_eq!(job.await.unwrap().unwrap(), 1);
+    }
+    while let Some(request) = requests.join_next().await {
+        request.expect("the control's owner requests completed");
+    }
+    drop(generic_actions);
+    drop(controls);
+    service.stop().await.unwrap();
+}
+
 fn git_fixture(root: &Path, args: &[&str]) -> String {
     let out = std::process::Command::new("/usr/bin/git")
         .current_dir(root)
@@ -2736,11 +3259,7 @@ fn git_fixture(root: &Path, args: &[&str]) -> String {
     String::from_utf8(out.stdout).unwrap().trim().into()
 }
 
-async fn automatic_fixture(
-    target: &str,
-    sprint_checkout: &str,
-    task_checkout: &str,
-) -> (
+type QueueFixture = (
     Scratch,
     std::path::PathBuf,
     Arc<Service>,
@@ -2748,7 +3267,30 @@ async fn automatic_fixture(
     String,
     Value,
     Vec<String>,
-) {
+);
+
+async fn automatic_fixture(
+    target: &str,
+    sprint_checkout: &str,
+    task_checkout: &str,
+) -> QueueFixture {
+    queue_fixture(
+        target,
+        json!({"kind":sprint_checkout}),
+        task_checkout,
+        "automatic",
+        2,
+    )
+    .await
+}
+
+async fn queue_fixture(
+    target: &str,
+    sprint_checkout: Value,
+    task_checkout: &str,
+    mode: &str,
+    count: usize,
+) -> QueueFixture {
     let root =
         std::env::temp_dir().join(format!("automatic-finish-{}", crate::identity().unwrap()));
     std::fs::DirBuilder::new()
@@ -2797,14 +3339,14 @@ async fn automatic_fixture(
         "product.sprint",
         &project,
         json!({
-            "action":"create","description":"Finish two tasks","runMode":"automatic",
-            "targetBranch":(!target.is_empty()).then_some(target),"checkout":{"kind":sprint_checkout}
+            "action":"create","description":"Finish two tasks","runMode":mode,
+            "targetBranch":(!target.is_empty()).then_some(target),"checkout":sprint_checkout
         }),
     )
     .await["sprintId"]
         .clone();
     let mut tasks = Vec::<String>::new();
-    for index in 0..2 {
+    for index in 0..count {
         let created = service
             .workspace(json!({"protocol":{"major":1,"minor":8},
                 "requestId":format!("draft-{index}"),"projectId":project,"actorId":actor(),
@@ -3762,6 +4304,31 @@ async fn owner_merge_handoff_settled_completion_finishes_the_exact_staged_merge(
         .as_str()
         .unwrap();
     delivered_fixture_prompt(&folder.join(".git/merge-handoff-prompts")).await;
+    let fixture_task = task.clone();
+    let owner = runtime
+        .host
+        .executor
+        .read(move |db| {
+            Ok(db.query_row(
+                "SELECT owner_ref,epoch FROM task_owners WHERE task_id=?",
+                [&fixture_task],
+                |r| {
+                    Ok(cortex_core::ownership::OwnerEpoch {
+                        owner: r.get(0)?,
+                        epoch: r.get(1)?,
+                    })
+                },
+            )?)
+        })
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
+    // The control was recorded, but the original ACP delivery is not confirmed.
+    assert!(runtime
+        .active_task_merge(&task, &owner, &folder)
+        .await
+        .is_none());
     std::fs::write(folder.join("work.txt"), "Resolved and staged\n").unwrap();
     git_fixture(&folder, &["add", "work.txt"]);
     let staged_tree = git_fixture(&folder, &["write-tree"]);
@@ -3799,6 +4366,67 @@ async fn owner_merge_handoff_settled_completion_finishes_the_exact_staged_merge(
     })
     .await
     .expect("the exact merge handoff reply was not recorded");
+
+    // Later coordinator and worker turns rebuild context without the original
+    // turn's prompt, including after all conflict resolutions have been staged.
+    let context = runtime
+        .active_task_merge(&task, &owner, &folder)
+        .await
+        .unwrap();
+    assert_eq!(context["conflictId"], conflict);
+    assert_eq!(context["manifest"]["paths"], json!(["work.txt"]));
+    assert_eq!(context["current_unmerged"]["paths"], json!([]));
+    assert_eq!(context["current_unmerged"]["sourceRevision"], source);
+    assert_eq!(context["current_unmerged"]["targetRevision"], target_head);
+    assert!(runtime
+        .active_task_merge(&task, &owner, &target)
+        .await
+        .is_none());
+    let mut stale = owner.clone();
+    stale.epoch += 1;
+    assert!(runtime
+        .active_task_merge(&task, &stale, &folder)
+        .await
+        .is_none());
+    // A previous release bound the conflict through its request digest.
+    // Drop the newer witness, then check both the exact and replaced operation.
+    let path = crate::machine::native::product_path(&_scratch.0.join("state"), &project).unwrap();
+    let original = crate::machine::settings::read_json(&path, json!({})).unwrap();
+    let mut legacy = original.clone();
+    let merge = &mut legacy["tasks"][&draft]["merge"];
+    let saved = merge["handoff"].as_object_mut().unwrap();
+    saved.remove("conflictId");
+    saved.remove("markerDigest");
+    crate::machine::settings::write_json(&path, &legacy).unwrap();
+    assert_eq!(
+        runtime
+            .active_task_merge(&task, &owner, &folder)
+            .await
+            .unwrap(),
+        context
+    );
+    legacy["tasks"][&draft]["merge"]["conflictId"] = json!("replaced");
+    crate::machine::settings::write_json(&path, &legacy).unwrap();
+    assert!(runtime
+        .active_task_merge(&task, &owner, &folder)
+        .await
+        .is_none());
+    crate::machine::settings::write_json(&path, &original).unwrap();
+    assert_eq!(
+        runtime
+            .active_task_merge(&task, &owner, &folder)
+            .await
+            .unwrap(),
+        context
+    );
+    assert_eq!(git_fixture(&folder, &["write-tree"]), staged_tree);
+    assert_eq!(
+        std::fs::read_to_string(folder.join(".git/merge-handoff-prompts"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
 
     // Only the completed task phase is injected; the service finishes Git.
     let fixture_task = task.clone();
@@ -3897,6 +4525,344 @@ async fn owner_merge_handoff_settled_completion_finishes_the_exact_staged_merge(
     assert_eq!(git_fixture(&target, &["rev-parse", "HEAD"]), target_head);
     assert!(!folder.join(".git/merge-fresh-check-prompts").exists());
     service.stop().await.unwrap();
+}
+
+/// The verified-merge boundary consumes only a live verifier witness and the
+/// matching pending-outcomes evidence.  A changed index after that evidence is
+/// recorded is refused without touching the target or replaying the merge.
+#[tokio::test]
+async fn verified_merge_boundary_requires_the_exact_witness_and_staged_index() {
+    // Keep the rejection causes independent: either staged drift or a later
+    // review steering event must prevent the boundary from committing.
+    for (drift, steering) in [(false, false), (true, false), (false, true)] {
+        let MergeFixture {
+            _scratch,
+            folder,
+            target,
+            service,
+            runtime,
+            project,
+            task,
+            draft,
+            execution,
+            conflict,
+            ..
+        } = merge_handoff_fixture().await;
+        let source = git_fixture(&folder, &["rev-parse", "HEAD"]);
+        let target_head = git_fixture(&target, &["rev-parse", "HEAD"]);
+        let t = task.clone();
+        let confirmation = runtime
+            .host
+            .executor
+            .write(move |db| {
+                cortex_core::lifecycle::event_tx(
+                    db,
+                    &t,
+                    "WORKSPACE_FINISH_CONFIRMATION",
+                    json!({"decision":"armed","ref":"fc-verified","cycle":1,"targetBranch":"main"}),
+                )
+            })
+            .unwrap()
+            .await
+            .unwrap()
+            .unwrap();
+        let request = format!("finish-update-{}", conflict.as_str().unwrap());
+        if !drift && !steering {
+            let path =
+                crate::machine::native::product_path(&_scratch.0.join("state"), &project).unwrap();
+            let mut product = crate::machine::settings::read_json(&path, json!({})).unwrap();
+            product["tasks"][&draft]["merge"]["finishUpdate"] = json!({"target":"main","targetRevision":target_head,
+                "confirmation":{"state":"armed","ref":"fc-verified","cycle":1,"method":"squash",
+                   "acceptedHead":source,"targetBranch":"main","event":confirmation}});
+            crate::machine::settings::write_json(&path, &product).unwrap();
+        }
+        service
+            .control_execution(merge_request(
+                &project,
+                &execution,
+                &conflict,
+                "handoff_merge",
+                &request,
+            ))
+            .await
+            .unwrap();
+        delivered_fixture_prompt(&folder.join(".git/merge-handoff-prompts")).await;
+        std::fs::write(folder.join("work.txt"), "Verified and staged\n").unwrap();
+        git_fixture(&folder, &["add", "work.txt"]);
+        if !drift && !steering {
+            let t = task.clone();
+            let prepared=runtime.host.executor.read(move|db|Ok(db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=?1 AND type='WORKSPACE_MERGE_HANDOFF_PREPARED'
+                  AND actor='runtime' AND json_extract(payload_json,'$.confirmation')=?2
+                  AND json_extract(payload_json,'$.phase')='resolving')
+                  AND NOT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=?1 AND type='WORKSPACE_MERGE_HANDOFF_DELIVERED')",
+                (&t,confirmation),|r|r.get::<_,bool>(0))?)).unwrap().await.unwrap().unwrap();
+            assert!(prepared);
+        }
+
+        let driver = runtime.host.driver.lock().await;
+        std::fs::write(folder.join(".git/release-merge-handoff"), "").unwrap();
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let t = task.clone();
+                if runtime.host.executor.read(move |db| Ok(db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=?1
+                         AND type='WORKSPACE_MERGE_HANDOFF_DELIVERED')
+                      AND NOT EXISTS(SELECT 1 FROM delegation_provisioning WHERE task_id=?1 AND status!='terminated')
+                      AND NOT EXISTS(SELECT 1 FROM capacity_reservations WHERE task_id=?1 AND state!='released')",
+                    [&t], |row| row.get::<_,bool>(0))?)).unwrap().await.unwrap().unwrap() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.expect("handoff delivered and settled");
+        let owner = runtime
+            .host
+            .executor
+            .read({
+                let task = task.clone();
+                move |db| {
+                    Ok(db.query_row(
+                        "SELECT owner_ref,epoch FROM task_owners WHERE task_id=?",
+                        [&task],
+                        |r| {
+                            Ok(cortex_core::ownership::OwnerEpoch {
+                                owner: r.get(0)?,
+                                epoch: r.get(1)?,
+                            })
+                        },
+                    )?)
+                }
+            })
+            .unwrap()
+            .await
+            .unwrap()
+            .unwrap();
+        let revision = runtime
+            .host
+            .executor
+            .read({
+                let task = task.clone();
+                move |db| Ok(cortex_core::lifecycle::domain::task_tx(db, &task)?.1)
+            })
+            .unwrap()
+            .await
+            .unwrap()
+            .unwrap();
+        runtime
+            .host
+            .executor
+            .write({
+                let task = task.clone();
+                move |db| {
+                    db.execute(
+                        "UPDATE runtime_tasks SET state='VERIFYING', blocker=NULL WHERE task_id=?",
+                        [&task],
+                    )?;
+                    Ok(())
+                }
+            })
+            .unwrap()
+            .await
+            .unwrap()
+            .unwrap();
+        if !drift && !steering {
+            // An earlier release marked the handoff unknown during a runtime
+            // hold. Resume must name that exact pause before Git is rechecked.
+            let path =
+                crate::machine::native::product_path(&_scratch.0.join("state"), &project).unwrap();
+            let mut product = crate::machine::settings::read_json(&path, json!({})).unwrap();
+            let record = &mut product["tasks"][&draft];
+            record["conflict"] = json!("failed");
+            record["merge"]["handoff"]["state"] = json!("unknown");
+            crate::machine::settings::write_json(&path, &product).unwrap();
+            let t = task.clone();
+            let pause=runtime.host.executor.write(move|db|{
+                use cortex_core::lifecycle::event_tx;
+                let p=event_tx(db,&t,"TASK_PAUSED_BY_RUNTIME",json!({"state":"RECOVERING","decided_by":"runtime"}))?;
+                event_tx(db,&t,"OWNER_TASK_PAUSED",json!({"initiator":"runtime","runtimePause":p,
+                    "previous":"RECOVERING","resumeState":"RECOVERING","waitIds":[],"questionIds":[]}))?;
+                event_tx(db,&t,"TASK_STATE_CHANGED",json!({"previous":"RECOVERING","state":"PAUSED"}))?;
+                Ok(p)
+            }).unwrap().await.unwrap().unwrap();
+            assert!(runtime
+                .active_task_merge(&task, &owner, &folder)
+                .await
+                .is_none());
+            let t = task.clone();
+            runtime
+                .host
+                .executor
+                .write(move |db| {
+                    cortex_core::lifecycle::event_tx(
+                        db,
+                        &t,
+                        "OWNER_TASK_RESUMED",
+                        json!({
+                    "runtime_pause":pause,"initiator":"owner","state":"RECOVERING","barrier":null}),
+                    )?;
+                    cortex_core::lifecycle::event_tx(
+                        db,
+                        &t,
+                        "TASK_STATE_CHANGED",
+                        json!({"previous":"PAUSED","state":"RECOVERING"}),
+                    )?;
+                    cortex_core::lifecycle::event_tx(db, &t, "OWNER_TASK_PAUSED", json!({
+                        "initiator":"owner","previous":"EXECUTING","resumeState":"EXECUTING",
+                        "blocker":null,"waitIds":[],"questionIds":[]
+                    }))?;
+                    cortex_core::lifecycle::event_tx(db, &t, "TASK_STATE_CHANGED",
+                        json!({"previous":"EXECUTING","state":"PAUSED"}))?;
+                    Ok(())
+                })
+                .unwrap()
+                .await
+                .unwrap()
+                .unwrap();
+            // A second, intentional Pause survives observation and restart.
+            assert!(runtime.active_task_merge(&task, &owner, &folder).await.is_none());
+            let t = task.clone();
+            runtime.host.executor.write(move |db| {
+                use cortex_core::lifecycle::event_tx;
+                event_tx(db, &t, "OWNER_TASK_RESUMED", json!({
+                    "runtime_pause":null,"initiator":"owner","state":"EXECUTING","barrier":null,"questionIds":[]
+                }))?;
+                event_tx(db, &t, "TASK_STATE_CHANGED", json!({"previous":"PAUSED","state":"EXECUTING"}))?;
+                Ok(())
+            }).unwrap().await.unwrap().unwrap();
+            let context = runtime
+                .active_task_merge(&task, &owner, &folder)
+                .await
+                .expect("restored exact Finish");
+            assert_eq!(context["service_actions"][0], "commit_resolved_merge");
+        }
+        let witness = runtime
+            .host
+            .verification_merge_witness(&task, &owner, revision)
+            .await
+            .unwrap()
+            .expect("staged merge witness");
+        let digest = witness["digest"].clone();
+        // Scoped review and complete checkout digests differ.
+        let checks = json!([{
+            "receipt_ref":"verified-merge-check",
+            "complete":true,
+            "exit_code":0,
+            "output_truncated":false
+        }]);
+        let task_for_db = task.clone();
+        runtime
+            .host
+            .executor
+            .write(move |db| {
+                let assignment = "merge-review";
+                db.execute("INSERT INTO runtime_nodes VALUES (?,?,'merge-review','worker-code-reviewer','Review','[]','[]','review','completed',?,?)",
+                    (&task_for_db,revision,assignment,json!({"verdict":"APPROVE"}).to_string()))?;
+                cortex_core::lifecycle::event_tx(db,&task_for_db,"USER_STEERING",json!({"delivery":"live"}))?;
+                // The review completion must be after handoff delivery and
+                // before verification evidence; a prior review event is not
+                // enough authority for this boundary.
+                cortex_core::lifecycle::event_tx(
+                    db,
+                    &task_for_db,
+                    "WORKER_COMPLETED",
+                    json!({"assignment_ref":assignment,"result":{"verdict":"APPROVE"}}),
+                )?;
+                let review_id: i64 = db.query_row(
+                    "SELECT id FROM runtime_events WHERE task_id=? AND type='WORKER_COMPLETED' ORDER BY id DESC LIMIT 1",
+                    [&task_for_db],
+                    |row| row.get(0),
+                )?;
+                let pass = cortex_core::lifecycle::event_tx(
+                    db,
+                    &task_for_db,
+                    "VERIFICATION_PASSED",
+                    json!({"revision":revision,"revision_digest":"scoped","observed_checkout_digest":digest,
+                        "review_event":review_id,"checks":checks}),
+                )?;
+                cortex_core::lifecycle::event_tx(
+                    db,
+                    &task_for_db,
+                    "VERIFIED_OUTCOMES_PENDING",
+                    json!({"revision":revision,"review_event":review_id,"verification_event":pass,
+                        "revision_digest":"scoped","outcomes":[{"id":"publish","after_verification":true}]}),
+                )?;
+                db.execute("UPDATE runtime_tasks SET state='RECOVERING', blocker=NULL WHERE task_id=?", [&task_for_db])?;
+                crate::native_controls::record_verified_merge_tx(db, &task_for_db, &witness)?;
+                if !drift && !steering {
+                    db.execute_batch("CREATE TEMP TRIGGER interrupt_merge_receipt BEFORE INSERT ON runtime_events
+                         WHEN NEW.type='WORKSPACE_VERIFIED_MERGE_COMPLETED'
+                         BEGIN SELECT RAISE(ABORT,'interrupt after commit'); END")?;
+                }
+                if steering {
+                    cortex_core::lifecycle::event_tx(
+                        db,
+                        &task_for_db,
+                        "USER_STEERING",
+                        json!({"text":"review changed after verification"}),
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap()
+            .await
+            .unwrap()
+            .unwrap();
+        if drift {
+            std::fs::write(folder.join("work.txt"), "Drifted after verification\n").unwrap();
+            git_fixture(&folder, &["add", "work.txt"]);
+        }
+        let interrupted = if !drift && !steering {
+            assert!(runtime
+                .verified_merge_boundary(&task, &owner)
+                .await
+                .is_err());
+            let head = git_fixture(&folder, &["rev-parse", "HEAD"]);
+            assert_ne!(head, source);
+            runtime
+                .host
+                .executor
+                .write(|db| {
+                    db.execute_batch("DROP TRIGGER interrupt_merge_receipt")?;
+                    Ok(())
+                })
+                .unwrap()
+                .await
+                .unwrap()
+                .unwrap();
+            Some(head)
+        } else {
+            None
+        };
+        let applied = runtime
+            .verified_merge_boundary(&task, &owner)
+            .await
+            .unwrap();
+        assert_eq!(
+            applied,
+            !drift && !steering,
+            "drift={drift}, steering={steering}"
+        );
+        assert!(!runtime
+            .verified_merge_boundary(&task, &owner)
+            .await
+            .unwrap());
+        assert_eq!(git_fixture(&target, &["rev-parse", "HEAD"]), target_head);
+        if !drift && !steering {
+            assert_eq!(
+                Some(git_fixture(&folder, &["rev-parse", "HEAD"])),
+                interrupted
+            );
+            assert_eq!(
+                git_fixture(&folder, &["show", "-s", "--format=%P", "HEAD"]),
+                format!("{source} {target_head}")
+            );
+        } else {
+            assert_eq!(git_fixture(&folder, &["rev-parse", "HEAD"]), source);
+        }
+        drop(driver);
+        service.stop().await.unwrap();
+    }
 }
 
 #[tokio::test]
@@ -5317,13 +6283,21 @@ async fn automatic_sprint_refuses_both_sprint_and_native_draft_worktrees() {
 
 #[tokio::test]
 async fn isolated_automatic_sprint_admits_independent_drafts_with_capacity() {
-    let (_scratch, _root, service, runtime, project, id, tasks) =
-        automatic_fixture("dev", "worktree", "worktree").await;
+    // Linking persists each draft's checkout binding. Select separate worktrees
+    // before linking, so the roster and its saved checkout evidence agree.
+    let (_scratch, _root, service, runtime, project, id, tasks) = queue_fixture(
+        "dev",
+        json!({"kind":"worktree","shared":false}),
+        "worktree",
+        "automatic",
+        2,
+    )
+    .await;
     let mut snapshot = runtime
         .sprint_queue_snapshot(project, id.as_str().unwrap().to_owned())
         .await
         .unwrap();
-    snapshot.sprint["checkout"]["shared"] = json!(false);
+    assert!(snapshot.isolated_worktree_sprint());
     assert!(snapshot.isolated_checkout(&tasks[0]));
     assert!(snapshot.isolated_checkout(&tasks[1]));
     snapshot.tasks.get_mut(&tasks[0]).unwrap()["phase"] = json!("execution");
@@ -5350,6 +6324,43 @@ async fn isolated_automatic_sprint_admits_independent_drafts_with_capacity() {
         None,
         "shared checkout remains sequential"
     );
+    service.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn hybrid_retires_a_ready_to_merge_batch_before_starting_its_dependents() {
+    let (_scratch, root, service, runtime, project, id, tasks) =
+        queue_fixture("dev", json!({"kind":"main"}), "main", "hybrid", 4).await;
+    let mut snapshot = runtime
+        .sprint_queue_snapshot(project, id.as_str().unwrap().to_owned())
+        .await
+        .unwrap();
+    // Two independent pairs. Both members of the second pair require both of the first.
+    snapshot.records[&tasks[1]]["dependencies"] = json!([]);
+    snapshot.records[&tasks[3]]["dependencies"] = json!(&tasks[..2]);
+    let first = parallel_start_with_limit(&snapshot, &tasks[0], &root, 2).unwrap();
+    assert!(first.cohort.is_some());
+    assert_eq!(first.members, tasks[..2]);
+    for task in &tasks[..2] {
+        snapshot.parallel_starts.insert(task.clone(), first.clone());
+        snapshot.tasks.get_mut(task).unwrap()["phase"] = json!("review");
+    }
+    for task in &tasks[..2] {
+        assert_eq!(selected_now(&snapshot), None, "review is still in progress");
+        snapshot.tasks.get_mut(task).unwrap()["phase"] = json!("result");
+        snapshot.records[task]["status"] = json!("ready_to_merge");
+        snapshot.records[task]["acceptance"] = json!({"automatic":true});
+    }
+    assert_eq!(selected_now(&snapshot), Some(tasks[2].as_str()));
+    let next = parallel_start_with_limit(&snapshot, &tasks[2], &root, 2).unwrap();
+    assert_eq!(next.members, tasks[2..]);
+    snapshot.sprint["runMode"] = json!("automatic");
+    assert_eq!(
+        selected_now(&snapshot),
+        None,
+        "Automatic still requires Done"
+    );
+    assert!(parallel_start_with_limit(&snapshot, &tasks[2], &root, 2).is_none());
     service.stop().await.unwrap();
 }
 
@@ -7194,7 +8205,7 @@ async fn completed_task_replaces_stale_pause_but_keeps_unknown_command_hold() {
         json!({"op":"product.task","projectId":project,
         "params":{"action":"close","choice":"as_is","confirmed":true,"taskId":tasks[0],"preflight":preflight}})
     };
-    let mut child = live_command(&runtime, &task, "new-live-command").await;
+    let child = live_command(&runtime, &task, "new-live-command").await;
     let refused = service
         .machine(serde_json::from_value(close(true)).unwrap())
         .await
@@ -7218,13 +8229,7 @@ async fn completed_task_replaces_stale_pause_but_keeps_unknown_command_hold() {
         refused["code"], "native_outside_outcome_unknown",
         "{refused}"
     );
-    child.kill().await.unwrap();
-    let t = task.clone();
-    runtime.host.executor.write(move |db| {
-        db.execute("UPDATE runtime_requests SET result_json=json_set(result_json,'$.settled',json('true'))
-            WHERE task_id=? AND request_key='new-live-command'", [&t])?;
-        Ok(())
-    }).unwrap().await.unwrap().unwrap();
+    finish_live_command(&runtime, &task, "new-live-command", child).await;
     service
         .sprint_pass(&project, &runtime, &mut jobs, false)
         .await
@@ -7297,7 +8302,7 @@ async fn an_unknown_effect_hold_offers_only_a_close_the_service_accepts() {
         .await
         .unwrap()
         .unwrap();
-    let _child = live_command(&runtime, &task, "pending-check").await;
+    let child = live_command(&runtime, &task, "live-check").await;
     for _ in 0..2 {
         service
             .sprint_pass(&project, &runtime, &mut jobs, false)
@@ -7324,10 +8329,12 @@ async fn an_unknown_effect_hold_offers_only_a_close_the_service_accepts() {
             "{refused}"
         );
     }
-    // An effect the runtime can never confirm goes to the owner.
+    // Preserve the command's identity and prove its process is gone before
+    // presenting a separate unconfirmed edit to the owner.
+    finish_live_command(&runtime, &task, "live-check", child).await;
     let t = task.clone();
     runtime.host.executor.write(move |db| {
-        db.execute("UPDATE runtime_requests SET operation='project_edit' WHERE task_id=? AND request_key='pending-check'", [&t])?;
+        db.execute("INSERT INTO runtime_requests VALUES (?,'pending-check','fixture','project_edit','digest','{\"complete\":false}')", [&t])?;
         Ok(())
     }).unwrap().await.unwrap().unwrap();
     service
@@ -7754,7 +8761,7 @@ async fn live_command(runtime: &Runtime, task: &str, key: &str) -> tokio::proces
         .kill_on_drop(true)
         .spawn()
         .unwrap();
-    let pid = child.id().unwrap();
+    let identity = crate::native_command_supervisor::identity(child.id().unwrap()).unwrap();
     let (t, k) = (task.to_owned(), key.to_owned());
     runtime
         .host
@@ -7773,7 +8780,7 @@ async fn live_command(runtime: &Runtime, task: &str, key: &str) -> tokio::proces
                 db,
                 &t,
                 "NATIVE_COMMAND_PROCESS",
-                json!({"ref":reference,"process_identity":{"pid":pid,"start_ticks":1}}),
+                json!({"ref":reference,"process_identity":identity}),
             )?;
             Ok(())
         })
@@ -7782,6 +8789,37 @@ async fn live_command(runtime: &Runtime, task: &str, key: &str) -> tokio::proces
         .unwrap()
         .unwrap();
     child
+}
+
+async fn finish_live_command(
+    runtime: &Runtime,
+    task: &str,
+    key: &'static str,
+    mut child: tokio::process::Child,
+) {
+    child.kill().await.unwrap();
+    let task = task.to_owned();
+    let receipt = runtime
+        .host
+        .executor
+        .publication(move |store| {
+            crate::native_command_handles::resettle_row(store, &task, "fixture-live", key, false)?;
+            store.read(|db| {
+                let raw:String=db.query_row(
+                "SELECT result_json FROM runtime_requests WHERE task_id=? AND actor='fixture-live'
+                 AND request_key=? AND operation='command_run'",
+                (&task,key), |row|row.get(0))?;
+                Ok(serde_json::from_str::<Value>(&raw)?)
+            })
+        })
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(receipt["settlement_evidence"], "process_group_gone");
+    assert_eq!(receipt["settled"], true);
+    assert_eq!(receipt["complete"], false);
+    assert_eq!(receipt["outcome"], "unknown");
 }
 
 /// The settling decision itself: the runtime waits a bounded time for commands,

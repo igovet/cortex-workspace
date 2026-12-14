@@ -12,8 +12,8 @@ if [[ ${1:-} == --driver ]]; then
   if [[ -f $specimen ]]; then
     actual=$(jq -er '.profile' "$specimen")
     [[ $profile == "$actual" ]] || { echo "Unexpected seed profile: $actual" >&2; exit 1; }
-    question=$(jq -er '.question.taskId' "$specimen")
-    result=$(jq -er '.done.taskId' "$specimen")
+    [[ -n $question ]] || question=$(jq -er '.question.taskId' "$specimen")
+    [[ -n $result ]] || result=$(jq -er '.done.taskId' "$specimen")
     cp -- "$specimen" "$stage/specimen.json"
   elif [[ $profile == slice ]]; then
     echo 'Slice seed did not produce slice-specimen.json' >&2
@@ -29,7 +29,7 @@ if [[ ${1:-} == --driver ]]; then
   binary_hash=$(sha256sum <"$binary")
   binary_hash=${binary_hash%% *}
   capture() {
-    local screen=$1 state=$2 route=$3 size=$4 theme=$5 file marker log ready_state
+    local screen=$1 state=$2 route=$3 size=$4 theme=$5 task=${6:-} file marker log ready_state
     case $state in
       phone-home) ready_state=PhoneHome ;;
       phone-question) ready_state=PhoneQuestion ;;
@@ -53,20 +53,21 @@ if [[ ${1:-} == --driver ]]; then
       return 1
     fi
     jq -cn --arg screen "$screen" --arg file "$file" --arg route "$route" \
-      --arg theme "$theme" --arg size "$size" --arg readiness "$marker" \
-      '{screen:$screen,file:$file,route:$route,theme:$theme,size:$size,readiness:$readiness}' \
+      --arg theme "$theme" --arg size "$size" --arg task "$task" --arg readiness "$marker" \
+      '{screen:$screen,file:$file,route:$route,theme:$theme,size:$size,
+        task_id:($task | select(length > 0) // null),readiness:$readiness}' \
       >>"$WEBDEV_SCRATCH/captures.ndjson"
     echo "Captured $file"
   }
   for theme in light dark; do
     for size in 960x540 1280x800 1920x1080; do
-      capture conversation-question question "/m/local/t/$question" "$size" "$theme"
-      capture conversation-result result "/m/local/t/$result" "$size" "$theme"
+      capture conversation-question question "/m/local/t/$question" "$size" "$theme" "$question"
+      capture conversation-result result "/m/local/t/$result" "$size" "$theme" "$result"
       capture board-columns board /m/local/board "$size" "$theme"
       capture settings-defaults settings /settings/machine/local/orchestration/defaults "$size" "$theme"
     done
     capture home-first-view phone-home /m/local 390x844 "$theme"
-    capture conversation-phone phone-question "/m/local/t/$question" 390x844 "$theme"
+    capture conversation-phone phone-question "/m/local/t/$question" 390x844 "$theme" "$question"
   done
   [[ $(sha256sum <"$binary") == "$binary_hash  -" ]]
   jq -s --arg seed "$profile" --arg binary "$binary" --arg sha256 "$binary_hash" \
@@ -92,7 +93,7 @@ while (($#)); do
     --result-task) result=${2:?Expected task ID}; shift 2 ;;
     --help)
       echo 'Usage: bash scripts/native-service-capture.sh [--output NEW_DIRECTORY] [--question-task ID --result-task ID]'
-      echo 'Defaults to WEBDEV_SEED_PROFILE=slice and uses the specimen task IDs when present.'
+      echo 'Defaults to WEBDEV_SEED_PROFILE=slice and uses its specimen task IDs unless overridden.'
       exit 0 ;;
     *) echo "Unexpected argument: $1" >&2; exit 2 ;;
   esac

@@ -319,6 +319,89 @@ fn a_restart_retries_at_once_and_carries_effects_to_reverify() {
 }
 
 #[test]
+fn parallel_claim_checks_receipts_after_a_known_exit() {
+    let (_p, s) = setup(1);
+    s.write(|db| {
+        running(db, 1, "n", "a", "x", "c")?;
+        db.execute("UPDATE runtime_tasks SET state='EXECUTING' WHERE task_id='t'", [])?;
+        db.execute("UPDATE runtime_nodes SET stage='execution',role='worker-general' WHERE task_id='t'", [])?;
+        db.execute("INSERT INTO runtime_nodes VALUES
+            ('t',1,'peer','worker-explorer','Independent','[]','[]','execution','pending',NULL,NULL)", [])?;
+        for (request, receipt) in [
+            ("first", json!({"settled":true,"outcome":"unknown","exit_code":0})),
+            ("second", json!({"complete":true,"settled":true,"exit_code":0,"outcome_unknown":true})),
+        ] {
+            db.execute("INSERT INTO runtime_requests VALUES ('t',?,'c','command_run','digest',?)",
+                (request, receipt.to_string()))?;
+        }
+        let fail = || fail_parallel_claim_tx(db, "t", 1, "a", "worker_retry_limit");
+        assert!(!fail()?);
+        db.execute("UPDATE runtime_requests SET result_json=? WHERE task_id='t' AND request_key='second'",
+            [json!({"settled":true,"exit_code":1}).to_string()])?;
+        assert!(fail()?);
+        assert!(!fail()?);
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
+fn lost_worker_retry_waits_for_outside_effects_and_reverifies_interrupted_writes() {
+    for operation in ["outside_command", "outside_write"] {
+        let (_p, s) = setup(1);
+        s.write(|db| {
+            running(db, 1, "n", "a", "x", "c")?;
+            db.execute(
+                "INSERT INTO runtime_requests VALUES ('t','action','c',?,'digest',?)",
+                (
+                    operation,
+                    json!({"complete":false,"path":"src/lib.rs"}).to_string(),
+                ),
+            )?;
+            record_attempt_ending_tx(
+                db,
+                "t",
+                "a",
+                "x",
+                "service_restarted",
+                "runtime_restart",
+                &json!({"cause":"service_restarted"}),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            retry(&s, "a", "x", 50.0).unwrap_err().code(),
+            "lost_worker_action_outcome_unknown"
+        );
+        assert!(events(&s, "ASSIGNMENT_RETRIED").is_empty());
+        s.write(|db| {
+            if operation == "outside_command" {
+                db.execute(
+                    "UPDATE runtime_requests SET result_json=? WHERE actor='c' AND request_key='action'",
+                    [json!({"complete":false,"settled":true,"exit_code":1}).to_string()],
+                )?;
+            } else {
+                automatic::settle_unknown_effects_tx(db, "t")?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        retry(&s, "a", "x", 50.0).unwrap();
+        let r = events(&s, "ASSIGNMENT_RETRIED").pop().unwrap();
+        if operation == "outside_command" {
+            assert!(r["reverify"].is_null());
+        } else {
+            assert_eq!(
+                r["reverify"][0],
+                json!({
+                    "request":"action","actor":"c","operation":"outside_write","path":"src/lib.rs"
+                })
+            );
+        }
+    }
+}
+
+#[test]
 fn classes_match_the_shared_contract() {
     for class in [
         "engine_failure",

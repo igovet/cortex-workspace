@@ -128,7 +128,13 @@ pub const OPENCODE_MCP_SERVERS: &str = "CORTEX_OPENCODE_MCP_SERVERS";
 pub fn opencode_config_for(servers: &[String]) -> String {
     let mut permission = serde_json::Map::new();
     permission.insert("*".into(), "deny".into());
-    for ask in ["glob", "grep", "webfetch", "websearch", "external_directory"] {
+    for ask in [
+        "glob",
+        "grep",
+        "webfetch",
+        "websearch",
+        "external_directory",
+    ] {
         permission.insert(ask.into(), "ask".into());
     }
     permission.insert("execute".into(), "allow".into());
@@ -355,7 +361,10 @@ impl LaunchSpec {
                 .get(OPENCODE_MCP_SERVERS)
                 .and_then(|json| serde_json::from_str(json).ok())
                 .unwrap_or_default();
-            env.insert("OPENCODE_CONFIG_CONTENT".into(), opencode_config_for(&servers));
+            env.insert(
+                "OPENCODE_CONFIG_CONTENT".into(),
+                opencode_config_for(&servers),
+            );
             env.insert("OPENCODE_DISABLE_PROJECT_CONFIG".into(), "1".into());
             env.insert("OPENCODE_DISABLE_AUTOUPDATE".into(), "1".into());
         }

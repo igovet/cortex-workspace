@@ -400,19 +400,15 @@ fn blocked<T>(code: &'static str, requirement: Option<&Input>) -> Readiness<T> {
 }
 
 pub fn contract(db: &Connection, project: &str, task: &str) -> CoreResult<Option<Value>> {
-    let raw: Option<String> = db.query_row(
-        "SELECT o.options_json FROM workspace_tasks w JOIN workspace_task_options o USING(task_id)
-         WHERE w.project_id=? AND w.task_id=?",
+    let authorized: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM workspace_tasks WHERE project_id=? AND task_id=?)",
         (project, task), |r| r.get(0),
-    ).optional()?;
-    raw.map(|raw| {
-        let mut options: Value = serde_json::from_str(&raw)?;
-        Ok(options
-            .as_object_mut()
-            .and_then(|v| v.remove("sprintDeliverables")))
-    })
-    .transpose()
-    .map(Option::flatten)
+    )?;
+    if !authorized { return Ok(None); }
+    let Some(mut options) = crate::workspace_task_options::read(db, task)? else {
+        return Ok(None);
+    };
+    Ok(options.as_object_mut().and_then(|v| v.remove("sprintDeliverables")))
 }
 
 fn runtime_binding(db: &Connection, runtime: &str) -> CoreResult<Option<(String, String)>> {

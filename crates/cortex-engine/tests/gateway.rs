@@ -128,7 +128,7 @@ async fn channel_restriction_filters_discovery_and_calls() {
     assert_eq!(refused["error"]["data"]["code"], "tool_not_offered");
     assert_eq!(
         refused["error"]["message"],
-        "authority_refused: tool_not_offered"
+        "authority_refused: tool_not_offered: This tool is not offered to this channel's role and stage. Use only the tools listed by tools/list."
     );
     // Schema-invalid arguments name the code and point at the live schema.
     let invalid = g
@@ -140,6 +140,49 @@ async fn channel_restriction_filters_discovery_and_calls() {
     assert_eq!(invalid["error"]["data"]["code"], "invalid_arguments");
     assert_eq!(c.calls.load(Ordering::SeqCst), 0);
 }
+#[tokio::test]
+async fn channel_restriction_updates_batch_members_and_guidance() {
+    struct NarrowBatch;
+    impl GatewayCore for NarrowBatch {
+        fn authenticate<'a>(&'a self, _: &'a Credentials) -> FutureResult<'a, Channel> {
+            Box::pin(async { Ok(channel()) })
+        }
+        fn supports_channel(&self, _: &Channel, name: &str) -> bool {
+            matches!(name, "read_batch" | "project_read")
+        }
+        fn execute<'a>(
+            &'a self,
+            _: &'a Credentials,
+            _: &'a Channel,
+            _: &'a str,
+            _: Value,
+            _: Value,
+        ) -> FutureResult<'a, Value> {
+            Box::pin(async { Err(Error::Forbidden) })
+        }
+    }
+    let gateway = Gateway::new(Arc::new(NarrowBatch), credentials());
+    let reply = gateway
+        .handle(json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}))
+        .await
+        .unwrap();
+    let tools = reply["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 2);
+    let batch = tools.iter().find(|t| t["name"] == "read_batch").unwrap();
+    let read = tools.iter().find(|t| t["name"] == "project_read").unwrap();
+    assert_eq!(
+        batch["inputSchema"]["properties"]["calls"]["items"]["properties"]["tool"]["enum"],
+        json!(["project_read"])
+    );
+    assert_eq!(
+        batch["inputSchema"]["properties"]["calls"]["items"]["allOf"][0]["then"]["properties"]
+            ["arguments"],
+        read["inputSchema"]
+    );
+    assert!(!batch.to_string().contains("read_large_output"));
+    assert!(batch["inputSchema"].get("examples").is_none());
+}
+
 #[tokio::test]
 async fn result_submit_rejects_extra_fields_without_echoing_values() {
     let c = core();
@@ -300,7 +343,10 @@ fn tool_definition_keys_are_the_sha256_of_their_content() {
 #[test]
 fn coordinator_question_options_advertise_the_pause_outcome() {
     let tools = schema::catalogue("coordinator", None, None).unwrap();
-    let question = tools.iter().find(|t| t["name"] == "user_question_request").unwrap();
+    let question = tools
+        .iter()
+        .find(|t| t["name"] == "user_question_request")
+        .unwrap();
     let props = &question["inputSchema"]["properties"];
     for items in [
         &props["options"]["items"],
@@ -308,7 +354,10 @@ fn coordinator_question_options_advertise_the_pause_outcome() {
     ] {
         let object = &items["anyOf"][1]["properties"]["after"];
         assert_eq!(object["enum"], serde_json::json!(["pause"]));
-        assert!(object["description"].as_str().unwrap().contains("pauses the task"));
+        assert!(object["description"]
+            .as_str()
+            .unwrap()
+            .contains("pauses the task"));
     }
     let tools = schema::catalogue("worker", Some("worker-general"), Some("execution")).unwrap();
     if let Some(ask) = tools.iter().find(|t| t["name"] == "ask_question") {
@@ -385,7 +434,10 @@ async fn private_broker_relay_secret_free_and_revocation() {
     let entry = b
         .entry(
             "cortex",
-            std::path::Path::new(env!("CARGO_BIN_EXE_cortex-mcp-relay")),
+            std::path::Path::new(
+                &std::env::var_os("CARGO_BIN_EXE_cortex-mcp-relay")
+                    .expect("Cargo test binary: cortex-mcp-relay"),
+            ),
         )
         .unwrap();
     let text = serde_json::to_string(&entry).unwrap();
@@ -446,7 +498,9 @@ async fn relay_exits_when_its_broker_goes_away_while_the_engine_holds_its_stdin(
     let g = Arc::new(Gateway::new(c.clone(), credentials()));
     let b = Broker::new(&std::env::temp_dir(), g).unwrap();
     b.bind_engine(std::process::id()).unwrap();
-    let mut relay = tokio::process::Command::new(env!("CARGO_BIN_EXE_cortex-mcp-relay"))
+    let mut relay = tokio::process::Command::new(
+        std::env::var_os("CARGO_BIN_EXE_cortex-mcp-relay").expect("Cargo test binary: cortex-mcp-relay"),
+    )
         .arg(b.endpoint())
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -503,7 +557,8 @@ async fn fake_engine_launches_real_stdio_relay_into_bound_gateway() {
     let e = Engine::launch(
         LaunchSpec {
             engine: EngineKind::Codex,
-            executable: env!("CARGO_BIN_EXE_fake-engine").into(),
+            executable: std::env::var_os("CARGO_BIN_EXE_fake-engine")
+                .expect("Cargo test binary: fake-engine").into(),
             args: vec!["relay".into()],
             cwd: home.clone(),
             native_home: home.clone(),
@@ -521,7 +576,10 @@ async fn fake_engine_launches_real_stdio_relay_into_bound_gateway() {
     let entry = b
         .entry(
             "cortex",
-            std::path::Path::new(env!("CARGO_BIN_EXE_cortex-mcp-relay")),
+            std::path::Path::new(
+                &std::env::var_os("CARGO_BIN_EXE_cortex-mcp-relay")
+                    .expect("Cargo test binary: cortex-mcp-relay"),
+            ),
         )
         .unwrap();
     e.start_session(&home, vec![entry], Duration::from_secs(3))

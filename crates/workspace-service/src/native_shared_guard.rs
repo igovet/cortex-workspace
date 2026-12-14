@@ -45,7 +45,10 @@ impl Capture {
                 }
             })
             .collect();
-        Some(Self { root: root.to_path_buf(), files })
+        Some(Self {
+            root: root.to_path_buf(),
+            files,
+        })
     }
 
     /// Compare after the run. Returns the record to merge into the receipt when a
@@ -54,7 +57,9 @@ impl Capture {
         let mut reverted = Vec::new();
         let mut unrestorable = Vec::new();
         for (path, before, capturable) in &self.files {
-            let Some(full) = resolve(&self.root, path) else { continue };
+            let Some(full) = resolve(&self.root, path) else {
+                continue;
+            };
             let now = std::fs::read(&full).ok();
             if !capturable || now == *before {
                 continue;

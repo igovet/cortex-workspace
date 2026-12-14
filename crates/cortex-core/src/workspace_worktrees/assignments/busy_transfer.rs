@@ -195,7 +195,12 @@ pub(super) fn retain_unaccepted_tx(
 
 /// Record a real refusal of a kept transfer so the copy leaves the runtime-kept route
 /// and follows the ordinary consultation route.
-pub(super) fn record_refusal(db: &Connection, task: &str, assignment: &str, code: &str) -> CoreResult<()> {
+pub(super) fn record_refusal(
+    db: &Connection,
+    task: &str,
+    assignment: &str,
+    code: &str,
+) -> CoreResult<()> {
     if kept_on(db, task, Some(assignment))? {
         event_tx(
             db,
@@ -295,7 +300,9 @@ pub(crate) fn named_wait(db: &Connection, task: &str) -> CoreResult<Option<Value
         recovery::NOT_RETIRED,
     ))?;
     let rows = rows
-        .query_map((task, BUSY), |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
+        .query_map((task, BUSY), |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
         .collect::<Result<Vec<_>, _>>()?;
     for (assignment, raw) in rows {
         let record: Value = serde_json::from_str(&raw)?;
@@ -316,7 +323,9 @@ pub(crate) fn named_wait(db: &Connection, task: &str) -> CoreResult<Option<Value
             }
         }
         if !active.is_empty() {
-            return Ok(Some(json!({"assignment_ref":assignment,"waiting_on":active})));
+            return Ok(Some(
+                json!({"assignment_ref":assignment,"waiting_on":active}),
+            ));
         }
     }
     Ok(None)

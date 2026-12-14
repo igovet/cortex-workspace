@@ -117,7 +117,9 @@ impl Fixture {
         fs::remove_file(self.root.join("bin/hold-catalogue")).unwrap();
     }
     async fn start(&mut self) {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_workspace-service"));
+        let mut command = Command::new(
+            std::env::var_os("CARGO_BIN_EXE_workspace-service").expect("Cargo test binary: workspace-service"),
+        );
         command
             .arg(self.root.join("projects"))
             .arg(self.root.join("assets"))

@@ -304,13 +304,18 @@ export component KitError inherits KitHelp {
 export component KitSettingsForm inherits Rectangle {
     in property <bool> wide: false;
     in property <bool> page-surface: false;
+    // The page's inline padding at each side (`.set-main`: 24 px). A host whose scroll
+    // track stands in the end padding (the webview's 11 px scrollbar inside the page's
+    // 24 px end) passes what is left of it at the end.
+    in property <length> start-inset: Metrics.settings-inline-padding;
+    in property <length> end-inset: Metrics.settings-inline-padding;
     min-height: body.min-height;
     preferred-height: body.preferred-height;
     accessible-role: form;
 
     body := VerticalLayout {
-        x: (root.width - self.width) / 2;
-        width: max(0px, min(root.width - 2 * Metrics.settings-inline-padding,
+        x: root.start-inset + (root.width - root.start-inset - root.end-inset - self.width) / 2;
+        width: max(0px, min(root.width - root.start-inset - root.end-inset,
             root.wide ? Metrics.settings-wide-width : Metrics.settings-form-width));
         padding-top: root.page-surface ? 24px : Metrics.settings-top-padding;
         padding-bottom: Metrics.settings-bottom-padding;
@@ -345,8 +350,9 @@ export component KitSettingsSection inherits VerticalLayout {
         padding-top: 6px;
         spacing: Metrics.group-gap - 2px;
         HorizontalLayout {
+            // page-surfaces.css `.set-wrap .set-h .l-sect`: no start inset, 8 px at the end.
             padding-left: root.page-surface ? 0px : Metrics.inset;
-            padding-right: root.page-surface ? 0px : Metrics.inset;
+            padding-right: root.page-surface ? 8px : Metrics.inset;
             spacing: 8px;
             min-height: Typography.fit(root.touch-layout ? Metrics.phone-section-height : Metrics.section-height);
             // Webview parity: .l-sect-t is `overflow: hidden`, so its line box clips what
@@ -481,7 +487,17 @@ export component KitSettingsRow inherits Rectangle {
             }
             if root.description != "" && !root.page-surface: KitHelp { text: root.description; color: Theme.secondary; }
             if root.recommendation != "": KitHelp { text: @tr("Recommended: {}", root.recommendation); }
-            if root.disabled-reason != "": KitReason { text: root.disabled-reason; }
+            // `.srow > :first-child .l-reason`: the reason a control in the row is off,
+            // under the description, 2 px down, 12 px at a 1.4 line in the faint ink.
+            if root.disabled-reason != "" && root.page-surface: VerticalLayout {
+                padding-top: 2px;
+                KitReason {
+                    text: root.disabled-reason;
+                    vertical-alignment: top;
+                    line-height-factor: KitSizing.line-factor(1.4 * Typography.cap-size, self.font-metrics.ascent, self.font-metrics.descent);
+                }
+            }
+            if root.disabled-reason != "" && !root.page-surface: KitReason { text: root.disabled-reason; }
     }
     // .srow .ctl: the auto-width grid column, controls aligned to the row's end; at the
     // start edge below the copy when stacked.

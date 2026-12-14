@@ -405,6 +405,42 @@ pub(in crate::workspace) fn require_retained_ignored(
     )
 }
 
+/// Exact ignored inputs that need independent receipts before they can be
+/// copied. A deleted path matching an ignore rule is not an existing input.
+pub(in crate::workspace) fn ignored_review_inputs(
+    root: &Path,
+    scope: &[String],
+    paths: &BTreeSet<String>,
+) -> CoreResult<BTreeSet<String>> {
+    let mut inputs = BTreeSet::new();
+    let outside: Vec<_> = paths.iter().filter(|path| !covered(scope, path)).collect();
+    for batch in outside.chunks(32) {
+        records(
+            git(root)
+                .args([
+                    "--literal-pathspecs",
+                    "ls-files",
+                    "--others",
+                    "--ignored",
+                    "--exclude-standard",
+                    "-z",
+                    "--",
+                ])
+                .args(batch),
+            |raw| {
+                if let Some(path) = batch.iter().copied().find(|path| path.as_bytes() == raw) {
+                    inputs.insert(path.clone());
+                    if inputs.len() > integration::MAX_FILES {
+                        return refuse("review_worktree_unsupported_scope");
+                    }
+                }
+                Ok(())
+            },
+        )?;
+    }
+    Ok(inputs)
+}
+
 // Include explicitly declared evidence paths even when Git ignores them.
 fn ignored_inventory(
     root: &Path,
@@ -536,6 +572,38 @@ fn observe_file(
     retain: bool,
     review: bool,
 ) -> CoreResult<(Option<Fingerprint>, Option<String>)> {
+    observe_bounded(root, root_fd, path, overlay, retain, review, u64::MAX)
+}
+
+/// Receipt-only supplements are rehashed during result admission. Bound that
+/// work independently of the size of the rest of the checkout.
+pub(in crate::workspace) fn exact_review_input(
+    root: &Path,
+    path: &str,
+    destination: Option<&Path>,
+) -> CoreResult<Option<Fingerprint>> {
+    let output = destination.map(File::open).transpose()?;
+    observe_bounded(
+        root,
+        &File::open(root)?,
+        path,
+        destination.zip(output.as_ref()),
+        false,
+        true,
+        256 * 1024,
+    )
+    .map(|(version, _)| version)
+}
+
+fn observe_bounded(
+    root: &Path,
+    root_fd: &File,
+    path: &str,
+    overlay: Option<(&Path, &File)>,
+    retain: bool,
+    review: bool,
+    limit: u64,
+) -> CoreResult<(Option<Fingerprint>, Option<String>)> {
     safe(root, path, review)?;
     let mut input = match open_relative(root_fd, path, libc::O_RDONLY | libc::O_NONBLOCK, 0) {
         Ok(input) => input,
@@ -558,6 +626,9 @@ fn observe_file(
     let info = input.metadata()?;
     if !info.is_file() || info.nlink() != 1 {
         return refuse("assignment_worktree_unobserved");
+    }
+    if info.len() > limit {
+        return refuse("review_worktree_unsupported_scope");
     }
     let permissions = info.permissions().mode() & 0o7777;
     let (mode, copy_mode) = if review {
@@ -637,6 +708,23 @@ fn observe_file(
 
 pub(in crate::workspace) fn version(root: &Path, path: &str) -> CoreResult<Option<Fingerprint>> {
     observe_file(root, &File::open(root)?, path, None, false, false).map(|(version, _)| version)
+}
+
+/// Match the full permissions and content recorded by scan_review.
+pub(in crate::workspace) fn visit_review_paths(
+    root: &Path,
+    head: &str,
+    paths: &BTreeSet<String>,
+    mut visit: impl FnMut(&str, Option<Fingerprint>) -> CoreResult<()>,
+) -> CoreResult<()> {
+    require_head(root, head)?;
+    super::no_submounts(root)?;
+    let root_fd = File::open(root)?;
+    for path in paths {
+        let (version, _) = observe_file(root, &root_fd, path, None, false, true)?;
+        visit(path, version)?;
+    }
+    require_head(root, head)
 }
 
 /// Import only normalized, stage-zero regular file entries into the private
@@ -756,6 +844,130 @@ mod retry_tests {
     }
 }
 
+/// The same visible empty-directory inventory used by the service's complete
+/// project observation. Directory handles stay below root across concurrent
+/// renames; symlinks, nested checkouts and ignored/private trees are not walked.
+pub(in crate::workspace) fn review_empty_directories(root: &Path) -> CoreResult<Vec<String>> {
+    let mut pruned = BTreeSet::new();
+    records(
+        git(root).args([
+            "ls-files",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "--directory",
+            "-z",
+        ]),
+        |raw| {
+            if let Some(raw) = raw.strip_suffix(b"/") {
+                let path = std::str::from_utf8(raw)
+                    .map_err(|_| CoreError::Refused("review_worktree_source_changed"))?;
+                pruned.insert(path.to_owned());
+            }
+            Ok(())
+        },
+    )?;
+    let root = File::open(root)?;
+    let mut pending = vec![String::new()];
+    let mut empty = BTreeSet::new();
+    let mut seen = 0usize;
+    while let Some(relative) = pending.pop() {
+        let directory = if relative.is_empty() {
+            root.try_clone()?
+        } else {
+            open_relative(&root, &relative, libc::O_RDONLY | libc::O_DIRECTORY, 0)?
+        };
+        let mut any = false;
+        for entry in fs::read_dir(format!("/proc/self/fd/{}", directory.as_raw_fd()))? {
+            let entry = entry?;
+            any = true;
+            seen += 1;
+            if seen > 200_000 {
+                return refuse("review_worktree_unsupported_scope");
+            }
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let name = entry.file_name();
+            let name = name
+                .to_str()
+                .ok_or(CoreError::Refused("review_worktree_source_changed"))?;
+            if matches!(name, ".git" | ".cortex" | ".cortex-dev")
+                || (relative.is_empty() && name == crate::project_tmp::DIRECTORY)
+            {
+                continue;
+            }
+            let child = if relative.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{relative}/{name}")
+            };
+            if pruned.contains(&child) {
+                continue;
+            }
+            let child_fd = open_relative(&root, &child, libc::O_RDONLY | libc::O_DIRECTORY, 0)?;
+            match fs::symlink_metadata(format!("/proc/self/fd/{}/.git", child_fd.as_raw_fd())) {
+                Ok(_) => continue,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+            pending.push(child);
+        }
+        if !any && !relative.is_empty() {
+            empty.insert(relative);
+        }
+    }
+    Ok(empty.into_iter().collect())
+}
+
+/// Copy directory shape only inside the witnessed, unlaunched review checkout.
+/// Deleting a tracked file can leave an empty clone directory that the source
+/// no longer has; remove only those empty directories, never a file or content.
+pub(in crate::workspace) fn align_review_directories(
+    root: &Path,
+    expected: &[String],
+) -> CoreResult<()> {
+    let expected_set: BTreeSet<_> = expected.iter().cloned().collect();
+    let root_fd = File::open(root)?;
+    for pass in 0..=64 {
+        let extra: Vec<_> = review_empty_directories(root)?
+            .into_iter()
+            .filter(|path| !expected_set.contains(path))
+            .collect();
+        if extra.is_empty() {
+            break;
+        }
+        if pass == 64 {
+            return refuse("review_worktree_unsupported_scope");
+        }
+        for path in extra {
+            let Some((parent, name)) = parent_for_copy(&root_fd, &path, false)? else {
+                return refuse("review_worktree_source_changed");
+            };
+            if unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR) } != 0
+            {
+                return Err(std::io::Error::last_os_error().into());
+            }
+        }
+    }
+    for path in expected {
+        RelativePath::new(path)?;
+        let Some((parent, name)) = parent_for_copy(&root_fd, path, true)? else {
+            return refuse("review_worktree_source_changed");
+        };
+        if unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o755) } != 0
+            && std::io::Error::last_os_error().kind() != std::io::ErrorKind::AlreadyExists
+        {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        open_relative(&root_fd, path, libc::O_RDONLY | libc::O_DIRECTORY, 0)?;
+    }
+    if review_empty_directories(root)? != expected {
+        return refuse("review_worktree_source_changed");
+    }
+    Ok(())
+}
+
 /// Stream every Git-visible input, including unchanged tracked bytes. A
 /// reviewer cannot use a partial snapshot when a file or index is unsupported.
 pub(in crate::workspace) fn scan_review(
@@ -830,11 +1042,14 @@ fn scan_checkout_inputs(
 
 /// Read-only custody evidence has no patch transport size or shape constraint.
 /// The index, ref and file manifest must all still match at a later launch.
+/// For a watch, bind the exact status file separately so the trusted probe can
+/// advance just its fingerprint. No path prefix or Git index entry is exempt.
 pub(in crate::workspace) fn checkpoint_input_digest(
     root: &Path,
     head: &str,
     scope: &[String],
-) -> CoreResult<String> {
+    watch: Option<&str>,
+) -> CoreResult<(String, Option<Fingerprint>)> {
     let reference = documented_ref(root)?;
     let index = review_index(root, head, None)?;
     let mut hash = Sha256::new();
@@ -842,9 +1057,18 @@ pub(in crate::workspace) fn checkpoint_input_digest(
         hash.update((value.len() as u64).to_le_bytes());
         hash.update(value);
     };
-    for field in ["assignment-checkpoint-v2", head, &reference, &index] {
+    let version = if watch.is_some() {
+        "assignment-checkpoint-v3"
+    } else {
+        "assignment-checkpoint-v2"
+    };
+    for field in [version, head, &reference, &index] {
         feed(field.as_bytes());
     }
+    if let Some(path) = watch {
+        feed(path.as_bytes());
+    }
+    let mut status = None;
     // Scope iteration is stable for the stored plan. Hash duplicate matches
     // in place without retaining the ignored path list.
     scan_checkout_inputs(
@@ -854,6 +1078,13 @@ pub(in crate::workspace) fn checkpoint_input_digest(
         None,
         |_| Ok(true),
         |path, state| {
+            if Some(path) == watch {
+                if status.as_ref().is_some_and(|prior| prior != &state) {
+                    return refuse("assignment_worktree_conflict");
+                }
+                status = Some(state);
+                return Ok(());
+            }
             feed(path.as_bytes());
             if let Some((mode, fingerprint)) = state {
                 feed(&mode.to_le_bytes());
@@ -864,11 +1095,17 @@ pub(in crate::workspace) fn checkpoint_input_digest(
             Ok(())
         },
     )?;
+    // Ignored status files may lie outside the declared edit scope. Include
+    // them as well, and distinguish an absent file from an unreadable one.
+    let status = match (watch, status) {
+        (Some(path), None) => observe_file(root, &File::open(root)?, path, None, false, true)?.0,
+        (_, observed) => observed.flatten(),
+    };
     if review_index(root, head, None)? != index {
         return refuse("assignment_worktree_outcome_unknown");
     }
     require_target(root, head, Some(&reference))?;
-    Ok(format!("{:x}", hash.finalize()))
+    Ok((format!("{:x}", hash.finalize()), status))
 }
 
 pub(in crate::workspace) fn index_digest(root: &Path, paths: &[String]) -> CoreResult<String> {

@@ -27,7 +27,6 @@ pub const COMMANDS: [&str; 8] = [
     "pin-route",
 ];
 
-
 fn pretty(value: &Value) -> String {
     let mut text = serde_json::to_string_pretty(value).unwrap_or_default();
     text.push('\n');
@@ -364,4 +363,3 @@ fn pin_route(source: &Path, argv: &[String]) -> Res<Value> {
     api(source, request)?;
     Ok(json!({"route_id":route_id,"connection_id":connection,"model":model}))
 }
-

@@ -653,6 +653,168 @@ fn approval_for_close() -> (Project, Store, OwnerEpoch, EvidenceSnapshot) {
 }
 
 #[test]
+fn scoped_review_covers_a_worker_gap_only_for_the_same_observed_command_inputs() {
+    let (_p, s, o, mut e) = setup();
+    e.task_files
+        .insert("src/lib.rs".into(), format!("file:644:{}", "a".repeat(64)));
+    let digest = task_files_digest(&["src/lib.rs".into()], &e).unwrap();
+    let check = json!({"name":"build","outcome":"not_run","command":["cargo","check"]});
+    s.write(|db| {
+        db.execute(
+            "UPDATE runtime_tasks SET plan_json=? WHERE task_id='t'",
+            [json!({"verification":[check["command"]],"tasks":[]}).to_string()],
+        )?;
+        db.execute(
+            "UPDATE runtime_nodes SET result_json=? WHERE node_id='work'",
+            [json!({"project_digest":e.project_digest,"report_ref":"r",
+                "report_digest":"f".repeat(64),"checks":[check]}).to_string()],
+        )?;
+        let approval = json!({"report_ref":"review","report_digest":"e".repeat(64),
+            "verdict":"APPROVE","review_digest":digest});
+        db.execute(
+            "INSERT INTO runtime_nodes VALUES ('t',1,'_review_1','worker-code-reviewer','Review','[]','[]','review','completed','review-assignment',?)",
+            [approval.to_string()],
+        )?;
+        db.execute("INSERT INTO reports VALUES ('review','t','report','review.md','now')", [])?;
+        lifecycle::event_tx(db, "t", "REVIEW_PACKET", json!({
+            "assignment_ref":"review-assignment","binding":{"kind":"task_files","paths":["src/lib.rs"]}
+        }))?;
+        lifecycle::event_tx(db, "t", "WORKER_COMPLETED",
+            json!({"assignment_ref":"review-assignment","result":approval}))?;
+        lifecycle::request_tx(db, "t", "native-verifier-output", "out", "native_command_output",
+            &json!({"tool_call_ref":"pass"}), || Ok(json!({
+                "tool_call_ref":"pass","observation":{"complete":true,"exit_code":0},
+                "source_evidence":{"kind":"live_checkout","before_checkout_digest":e.project_digest,
+                    "after_checkout_digest":e.project_digest,"preflight_checkout_digest":e.project_digest}
+            })))?;
+        assert!(gaps(db, "t")?.contains_key("build"));
+        Ok(())
+    })
+    .unwrap();
+    verify(&s, &o, &e, "pass", 0);
+    s.read(|db| {
+        let pass = current_reviewed_verification(db, "t")?.unwrap();
+        assert_eq!(pass["revision_digest"], digest);
+        assert!(!gaps(db, "t")?.contains_key("build"));
+        let covers =
+            |v: &Value| covered_by_reviewed_verification(v, e.project_digest.as_deref(), 1, &check);
+        for field in [
+            "before_checkout_digest",
+            "after_checkout_digest",
+            "preflight_checkout_digest",
+        ] {
+            let mut changed = pass.clone();
+            changed["checks"][0]["source_evidence"][field] = json!("c".repeat(64));
+            assert!(!covers(&changed));
+        }
+        let mut snapshot = pass.clone();
+        snapshot["checks"][0]["source_evidence"] =
+            json!({"kind":"immutable_snapshot","source_digest":e.project_digest});
+        assert!(covers(&snapshot));
+        snapshot["checks"][0]["source_evidence"]["source_digest"] = json!("b".repeat(64));
+        assert!(!covers(&snapshot));
+        snapshot["checks"][0]["source_evidence"] = json!({
+            "kind":"npm_source_snapshot","source_digest":e.project_digest,
+            "after_checkout_digest":e.project_digest,"preflight_checkout_digest":e.project_digest,
+            "cleanup_confirmed":true,"dependency_directories_stable":true
+        });
+        assert!(covers(&snapshot));
+        snapshot["checks"][0]["source_evidence"]["cleanup_confirmed"] = json!(false);
+        assert!(!covers(&snapshot));
+        let mut changed = pass;
+        changed["observed_checkout_digest"] = Value::Null;
+        assert!(!covers(&changed));
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn planned_answers_require_provider_confirmation_except_for_owner_closed_unfinished_work() {
+    use lifecycle::reconciliation::submit_answer_tx;
+
+    for owner_close in [false, true] {
+        let (p, s, o, e) = approval_for_close();
+        s.write(|db| {
+            let plan = json!({
+                "outcomes":[{"id":"fix","statement":"Close issue 7",
+                    "ready_action":{"repository":"org/repo","issue":7}}],
+                "tasks":[{"id":"work","delivers":["fix"]}],
+                "verification":[["cargo","test","--","regression"]],
+                "verification_outcomes_by_command":[{"argv":["cargo","test","--","regression"],"outcomes":["fix"]}]
+            });
+            db.execute("UPDATE runtime_tasks SET plan_json=? WHERE task_id='t'", [plan.to_string()])?;
+            Ok(())
+        })
+        .unwrap();
+        verify(&s, &o, &e, "pass", 0);
+        s.write(|db| {
+            if owner_close {
+                let q = skill_proposals::request(
+                    db,
+                    &p.0,
+                    "t",
+                    "coordinator",
+                    "q",
+                    &json!({"question":"The issue is still open. Close as is?","recommended":1,
+                        "options":["Close as is","Wait"],"request_key":"q"}),
+                )?;
+                assert!(waits::answer_selected_tx(
+                    db,
+                    "t",
+                    q["question_id"].as_str().unwrap(),
+                    "Close as is",
+                    "text",
+                    Some("client"),
+                    Some(0)
+                )?);
+            } else {
+                lifecycle::event_tx(
+                    db,
+                    "t",
+                    "USER_STEERING",
+                    json!({"text":"Summarize","request":"m1","delivery":"boundary"}),
+                )?;
+                assert!(lifecycle::steering::apply_pending_tx(db, "t")?);
+            }
+            Ok(())
+        })
+        .unwrap();
+        let done =
+            json!({"text":"Closed","outcomes":[{"id":"fix","status":"done","evidence":"r"}]});
+        assert_eq!(
+            s.write(|db| submit_answer_tx(db, "t", "coordinator", "done", &done, Some(&e)))
+                .unwrap_err()
+                .code(),
+            "outcome_provider_unconfirmed"
+        );
+        // A stored answer from an earlier runtime must pass the same gate.
+        assert_eq!(
+            s.write(|db| {
+                db.execute("UPDATE runtime_tasks SET state='ANSWER_READY',synthesis='Closed' WHERE task_id='t'", [])?;
+                lifecycle::event_tx(db, "t", "ANSWER_SUBMITTED", done.clone())?;
+                complete_tx(db, "t", &e)
+            }).unwrap_err().code(),
+            "outcome_provider_unconfirmed"
+        );
+        if owner_close {
+            s.write(|db| {
+                submit_answer_tx(
+                    db,
+                    "t",
+                    "coordinator",
+                    "unfinished",
+                    &json!({"text":"Still open","outcomes":[{"id":"fix","status":"not_done"}]}),
+                    Some(&e),
+                )?;
+                complete_tx(db, "t", &e)
+            })
+            .unwrap();
+        }
+    }
+}
+
+#[test]
 fn owner_close_repeats_only_changed_comparison_inputs() {
     use sha2::{Digest, Sha256};
     use std::os::unix::fs::MetadataExt;

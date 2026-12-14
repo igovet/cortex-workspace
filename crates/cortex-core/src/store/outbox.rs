@@ -3,14 +3,14 @@
 //! is prepared/bound/stepped/finalized via SQLite's documented same-connection UDF API.
 //! No commit, rollback, hooked-table write, global pointer or escaped SQLite buffer.
 //! SQLite owns callback lifetime; Store serializes its connection on a blocking executor.
-use crate::{error::refuse, CoreResult};
-use rusqlite::{ffi, functions::FunctionFlags, Connection};
+use crate::{CoreResult, error::refuse};
+use rusqlite::{Connection, ffi, functions::FunctionFlags};
 use std::{
     ffi::CString,
     ptr,
     sync::{
-        atomic::{AtomicU64, Ordering},
         Arc,
+        atomic::{AtomicU64, Ordering},
     },
 };
 
@@ -415,9 +415,10 @@ mod tests {
             BEGIN SELECT RAISE(ABORT,'injected'); END;",
         )
         .unwrap();
-        assert!(db
-            .execute("UPDATE runtime_tasks SET goal='must-rollback'", [])
-            .is_err());
+        assert!(
+            db.execute("UPDATE runtime_tasks SET goal='must-rollback'", [])
+                .is_err()
+        );
         assert!(db.is_autocommit());
         assert_eq!(
             db.query_row("SELECT goal FROM runtime_tasks", [], |r| r

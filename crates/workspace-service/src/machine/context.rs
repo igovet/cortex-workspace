@@ -1,7 +1,6 @@
 //! Core-owned repository context. Read-only discovery never initializes a store.
 use super::{files, git::Git, native::*, settings};
 use cortex_core::{CoreError, CoreResult, OpenMode, Store};
-use rusqlite::OptionalExtension;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
@@ -122,8 +121,25 @@ pub(super) async fn product_scoped(
                 let (mut saved, file) = settings::read_json_snapshot(&path, json!({}))?;
                 let observed = store.read(|db| {
                     let filter = super::task_scope_sql(scope, 2);
-                    let mut query = db.prepare(&format!("SELECT t.task_id,o.options_json FROM workspace_tasks t
-                        JOIN workspace_task_options o USING(task_id) WHERE t.project_id=? {filter} ORDER BY t.sequence LIMIT 10001"))?;
+                    // The additive hot projection is indexed and contains no file
+                    // payloads.  Inspection of a pre-split store remains supported
+                    // by the legacy JSON_REMOVE fallback.
+                    let has_hot = db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='workspace_task_options_hot')",
+                        [], |r| r.get::<_, bool>(0),
+                    )?;
+                    let options_sql = if has_hot {
+                        "COALESCE(h.options_json,json_remove(o.options_json,'$.attachments'))"
+                    } else {
+                        "json_remove(o.options_json,'$.attachments')"
+                    };
+                    let join_hot = if has_hot {
+                        "LEFT JOIN workspace_task_options_hot h USING(task_id)"
+                    } else {
+                        ""
+                    };
+                    let mut query = db.prepare(&format!("SELECT t.task_id,{options_sql} FROM workspace_tasks t
+                        JOIN workspace_task_options o USING(task_id) {join_hot} WHERE t.project_id=? {filter} ORDER BY t.sequence LIMIT 10001"))?;
                     let rows = query.query_map((project, scope), |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?
                         .collect::<std::result::Result<Vec<_>,_>>()?;
                     if rows.len() > 10000 { return Err(CoreError::Refused("machine_reply_too_large")); }
@@ -221,11 +237,13 @@ pub(super) async fn product_scoped(
             }
         }
         let inherited = &options["sprintMemberDefaults"];
-        if options.get("settings").is_none() && inherited["coordinator"]["mode"] == "auto" {
-            record["settings"] = json!({
-                "model": "", "effort": "", "mode": inherited["mode"],
-                "language": inherited["language"], "coordinator": inherited["coordinator"],
-            });
+        if let Some(inherited) = inherited
+            .as_object()
+            .filter(|_| options.get("settings").is_none())
+        {
+            let mut settings = json!({"model":"","effort":""});
+            settings.as_object_mut().unwrap().extend(inherited.clone());
+            record["settings"] = settings;
         }
         if let Some(title) = options.get("draftTitle") {
             record["title"] = title.clone();
@@ -386,10 +404,17 @@ fn writer(
     base: Option<&Path>,
     strict: bool,
 ) -> CoreResult<Option<String>> {
+    let has_hot: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='workspace_task_options_hot')",
+        [], |r| r.get(0),
+    )?;
+    let options = if has_hot { "COALESCE(h.options_json,json_remove(o.options_json,'$.attachments'))" } else { "json_remove(o.options_json,'$.attachments')" };
+    let hot_join = if has_hot { "LEFT JOIN workspace_task_options_hot h USING(task_id)" } else { "" };
     let mut query = db.prepare(
-        "SELECT t.task_id,o.options_json,p.project_id,p.project_root FROM workspace_tasks t
+        &format!("SELECT t.task_id,{options},p.project_id,p.project_root FROM workspace_tasks t
         JOIN workspace_projects p USING(project_id)
         LEFT JOIN workspace_task_options o USING(task_id)
+        {hot_join}
         LEFT JOIN workspace_executions e ON e.execution_id=t.execution_id
         LEFT JOIN runtime_tasks r ON r.task_id=e.runtime_task_id
         WHERE (t.project_id=?1 OR ?2) AND t.execution_id IS NOT NULL
@@ -401,7 +426,7 @@ fn writer(
                     AND q.operation IN ('outside_command','outside_write','command_run','project_write','project_edit','project_mkdir','project_delete','project_skill_link','draft_write','external_call')
                     AND json_extract(q.result_json,'$.complete') IS NOT 1 AND json_extract(q.result_json,'$.status') IS NOT 'complete'
                     AND json_extract(q.result_json,'$.settled') IS NOT 1))))
-        ORDER BY t.sequence LIMIT 10001",
+        ORDER BY t.sequence LIMIT 10001"),
     )?;
     let rows = query
         .query_map((project, strict), |r| {
@@ -461,7 +486,11 @@ fn writer(
     Ok(None)
 }
 /// The task actively using this checkout, if any.
-pub(super) fn checkout_writer(root: &Path, project: &str, checkout: &Path) -> Result<Option<String>> {
+pub(super) fn checkout_writer(
+    root: &Path,
+    project: &str,
+    checkout: &Path,
+) -> Result<Option<String>> {
     let Some(store) = open(root, OpenMode::LiveReadOnly)? else {
         return Ok(None);
     };
@@ -572,16 +601,11 @@ pub(super) fn paste_checkout(
     let store = open(root, OpenMode::LiveReadOnly)?.ok_or_else(invalid)?;
     store
         .read(|db| {
-            let raw: Option<Option<String>> = db
-                .query_row(
-                    "SELECT o.options_json FROM workspace_tasks t
-             LEFT JOIN workspace_task_options o USING(task_id)
-             WHERE t.project_id=? AND t.task_id=?",
-                    (project, task),
-                    |row| row.get(0),
-                )
-                .optional()?;
-            let raw = raw.ok_or(CoreError::Refused("unknown_task"))?;
+            let exists: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM workspace_tasks WHERE project_id=? AND task_id=?)",
+                (project, task), |row| row.get(0),
+            )?;
+            if !exists { return Err(CoreError::Refused("unknown_task")); }
             if let Some(bound) =
                 worktrees::desktop_checkout_on(db, store.key(), project, Some(task), None)?
             {
@@ -592,10 +616,7 @@ pub(super) fn paste_checkout(
                     return Err(CoreError::Refused("worktree_binding_invalid"));
                 }
             }
-            let options: Value = raw
-                .as_deref()
-                .map(serde_json::from_str)
-                .transpose()?
+            let options = cortex_core::workspace_task_options::read_hot(db, task)?
                 .unwrap_or(Value::Null);
             if wanted == main
                 && options["checkout"]["kind"]
@@ -613,9 +634,10 @@ pub fn attachments(root: &Path, state: &Path, project: &str, task: &str) -> Resu
     let store = open(root, OpenMode::LiveReadOnly)?
         .ok_or_else(|| refuse("unknown_task", "Unknown task."))?;
     let files=store.read(|db| {
-        let raw: Option<String>=db.query_row("SELECT o.options_json FROM workspace_task_options o JOIN workspace_tasks t USING(task_id)
-            WHERE t.project_id=? AND t.task_id=?",(project,task),|r|r.get(0)).optional()?;
-        let value:Value=serde_json::from_str(&raw.ok_or(CoreError::Refused("unknown_task"))?)?;
+        let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM workspace_tasks WHERE project_id=? AND task_id=?)", (project,task), |r|r.get(0))?;
+        if !exists { return Err(CoreError::Refused("unknown_task")); }
+        let value = cortex_core::workspace_task_options::read(db, task)?
+            .ok_or(CoreError::Refused("unknown_task"))?;
         Ok(value.get("attachments").cloned().unwrap_or(json!([])))
     }).map_err(core)?;
     super::product::attachments(&files)?;
@@ -632,16 +654,13 @@ pub(super) fn shared_member(root: &Path, project: &str, task: &str) -> Result<bo
     };
     store
         .read(|db| {
-            Ok(db
-                .query_row(
-                    "SELECT json_extract(o.options_json,'$.sprintWorktree.sprintId') IS NOT NULL
-                     FROM workspace_tasks t JOIN workspace_task_options o USING(task_id)
-                     WHERE t.project_id=? AND t.task_id=?",
-                    (project, task),
-                    |r| r.get::<_, bool>(0),
-                )
-                .optional()?
-                .unwrap_or(false))
+            let exists: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM workspace_tasks WHERE project_id=? AND task_id=?)",
+                (project, task), |r| r.get(0),
+            )?;
+            if !exists { return Ok(false); }
+            Ok(cortex_core::workspace_task_options::read_hot(db, task)?
+                .is_some_and(|options| options.get("sprintWorktree").is_some()))
         })
         .map_err(core)
 }

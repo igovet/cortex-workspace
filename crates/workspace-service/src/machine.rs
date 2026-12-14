@@ -8,6 +8,24 @@ pub(crate) mod attachment_files;
 mod close_commit;
 pub(crate) mod code_lsp;
 mod config_read;
+
+/// Whether the seeded native browser serves this model call from the passive
+/// Settings read: only `config.read`, and only when the runtime is seeded.
+/// Passive means the real Settings view without the background catalogue or usage
+/// refreshes, which can run engine tools; every other call stays refused.
+pub(crate) fn seeded_native_passive_settings(seeded_native: bool, op: &str) -> bool {
+    seeded_native && op == "config.read"
+}
+
+/// The seeded browser's Settings read. Test-only seam for the passive entry the
+/// machine routes `config.read` to when [`seeded_native_passive_settings`] is true.
+#[cfg(test)]
+pub(crate) fn seeded_native_config_read(
+    config: &crate::Config,
+) -> native::Result<serde_json::Value> {
+    config_read::read_passive(config)
+}
+
 mod config_save;
 mod context;
 mod coordinator;
@@ -477,6 +495,10 @@ pub struct MachineCall {
     params: Value,
 }
 
+/// The sprint loop leaves at least one read and one action slot available
+/// to other callers even when every project pass is waiting on a helper.
+pub(crate) const PROJECT_HELPER_SLOTS: usize = 4;
+
 pub struct Helper {
     reads: std::sync::Arc<Semaphore>,
     /// Repository and engine-login inspections: Git and process work that can run long.
@@ -492,10 +514,10 @@ pub struct Helper {
 impl Default for Helper {
     fn default() -> Self {
         Self {
-            reads: std::sync::Arc::new(Semaphore::new(4)),
+            reads: std::sync::Arc::new(Semaphore::new(PROJECT_HELPER_SLOTS)),
             inspections: std::sync::Arc::new(Semaphore::new(2)),
             settings: std::sync::Arc::new(Semaphore::new(2)),
-            actions: std::sync::Arc::new(Semaphore::new(4)),
+            actions: std::sync::Arc::new(Semaphore::new(PROJECT_HELPER_SLOTS)),
             owner_accepts: std::sync::Arc::new(Semaphore::new(1)),
             marketplace_probes: Default::default(),
             marketplace_slots: std::sync::Arc::new(Semaphore::new(2)),
@@ -1296,6 +1318,7 @@ impl crate::Service {
         let state = config.state_dir.clone();
         let editor = self.editor.clone();
         let probes = self.helper.marketplace_probes.clone();
+        let passive_settings = seeded_native_passive_settings(self.seeded_native, &call.op);
         let observe_relocation = (call.op == "repo.file.lease.acquire")
             .then(|| self.relocation_observer(call.project_id.clone().unwrap_or_default()));
         // A sprint deletion pass can outlive the caller that asked for it (its bounded owner
@@ -1349,6 +1372,10 @@ impl crate::Service {
                                 probes.probe(&config, call.project_id.is_some(), &call.params, deadline.into_std()).await
                             } else if call.op == "config.mcp.marketplace.install" {
                                 probes.install(&config, call.project_id.is_some(), &call.params, deadline.into_std())
+                            } else if passive_settings {
+                                // The seeded browser reads the real settings model without starting
+                                // catalogue or usage refreshes, which can run engine tools.
+                                config_read::read_passive(&config)
                             } else {
                                 native::run(&call.op, root.as_deref(), project, &state, &call.params, &projects, &config, None, deadline.into_std()).await
                             }
@@ -1368,6 +1395,9 @@ impl crate::Service {
                         || (call.op == "engine.connection" && e.message == "InstallUnresolvable"))) {
                     return Err(failure("machine_tool_failed"));
                 }
+                // The operation has passed the exact dispatch allowlist above. Keep
+                // the static refusal code before building the owner-facing envelope.
+                let refusal = result.as_ref().err().map(|error| error.code);
                 let mut reply = native::envelope(result);
                 if let Some((events, project)) = &deletion_pass {
                     let progressed = reply["result"].as_object_mut().and_then(|r| r.remove("progressed"));
@@ -1382,8 +1412,10 @@ impl crate::Service {
                 }
                 // The log records changes and refusals; a successful owner read (config.read,
                 // repo.snapshot, product.read, ...) leaves no line and takes no log lock.
-                if !(owner_read && reply["ok"] == true) {
-                    let _ = settings::service_log(&state, if reply["ok"]==true {"helper_ok"}else{"helper_refused"});
+                if let Some(code) = refusal {
+                    let _ = settings::helper_refusal(&state, &call.op, code, scheduler);
+                } else if !owner_read {
+                    let _ = settings::service_log(&state, "helper_ok");
                 }
                 io::Result::Ok(reply)
             })();
@@ -1549,12 +1581,18 @@ mod lane_tests {
                     if returned {
                         break;
                     }
-                    assert!(std::time::Instant::now() < deadline, "the started driver never decided the failed node");
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "the started driver never decided the failed node"
+                    );
                     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                 }
             } else {
                 let step = runtime.host.advance("busy".into(), owner.clone()).await;
-                assert_ne!(step.as_ref().ok().map(|s| s["checkoutWait"].clone()), Some(json!(true)));
+                assert_ne!(
+                    step.as_ref().ok().map(|s| s["checkoutWait"].clone()),
+                    Some(json!(true))
+                );
             }
             let (reason, copy): (String, String) = runtime.host.executor.read(|db| Ok(db.query_row(
                 "SELECT (SELECT json_extract(payload_json,'$.reason') FROM runtime_events WHERE task_id='busy'

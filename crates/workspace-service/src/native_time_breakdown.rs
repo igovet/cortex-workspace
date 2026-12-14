@@ -100,6 +100,7 @@ const KINDS: &[&str] = &[
     "OWNER_TASK_PAUSED",
     "AUTOMATIC_PAUSED",
     "USER_QUESTION_REQUESTED",
+    "RUNTIME_DELIVERY_INPUT_REQUESTED",
     "USER_ANSWER_RECEIVED",
     "NATIVE_PERMISSION_DECISION_OPENED",
     "NATIVE_PERMISSION_DECISION_ANSWERED",
@@ -305,8 +306,8 @@ pub(crate) fn compute(created: i64, events: &[Event], now: i64, truncated: bool)
                 if state == "RECOVERING" {
                     breaks.push(e.at);
                 }
-                let pause = (state == "PAUSED")
-                    .then(|| cause.take().unwrap_or(Cat::PausedUnattributed));
+                let pause =
+                    (state == "PAUSED").then(|| cause.take().unwrap_or(Cat::PausedUnattributed));
                 if let Some(c) = pause {
                     n[c.ix()] += 1;
                 }
@@ -321,7 +322,9 @@ pub(crate) fn compute(created: i64, events: &[Event], now: i64, truncated: bool)
                 });
             }
             "AUTOMATIC_PAUSED" => cause = Some(Cat::PausedService),
-            "USER_QUESTION_REQUESTED" | "NATIVE_PERMISSION_DECISION_OPENED" => {
+            "USER_QUESTION_REQUESTED"
+            | "RUNTIME_DELIVERY_INPUT_REQUESTED"
+            | "NATIVE_PERMISSION_DECISION_OPENED" => {
                 let key = id(&["question_id"]);
                 if !owner_open.contains_key(&key) {
                     owner_open.insert(key, e.at);
@@ -517,13 +520,7 @@ pub(crate) fn compute(created: i64, events: &[Event], now: i64, truncated: bool)
         let end = a
             .end
             .filter(|end| *end >= a.start)
-            .unwrap_or_else(|| {
-                breaks
-                    .iter()
-                    .copied()
-                    .find(|b| *b > a.start)
-                    .unwrap_or(now)
-            });
+            .unwrap_or_else(|| breaks.iter().copied().find(|b| *b > a.start).unwrap_or(now));
         let cat = if !a.worker {
             Cat::Coordinator
         } else if a.review {
@@ -595,14 +592,11 @@ pub(crate) fn compute(created: i64, events: &[Event], now: i64, truncated: bool)
                 }
                 *cur < set.len() && set[*cur].0 <= mid
             };
-            PRIORITY
-                .iter()
-                .copied()
-                .find(|c| match c {
-                    Cat::Idle => true,
-                    Cat::Verification => covered(*c, &mut cursors) || state == "VERIFYING",
-                    c => covered(*c, &mut cursors),
-                })
+            PRIORITY.iter().copied().find(|c| match c {
+                Cat::Idle => true,
+                Cat::Verification => covered(*c, &mut cursors) || state == "VERIFYING",
+                c => covered(*c, &mut cursors),
+            })
         };
         if let Some(label) = label {
             ms[label.ix()] += y - x;
@@ -692,7 +686,11 @@ mod tests {
         }
     }
     fn state(at: i64, from: &str, to: &str) -> Event {
-        ev(at, "TASK_STATE_CHANGED", json!({"previous":from,"state":to}))
+        ev(
+            at,
+            "TASK_STATE_CHANGED",
+            json!({"previous":from,"state":to}),
+        )
     }
 
     /// One task: planning, a worker later redone, a review, an owner question, an owner pause,
@@ -700,42 +698,126 @@ mod tests {
     fn fixture() -> Vec<Event> {
         vec![
             // 0-2 min: coordinator plans.
-            ev(0, "NATIVE_SESSION_CONFIGURED", json!({"channel_id":"c-co","engine_session_ref":"native:co1:s"})),
-            ev(0, "NATIVE_ATTEMPT_DELIVERY", json!({"attempt":"co1","role":"coordinator","first":true})),
+            ev(
+                0,
+                "NATIVE_SESSION_CONFIGURED",
+                json!({"channel_id":"c-co","engine_session_ref":"native:co1:s"}),
+            ),
+            ev(
+                0,
+                "NATIVE_ATTEMPT_DELIVERY",
+                json!({"attempt":"co1","role":"coordinator","first":true}),
+            ),
             ev(2 * M, "NATIVE_TURN_SETTLED", json!({"channel_id":"c-co"})),
             ev(2 * M, "PLAN_ACCEPTED", json!({"revision":1})),
             state(2 * M, "PLANNING", "EXECUTING"),
-            ev(2 * M, "ASSIGNMENT_CREATED", json!({"assignment_ref":"a1","node":"n1","revision":1})),
+            ev(
+                2 * M,
+                "ASSIGNMENT_CREATED",
+                json!({"assignment_ref":"a1","node":"n1","revision":1}),
+            ),
             // 2-4 min: first worker attempt fails (redo); 4-5 idle; 5-9 retry works.
-            ev(2 * M, "NATIVE_ATTEMPT_DELIVERY", json!({"attempt":"w1","role":"worker","assignment_ref":"a1","stage":"execution","first":true,"capsule":{"bytes":5000,"kind":"compact_handoff"}})),
-            ev(4 * M, "WORKER_FAILED", json!({"attempt_id":"w1","assignment_ref":"a1"})),
+            ev(
+                2 * M,
+                "NATIVE_ATTEMPT_DELIVERY",
+                json!({"attempt":"w1","role":"worker","assignment_ref":"a1","stage":"execution","first":true,"capsule":{"bytes":5000,"kind":"compact_handoff"}}),
+            ),
+            ev(
+                4 * M,
+                "WORKER_FAILED",
+                json!({"attempt_id":"w1","assignment_ref":"a1"}),
+            ),
             ev(4 * M, "ASSIGNMENT_RETRIED", json!({"assignment_ref":"a1"})),
-            ev(5 * M, "NATIVE_ATTEMPT_DELIVERY", json!({"attempt":"w2","role":"worker","assignment_ref":"a1","stage":"execution","first":true})),
-            ev(2 * M, "NATIVE_SESSION_PATH", json!({"assignment":"a1","path":"fresh","reason":"no_candidate"})),
-            ev(5 * M, "NATIVE_SESSION_PATH", json!({"assignment":"a1","path":"resumed","reason":"resumed","kind":"retry_checkpoint"})),
-            ev(5 * M, "NATIVE_SESSION_PATH", json!({"assignment":"a2","path":"fresh","reason":"no_candidate"})),
-            ev(5 * M, "NATIVE_SESSION_PATH", json!({"assignment":"a3","path":"fresh","reason":"context_too_large","seed":"compact_handoff","handoff_from":"a1"})),
+            ev(
+                5 * M,
+                "NATIVE_ATTEMPT_DELIVERY",
+                json!({"attempt":"w2","role":"worker","assignment_ref":"a1","stage":"execution","first":true}),
+            ),
+            ev(
+                2 * M,
+                "NATIVE_SESSION_PATH",
+                json!({"assignment":"a1","path":"fresh","reason":"no_candidate"}),
+            ),
+            ev(
+                5 * M,
+                "NATIVE_SESSION_PATH",
+                json!({"assignment":"a1","path":"resumed","reason":"resumed","kind":"retry_checkpoint"}),
+            ),
+            ev(
+                5 * M,
+                "NATIVE_SESSION_PATH",
+                json!({"assignment":"a2","path":"fresh","reason":"no_candidate"}),
+            ),
+            ev(
+                5 * M,
+                "NATIVE_SESSION_PATH",
+                json!({"assignment":"a3","path":"fresh","reason":"context_too_large","seed":"compact_handoff","handoff_from":"a1"}),
+            ),
             // 6-7 min the retry waits for an engine slot (outranks running).
-            ev(6 * M, "NATIVE_WORKER_CAPACITY_WAITING", json!({"assignment_ref":"a1"})),
-            ev(7 * M, "NATIVE_WORKER_CAPACITY_WAIT_ENDED", json!({"assignment_ref":"a1"})),
-            ev(9 * M, "WORKER_COMPLETED", json!({"attempt_id":"w2","assignment_ref":"a1"})),
+            ev(
+                6 * M,
+                "NATIVE_WORKER_CAPACITY_WAITING",
+                json!({"assignment_ref":"a1"}),
+            ),
+            ev(
+                7 * M,
+                "NATIVE_WORKER_CAPACITY_WAIT_ENDED",
+                json!({"assignment_ref":"a1"}),
+            ),
+            ev(
+                9 * M,
+                "WORKER_COMPLETED",
+                json!({"attempt_id":"w2","assignment_ref":"a1"}),
+            ),
             // 9-11 review, with an owner permission question 10-10.5.
             state(9 * M, "EXECUTING", "REVIEWING"),
             ev(9 * M, "REVIEW_STARTED", json!({"assignment_ref":"r1"})),
-            ev(9 * M, "NATIVE_ATTEMPT_DELIVERY", json!({"attempt":"rv1","role":"worker","assignment_ref":"r1","stage":"review","first":true})),
-            ev(10 * M, "NATIVE_PERMISSION_DECISION_OPENED", json!({"question_id":"np1"})),
-            ev(10 * M + 30 * S, "NATIVE_PERMISSION_DECISION_ANSWERED", json!({"question_id":"np1"})),
-            ev(11 * M, "WORKER_COMPLETED", json!({"attempt_id":"rv1","assignment_ref":"r1"})),
+            ev(
+                9 * M,
+                "NATIVE_ATTEMPT_DELIVERY",
+                json!({"attempt":"rv1","role":"worker","assignment_ref":"r1","stage":"review","first":true}),
+            ),
+            ev(
+                10 * M,
+                "NATIVE_PERMISSION_DECISION_OPENED",
+                json!({"question_id":"np1"}),
+            ),
+            ev(
+                10 * M + 30 * S,
+                "NATIVE_PERMISSION_DECISION_ANSWERED",
+                json!({"question_id":"np1"}),
+            ),
+            ev(
+                11 * M,
+                "WORKER_COMPLETED",
+                json!({"attempt_id":"rv1","assignment_ref":"r1"}),
+            ),
             // 11-12 a file conflict, 12-14 owner pause, 14-15 idle executing.
             state(11 * M, "REVIEWING", "EXECUTING"),
-            ev(11 * M, "NATIVE_WRITE_CONFLICT_WAITING", json!({"node":"n2","holder_task":"other"})),
+            ev(
+                11 * M,
+                "NATIVE_WRITE_CONFLICT_WAITING",
+                json!({"node":"n2","holder_task":"other"}),
+            ),
             ev(12 * M, "NATIVE_WRITE_CONFLICT_WAIT_ENDED", json!({})),
-            ev(12 * M, "OWNER_TASK_PAUSED", json!({"previous":"EXECUTING","initiator":"owner"})),
+            ev(
+                12 * M,
+                "OWNER_TASK_PAUSED",
+                json!({"previous":"EXECUTING","initiator":"owner"}),
+            ),
             state(12 * M, "EXECUTING", "PAUSED"),
-            ev(14 * M, "OWNER_TASK_RESUMED", json!({"state":"EXECUTING","initiator":"owner"})),
+            ev(
+                14 * M,
+                "OWNER_TASK_RESUMED",
+                json!({"state":"EXECUTING","initiator":"owner"}),
+            ),
             state(14 * M, "PAUSED", "EXECUTING"),
             // 15-16 service-stop pause; 16-18 verifying with a check 16-17.
-            ev(15 * M, "OWNER_TASK_PAUSED", json!({"previous":"EXECUTING","initiator":"service_stop"})),
+            ev(
+                15 * M,
+                "OWNER_TASK_PAUSED",
+                json!({"previous":"EXECUTING","initiator":"service_stop"}),
+            ),
             state(15 * M, "EXECUTING", "PAUSED"),
             state(16 * M, "PAUSED", "VERIFYING"),
             ev(16 * M, "CHECK_EXECUTION_STARTED", json!({})),
@@ -768,19 +850,65 @@ mod tests {
         assert_eq!(b.wall_ms(), 18 * M, "the completed gap is not counted");
         assert_eq!(b.open, None);
         assert_eq!(
-            (b.counts.assignments, b.counts.review_starts, b.counts.retries, b.counts.verification_failures),
+            (
+                b.counts.assignments,
+                b.counts.review_starts,
+                b.counts.retries,
+                b.counts.verification_failures
+            ),
             (1, 1, 1, 1)
         );
         assert_eq!(
-            (b.counts.sessions_resumed, b.counts.sessions_fresh, b.counts.fresh_reasons.get("no_candidate")),
+            (
+                b.counts.sessions_resumed,
+                b.counts.sessions_fresh,
+                b.counts.fresh_reasons.get("no_candidate")
+            ),
             (1, 3, Some(&2))
         );
         assert_eq!(b.counts.sessions_handoff, 1);
-        assert_eq!(b.json()["counts"]["firstCapsules"]["compact_handoff"], json!({"count":1,"bytes":5000}));
+        assert_eq!(
+            b.json()["counts"]["firstCapsules"]["compact_handoff"],
+            json!({"count":1,"bytes":5000})
+        );
         assert_eq!(b.json()["counts"]["freshReasons"]["context_too_large"], 1);
         assert_eq!(b.json()["counts"]["freshReasons"]["no_candidate"], 2);
-        assert_eq!((b.n[Cat::Worker.ix()], b.n[Cat::Redo.ix()], b.n[Cat::Reviewer.ix()]), (1, 1, 1));
-        assert_eq!((b.n[Cat::PausedOwner.ix()], b.n[Cat::PausedService.ix()]), (1, 1));
+        assert_eq!(
+            (
+                b.n[Cat::Worker.ix()],
+                b.n[Cat::Redo.ix()],
+                b.n[Cat::Reviewer.ix()]
+            ),
+            (1, 1, 1)
+        );
+        assert_eq!(
+            (b.n[Cat::PausedOwner.ix()], b.n[Cat::PausedService.ix()]),
+            (1, 1)
+        );
+    }
+
+    #[test]
+    fn technical_delivery_input_wait_is_counted_until_the_owner_answer() {
+        assert!(KINDS.contains(&"RUNTIME_DELIVERY_INPUT_REQUESTED"));
+        let events = vec![
+            ev(
+                M,
+                "RUNTIME_DELIVERY_INPUT_REQUESTED",
+                json!({"question_id":"delivery"}),
+            ),
+            state(M, "PLANNING", "WAITING_USER"),
+            ev(
+                4 * M,
+                "USER_ANSWER_RECEIVED",
+                json!({"question_id":"delivery"}),
+            ),
+            state(4 * M, "WAITING_USER", "PLANNING"),
+        ];
+        let b = compute(0, &events, 5 * M, false);
+        assert_eq!(
+            (b.ms_of(Cat::OwnerWait), b.n[Cat::OwnerWait.ix()]),
+            (3 * M, 1)
+        );
     }
 
     #[test]
@@ -790,9 +918,15 @@ mod tests {
             state(0, "PLANNING", "WAITING_USER"),
         ];
         let b = compute(0, &events, 10 * M, false);
-        assert_eq!((b.ms_of(Cat::OwnerWait), b.open), (10 * M, Some(Cat::OwnerWait)));
+        assert_eq!(
+            (b.ms_of(Cat::OwnerWait), b.open),
+            (10 * M, Some(Cat::OwnerWait))
+        );
         let later = b.extended(15 * M);
-        assert_eq!((later.wall_ms(), later.ms_of(Cat::OwnerWait)), (15 * M, 15 * M));
+        assert_eq!(
+            (later.wall_ms(), later.ms_of(Cat::OwnerWait)),
+            (15 * M, 15 * M)
+        );
         let json = later.json();
         assert_eq!(json["openCategory"], "owner_wait");
         assert_eq!(json["categories"][0]["key"], "owner_wait");
@@ -802,19 +936,32 @@ mod tests {
     fn a_pause_without_a_recorded_initiator_is_not_blamed_on_anyone() {
         let events = vec![state(M, "EXECUTING", "PAUSED")];
         let b = compute(0, &events, 3 * M, false);
-        assert_eq!((b.ms_of(Cat::PausedUnattributed), b.ms_of(Cat::Idle)), (2 * M, M));
+        assert_eq!(
+            (b.ms_of(Cat::PausedUnattributed), b.ms_of(Cat::Idle)),
+            (2 * M, M)
+        );
     }
 
     #[test]
     fn an_unclosed_wait_ends_at_the_service_stop_that_followed_it() {
         let events = vec![
-            ev(0, "NATIVE_RESOURCE_WAITING", json!({"wait_id":"w","reason":"heavy_command_slot"})),
+            ev(
+                0,
+                "NATIVE_RESOURCE_WAITING",
+                json!({"wait_id":"w","reason":"heavy_command_slot"}),
+            ),
             ev(2 * M, "NATIVE_DRIVER_STOPPED", json!({})),
         ];
         let b = compute(0, &events, 5 * M, false);
         assert_eq!((b.ms_of(Cat::Capacity), b.ms_of(Cat::Idle)), (2 * M, 3 * M));
-        assert_eq!(b.counts.capacity_reasons.get("heavy_command_slot"), Some(&(1, 2 * M)));
-        assert_eq!(b.json()["counts"]["capacityReasons"]["heavy_command_slot"]["ms"], 2 * M);
+        assert_eq!(
+            b.counts.capacity_reasons.get("heavy_command_slot"),
+            Some(&(1, 2 * M))
+        );
+        assert_eq!(
+            b.json()["counts"]["capacityReasons"]["heavy_command_slot"]["ms"],
+            2 * M
+        );
     }
 
     #[test]
@@ -836,12 +983,27 @@ mod tests {
             )
             .unwrap();
         };
-        event("2026-01-01T00:01:00Z", "ASSIGNMENT_CREATED", json!({"assignment_ref":"a","node":"n"}));
-        event("2026-01-01T00:01:00Z", "NATIVE_ATTEMPT_DELIVERY", json!({"attempt":"w","role":"worker","assignment_ref":"a","stage":"execution"}));
-        event("2026-01-01T00:03:00Z", "WORKER_COMPLETED", json!({"attempt_id":"w"}));
+        event(
+            "2026-01-01T00:01:00Z",
+            "ASSIGNMENT_CREATED",
+            json!({"assignment_ref":"a","node":"n"}),
+        );
+        event(
+            "2026-01-01T00:01:00Z",
+            "NATIVE_ATTEMPT_DELIVERY",
+            json!({"attempt":"w","role":"worker","assignment_ref":"a","stage":"execution"}),
+        );
+        event(
+            "2026-01-01T00:03:00Z",
+            "WORKER_COMPLETED",
+            json!({"attempt_id":"w"}),
+        );
         let start = 1_767_225_600_000i64;
         let b = read(&db, "t", start + 5 * M).unwrap();
-        assert_eq!((b.ms_of(Cat::Worker), b.ms_of(Cat::Idle), b.wall_ms()), (2 * M, 3 * M, 5 * M));
+        assert_eq!(
+            (b.ms_of(Cat::Worker), b.ms_of(Cat::Idle), b.wall_ms()),
+            (2 * M, 3 * M, 5 * M)
+        );
         let again = read(&db, "t", start + 6 * M).unwrap();
         assert_eq!((again.ms_of(Cat::Idle), again.wall_ms()), (4 * M, 6 * M));
     }

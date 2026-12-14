@@ -1,7 +1,7 @@
 //! No-paid native journey fixtures; only disposable installed systemd containers.
 
 use super::channel::Channel;
-use super::input::{Input, TASK_COMPOSER};
+use super::input::{Input, Node, TASK_COMPOSER};
 use super::util::*;
 use crate::json::{dumps, Format, Res, Value};
 use std::path::{Path, PathBuf};
@@ -289,6 +289,38 @@ pub fn evidence(
     ])
 }
 
+fn creation_project_picker(nodes: &[Node]) -> Option<Node> {
+    let areas: Vec<_> = nodes
+        .iter()
+        .filter(|n| n.name == "What to create and where" && n.w > 0 && n.h > 0)
+        .collect();
+    let [area] = areas.as_slice() else {
+        return None;
+    };
+    // The form's first picker follows its Task/Sprint buttons. A sidebar project
+    // link or a retained page cannot stand in for the selected creation project.
+    nodes
+        .iter()
+        .find(|n| {
+            matches!(n.role.as_str(), "button" | "push button")
+                && n.enabled
+                && n.name != "Task"
+                && n.name != "Sprint"
+                && n.w > 0
+                && n.h > 0
+                && n.x >= area.x
+                && n.y >= area.y
+                && n.x + n.w <= area.x + area.w
+                && n.y + n.h <= area.y + area.h
+        })
+        .cloned()
+}
+
+fn creation_targets_project(nodes: &[Node], project: &str) -> bool {
+    creation_project_picker(nodes)
+        .is_some_and(|n| n.name.split_whitespace().last() == Some(project))
+}
+
 pub fn journey(input: &Input, backend: &str, channel: &Channel) -> Res<()> {
     let home = Path::new("/home/acceptance");
     let root = home.join("native-journey");
@@ -337,6 +369,22 @@ pub fn journey(input: &Input, backend: &str, channel: &Channel) -> Res<()> {
         write(&root.join("scenario.txt"), if paused { "hold" } else { "" })?;
         input.click("New task", &[], false)?;
         wait("native task editor", || input.has("Describe the task", &[]))?;
+        // Activation and navigation publish independently. Select the intended
+        // project explicitly instead of inheriting whichever page is still open.
+        let picker = wait_with("native creation project picker", 30, || {
+            Ok(creation_project_picker(&input.nodes()?))
+        })?;
+        input.click_at(
+            (picker.x + picker.w / 2) as f64,
+            (picker.y + picker.h / 2) as f64,
+        )?;
+        wait("native project creation choice", || {
+            input.has("native-journey", &["menu item"])
+        })?;
+        input.click("native-journey", &["menu item"], false)?;
+        wait("native creation project selected", || {
+            Ok(creation_targets_project(&input.nodes()?, "native-journey"))
+        })?;
         input.fill("Describe the task", title)?;
         wait("native task defaults to the current project branch", || {
             Ok(input.has("Working branch", &["combo box"])?
@@ -350,15 +398,33 @@ pub fn journey(input: &Input, backend: &str, channel: &Channel) -> Res<()> {
         wait("native draft saved", || {
             Ok(!input.has("Save draft", &[])? && input.find(title, &["link"], true)?.is_some())
         })?;
+        let db = channel.store_db(home, &root)?;
+        let title_sql = title.replace('\'', "''");
+        require(count(&db, &format!("SELECT count(*) FROM workspace_tasks WHERE description='{title_sql}' AND execution_id IS NULL"))? == 1,
+            "native draft is not uniquely bound to the selected fixture project before Start")?;
+        let bound = query(&db, &format!("SELECT task_id||'|'||project_id FROM workspace_tasks WHERE description='{title_sql}' AND execution_id IS NULL"))?;
+        let (draft, project) = bound
+            .split_once('|')
+            .ok_or("native draft binding unavailable")?;
         input.click(title, &["link"], true)?;
         wait("native task conversation", || {
             Ok(input.find_in(TASK_COMPOSER, "Start")?.is_some())
         })?;
         // Start, Stop and Resume are the task composer's one action button; the title band has none of them.
         input.click_in(TASK_COMPOSER, "Start")?;
+        let runtime = wait_with("native started draft execution binding", 30, || {
+            let task = query(&db, &format!("SELECT e.runtime_task_id FROM workspace_tasks w JOIN workspace_executions e USING(execution_id) WHERE w.task_id='{draft}'"))?;
+            Ok((!task.is_empty()).then_some(task))
+        })?;
+        let task_state = || {
+            query(
+                &db,
+                &format!("SELECT state FROM runtime_tasks WHERE task_id='{runtime}'"),
+            )
+        };
         if paused {
             wait_secs("native worker live", 60, || {
-                if state(home, &root, channel)?.as_deref() != Some("EXECUTING") {
+                if task_state()? != "EXECUTING" {
                     return Ok(false);
                 }
                 Ok(count(&channel.store_db(home, &root)?, GENERAL_WORKER_READY_QUERY)? == 1)
@@ -370,13 +436,13 @@ pub fn journey(input: &Input, backend: &str, channel: &Channel) -> Res<()> {
                 // Exact controls, not text: the opposite button must be shown and this one gone.
                 Ok(input.has_in(TASK_COMPOSER, "Resume")?
                     && !input.any_button("Stop")?
-                    && state(home, &root, channel)?.as_deref() == Some("PAUSED"))
+                    && task_state()? == "PAUSED")
             })?;
             write(&root.join("scenario.txt"), "")?;
             input.click_in(TASK_COMPOSER, "Resume")?;
         }
         wait_secs("native task completed", 90, || {
-            Ok(state(home, &root, channel)?.as_deref() == Some("COMPLETED"))
+            Ok(task_state()? == "COMPLETED")
         })?;
         wait_secs("native result rendered", 30, || {
             input.seen("Fixture result.")
@@ -385,8 +451,21 @@ pub fn journey(input: &Input, backend: &str, channel: &Channel) -> Res<()> {
             !input.seen("Stale result")?,
             "unchanged native result was labelled stale",
         )?;
-        let mut pairs = vec![("backend", s(backend))];
-        pairs.extend(evidence(home, &root, channel, paused)?);
+        let observed = evidence(home, &root, channel, paused)?;
+        require(
+            observed
+                .iter()
+                .find(|(k, _)| *k == "task_id")
+                .and_then(|(_, v)| v.as_str())
+                == Some(runtime.as_str()),
+            "native completion evidence belongs to another draft execution",
+        )?;
+        let mut pairs = vec![
+            ("backend", s(backend)),
+            ("draft_id", s(draft)),
+            ("project_id", s(project)),
+        ];
+        pairs.extend(observed);
         emit("native_task_journey", pairs);
         input.click("native-journey", &["link"], false)?;
         wait("native return to project board", || {
@@ -396,4 +475,47 @@ pub fn journey(input: &Input, backend: &str, channel: &Channel) -> Res<()> {
         })?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod project_binding_tests {
+    use super::*;
+
+    fn node(role: &str, name: &str, x: i64, y: i64, w: i64, h: i64) -> Node {
+        Node {
+            role: role.into(),
+            name: name.into(),
+            text: String::new(),
+            x,
+            y,
+            w,
+            h,
+            enabled: true,
+            focused: false,
+            selected: false,
+        }
+    }
+
+    #[test]
+    fn a_sidebar_target_and_old_project_controls_do_not_bind_a_new_draft() {
+        let mut nodes = vec![
+            node("link", "N native-journey", 0, 100, 180, 30),
+            node("panel", "What to create and where", 250, 100, 700, 60),
+            node("button", "Task", 255, 110, 50, 30),
+            node("button", "Sprint", 310, 110, 50, 30),
+            node("button", "J journey", 370, 110, 180, 30),
+            node("button", "Settings profile", 560, 110, 180, 30),
+        ];
+        assert!(!creation_targets_project(&nodes, "native-journey"));
+        nodes[4].name = "N native-journey".into();
+        assert!(creation_targets_project(&nodes, "native-journey"));
+        nodes[4].name.push('2');
+        assert!(!creation_targets_project(&nodes, "native-journey"));
+        nodes[4].name = "N native-journey".into();
+        nodes[4].h = 0;
+        assert!(!creation_targets_project(&nodes, "native-journey"));
+        nodes[4].h = 30;
+        nodes.push(nodes[1].clone());
+        assert!(creation_project_picker(&nodes).is_none());
+    }
 }

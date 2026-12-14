@@ -91,6 +91,51 @@ pub struct TaskView {
 }
 
 impl TaskView {
+    /// A running node may still be waiting for its worker session to bind.
+    /// Only a generic activity warning can be displaced by roster evidence.
+    pub fn worker_admission_pending(&self) -> bool {
+        self.task.status == Some(TaskStatus::Working)
+            && warning(self, "execution_activity_unconfirmed")
+            && warning(self, "activity_waiting_for_worker_session")
+    }
+
+    /// Apply the board's lifecycle fences without changing the saved roster.
+    pub fn display_session<'a>(
+        &self,
+        session: &'a TaskSession,
+    ) -> std::borrow::Cow<'a, TaskSession> {
+        let visible =
+            !self.unknown && !matches!(self.column, ColumnId::Archive | ColumnId::ClosedUnverified);
+        let live = visible
+            && matches!(
+                self.task.status,
+                Some(TaskStatus::Working | TaskStatus::NeedsYou)
+            );
+        let workers_live = live || (visible && self.task.status == Some(TaskStatus::Stopping));
+        let authoring = warning(self, "owner_question_authoring_pending");
+        let admission = self.worker_admission_pending();
+        let mut shown = std::borrow::Cow::Borrowed(session);
+        if !live || authoring || admission {
+            let filtered = shown.to_mut();
+            filtered.decisions.retain(|d| {
+                !decision_open(d)
+                    || live
+                        && !(authoring
+                            && matches!(d, Decision::Question(q) if q.worker_id.is_none()))
+            });
+            for worker in &mut filtered.workers {
+                if (!workers_live || admission) && worker.status == WorkerStatus::Working
+                    || !workers_live && worker.status == WorkerStatus::WaitingYou
+                {
+                    worker.status = WorkerStatus::Unknown;
+                    worker.now = None;
+                    worker.waits_for = None;
+                }
+            }
+        }
+        shown
+    }
+
     pub fn offline(&self) -> bool {
         self.machine
             .as_ref()
@@ -108,6 +153,13 @@ impl TaskView {
 
     pub(crate) fn runtime_activity_wait(&self) -> Option<&'static str> {
         if self.task.status != Some(TaskStatus::Working)
+            // The warning is a conservative fallback for a missing runtime
+            // receipt.  A current execution session is stronger evidence: if
+            // it already contains a runnable worker, do not hide that worker
+            // behind a stale warning (this also covers history-only task
+            // deltas, which may refresh the warning without replacing the
+            // session roster).
+            || self.running > 0
             || !warning(self, "execution_activity_unconfirmed")
         {
             return None;
@@ -349,6 +401,12 @@ impl WorkspaceIndex {
                         .any(|w| w == "owner_question_authoring_pending")
                 });
                 let decision = session
+                    .filter(|_| {
+                        matches!(
+                            task.status,
+                            Some(TaskStatus::Working | TaskStatus::NeedsYou)
+                        )
+                    })
                     .and_then(|session| {
                         session.decisions.iter().find(|d| {
                             decision_open(d)
@@ -460,6 +518,7 @@ impl WorkspaceIndex {
                     owner_decision: decision.filter(|_| {
                         !unconfirmed
                             && !archived
+                            && !closed_unverified
                             && matches!(
                                 task.status,
                                 Some(TaskStatus::Working | TaskStatus::NeedsYou)
@@ -467,7 +526,22 @@ impl WorkspaceIndex {
                     }),
                     owner_hold,
                 };
-                if view.runtime_activity_wait().is_some() {
+                // A worker read can outlive the task's active phase, even
+                // when the board retains the same execution id.
+                if unconfirmed
+                    || archived
+                    || closed_unverified
+                    || view.worker_admission_pending()
+                    || rows.status == super::StoreStatus::Stale
+                    || !matches!(
+                        task.status,
+                        Some(TaskStatus::Working | TaskStatus::NeedsYou | TaskStatus::Stopping)
+                    )
+                    || matches!(
+                        view.process(),
+                        Some(ProcessState::Stopped | ProcessState::Unknown)
+                    )
+                {
                     view.running = 0;
                 }
                 view.resource_wait = wait_fact(&view, rows);
@@ -897,7 +971,13 @@ fn observed_phase(view: &TaskView) -> Option<&str> {
         return None;
     }
     let projection = view.task.projection.as_ref()?;
-    super::wire::projection_status(projection)?;
+    let runtime_status = super::wire::projection_status(projection)?;
+    // The product record replaced the runtime's status (a reviewed task recorded as
+    // done): its phase is no longer current (port.ts `overlayTask`). A reopened or
+    // durably closed task keeps the runtime's status, and so its phase.
+    if view.task.status.is_some() && view.task.status != Some(runtime_status) {
+        return None;
+    }
     (projection.phase != "not_started").then_some(projection.phase.as_str())
 }
 
@@ -958,7 +1038,9 @@ pub(super) fn automatic_status_fact(
         if status == Working {
             if let Some(reason) = continuation["lastContinuationReason"]
                 .as_str()
-                .filter(|r| !r.is_empty())
+                .filter(|r| !r.is_empty() && view.task.projection.as_ref().is_some_and(|p| {
+                    !matches!(p.phase.as_str(), "review" | "verification" | "finalizing" | "result")
+                }))
             {
                 return Some(working_fact(format!(
                     "Automatic continuation: {}",

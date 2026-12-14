@@ -89,7 +89,7 @@ fn classification_table_from_realistic_receipts_and_blockers() {
         (signals(None, "", &["npm", "test"], "expected Unauthorized but got OK"), "technical", None),
         (signals(None, "", &["npm", "run", "test:api"], "expected status 401"), "technical", None),
         (signals(None, "", &["cargo", "publish"], "error: registry returned status 403"), "access", Some("cargo")),
-        (signals(Some("missing_access"), "Access to https://registry.npmjs.org/ is needed", &[], ""),
+        (signals(Some("missing_access"), "authentication required by https://registry.npmjs.org/", &[], ""),
             "access", Some("registry.npmjs.org")),
     ];
     for (s, class, service) in cases {
@@ -204,6 +204,31 @@ fn latest(s: &Store, task: &str, kind: &str) -> Value {
 }
 
 #[test]
+fn parked_access_keeps_ready_outcome_review_in_execution() {
+    let (_p, s, task) = started();
+    plan(
+        &s,
+        &task,
+        json!({"kind":"missing_access","detail":"gh says: not logged into any GitHub hosts. Run gh auth login"}),
+    );
+    s.write(|db| {
+        obstacles::classify_failed_tx(db, &task)?;
+        confirm_access(db, &task)?;
+        db.execute("UPDATE runtime_nodes SET status='completed',result_json='{}' WHERE task_id=? AND node_id='b'", [&task])?;
+        db.execute(
+            "INSERT INTO runtime_nodes VALUES (?,1,'review-b','reviewer','Review B','[\"b\"]','[]','outcome_review','pending',NULL,NULL)",
+            [&task],
+        )?;
+        assert!(!obstacles::settle_parked_tx(db, &task)?);
+        assert_eq!(domain::task_tx(db, &task)?.0, TaskState::Executing);
+        db.execute("UPDATE runtime_nodes SET status='completed' WHERE task_id=? AND node_id='review-b'", [&task])?;
+        assert!(obstacles::settle_parked_tx(db, &task)?);
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
 fn access_parks_its_node_once_unrelated_work_continues_and_resolution_retries_it() {
     let (_p, s, task) = started();
     plan(
@@ -214,6 +239,7 @@ fn access_parks_its_node_once_unrelated_work_continues_and_resolution_retries_it
     s.write(|db| {
         obstacles::classify_failed_tx(db, &task)?;
         obstacles::classify_failed_tx(db, &task)?;
+        confirm_access(db, &task)?;
         // `b` is unrelated and still ready: nothing pauses, nothing stops.
         assert!(!obstacles::unparked_failure(db, &task)?);
         assert!(!obstacles::settle_parked_tx(db, &task)?);
@@ -584,6 +610,7 @@ fn environment_deadline_survives_store_reopen_and_terminal_cancel_closes_card() 
     let id = s
         .write(|db| {
             obstacles::classify_failed_tx(db, &task)?;
+            confirm_access(db, &task)?;
             let ids = obstacles::claim_environment_rechecks_tx(db, &task, 100)?;
             assert_eq!(ids.len(), 1);
             assert!(obstacles::claim_environment_rechecks_tx(db, &task, 100)?.is_empty());
@@ -1263,4 +1290,235 @@ fn a_passing_rerun_does_not_decide_an_owner_stop_condition() {
         "",
     );
     assert_eq!(obstacles::classify(&real).class, "owner_decision");
+}
+
+// A refusal of one method does not establish that the owner's whole goal needs
+// new access. The existing scoped coordinator turn must diagnose it first.
+#[test]
+fn access_failure_requires_scoped_diagnosis_before_an_owner_wait() {
+    for detail in [
+        "sudo: a password is required",
+        "gh says: not logged into any GitHub hosts",
+        "authentication required by https://registry.npmjs.org/",
+    ] {
+        let (_p, s, task) = started();
+        plan(&s, &task, json!({"kind":"missing_access","detail":detail}));
+        s.write(|db| {
+            obstacles::classify_failed_tx(db, &task)?;
+            obstacles::classify_failed_tx(db, &task)?;
+            assert!(
+                obstacles::open_actions(db, &task)?.is_empty(),
+                "a single failed method must go to diagnosis first"
+            );
+            assert!(obstacles::has_local_handoff_failure(db, &task)?, "{detail}");
+            assert!(obstacles::return_handoff_to_coordinator_tx(db, &task)?);
+            assert!(!obstacles::return_handoff_to_coordinator_tx(db, &task)?);
+            let trigger = obstacles::handoff_trigger(db, &task)?.unwrap();
+            assert_eq!(trigger.assignment, "asg-a");
+            assert_eq!(trigger.blocker["detail"], detail);
+            let statuses: Vec<String> = db
+                .prepare("SELECT status FROM runtime_nodes WHERE task_id=? ORDER BY node_id")?
+                .query_map([&task], |r| r.get(0))?
+                .collect::<Result<_, _>>()?;
+            assert_eq!(statuses, ["failed", "pending", "pending"]);
+            Ok(())
+        })
+        .unwrap();
+    }
+}
+
+fn confirm_access(db: &rusqlite::Transaction<'_>, task: &str) -> cortex_core::CoreResult<()> {
+    assert!(obstacles::return_handoff_to_coordinator_tx(db, task)?);
+    let (owner, epoch) = db.query_row(
+        "SELECT owner_ref,epoch FROM task_owners WHERE task_id=?",
+        [task],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let c = cortex_core::channels::issue_tx(
+        db,
+        task,
+        &cortex_core::ownership::OwnerEpoch { owner, epoch },
+        cortex_core::channels::Principal::Handoff { node: "a" },
+    )?;
+    let result = obstacles::coordinator_handoff_retry_tx(
+        db,
+        task,
+        &c.channel_id,
+        "confirm-access",
+        &json!({
+            "node":"a","previous_assignment":"asg-a","objective":"A","scope":["src"],
+            "owner_action_reason":"The original goal requires publishing with this account. Its native login is absent and local preparation cannot publish on behalf of the owner."
+        }),
+    )?;
+    assert_eq!(result["status"], "waiting_access");
+    db.execute(
+        "UPDATE delegation_provisioning SET status='terminated' WHERE channel_id=?",
+        [&c.channel_id],
+    )?;
+    db.execute(
+        "UPDATE trusted_channels SET revoked_at='now' WHERE channel_id=?",
+        [&c.channel_id],
+    )?;
+    Ok(())
+}
+
+#[test]
+fn access_diagnosis_confirms_real_access_without_retrying_or_granting_it() {
+    let (_p, s, task) = started();
+    plan(
+        &s,
+        &task,
+        json!({"kind":"missing_access","detail":"gh says: not logged into any GitHub hosts"}),
+    );
+    s.write(|db| {
+        obstacles::classify_failed_tx(db, &task)?;
+        confirm_access(db, &task)?;
+        obstacles::classify_failed_tx(db, &task)?;
+        assert_eq!(obstacles::open_actions(db, &task)?.len(), 1);
+        assert!(!obstacles::unparked_failure(db, &task)?);
+        assert!(obstacles::handoff_trigger(db, &task)?.is_none());
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(count(&s, &task, "ASSIGNMENT_RETRIED"), 0);
+    assert_eq!(count(&s, &task, "OWNER_ACTION_REQUIRED"), 1);
+}
+
+#[test]
+fn project_delete_refusal_receipt_counts_as_an_attempt_only_when_bound_to_assignment() {
+    let (_p, s, task) = started();
+    plan(
+        &s,
+        &task,
+        json!({"kind":"missing_access","detail":"project_delete returned authority_refused: deletion_not_confirmed"}),
+    );
+    s.write(|db| {
+        let now = cortex_core::now();
+        // An unrelated channel/assignment must not satisfy this worker's attempt.
+        db.execute("INSERT INTO trusted_channels(channel_id,secret_hash,task_id,principal_thread_id,role,assignment_id,attempt_id,owner_epoch,issued_at) VALUES ('ch-unrelated','hash',?,'thread','worker','asg-other','attempt-other',1,?)", (&task, &now))?;
+        db.execute("INSERT INTO delegation_provisioning(idempotency_key,task_id,attempt_id,role_id,step,status,channel_id,owner_epoch,created_at,updated_at) VALUES ('asg-other',?,'attempt-other','worker-general','ready','ready','ch-unrelated',1,?,?)", (&task, &now, &now))?;
+        db.execute("INSERT INTO runtime_requests(task_id,request_key,actor,operation,digest,result_json) VALUES (?,'delete-other','ch-unrelated','project_delete','digest',?)", (&task, json!({"complete":false,"settled":true,"failure":"deletion_not_confirmed"}).to_string()))?;
+        assert_eq!(obstacles::node_signals(db, &task, "asg-a")?.attempted, Some(false));
+
+        // The same refusal, bound through this assignment's channel and provisioning
+        // key, is real evidence of an attempted destructive action.
+        db.execute("INSERT INTO trusted_channels(channel_id,secret_hash,task_id,principal_thread_id,role,assignment_id,attempt_id,owner_epoch,issued_at) VALUES ('ch-a','hash',?,'thread','worker','asg-a','attempt-a',1,?)", (&task, &now))?;
+        db.execute("INSERT INTO delegation_provisioning(idempotency_key,task_id,attempt_id,role_id,step,status,channel_id,owner_epoch,created_at,updated_at) VALUES ('asg-a',?,'attempt-a','worker-general','ready','ready','ch-a',1,?,?)", (&task, &now, &now))?;
+        db.execute("INSERT INTO runtime_requests(task_id,request_key,actor,operation,digest,result_json) VALUES (?,'delete-a','ch-a','project_delete','digest',?)", (&task, json!({"complete":false,"settled":true,"failure":"deletion_not_confirmed"}).to_string()))?;
+        let signals = obstacles::node_signals(db, &task, "asg-a")?;
+        assert_eq!(signals.attempted, Some(true));
+        assert_ne!(obstacles::classify(&signals).rule, "blocker_missing_access_unattempted");
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn legacy_access_wait_gets_one_diagnosis_without_claiming_access_was_granted() {
+    let (_p, s, task) = started();
+    plan(
+        &s,
+        &task,
+        json!({"kind":"missing_access","detail":"sudo: a password is required"}),
+    );
+    s.write(|db| {
+        lifecycle::event_tx(db,&task,"OWNER_ACTION_REQUIRED",json!({"id":"oa_old","kind":"access","service":"sudo","node":"a","revision":1}))?;
+        lifecycle::event_tx(db,&task,"FAILURE_CLASSIFIED",json!({"class":"access","rule":"blocker_missing_access","node":"a","revision":1,"assignment_ref":"asg-a","obstacle":"oa_old"}))?;
+        obstacles::classify_failed_tx(db,&task)?;
+        obstacles::classify_failed_tx(db,&task)?;
+        assert!(obstacles::open_actions(db,&task)?.is_empty());
+        assert!(obstacles::has_local_handoff_failure(db,&task)?);
+        assert!(obstacles::return_handoff_to_coordinator_tx(db,&task)?);
+        Ok(())
+    }).unwrap();
+    let closed = latest(&s, &task, "OWNER_ACTION_RESOLVED");
+    assert_eq!(closed["how"], "coordinator_diagnosis");
+    assert_eq!(closed["access_granted"], false);
+    assert_eq!(count(&s, &task, "ASSIGNMENT_RETRIED"), 0);
+}
+
+#[test]
+fn access_diagnosis_retries_only_a_changed_settled_approach_and_keeps_completed_work() {
+    let (_p, s, task) = started();
+    plan(
+        &s,
+        &task,
+        json!({"kind":"missing_access","detail":"sudo: a password is required"}),
+    );
+    let channel=s.write(|db| {
+        db.execute("UPDATE runtime_nodes SET status='completed',result_json='{}' WHERE task_id=? AND node_id='b'",[&task])?;
+        db.execute("UPDATE runtime_tasks SET plan_json=? WHERE task_id=?",(json!({"tasks":[{"id":"a","role":"general","objective":"A","dependencies":[],"scope":["src"]}],"verification":[]}).to_string(),&task))?;
+        obstacles::classify_failed_tx(db,&task)?;
+        assert!(obstacles::return_handoff_to_coordinator_tx(db,&task)?);
+        let owner=db.query_row("SELECT owner_ref,epoch FROM task_owners WHERE task_id=?",[&task],|r|Ok(cortex_core::ownership::OwnerEpoch{owner:r.get(0)?,epoch:r.get(1)?}))?;
+        cortex_core::channels::issue_tx(db,&task,&owner,cortex_core::channels::Principal::Handoff{node:"a"})
+    }).unwrap();
+    let unchanged = json!({"node":"a","previous_assignment":"asg-a","role":"general","objective":"A","scope":["src"]});
+    let error = s
+        .write(|db| {
+            obstacles::coordinator_handoff_retry_tx(
+                db,
+                &task,
+                &channel.channel_id,
+                "unchanged",
+                &unchanged,
+            )
+        })
+        .unwrap_err();
+    assert_eq!(error.code(), "handoff_approach_unchanged");
+    let changed = json!({"node":"a","previous_assignment":"asg-a","role":"general","objective":"Deliver the original result using an already authorized user operation; retain the failed administrator attempt as evidence.","scope":["src"]});
+    s.write(|db| {
+        db.execute("INSERT INTO runtime_requests(task_id,actor,request_key,operation,digest,result_json) VALUES (?,?, 'pending-command','command_run','digest','{}')",(&task,&channel.channel_id))?;
+        // An unknown effect on the failed worker, not a coordinator read, fences the retry.
+        db.execute("UPDATE trusted_channels SET assignment_id='asg-a' WHERE channel_id=?",[&channel.channel_id])?;
+        Ok(())
+    }).unwrap();
+    let error = s
+        .write(|db| {
+            obstacles::coordinator_handoff_retry_tx(
+                db,
+                &task,
+                &channel.channel_id,
+                "unsettled",
+                &changed,
+            )
+        })
+        .unwrap_err();
+    assert_eq!(error.code(), "handoff_effect_unsettled");
+    s.write(|db| {db.execute("UPDATE runtime_requests SET result_json=? WHERE task_id=? AND request_key='pending-command'",(json!({"complete":true,"exit_code":1}).to_string(),&task))?; Ok(())}).unwrap();
+    let first = s
+        .write(|db| {
+            obstacles::coordinator_handoff_retry_tx(
+                db,
+                &task,
+                &channel.channel_id,
+                "changed",
+                &changed,
+            )
+        })
+        .unwrap();
+    let replay = s
+        .write(|db| {
+            obstacles::coordinator_handoff_retry_tx(
+                db,
+                &task,
+                &channel.channel_id,
+                "changed",
+                &changed,
+            )
+        })
+        .unwrap();
+    assert_eq!(first, replay);
+    assert_eq!(count(&s, &task, "ASSIGNMENT_RETRIED"), 1);
+    assert_eq!(count(&s, &task, "OWNER_ACTION_REQUIRED"), 0);
+    s.read(|db| {
+        let status: String = db.query_row(
+            "SELECT status FROM runtime_nodes WHERE task_id=? AND node_id='b'",
+            [&task],
+            |r| r.get(0),
+        )?;
+        assert_eq!(status, "completed");
+        Ok(())
+    })
+    .unwrap();
 }

@@ -675,7 +675,10 @@ mod tests {
         );
         for n in 0..30 {
             let kept = &seen["tasks"][format!("blocked{n:02}")];
-            assert!(kept["purged"].is_null(), "unmerged archive blocked{n:02} was purged");
+            assert!(
+                kept["purged"].is_null(),
+                "unmerged archive blocked{n:02} was purged"
+            );
             assert_eq!(kept["work"], "unmerged");
         }
 

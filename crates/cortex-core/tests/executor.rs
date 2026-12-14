@@ -2,6 +2,26 @@ mod support;
 use cortex_core::store::executor::StoreExecutor;
 use support::*;
 #[test]
+fn desktop_activation_waits_for_a_short_reader_but_refuses_a_second_owner() {
+    let p = Project::new();
+    drop(p.open());
+    let lock = std::fs::File::open(p.key().directory().join(".access.lock")).unwrap();
+    lock.lock_shared().unwrap();
+    assert_eq!(StoreExecutor::open(p.key()).err().unwrap().code(), "busy");
+    let reader = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        drop(lock);
+    });
+    let active = StoreExecutor::open_workspace(p.key()).unwrap();
+    reader.join().unwrap();
+    assert_eq!(
+        StoreExecutor::open_workspace(p.key()).err().unwrap().code(),
+        "scheduler_owner_busy"
+    );
+    drop(active);
+}
+
+#[test]
 fn bounded_executor_owns_project_reuses_connections_and_queries_committed_wal() {
     let p = Project::new();
     let executor = StoreExecutor::open(p.key()).unwrap();

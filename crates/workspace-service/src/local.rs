@@ -7,6 +7,7 @@ use std::{
         unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     },
     path::{Component, Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -14,6 +15,7 @@ use tokio::{
 };
 
 pub use workspace_protocol::FRAME_BYTES;
+static REGISTRY_TEMP_NONCE: AtomicU64 = AtomicU64::new(0);
 pub fn failure(code: &'static str) -> io::Error {
     io::Error::other(code)
 }
@@ -339,6 +341,8 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(writer: &mut W, value: &Value) -
     writer.write_all(&frame).await
 }
 pub fn read_registry(path: &Path) -> io::Result<Vec<crate::Project>> {
+    // Atomic replacement lets readers inspect either complete generation
+    // without waiting behind a writer's marker checks or disk flush.
     match fs::symlink_metadata(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
         Err(e) => return Err(e),
@@ -357,20 +361,25 @@ pub fn read_registry(path: &Path) -> io::Result<Vec<crate::Project>> {
     serde_json::from_slice(&bytes).map_err(|_| failure("invalid_registry"))
 }
 pub fn save_registry(path: &Path, projects: &[crate::Project]) -> io::Result<()> {
+    let _lock = registry_lock(path)?;
+    publish_registry(path, projects)?.durability
+}
+
+/// Rename is the visibility boundary. A subsequent directory sync error
+/// must reach the caller even though readers already see the new registry.
+pub(crate) struct Published {
+    pub durability: io::Result<()>,
+}
+
+pub(crate) fn publish_registry(path: &Path, projects: &[crate::Project]) -> io::Result<Published> {
     let bytes = serde_json::to_vec(projects).map_err(|_| failure("invalid_registry"))?;
     if bytes.len() > FRAME_BYTES {
         return Err(failure("registry_too_large"));
     }
-    let temp = path.with_extension("new");
-    // The lock winner may clean up only its own private regular crash residue.
-    match fs::symlink_metadata(&temp) {
-        Ok(_) => {
-            owned_file(&temp)?;
-            fs::remove_file(&temp)?;
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-        Err(e) => return Err(e),
-    }
+    // A unique temporary name means a failed publication can never remove another
+    // writer's pending file. The lock serializes publishers across service processes.
+    let nonce = REGISTRY_TEMP_NONCE.fetch_add(1, Ordering::Relaxed);
+    let temp = path.with_extension(format!("new-{}-{}", std::process::id(), nonce));
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -380,11 +389,59 @@ pub fn save_registry(path: &Path, projects: &[crate::Project]) -> io::Result<()>
     let result = (|| {
         file.write_all(&bytes)?;
         file.sync_all()?;
-        fs::rename(&temp, path)?;
-        File::open(path.parent().unwrap())?.sync_all()
+        fs::rename(&temp, path)
     })();
     if result.is_err() {
         let _ = fs::remove_file(temp);
     }
-    result
+    result?;
+    Ok(Published {
+        durability: File::open(path.parent().unwrap()).and_then(|dir| dir.sync_all()),
+    })
+}
+
+/// Serialize registry read/modify/write cycles across service processes. The lock is
+/// deliberately adjacent to the registry and is never part of the JSON publication.
+pub(crate) fn registry_lock(path: &Path) -> io::Result<File> {
+    let lock_path = path.with_extension("lock");
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&lock_path)?;
+    owned_file(&lock_path)?;
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(lock)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registry_publication_uses_private_lock_and_round_trips() {
+        let root = std::env::temp_dir().join(format!(
+            "cortex-registry-{}-{}",
+            std::process::id(),
+            REGISTRY_TEMP_NONCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&root).unwrap();
+        let path = root.join("projects.json");
+        let project = crate::Project {
+            project_id: "p".into(),
+            canonical_root: root.clone(),
+            display_name: "Project".into(),
+            activation: None,
+        };
+        save_registry(&path, std::slice::from_ref(&project)).unwrap();
+        assert_eq!(read_registry(&path).unwrap().len(), 1);
+        let lock = path.with_extension("lock");
+        assert_eq!(fs::metadata(lock).unwrap().permissions().mode() & 0o077, 0);
+        fs::remove_dir_all(root).unwrap();
+    }
 }

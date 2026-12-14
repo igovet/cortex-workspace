@@ -113,7 +113,8 @@ fn publication_receipt(
             db.prepare("SELECT EXISTS(SELECT 1 FROM workspace_tasks WHERE task_id=?)")?;
         for id in ids {
             let id = id.as_str().ok_or_else(unknown)?;
-            if exists.query_row([id], |row| row.get::<_, bool>(0))? {
+            if exists.query_row([id], |row| row.get::<_, bool>(0))? != (marker["linkedTask"] == id)
+            {
                 return Err(unknown());
             }
         }
@@ -211,6 +212,50 @@ fn resolve_publication_with(
     Ok(())
 }
 
+/// Snapshot the last merged roster before appending new work. A later rework
+/// removes only that returning member from the snapshot.
+pub(super) fn reopen_shared_round(sprint: &mut Value) {
+    if sprint["checkout"]["kind"] == "worktree"
+        && sprint["checkout"]["shared"] == true
+        && sprint["merge"]["state"] == "merged"
+    {
+        let previous = sprint.as_object_mut().unwrap().remove("merge").unwrap();
+        sprint["previousMerge"] = previous;
+        sprint["landedMembers"] = sprint["taskIds"].clone();
+    }
+}
+
+pub(crate) fn before_adding_members(sprint: &mut Value) {
+    reopen_shared_round(sprint);
+    if sprint["queueState"] == "complete" {
+        sprint["queueState"] = json!("paused");
+        sprint["pauseReason"] = json!("New task added. Continue the queue when ready.");
+    }
+}
+
+pub(crate) fn shared_worktree(sprint: &Value) -> Option<Value> {
+    (sprint["checkout"]["kind"] == "worktree" && sprint["checkout"]["shared"] == true).then(|| {
+        json!({"sprintId":sprint["id"],
+            "title":sprint["title"].as_str().filter(|t| !t.trim().is_empty()).unwrap_or("sprint")})
+    })
+}
+
+const ROSTER_FIELDS: &[&str] = &[
+    "queueState",
+    "pauseReason",
+    "merge",
+    "previousMerge",
+    "landedMembers",
+];
+fn roster_state(sprint: &Value) -> Value {
+    Value::Object(
+        ROSTER_FIELDS
+            .iter()
+            .filter_map(|&key| sprint.get(key).map(|value| (key.to_owned(), value.clone())))
+            .collect(),
+    )
+}
+
 /// A revision changes only the live roster and its named task overlays. Retain
 /// their before-images until SQLite exposes the exact matching receipt.
 pub(super) fn stage_revision(
@@ -218,13 +263,14 @@ pub(super) fn stage_revision(
     root: &str,
     sprint: &str,
     token: &str,
-    roster: &Value,
+    previous_sprint: &Value,
     new_tasks: &[String],
     previous_tasks: Value,
     draft_versions: Value,
 ) -> String {
     let marker = json!({"operation":REVISION_OPERATION,"root":root,"token":token,"sprintId":sprint,
-        "taskIds":new_tasks,"previousRoster":roster,"previousTasks":previous_tasks,"draftVersions":draft_versions});
+        "taskIds":new_tasks,"previousRoster":previous_sprint["taskIds"],"previousTasks":previous_tasks,
+        "previousRosterState":roster_state(previous_sprint),"draftVersions":draft_versions});
     stage(product, marker)
 }
 
@@ -237,13 +283,25 @@ pub(crate) fn stage_draft_addition(
     token: &str,
     draft: &str,
 ) -> String {
-    let queue = ["queueState", "pauseReason"]
-        .into_iter()
-        .filter_map(|key| sprint.get(key).map(|value| (key, value)))
-        .collect::<HashMap<_, _>>();
     let marker = json!({"operation":REVISION_OPERATION,"root":root,"token":token,"sprintId":sprint["id"],
         "taskIds":[draft],"previousRoster":sprint["taskIds"],"previousTasks":{},"draftVersions":{},
-        "previousQueue":queue});
+        "previousRosterState":roster_state(sprint)});
+    stage(product, marker)
+}
+
+/// A linked draft already exists in Core. Its sprint checkout and roster
+/// become visible through the same receipt as the publication.
+pub(super) fn stage_draft_link(
+    product: &mut Value,
+    root: &str,
+    sprint: &Value,
+    token: &str,
+    draft: &str,
+    previous: Option<&Value>,
+) -> String {
+    let marker = json!({"operation":REVISION_OPERATION,"root":root,"token":token,"sprintId":sprint["id"],
+        "taskIds":[draft],"previousRoster":sprint["taskIds"],"previousTasks":{},"draftVersions":{},
+        "previousRosterState":roster_state(sprint),"linkedTask":draft,"previousRecord":previous});
     stage(product, marker)
 }
 
@@ -375,6 +433,16 @@ fn restore_revision(product: &mut Value, marker: &Value) -> Result<()> {
         return Err(unconfirmed());
     }
     sprint["taskIds"] = marker["previousRoster"].clone();
+    if let Some(fields) = marker["previousRosterState"].as_object() {
+        let saved = sprint.as_object_mut().ok_or_else(unconfirmed)?;
+        for &key in ROSTER_FIELDS {
+            if let Some(value) = fields.get(key) {
+                saved.insert(key.into(), value.clone());
+            } else {
+                saved.remove(key);
+            }
+        }
+    }
     if let Some(queue) = marker["previousQueue"].as_object() {
         let saved = sprint.as_object_mut().ok_or_else(unconfirmed)?;
         for key in ["queueState", "pauseReason"] {
@@ -395,6 +463,9 @@ fn restore_revision(product: &mut Value, marker: &Value) -> Result<()> {
             return Err(unconfirmed());
         }
         tasks.remove(id);
+        if marker["linkedTask"] == id && marker["previousRecord"].is_object() {
+            tasks.insert(id.to_owned(), marker["previousRecord"].clone());
+        }
     }
     let previous = marker["previousTasks"]
         .as_object()
@@ -813,6 +884,7 @@ pub fn materialize_routed(
             )
         })?;
     let _lock = Lock::new(state, "machine.lock")?;
+    settings::idle(state, project, sprint_id, &_lock)?;
     let path = product_path(state, project)?;
     let prior = settings::read_json(&path, json!({}))?;
     let mut product = product(state, project)?;

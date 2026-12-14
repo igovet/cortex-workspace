@@ -71,10 +71,28 @@ pub(super) fn select(
             retained.insert(id.to_owned(), result);
         }
     }
-    // A completed dependent is reusable only when every prerequisite is also
-    // reused. New or changed prerequisites must be evaluated by its own worker.
+    // Dynamic links live in worker waits, not the submitted graph. Look up
+    // each consumer's original execution revision, even after several repairs.
+    let waits = super::super::waits::projection_tx(db, task)?;
+    let links = waits
+        .iter()
+        .filter(|wait| wait["kind"] == "dependency" && wait["decision"] == "linked")
+        .filter_map(|wait| {
+            let consumer = wait["node_id"].as_str()?;
+            let source = &retained.get(consumer)?.source;
+            (wait["revision"] == source["revision"]).then_some((consumer, wait))
+        })
+        .collect::<Vec<_>>();
+    // Prune both kinds of edge to a fixed point. A producer with the same
+    // node id but a different completion event cannot supply the old input.
     loop {
         let count = retained.len();
+        for &(consumer, wait) in &links {
+            let producer = wait["producer"].as_str().and_then(|id| retained.get(id));
+            if producer.is_none_or(|p| p.source["event"] != wait["producer_result"]["event_id"]) {
+                retained.remove(consumer);
+            }
+        }
         let ids = retained.keys().cloned().collect::<BTreeSet<_>>();
         for node in nodes {
             if let Some(id) = node["id"].as_str() {
@@ -164,6 +182,13 @@ fn source(
     }))
 }
 
+pub(crate) struct RetainedDependency {
+    pub assignment: String,
+    pub report: String,
+    pub digest: String,
+    pub event: i64,
+}
+
 /// Retained results have no current worker channel or attempt. Only the exact
 /// historical report event may satisfy an ordinary dependency.
 pub(crate) fn retained_dependency(
@@ -171,7 +196,7 @@ pub(crate) fn retained_dependency(
     task: &str,
     revision: i64,
     node: &str,
-) -> CoreResult<Option<Value>> {
+) -> CoreResult<Option<RetainedDependency>> {
     let Some(plan) = super::plan_in_force(db, task)? else {
         return Ok(None);
     };
@@ -181,9 +206,14 @@ pub(crate) fn retained_dependency(
     let Some(retained) = source(db, task, revision, &plan, node)? else {
         return Ok(None);
     };
+    if retained.source != plan[KEY][node] {
+        return Ok(None);
+    }
     let result: Value = serde_json::from_str(&retained.result)?;
-    Ok(Some(
-        json!({"node":node,"assignment_ref":retained.source["assignment"],
-        "report_ref":result["report_ref"],"event_id":retained.source["event"],"status":"completed"}),
-    ))
+    Ok(Some(RetainedDependency {
+        assignment: serde_json::from_value(retained.source["assignment"].clone())?,
+        report: serde_json::from_value(result["report_ref"].clone())?,
+        digest: serde_json::from_value(result["report_digest"].clone())?,
+        event: serde_json::from_value(retained.source["event"].clone())?,
+    }))
 }

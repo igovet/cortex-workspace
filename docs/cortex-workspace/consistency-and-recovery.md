@@ -342,6 +342,13 @@ automatic settle), with a 30 s safety tick only for such a project. A project
 with no sprint in motion costs nothing between changes. Engine limits are
 refreshed only when a settings read asks for them.
 
+Up to three projects can make progress concurrently. Each project has one
+place in the queue, including when an idle project checks for unconfirmed
+session exits. A wake during a pass is retained. The next pass waits at
+least two seconds from the previous completion and goes behind projects
+already waiting. If a sprint snapshot finds the shared machine lock busy,
+the scheduler retries on a later pass so the project writer remains available.
+
 ## Local desktop slice (built)
 
 The adapter appends each public invalidation in the same SQLite transaction as the private write that caused it. Connection-local TEMP triggers on the adapter's source tables call one append helper on each supported Store connection, so a failed append rolls back the state change, including in autocommit. The append is coalesced per transaction: the first write in a transaction that touches a bound task or session bumps the execution, task and project versions once and appends one `task` and one `execution` event, and later writes to the same identity in the same transaction add nothing (a per-connection transaction epoch, advanced by the commit and rollback hooks, stamps a TEMP mark row that a statement or savepoint rollback also undoes). Readers only see committed state, so every commit that changes a bound identity still produces at least one event with a higher version, in sequence; a write of N rows costs one append instead of N. No persistent trigger requires independent or older SQLite writers to load Workspace code or retain its optional tables. Those external writes are outside the notification guarantee; the hooks are not a security boundary. Normal writable initialization removes the legacy persistent hooks in its schema transaction; non-initializing inspection never repairs the durable schema. Public project sequences are allocated only from the adapter's own outbox state, never from runtime event or transcript identities. Reconnecting clients receive a snapshot and then events after the cursor. A gap, a wrong project or a backwards version resynchronizes the client.

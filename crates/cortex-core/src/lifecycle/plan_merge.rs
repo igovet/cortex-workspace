@@ -42,13 +42,7 @@ const LONG_WAIT: [&str; 10] = [
     "pipeline to",
     "deployment to",
 ];
-const ROUTING: [&str; 5] = [
-    "role",
-    "work_kind",
-    "provider",
-    "model",
-    "read_only",
-];
+const ROUTING: [&str; 5] = ["role", "work_kind", "provider", "model", "read_only"];
 
 fn strings(node: &Value, key: &str) -> Vec<String> {
     node[key]
@@ -68,6 +62,7 @@ fn present(node: &Value, key: &str) -> bool {
 fn mergeable(node: &Value) -> bool {
     node["id"].as_str().is_some_and(|id| !id.starts_with('_'))
         && !present(node, "required_reports")
+        && !present(node, "required_tools")
         && !present(node, "visual_evidence")
         && !present(node, "test_first_baseline")
         && !present(node, "isolate")
@@ -156,6 +151,16 @@ fn compatible(nodes: &[Value], i: usize, j: usize, originals: &[usize]) -> Optio
         return None;
     }
     let (ida, idb) = (a["id"].as_str()?, b["id"].as_str()?);
+    // A consumer requiring both reports needs two distinct producers, even
+    // when it asks for different sections of their reports.
+    if nodes.iter().any(|node| {
+        let reports = node["required_reports"].as_array();
+        [ida, idb].iter().all(|id| {
+            reports.is_some_and(|entries| entries.iter().any(|entry| entry["from_node"] == *id))
+        })
+    }) {
+        return None;
+    }
     let a_feeds_b = strings(b, "dependencies").contains(&ida.to_owned());
     let b_feeds_a = strings(a, "dependencies").contains(&idb.to_owned());
     if a_feeds_b && b_feeds_a {
@@ -536,6 +541,20 @@ mod tests {
     }
 
     #[test]
+    fn fusion_preserves_distinct_required_report_producers() {
+        let mut consumer = node("read", "worker-general", &["src/y.rs"], &["a", "b"]);
+        consumer["required_reports"] = json!([{"from_node":"a"},{"from_node":"b"}]);
+        let (plan, records) = run(vec![
+            node("a", "worker-general", &["src/x.rs"], &[]),
+            node("b", "worker-general", &["src/x.rs"], &[]),
+            consumer.clone(),
+        ]);
+        assert!(records.is_empty());
+        assert_eq!(plan["tasks"][2], consumer);
+        crate::required_reports::validate(&plan["tasks"][2], 2).unwrap();
+    }
+
+    #[test]
     fn merged_nodes_union_their_contexts_within_bounds() {
         let mut a = node("a", "worker-general", &["src/x.rs"], &[]);
         a["context"] = json!({"files":[{"path":"src/x.rs","lines":"10-20","why":"entry"}],
@@ -582,7 +601,10 @@ mod tests {
 
     #[test]
     fn large_steps_are_not_small_enough_to_fuse() {
-        assert_eq!(pair(|b| b["objective"] = json!("x".repeat(MAX_OBJECTIVE))), 2);
+        assert_eq!(
+            pair(|b| b["objective"] = json!("x".repeat(MAX_OBJECTIVE))),
+            2
+        );
     }
 
     #[test]

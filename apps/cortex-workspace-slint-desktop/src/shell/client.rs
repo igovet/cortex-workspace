@@ -28,15 +28,15 @@ use workspace_client_core::{
     diff::{ChangeSet, KeyedRows, RowOp},
     model::{
         ConnectionInfo, ConnectionState, ConversationKey, ConversationRow, ExecutionKey, Machine,
-        MachineId, MachineKind, Project, ProjectKey, Sprint, SprintId, Task, TaskId, TaskKey,
-        TaskOverlay, TaskSession,
+        MachineId, MachineKind, Project, ProjectKey, ReadScope, RefreshReason, Sprint, SprintId,
+        Task, TaskId, TaskKey, TaskOverlay, TaskSession,
     },
     store::{
         selectors::{home_view, inbox_items, HomeView, InboxRow},
         sidebar_seen::SidebarAvailability,
         unseen::{LegacySeen, UnseenInput, UnseenKey, UnseenState, VisibleRow},
-        BoardChanges, ProjectSummary, StoreChanges, StoreSnapshot, StoreStatus, TaskView,
-        WorkspaceIndex,
+        BoardChanges, ProjectSummary, StoreChanges, StoreEffect, StoreSnapshot, StoreStatus,
+        TaskView, WorkspaceIndex,
     },
 };
 
@@ -103,8 +103,10 @@ struct Follow {
     subscription: Option<SubscriptionId>,
     /// The next frame should be pulled (the stream is ready, or a page just arrived).
     pull: bool,
-    /// The stream ended; it is not followed again until the address or connection changes.
+    /// Retry a lost stream once until a fresh frame confirms the follow.
     ended: bool,
+    retried: bool,
+    resync: bool,
     /// The transport did not take the follow or the frame pull. It is asked again once
     /// another answer arrives (which frees room in its queue), never at once.
     deferred: bool,
@@ -239,12 +241,11 @@ impl ClientIndex {
     /// already following it (or its stream ended). Following another execution
     /// replaces the previous one; the transport ends the old stream.
     pub fn want_follow(&mut self, execution: &ExecutionKey) -> bool {
-        if !self.connected()
-            || self
-                .follow
-                .as_ref()
-                .is_some_and(|f| &f.execution == execution)
-        {
+        if !self.connected() {
+            return false;
+        }
+        let previous = self.follow.as_ref().filter(|f| &f.execution == execution);
+        if previous.is_some_and(|f| !f.ended || !f.resync || f.retried) {
             return false;
         }
         self.follow = Some(Follow {
@@ -252,6 +253,8 @@ impl ClientIndex {
             subscription: None,
             pull: false,
             ended: false,
+            retried: previous.is_some(),
+            resync: false,
             deferred: false,
         });
         true
@@ -483,6 +486,12 @@ impl ClientIndex {
                     for board in self.boards.values_mut() {
                         board.read = false;
                     }
+                    // The store retains history rows across connections but
+                    // requires a fresh session, even for the same execution.
+                    self.snapshot.projects.clear();
+                    for conversation in self.conversations.values_mut() {
+                        conversation.session = None;
+                    }
                     self.wanted = self.registry.iter().map(|(key, _)| key.clone()).collect();
                     // A new connection has no stream: follow the task on view again.
                     self.follow = None;
@@ -536,10 +545,18 @@ impl ClientIndex {
                 follow.deferred = false;
                 return false;
             }
-            Event::HistoryEnded(id, _) => {
+            Event::HistoryEnded(id, error) => {
                 if let Some(follow) = self.follow.as_mut().filter(|f| f.subscription == Some(*id)) {
                     follow.ended = true;
                     follow.pull = false;
+                    follow.resync |= matches!(
+                        error,
+                        Some(
+                            ClientError::Disconnected
+                                | ClientError::Unavailable { .. }
+                                | ClientError::InvalidMessage
+                        )
+                    );
                 }
                 return false;
             }
@@ -597,6 +614,18 @@ impl ClientIndex {
     fn store(&mut self, changes: &StoreChanges) {
         let ok = apply_rows(&mut self.machines, &changes.machines);
         self.step(ok);
+        if let Some(key) = &changes.reset_conversations {
+            self.snapshot.projects.remove(key);
+            self.conversations
+                .retain(|execution, _| &execution.task.project != key);
+            if self
+                .follow
+                .as_ref()
+                .is_some_and(|f| &f.execution.task.project == key)
+            {
+                self.follow = None;
+            }
+        }
         if let Some(board) = &changes.board {
             let rows = self.boards.entry(board.project.clone()).or_default();
             let ok = apply_rows(&mut rows.tasks, &board.tasks)
@@ -605,6 +634,24 @@ impl ClientIndex {
             rows.read = true;
             self.step(ok);
         }
+        for effect in &changes.effects {
+            if let StoreEffect::Refresh {
+                scope: ReadScope::Project(project),
+                reason: RefreshReason::ResyncRequired,
+            } = effect
+            {
+                if let Some(board) = self.boards.get_mut(project) {
+                    board.read = false;
+                }
+                if let Some(follow) = self
+                    .follow
+                    .as_mut()
+                    .filter(|f| &f.execution.task.project == project)
+                {
+                    follow.resync = true;
+                }
+            }
+        }
         if let Some((execution, changes)) = &changes.history {
             let conversation = self.conversations.entry(execution.clone()).or_default();
             let ok = apply_rows(&mut conversation.rows, changes);
@@ -612,9 +659,21 @@ impl ClientIndex {
             self.step(ok);
             if let Some(follow) = self.follow.as_mut().filter(|f| &f.execution == execution) {
                 follow.pull = true;
+                follow.retried = false;
+                follow.resync = false;
             }
         }
         if let Some(session) = &changes.session {
+            // Both the conversation and the board use the store's accepted session.
+            let Some(rows) = self
+                .snapshot
+                .projects
+                .get_mut(&session.execution.task.project)
+                .filter(|rows| rows.belongs_to_current_execution(&session.execution))
+            else {
+                return;
+            };
+            rows.mirror_session(session);
             self.conversations
                 .entry(session.execution.clone())
                 .or_default()
@@ -629,8 +688,11 @@ impl ClientIndex {
             .machines
             .reconcile_shared(self.machines.iter().cloned());
         let keys: BTreeSet<_> = self.registry.iter().map(|(key, _)| key.clone()).collect();
+        self.requested.retain(|key| keys.contains(key));
         self.snapshot.projects.retain(|key, _| keys.contains(key));
         self.boards.retain(|key, _| keys.contains(key));
+        self.conversations
+            .retain(|execution, _| keys.contains(&execution.task.project));
         for (key, project) in &self.registry {
             let rows = self.snapshot.projects.entry(key.clone()).or_default();
             if rows.project.as_ref() != Some(project) {
@@ -638,7 +700,14 @@ impl ClientIndex {
             }
             match self.boards.get(key) {
                 Some(board) => {
-                    let _ = rows.tasks.reconcile_shared(board.tasks.iter().cloned());
+                    let changes = rows.tasks.reconcile_shared(board.tasks.iter().cloned());
+                    if changes.is_ok_and(|changes| !changes.is_empty()) {
+                        rows.prune_obsolete_sessions();
+                        self.conversations.retain(|execution, _| {
+                            &execution.task.project != key
+                                || rows.belongs_to_current_execution(execution)
+                        });
+                    }
                     let _ = rows.sprints.reconcile_shared(board.sprints.iter().cloned());
                     let _ = rows
                         .overlays
@@ -666,13 +735,9 @@ impl ClientIndex {
             .map(|(key, _)| key.clone())
             .collect();
         for key in keys {
-            if let Some(input) = UnseenInput::project_rows(
-                &self.index,
-                &self.snapshot,
-                &key,
-                self.open.as_ref(),
-                true,
-            ) {
+            if let Some(input) =
+                UnseenInput::board_rows(&self.index, &self.snapshot, &key, self.open.as_ref(), true)
+            {
                 self.unseen.update(input);
             }
         }

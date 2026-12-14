@@ -1162,7 +1162,11 @@ mod tests {
             let url = format!("https://github.com/igovet/{repo}/releases/download/v1.0.7/a.deb");
             assert!(release_url(&url, true).is_ok(), "{repo}");
         }
-        assert!(release_url("https://github.com/igovet/other/releases/download/v1/a.deb", true).is_err());
+        assert!(release_url(
+            "https://github.com/igovet/other/releases/download/v1/a.deb",
+            true
+        )
+        .is_err());
     }
     #[test]
     fn signed_release_requires_exact_assets_and_identity() {

@@ -256,7 +256,7 @@ async fn verify(
         return Err(unavailable());
     }
     if *cancel.borrow() {
-        return Err(CoreError::Refused("owner_stopped"));
+        return Err(CoreError::Refused("stop_origin_unknown"));
     }
     let mut command = Command::from(sandbox.command_at(argv, Some(&cwd))?);
     command.env("npm_config_cache", sandbox.scratch().join("npm-cache"));

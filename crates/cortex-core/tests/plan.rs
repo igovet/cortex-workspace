@@ -74,6 +74,159 @@ fn planning(s: &cortex_core::Store) {
     .unwrap();
 }
 
+fn expanded_plan(statement: &str) -> Value {
+    let mut next = proposal();
+    next["outcomes"] = json!([{"id":"work"},{"id":"extra","statement":statement}]);
+    next["tasks"][0]["delivers"] = json!(["work", "extra"]);
+    next
+}
+
+#[test]
+fn replan_scope_rejects_repair_growth_and_accepts_the_same_work_under_the_existing_goal() {
+    let p = Project::new();
+    let s = p.open();
+    TaskMachine::new(&s)
+        .create("t", "Finish the work and publish the guide.", "owner")
+        .unwrap();
+    planning(&s);
+    s.write(|db| plan::accept_tx(db, "t", "c", "initial", &proposal()))
+        .unwrap();
+    planning(&s);
+    let mut repair = expanded_plan("Repair the UI timeout and collect memory pressure evidence.");
+    repair["tasks"][0]["objective"] = repair["outcomes"][1]["statement"].clone();
+    for candidate in [&repair, &expanded_plan("The work is done")] {
+        assert_eq!(
+            s.write(|db| plan::accept_tx(db, "t", "c", "repair", candidate))
+                .unwrap_err()
+                .code(),
+            "plan_outcome_owner_source_required"
+        );
+    }
+    assert_eq!(
+        s.read(|db| plan::task_outcomes(db, "t"))
+            .unwrap()
+            .unwrap()
+            .len(),
+        1
+    );
+    repair["outcomes"] = json!([{"id":"work"}]);
+    repair["tasks"][0]["delivers"] = json!(["work"]);
+    s.write(|db| plan::accept_tx(db, "t", "c", "repair", &repair))
+        .unwrap();
+    planning(&s);
+    s.write(|db| {
+        plan::accept_tx(
+            db,
+            "t",
+            "c",
+            "omission",
+            &expanded_plan("publish the guide"),
+        )
+    })
+    .unwrap();
+}
+
+#[test]
+fn replan_scope_keeps_new_owner_input_and_prior_messages_available() {
+    for event in [
+        "USER_STEERING",
+        "USER_ANSWER_RECEIVED",
+        "WORKER_USER_ANSWER_RECEIVED",
+    ] {
+        let p = Project::new();
+        let s = p.open();
+        TaskMachine::new(&s)
+            .create("t", "Do the work", "owner")
+            .unwrap();
+        planning(&s);
+        s.write(|db| plan::accept_tx(db, "t", "c", "initial", &proposal()))
+            .unwrap();
+        planning(&s);
+        s.write(|db| {
+            let payload = if event == "USER_STEERING" {
+                json!({"text":"Добавь пример и переведи справку"})
+            } else {
+                db.execute("INSERT INTO pending_questions(id,task_id,dedup_key,text,status,answer_text,answer_source,created_at)
+                    VALUES ('q','t','q','What else?','answered','Добавь пример и переведи справку','text','now')", [])?;
+                json!({"question_id":"q","answer_source":"text"})
+            };
+            cortex_core::lifecycle::event_tx(db, "t", event, payload)?;
+            plan::accept_tx(db, "t", "c", "new", &expanded_plan("Add an example"))
+        }).unwrap();
+        planning(&s);
+        let mut next = expanded_plan("Add an example");
+        next["outcomes"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id":"guide","statement":"Repair the test","deferred":"Later"}));
+        assert_eq!(
+            s.write(|db| plan::accept_tx(db, "t", "c", "later", &next))
+                .unwrap_err()
+                .code(),
+            "plan_outcome_owner_source_required"
+        );
+        next["outcomes"][2]["statement"] = json!("переведи справку");
+        s.write(|db| plan::accept_tx(db, "t", "c", "later", &next))
+            .unwrap();
+    }
+}
+
+#[test]
+fn replan_scope_checks_whole_verified_owner_text_attachment_only() {
+    use cortex_core::input::{retain_for_answer, Block, Capture};
+    let p = Project::new();
+    let s = p.open();
+    let placeholder = "See the attached file pasted-text-1.txt.";
+    TaskMachine::new(&s)
+        .create("t", placeholder, "owner")
+        .unwrap();
+    let text = format!("{} 日本語の説明を追加し、実例を含める。", "x".repeat(65534));
+    let capture = Capture {
+        blocks: vec![Block {
+            index: 0,
+            kind: "resource".into(),
+            mime: Some("text/plain".into()),
+            name: Some("pasted-text-1.txt".into()),
+            uri: None,
+            availability: "stored".into(),
+            reason: None,
+            body: Some(text.into_bytes()),
+        }],
+    };
+    let source = retain_for_answer(&s, "t", "session", placeholder, &capture).unwrap();
+    planning(&s);
+    s.write(|db| plan::accept_tx(db, "t", "c", "initial", &proposal()))
+        .unwrap();
+    planning(&s);
+    for invalid in [
+        placeholder,
+        "pasted-text-1.txt",
+        source[0]["source_ref"].as_str().unwrap(),
+    ] {
+        assert_eq!(
+            s.write(|db| plan::accept_tx(db, "t", "c", "new", &expanded_plan(invalid)))
+                .unwrap_err()
+                .code(),
+            "plan_outcome_owner_source_required"
+        );
+    }
+    let next = expanded_plan("日本語の説明を追加し、実例を含める");
+    assert_eq!(
+        s.write(|db| {
+            db.execute(
+                "UPDATE source_blocks SET sha256='wrong' WHERE task_id='t'",
+                [],
+            )?;
+            plan::accept_tx(db, "t", "c", "new", &next)
+        })
+        .unwrap_err()
+        .code(),
+        "plan_outcome_owner_source_required"
+    );
+    s.write(|db| plan::accept_tx(db, "t", "c", "new", &next))
+        .unwrap();
+}
+
 #[test]
 fn new_and_replanned_nodes_keep_explicit_choices_visible_to_review() {
     let p = Project::new();
@@ -305,6 +458,21 @@ fn outcomes_survive_replans_and_steering_and_may_grow() {
         .unwrap()
         .push(json!({"id":"notes","statement":"Release notes are written"}));
     next["tasks"][0]["delivers"] = json!(["work", "push", "notes"]);
+    assert_eq!(
+        s.write(|db| plan::accept_tx(db, "t", "c", "k4", &next))
+            .unwrap_err()
+            .code(),
+        "plan_outcome_owner_source_required"
+    );
+    s.write(|db| {
+        cortex_core::lifecycle::event_tx(
+            db,
+            "t",
+            "USER_STEERING",
+            json!({"request":"notes","text":"Also write release notes."}),
+        )
+    })
+    .unwrap();
     s.write(|db| plan::accept_tx(db, "t", "c", "k4", &next))
         .unwrap();
     let kept = s.read(|db| plan::task_outcomes(db, "t")).unwrap().unwrap();
@@ -1483,6 +1651,22 @@ fn english_owner_message_retires_and_keeps_project_checks() {
     let left = owed(&s);
     assert_eq!(left.len(), 4);
     assert!(!left.contains(&dist[3]));
+}
+
+#[test]
+fn owner_retirement_preserves_ambiguous_names_across_commands() {
+    let (_p, s, _) = owed_dist_scenario(Some("remove verify.sh"), false);
+    assert_eq!(owed(&s).len(), 5);
+    let (_p, s, _) = owed_dist_scenario(
+        Some("remove dist/cortex-pr12-gate-20261210/verify.sh and keep test-all.sh"),
+        false,
+    );
+    assert_eq!(owed(&s).len(), 3);
+    let (_p, s, _) = owed_dist_scenario(
+        Some("remove dist and keep dist/cortex-pr12-gate-20261210/verify.sh"),
+        false,
+    );
+    assert_eq!(owed(&s).len(), 3);
 }
 
 #[test]

@@ -78,6 +78,200 @@ enum TurnOutcome {
     SteeringUnconfirmed,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum IdleWakeKind {
+    JobWatch,
+    DependencyDecision,
+    Preserved,
+    Verification,
+    PeerYield,
+    PeerTask,
+    Checkout,
+    Obstacle,
+    Retry,
+    WriteConflict,
+}
+
+/// A parked step's wake contract. Keeping the condition,
+/// deadline and external signals together prevents a newly-added wait flag from
+/// accidentally missing steering or falling into an unbounded technical idle.
+#[derive(Clone, Copy, Debug)]
+struct IdleWakePlan {
+    kind: IdleWakeKind,
+    poll: Duration,
+    deadline: Option<tokio::time::Instant>,
+    capacity: bool,
+    steering: bool,
+}
+
+impl IdleWakePlan {
+    fn from_step(step: &Value) -> Option<Self> {
+        if !step["assignments"].as_array().is_some_and(|a| a.is_empty()) {
+            return None;
+        }
+        let kind = if step["jobWatchWait"] == true {
+            IdleWakeKind::JobWatch
+        } else if step["dependencyDecisionWait"] == true {
+            IdleWakeKind::DependencyDecision
+        } else if step["preservedWait"] == true {
+            IdleWakeKind::Preserved
+        } else if step["verificationRunning"] == true {
+            IdleWakeKind::Verification
+        } else if step["peerYieldHold"] == true {
+            IdleWakeKind::PeerYield
+        } else if step["peerTaskWait"] == true {
+            IdleWakeKind::PeerTask
+        } else if step["checkoutWait"] == true {
+            IdleWakeKind::Checkout
+        } else if step["obstacleWait"] == true {
+            IdleWakeKind::Obstacle
+        } else if step["retryNotBefore"].is_number() {
+            IdleWakeKind::Retry
+        } else if step["writeConflict"] == true {
+            IdleWakeKind::WriteConflict
+        } else {
+            return None;
+        };
+        // A stopped reviewer may still owe a timed replacement. A concurrent
+        // verifier retains its lease until it finishes. Neither phase admits
+        // execution steering while the driver waits.
+        let steering = match (step["state"].as_str(), kind) {
+            (Some("EXECUTING"), _) => true,
+            (
+                Some("REVIEWING"),
+                IdleWakeKind::Retry
+                | IdleWakeKind::Preserved
+                | IdleWakeKind::Obstacle
+                | IdleWakeKind::WriteConflict,
+            )
+            | (Some("VERIFYING"), IdleWakeKind::Verification | IdleWakeKind::WriteConflict) => {
+                false
+            }
+            _ => return None,
+        };
+        let (poll, capacity) = match kind {
+            IdleWakeKind::JobWatch => (Duration::from_secs(5), false),
+            IdleWakeKind::DependencyDecision
+            | IdleWakeKind::Preserved
+            | IdleWakeKind::Verification
+            | IdleWakeKind::PeerYield
+            | IdleWakeKind::PeerTask => (Duration::from_secs(1), false),
+            IdleWakeKind::Checkout => (
+                Duration::from_secs(if step["checkoutDecisionWait"] == true {
+                    30
+                } else {
+                    1
+                }),
+                true,
+            ),
+            IdleWakeKind::Obstacle => (Duration::from_secs(1), true),
+            IdleWakeKind::Retry => (Duration::from_secs(3600), true),
+            IdleWakeKind::WriteConflict => (Duration::from_millis(100), true),
+        };
+        let deadline = step["retryNotBefore"].as_f64().map(|deadline| {
+            let now = cortex_core::scheduler::policy::NativePolicy::default().now_seconds;
+            tokio::time::Instant::now()
+                + Duration::from_secs_f64((deadline - now).clamp(0.0, 3600.0))
+        });
+        Some(Self {
+            kind,
+            poll,
+            deadline,
+            capacity,
+            steering,
+        })
+    }
+
+    fn steering_eligible(self) -> bool {
+        self.steering
+    }
+}
+
+#[cfg(test)]
+mod idle_wake_plan_tests {
+    use super::*;
+
+    fn step(extra: Value) -> Value {
+        let mut base = json!({"state":"EXECUTING", "assignments":[]});
+        if let (Some(dst), Some(src)) = (base.as_object_mut(), extra.as_object()) {
+            dst.extend(src.clone());
+        }
+        base
+    }
+
+    #[test]
+    fn classifies_all_flag_waits_and_retry() {
+        for (flag, expected) in [
+            ("jobWatchWait", IdleWakeKind::JobWatch),
+            ("dependencyDecisionWait", IdleWakeKind::DependencyDecision),
+            ("preservedWait", IdleWakeKind::Preserved),
+            ("verificationRunning", IdleWakeKind::Verification),
+            ("peerYieldHold", IdleWakeKind::PeerYield),
+            ("peerTaskWait", IdleWakeKind::PeerTask),
+            ("checkoutWait", IdleWakeKind::Checkout),
+            ("obstacleWait", IdleWakeKind::Obstacle),
+            ("writeConflict", IdleWakeKind::WriteConflict),
+        ] {
+            assert_eq!(
+                IdleWakePlan::from_step(&step(json!({flag:true})))
+                    .unwrap()
+                    .kind,
+                expected
+            );
+        }
+        assert_eq!(
+            IdleWakePlan::from_step(&step(json!({"retryNotBefore": 123.0})))
+                .unwrap()
+                .kind,
+            IdleWakeKind::Retry
+        );
+    }
+
+    #[test]
+    fn reviewer_backoff_and_verifier_lease_wake_without_execution_steering() {
+        let retry = IdleWakePlan::from_step(&step(json!({
+            "state":"REVIEWING", "retryNotBefore":123.0
+        })))
+        .unwrap();
+        assert_eq!(retry.kind, IdleWakeKind::Retry);
+        assert!(retry.capacity && retry.deadline.is_some());
+        assert!(!retry.steering_eligible());
+        let verifier = IdleWakePlan::from_step(&step(json!({
+            "state":"VERIFYING", "verificationRunning":true
+        })))
+        .unwrap();
+        assert_eq!(verifier.kind, IdleWakeKind::Verification);
+        assert!(!verifier.steering_eligible());
+        for state in [
+            "PAUSED",
+            "CANCELLED",
+            "WAITING_USER",
+            "COMPLETED",
+            "VERIFYING",
+        ] {
+            assert!(IdleWakePlan::from_step(&step(json!({
+                "state":state, "retryNotBefore":123.0
+            })))
+            .is_none());
+        }
+        assert!(
+            IdleWakePlan::from_step(&step(json!({"retryNotBefore":123.0})))
+                .unwrap()
+                .steering_eligible()
+        );
+    }
+
+    #[test]
+    fn ignores_non_idle_steps_and_bounds_retry_deadline() {
+        assert!(IdleWakePlan::from_step(
+            &json!({"state":"EXECUTING", "assignments":[{}], "jobWatchWait":true})
+        )
+        .is_none());
+        let plan = IdleWakePlan::from_step(&step(json!({"retryNotBefore": 1e30}))).unwrap();
+        assert!(plan.deadline.unwrap() <= tokio::time::Instant::now() + Duration::from_secs(3601));
+    }
+}
+
 static RETRY_WINDOW: std::sync::Mutex<Option<cortex_core::scheduler::retry::RetryWindow>> =
     std::sync::Mutex::new(None);
 /// Python reads its lost-worker retry window at call time
@@ -160,6 +354,54 @@ pub fn stderr_tail(redacted: &str) -> String {
     let start = chars.len().saturating_sub(ENDING_STDERR_CHARS);
     chars[start..].iter().collect()
 }
+/// Whether the owner paused or stopped the task after this attempt started. The
+/// attempt's first delivery is its start; a pause recorded earlier belongs to an
+/// earlier attempt. Only the owner's control counts: the runtime's own pauses record
+/// `initiator: runtime`.
+fn owner_pause_after_attempt(
+    db: &rusqlite::Connection,
+    task: &str,
+    attempt: &str,
+) -> CoreResult<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runtime_events p WHERE p.task_id=?1 AND p.type='OWNER_TASK_PAUSED'
+         AND coalesce(json_extract(p.payload_json,'$.initiator'),'owner')='owner'
+         AND p.id>coalesce((SELECT min(id) FROM runtime_events WHERE task_id=?1 AND type='NATIVE_ATTEMPT_DELIVERY'
+            AND json_extract(payload_json,'$.attempt')=?2),
+          (SELECT max(id) FROM runtime_events WHERE task_id=?1)))",
+        (task, attempt),
+        |r| r.get(0),
+    )?)
+}
+
+/// Whether the owner committed a pause or stop of this attempt after it started. The
+/// runtime settles an owner Pause/Stop by cancelling the task pump, so the attempt ends
+/// through the same batch cancellation a service stop uses. Shutdown fences new owner
+/// controls before it drains the drivers, so a record made after the attempt started is
+/// ordered evidence that the owner's cancellation initiated the end, not the service
+/// stop that set the watch by the time the turn settled. A per-worker owner stop is
+/// separate (`WORKER_STOPPED_BY_OWNER`): it cancels the node, so no attempt ending is
+/// recorded for that path.
+fn owner_cancel_committed(
+    db: &rusqlite::Connection,
+    task: &str,
+    channel: &str,
+) -> CoreResult<bool> {
+    use rusqlite::OptionalExtension;
+    let attempt: Option<String> = db
+        .query_row(
+            "SELECT attempt_id FROM trusted_channels WHERE task_id=? AND channel_id=?",
+            (task, channel),
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    match attempt {
+        Some(attempt) => owner_pause_after_attempt(db, task, &attempt),
+        None => Ok(false),
+    }
+}
+
 /// Facts the store holds about how one worker attempt ended: the results it had
 /// refused (count and the last code), a runtime cancel of one of its permission
 /// requests under the read-only rule, a degenerate turn, an owner pause after it
@@ -195,15 +437,7 @@ pub fn worker_ending_facts(
         (task, channel),
         |r| r.get(0),
     )?;
-    let paused: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM runtime_events p WHERE p.task_id=?1 AND p.type='OWNER_TASK_PAUSED'
-         AND coalesce(json_extract(p.payload_json,'$.initiator'),'owner')='owner'
-         AND p.id>coalesce((SELECT min(id) FROM runtime_events WHERE task_id=?1 AND type='NATIVE_ATTEMPT_DELIVERY'
-            AND json_extract(payload_json,'$.attempt')=?2),
-          (SELECT max(id) FROM runtime_events WHERE task_id=?1)))",
-        (task, attempt),
-        |r| r.get(0),
-    )?;
+    let paused = owner_pause_after_attempt(db, task, attempt)?;
     let last_failure: Option<String> = db
         .query_row(
             "SELECT coalesce(json_extract(result_json,'$.failure'),json_extract(result_json,'$.reply.structuredContent.failure'))
@@ -381,7 +615,43 @@ fn unconfirmed_guidance_preemption_is_local_worker_loss() {
         worker_ending_class("native_guidance_preemption_unconfirmed", &facts),
         "worker_lost"
     );
-    assert!(cortex_core::scheduler::retry::infrastructure_class("worker_lost"));
+    assert!(cortex_core::scheduler::retry::infrastructure_class(
+        "worker_lost"
+    ));
+}
+
+/// Revision 25: a service stop that sets the watch after the owner's Pause/Stop was
+/// committed must not relabel the attempt. The owner's control counts only when it was
+/// recorded after the attempt started, and only the owner's control counts.
+#[cfg(test)]
+#[test]
+fn owner_stop_evidence_is_ordered_and_owner_only() {
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "CREATE TABLE trusted_channels (channel_id TEXT PRIMARY KEY, task_id TEXT NOT NULL, attempt_id TEXT);
+         CREATE TABLE runtime_events (id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL,
+             type TEXT NOT NULL, payload_json TEXT NOT NULL);",
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO trusted_channels(channel_id,task_id,attempt_id) VALUES ('ch_worker','t','xa_worker')",
+        [],
+    )
+    .unwrap();
+    // A pause recorded before the attempt started belongs to an earlier attempt.
+    db.execute("INSERT INTO runtime_events(task_id,type,payload_json) VALUES ('t','OWNER_TASK_PAUSED','{\"initiator\":\"owner\"}')", []).unwrap();
+    db.execute("INSERT INTO runtime_events(task_id,type,payload_json) VALUES ('t','NATIVE_ATTEMPT_DELIVERY','{\"attempt\":\"xa_worker\"}')", []).unwrap();
+    assert!(!owner_cancel_committed(&db, "t", "ch_worker").unwrap());
+    // The runtime's own pause is not the owner's decision.
+    db.execute("INSERT INTO runtime_events(task_id,type,payload_json) VALUES ('t','OWNER_TASK_PAUSED','{\"initiator\":\"runtime\"}')", []).unwrap();
+    assert!(!owner_cancel_committed(&db, "t", "ch_worker").unwrap());
+    // The owner's pause after the delivery is the initiating cancellation, even when the
+    // service stop watch is already set by the time the attempt settles.
+    db.execute("INSERT INTO runtime_events(task_id,type,payload_json) VALUES ('t','OWNER_TASK_PAUSED','{\"initiator\":\"owner\"}')", []).unwrap();
+    assert!(owner_cancel_committed(&db, "t", "ch_worker").unwrap());
+    // A channel without an attempt (a coordinator) has no worker ending to attribute.
+    db.execute("INSERT INTO trusted_channels(channel_id,task_id,attempt_id) VALUES ('ch_coordinator','t',NULL)", []).unwrap();
+    assert!(!owner_cancel_committed(&db, "t", "ch_coordinator").unwrap());
 }
 
 mod external_probe;
@@ -442,11 +712,11 @@ mod routes;
 mod turn_limits;
 mod turns;
 mod watchdog;
+pub use routes::{NativeRoutes, UnqualifiedRoutes};
 use turn_limits::{
     OWNER_DECISION_TURN_BOUND, PEER_COORDINATION_TURN_BOUND, SHARED_CONFLICT_TURN_BOUND,
     TECHNICAL_RECOVERY_REPLY_BOUND,
 };
-pub use routes::{NativeRoutes, UnqualifiedRoutes};
 
 /// `history.page` is served from the core projection (see `Service::workspace`
 /// and `native.query`); without it a client never reads the task conversation.
@@ -671,8 +941,16 @@ impl Runtime {
         state: PathBuf,
         shutdown: watch::Sender<bool>,
     ) -> CoreResult<Self> {
-        Self::open_with_shutdown(root, key, project, routes, false, Some(state), Some(shutdown))
-            .map(|(runtime, _)| runtime)
+        Self::open_with_shutdown(
+            root,
+            key,
+            project,
+            routes,
+            false,
+            Some(state),
+            Some(shutdown),
+        )
+        .map(|(runtime, _)| runtime)
     }
     pub(crate) async fn draft_attachments(
         &self,
@@ -944,6 +1222,10 @@ impl Runtime {
             .host
             .executor
             .write(move |db| {
+                // Re-evaluate old execution access cards through the same
+                // scoped diagnosis as a newly failed attempt. This closes only
+                // the obsolete wait, never grants or fabricates access.
+                cortex_core::lifecycle::obstacles::classify_failed_tx(db, &t)?;
                 Ok((
                     cortex_core::lifecycle::obstacles::due_waits(db, &t, now)?,
                     cortex_core::lifecycle::obstacles::claim_environment_rechecks_tx(db, &t, now)?,
@@ -1094,29 +1376,28 @@ impl Runtime {
             return Ok(());
         };
         let t = task.to_owned();
-        let bound: Option<(String, String, String, String)> = self
+        let bound: Option<(String, String, String)> = self
             .host
             .executor
             .read(move |db| {
                 use rusqlite::OptionalExtension;
                 Ok(db
                     .query_row(
-                        "SELECT w.project_id,w.task_id,e.execution_id,r.state FROM workspace_executions e
+                        "SELECT w.project_id,w.task_id,e.execution_id FROM workspace_executions e
                          JOIN workspace_tasks w ON w.task_id=e.task_id AND w.execution_id=e.execution_id
-                         JOIN runtime_tasks r ON r.task_id=e.runtime_task_id WHERE e.runtime_task_id=?",
-                        [&t],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                         JOIN runtime_tasks r ON r.task_id=e.runtime_task_id WHERE e.runtime_task_id=?
+                         AND (r.state IN ('PLANNING','PLAN_READY','RECONCILING','ANSWER_READY')
+                              OR (r.state='WAITING_USER' AND r.blocker=?))",
+                        (&t, cortex_core::lifecycle::reconciliation::ANSWERED),
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                     )
                     .optional()?)
             })?
             .await
             .map_err(|_| CoreError::Refused("native_host_closed"))??;
-        let Some((project, draft, execution, current)) = bound else {
+        let Some((project, draft, execution)) = bound else {
             return Ok(());
         };
-        if !["PLANNING", "PLAN_READY", "RECONCILING", "ANSWER_READY"].contains(&current.as_str()) {
-            return Ok(());
-        }
         let (s, p, d) = (state.clone(), project.clone(), draft.clone());
         let taken =
             tokio::task::spawn_blocking(move || crate::machine::take_queued_messages(&s, &p, &d))
@@ -1219,7 +1500,7 @@ impl Runtime {
         }
         // SessionDriver rebuilds the capsule on its serial writer lane immediately
         // before delivery; never reuse a snapshot captured before replacement.
-        let mut goal=String::from("Coordinator recovery on a new engine session. The prior process has a confirmed terminal observation. Do not replay commands, permissions or claimed deliveries. Continue from the fresh retained-state capsule; missing outcomes remain unresolved. A new plan keeps every goal outcome of the plan in force, listed verbatim in the capsule's plan_summary.outcomes: repeat each id with its exact statement, or send only the id and the runtime fills the recorded statement. Verification commands that are still owed (the capsule's plan_summary.required_verification, argv verbatim) are appended to the plan by the runtime when left out; list them yourself with the same argv.");
+        let mut goal=String::from("Coordinator recovery on a new engine session. The prior process has a confirmed terminal observation. Do not replay commands, permissions or claimed deliveries. Continue from the fresh retained-state capsule. Missing outcomes remain unresolved. Keep repairs, prerequisites and evidence in tasks and checks for existing outcomes. Add only results requested by the owner. A new plan keeps every goal outcome of the plan in force, listed verbatim in the capsule's plan_summary.outcomes: repeat each id with its exact statement, or send only the id and the runtime fills the recorded statement. Verification commands that are still owed (the capsule's plan_summary.required_verification, argv verbatim) are appended to the plan by the runtime when left out; list them yourself with the same argv.");
         goal.push_str(&self.recovery_failure_guidance(task).await?);
         let route = self.coordinator_route(task, None).await?;
         self.drive(task, owner, &goal, route, cancelled, None).await
@@ -1419,28 +1700,38 @@ impl Runtime {
                 }
                 self.serve_checkout_consultation(task, owner, cancelled.clone())
                     .await?;
-                self.serve_routed_question(task, owner, cancelled.clone())
-                    .await?;
+                if self
+                    .serve_routed_question(task, owner, cancelled.clone())
+                    .await?
+                {
+                    // A delivery question relaunches through its answer. A
+                    // changed approach already owns a durable continuation.
+                    return Ok(());
+                }
                 let t = task.to_owned();
-                let (waiting, answered) = self
+                let o = owner.clone();
+                let (waiting, answered, planning_held) = self
                     .host
                     .executor
                     .write(move |db| {
+                        cortex_core::ownership::check_tx(db, &t, &o)?;
+                        let planning_held =
+                            cortex_core::workspace::worktrees::assignments::planning_wait_tx(
+                                db, &t,
+                            )?;
                         let waiting = cortex_core::lifecycle::domain::task_tx(db, &t)?.0
                             == cortex_core::TaskState::WaitingUser;
                         Ok((
                             waiting,
                             waiting && cortex_core::lifecycle::reconciliation::answered(db, &t)?,
+                            planning_held,
                         ))
                     })?
                     .await
                     .map_err(|_| CoreError::Refused("native_host_closed"))??;
-                // An answered task is open and idle: no driver polls for it. The owner's next
-                // message starts the next turn through the ordinary steering path.
-                if answered {
-                    return Ok(());
-                }
-                if !waiting {
+                // An answer is a queue boundary too. With no admitted follow-up,
+                // advance_step returns WAITING_USER and this driver goes idle.
+                if answered || (!waiting && !planning_held) {
                     break;
                 }
                 let (t, o, machine) = (
@@ -1557,22 +1848,8 @@ impl Runtime {
                 // or a write holding) runs no worker turn, so the boundary that would
                 // carry an owner message never comes. Serve the owner's pending messages
                 // with the dedicated steering turn first, on every idle kind alike.
-                let idle_wait = step["state"] == "EXECUTING"
-                    && step["assignments"].as_array().is_some_and(|a| a.is_empty())
-                    && (step["retryNotBefore"].is_number()
-                        || [
-                        "jobWatchWait",
-                        "dependencyDecisionWait",
-                        "preservedWait",
-                        "peerYieldHold",
-                        "obstacleWait",
-                        "peerTaskWait",
-                        "checkoutWait",
-                        "writeConflict",
-                    ]
-                    .iter()
-                    .any(|kind| step[*kind] == true));
-                if idle_wait {
+                let idle_plan = IdleWakePlan::from_step(&step);
+                if idle_plan.is_some_and(IdleWakePlan::steering_eligible) {
                     if let Some(revision) = step["revision"].as_i64() {
                         let watermark = match self
                             .active_steering_watermark(task, revision, failed_through)
@@ -1608,42 +1885,31 @@ impl Runtime {
                         }
                     }
                 }
-                if step["jobWatchWait"] == true {
-                    let mut cancelled = cancelled.clone();
-                    tokio::select! {
-                        _ = self.wake.notified() => {},
-                        _ = cancelled.changed() => {},
-                        _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {},
-                    }
-                    continue;
-                }
-                if step["dependencyDecisionWait"] == true
-                    || step["preservedWait"] == true
-                    || step["verificationRunning"] == true
-                    || step["peerYieldHold"] == true
+                // A turn may have exhausted its snapshot before the last
+                // process or reservation settled. A live driver owns this
+                // recheck: the driverless watchdog cannot perform it.
+                if idle_plan.is_some_and(|plan| plan.kind == IdleWakeKind::DependencyDecision)
+                    && !*cancelled.borrow()
+                    && !*self.stop.borrow()
                 {
-                    let mut cancelled = cancelled.clone();
-                    tokio::select! {
-                        _ = self.wake.notified() => {},
-                        _ = cancelled.changed() => {},
-                        _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {},
+                    let (t, o) = (task.to_owned(), owner.clone());
+                    let sweep = self.host.executor.write(move |db| {
+                        cortex_core::ownership::check_tx(db, &t, &o)?;
+                        cortex_core::lifecycle::waits::dependency::no_progress_tx(db, &t)
+                    });
+                    match sweep {
+                        Err(error) if error.code() == "busy" => {}
+                        result => {
+                            if result?
+                                .await
+                                .map_err(|_| CoreError::Refused("native_host_closed"))??
+                            {
+                                continue;
+                            }
+                        }
                     }
-                    continue;
                 }
-                let retry_at = step["retryNotBefore"].as_f64().map(|deadline| {
-                    let now = cortex_core::scheduler::policy::NativePolicy::default().now_seconds;
-                    tokio::time::Instant::now()
-                        + Duration::from_secs_f64((deadline - now).clamp(0.0, 3600.0))
-                });
-                if step["peerTaskWait"] == true {
-                    let mut cancelled = cancelled.clone();
-                    tokio::select! {
-                        _ = &mut wake => {},
-                        _ = cancelled.changed() => {},
-                        _ = tokio::time::sleep(Duration::from_secs(1)) => {},
-                    }
-                    continue;
-                }
+                let retry_at = idle_plan.and_then(|plan| plan.deadline);
                 if step["checkoutWait"] == true {
                     if self
                         .serve_checkout_consultation(task, owner, cancelled.clone())
@@ -1688,6 +1954,30 @@ impl Runtime {
                         Ok(_) = cancelled.wait_for(|cancelled| *cancelled) => {},
                         Ok(_) = stopped.wait_for(|stopped| *stopped) => {},
                         _ = tokio::time::sleep_until(retry_at.map_or(poll_at, |retry| retry.min(poll_at))) => {},
+                    }
+                    continue;
+                }
+                if let Some(plan) = idle_plan.filter(|plan| {
+                    !matches!(
+                        plan.kind,
+                        IdleWakeKind::Checkout
+                            | IdleWakeKind::Obstacle
+                            | IdleWakeKind::WriteConflict
+                    )
+                }) {
+                    // Every flag-only idle condition shares this one wake contract.
+                    // `wake` and `capacity` were armed before advance_step, so a
+                    // transition racing the classification cannot be lost.
+                    let mut cancelled = cancelled.clone();
+                    let mut stopped = self.stop.subscribe();
+                    let poll_at = tokio::time::Instant::now() + plan.poll;
+                    let deadline = plan.deadline.map_or(poll_at, |retry| retry.min(poll_at));
+                    tokio::select! {
+                        _ = &mut wake => {},
+                        _ = &mut capacity, if plan.capacity => {},
+                        Ok(_) = cancelled.wait_for(|cancelled| *cancelled) => {},
+                        Ok(_) = stopped.wait_for(|stopped| *stopped) => {},
+                        _ = tokio::time::sleep_until(deadline) => {},
                     }
                     continue;
                 }
@@ -1765,6 +2055,9 @@ impl Runtime {
                 // Attempts cancelled for recovery or replanning leave no command running.
                 if step["state"] == "RECOVERING" {
                     self.stop_task_commands(task).await;
+                    if !*cancelled.borrow() {
+                        self.verified_merge_boundary(task, owner).await?;
+                    }
                 }
                 // Continue on the task's coordinator regardless of mode or steering.
                 // Resolve it before recording delivery of any owner messages.
@@ -1844,8 +2137,8 @@ impl Runtime {
                 .filter(|a| !a.is_empty())
                 .ok_or(CoreError::Refused("native_continuation_unavailable"))?;
             // Claimed workers of one batch run their turns concurrently, each with its own
-            // session, channel, write reservation and result. One failing turn, a stale plan
-            // or a cancellation stops the others through `batch`; nothing is dropped mid-turn.
+            // session, channel, write reservation and result. Local failures settle on
+            // their claim. System errors, a stale plan and cancellation stop the batch.
             let (batch, batch_cancelled) = watch::channel(false);
             let stale = std::sync::atomic::AtomicBool::new(false);
             let revision = step["revision"]
@@ -1867,7 +2160,8 @@ impl Runtime {
                     let result = self
                         .run_assignment(task, owner, &assignment, stop, ticket)
                         .await;
-                    self.settle_batch_turn(task, result, batch, stale).await
+                    self.settle_batch_turn(task, revision, result, batch, stale)
+                        .await
                 }
             };
             let mut turns: FuturesUnordered<_> = assignments.iter().cloned().map(turn).collect();
@@ -2268,25 +2562,43 @@ impl Runtime {
         task: &str,
         owner: &OwnerEpoch,
         cancelled: watch::Receiver<bool>,
-    ) -> CoreResult<()> {
+    ) -> CoreResult<bool> {
         use cortex_core::lifecycle::question_routing;
         if *self.stop.borrow() || *cancelled.borrow() {
-            return Ok(());
+            return Ok(false);
         }
         let (t, o) = (task.to_owned(), owner.clone());
-        let request = self
+        let (request, handed_off) = self
             .host
             .executor
-            .write(move |db| question_routing::begin(db, &t, &o))?
+            .write(move |db| {
+                let before = db.total_changes();
+                let request = question_routing::begin(db, &t, &o)?;
+                // A restart can apply an already committed decision here
+                // without admitting a second authoring turn.
+                let handed_off = request.is_none()
+                    && db.total_changes() != before
+                    && (cortex_core::lifecycle::automatic::held(db, &t)?
+                        || db.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM runtime_tasks WHERE task_id=?
+                         AND state='WAITING_USER' AND blocker='delivery_input_required')",
+                            [&t],
+                            |row| row.get::<_, bool>(0),
+                        )?);
+                Ok((request, handed_off))
+            })?
             .await
             .map_err(|_| CoreError::Refused("native_host_closed"))??;
         let Some(request) = request else {
-            return Ok(());
+            return Ok(handed_off);
         };
-        let prompt = format!(
-            "Resolve the technical obstacle in this task using the retained facts and the owner's prior decisions. Use the advertised recovery tool. If the task can proceed, select the available recovery action. If an owner decision is necessary, write the actual question and describe each offered action in the task's language. End the turn once the decision is recorded.\n\n{}",
-            request.packet
-        );
+        let delivery = request.packet["kind"] == "technical_delivery_scope";
+        let guidance = if delivery {
+            "Compare unfinished outcomes against earlier decisions and attempts. If a changed approach is offered, use it only with concrete new evidence and explain how it resolves the failed assumption. Otherwise ask one specific question about the missing input, access boundary or required result. Name the affected work and explain the consequences of each offered choice in the task's language. Never ask whether to retry, waive checks or treat an answer as permission."
+        } else {
+            "Resolve the technical obstacle in this task using the retained facts and the owner's prior decisions. If the task can proceed, select the available recovery action. If an owner decision is necessary, write the actual question and describe each offered action in the task's language."
+        };
+        let prompt = format!("{guidance} Use the advertised recovery tool. End the turn once the decision is recorded.\n\n{}", request.packet);
         let result = self
             .consult_runtime_recovery(
                 task,
@@ -2298,7 +2610,7 @@ impl Runtime {
             )
             .await;
         if *self.stop.borrow() || *cancelled.borrow() {
-            return Ok(());
+            return Ok(false);
         }
         let outcome = match result {
             Ok(Some(decision)) => decision,
@@ -2308,7 +2620,10 @@ impl Runtime {
         let (t, o) = (task.to_owned(), owner.clone());
         self.host
             .executor
-            .write(move |db| question_routing::settle(db, &t, &o, &request.key, &outcome))?
+            .write(move |db| {
+                question_routing::settle(db, &t, &o, &request.key, &outcome)?;
+                Ok(delivery && !question_routing::pending(db, &t)?)
+            })?
             .await
             .map_err(|_| CoreError::Refused("native_host_closed"))?
     }
@@ -2501,7 +2816,7 @@ impl Runtime {
             return Ok(true);
         }
         let node = trigger.node.clone();
-        let prompt = format!("A failed worker needs a scoped handoff. Use the advertised tool for node {}, previous assignment {}, original role {}, read-only {}, objective {}, scope {}, blocker {}. Retry only when the necessary work fits the existing authority. When the evidence shows a repair requires writes beyond that authority, record the reason and needed paths for ordinary coordinator recovery. Leave independent work running. End the turn after the tool accepts the decision.", trigger.node, trigger.assignment, trigger.role, trigger.read_only, trigger.objective, trigger.scope, trigger.blocker);
+        let prompt = format!("A failed worker needs a scoped handoff. Use the advertised tool for node {}, previous assignment {}, original role {}, read-only {}, objective {}, scope {}, blocker {}, classification {}. A refusal of one method does not prove that the goal requires owner access. Diagnose an authorized alternative before requesting owner action. Preserve the goal, completed evidence and existing permissions. Retry only when the necessary work fits the existing authority. When the evidence shows a repair requires writes beyond that authority, record the reason and needed paths for ordinary coordinator recovery. Leave independent work running. End the turn after the tool accepts the decision.", trigger.node, trigger.assignment, trigger.role, trigger.read_only, trigger.objective, trigger.scope, trigger.blocker, trigger.classification);
         let result = async {
             let mut route = self.coordinator_route(task, None).await?;
             route.deadline = route
@@ -2590,6 +2905,7 @@ impl Runtime {
     async fn settle_batch_turn(
         &self,
         task: &str,
+        revision: i64,
         result: CoreResult<()>,
         batch: &watch::Sender<bool>,
         stale: &std::sync::atomic::AtomicBool,
@@ -2605,18 +2921,19 @@ impl Runtime {
                     .executor
                     .write(move |db| cortex_core::lifecycle::domain::task_tx(db, &t))?
                     .await
-                    .map_err(|_| CoreError::Refused("native_host_closed"))??
-                    .0,
+                    .map_err(|_| CoreError::Refused("native_host_closed"))??,
             )
         }
         .await;
         match state {
-            Ok(state) => {
+            Ok((state, current)) => {
                 // A worker proposal can cancel siblings already claimed in this batch.
-                if !matches!(
-                    state,
-                    cortex_core::TaskState::Executing | cortex_core::TaskState::Reviewing
-                ) {
+                if current != revision
+                    || !matches!(
+                        state,
+                        cortex_core::TaskState::Executing | cortex_core::TaskState::Reviewing
+                    )
+                {
                     stale.store(true, std::sync::atomic::Ordering::SeqCst);
                     batch.send_replace(true);
                 }
@@ -2745,6 +3062,22 @@ impl Runtime {
             }
         }
     }
+    // A late worker diagnostic cannot retire a completed or owner-stopped
+    // assignment, or force recovery of its replacement.
+    fn current_worker_claim(
+        db: &rusqlite::Connection,
+        task: &str,
+        revision: i64,
+        assignment: &str,
+    ) -> CoreResult<bool> {
+        Ok(db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM runtime_nodes n JOIN runtime_tasks t USING(task_id)
+              WHERE n.task_id=? AND n.revision=t.revision AND n.revision=? AND n.assignment_ref=?
+                AND t.state IN ('EXECUTING','REVIEWING') AND n.status='running' AND n.result_json IS NULL)",
+            (task, revision, assignment), |r|r.get(0),
+        )?)
+    }
+
     /// Select a route for one claimed assignment, record it and run the worker's turn.
     async fn run_assignment(
         &self,
@@ -2892,24 +3225,37 @@ impl Runtime {
             Err(error) => {
                 if cortex_core::lifecycle::automatic::route_blocked(error.code()) {
                     let t = task.to_owned();
-                    let mut probe = json!({"reason":error.code(),"revision":revision,"role":role,
+                    let a = assignment["assignment_ref"].as_str().unwrap().to_owned();
+                    let o = owner.clone();
+                    let reason = error.code();
+                    let mut probe = json!({"reason":reason,"revision":revision,"role":role,"assignment_ref":a,
                         "node":node,"escalated":escalated,"previous":previous});
                     if !context.block.is_null() {
                         probe["work_kind_block"] = context.block;
                     }
-                    self.host
+                    let deferred = self
+                        .host
                         .executor
                         .write(move |db| {
+                            cortex_core::ownership::check_tx(db, &t, &o)?;
+                            if !Self::current_worker_claim(db, &t, revision, &a)? {
+                                return Ok(true);
+                            }
                             cortex_core::lifecycle::event_tx(
                                 db,
                                 &t,
                                 "NATIVE_WORKER_ROUTE_BLOCKED",
                                 probe,
                             )?;
-                            Ok(())
+                            cortex_core::scheduler::retry::fail_parallel_claim_tx(
+                                db, &t, revision, &a, reason,
+                            )
                         })?
                         .await
                         .map_err(|_| CoreError::Refused("native_host_closed"))??;
+                    if deferred {
+                        return Ok(());
+                    }
                 }
                 return Err(error);
             }
@@ -3018,6 +3364,31 @@ impl Runtime {
         // A degenerate worker turn is replaced by the ordinary lost-worker path.
         match result {
             Err(error) if error.code() == "native_turn_degenerate" => Ok(()),
+            Err(error) if cortex_core::lifecycle::automatic::route_blocked(error.code()) => {
+                let t = task.to_owned();
+                let a = assignment["assignment_ref"].as_str().unwrap().to_owned();
+                let o = owner.clone();
+                let reason = error.code();
+                let deferred = self
+                    .host
+                    .executor
+                    .write(move |db| {
+                        cortex_core::ownership::check_tx(db, &t, &o)?;
+                        if !Self::current_worker_claim(db, &t, revision, &a)? {
+                            return Ok(true);
+                        }
+                        cortex_core::scheduler::retry::fail_parallel_claim_tx(
+                            db, &t, revision, &a, reason,
+                        )
+                    })?
+                    .await
+                    .map_err(|_| CoreError::Refused("native_host_closed"))??;
+                if deferred {
+                    Ok(())
+                } else {
+                    Err(error)
+                }
+            }
             Err(error)
                 if matches!(
                     error.code(),
@@ -3029,7 +3400,7 @@ impl Runtime {
             {
                 let t = task.to_owned();
                 let o = owner.clone();
-                let a = assignment["assignment_ref"].clone();
+                let a = assignment["assignment_ref"].as_str().unwrap().to_owned();
                 let reason = error.code();
                 // Name the budget: required and allowed bytes and the offending image,
                 // so the plan can be split into bounded batches.
@@ -3049,6 +3420,7 @@ impl Runtime {
                         use cortex_core::lifecycle::{domain, event_tx};
                         cortex_core::ownership::check_tx(db, &t, &o)?;
                         if domain::task_tx(db, &t)? != (cortex_core::TaskState::Executing, revision)
+                            || !Self::current_worker_claim(db, &t, revision, &a)?
                         {
                             return Ok(());
                         }
@@ -3062,6 +3434,11 @@ impl Runtime {
                                 "budget":budget,
                             }),
                         )?;
+                        if cortex_core::scheduler::retry::fail_parallel_claim_tx(
+                            db, &t, revision, &a, reason,
+                        )? {
+                            return Ok(());
+                        }
                         if !domain::return_to_coordinator_tx(db, &t, reason)? {
                             domain::stop_tx(db, &t, reason)?;
                         }
@@ -3729,9 +4106,9 @@ impl Service {
 #[cfg(test)]
 mod liveness_tests;
 #[cfg(test)]
-mod watchdog_tests;
-#[cfg(test)]
 mod pump_tests;
+#[cfg(test)]
+mod watchdog_tests;
 
 #[cfg(test)]
 mod discover_probe_tests;

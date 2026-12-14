@@ -453,6 +453,82 @@ fn an_existing_store_gains_the_narration_index_and_statistics_on_a_writable_open
     drop(Store::open(p.key(), OpenMode::LiveReadOnly).unwrap());
 }
 
+/// Additive read projections are optional for inspection and live read-only
+/// opens. A store produced before either projection existed must remain
+/// readable and untouched, while canonical task options retain attachments.
+#[test]
+fn readonly_opens_accept_missing_additive_read_projections() {
+    let p = Project::new();
+    let s = p.open();
+    s.write(|db| {
+        db.execute(
+            "INSERT INTO workspace_projects VALUES ('project',?,'owner','now',1)",
+            [p.0.to_str().unwrap()],
+        )?;
+        db.execute(
+            "INSERT INTO workspace_tasks(task_id,project_id,description,created_at,version) VALUES ('task','project','draft','now',1)",
+            [],
+        )?;
+        db.execute(
+            "INSERT INTO workspace_task_options(task_id,options_json) VALUES ('task',?)",
+            [serde_json::json!({"title":"draft","attachments":[{"path":"a.txt"}]}).to_string()],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    drop(s);
+    let db = Connection::open(p.key().database()).unwrap();
+    db.execute_batch(
+        "DROP TRIGGER IF EXISTS runtime_read_projection_event_insert;
+         DROP TRIGGER IF EXISTS runtime_read_projection_task_delete;
+         DROP TABLE runtime_read_projection;
+         DROP TRIGGER IF EXISTS workspace_task_options_hot_invalidate;
+         DROP TRIGGER IF EXISTS workspace_task_options_hot_invalidate_update;
+         DROP TRIGGER IF EXISTS workspace_task_options_hot_invalidate_delete;
+         DROP TABLE workspace_task_options_hot;
+         PRAGMA wal_checkpoint(TRUNCATE);",
+    )
+    .unwrap();
+    drop(db);
+    let before = std::fs::read(p.key().database()).unwrap();
+    for mode in [OpenMode::InspectImmutable, OpenMode::LiveReadOnly] {
+        let opened = Store::open(p.key(), mode).unwrap();
+        opened
+            .read(|db| {
+                let full = cortex_core::workspace_task_options::read(db, "task")?.unwrap();
+                assert_eq!(full["attachments"][0]["path"], "a.txt");
+                assert_eq!(
+                    db.query_row(
+                        "SELECT count(*) FROM sqlite_master WHERE name IN ('runtime_read_projection','workspace_task_options_hot')",
+                        [],
+                        |r| r.get::<_, i64>(0),
+                    )?,
+                    0
+                );
+                Ok(())
+            })
+            .unwrap();
+    }
+    assert_eq!(before, std::fs::read(p.key().database()).unwrap());
+
+    let reopened = p.open();
+    reopened
+        .read(|db| {
+            assert_eq!(
+                db.query_row(
+                    "SELECT count(*) FROM sqlite_master WHERE name IN ('runtime_read_projection','workspace_task_options_hot')",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )?,
+                2
+            );
+            let full = cortex_core::workspace_task_options::read(db, "task")?.unwrap();
+            assert_eq!(full["attachments"][0]["path"], "a.txt");
+            Ok(())
+        })
+        .unwrap();
+}
+
 #[test]
 fn old_format12_gains_peer_tables_only_on_initialization() {
     let p = Project::new();

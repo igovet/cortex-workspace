@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
 
@@ -145,6 +145,41 @@ pub fn review_source_digest(
         .optional()?)
 }
 
+/// The ordinary ignored-files digest covers metadata. Check receipt-only
+/// inputs by content and mode on the exact checkout used for this verdict.
+pub(crate) fn require_exact_inputs(
+    db: &Connection,
+    task: &str,
+    assignment: &str,
+    source: &serde_json::Value,
+) -> CoreResult<()> {
+    let (path,raw):(String,Option<String>)=db.query_row(
+        "SELECT json_extract(w.plan_json,'$.path'),json_extract(w.plan_json,'$.review_exact_inputs')
+         FROM review_worktrees w JOIN runtime_tasks t USING(task_id)
+         WHERE w.task_id=? AND w.assignment_ref=? AND w.revision=t.revision
+           AND w.source_digest IS NOT NULL AND json_extract(w.plan_json,'$.id')=? AND w.owner_epoch=?",
+         (task,assignment,source["checkout"]["id"].as_str(),source["checkout"]["owner_epoch"].as_i64()),
+         |r|Ok((r.get(0)?,r.get(1)?)),
+    ).optional()?.ok_or(CoreError::Refused("review_revision_unavailable"))?;
+    if source["cwd"] != path || source["checkout"]["root"] != path {
+        return refuse("review_revision_unavailable");
+    }
+    let Some(raw) = raw else {
+        return Ok(());
+    };
+    let exact: BTreeMap<String, super::FileFingerprint> = serde_json::from_str(&raw)?;
+    if exact.len() > checkout::integration::MAX_FILES {
+        return refuse("review_revision_unavailable");
+    }
+    for (name, expected) in exact {
+        if ordinary::exact_review_input(Path::new(&path), &name, None)?.as_ref() != Some(&expected)
+        {
+            return refuse("review_worktree_ignored_input_changed");
+        }
+    }
+    Ok(())
+}
+
 pub fn review_bound(db: &Connection, task: &str, assignment: &str) -> CoreResult<bool> {
     Ok(review_source_digest(db, task, assignment)?.is_some())
 }
@@ -155,6 +190,70 @@ pub fn defer_review(
     owner: &OwnerEpoch,
     assignment: &str,
     reason: &str,
+) -> CoreResult<()> {
+    defer_with_details(tx, task, owner, assignment, json!({"reason": reason}))
+}
+
+/// Keep names, hashes, link targets and other project data out of diagnostics.
+/// The comparison fields are counters and flags from the failed guard itself.
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+#[serde(tag = "reason", content = "comparison")]
+pub enum SnapshotDeferral {
+    #[serde(rename = "review_snapshot_canonical_unobservable")]
+    CanonicalUnobservable,
+    #[serde(rename = "review_snapshot_binding_unavailable")]
+    BindingUnavailable,
+    #[serde(rename = "review_snapshot_observation_incomplete")]
+    ObservationIncomplete,
+    #[serde(rename = "review_snapshot_head_mismatch")]
+    HeadMismatch,
+    #[serde(rename = "review_snapshot_inventory_mismatch")]
+    InventoryMismatch {
+        canonical_only: usize,
+        private_only: usize,
+        changed: usize,
+        empty_directory_differences: usize,
+        index_changed: bool,
+    },
+    #[serde(rename = "review_snapshot_bound_paths_unsupported")]
+    BoundPathsUnsupported { required: usize, unsupported: usize },
+    #[serde(rename = "review_snapshot_bound_paths_mismatch")]
+    BoundPathsMismatch {
+        required: usize,
+        canonical_only: usize,
+        private_only: usize,
+        content_changed: usize,
+        mode_only: usize,
+        private_unsupported: usize,
+        canonical_changed_since_inventory: usize,
+    },
+}
+
+pub fn defer_snapshot(
+    tx: &Transaction<'_>,
+    task: &str,
+    owner: &OwnerEpoch,
+    assignment: &str,
+    reason: SnapshotDeferral,
+) -> CoreResult<()> {
+    let mut details = serde_json::to_value(reason)?;
+    if matches!(
+        reason,
+        SnapshotDeferral::InventoryMismatch { .. } | SnapshotDeferral::BoundPathsMismatch { .. }
+    ) {
+        details["canonical_writer_active"] = json!(
+            crate::scheduler::policy::canonical_writer_active_tx(tx, task)?
+        );
+    }
+    defer_with_details(tx, task, owner, assignment, details)
+}
+
+fn defer_with_details(
+    tx: &Transaction<'_>,
+    task: &str,
+    owner: &OwnerEpoch,
+    assignment: &str,
+    mut details: serde_json::Value,
 ) -> CoreResult<()> {
     let (revision, node) = active(tx, task, owner, assignment)?;
     require_unlaunched(tx, task, assignment)?;
@@ -180,22 +279,13 @@ pub fn defer_review(
          WHERE task_id=? AND revision=? AND node_id=?",
         (task, revision, &node),
     )?;
-    event_tx(
-        tx,
-        task,
-        "REVIEW_WORKTREE_DEFERRED",
-        json!({"revision":revision,"node":node,"assignment_ref":assignment,"reason":reason}),
-    )?;
+    details["revision"] = json!(revision);
+    details["node"] = json!(node);
+    details["assignment_ref"] = json!(assignment);
+    event_tx(tx, task, "REVIEW_WORKTREE_DEFERRED", details.clone())?;
     if let Some(checkout) = retained {
-        event_tx(
-            tx,
-            task,
-            "REVIEW_WORKTREE_RETAINED",
-            json!({
-                "revision":revision,"node":node,"assignment_ref":assignment,
-                "checkout_id":checkout,"reason":reason
-            }),
-        )?;
+        details["checkout_id"] = json!(checkout);
+        event_tx(tx, task, "REVIEW_WORKTREE_RETAINED", details)?;
     }
     Ok(())
 }
@@ -340,7 +430,18 @@ impl Snapshot<'_> {
                 Ok(())
             },
         )?;
-        self.record(store, &mut rows)
+        for (path, expected) in &self.plan.review_exact_inputs {
+            let state = ordinary::exact_review_input(canonical, path, Some(&self.plan.path))?;
+            if state.as_ref() != Some(expected) {
+                return refuse("review_worktree_ignored_input_changed");
+            }
+            rows.push((path.clone(), serde_json::to_string(&state)?));
+        }
+        self.record(store, &mut rows)?;
+        if let Some(directories) = &self.plan.review_empty_directories {
+            ordinary::align_review_directories(&self.plan.path, directories)?;
+        }
+        Ok(())
     }
 
     fn verify(&self, db: &Connection, root: &Path, expected: usize) -> CoreResult<()> {
@@ -367,20 +468,49 @@ impl Snapshot<'_> {
                 Ok(())
             },
         )?;
+        for (path, version) in &self.plan.review_exact_inputs {
+            if ordinary::exact_review_input(root, path, None)?.as_ref() != Some(version)
+                || super::baseline_lookup(db, self.task, &self.plan.id, path)?
+                    .flatten()
+                    .as_ref()
+                    != Some(version)
+            {
+                return refuse("review_worktree_source_changed");
+            }
+            matched += 1;
+        }
         if expected != matched {
             return refuse("review_worktree_source_changed");
+        }
+        if let Some(directories) = &self.plan.review_empty_directories {
+            if ordinary::review_empty_directories(root)? != *directories {
+                return refuse("review_worktree_source_changed");
+            }
         }
         Ok(())
     }
 
-    /// The canonical checkout may keep changing while an independent writer works
-    /// in it; the private copy is the immutable input. Only the files under the
-    /// reviewed task's declared scope must still match what was copied, so a
-    /// change inside the reviewed change set is never silently reviewed as old
-    /// bytes. Every other file is outside the review. The packet binding checks
-    /// the task's own files (or the whole checkout when no change list exists)
-    /// against the destination when the review starts and when it completes.
+    /// Pin the same files as review admission. Re-reading the entire canonical
+    /// inventory here can race with a disjoint writer even inside a declared
+    /// directory. The private copy itself always passes the full journal check.
     fn verify_pinned(&self, db: &Connection, root: &Path) -> CoreResult<()> {
+        for (path, expected) in &self.plan.review_exact_inputs {
+            if ordinary::exact_review_input(root, path, None)?.as_ref() != Some(expected) {
+                return refuse("review_worktree_ignored_input_changed");
+            }
+        }
+        if let Some(paths) = crate::lifecycle::reconciliation::review_lease_files(db, self.task)?
+            .filter(|paths| !paths.is_empty())
+        {
+            let compare = |path: &str, version| {
+                let expected = super::baseline_lookup(db, self.task, &self.plan.id, path)?;
+                if version != expected.flatten() {
+                    return refuse("review_worktree_source_changed");
+                }
+                Ok(())
+            };
+            return ordinary::visit_review_paths(root, &self.plan.base_sha, &paths, compare);
+        }
         if self.scope.is_empty() {
             return Ok(());
         }
@@ -442,6 +572,19 @@ impl Snapshot<'_> {
         ] {
             append(&mut hash, field);
         }
+        if let Some(directories) = &self.plan.review_empty_directories {
+            append(&mut hash, "empty-directory-inventory-v1");
+            for path in directories {
+                append(&mut hash, path);
+            }
+        }
+        if !self.plan.review_exact_inputs.is_empty() {
+            append(&mut hash, "review-exact-inputs-v1");
+            append(
+                &mut hash,
+                &serde_json::to_string(&self.plan.review_exact_inputs)?,
+            );
+        }
         let mut query = db.prepare(
             "SELECT path,fingerprint_json FROM assignment_worktree_baseline_files
              WHERE task_id=? AND checkout_id=? ORDER BY path",
@@ -465,6 +608,63 @@ impl Snapshot<'_> {
         }
         Ok((format!("{:x}", hash.finalize()), count))
     }
+}
+
+/// A historical ignored input is admissible by exact identity only. A path
+/// seen by a command, a scope or an earlier plan cannot grant access. Match
+/// the latest write to its completed worker request before reading any bytes.
+fn exact_review_inputs(
+    db: &Connection,
+    task: &str,
+    assignment: &str,
+    paths: &BTreeSet<String>,
+) -> CoreResult<BTreeMap<String, String>> {
+    let scope: String = db.query_row(
+        "SELECT n.scope_json FROM runtime_nodes n JOIN runtime_tasks t USING(task_id)
+         WHERE n.task_id=? AND n.revision=t.revision AND n.assignment_ref=? AND n.stage='review'",
+        (task, assignment),
+        |r| r.get(0),
+    )?;
+    let scope: Vec<String> = serde_json::from_str(&scope)?;
+    let mut query = db.prepare(
+        "WITH latest AS (
+           SELECT json_extract(payload_json,'$.path') AS path, max(id) AS id
+           FROM runtime_events WHERE task_id=?1 AND type IN ('NATIVE_PROJECT_WRITTEN','NATIVE_PROJECT_CHANGED')
+             AND json_extract(payload_json,'$.path') IN (SELECT value FROM json_each(?2))
+           GROUP BY 1
+         )
+         SELECT l.path,json_extract(e.payload_json,'$.sha256')
+         FROM latest l JOIN runtime_events e ON e.id=l.id AND e.task_id=?1
+         JOIN trusted_channels c ON c.task_id=e.task_id AND c.channel_id=json_extract(e.payload_json,'$.channel_id')
+         JOIN runtime_requests r ON r.task_id=c.task_id AND r.actor=c.channel_id
+             AND r.request_key=json_extract(e.payload_json,'$.request_key')
+         WHERE e.actor='runtime' AND e.type='NATIVE_PROJECT_WRITTEN'
+           AND c.role='worker' AND c.assignment_id IS NOT NULL
+           AND r.operation IN ('project_write','project_edit') AND r.operation=json_extract(e.payload_json,'$.operation')
+           AND json_extract(r.result_json,'$.revision')=json_extract(e.payload_json,'$.revision')
+           AND json_extract(r.result_json,'$.complete')=1 AND json_extract(r.result_json,'$.reply.isError')=0
+           AND json_extract(r.result_json,'$.reply.structuredContent.path')=l.path
+           AND json_extract(r.result_json,'$.reply.structuredContent.sha256')=json_extract(e.payload_json,'$.sha256')",
+    )?;
+    let writes = query
+        .query_map((task, serde_json::to_string(paths)?), |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?
+        .collect::<Result<BTreeMap<_, _>, _>>()?;
+    for path in paths {
+        if crate::store::owner_file_leases::RelativePath::new(path).is_err()
+            || crate::access::credential_file(path)
+            || !scope
+                .iter()
+                .any(|entry| crate::scheduler::policy::scope_covers(entry, path))
+            || !writes
+                .get(path)
+                .is_some_and(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return refuse("review_worktree_ignored_input_outside_scope");
+        }
+    }
+    Ok(writes)
 }
 
 /// Persist the exact snapshot and witnessed checkout before an engine may use it.
@@ -499,6 +699,21 @@ pub fn provision_review(
     if let Some(prior) = prior {
         return Ok(prior);
     }
+    // Do not turn an ignored receipt into a directory scope or a file lease.
+    let paths = store
+        .read(|db| crate::lifecycle::reconciliation::review_snapshot_candidates(db, task))?
+        .ok_or(CoreError::Refused("review_worktree_unsupported_scope"))?;
+    let ignored = ordinary::ignored_review_inputs(&target, &scope, &paths)?;
+    let mut exact = BTreeMap::new();
+    if !ignored.is_empty() {
+        let writes = store.read(|db| exact_review_inputs(db, task, assignment, &ignored))?;
+        for (path, hash) in writes {
+            let version = ordinary::exact_review_input(&target, &path, None)?
+                .filter(|(_, observed)| *observed == hash)
+                .ok_or(CoreError::Refused("review_worktree_ignored_input_changed"))?;
+            exact.insert(path, version);
+        }
+    }
     let head = checkout::rework_base(&target, None, true)?;
     let reference = ordinary::documented_ref(&target)?;
     let root_digest = crate::digest(target.as_os_str().as_encoded_bytes());
@@ -507,6 +722,8 @@ pub fn provision_review(
     plan.ordinary_target_root = Some(root_digest.clone());
     plan.ordinary_target_ref = Some(reference.clone());
     plan.ordinary_declared_scope = Some(scope.clone());
+    plan.review_empty_directories = Some(ordinary::review_empty_directories(&target)?);
+    plan.review_exact_inputs = exact;
     let _supported = ordinary::review_index(&target, &head, None)?;
     let encoded = serde_json::to_string(&plan)?;
     let snapshot = Snapshot {
@@ -570,6 +787,16 @@ pub fn provision_review(
     plan.verify_initial(logical, &witness)?;
     store.write(|db| {
         snapshot.check(db)?;
+        if !ignored.is_empty() {
+            let writes = exact_review_inputs(db, task, assignment, &ignored)?;
+            if plan
+                .review_exact_inputs
+                .iter()
+                .any(|(path, (_, hash))| writes.get(path) != Some(hash))
+            {
+                return refuse("review_worktree_ignored_input_changed");
+            }
+        }
         if db.execute(
             "UPDATE review_worktrees SET source_digest=?
              WHERE task_id=? AND revision=? AND node_id=? AND assignment_ref=? AND owner_epoch=?
@@ -594,7 +821,8 @@ pub fn provision_review(
             "REVIEW_WORKTREE_BOUND",
             json!({
                 "revision":revision, "node":node, "assignment_ref":assignment,
-                "checkout_id":plan.id, "source_digest":digest
+                "checkout_id":plan.id, "source_digest":digest,
+                "exact_ignored_inputs":plan.review_exact_inputs.len()
             }),
         )?;
         Ok(())
@@ -689,10 +917,25 @@ fn check_namespace(
         } else {
             return refuse("review_worktree_cleanup_unobserved");
         };
-        if !query.query_row(
-            (snapshot.task, &snapshot.plan.id, file, before, after),
-            |row| row.get::<_, bool>(0),
-        )? {
+        let known_directory = kind.is_dir()
+            && snapshot
+                .plan
+                .review_empty_directories
+                .as_ref()
+                .is_some_and(|directories| {
+                    directories.iter().any(|directory| {
+                        directory == name
+                            || directory
+                                .strip_prefix(name)
+                                .is_some_and(|rest| rest.starts_with('/'))
+                    })
+                });
+        if !known_directory
+            && !query.query_row(
+                (snapshot.task, &snapshot.plan.id, file, before, after),
+                |row| row.get::<_, bool>(0),
+            )?
+        {
             return refuse("review_worktree_cleanup_unobserved");
         }
         if kind.is_dir() {

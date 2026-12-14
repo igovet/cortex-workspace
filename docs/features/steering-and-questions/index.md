@@ -18,7 +18,14 @@ While the coordinator decides how to proceed, Workspace shows that the
 coordinator is deciding the next step. The owner's decision appears when the
 runtime records the question.
 
+After a restart, the [question router](../../../crates/cortex-core/src/lifecycle/question_routing.rs)
+checks whether the coordinator already committed a decision for the active
+request and its latest unsettled admission. It applies a matching decision
+once before scheduling another turn. The earlier channel stays revoked.
+
 The coordinator requests a user question through the advertised `user_question_request` schema. The runtime atomically records its delivery receipt, pending question, resume phase and `WAITING_USER` transition before contacting the ACP client. Supported clients receive the existing elicitation form; other clients receive the question and options as ordinary chat text. A declined, cancelled or timed-out elicitation leaves the question open. Each question includes the context the owner needs to decide, with choice-specific consequences shown alongside the options. Each member of a batch carries its own explanation. Cortex stores this text with the question, so it is available when the form opens and when a pending question is restored. In Workspace, resuming a task paused on a question restores the same wait; it does not start another engine turn. Decision history is paged by both card count and encoded bytes so long answers do not hide the next question. The cursor stays tied to one decision revision, and each card is returned whole. The optional Markdown description appears below each question heading, including each member of a batch. It carries the circumstances, evidence and consequences that help the owner choose. When a choice depends on inspecting files, the description names each verified variant and its path in backticks and says what to compare. Option details state what each answer does. Russian worker-question translation preserves these paths in the saved card. A failed translation turn or an invalid translation gets up to two retries with the same source. If translation remains unavailable, or the source exceeds the translation service’s input limit, the worker opens the ordinary question in its original language. A batch retains each question, description, topic, option order and recommendation. For a failed assignment with a previously recorded untranslated question, the blocked-node coordinator can prepare the decision. If that turn times out, the runtime uses the retained source question. Workspace also restores an existing generic fallback card when its opening matches one retained source question from that assignment and revision. The owner can answer it under the same question ID after reopening the task. Workspace opens available checkout files via its existing link handling and offers the path when a file cannot be opened. Reopening uses the stored heading and description. Older questions continue to display their original text. ACP clients with a single question text field receive the heading and description together. Workspace attributes a question to its recorded coordinator, worker role, or runtime source, including after an answer or reopen. An existing answer reused by a batch keeps the attribution of its original question. Older questions without source evidence have no author label. For a normal coordinator or worker question, the asker supplies one recommended option by its 1-based position, independently for each member of a batch. Cortex refuses a missing or out-of-list recommendation before opening the question. Workspace marks it beside the label; Neither client preselects it. Labels, answer identities and custom answers stay unchanged, and older questions without recommendation metadata still display. Exact skill proposals keep their approval/decline pair and recommend approval unless explicitly marked otherwise; runtime stop questions retain the runtime's own recommendation. No recommendation counts as an answer. The runtime marks one answer in its own fixed-answer questions the same way (retry now after an infrastructure interruption, retry later after a broken loop). Plain ACP clients receive the recommended option with a visible suffix on its label, " (Recommended)" or " (рекомендую)" by task language; the answer identity is unchanged. Workspace shows "Recommended": its interface is English whatever the task language.
+
+When board and conversation updates arrive out of order, the Workspace webview keeps answered and superseded questions closed across the sidebar, question cards and composer.
 
 Only an answer recorded against that exact question resumes the requesting
 phase. A completed worker-local question (or complete batch) also restores the
@@ -28,6 +35,23 @@ decisions do not reset it. This marker never acknowledges a removed failed
 verification command; that requires an answer to a task-global question asked
 after the removal, or an exact complete passing verification rerun. Exact retries preserve the original question identity; changed deliveries
 with the same key fail.
+
+If the service restarts while a worker awaits an owner decision, the original
+question stays available. The scheduler waits for the entire batch before
+retrying that worker. Other ready steps can run while the owner answers.
+A failure in another step cannot send the task back to planning and cancel
+this wait. Once all answers are recorded, the replacement worker can recover
+them by asking the same question with the same options, descriptions and
+topics in the same order. Command waits follow their own receipt recovery path.
+An answer cannot clear an uncertain command effect. The scheduler checks the
+stopped attempt's receipts before it schedules a replacement.
+
+An older store may still contain an open question after a replacement worker
+reported a result. Workspace shows that question as superseded and excludes it
+from pending decisions and owner waits. The scheduler cancels the obsolete
+wait and its unanswered questions on the next recovery pass. A retry of the
+same node cannot reopen them. Recorded answers and other workers' questions
+remain intact.
 
 After three planning prompts without a structured proposal, the runtime asks a
 recovery question with `structured_proposal_missing`. The second and third
@@ -142,7 +166,7 @@ After that acknowledgement, the live chat echo is one user bubble per answered q
 
 The "Other..." field permits a custom answer for each question. Dismissing/cancelling a form does not invent an answer, and the open question can be presented again during recovery. For legacy scalar cards lacking an exact question identity, the provider retains the native option path. A free-text legacy question may use an instructional card action to expose "Other..."; selecting that action is not an answer and leaves the durable wait open.
 
-A task-global coordinator question still needs an exact answer to its pending question; multiple independently open questions require explicit `/cortex-answer` selection. Text fallback prefixes each question with its current open-list number and separates blocks with a blank line. Both display and command lookup use creation order, immutable batch-member order for tied timestamps, then id as a final tie-breaker. Answering removes a member from the open list, so remaining numbers change; use the latest displayed list. Worker assignment-local questions resume the matching assignment/session when its bound channel permits; a recovered channel without retained session metadata uses task-global recovery instead, without promising same-session continuation. Cancelled or superseded questions cannot be revived by late replies. Other ACP hosts may lack structured forms and receive question/options as chat text: neither the runtime nor plugin can force every model to ask a question or every host to render a UI form.
+A task-global coordinator question still needs an exact answer to its pending question; multiple independently open questions require explicit `/cortex-answer` selection. Text fallback prefixes each question with its current open-list number and separates blocks with a blank line. Both display and command lookup use creation order, immutable batch-member order for tied timestamps, then id as a final tie-breaker. Answering removes a member from the open list, so remaining numbers change; use the latest displayed list. Worker questions resume the matching assignment and session when the bound channel permits. A recovered worker channel without a session binding cannot open a question. Cancelled or superseded questions cannot be revived by late replies. Other ACP hosts may lack structured forms and receive question/options as chat text: neither the runtime nor plugin can force every model to ask a question or every host to render a UI form.
 
 `/cortex-stop` persists cancellation before process cleanup. Cancellation is
 idempotent, fences late runtime results and prevents completion. Engine process
@@ -205,8 +229,9 @@ attempt binding, so the worker's card can say why it has no result.
 
 On the native desktop host the stopped driver has already exited, so a committed Continue relaunches
 the coordinator from the retained state, and a service restart resumes a Continue whose relaunch it
-interrupted. If the relaunch fails again, the task asks a new stop question with that reason instead
-of waiting in recovery. A native recovery with a recorded reason, or whose owned processes all
+interrupted. If the coordinator relaunch fails again, technical recovery diagnoses
+the recorded reason and retains the original request instead of asking the same
+continuation question. A native recovery with a recorded reason, or whose owned processes all
 settled, is shown to the owner as waiting for them, with Stop and Close task available. A
 recovery without that evidence stays unconfirmed.
 
@@ -319,8 +344,11 @@ scheduler picks up the amended work. The accepted change is published to the
 visible plan without waiting for those workers to finish. A tool refusal is not
 a plan change. If a source-bound amendment is refused and not corrected in the
 same turn, its owner message stays pending for the normal boundary even when
-there is a visible reply. Targeted guidance reuses cancel-and-next-prompt on that worker's own
-session, never overlaps prompts and never cancels siblings. Repeated stable action keys
+there is a visible reply. Targeted guidance uses cancel-and-next-prompt on the
+exact worker session and does not overlap prompts. A local cancel send is not an
+engine acknowledgment or proof of guidance delivery. The runtime records the
+send and the original prompt's outcome separately; it can send a new prompt on
+the same session only after the original settles successfully. Repeated stable action keys
 and identical instructions are deduplicated, and guidance for a completed or foreign
 attempt is refused. The queue receipt is not delivery; a replacement attempt does not
 inherit it. The steering turn offers only read and steering tools:
@@ -346,7 +374,9 @@ or finish after addressing an informational message.
 ### Confirming a narrower scope
 
 A coordinator can bring an owner’s explicit removal of existing outcomes to the
-ordinary planning boundary. The runtime shows the exact outcomes and
+ordinary planning boundary. Each proposed exclusion must match a direct target
+of the latest owner instruction for the current plan. If any target is unclear,
+the runtime shows the exact outcomes and
 outcome-specific checks in the existing owner question. The owner’s confirmation
 is bound to the recorded message and plan revision. A replacement plan removes
 the confirmed exclusions and their execution dependencies. The runtime keeps
@@ -398,8 +428,10 @@ wait for another steering reply after expiry; it still waits for the owned
 settlement. A full guidance reader queue delays delivery rather than ending
 a worker's active prompt or assignment-local question wait. Cortex records the
 original prompt's disposition when guidance needs an ACP cancel. If the
-cancel or reply remains unconfirmed and the process is observed to exit,
-recovery retries that worker assignment. Other workers continue.
+cancel or reply remains unconfirmed, recovery fences the target and retries that
+worker assignment only after managed teardown and its command outcomes settle.
+A cancelled guidance reply is not delivery. If settlement is unconfirmed, the
+replacement is not released. Other workers continue.
 
 For a worker's question, the coordinator's reply interval starts when the
 service observes the ACP prompt write for that exact consultation. Waiting
@@ -468,7 +500,7 @@ cancelled work (`task_not_resumable`). Workspace's explicit
 [Return for rework](../../cortex-workspace/local-task-execution.md#return-for-rework)
 action is separate and requires a fresh plan.
 
-If capture races with the end of that turn, the provider still acknowledges it for that turn, and the agent starts a background continuation using the same source identity so the queued message is still processed once, in order, after the turn (and any worker it started) finishes. A session loaded before coordinator recovery retains its old ownership epoch until the replacement opens; a queued message may use the replacement epoch only while this process has an active turn for that exact host session and a matching coordinator channel. A different owner or an ended turn is refused rather than adopting the database's newer epoch. An image or uploaded file is resolved and staged exactly as it would be for an ordinary new-turn `session/prompt` (capped at 10 MiB per block, 10 MiB per message); an oversized or unreadable image is refused before capture, same as a first prompt. Any other result makes it cancel that turn (`session/cancel`) and resend the message as a new prompt. A `session/cancel` followed by a `session/prompt` on the same session is treated as steering, not Stop: the cancelled coordinator turn ends, running workers continue, and the prompt is applied as steering. A lone `session/cancel` pauses the task only if no such prompt follows within a 5-second grace window (`DEFAULT_HOST_CANCEL_GRACE_SECONDS`). So when the provider cannot queue a message, it fails the send instead of returning a result. An attachment kind this queue path does not carry (a forge/review/GitHub attachment, for instance) and a failed config acknowledgment both do this. Nothing reaches Cortex. The current turn and its workers keep running, and the user can send the message again. An explicit Stop (a lone `session/cancel` that is not followed by a prompt, after the grace window) or `/cortex-stop` remains an interruption: the former moves the task to RECOVERING and fences unfinished work; the latter permanently cancels it. A worker that steering leaves running keeps a running card (see [worker cards across steering](#worker-cards-across-steering)). Worker questions are assignment-local persisted waits. The worker ends its tool turn without an incomplete result; after a real answer, the runtime resumes that same assignment and attempt with the next prompt in the same healthy engine session. Sibling work can continue. The answer counts as delivered when that turn ends normally on a still-current channel, when the attempt records its result, or when the engine made any tool call through the channel during the answer's turn. A call in that turn can itself end the assignment (a replan request cancels it and closes the resuming wait as `cancelled`); the answer is then settled, not reported as `native_answer_delivery_unconfirmed` (`SessionDriver::continue_answer` in `crates/workspace-service/src/native_sessions.rs`). The worker is not reprovisioned and the coordinator does not need to submit a replacement plan for this ordinary question flow. Multiple open worker questions require explicit selection; decline, timeout or a text-only host response leaves the wait open. Stop, cancellation, replan or loss of the owning session can cancel or orphan a wait; process-loss recovery may replace the worker rather than continue its old session. These worker waits are distinct from the coordinator's task-global `WAITING_USER` question described above. If a recovered worker channel has no retained engine-session binding, ordinary tools still use their normal authority checks and its question uses task-global `WAITING_USER` recovery instead. The exact answer resumes the saved execution/review phase, without a guarantee of continuing the original session. Access-decision continuation still requires a retained session binding.
+If capture races with the end of that turn, the provider still acknowledges it for that turn, and the agent starts a background continuation using the same source identity so the queued message is still processed once, in order, after the turn (and any worker it started) finishes. A session loaded before coordinator recovery retains its old ownership epoch until the replacement opens; a queued message may use the replacement epoch only while this process has an active turn for that exact host session and a matching coordinator channel. A different owner or an ended turn is refused rather than adopting the database's newer epoch. An image or uploaded file is resolved and staged exactly as it would be for an ordinary new-turn `session/prompt` (capped at 10 MiB per block, 10 MiB per message); an oversized or unreadable image is refused before capture, same as a first prompt. Any other result makes it cancel that turn (`session/cancel`) and resend the message as a new prompt. A `session/cancel` followed by a `session/prompt` on the same session is treated as steering, not Stop: the cancelled coordinator turn ends, running workers continue, and the prompt is applied as steering. A lone `session/cancel` pauses the task only if no such prompt follows within a 5-second grace window (`DEFAULT_HOST_CANCEL_GRACE_SECONDS`). So when the provider cannot queue a message, it fails the send instead of returning a result. An attachment kind this queue path does not carry (a forge/review/GitHub attachment, for instance) and a failed config acknowledgment both do this. Nothing reaches Cortex. The current turn and its workers keep running, and the user can send the message again. An explicit Stop (a lone `session/cancel` that is not followed by a prompt, after the grace window) or `/cortex-stop` remains an interruption: the former moves the task to RECOVERING and fences unfinished work; the latter permanently cancels it. A worker that steering leaves running keeps a running card (see [worker cards across steering](#worker-cards-across-steering)). Worker questions are assignment-local persisted waits. The worker ends its tool turn without an incomplete result; after a real answer, the runtime resumes that same assignment and attempt with the next prompt in the same healthy engine session. Sibling work can continue. The answer counts as delivered when that turn ends normally on a still-current channel, when the attempt records its result, or when the engine made any tool call through the channel during the answer's turn. A call in that turn can itself end the assignment (a replan request cancels it and closes the resuming wait as `cancelled`); the answer is then settled, not reported as `native_answer_delivery_unconfirmed` (`SessionDriver::continue_answer` in `crates/workspace-service/src/native_sessions.rs`). The worker is not reprovisioned and the coordinator does not need to submit a replacement plan for this ordinary question flow. Multiple open worker questions require explicit selection; decline, timeout or a text-only host response leaves the wait open. Stop, cancellation, replan or loss of the owning session can cancel or orphan a wait; process-loss recovery may replace the worker rather than continue its old session. These worker waits are distinct from the coordinator's task-global `WAITING_USER` question described above. If a recovered worker channel has no retained engine-session binding, ordinary tools still use their normal authority checks. `ask_question` returns `worker_question_session_required` without opening a request or wait, changing the task phase, or pausing siblings. Access-decision continuation still requires a retained session binding.
 
 Workers may also request additional exact project paths needed for their
 assignment. Safe requests are granted only after runtime validation against role,

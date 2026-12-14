@@ -632,6 +632,7 @@ pub async fn delete_sprint(
     let _lock = Lock::new(state, "machine.lock")?;
     let mut product = context::product(root, state, project, git).await?;
     let id = string(p, "sprintId")?;
+    settings::idle(state, project, id, &_lock)?;
     let index = product["sprints"]
         .as_array()
         .ok_or_else(invalid)?
@@ -694,11 +695,11 @@ pub async fn delete_sprint(
         for task in &members {
             let row:Option<Option<String>>=db.query_row("SELECT execution_id FROM workspace_tasks WHERE project_id=? AND task_id=?",(project,task),|r|r.get(0)).optional()?;
             let Some(execution)=row else {continue;};
-            let raw:Option<String>=db.query_row("SELECT options_json FROM workspace_task_options WHERE task_id=?",[task],|r|r.get(0)).optional()?;
-            let mut options:Value=serde_json::from_str(raw.as_deref().unwrap_or("{}"))?;
+            let mut options:Value = cortex_core::workspace_task_options::read_tx(db, task)?
+                .unwrap_or_else(|| json!({}));
             if !options.is_object() {return Err(CoreError::Refused("state_unreadable"));}
             options["deletingSprint"]=json!(id);
-            db.execute("INSERT INTO workspace_task_options VALUES (?,?) ON CONFLICT(task_id) DO UPDATE SET options_json=excluded.options_json",(task,options.to_string()))?;
+            cortex_core::workspace_task_options::write_tx(db, task, &options)?;
             if let Some(execution)=execution {
                 let state:Option<Option<String>>=db.query_row("SELECT r.state FROM workspace_executions e LEFT JOIN runtime_tasks r ON r.task_id=e.runtime_task_id WHERE e.execution_id=?",[&execution],|r|r.get(0)).optional()?;
                 if !matches!(state.flatten().as_deref(),Some("COMPLETED"|"FAILED"|"CANCELLED")) {ids.push(execution);}

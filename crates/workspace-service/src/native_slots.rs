@@ -61,6 +61,18 @@ pub(crate) struct Limiter {
     changed: Notify,
 }
 
+/// A pending admission can be dropped by a timeout or cancellation at any await.
+pub(crate) struct Waiting {
+    limiter: Arc<Limiter>,
+    limits: Vec<(String, Limits)>,
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        self.limiter.waiting(&self.limits, -1);
+    }
+}
+
 /// One held session slot. Dropping it frees the slot on every key it counted.
 pub(crate) struct SessionSlot {
     limiter: Arc<Limiter>,
@@ -131,10 +143,9 @@ impl Limiter {
             }
             let Some(rpm) = l.rpm else { continue };
             if entry.requests.len() >= rpm as usize {
-                let free = entry
-                    .requests
-                    .front()
-                    .map_or(WINDOW, |at| WINDOW.saturating_sub(now.saturating_duration_since(*at)));
+                let free = entry.requests.front().map_or(WINDOW, |at| {
+                    WINDOW.saturating_sub(now.saturating_duration_since(*at))
+                });
                 wait = Some(wait.map_or(free, |w| w.max(free)));
             }
         }
@@ -168,6 +179,18 @@ impl Limiter {
         }
     }
 
+    pub(crate) fn count_wait(self: &Arc<Self>, limits: Vec<(String, Limits)>) -> Waiting {
+        self.waiting(&limits, 1);
+        Waiting {
+            limiter: self.clone(),
+            limits,
+        }
+    }
+
+    pub(crate) fn released(&self) -> tokio::sync::futures::Notified<'_> {
+        self.changed.notified()
+    }
+
     /// Wait for a session slot. `limits` is re-read each pass so an owner edit
     /// takes effect for waiters; `watch` returns an error to stop waiting, and
     /// `on_wait` is called once with the reason when the first wait begins.
@@ -177,27 +200,21 @@ impl Limiter {
         watch: impl Fn() -> Option<CoreError>,
         mut on_wait: impl FnMut(&'static str),
     ) -> CoreResult<SessionSlot> {
-        let mut told = false;
-        let mut counted: Vec<(String, Limits)> = Vec::new();
-        let result = loop {
+        let mut counted = None;
+        loop {
             let changed = self.changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
             if let Some(error) = watch() {
                 break Err(error);
             }
-            let current = match limits() {
-                Ok(l) => l,
-                Err(e) => break Err(e),
-            };
+            let current = limits()?;
             match self.try_session(&current) {
                 Ok(slot) => break Ok(slot),
                 Err(_) => {
-                    if !told {
-                        told = true;
+                    if counted.is_none() {
                         on_wait(SLOT_REASON);
-                        self.waiting(&current, 1);
-                        counted = current;
+                        counted = Some(self.count_wait(current));
                     }
                 }
             }
@@ -205,11 +222,7 @@ impl Limiter {
                 () = &mut changed => {}
                 () = tokio::time::sleep(RECHECK) => {}
             }
-        };
-        if told {
-            self.waiting(&counted, -1);
         }
-        result
     }
 
     /// Wait for one request entry on the target's rate window.
@@ -219,34 +232,24 @@ impl Limiter {
         watch: impl Fn() -> Option<CoreError>,
         mut on_wait: impl FnMut(&'static str),
     ) -> CoreResult<()> {
-        let mut told = false;
-        let mut counted: Vec<(String, Limits)> = Vec::new();
-        let result = loop {
+        let mut counted = None;
+        loop {
             if let Some(error) = watch() {
                 break Err(error);
             }
-            let current = match limits() {
-                Ok(l) => l,
-                Err(e) => break Err(e),
-            };
+            let current = limits()?;
             match self.try_request(&current, tokio::time::Instant::now().into_std()) {
                 Ok(()) => break Ok(()),
                 Err(Blocked::Rate(wait)) => {
-                    if !told {
-                        told = true;
+                    if counted.is_none() {
                         on_wait(RPM_REASON);
-                        self.waiting(&current, 1);
-                        counted = current;
+                        counted = Some(self.count_wait(current));
                     }
                     tokio::time::sleep(wait.min(RECHECK)).await;
                 }
                 Err(Blocked::Slots) => unreachable!("requests never wait for slots"),
             }
-        };
-        if told {
-            self.waiting(&counted, -1);
         }
-        result
     }
 
     /// Live counts for Settings: every limited key with its use, waiters and limits.
@@ -299,7 +302,9 @@ fn environment_of(home: &Path) -> Option<RouteEnvironment> {
 /// Remember where this machine's settings live. Called when a session route is
 /// resolved; until then (and for a launch of any other home) nothing is limited.
 pub(crate) fn register(environment: &RouteEnvironment) {
-    machine(&environment.home, |m| m.environment = Some(environment.clone()));
+    machine(&environment.home, |m| {
+        m.environment = Some(environment.clone())
+    });
 }
 
 fn now_epoch() -> f64 {
@@ -335,7 +340,11 @@ fn plan_of(environment: &RouteEnvironment, provider: &str, now: f64) -> Option<S
 }
 
 /// Run `f` on the persisted learned ceilings of this machine.
-fn with_learned<R>(environment: &RouteEnvironment, now: f64, f: impl FnOnce(&mut auto::Learned) -> R) -> R {
+fn with_learned<R>(
+    environment: &RouteEnvironment,
+    now: f64,
+    f: impl FnOnce(&mut auto::Learned) -> R,
+) -> R {
     let dir = auto::state_dir(&environment.state);
     let mut guard = LEARNED.lock().unwrap_or_else(|e| e.into_inner());
     let learned = guard
@@ -353,7 +362,9 @@ fn provider_limits(
     now: f64,
 ) -> (Limits, Sources) {
     let plan = plan_of(environment, provider, now);
-    let found = with_learned(environment, now, |l| auto::resolve(plan.as_deref(), l, provider, now));
+    let found = with_learned(environment, now, |l| {
+        auto::resolve(plan.as_deref(), l, provider, now)
+    });
     merge(manual, &found)
 }
 
@@ -366,14 +377,24 @@ fn merge(manual: Limits, found: &auto::Auto) -> (Limits, Sources) {
     };
     let (max_slots, slots) = pick(manual.max_slots, &found.slots);
     let (rpm, rpm_source) = pick(manual.rpm, &found.rpm);
-    (Limits { max_slots, rpm }, Sources { slots, rpm: rpm_source })
+    (
+        Limits { max_slots, rpm },
+        Sources {
+            slots,
+            rpm: rpm_source,
+        },
+    )
 }
 
 /// The limits that apply to `engine`/`model` now, from a fresh read of the owner's
 /// document and what this machine found out. An unreadable document refuses:
 /// ignoring it would exceed a plan limit. The provider's own key is always present,
 /// so its sessions and requests are counted even while it has no limit.
-pub(crate) fn limits_of(home: &Path, engine: &str, model: &str) -> CoreResult<Vec<(String, Limits)>> {
+pub(crate) fn limits_of(
+    home: &Path,
+    engine: &str,
+    model: &str,
+) -> CoreResult<Vec<(String, Limits)>> {
     let Some(environment) = environment_of(home) else {
         return Ok(Vec::new());
     };
@@ -393,7 +414,12 @@ pub(crate) fn limits_of(home: &Path, engine: &str, model: &str) -> CoreResult<Ve
 
 /// A rate-limit refusal from `engine`/`model`'s provider: lower and persist its
 /// learned ceiling. Other refusals (quota, authentication) are not rate signals.
-pub(crate) fn observe_provider_limit(home: &Path, engine: &str, model: &str, limit: cortex_engine::ProviderLimit) {
+pub(crate) fn observe_provider_limit(
+    home: &Path,
+    engine: &str,
+    model: &str,
+    limit: cortex_engine::ProviderLimit,
+) {
     if limit.kind != cortex_engine::LimitKind::Rate {
         return;
     }
@@ -470,7 +496,9 @@ pub(crate) fn snapshot_with(
         }
         let (engine, model) = provider
             .split_once('/')
-            .map_or((provider.as_str(), String::new()), |(e, rest)| (e, format!("{rest}/m")));
+            .map_or((provider.as_str(), String::new()), |(e, rest)| {
+                (e, format!("{rest}/m"))
+            });
         let manual = availability
             .limits(engine, &model)
             .into_iter()
@@ -499,9 +527,18 @@ mod tests {
     fn manual_limits_win_over_found_ones_and_empty_means_auto() {
         let found = auto::Auto {
             slots: auto::tier_of(Some("Go")),
-            rpm: Some((12, "auto: 12 per minute learned from rate-limit errors".into())),
+            rpm: Some((
+                12,
+                "auto: 12 per minute learned from rate-limit errors".into(),
+            )),
         };
-        let (l, s) = merge(Limits { max_slots: Some(3), rpm: None }, &found);
+        let (l, s) = merge(
+            Limits {
+                max_slots: Some(3),
+                rpm: None,
+            },
+            &found,
+        );
         assert_eq!((l.max_slots, l.rpm), (Some(3), Some(12)));
         assert_eq!(s.slots.as_deref(), Some("manual"));
         assert!(s.rpm.unwrap().starts_with("auto: 12"));
@@ -520,13 +557,18 @@ mod tests {
         let _b = limiter.try_session(&l).unwrap();
         limiter.try_request(&l, Instant::now()).unwrap();
         assert_eq!(limiter.usage("provider:codex-acp"), (2, 1));
-        assert!(limiter.snapshot().is_empty(), "unlimited rows are not listed");
+        assert!(
+            limiter.snapshot().is_empty(),
+            "unlimited rows are not listed"
+        );
     }
 
     #[test]
     fn no_limit_never_waits() {
         let limiter = Arc::new(Limiter::default());
-        let slots: Vec<_> = (0..100).map(|_| limiter.try_session(&[]).unwrap()).collect();
+        let slots: Vec<_> = (0..100)
+            .map(|_| limiter.try_session(&[]).unwrap())
+            .collect();
         assert_eq!(slots.len(), 100);
         assert!(limiter.try_request(&[], Instant::now()).is_ok());
         assert!(limiter.snapshot().is_empty());
@@ -547,8 +589,20 @@ mod tests {
         let limiter = Arc::new(Limiter::default());
         let both = |model_cap| {
             vec![
-                ("provider:p".to_owned(), Limits { max_slots: Some(3), rpm: None }),
-                ("model:p/m".to_owned(), Limits { max_slots: Some(model_cap), rpm: None }),
+                (
+                    "provider:p".to_owned(),
+                    Limits {
+                        max_slots: Some(3),
+                        rpm: None,
+                    },
+                ),
+                (
+                    "model:p/m".to_owned(),
+                    Limits {
+                        max_slots: Some(model_cap),
+                        rpm: None,
+                    },
+                ),
             ]
         };
         let a = limiter.try_session(&both(1)).unwrap();
@@ -568,13 +622,17 @@ mod tests {
         let l = limits("model:p/m", None, Some(2));
         let start = Instant::now();
         assert!(limiter.try_request(&l, start).is_ok());
-        assert!(limiter.try_request(&l, start + Duration::from_secs(10)).is_ok());
+        assert!(limiter
+            .try_request(&l, start + Duration::from_secs(10))
+            .is_ok());
         assert_eq!(
             limiter.try_request(&l, start + Duration::from_secs(20)),
             Err(Blocked::Rate(Duration::from_secs(40)))
         );
         // The first entry leaves the window; the second still counts.
-        assert!(limiter.try_request(&l, start + Duration::from_secs(61)).is_ok());
+        assert!(limiter
+            .try_request(&l, start + Duration::from_secs(61))
+            .is_ok());
         assert!(matches!(
             limiter.try_request(&l, start + Duration::from_secs(62)),
             Err(Blocked::Rate(_))
@@ -633,8 +691,40 @@ mod tests {
         tokio::time::sleep(Duration::from_secs(1)).await;
         stop.store(true, std::sync::atomic::Ordering::SeqCst);
         let error = task.await.unwrap().unwrap();
-        assert!(matches!(error, CoreError::Refused("native_task_interrupted")));
+        assert!(matches!(
+            error,
+            CoreError::Refused("native_task_interrupted")
+        ));
         assert_eq!(limiter.snapshot()[0]["waiting"], 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dropping_pending_session_and_request_removes_each_waiter() {
+        let limiter = Arc::new(Limiter::default());
+        let mut keys = limits("provider:p", Some(1), Some(1));
+        keys.extend(limits("model:p/m", Some(1), Some(1)));
+        let _held = limiter.try_session(&keys).unwrap();
+        limiter
+            .try_request(&keys, tokio::time::Instant::now().into_std())
+            .unwrap();
+        let mut session = Box::pin(limiter.session(|| Ok(keys.clone()), || None, |_| {}));
+        let mut request = Box::pin(limiter.request(|| Ok(keys.clone()), || None, |_| {}));
+        assert!(futures::poll!(&mut session).is_pending());
+        assert!(futures::poll!(&mut request).is_pending());
+        let check = |waiting: u32| {
+            let rows = limiter.snapshot();
+            assert_eq!(rows.len(), 2);
+            for row in rows {
+                assert_eq!(row["waiting"], waiting);
+                assert_eq!(row["active"], 1);
+                assert_eq!(row["requestsLastMinute"], 1);
+            }
+        };
+        check(2);
+        drop(session);
+        check(1);
+        drop(request);
+        check(0);
     }
 
     #[tokio::test(start_paused = true)]
@@ -643,7 +733,10 @@ mod tests {
         let l = limits("model:p/m", None, Some(1));
         let started = tokio::time::Instant::now();
         for _ in 0..2 {
-            limiter.request(|| Ok(l.clone()), || None, |_| {}).await.unwrap();
+            limiter
+                .request(|| Ok(l.clone()), || None, |_| {})
+                .await
+                .unwrap();
         }
         assert!(started.elapsed() >= Duration::from_secs(60));
     }

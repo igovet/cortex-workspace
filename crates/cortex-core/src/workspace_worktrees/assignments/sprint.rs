@@ -296,9 +296,8 @@ fn ordinary_peer_blocks(
 /// A peer's unstarted node is ready by its dependencies and the scheduler holds its
 /// claim for `waiter` (the same blocker a stop or wait would name for that node).
 fn waits_only_on(db: &Connection, peer: &Peer, node: &str, waiter: &str) -> CoreResult<bool> {
-    Ok(policy::write_conflict(db, &peer.task)?.is_some_and(|conflict| {
-        conflict["node"] == node && conflict["holder_task"] == waiter
-    }))
+    Ok(policy::write_conflict(db, &peer.task)?
+        .is_some_and(|conflict| conflict["node"] == node && conflict["holder_task"] == waiter))
 }
 
 /// Tasks admitted earlier into this task's sprint batch that have not released their

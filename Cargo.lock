@@ -10911,6 +10911,7 @@ dependencies = [
  "serde_json",
  "sha1_smol",
  "sha2 0.10.9",
+ "syn 2.0.119",
  "tokio",
  "workspace-protocol",
  "workspace-remote",

@@ -117,6 +117,12 @@ for the defaults and machine settings.
 
 ## Conversation loading and order
 
+The desktop board and conversation use the current execution’s worker
+session to update activity, even when only history changes. A working
+worker with no recorded wait clears the fallback **Waiting for runtime
+activity** message. Reconnecting requires fresh session evidence. Worker
+updates leave the board’s read marks unchanged.
+
 In the webview, opening a started task can show the first available history messages while the backward search and decision read continue. Decision cards wait for matching confirmation. Worker and result facts load separately; their controls wait for that read without delaying the conversation. The conversation opens at the bottom. Scroll up to load older history without losing your place. If the first window cuts through the only reply, Workspace reads farther back. If the reply still doesn't fit, it points to earlier history rather than showing the reply with its beginning missing.
 
 Recently closed conversations keep a bounded cache of confirmed history. Large conversations keep nearby pages around the reading position when possible, or around the latest messages if the feed was following. Returning shows the retained view while it checks the cursor; older or newer pages remain available. The client accounts for page size as history arrives, not by serializing the conversation when switching away. Cache limits can evict a conversation, and an individual page too large for the budget falls back to a later reload.
@@ -1728,9 +1734,9 @@ the squash, the same confirmation brings it in once more; after two updates it i
 released. Each decision (armed, accepted, released, completed) is recorded as a
 `WORKSPACE_FINISH_CONFIRMATION` runtime event.
 
-Meanwhile the dialog and the task status say **Updating from <target>… Cortex will
-merge when checks pass** (or **Updating from <target>…** once the confirmation was
-released), or **Waiting for your answer in the conversation** while a question is
+Meanwhile the dialog and the task status say **Updating from <target>… then merging
+automatically when checks pass** (or **Updating from <target>…** once the confirmation
+was released), or **Waiting for your answer in the conversation** while a question is
 open, and the dialog offers no Confirm. Without an armed confirmation, Finish is
 available again when the new result is ready; the target is changed only by the
 squash. A handoff that comes back unresolved, or a request that could not be
@@ -1747,9 +1753,9 @@ the squash runs at once beside the task: only the squash's own files are committ
 (`git commit --only`), the task's staged and unstaged files stay exactly as they
 are, and Git itself still refuses to overwrite any file the task changed. If some
 overlap, the owner's confirmation (method, target, message, delete-folder choice)
-is recorded on the merge as `merge.queuedSquash`, the dialog and the task status say
-**Cortex will merge into <target> as soon as «<task>» finishes writing N files**,
-and the same squash runs by itself on the first pass after those files are released
+is recorded on the merge as `merge.queuedSquash`, the dialog says **The merge into
+<target> will run as soon as «<task>» finishes writing N files**, and the same squash
+runs by itself on the first pass after those files are released
 (every runtime task event of the project wakes that pass). A queued squash that can
 no longer run is released with its reason; `WORKSPACE_FINISH_CONFIRMATION` records
 queueing and release.
@@ -1761,6 +1767,22 @@ with the reason "You cancelled the queued merge"). A released squash shows its
 reason in plain words and the Merge entry points return; a completed one becomes
 the normal **Merged into <target>** result.
 
+The original confirmation, its queued Git operation and a cancellation each
+retain a request identity. A cancellation applies to the displayed queue
+entry and supplies both `requestId` and `queuedSquashRef`. A replay checks
+the saved result before attempting Git. An older queue without a stable
+dispatch key requires inspection. If dispatch
+was recorded but the outcome is unknown, inspect Git history before taking
+another action. A released or consumed queue record alone does not block
+cleanup, rework or closing a sprint.
+
+Hybrid frees the parallel batch when its members reach Ready to merge.
+Automatic waits for Done. A standalone Finish stays active while fresh checks
+run after the target moves. In a shared worktree, automatic integration checks
+the current sprint mode, queue authority and the member commits before merging
+the verified revision. Rework before landing stays on the shared branch.
+After landing, returning members share a new round based on the prior target.
+
 The owner's **Update from <target>** takes the same route when it stops at
 conflicts: the service marks the merge `merge.finishUpdate` with `origin: update`
 (no confirmation is armed), and the runtime hands it to the task's coordinator with
@@ -1769,24 +1791,27 @@ The owner never has to press **Hand to the app**.
 
 While the coordinator has such a merge (before the runtime's handoff lands, while it
 is active, or while its delivery is reconciled), every place that would assign the
-work to the owner says instead **Cortex is resolving N conflicts from updating with
-<target>. Nothing is needed from you.** with a small spinner: the task page strip, the
+work to the owner says instead **Resolving N conflicts from updating with <target>
+automatically. Nothing is needed from you.** with a small spinner: the task page strip, the
 Changes panel, the result card, Work details and the project's Git page. The task
 sits in Working rather than Needs you, the conflict files read **Resolving**, Request
 changes and the request-changes note of the message box are not offered, and the
 choice buttons of the conflict view are fenced. **Resolve it myself…** in the Changes
 panel shows the manual merge controls. The runtime's own prompts to the coordinator
 (the merge handoff and the fresh-check request) appear in the conversation as one
-runtime line, such as **Cortex handed the merge conflicts to the coordinator**, never
+runtime line, such as **Merge conflicts handed to the coordinator for automatic
+resolution**, never
 as the owner's message.
 
 The conflict view follows its own width. Below about 900 px the file list sits above
 the code; Ours and Theirs stack once a side would be narrower than 280 px, Base is
 shown only with **Show base**, and each side keeps whole lines and scrolls sideways.
-File paths shorten in the middle and show in full on hover. A file the service could
-not preview (too large, binary, or a type or mode change) shows one notice instead
-of columns, for a large file **This file is too large to preview here. Cortex
-resolves it; or open it in your editor.**, with **Open in the editor**.
+File paths shorten in the middle, keeping the file name; while the folders are cut,
+the Workspace tooltip (hover or keyboard focus) shows the whole path, never a native
+browser title. A file the service could not preview (too large, binary, or a type or
+mode change) shows one notice instead of columns, for a large file **This file is too
+large to preview here. It is being resolved automatically; or open it in your
+editor.**, with **Open in the editor**.
 
 **Delete worktree folder** is also available when the worktree's only local work is
 the uncommitted accepted result (same content witness, no Git
@@ -1945,6 +1970,31 @@ The owner confirms squash merge into a local target branch. Dirty target checkou
 1. Open the conflict in **Changes**. To resolve it yourself, choose and stage an available text version, or edit and stage the resolution with Git. Add/delete, symlink, binary, mode and oversized conflicts may require Git or an editor. Use **Finish merge** after staging; it checks the full index and remains available for a confirmed stopped merge even if no paths are displayed. **Abort merge** is available only when the service can confirm it is safe to abort the saved operation.
 2. To involve Cortex, choose **Hand to the app…** and confirm. Detection alone never dispatches Cortex. (A conflict stopped by a project Pull has its own owner-consented handoff, described under [Git actions](#git-actions-and-the-project-pull-handoff).) The service binds the handoff to the saved source and target commits and sends the coordinator a Git-index manifest: JSON-quoted paths as data, not instructions, with explicit completeness and truncation flags. The manifest contains no file contents. A recorded handoff does not prove delivery or progress. **Stop resolution** requests a stop. Once stop, refusal or failure is confirmed and Git still holds the saved stopped merge, manual Finish and Abort return. If the outcome is unclear, use **Inspect merge state**: it rechecks the saved state without sending another prompt or committing, and manual writes stay blocked while the outcome cannot be confirmed. On confirmed Cortex completion, the service can finish the exact saved merge when Git and the staged resolution validate it.
 3. Whether you or Cortex finish, review the diff and select **Request fresh checks**. Independent review and runtime verification are not requested automatically, even in an automatic sprint. The request is bound to the resolved revision; if it cannot be confirmed, inspect rather than sending it again. **Requested** is not evidence that checks started or passed. Earlier checks cannot certify the resolution. Current passing evidence is required before integration, which still requires separate owner confirmation.
+
+After a replan or service restart, the coordinator and execution workers can
+continue a confirmed, delivered handoff in the same task checkout. Cortex
+compares the active operation with Git and shows the original conflict paths
+alongside the paths still unresolved. Staged resolutions stay in place.
+The coordinator uses earlier answers for decisions they cover and can ask
+about an unresolved difference in behavior. A stopped or replaced handoff
+cannot restart this way. For an older handoff without a saved marker identity,
+Cortex also checks the exact request digest and rejects a Git merge marker
+changed after the handoff.
+
+If you pause the task during execution of a confirmed **Finish**, the task stays paused
+until you choose **Resume**. Cortex then rechecks the original confirmation,
+handoff and Git operation, just as it does after a runtime recovery pause.
+**Resume** grants no new permission. **Stop resolution** cancels the
+handoff. Once conflicts are staged, a worker
+can inspect the resolution and report evidence. Cortex handles the local
+commit and any integration covered by your original confirmation.
+
+If work remains after verification, Cortex can finish the local merge before
+the coordinator plans that work. Independent review must approve the resolution
+and all required checks must pass. Cortex then checks that the files, staged
+index and merge operation still match. If the service stops during the commit,
+it checks Git for the expected tree and both parents before reporting success.
+It does not repeat the commit. The target branch stays unchanged.
 
 ### Saved merges from an earlier version
 
@@ -2516,20 +2566,42 @@ For an untitled draft, the app asks the machine to name it after saving
 (`product.task` `generate_title`). The machine starts
 a background job and answers at once with its id; saving and starting never wait
 for naming. Until a title is saved, the description's first sentence (at most 60
-characters) is shown. The title is written by the cheapest model of the
-connection whose plan limit is the least used, as described in
-[short model texts](#short-model-texts). The prompt asks for at most eight words in
+characters) is shown. The title uses the configured auxiliary route or the
+automatic light route described in [short model texts](#short-model-texts). The prompt asks for at most eight words in
 the language of the task text; the stored title is one line of at most 80
 characters.
 
-When no route, hardened engine session or usable answer is available within the 25-second budget,
-the job saves the description label with `titleState: "failed"`, and the task
-shows "Title not generated" with Retry. Retry starts one new job. A job is never
-repeated by itself, so a restart or a lost reply never repeats a possibly billed
-call. The title is saved only under a free `machine.lock`: the job tries again
-for up to 20 seconds in the background and then drops its title instead of
-waiting or reporting busy. It never replaces a title the owner wrote (a rename
-or a draft title, `titleState: "user"`) and never writes over a purged task.
+Each attempt starts the shared [short-text admission](#short-model-texts) deadline
+of up to 120 seconds when it joins the queue for a title/draft permit, then has a
+separate 25-second run budget.
+
+A retryable failure is retried in the background, up to three attempts in all,
+5 seconds after the first such failure and 15 seconds after the second. Only a
+retryable pre-dispatch failure (`short_text_capacity_timeout` while queued for a
+permit, `engine_start_busy` or `waiting_for_memory`), or a completed reply with no
+usable title (`no_answer`, `unusable_answer`), is retried. A timeout, a policy or hardening
+refusal, and an ambiguous transport failure are terminal, because the call may
+already have been used or its result cannot be trusted. The description label
+stays shown while the job is pending. A retry is a new attempt of the same
+claimed job, never a replay of an uncertain dispatch.
+
+On terminal failure, including when retries run out, the job saves the
+description label with `titleState: "failed"`. Only then does the webview show
+"Title not generated", with no Retry control. Manual rename remains available.
+The webview watches the same job for up to ten minutes. When a later attempt
+saves a generated title, the normal project refresh replaces the description
+label in place. Losing the poll or reaching its deadline neither marks the title
+failed nor starts another job.
+
+The job records its id, the description label and `titleState: "pending"` under
+a free `machine.lock` before any model call, so a duplicate request, a restart
+or a lost reply never repeats a possibly billed call. The claim and terminal
+save each wait for a free lock for up to 20 seconds in the background. If the
+save cannot take the lock, it drops its result. The job checks for an owner title
+or a purge before another attempt and again at save time. It never replaces a
+rename or a draft title (`titleState: "user"`) and never writes over a purged
+task. If the volatile job entry is lost before a terminal save, the description
+label stays in place. Polling reports `unknown_job` and nothing is replayed.
 
 A materialized sprint task is named by its plan item's own title: joining the
 sprint (`product.task` `sprint` with `title`) records it as the task's title with
@@ -2542,17 +2614,24 @@ Sprint item naming does not use the initial-title wire option.
 A new sprint is created without a title (`title: null`) and shown by the label of
 its description. Right after `product.sprint` `create` saves it, the service starts the
 same kind of background job for the sprint and returns its id as `titleJobId` next to
-`sprintId`; creating never waits for it, and every client (desktop, phone) gets the
-result. The job uses the same route choice as task titles (cheapest model of the
-connection whose plan limit is the least used, so Haiku or Luna by current usage) and a
-sprint prompt: at most eight words summarizing the whole sprint text, in its language.
+`sprintId` without waiting for it. It selects a route using the same rules as
+task titles and asks for at most eight words summarizing the whole sprint text
+in its language.
 The title is saved with `titleState: "generated"` only while the sprint has no title
 and no owner rename (`product.sprint` `patch` with `title` records `titleState: "user"`).
-Without a route or a usable answer nothing is saved: the sprint keeps showing the label of its
-first sentence, and a retry stays possible. `product.task` `generate_sprint_title`
-(`{sprintId}`; workspace command `generate_sprint_title`) starts one new job; it answers
-`{"jobId":null,"skipped":"owner_title"}` for a sprint that is already named. `short_text_poll`
-reads a sprint job with `sprintId`. When the job ends the app rereads the project.
+The job waits in the same bounded admission as a task title (up to 120 seconds
+from joining the two-permit queue through provider gates, a start slot and
+memory headroom, then its 25-second run budget), but it does not retry itself:
+one job makes one attempt. When the admission deadline expires
+(`short_text_capacity_timeout`), or there is no route or usable answer, nothing
+is saved: the sprint keeps showing the label of its first sentence, and an
+explicit new request stays possible. `product.task`
+`generate_sprint_title` (`{sprintId}`; workspace command
+`generate_sprint_title`) starts one new job; it answers
+`{"jobId":null,"skipped":"owner_title"}` for a sprint that is already named.
+The webview polls both automatic and explicit sprint title jobs for up to
+three minutes using `short_text_poll` with `sprintId`. A terminal reply
+refreshes the project. Polling does not retry the job.
 
 ## Short model texts
 
@@ -2599,25 +2678,53 @@ summary with `push_summary_too_long` before running Git, never shortening it.
   used). It receives one text prompt. Every permission request is answered with
   the reject option (or cancelled when none is offered), and a permission
   request or any tool call makes the answer unusable. Only the agent's message
-  text is kept. The whole run, engine start included, has a 25-second budget;
-  the engine is then shut down and its process group reaped. The session has
-  no runtime task or channel, writes nothing to a project store, takes no
-  `machine.lock` and never appears in a task's history. At most two runs go at
-  once; a job over that uses its fallback text.
-- Jobs: `generate_title`, `generate_sprint_title`, `draft_integration_text`, `draft_checkout_commit` and
-  `draft_push_summary` return `{"jobId"}`. `short_text_poll` takes the job ID and,
-  for task-bound jobs only, the task ID. A finished job reports `source`
+  text is kept. Each title or Git draft attempt starts one admission deadline of
+  up to 120 seconds when it joins the queue for a title/draft permit: first for
+  one of the service's two permits, then for provider session and request
+  limits, then for a host engine-start slot and memory headroom. A third attempt
+  waits in that queue within the same deadline instead of failing at once; the
+  wait holds no provider or host lease, and the deadline does not restart.
+  Reaching the deadline while queued returns `short_text_capacity_timeout`. Only
+  after the provider gates clear can a short text take the shared host admission
+  turn. While it holds that turn, new ordinary engine starts queue behind it; a
+  running start is not preempted. The critical memory floor still applies, and a
+  text waiting for memory holds no start slot. The turn is released when admission succeeds or the wait ends.
+  The run, including engine startup, has a separate 25-second budget (20 seconds
+  for separate Auto classification). The separate Auto classifier takes no
+  title/draft permit and uses the same 120-second provider and host admission
+  with its own 20-second run. The engine is then shut down and reaped. The session
+  has no runtime task or channel, writes nothing to a project store, takes no
+  `machine.lock` and never appears in a task's history. The service limits
+  its title and Git draft runs to two at a time; a task title treats
+  `short_text_capacity_timeout` as retryable, and a sprint title or Git draft
+  falls back. Side chat and worker-question translation keep their own
+  interactive bounds.
+- Retries: only an automatic task title retries. One job makes at most three
+  attempts, with 5 seconds after the first retryable failure and 15 seconds
+  after the second. The retryable and terminal categories are listed under
+  [automatic task titles](#automatic-task-titles). Sprint titles, Git drafts and
+  the separate Auto classification make one attempt. The configured admission,
+  run, backoff, title-claim and title-save budgets total about eight minutes
+  before engine teardown and other overhead; this is not a wall-clock guarantee.
+- Jobs: `generate_title`, `generate_sprint_title`, `draft_integration_text`,
+  `draft_checkout_commit` and `draft_push_summary` can return a `jobId`.
+  `short_text_poll` takes that ID, with `taskId` for a task-bound job or
+  `sprintId` for sprint naming. A terminal draft reply can carry `source`
   (`model`, `fallback`, `template` for unmatched PR drafts, or `saved` for a
-  PR body from Push), `reason` and `route` (when a model route was selected).
-  Draft actions return without waiting for generation. An unavailable route,
-  unreadable input, timeout, refusal or unusable answer leaves editable text
-  and a reason; no alternate model is tried. Title persistence can take
-  `machine.lock` in the background. Jobs live in memory for ten minutes; after
-  a restart a poll is refused as `unknown_job` and no job is replayed.
+  PR body from Push), `reason` and `route`. The webview polls sprint title and
+  Git draft jobs for up to three minutes, and task titles for up to ten. These
+  are observer budgets: expiry does not cancel or redispatch a service job.
+  An unavailable route, unreadable input, timeout, refusal or unusable
+  answer leaves the Git draft editable, with a reason; no alternate model
+  is tried. Title persistence can take `machine.lock` in the background.
+  A completed task title remains readable from the saved task after the
+  in-memory entry is gone. Without a live job or a saved terminal title,
+  polling reports `unknown_job`; the call is not replayed.
 - Diagnostics: `short-text.log` in the service log folder records
-  `short_text_selected`, `short_text_generated`, `short_text_fallback` and `short_text_saved_push` with
-  purpose, engine, model, connection id, tier, plan reading, choice reason,
-  outcome code and duration. It never records a prompt, a description, a diff
+  `short_text_selected`, `short_text_generated`, `short_text_fallback`,
+  `short_text_retry` (attempt, outcome and backoff) and `short_text_saved_push`
+  with purpose, engine, model, connection id, tier, plan reading, choice
+  reason, outcome code and duration. It never records a prompt, a description, a diff
   or an answer.
 
 ## File mentions, commands and skills in a message

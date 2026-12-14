@@ -117,6 +117,40 @@ fn failed_non_review_specialist_handoff_keeps_exact_blocker_for_coordinator() {
     .unwrap();
 }
 
+#[test]
+fn worker_local_handoff_preserves_sibling_progress_and_old_revision() {
+    let p = Project::new();
+    let s = p.open();
+    TaskMachine::new(&s).create("t", "goal", "owner").unwrap();
+    s.write(|db| {
+        db.execute("UPDATE runtime_tasks SET state='EXECUTING',revision=1 WHERE task_id='t'", [])?;
+        db.execute("INSERT INTO runtime_nodes VALUES ('t',0,'historical','worker-backend-dev','Historical','[]','[]','execution','running','old-a',NULL)", [])?;
+        db.execute("INSERT INTO runtime_nodes VALUES ('t',1,'failed-worker','worker-backend-dev','Failed','[]','[]','execution','failed','a1',NULL)", [])?;
+        db.execute("INSERT INTO runtime_nodes VALUES ('t',1,'independent','worker-frontend-dev','Independent','[]','[]','execution','running','a2',NULL)", [])?;
+        db.execute("INSERT INTO runtime_nodes VALUES ('t',1,'blocked','worker-backend-dev','Blocked','[\"failed-worker\"]','[]','execution','pending',NULL,NULL)", [])?;
+        let handoff = || return_to_coordinator_for_tx(db, "t", "worker_failed", Some("failed-worker"), Value::Null);
+        for status in ["running", "pending"] {
+            db.execute("UPDATE runtime_nodes SET status=? WHERE node_id='independent'", [status])?;
+            assert!(!handoff()?);
+            assert_eq!(task_tx(db,"t")?.0,TaskState::Executing);
+            assert_eq!(db.query_row("SELECT count(*) FROM runtime_events WHERE type IN ('LIVE_ASSIGNMENTS_CANCELLED','RETURNED_TO_COORDINATOR')",[],|row| row.get::<_,i64>(0))?,0);
+            assert_eq!(db.query_row("SELECT status FROM runtime_nodes WHERE node_id='independent'",[],|row| row.get::<_,String>(0))?,status);
+        }
+        db.execute("UPDATE runtime_nodes SET status='completed' WHERE node_id='independent'", [])?;
+        assert!(handoff()?);
+        assert_eq!(task_tx(db,"t")?.0,TaskState::Recovering);
+        for (node,status) in [("failed-worker","failed"),("independent","completed"),("historical","running"),("blocked","cancelled")] {
+            assert_eq!(db.query_row("SELECT status FROM runtime_nodes WHERE node_id=?",[node],|row| row.get::<_,String>(0))?,status);
+        }
+        let payload: String = db.query_row("SELECT payload_json FROM runtime_events WHERE task_id='t' AND type='LIVE_ASSIGNMENTS_CANCELLED' ORDER BY id DESC LIMIT 1", [], |r| r.get(0))?;
+        let payload: Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(payload["assignment_refs"],json!([]));
+        assert_eq!(payload["nodes"],json!([{"revision":1,"node_id":"blocked","assignment_ref":null,"previous_status":"pending","reason":"returned_to_coordinator"}]));
+        assert_eq!(db.query_row("SELECT json_extract(payload_json,'$.handoff.assignment_ref') FROM runtime_events WHERE type='RETURNED_TO_COORDINATOR'",[],|row|row.get::<_,String>(0))?,"a1");
+        Ok(())
+    }).unwrap();
+}
+
 /// A one-node plan whose node carries explicit routing fields, already executed.
 fn executed() -> (Project, Store, EvidenceSnapshot, OwnerEpoch) {
     let p = Project::new();
@@ -977,7 +1011,7 @@ fn a_complete_packet_approval_records_no_limitation() {
 
 /// A task whose worker (node `n`, channel `c`) wrote `src/lib.rs` through the
 /// gateway and ran one command whose `NATIVE_COMMAND_FINISHED` observation carries
-/// `record`, in a shared checkout where another actor has 101 uncommitted changes
+/// `record`, in a shared checkout where another actor has 266 uncommitted changes
 /// (`README.md` and `other/*`). The review packet is built from the runtime
 /// records, recorded with its binding and the review started on it, as the host
 /// does; the snapshot identifies the bound task files.
@@ -1019,7 +1053,7 @@ fn attributed_review_scoped(
     current.insert("src/lib.rs".into(), "1".repeat(64));
     current.insert("src/generated.rs".into(), "2".repeat(64));
     current.insert("README.md".into(), "3".repeat(64));
-    for n in 0..100 {
+    for n in 0..265 {
         current.insert(format!("other/{n}.txt"), "4".repeat(64));
     }
     let packet = s
@@ -1130,7 +1164,7 @@ fn preflight(s: &Store, key: &str, e: &EvidenceSnapshot) -> Option<String> {
 fn a_review_in_a_dirty_checkout_requires_only_the_tasks_own_changes() {
     let (_p, s, e, _o, packet) = attributed_review(generated());
     let changed = &packet["changed_files"];
-    assert_eq!(changed["total"], 103);
+    assert_eq!(changed["total"], 2);
     assert_eq!(changed["required"], 2);
     assert_eq!(changed["attribution_complete"], true);
     let file = |path: &str| {
@@ -1146,10 +1180,7 @@ fn a_review_in_a_dirty_checkout_requires_only_the_tasks_own_changes() {
     assert_eq!(file("src/generated.rs")["by"], json!(["n"]));
     assert_eq!(file("src/generated.rs")["required"], true);
     assert_eq!(file("src/lib.rs")["required"], true);
-    for unrelated in ["README.md", "other/7.txt"] {
-        assert_eq!(file(unrelated)["required"], false, "{unrelated}");
-        assert_eq!(file(unrelated)["by"], json!([]));
-    }
+    assert_eq!(changed["files"].as_array().unwrap().len(), 2);
     assert_eq!(
         packet["review_binding"],
         json!({"kind":"task_files","paths":["src/generated.rs","src/lib.rs"]})
@@ -1285,6 +1316,61 @@ fn a_task_file_change_still_rebinds_the_review_and_invalidates_verification() {
     assert_eq!(state(&s), "REVIEWING");
 }
 
+#[test]
+fn a_rebound_review_can_finish_new_bytes_without_another_reviewer() {
+    let (_p, s, mut e, _o, mut packet) = attributed_review(generated());
+    for _ in 0..2 {
+        s.write(|db| {
+            event_tx(
+                db,
+                "t",
+                "WORKER_RESULT_REFUSED",
+                json!({"assignment_ref":"ar","code":"review_file_coverage_required",
+                    "missing":["src/lib.rs (current complete read is missing or stale)"]}),
+            )
+        })
+        .unwrap();
+    }
+    read_completely(&s, "src/lib.rs", &"1".repeat(64));
+    let changed = "5".repeat(64);
+    e.task_files
+        .insert("src/generated.rs".into(), format!("file:644:{changed}"));
+    assert_eq!(
+        preflight(&s, "rebind", &e).as_deref(),
+        Some("review_project_revision_changed")
+    );
+    let binding = packet
+        .as_object_mut()
+        .unwrap()
+        .remove("review_binding")
+        .unwrap();
+    let files = packet["changed_files"]["files"].as_array_mut().unwrap();
+    let file = files
+        .iter_mut()
+        .find(|f| f["path"] == "src/generated.rs")
+        .unwrap();
+    file["current_sha256"] = json!(changed);
+    s.write(|db| {
+        event_tx(
+            db,
+            "t",
+            "REVIEW_PACKET",
+            json!({"assignment_ref":"ar","node":"_review_1","packet":packet,"binding":binding}),
+        )
+    })
+    .unwrap();
+    assert_eq!(missing_paths(&s), ["src/generated.rs"]);
+    assert_eq!(
+        approve(&s, &e).unwrap_err().code(),
+        "review_file_coverage_required"
+    );
+    read_completely(&s, "src/generated.rs", &changed);
+    approve(&s, &e).unwrap();
+    s.write(|db| review::advance_tx(db, "t")).unwrap();
+    assert_eq!(state(&s), "VERIFYING");
+    assert!(approved_checks(&s).as_array().unwrap().is_empty());
+}
+
 /// Without the bound files' states a task-file binding is unavailable, never
 /// satisfied by the whole checkout's digest.
 #[test]
@@ -1324,13 +1410,7 @@ fn incomplete_command_attribution_still_requires_only_the_tasks_own_changes() {
         assert_eq!(changed["attribution_complete"], false, "{reason}");
         assert_eq!(changed["attribution"]["reason"], reason);
         assert_eq!(changed["required"], 1, "{reason}");
-        let readme = changed["files"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|f| f["path"] == "README.md")
-            .unwrap();
-        assert_eq!(readme["required"], false, "{reason}");
+        assert_eq!(changed["total"], 2, "{reason}");
         assert_eq!(
             packet["review_binding"],
             json!({"kind":"task_files","paths":["src/generated.rs","src/lib.rs"],
@@ -1458,6 +1538,244 @@ fn incomplete_attribution_with_a_whole_project_scope_binds_the_checkout() {
     );
 }
 
+#[test]
+fn shared_command_and_turn_listings_do_not_claim_266_unrelated_edits() {
+    let paths = (0..265)
+        .map(|i| format!("other/{i}.txt"))
+        .chain(["README.md".to_string(), "src/generated.rs".to_string()])
+        .collect::<Vec<_>>();
+    let (_p, store, _e, _owner, packet) = attributed_review_with(
+        json!({"changed_paths_complete":true,"changed_paths":paths}),
+        &[
+            (
+                "NATIVE_WRITER_TURN_STARTED",
+                json!({"channel_id":"c","turn":"writer"}),
+            ),
+            (
+                "NATIVE_WRITER_TURN_CHANGES",
+                json!({"channel_id":"c","turn":"writer",
+                "native_mutation":true,"changed_paths_complete":true,"changed_paths":paths}),
+            ),
+        ],
+    );
+    assert_eq!(packet["changed_files"]["required"], 2);
+    assert_eq!(packet["changed_files"]["total"], 2);
+    assert_eq!(packet["changed_files"]["unresolved_observations"], 266);
+    assert_eq!(packet["changed_files"]["attribution_complete"], false);
+    assert!(packet["changed_files"]["more"].is_null());
+    assert_eq!(
+        packet["review_binding"]["paths"],
+        json!(["src/generated.rs", "src/lib.rs"])
+    );
+    assert_eq!(missing_paths(&store), ["src/generated.rs", "src/lib.rs"]);
+}
+
+#[test]
+fn retried_observation_keeps_original_scope_grants_and_independent_writes() {
+    let (_p, store, _e, _owner, _) = attributed_review_scoped(generated(), &[], None);
+    TaskMachine::new(&store)
+        .create("other", "other goal", "owner")
+        .unwrap();
+    store.write(|db| {
+        // The channel remains bound to the first attempt after the node is reassigned.
+        bind(db, "n", "old", "old-attempt", "old-channel")?;
+        db.execute("UPDATE trusted_channels SET assignment_id='old' WHERE channel_id='old-channel'", [])?;
+        let created = json!({"revision":1,"node":"n","assignment_ref":"old"});
+        event_tx(db, "t", "ASSIGNMENT_CREATED", created.clone())?;
+        event_tx(db, "t", "ACCESS_GRANTED", json!({"assignment_ref":"old","added_paths":["granted.txt"]}))?;
+        event_tx(db, "t", "NATIVE_WRITER_TURN_STARTED", json!({"channel_id":"old-channel","turn":"old-turn"}))?;
+        event_tx(db, "t", "NATIVE_COMMAND_STARTED", json!({"channel_id":"old-channel","ref":"old-command"}))?;
+        event_tx(db, "other", "NATIVE_PROJECT_WRITTEN", json!({"path":"peer.txt","sha256":"4".repeat(64)}))?;
+        event_tx(db, "t", "NATIVE_COMMAND_FINISHED", json!({"receipt":{"tool_call_ref":"old-command",
+            "observation":{"changed_paths_complete":true,"changed_paths":["peer.txt","src/own.rs"]}}}))?;
+        event_tx(db, "t", "NATIVE_WRITER_TURN_CHANGES", json!({"channel_id":"old-channel","turn":"old-turn",
+            "native_mutation":true,"changed_paths_complete":true,"changed_paths":["peer.txt","granted.txt","receipt.txt"]}))?;
+        event_tx(db, "t", "ASSIGNMENT_RETRIED", created.clone())?;
+        event_tx(db, "t", "PLAN_AMENDED", json!({"revision":1,"nodes":{"added":["sibling"],"changed":[],"cancelled":[]}}))?;
+        db.execute("UPDATE runtime_nodes SET assignment_ref='a' WHERE assignment_ref='old'", [])?;
+        event_tx(db, "t", "ASSIGNMENT_CREATED", json!({"revision":1,"node":"n","assignment_ref":"a"}))?;
+        // A later peer edit invalidates the concurrent hash match. A real receipt
+        // remains stronger evidence than any inference from a shared listing.
+        event_tx(db, "other", "NATIVE_PROJECT_WRITTEN", json!({"path":"peer.txt","sha256":"5".repeat(64)}))?;
+        event_tx(db, "t", "NATIVE_PROJECT_WRITTEN", json!({"channel_id":"c","path":"receipt.txt","sha256":"5".repeat(64)}))?;
+        let current = ["src/lib.rs", "src/generated.rs", "src/own.rs", "peer.txt", "granted.txt", "receipt.txt"]
+            .into_iter().map(|path| (path.to_owned(), "5".repeat(64))).collect();
+        let packet = || reconciliation::review_packet_tx(db, "t", "_review_1", Some(&current), None, &current);
+        let reviewed = packet()?;
+        assert_eq!(reviewed["changed_files"]["unresolved_observations"], 1);
+        assert_eq!(reviewed["changed_files"]["attribution_complete"], false);
+        assert_eq!(reviewed["review_binding"]["paths"], json!([
+            "granted.txt","receipt.txt","src/generated.rs","src/lib.rs","src/own.rs"
+        ]));
+        for path in ["granted.txt", "src/own.rs"] {
+            let file = reviewed["changed_files"]["files"].as_array().unwrap().iter().find(|f| f["path"] == path).unwrap();
+            assert_eq!(file["required"], true);
+            assert_eq!(file["by"], json!(["n"]));
+        }
+        // A replay or a scope replacement cannot justify narrowing the old observation.
+        for (kind, evidence) in [
+            ("ASSIGNMENT_CREATED", created),
+            ("PLAN_AMENDED", json!({"revision":1,"nodes":{"changed":["n"]}})),
+            ("ASSIGNMENT_RETRIED", json!({"revision":1,"node":"n","handoff":true})),
+        ] {
+            db.execute_batch("SAVEPOINT uncertain_history")?;
+            event_tx(db, "t", kind, evidence)?;
+            assert!(packet()?["changed_files"]["files"].as_array().unwrap().iter()
+                .any(|f| f["path"] == "peer.txt" && f["required"] == true), "{kind}");
+            db.execute_batch("ROLLBACK TO uncertain_history; RELEASE uncertain_history")?;
+        }
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
+fn broad_shared_observation_remains_required_when_authorship_is_unresolved() {
+    let (_p, _s, _e, _owner, packet) = attributed_review_scoped(
+        json!({"changed_paths_complete":true,"changed_paths":["README.md"]}),
+        &[],
+        Some(r#"["."]"#),
+    );
+    let candidate = &packet["changed_files"]["files"][0];
+    assert_eq!(candidate["path"], "README.md");
+    assert_eq!(candidate["provenance"], "observed_during_execution");
+    assert_eq!(candidate["required"], true);
+}
+
+#[test]
+fn concurrent_receipt_excludes_only_matching_bytes_without_a_task_write() {
+    let (_p, store, _e, _owner, _) = attributed_review_scoped(generated(), &[], Some(r#"["."]"#));
+    TaskMachine::new(&store)
+        .create("other", "other goal", "owner")
+        .unwrap();
+    store
+        .write(|db| {
+            event_tx(
+                db,
+                "t",
+                "NATIVE_WRITER_TURN_STARTED",
+                json!({"channel_id":"c","turn":"concurrent"}),
+            )?;
+            let hash = "7".repeat(64);
+            for path in ["src/lib.rs", "README.md", "conflict.txt"] {
+                event_tx(
+                    db,
+                    "other",
+                    "NATIVE_PROJECT_WRITTEN",
+                    json!({"path":path,"sha256":hash}),
+                )?;
+            }
+            event_tx(
+                db,
+                "t",
+                "NATIVE_WRITER_TURN_CHANGES",
+                json!({"channel_id":"c","turn":"concurrent",
+            "native_mutation":true,"changed_paths_complete":true,
+            "changed_paths":["src/lib.rs","README.md","conflict.txt"]}),
+            )?;
+            let current = std::collections::BTreeMap::from([
+                ("src/lib.rs".to_string(), hash.clone()),
+                ("README.md".to_string(), hash),
+                ("conflict.txt".to_string(), "8".repeat(64)),
+            ]);
+            let packet = reconciliation::review_packet_tx(
+                db,
+                "t",
+                "_review_1",
+                Some(&current),
+                None,
+                &current,
+            )?;
+            assert_eq!(packet["changed_files"]["required"], 2);
+            assert_eq!(packet["changed_files"]["files"][0]["path"], "conflict.txt");
+            assert_eq!(packet["changed_files"]["files"][1]["path"], "src/lib.rs");
+            assert_eq!(
+                packet["changed_files"]["files"][1]["last_write"]["matches_current"],
+                false
+            );
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn concurrent_integration_excludes_only_verified_transfers_to_the_shared_checkout() {
+    use sha2::{Digest, Sha256};
+    let (_p, store, _e, _owner, _) = attributed_review_scoped(generated(), &[], Some(r#"["."]"#));
+    TaskMachine::new(&store)
+        .create("other", "other goal", "owner")
+        .unwrap();
+    store
+        .write(|db| {
+            let root: String =
+                db.query_row("SELECT project_root FROM tasks WHERE id='t'", [], |row| {
+                    row.get(0)
+                })?;
+            let target = format!("{:x}", Sha256::digest(root.as_bytes()));
+            let hash = "7".repeat(64);
+            let paths = [
+                "foreign",
+                "present",
+                "merged",
+                "elsewhere",
+                "drift",
+                "src/lib.rs",
+            ];
+            event_tx(
+                db,
+                "t",
+                "NATIVE_WRITER_TURN_STARTED",
+                json!({"channel_id":"c","turn":"transfer"}),
+            )?;
+            for path in paths {
+                let destination = if path == "elsewhere" {
+                    "wrong"
+                } else {
+                    &target
+                };
+                event_tx(
+                    db,
+                    "other",
+                    "ASSIGNMENT_WORKTREE_INTEGRATED",
+                    json!({"ordinary_target":destination,"paths":[path],
+                        "path_hashes":{(path):hash},"three_way":path == "merged",
+                        "already_present":if path == "present" { vec![path] } else { vec![] }}),
+                )?;
+            }
+            event_tx(
+                db,
+                "t",
+                "NATIVE_WRITER_TURN_CHANGES",
+                json!({"channel_id":"c","turn":"transfer","native_mutation":true,
+                    "changed_paths_complete":true,"changed_paths":paths}),
+            )?;
+            let mut current =
+                std::collections::BTreeMap::from(paths.map(|path| (path.to_owned(), hash.clone())));
+            current.insert("drift".into(), "8".repeat(64));
+            let packet = reconciliation::review_packet_tx(
+                db,
+                "t",
+                "_review_1",
+                Some(&current),
+                None,
+                &current,
+            )?;
+            assert_eq!(packet["changed_files"]["required"], 5);
+            assert_eq!(
+                packet["review_binding"]["paths"],
+                json!([
+                    "drift",
+                    "elsewhere",
+                    "merged",
+                    "present",
+                    "src/generated.rs",
+                    "src/lib.rs"
+                ])
+            );
+            Ok(())
+        })
+        .unwrap();
+}
+
 /// A writing worker's turn whose engine could change files without a receipt
 /// attributes the paths that changed during it; a turn without that possibility
 /// attributes nothing, and a turn without a complete record falls back.
@@ -1490,11 +1808,12 @@ fn a_writing_turns_changes_are_the_tasks_and_an_unrecorded_turn_falls_back() {
             .clone()
     };
     // An engine-native edit inside the turn (codex-acp): attributed to the node.
-    let (_p, _s, _e, _o, packet) = attributed_review_with(
+    let (_p, _s, _e, _o, packet) = attributed_review_scoped(
         generated(),
         &turn(
             json!({"native_mutation":true,"changed_paths":["README.md"],"changed_paths_complete":true}),
         ),
+        Some(r#"["src","README.md"]"#),
     );
     assert_eq!(packet["changed_files"]["attribution_complete"], true);
     assert_eq!(packet["changed_files"]["required"], 3);
@@ -1508,7 +1827,7 @@ fn a_writing_turns_changes_are_the_tasks_and_an_unrecorded_turn_falls_back() {
         ),
     );
     assert_eq!(packet["changed_files"]["required"], 2);
-    assert_eq!(readme(&packet)["required"], false);
+    assert_eq!(packet["changed_files"]["total"], 2);
     // Incomplete, unsettled and unrecorded turns still require only recorded changes.
     for (events, reason) in [
         (
@@ -1738,7 +2057,10 @@ fn a_coverage_gap_is_reviewed_in_further_slices_without_an_owner_question() {
         })
         .map(|raw| serde_json::from_str(&raw).unwrap())
         .unwrap();
-    assert_eq!(recorded["not_covered"][0]["required_files"], 3, "{recorded}");
+    assert_eq!(
+        recorded["not_covered"][0]["required_files"], 3,
+        "{recorded}"
+    );
     s.write(|db| review::advance_tx(db, "t")).unwrap();
     assert_eq!(state(&s), TaskState::Reviewing.as_str());
     let slices = |s: &Store| -> Vec<Value> {
@@ -1799,7 +2121,10 @@ fn a_coverage_gap_is_reviewed_in_further_slices_without_an_owner_question() {
         })
         .map(|raw| serde_json::from_str(&raw).unwrap())
         .unwrap();
-    assert_eq!(routed["blocked"][0]["blocker"], "tool_unavailable", "{routed}");
+    assert_eq!(
+        routed["blocked"][0]["blocker"], "tool_unavailable",
+        "{routed}"
+    );
     assert_eq!(count("USER_QUESTION_REQUESTED"), 0);
     assert_eq!(count("OWNER_DECISION_REQUIRED"), 0);
 }
@@ -1895,10 +2220,14 @@ fn a_replaced_review_assignment_keeps_the_reads_it_made_at_the_same_bytes() {
     let mut packet = json!({"changed_files":{"files":[
         {"path":"src/same.rs","current_sha256":same},
         {"path":"src/moved.rs","current_sha256":now_moved}]}});
-    s.read(|db| cortex_core::lifecycle::completion::mark_reviewed_before(db, "t", "ar", &mut packet))
-        .unwrap();
+    s.read(|db| {
+        cortex_core::lifecycle::completion::mark_reviewed_before(db, "t", "ar", &mut packet)
+    })
+    .unwrap();
     assert_eq!(packet["changed_files"]["files"][0]["reviewed_before"], true);
-    assert!(packet["changed_files"]["files"][1].get("reviewed_before").is_none());
+    assert!(packet["changed_files"]["files"][1]
+        .get("reviewed_before")
+        .is_none());
 }
 
 /// Reads of a replaced assignment of an execution node are not review evidence.
@@ -1909,7 +2238,10 @@ fn a_replaced_execution_assignment_is_not_review_evidence() {
         {"path":"src/same.rs","change":"written","by":["n"],"current_sha256":same}],
         "total":1,"complete":true}));
     use sha2::Digest;
-    let key = format!("file-read:{:x}", sha2::Sha256::digest("src/same.rs".as_bytes()));
+    let key = format!(
+        "file-read:{:x}",
+        sha2::Sha256::digest("src/same.rs".as_bytes())
+    );
     s.write(|db| {
         db.execute("INSERT INTO trusted_channels(channel_id,secret_hash,task_id,principal_thread_id,role,assignment_id,attempt_id,owner_epoch,issued_at,revoked_at)
             VALUES ('cw0','fixture','t','thread0','worker','aw0','xw0',1,'now','later')", [])?;
@@ -1958,16 +2290,26 @@ fn a_file_the_previous_review_flagged_is_required_again() {
         "changed_files":{"files":[
             {"path":"src/flagged.rs","current_sha256":flagged,"required":true},
             {"path":"src/quiet.rs","current_sha256":quiet,"required":true}]}});
-    s.read(|db| cortex_core::lifecycle::completion::mark_reviewed_before(db, "t", "ar", &mut packet))
-        .unwrap();
+    s.read(|db| {
+        cortex_core::lifecycle::completion::mark_reviewed_before(db, "t", "ar", &mut packet)
+    })
+    .unwrap();
     let files = &packet["changed_files"]["files"];
     assert!(files[0].get("reviewed_before").is_none(), "{files}");
     assert_eq!(files[0]["previous_finding"], true);
     assert_eq!(files[1]["reviewed_before"], true);
-    assert_eq!(packet["changed_files"]["coverage_at_brief"]["listed_reads_remaining"], 1);
+    assert_eq!(
+        packet["changed_files"]["coverage_at_brief"]["listed_reads_remaining"],
+        1
+    );
     // The stored packet carries the same marks, so the coverage check agrees.
     s.write(|db| {
-        event_tx(db, "t", "REVIEW_PACKET", json!({"assignment_ref":"ar","node":"_review_1","packet":packet}))
+        event_tx(
+            db,
+            "t",
+            "REVIEW_PACKET",
+            json!({"assignment_ref":"ar","node":"_review_1","packet":packet}),
+        )
     })
     .unwrap();
     let missing = s
@@ -2205,10 +2547,17 @@ fn rereview_fixture() -> (Project, Store, EvidenceSnapshot, Value) {
             {"path":"src/other.rs","change":"modified","current_sha256":other,"required":true},
             {"path":"src/added.rs","change":"added","current_sha256":added,"required":true}]},
         "read_scope":["**"],"read_scope_covers_change":true,"outside_read_scope":[]});
-    s.read(|db| cortex_core::lifecycle::completion::mark_reviewed_before(db, "t", "ar", &mut packet))
-        .unwrap();
+    s.read(|db| {
+        cortex_core::lifecycle::completion::mark_reviewed_before(db, "t", "ar", &mut packet)
+    })
+    .unwrap();
     s.write(|db| {
-        event_tx(db, "t", "REVIEW_PACKET", json!({"assignment_ref":"ar","node":"_review_1","packet":packet}))?;
+        event_tx(
+            db,
+            "t",
+            "REVIEW_PACKET",
+            json!({"assignment_ref":"ar","node":"_review_1","packet":packet}),
+        )?;
         start_review_tx(db, "t", "ar", &e)?;
         publish(db, "ar", "review")
     })
@@ -2244,7 +2593,10 @@ fn review_result(s: &Store) -> Value {
 fn a_rereview_is_scoped_to_prior_findings_and_the_repair_delta() {
     let (_p, s, _e, packet) = rereview_fixture();
     let rereview = &packet["rereview"];
-    assert_eq!(rereview["prior_findings"][0]["id"], "0:_review_0:1", "{rereview}");
+    assert_eq!(
+        rereview["prior_findings"][0]["id"], "0:_review_0:1",
+        "{rereview}"
+    );
     assert_eq!(rereview["prior_reviews"][0]["assignment_ref"], "ar0");
     let delta = rereview["delta"]["paths"].as_array().unwrap();
     let reasons: Vec<(&str, &str)> = delta
@@ -2253,7 +2605,10 @@ fn a_rereview_is_scoped_to_prior_findings_and_the_repair_delta() {
         .collect();
     assert_eq!(
         reasons,
-        vec![("src/flagged.rs", "previous_finding"), ("src/added.rs", "not_reviewed_before")]
+        vec![
+            ("src/flagged.rs", "previous_finding"),
+            ("src/added.rs", "not_reviewed_before")
+        ]
     );
     assert_eq!(delta[0]["previous_sha256"], "1".repeat(64));
     assert_eq!(delta[0]["current_sha256"], "2".repeat(64));
@@ -2264,8 +2619,14 @@ fn a_rereview_is_scoped_to_prior_findings_and_the_repair_delta() {
     assert!(files[1].get("repair_delta").is_none());
     // The review's binding event records exactly what it covers.
     let started = latest_payload(&s, "REVIEW_STARTED");
-    assert_eq!(started["rereview"]["prior_findings"], json!(["0:_review_0:1"]));
-    assert_eq!(started["rereview"]["delta_digest"], rereview["delta"]["digest"]);
+    assert_eq!(
+        started["rereview"]["prior_findings"],
+        json!(["0:_review_0:1"])
+    );
+    assert_eq!(
+        started["rereview"]["delta_digest"],
+        rereview["delta"]["digest"]
+    );
     assert_eq!(started["rereview"]["delta_paths"], 2);
 }
 
@@ -2315,7 +2676,10 @@ fn a_rereview_with_only_late_findings_proceeds_like_an_approval() {
     assert_eq!(result["verdict"], "APPROVE", "{result}");
     assert_eq!(result["submitted_verdict"], "REQUEST_CHANGES");
     assert_eq!(result["findings"], json!([]));
-    assert_eq!(latest_payload(&s, "REVIEW_LATE_FINDINGS")["disposition"], "approved_with_follow_up");
+    assert_eq!(
+        latest_payload(&s, "REVIEW_LATE_FINDINGS")["disposition"],
+        "approved_with_follow_up"
+    );
     assert_eq!(state(&s), "VERIFYING");
 }
 
@@ -2327,8 +2691,10 @@ fn a_first_review_has_no_rereview_scope() {
         "total":1,"complete":true}));
     let mut packet = json!({"changed_files":{"files":[
         {"path":"src/a.rs","current_sha256":"a".repeat(64),"required":true}]}});
-    s.read(|db| cortex_core::lifecycle::completion::mark_reviewed_before(db, "t", "ar", &mut packet))
-        .unwrap();
+    s.read(|db| {
+        cortex_core::lifecycle::completion::mark_reviewed_before(db, "t", "ar", &mut packet)
+    })
+    .unwrap();
     assert!(packet.get("rereview").is_none(), "{packet}");
     let findings = [json!({"node":"n","files":["src/a.rs"],"fix":"x"})];
     let (blocking, late) = review::rereview::partition(&packet, &findings);
@@ -2371,7 +2737,10 @@ fn reruns(s: &Store) -> Vec<Value> {
         let rows = statement
             .query_map([], |r| r.get::<_, String>(0))?
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(rows.iter().map(|raw| serde_json::from_str(raw).unwrap()).collect())
+        Ok(rows
+            .iter()
+            .map(|raw| serde_json::from_str(raw).unwrap())
+            .collect())
     })
     .unwrap()
 }
@@ -2390,6 +2759,69 @@ fn coverage_result(node: &str, gap: i64) -> Value {
         "report_ref":format!("report-{node}"),
         "not_covered":[{"item":"Required changed files beyond the review list",
             "blocker":"tool_unavailable","required_files":gap,"reason":format!("{gap} required changed files were not listed")}]})
+}
+
+#[test]
+fn resumed_coverage_slice_uses_current_reads_instead_of_the_previous_gap() {
+    let (_p, s, _) = coverage_gap_review(450);
+    let node = "_review_3";
+    let old = "Follow-up review. The previous review (_review_1, report review) could not reach these parts of the change with its tools:\n- src/a.rs (unread)\nRead every listed required file.";
+    let objective = s.write(|db| {
+        let fresh: String = db.query_row(
+            "SELECT objective FROM runtime_nodes WHERE task_id='t' AND node_id=?",
+            [node], |r| r.get(0),
+        )?;
+        assert!(fresh.contains("part 2 of 3"));
+        assert!(fresh.contains("reviewed_before") && fresh.contains("next_step"));
+        assert!(!fresh.contains("Read every listed required file"));
+        bind(db, node, "slice", "attempt-slice", "channel-slice")?;
+        db.execute("UPDATE runtime_nodes SET objective=? WHERE task_id='t' AND node_id=?", (old, node))?;
+        db.execute("UPDATE delegation_provisioning SET role_id='worker-code-reviewer' WHERE idempotency_key='slice'", [])?;
+        db.execute("UPDATE trusted_channels SET assignment_id='slice' WHERE channel_id='channel-slice'", [])?;
+        let mut packet = json!({"changed_files":{"files":[
+            {"path":"src/a.rs","required":true,"current_sha256":"c".repeat(64)},
+            {"path":"src/b.rs","required":true,"current_sha256":"d".repeat(64)}]},
+            "previous_review":{"report_id":"review","not_covered":[{"item":"src/a.rs (unread)"}]}});
+        mark_reviewed_before(db, "t", "slice", &mut packet)?;
+        event_tx(db, "t", "REVIEW_PACKET", json!({"assignment_ref":"slice","node":node,"packet":packet}))?;
+        event_tx(db, "t", "REVIEW_STARTED", json!({"assignment_ref":"slice","node":node,"revision":1}))?;
+        Ok(fresh)
+    }).unwrap();
+    let identity = cortex_core::channels::Identity {
+        task: "t".into(),
+        attempt: "attempt-slice".into(),
+        principal: "thread".into(),
+        epoch: 1,
+        role: "worker".into(),
+        profile: Some("worker-code-reviewer".into()),
+        stage: Some("review".into()),
+        read_only: true,
+        assignment: Some("slice".into()),
+        session: Some("es-attempt-slice".into()),
+    };
+    s.read(|db| {
+        for full in [false, true] {
+            let view =
+                cortex_core::recovery_context::reviewer_snapshot(db, &identity, full)?.unwrap();
+            assert_eq!(view["review_objective"], objective);
+            assert_eq!(view["review_packet"]["status"], "current");
+            if full {
+                let packet = &view["review_packet"]["packet"];
+                assert_eq!(packet["changed_files"]["files"][0]["reviewed_before"], true);
+                assert_ne!(packet["changed_files"]["files"][1]["reviewed_before"], true);
+                assert_eq!(
+                    packet["previous_review"]["not_covered"][0]["item"],
+                    "src/a.rs (unread)"
+                );
+            }
+        }
+        assert_eq!(
+            review::effective_review_objective(db, "t", "_review_1", old)?,
+            old
+        );
+        Ok(())
+    })
+    .unwrap();
 }
 
 /// Measured 2026-12-11: coverage slices of one review ran one at a time. A gap of
@@ -2421,14 +2853,21 @@ fn a_multi_packet_coverage_gap_is_reviewed_by_parallel_slices() {
     finish_slice(&s, &nodes[0], coverage_result(&nodes[0], 10));
     assert_eq!(reruns(&s).len(), 3);
     assert_eq!(state(&s), TaskState::Reviewing.as_str());
-    finish_slice(&s, &nodes[1], json!({"verdict":"APPROVE","report_ref":"report-b","checks":[]}));
+    finish_slice(
+        &s,
+        &nodes[1],
+        json!({"verdict":"APPROVE","report_ref":"report-b","checks":[]}),
+    );
     assert_eq!(reruns(&s).len(), 3);
     // The last slice completes the group: the uncovered shares add up to the next gap.
     finish_slice(&s, &nodes[2], coverage_result(&nodes[2], 5));
     let after = reruns(&s);
     assert_eq!(after.len(), 4, "{after:?}");
     assert_eq!(after[3]["required_gap"], 15);
-    assert!(after[3].get("slice_group").is_none(), "one packet: one slice");
+    assert!(
+        after[3].get("slice_group").is_none(),
+        "one packet: one slice"
+    );
     let merged: Value = s
         .read(|db| {
             Ok(db.query_row(
@@ -2456,7 +2895,11 @@ fn parallel_slices_merge_their_verdicts_and_findings() {
         .collect();
     let approve_all = |s: &Store| {
         for node in &nodes {
-            finish_slice(s, node, json!({"verdict":"APPROVE","report_ref":format!("report-{node}"),"checks":[]}));
+            finish_slice(
+                s,
+                node,
+                json!({"verdict":"APPROVE","report_ref":format!("report-{node}"),"checks":[]}),
+            );
         }
     };
     approve_all(&s);
@@ -2468,7 +2911,11 @@ fn parallel_slices_merge_their_verdicts_and_findings() {
             "findings":[{"node":"n","files":[file],"fix":format!("Fix {file}")}]})
     };
     finish_slice(&s, &nodes[0], changes(&nodes[0], "src/a.rs"));
-    finish_slice(&s, &nodes[1], json!({"verdict":"APPROVE","report_ref":"report-b","checks":[]}));
+    finish_slice(
+        &s,
+        &nodes[1],
+        json!({"verdict":"APPROVE","report_ref":"report-b","checks":[]}),
+    );
     finish_slice(&s, &nodes[2], changes(&nodes[2], "src/b.rs"));
     assert_ne!(state(&s), TaskState::Verifying.as_str());
     assert_ne!(state(&s), TaskState::Reviewing.as_str());
@@ -2494,6 +2941,53 @@ fn parallel_slices_merge_their_verdicts_and_findings() {
     assert_eq!(recorded["merged_slices"].as_array().unwrap().len(), 3);
 }
 
+/// A failed coverage slice is part of the same mandatory review decision even
+/// when its row is not the newest one. Reordering the failed member and the
+/// completion callbacks must leave the uncovered share (and its evidence)
+/// unchanged.
+#[test]
+fn parallel_slice_failed_member_is_order_independent_and_preserves_coverage() {
+    for failed_index in 0..3 {
+        let (_p, s, _owner) = coverage_gap_review(450);
+        let nodes: Vec<String> = reruns(&s)
+            .iter()
+            .map(|g| g["rerun"].as_str().unwrap().to_owned())
+            .collect();
+        s.write(|db| {
+            db.execute(
+                "UPDATE runtime_nodes SET status='failed',result_json=NULL WHERE task_id='t' AND node_id=?",
+                [&nodes[failed_index]],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        // Complete siblings in reverse order, so neither insertion nor callback
+        // order can choose the representative or hide the failure.
+        for index in (0..3).rev() {
+            if index != failed_index {
+                finish_slice(
+                    &s,
+                    &nodes[index],
+                    json!({"verdict":"APPROVE","report_ref":format!("report-{index}"),"checks":[]}),
+                );
+            }
+        }
+        let merged: Value = s
+            .read(|db| {
+                Ok(db.query_row(
+                    "SELECT result_json FROM runtime_nodes WHERE json_extract(result_json,'$.merged_slices') IS NOT NULL",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )?)
+            })
+            .map(|raw| serde_json::from_str(&raw).unwrap())
+            .unwrap();
+        assert_eq!(merged["verdict"], "INCOMPLETE", "failed slice {failed_index}");
+        assert_eq!(merged["review_partial_coverage"], true);
+        assert_eq!(merged["not_covered"][0]["required_files"], 150);
+    }
+}
+
 /// The packets of parallel slices list disjoint shares of the required files not yet
 /// reviewed, and together they list every one of them.
 #[test]
@@ -2508,7 +3002,12 @@ fn parallel_slice_packets_list_disjoint_shares() {
         for n in 0..450 {
             let path = format!("gen/{n}.rs");
             let sha = format!("{:064x}", n + 1);
-            event_tx(db, "t", "NATIVE_PROJECT_WRITTEN", json!({"channel_id":"c","path":path,"sha256":sha}))?;
+            event_tx(
+                db,
+                "t",
+                "NATIVE_PROJECT_WRITTEN",
+                json!({"channel_id":"c","path":path,"sha256":sha}),
+            )?;
             hashes.insert(path, sha);
         }
         Ok(())
@@ -2538,7 +3037,11 @@ fn parallel_slice_packets_list_disjoint_shares() {
         listed_total += unlisted as usize;
     }
     assert_eq!(listed_total, 450);
-    assert!(seen.len() > 300, "each slice lists its own share: {}", seen.len());
+    assert!(
+        seen.len() > 300,
+        "each slice lists its own share: {}",
+        seen.len()
+    );
 }
 
 /// Ready execution steps with disjoint scopes are claimed together: no worker limit,
@@ -2581,7 +3084,10 @@ fn ready_steps_with_disjoint_scopes_are_claimed_at_once() {
     assert!(running.contains(&"ui".to_owned()) && running.contains(&"docs".to_owned()));
     assert!(!running.contains(&"after".to_owned()));
     assert_eq!(
-        running.iter().filter(|n| *n == "api" || *n == "same").count(),
+        running
+            .iter()
+            .filter(|n| *n == "api" || *n == "same")
+            .count(),
         1
     );
 }

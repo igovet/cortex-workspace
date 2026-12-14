@@ -46,7 +46,7 @@ pub(super) fn close_paused_external(
     let current = record["sprintId"].as_str().map(str::to_owned);
     if truth(&record["archive"])
         || truth(&record["purged"])
-        || truth(&record["merge"])
+        || (truth(&record["merge"]) && !super::integration::beside::history_only(record))
         || record
             .get("conflict")
             .is_some_and(|conflict| conflict != "none")
@@ -313,7 +313,10 @@ pub(super) async fn close_with_cleanup(
         )
     })?;
     let record = &mut product["tasks"][task];
-    if truth(&record["archive"]) || truth(&record["purged"]) || truth(&record["merge"]) {
+    if truth(&record["archive"])
+        || truth(&record["purged"])
+        || (truth(&record["merge"]) && !super::integration::beside::history_only(record))
+    {
         return Err(refuse(
             "close_worktree_unavailable",
             "The task is archived, removed, or has a merge in progress.",

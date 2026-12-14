@@ -227,7 +227,9 @@ pub(crate) async fn start(
                 // Out of band: RPC bytes cannot claim a desktop or phone origin.
                 let origin = saved::phone_origin();
                 let (tunnel, service) = tokio::net::UnixStream::pair()?;
-                connections.send((service, origin)).await
+                connections
+                    .send((service, origin))
+                    .await
                     .map_err(|_| failure("service_stopping"))?;
                 Ok(Box::new(tunnel) as LocalStream)
             }

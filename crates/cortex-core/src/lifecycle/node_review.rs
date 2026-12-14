@@ -15,6 +15,10 @@
 //! plan has another execution node that is not finished. The last node to finish,
 //! and every node of a single-node plan, is covered by the final review alone, so
 //! no work is reviewed twice back to back.
+use super::transition::{
+    reconcile_node_review, ReviewAssignment, ReviewCommand, ReviewEvent, ReviewSnapshot,
+    ReviewStatus, Supersession,
+};
 use super::{completion, domain, event_tx, outcome_review};
 use crate::{CoreResult, TaskState};
 use rusqlite::{Connection, OptionalExtension, Transaction};
@@ -57,21 +61,37 @@ pub fn queue_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
         (task, revision),
         |row| row.get(0),
     )?;
-    if !first_round || !parallel {
+    // A previous build may have queued a wider review before the last
+    // sibling settled. Reconcile it even when no new review can start.
+    if !first_round
+        || (!parallel
+            && !db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM runtime_nodes WHERE task_id=? AND revision=?
+         AND stage='outcome_review' AND status='pending' AND substr(node_id,1,13)='_node_review_')",
+                (task, revision),
+                |row| row.get::<_, bool>(0),
+            )?)
+    {
         return Ok(());
     }
-    let nodes: Vec<(String, String, String, String)> = db
+    let nodes: Vec<(String, String, String, String, String)> = db
         .prepare(
-            "SELECT node_id,objective,assignment_ref,result_json FROM runtime_nodes
+            "SELECT node_id,objective,assignment_ref,result_json,scope_json FROM runtime_nodes
              WHERE task_id=? AND revision=? AND stage='execution' AND status='completed'
                AND assignment_ref IS NOT NULL AND result_json IS NOT NULL
                AND substr(node_id,1,1)!='_' ORDER BY rowid",
         )?
         .query_map((task, revision), |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
         })?
         .collect::<Result<_, _>>()?;
-    for (producer, objective, assignment, stored) in nodes {
+    for (producer, objective, assignment, stored, scope) in nodes {
         let result: Value = serde_json::from_str(&stored)?;
         let Some((event, completed)) = completion_event(db, task, &assignment, &result)? else {
             continue;
@@ -84,47 +104,139 @@ pub fn queue_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
         )? {
             continue;
         }
-        let Some(paths) = super::reconciliation::outcome_changes(db, task, &assignment)? else {
+        let Some(paths) =
+            super::reconciliation::node_review_changes(db, task, &assignment, &scope)?
+        else {
             continue;
         };
-        if paths.is_empty() {
-            continue;
-        }
         let fingerprint = crate::digest(
             json!([revision, event, producer, paths])
                 .to_string()
                 .as_bytes(),
         );
         let node = format!("{PREFIX}{}", &fingerprint[..24]);
-        let review_objective = format!(
-            "Independently review the work of execution node `{producer}` only: its own changed files, its report and its acceptance criteria. Do not review other nodes; report a concern that reaches beyond this node as a cross_cutting finding. End with a structured review verdict."
-        );
-        if db.execute(
-            "INSERT OR IGNORE INTO runtime_nodes VALUES (?,?,?,'worker-code-reviewer',?,?,?,'outcome_review','pending',NULL,NULL)",
-            (task, revision, &node, &review_objective, json!([producer]).to_string(), json!(paths).to_string()),
-        )? == 0
-        {
-            continue;
+        let snapshot = review_snapshot(db, task, revision, &producer, &assignment, event)?;
+        let observed = ReviewEvent::ScopeObserved {
+            node,
+            parallel,
+            has_paths: !paths.is_empty(),
+        };
+        for command in reconcile_node_review(&snapshot, observed) {
+            match command {
+                ReviewCommand::Supersede {
+                    node,
+                    replacement,
+                    reason,
+                } => {
+                    let reason = match reason {
+                        Supersession::ReviewAlreadyBound => "review_already_bound",
+                        Supersession::ScopeChanged => "scope_changed",
+                        Supersession::FinalReview => "final_review",
+                    };
+                    // Keep history in events. A cancelled row left in the current plan
+                    // would prevent the all-completed guard for verification repair.
+                    let changed = db.execute(
+                        "DELETE FROM runtime_nodes WHERE task_id=? AND revision=? AND node_id=?
+                         AND stage='outcome_review' AND status='pending'
+                         AND assignment_ref IS NULL AND result_json IS NULL",
+                        (task, revision, &node),
+                    )?;
+                    if changed == 1 {
+                        event_tx(
+                            db,
+                            task,
+                            "NODE_REVIEW_SUPERSEDED",
+                            json!({
+                                "revision":revision,"node":node,"producer_node":producer,"execution_event":event,
+                                "execution_assignment":assignment,"replacement":replacement,
+                                "reason":reason
+                            }),
+                        )?;
+                    }
+                }
+                ReviewCommand::Queue { node } => {
+                    let review_objective = format!(
+                        "Independently review the work of execution node `{producer}` only: its own changed files, its report and its acceptance criteria. Do not review other nodes; report a concern that reaches beyond this node as a cross_cutting finding. End with a structured review verdict."
+                    );
+                    if db.execute(
+                        "INSERT OR IGNORE INTO runtime_nodes VALUES
+                         (?,?,?,'worker-code-reviewer',?,?,?,'outcome_review','pending',NULL,NULL)",
+                        (
+                            task,
+                            revision,
+                            &node,
+                            &review_objective,
+                            json!([producer]).to_string(),
+                            json!(paths).to_string(),
+                        ),
+                    )? == 0
+                    {
+                        continue;
+                    }
+                    event_tx(
+                        db,
+                        task,
+                        QUEUED,
+                        json!({
+                            "revision":revision,"node":node,"node_review":true,"producer_node":producer,
+                            "execution_event":event,"source_event":event,"execution_assignment":assignment,
+                            "producer_report":result["report_ref"],"producer_objective":objective,
+                            "paths":paths
+                        }),
+                    )?;
+                    super::plan::record_node_routing_tx(
+                        db,
+                        task,
+                        &node,
+                        &json!({"work_kind":"review","complexity":"normal"}),
+                    )?;
+                }
+            }
         }
-        event_tx(
-            db,
-            task,
-            QUEUED,
-            json!({
-                "revision":revision,"node":node,"node_review":true,"producer_node":producer,
-                "execution_event":event,"source_event":event,"execution_assignment":assignment,
-                "producer_report":result["report_ref"],"producer_objective":objective,
-                "paths":paths
-            }),
-        )?;
-        super::plan::record_node_routing_tx(
-            db,
-            task,
-            &node,
-            &json!({"work_kind":"review","complexity":"normal"}),
-        )?;
     }
     Ok(())
+}
+
+fn review_snapshot(
+    db: &Connection,
+    task: &str,
+    revision: i64,
+    producer: &str,
+    assignment: &str,
+    event: i64,
+) -> CoreResult<ReviewSnapshot> {
+    let rows = db
+        .prepare(
+            "SELECT n.node_id, n.status, n.assignment_ref IS NOT NULL, n.result_json IS NOT NULL
+         FROM runtime_events e JOIN runtime_nodes n ON n.task_id=e.task_id
+           AND n.node_id=json_extract(e.payload_json,'$.node')
+         WHERE e.task_id=?1 AND e.actor='runtime' AND e.type='NODE_REVIEW_QUEUED'
+           AND n.revision=?2 AND n.stage='outcome_review'
+           AND substr(n.node_id,1,13)='_node_review_'
+           AND json_extract(e.payload_json,'$.revision')=?2
+           AND json_extract(e.payload_json,'$.producer_node')=?3
+           AND json_extract(e.payload_json,'$.execution_assignment')=?4
+           AND json_extract(e.payload_json,'$.execution_event')=?5
+         ORDER BY e.id",
+        )?
+        .query_map((task, revision, producer, assignment, event), |row| {
+            let status = match row.get::<_, String>(1)?.as_str() {
+                "pending" => ReviewStatus::Pending,
+                "running" => ReviewStatus::Running,
+                "completed" => ReviewStatus::Completed,
+                "failed" => ReviewStatus::Failed,
+                "cancelled" => ReviewStatus::Cancelled,
+                _ => ReviewStatus::Unknown,
+            };
+            Ok(ReviewAssignment {
+                node: row.get(0)?,
+                status,
+                assigned: row.get(2)?,
+                has_result: row.get(3)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(ReviewSnapshot { reviews: rows })
 }
 
 /// The runtime's record that this execution result was accepted, bound to its

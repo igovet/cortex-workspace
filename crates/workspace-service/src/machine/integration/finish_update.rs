@@ -34,6 +34,61 @@ pub(crate) fn armed(record: &Value) -> Option<&Value> {
     (confirmation["state"] == "armed" && confirmation["ref"].is_string()).then_some(confirmation)
 }
 
+/// One integration identity per update, including recovery after acceptance.
+pub(crate) fn squash_request(task: &str, digest: &Value, confirmation: &Value) -> Value {
+    let reference = confirmation["ref"].as_str().unwrap_or_default();
+    json!({"taskId":task,"method":"squash","confirmed":true,
+        "digest":digest,"targetBranch":confirmation["targetBranch"],
+        "message":confirmation["message"],"deleteWorktree":confirmation["deleteWorktree"],
+        "finishConfirmation":reference,
+        "requestId":format!("{reference}-{}", confirmation["cycle"])})
+}
+
+/// Only an acceptance written by the runtime for this exact armed update
+/// permits resuming a squash without another owner decision.
+pub(crate) fn accepted(record: &Value) -> bool {
+    let Some(confirmation) = armed(record) else {
+        return false;
+    };
+    let acceptance = &record["acceptance"];
+    record["status"] == "ready_to_merge"
+        && record["archive"].is_null()
+        && record["archiveHold"].is_null()
+        && record["purged"] != true
+        && record["merge"]["finished"] == true
+        && record["merge"]["freshChecks"]["state"] == "requested"
+        && record["conflict"].as_str().is_none_or(|c| c == "none")
+        && acceptance["acceptedBy"] == "runtime"
+        && acceptance["finishConfirmation"] == confirmation["ref"]
+        && acceptance["digest"].is_string()
+        && matches!(
+            confirmation["cycle"].as_u64(),
+            Some(1..=CONFIRMATION_CYCLES)
+        )
+}
+
+/// The queue uses its own dispatch key but keeps the original Finish choices
+/// and cycle. Revalidate both against the saved record before Git admission.
+pub(super) fn validate_squash(record: &Value, params: &Value) -> Result<()> {
+    if !accepted(record) {
+        return Err(super::stale());
+    }
+    let confirmation = &record["merge"]["finishUpdate"]["confirmation"];
+    let task = params["taskId"].as_str().ok_or_else(super::malformed)?;
+    let mut expected = squash_request(task, &record["acceptance"]["digest"], confirmation);
+    if let Some(queued) = super::beside::waiting(record) {
+        if queued["finishCycle"] != confirmation["cycle"] {
+            return Err(super::stale());
+        }
+        expected["queuedSquashRef"] = queued["ref"].clone();
+        expected["requestId"] = queued["requestId"].clone();
+    }
+    if *params != expected {
+        return Err(super::stale());
+    }
+    Ok(())
+}
+
 /// Record a decision about a Finish confirmation as a runtime event of the task.
 /// Returns the event id; `None` when the task has no runtime record to hold it.
 pub(crate) fn record_decision(
@@ -108,23 +163,24 @@ fn confirmation(plan: &effects::Plan<'_>, record: &Value, head: &str) -> Value {
     confirmation
 }
 
-/// Release the armed Finish confirmation `reference` of a task (the runtime could not
-/// finish under it), recording why. Nothing else of the task changes.
+/// Release only this cycle, and only before a queued squash has taken it over.
 pub(crate) fn release(
     root: &Path,
     state: &Path,
     project: &str,
     task: &str,
-    reference: &str,
+    expected: &Value,
     reason: &str,
 ) -> Result<bool> {
     let released = {
-        let _lock = settings::Lock::new(state, "machine.lock")?;
+        let lock = settings::Lock::new(state, "machine.lock")?;
+        settings::idle(state, project, task, &lock)?;
         let mut product = crate::machine::native::product(state, project)?;
-        let confirmation = &mut product["tasks"][task]["merge"]["finishUpdate"]["confirmation"];
-        if confirmation["ref"] != reference || confirmation["state"] != "armed" {
+        let record = &mut product["tasks"][task];
+        if armed(record) != Some(expected) || super::beside::waiting(record).is_some() {
             false
         } else {
+            let confirmation = &mut record["merge"]["finishUpdate"]["confirmation"];
             confirmation["state"] = json!("released");
             confirmation["reason"] = json!(reason);
             settings::write_json(&product_path(state, project)?, &product)?;
@@ -136,7 +192,7 @@ pub(crate) fn release(
             root,
             project,
             task,
-            json!({"decision":"released","ref":reference,"reason":reason}),
+            json!({"decision":"released","ref":expected["ref"],"reason":reason}),
         );
     }
     Ok(released)

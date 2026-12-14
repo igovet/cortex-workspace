@@ -1,8 +1,8 @@
 //! Integration admission and effects: squash merge, pull request and same-branch
 //! commit. Admission refuses before any effect; the durable intent precedes Git and
 //! nothing is ever delegated to another runtime.
-pub(super) mod conflicts;
 pub(super) mod beside;
+pub(super) mod conflicts;
 mod effects;
 pub(super) mod finish_update;
 mod sprint;
@@ -570,6 +570,27 @@ async fn integrate(
         None if params["taskId"].is_null() => &Value::Null,
         None => return Err(malformed()),
     };
+    if params.get("queuedSquashRef").is_some()
+        || (!automatic
+            && params["method"] == "squash"
+            && params["requestId"].is_string()
+            && params["taskId"].is_string())
+    {
+        if let Some(reply) = beside::resume(root, state, project, record, params)? {
+            return super::integration_squash::replay(reply);
+        }
+    }
+    if params.get("queuedSquashRef").is_none() && beside::waiting(record).is_some() {
+        return Err(refuse(
+            "integration_in_progress",
+            "Cancel the queued merge before choosing a different integration.",
+        ));
+    }
+    if params.get("finishConfirmation").is_some()
+        || (params.get("queuedSquashRef").is_some() && finish_update::accepted(record))
+    {
+        finish_update::validate_squash(record, params)?;
+    }
     let scheduler_sprint = &params["sprintId"];
     let recheck = &params["expectedHold"];
     let automatic_params;
@@ -1030,6 +1051,7 @@ async fn integrate(
                         target,
                         source: &source,
                         params,
+                        record,
                     },
                     &holder,
                     git,

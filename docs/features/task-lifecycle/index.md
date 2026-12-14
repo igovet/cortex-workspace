@@ -8,6 +8,22 @@ See [adaptive orchestration](../orchestration/index.md#adaptive-orchestration) f
 
 ## Worker scheduling
 
+A plan can declare required tools for each worker. The service checks those
+names against the execution channel before accepting a new or revised plan
+and rechecks them on a role change. A worker with declared requirements keeps
+its own node during automatic consolidation. The coordinator can correct
+an unavailable tool during planning. Answer plans and read-only nodes cannot
+require a writing tool. For a required report that already exists, an immutable
+edition's byte count bounds the requested character range. A dependency can
+still produce a new report later.
+
+During an authenticated Finish handoff, the last outstanding outcome may
+remain deferred while workers resolve conflicts or inspect the staged result.
+For a staged checkout the runtime can restore a previously verified order
+when the exact same pending outcome was reassigned to one worker. That
+worker inspects the resolution read-only. Independent review, current
+verification and the service's own Finish checks still apply.
+
 For dependency-ready nodes within one task, the runtime claims the longest
 estimated remaining path first. A node's estimate is the median of up to 16
 retained successful worker measurements in the same project store, matched by
@@ -20,14 +36,20 @@ node delays that claim. Workers already running can finish and the owner can sti
 cancel them. The next claim rechecks the owner and current revision.
 Measurements removed by task retention are no longer available.
 
+Before pausing for a parked obstacle, Core checks the same current dependency
+graph it uses to claim work. The check includes reviews of completed nodes
+and respects pending dependency decisions. An unrelated access problem can
+therefore leave an independent review running or ready to start.
+
 The host environment variable `CORTEX_WORKER_LIMIT` can set a positive per-task
 worker ceiling. Core applies a configured ceiling at claim and process
 reservation. By default, worker concurrency depends on available memory and
 connection capacity. Before reserving a connection slot, the first eligible
 worker waits for host and cgroup memory headroom. It polls for recovery and
-rechecks owner and assignment authority. The startup lock serializes engine
-initialization across local services and refreshes the memory sample before
-each start. Workers already running can finish while a launch waits. An
+rechecks owner and assignment authority. Host-wide startup slots limit concurrent
+engine initialization across local services. Each start refreshes the memory
+sample. After pressure, a missing measurement that was available during the
+hold interrupts the recovery interval. Workers already running can finish while a launch waits. An
 observed quota usage of 95% or higher for the selected worker route reduces that
 connection's admission limit to one. The connection limit applies when quota
 observations are unavailable.
@@ -65,10 +87,19 @@ check's reason, and every unselected check is reported as not run
 file or its directory runs, and the others are not run (`docs_only`). The final run
 is always complete (`final_full_required`).
 
-While a worker edits its copy, the runtime also runs cheap checks of the touched
+Only execution workers with write access start the early-check watcher. Reviewers,
+explorers and workers on read-only nodes receive no corrective prompts from
+checkout changes. On each scan that finds changes, the runtime checks the
+assignment's current write scope, including newly granted paths. Only changes
+within that scope start, postpone or cancel its checks. An unavailable scope
+is recorded as `write_scope_unavailable` and schedules nothing. All observed
+changes still count toward index freshness for the checkout. Each assignment
+keeps its own results for review, and closing one channel leaves other
+channels' checks and test hints intact.
+While a writer edits its copy, the runtime also runs cheap checks of the touched
 units in a separate confined process: `cargo check -p <crate>` and `npm --prefix <dir>
 run typecheck` when the package declares a `typecheck` script. They start after the
-files have been unchanged for 8 seconds, a new change cancels a run in flight, one
+in-scope files have been unchanged for 8 seconds. One
 early check runs at a time across the service (`CORTEX_EARLY_CHECKS=0` turns them
 off), and each launch passes the verification launch admission (memory-pressure wait,
 budgeted low-CPU-weight slice). A failure reaches the worker as a runtime note on the
@@ -89,8 +120,13 @@ A kernel OOM kill of a child must not stop the service: both shipped user units 
 `OOMPolicy=continue`. Both units also set `ManagedOOMPreference=omit` on
 the controller cgroup. For ancestor memory-pressure monitoring, `systemd-oomd`
 honors the setting when cgroup ownership and extended attributes allow it.
-Supervised commands and supported engine launches use sibling transient scopes,
-and the omission leaves those scopes eligible for eviction. A runtime-run verification command is confined by Landlock in its own
+Supervised commands and unconfined native engine launches use separate transient scopes,
+which remain eligible for eviction. In an installed controller unit, a native engine
+launch or a heavy or unclassified brokered command cannot fall back into the controller
+cgroup. This includes direct host calls and Auto host reroutes. Before releasing a
+substantial command, the runtime confirms the supervisor is in a scope outside that
+unit. Missing placement is a no-launch refusal; light commands and the standalone
+fallback retain their existing memory checks. A runtime-run verification command is confined by Landlock in its own
 `pre_exec`, which `systemd-run` cannot wrap, so it gets a budgeted transient *slice*
 instead: the runtime asks the user manager for `cortexverify<service pid>x<n>.slice` with
 `MemoryMax` (70% of RAM), `MemoryHigh`, no swap and a low CPU weight, and the child moves
@@ -102,10 +138,21 @@ control service keeps headroom. When the kernel OOM-kills a process in the slice
 command settles alone: its receipt says `failure: command_out_of_memory` (incomplete, with
 the peak and the budget in stderr), the service keeps its PID, and the runtime treats it
 as a host condition (`out_of_memory`: one rerun, then the environment wait) instead of
-replanning the work. The slice is bound to the service unit, killed with `cgroup.kill`
+replanning the work. A userspace memory-pressure killer (`systemd-oomd`) sends SIGKILL
+without setting the kernel OOM counter, and its own decision names the cgroup it acted on,
+not the member that died. The host therefore offers no supported identity for the killed
+process, and the runtime does not read the journal or attribute the signal: a direct child
+reaped by SIGKILL without a kernel OOM counter stays a real `command_signalled` outcome,
+and a deadline or owner stop keeps its own outcome, even while the host reports memory
+pressure; a measured stall or a same-slice event does not say who sent the signal. Only the
+kernel's own `memory.events` counter names an out-of-memory stop. The slice is bound to the
+service unit, killed with `cgroup.kill`
 and stopped when the command ends, and slices of a service that was killed are removed at
-the next start. Without a user manager, a delegated cgroup or the memory controller the
-command runs unbudgeted. On Linux the runtime attempts an `oom_score_adj` of at least 800
+the next start. A failed cgroup join prevents exec. Without a budgeted slice, an installed
+controller refuses heavy local verification rather than running it unbudgeted. Standalone
+and light checks keep their direct fallback, as does shared verification whose actual
+work runs in an independently memory-limited container. On Linux the runtime attempts
+an `oom_score_adj` of at least 800
 and above the service's adjustment where the 1000 ceiling permits, without lowering the
 child's existing value. Missing procfs or denied adjustment does not block launch. This
 is a preference, not a guarantee of the kernel's victim choice.
@@ -220,7 +267,19 @@ across every Cortex process of the host user: two on a host with at least 8 CPUs
 16 GB of memory, otherwise one. `CORTEX_ENGINE_START_SLOTS` (1 to 4) fixes the count; an
 invalid value is ignored. A session start that finds every slot taken
 (`engine_start_slot`) asks again every 25 ms and rechecks its authority every 250 ms, so
-it is not overtaken indefinitely by other starts that take a freed slot first.
+it is not overtaken indefinitely by other starts that take a freed slot first. A queued
+machine short text (task or sprint title, Git draft or the Auto classifier) can take
+the shared host admission turn only after clearing its provider session and request
+limits. A title or Git draft first waits for one of the service's two short-text
+permits within the same deadline; a third waits in that queue instead of failing at
+once, and reaching the deadline there returns `short_text_capacity_timeout`. The
+separate Auto classifier takes no title/draft permit. While a text holds the turn
+waiting for a slot or memory headroom, new ordinary starts that find the turn taken
+queue behind it. The turn is released when admission finishes or the wait ends. A
+running start is not preempted, and a text waiting for memory holds no start slot.
+The permit, provider and host waits share one deadline of up to 120 seconds per
+attempt; it does not restart between them, and the run has a separate budget. See
+[short model texts](../../cortex-workspace/local-task-execution.md#short-model-texts).
 
 Verification uses the bounded pressure wait described above. Background Git
 fetch retains its separate one-fetch permit, host capacity checks and
@@ -251,6 +310,13 @@ If the handoff is unsupported, ends without its
 required action, or fails repeatedly, the task returns to ordinary coordinator
 recovery (or a durable terminal fallback) with the failure recorded.
 
+When `ASSIGNMENT_RETRIED` records a handoff for `other_role_work`, the scheduler
+can rebind the previous worker’s ordinary isolated checkout to the replacement
+on the same node and revision. The recorded handoff and current node must
+retain the checkout’s exact declared scope. After the previous worker exits
+and its commands settle, the scheduler verifies the checkpoint before
+transferring the copy. Integration still waits for conflicting review holds.
+
 If a publication attempt encounters a declared output owned by a different node, the runtime retains its name, version and kind with the assignment. On handoff it compares those identities to the current plan. A remaining mismatch returns the publication to the coordinator for replanning and retains the prior report.
 
 Draft replacement is guarded separately from publication: the runtime checks
@@ -265,14 +331,16 @@ owner's closure decision.
 Typed plan outputs are bound to exactly one execution node before dispatch. A
 single-node legacy plan can be read with inferred ownership, while ambiguous or
 unknown ownership is refused. Review findings are similarly scope-checked: a
-finding names existing plan nodes and non-empty paths within their declared scope;
+finding normally names existing plan nodes and non-empty paths within their declared scope;
 cross-cutting findings are assigned to all affected branches, a file a sibling
 branch owns is repaired by that branch's fix (each fix lists only its own files
 and names the sibling fixes for the rest), and an unassignable
 finding remains a coordinator recovery item: on a plan with several branches, a
 finding whose file no current branch owns (for example after a replan removed its
 branch) returns the review's findings to the coordinator (`review_findings_unowned`)
-instead of a fix for every branch.
+instead of a fix for every branch. A single-file repair backed by the review
+packet’s verified last write from a removed node also goes to the coordinator
+when only one branch remains and that branch does not own the file.
 
 An evidence finding names a current execution result and specifies the missing
 observation. Cortex puts that execution node back into scheduling with the
@@ -332,7 +400,13 @@ rechecks exit evidence, and durably pauses the sprint queue before ending the
 run. It records external completion without a Git commit. Files, past checks
 and task history remain available.
 
-The task state machine (`crates/cortex-core/src/lifecycle`) is:
+The [task phase policy](../../../crates/cortex-core/src/lifecycle/transition/task.rs)
+distinguishes ordinary progress from owner controls, saved question returns,
+recovery and certification. Resume restores an active phase saved by Pause.
+If a command outcome is unknown, Resume enters recovery first. A paused or
+terminal phase cannot serve as a saved return point.
+
+Planned work normally follows this path.
 
 `CREATED → PLANNING → PLAN_READY → EXECUTING → REVIEWING → VERIFYING → RECONCILING → COMPLETED`.
 
@@ -476,7 +550,14 @@ Every structural gate passed; none compared the result with the goal.
   `plan_outcome_deferral_reason_required`, `plan_outcome_deferral_conflict`). A
   deferred outcome stays owed. A deferral may additionally set
   `after_verification: true` when it has a reason and the plan declares
-  verification commands. A new plan with such a deferral lists the outcome IDs
+  verification commands. Independent review precedes runtime verification.
+  Describe the work a reviewer can inspect before the command runs. For a
+  comparison, keep each measurement owed until the corresponding command
+  produces evidence. A failed measurement can inform the next implementation
+  while the required acceptance check remains pending.
+  Reporting the check result in the final answer is
+  part of normal completion. A separate phase is for work that still needs to
+  happen after verification. A new plan with such a deferral lists the outcome IDs
   its verification commands require in `verification_requires_outcomes`. Tool
   preflights that need no outcomes use an empty list. The plan must also list at
   least one outcome in a task's `delivers`, since its checks verify the current
@@ -500,8 +581,16 @@ Every structural gate passed; none compared the result with the goal.
   runtime-restored dropped outcomes and incomplete cases do not qualify. A replan,
   a steering amendment (`steer_plan`) or a
   continuation keeps every outcome of the plan in force with the same id and
-  statement and may add new ones (`plan_outcome_dropped`), so an owner message can
-  add an outcome but a plan can never drop one. A changed statement is refused like a
+  statement (`plan_outcome_dropped`). Owner messages and answers can add outcomes.
+  Repairs, prerequisites and evidence belong in the tasks and verification for
+  the existing outcomes. When one ordinary changes plan replaces another without
+  fresh owner input, each new outcome must quote a distinct missed requirement
+  verbatim from the goal, an owner message, an answer or a verified text attachment.
+  A filename or source reference cannot stand in for the attachment's contents.
+  On `plan_outcome_owner_source_required`, keep the accepted ids and move added
+  repair work under the ids it serves, retaining all required checks. A corrected
+  proposal can be submitted immediately. Investigation transitions, sprint
+  planning and declared sprint contracts retain their own rules. A changed statement is refused like a
   dropped outcome, never recorded as a refinement. The coordinator always sees what it
   must carry: the recovery capsule and `task_get_context` list the outcomes of the
   plan in force verbatim (`plan_summary.outcomes`: id, statement and deferral
@@ -573,22 +662,25 @@ Every structural gate passed; none compared the result with the goal.
   since the task was created or reopened that names a path argument of an owed command
   (exact path or its directory prefix, on token boundaries, for example
   `dist/old-gate`) together with a removal, refusal or substitution intent
-  (`удали`, `не используй`, `только те что в проекте`, `remove`, `don't use`, `only
-  the project's tests`; a negation such as `don't delete` cancels it) retires that
+  directed at that path (`удали`, `не используй`, `remove`, `don't use`, or
+  `only the project's tests instead of` followed by the path) retires that
   command: it is not appended to the plan (`PLAN_VERIFICATION_RETIRED_BY_OWNER` with the
   owner event id, argv and matched token, reason `not_appended`), and a plan already
   carrying it loses it before verification runs (the same event with reason
   `unscheduled`, plus `VERIFICATION_REVISED`). The newest owner message that names the
   path decides, so a later message restoring it restores the obligation. A path the
   message does not name, a message without the intent, and peer checks are untouched.
+  In `remove old.sh and keep new.sh`, only `old.sh` is a removal target.
+  A negation, quoted instruction, question, conditional or ambiguous basename
+  leaves the corresponding check in place. Quoting the path itself is allowed.
   The coordinator reads the retired commands in
   `plan_summary.verification_retired_by_owner`. For outcomes, the coordinator files a
   `scope_reduction` on `user_question_request` citing that owner message
-  (`source_request`); when the message carries the removal or replacement intent the
+  (`source_request`). When the latest instruction for the current plan
+  unambiguously removes every proposed outcome, the
   runtime records `OWNER_SCOPE_REDUCTION_CONFIRMED` itself (`confirmed_by:
   owner_steering`, `owner_event`, quoted `owner_text`) and asks nothing, otherwise the
-  owner is asked as before. The runtime checks the intent, not that the message names
-  the cited outcomes.
+  owner is asked as before. Removing a check alone cannot exclude its outcome.
 - **Review against the goal.** The review packet's `goal` holds the original goal
   verbatim (up to 12,000 characters, longer goals marked truncated with the
   capsule as source), the owner's messages and answers (newest 12) and the plan
@@ -713,6 +805,15 @@ the 200 listed files changed (with complete attribution, only required files bey
 list count). The final result must disclose it under Not verified; the
 unlisted part is never recorded as reviewed.
 
+When a retry replaces an assignment, the runtime can still attribute a shared
+checkout observation to the original execution node. It matches the channel at
+command or turn start to a unique earlier `ASSIGNMENT_CREATED` event for that
+task. The node and revision identify the scope, including grants to the original
+assignment. Adding sibling nodes preserves that evidence. A later handoff,
+change or cancellation in that revision prevents this fallback. Without a
+reliable scope the observation remains subject to the
+[shared checkout review rules](../orchestration/index.md#review-of-the-tasks-own-changes).
+
 Synthesis, `SYNTHESIS_RUNTIME_COMPOSED` and COMPLETED commit in one transaction,
 under the unchanged report-integrity/project-digest completion gates and confirmed
 absence of worker sessions. Before attempting composition, the controller waits
@@ -820,30 +921,52 @@ A queue hold of a task whose dispatched actions still have an unknown outcome is
 ### No-stop policy and the strategy ladder
 
 Every task, manual or Automatic, uses the same recovery policy. Work failures
-normally become an `AUTOMATIC_CONTINUATION` with recorded evidence and the next
-rung of the **strategy ladder**, enter RECOVERING
+normally become an `AUTOMATIC_CONTINUATION` with recorded evidence and a grounded
+recovery decision, enter RECOVERING
 (`automatic_continuation_pending`), and resume with a fresh plan
 (`AUTOMATIC_RESUMED`) once the host has settled the processes. Infrastructure
-interruptions use the same rung and the waits described below. When coordinator
-recovery is exhausted, the runtime requires a scoped coordinator turn to submit
-an owner question. The coordinator names the blocker, explains the available
-actions and recommends one. Workspace enters WAITING_USER only after the
-submission. An empty or invalid turn leaves recovery pending for another turn,
-with a visible notice after the first failed attempt.
+interruptions use the same rung and the waits described below. Coordinator
+recovery is runtime-owned: it never turns into an owner question about the
+recovery mechanics. The runtime records a recovery consultation for the same
+coordinator with the stop evidence; a grounded repair can re-enter planning, and
+otherwise the consultation stays owed with a bounded cooldown and a visible
+notice after the first attempt. Separate work decisions, access and
+infrastructure waits, and safety or consent gates keep their own routes.
 Other exhausted loops can use [the runtime’s own pause](../failures-and-cancellation/index.md#the-runtimes-own-pause)
 with a recorded report. A driver that ends starts a follower for any owed continuation with
 backoff (0.2 s doubling to 30 s), without the Workspace scheduler tick; the scheduler's safety tick also follows owed
 continuations.
 
-The rung is chosen per stop **fingerprint**: the stop reason, its classification detail, the items that block it (review dead ends by item name), the failed checks (argv and exit code) and the failed workers (node and blocker kind), normalized so that counters, ids, timestamps and absolute paths do not make a repeat look new; the checkout digest and the plan revision are left out. A stop takes the first rung its fingerprint has not used yet (`STRATEGIES` in `crates/cortex-core/src/lifecycle/automatic.rs`), and `escalate_route` is skipped when every worker of the stopped revision already ran escalated or had a single candidate route:
+Technical work failures are grouped by a stop **fingerprint**: reason, classification, blocking items, failed checks and failed workers. Normalization prevents a new counter, timestamp, path spelling or revision from hiding the same failure.
+
+The coordinator chooses how to address a review cycle limit on its first occurrence. The limit already reflects repeated work. One option is to change the plan on the same routes. Another is to request a senior opinion and assess it against the evidence. Both paths retain independent review and mandatory verification. Each decision counts toward the same six attempts for the failure.
+
+Failure grouping and remedy comparison have different purposes. When checking a proposed remedy for repetition, Cortex preserves version numbers, case, paths, ports and identifiers. It ignores differences in spacing. For older masked fingerprints, it checks the original decision where available and refuses an ambiguous replay if that evidence is missing.
+
+An ordinary first failure returns to planning for repair. Before a repeated work failure automatically changes routes, requests senior advice or reassigns work, the coordinator receives a scoped recovery decision with the retained evidence and available strategies. It chooses the approach and explains the failed assumption or new evidence and what will change. The runtime validates the exact current admission, offered choice, permissions, settled effects and remaining budget, then executes the selected continuation. A changed repair can be chosen again; an identical normalized strategy and guidance cannot obtain another retry. A genuine work decision uses the ordinary planning question route rather than asking the owner to approve internal recovery.
+
+A strategy decision consumes one of the existing six attempts for an unchanged failure. A recorded choice does not establish execution or success. An exhausted review budget returns each new decision to the coordinator while attempts remain. The same decision channel carries outstanding goals when direct continuation is exhausted and matched command receipts when a memory-pressure failure recurs after an exclusive rerun. Infrastructure interruptions, unavailable routes and unhealthy coordinator turns retain their existing handling.
+
+If an unknown command outcome prevents the runtime from applying a choice,
+another consultation cannot resolve that outcome. After the cooldown Core
+waits for process settlement and outstanding owner or worker input. It then
+returns the retained uncertainty to planning once for that stop. This return
+counts toward the same recovery budget. The coordinator must reconcile
+the recorded effects before proposing work. The original decision and its
+refusal stay in history. The runtime neither executes the refused strategy
+nor repeats the command.
+
+Available strategy proposals are:
 
 1. `repair`: a fresh plan that repairs the recorded failure on the current routes;
 2. `escalate_route`: the workers of the next plan revision run on escalated routes (a stronger tier among the models the owner lists for each node's kind of work, preferably the other engine than the failed attempt). Escalation is never task-wide: later revisions route normally, and outside that revision a worker escalates only when its own node failed its work (not for another role's work that the runtime bound to a coordinator handoff, an owner decision, missing access, or a failure the infrastructure caused, such as a command sandbox that could not be prepared; an `other_role_work` blocker the worker merely claims, or one the runtime derived itself because the turn ended without finishing or checks stayed unresolved (`blocker.derived`: `turn_not_finished`, `checks_unresolved`), is an ordinary failure of the node, takes no coordinator handoff and escalates), after a quality retry of its node in that revision, or for the fix of a second review cycle; a retry after an infrastructure failure (a lost session, a restart) keeps its normal tier (owner 2026-11-21: one escalation had put every later worker of a long task on the senior models);
 3. `consult`: the senior consultant is requested (`AUTOMATIC_CONSULTATION_REQUESTED`) and its advice joins the next plan through the ordinary consultation node;
 4. `reassign`: the failed work goes to another role or a different decomposition, and the coordinator moves to another qualified model when one exists (`NATIVE_COORDINATOR_ESCALATED`).
 
-Before the ladder, each failed node and each review dead end or failed reviewer is classified from recorded evidence (`FAILURE_CLASSIFIED`; rules in `classify`, `crates/cortex-core/src/lifecycle/obstacles.rs`):
-**access** (an explicit `missing_access` blocker, or a recognized access-related command reporting a missing login, credential or permission, such as HTTP 401/403 or a missing sudo password; ordinary test output is not access evidence; a `missing_access` claim from a worker that ran no failed command, met no refused request and quotes no login or permission error is technical instead, `blocker_missing_access_unattempted`, and the next attempt is told to try the action first) records one open `OWNER_ACTION_REQUIRED` `{id, kind: access, service, detail, node, revision}` per task and service and parks the node while unrelated nodes keep running; `OWNER_ACTION_RESOLVED {id}`, or a later environment preflight that shows the login present (recorded as `OWNER_ACTION_RESOLVED` with `by: environment_recheck`), retries the node at once. The owner can dismiss an action even when the service is a registry hostname with no built-in login or probe.
+5. `targeted_repair` keeps the current revision when every file finding has an eligible owner. A request for missing evidence can accompany a file fix for the same producer. The coordinator explains the changed hypothesis and how to verify the repair. The runtime checks the original bindings again at resume. Unowned findings, independent evidence-only work and typed publication require another route.
+
+Before technical recovery, each failed node and each review dead end or failed reviewer is classified from recorded evidence (`FAILURE_CLASSIFIED`; rules in `classify`, `crates/cortex-core/src/lifecycle/obstacles.rs`):
+**access** (an explicit `missing_access` blocker, or a recognized access-related command reporting a missing login, credential or permission, such as HTTP 401/403 or a missing sudo password; ordinary test output is not access evidence; a `missing_access` claim from a worker that ran no failed command, met no refused request and quotes no login or permission error is technical instead, `blocker_missing_access_unattempted`, and the next attempt is told to try the action first) first returns an execution node to its coordinator through the scoped handoff for a changed authorized approach or ordinary replanning. Only a coordinator diagnosis that confirms indispensable owner access records one open `OWNER_ACTION_REQUIRED` `{id, kind: access, service, detail, node, revision}` per task and service and parks that execution node while unrelated nodes keep running; review access retains its existing review-specific obstacle route; `OWNER_ACTION_RESOLVED {id}`, or a later environment preflight that shows the login present (recorded as `OWNER_ACTION_RESOLVED` with `by: environment_recheck`), retries the node at once. The owner can dismiss an action even when the service is a registry hostname with no built-in login or probe.
 **owner_decision** (an `owner_decision` dead end, or conflicting requirements) records `OWNER_DECISION_REQUIRED` and a durable `OWNER_DECISION_COORDINATOR_REQUIRED` trigger bound to the exact failed assignment, node and revision. It opens no owner question by itself: the node stays parked (dependents wait, unrelated nodes keep running) until the coordinator decides, either by retrying exactly that node with `owner_decision_retry` or by asking the owner with `user_question_request`; if that coordinator turn fails, times out or ends without a decision, the node stays parked and the runtime schedules another coordinator turn. See [owner decision blockers](../steering-and-questions/index.md#owner-decision-blockers). The owner's answer retries that node (a legacy idle plan can still fall back to an `AUTOMATIC_CONTINUATION` with strategy `ask_owner` that uses no rung); a plan is refused with `owner_question_required` until the coordinator asks only for legacy task-level decisions without an `assignment_ref`.
 **external_outage** (DNS failure, refused or timed-out connection, 5xx or 429 from a named remote host; local hosts stay technical; only the service's built-in endpoints `api.github.com`, `github.com`, `api.openai.com`, `chatgpt.com` and `api.anthropic.com` over HTTPS port 443 qualify, so a destination inferred from failure text or arguments that is not on that list stays technical with an unsupported-recheck diagnostic and is never probed) records `EXTERNAL_WAIT_STARTED` and is rechecked by the runtime without model calls (TCP connect or HEAD) after 1, 2, 5, 10 and then every 30 minutes (`EXTERNAL_WAIT_RECHECKED`, `EXTERNAL_WAIT_ENDED`). Every recheck revalidates the exact host, port and scheme before DNS, refuses the whole answer if any address is private, loopback, link-local, unspecified or otherwise special-use, and connects to the checked address. The HEAD check is a fixed `-q` curl with an empty environment, no proxy, no redirects and no netrc, so the owner's configuration and credentials are never used; a DNS, connect, status, 429 or 5xx failure never marks the wait ready. When only parked access or outage work remains, the task pauses with `pause_kind: obstacle` and resumes the same plan when every obstacle has closed.
 Everything else is **technical** and takes the ladder. Real progress is marked with `TASK_PROGRESS` `{kind: plan_accepted | node_completed | check_passed | review_passed | verification_passed, node}`; this is the signal a "no progress" notice is built on. The notifier records the start of the interval when a desktop notification is accepted. Further command starts, finishes and timer checks share that receipt. Review results of `REQUEST_CHANGES`, `INCOMPLETE` or `BLOCK` do not add progress markers, even if the review includes passing checks.
@@ -853,7 +976,28 @@ A degenerate model turn always takes at least `escalate_route` and moves the coo
 The **loop guard** (`crates/cortex-core/src/lifecycle/loop_guard.rs`) records every sighting as `LOOP_OBSERVED {key, kind, node, count, rungs_used}`. Its count window starts at the owner's newest input that can change the situation (`TASK_REOPENED`, `USER_STEERING`, an owner Resume of an earlier version's cap, or an answer given while that key was the current loop) and never at `AUTOMATIC_RESUMED`, `PLAN_ACCEPTED` or a new plan revision, which every cycle passes through. A resumed continuation does not reset the host's relaunch spacing (counted per fingerprint) or the replan count after which a replan becomes a senior consultation (counted since the owner's last input) either. Once every rung was used for one fingerprint the loop is broken (`LOOP_BROKEN {key, kind, action, limits}`) instead of cycling again:
 
 - a review whose remaining dead ends no strategy reached is put to the owner like any other broken loop (`ask_owner`, below); only the owner's `accept_unverified` answer (close those parts as is) lets a later INCOMPLETE review of the same dead end record them as disclosed `unverified` limits (`REVIEW_LIMIT_DISCLOSED`, `owner_authorized: true`) and continue to verification. A review whose dead ends are only items the owner already decided about is disclosed at once on that decision (`disclose`), without asking again. Before this, every runtime-exhausted review dead end was disclosed and verified without the owner;
-- repeated failures that still need a decision go back to the same coordinator. The coordinator can choose a grounded recovery or submit an owner question in the task's language. The runtime binds the coordinator's wording and option labels to the available actions for that failure. Fixed option labels (this question, the stall and infrastructure questions, the stop question, skill proposals, one-shot permission buttons) are always English, whatever the task language; only the question body follows the task's language, and answers matching the older Russian labels of questions already open in a store still resolve. Those actions can include `retry_now` (start a new round), `other_approach` (use the owner's direction in the next plan), `accept_unverified` (record a disclosed limit under Not verified) and `retry_later` (continue after 30 minutes). Once the question opens, the task waits for the owner's answer before using its chosen action.
+- repeated technical failures that still need a decision go back to the same coordinator. The coordinator can choose a grounded recovery or request a bounded senior consultation. The runtime binds the coordinator's wording and option labels to the available actions for that failure. It does not open an owner question for retry, waiting or another internal recovery plan. Fixed option labels for genuine work decisions, access, consent and one-shot permission buttons are always English, whatever the task language; only the question body follows the task's language, and answers matching older Russian labels of questions already open in a store still resolve. When that budget runs out, [technical recovery](#technical-recovery-decisions) routes one final decision about delivery.
+
+Repeated `goal_not_met` stops share one recovery budget even when different
+outcomes remain open. When fewer outcomes remain unmet than at any earlier
+stop since reopening or owner steering, Cortex tries the ordinary return
+first. If that return is unavailable, including when all six ordinary returns
+are spent, independent approval can earn **one extra return to planning per
+owner input window** for delivery after verification. The latest `VERIFIED_OUTCOMES_PENDING`
+in that window must reference a passing verification and its independent
+approval. The earlier review must show the outcome as undelivered. Its ID and
+statement must match the plan in force at the start of the window, or the first
+accepted plan if there was none. The current plan must assign the outcome.
+Its reviewer must be the first independent reviewer to approve delivery of
+that outcome since its first verified deferral in this window. A regression
+followed by another approval earns no additional return for that outcome.
+
+The runtime records all qualifying IDs together in
+`RETURNED_TO_COORDINATOR.verified_delivery`. Further approvals, new plans,
+new IDs and repeated deferrals cannot renew this allowance. The extra return
+counts toward the three returns per plan and leaves the six ordinary autonomous
+returns and the shared recovery history intact. The remaining work still needs
+review and verification.
 
 The `runtime_recovery_decide` question must carry each action ID the active recovery request offers exactly once. When the IDs match as a set and only their order differs, the runtime accepts the question and stores the options in the offered order (each label and detail moves with its action; `recommended` names an action, not a position), because the order carries no meaning the author can change. Any other mismatch (`technical_recovery_question_actions`) names `question.options[].action`, the problem (`duplicate_action`, `unsupported_action` or `missing_action`), `expected_actions` and `received_actions`. Invalid text, labels, duplicate labels and an unsupported `recommended` have their own codes (`technical_recovery_question_text`, `_option_text`, `_duplicate_labels`, `_recommended`), each naming its field.
 
@@ -865,9 +1009,14 @@ action `infrastructure_wait`, then resumes on the same approach after 5, 15, 30
 and then 60 minutes per recurrence. For an already-running coordinator turn
 interrupted with an unknown outcome, the sixth series instead records
 a recovery consultation for the same coordinator with the recorded reason. If
-recovery is exhausted, the owner chooses immediate retry, a different plan or
-retry after 30 minutes. Verification is still required. The series
-survives restart and resets on real progress, not on a newly accepted plan.
+the coordinator cannot yet provide a different grounded repair, the runtime
+keeps the consultation owed with a bounded cooldown. After the consultation's
+bounded attempts, or after a consultation resumes into planning without an
+accepted plan, the runtime records its report and enters its own pause. It asks
+no owner question about these recovery mechanics. To continue, send a normal
+message in that task with new information or direction, or press Resume.
+Verification is still required. The series survives restart and resets on real
+progress, not on a newly accepted plan.
 Worker retry and service restart policies are unchanged. See
 [transient engine failures](../failures-and-cancellation/index.md#transient-engine-failures).
 
@@ -968,8 +1117,9 @@ coordinator explicitly requests one. For review and verification stops, the
 coordinator receives the retained failure, findings, and report references for
 the current revision. The published question uses the coordinator's wording
 and carries the actions that remain available for that stop.
-When an independent review reports a defect whose files no current repair node covers,
-the `review_findings_scope` refusal tells the reviewer to keep it as a finding with
+When no current branch owns a defect’s files and the reviewer lacks a
+verified historical repair reference,
+the `review_findings_scope` refusal tells the reviewer to keep the defect as a finding with
 `cross_cutting: true`; the runtime then retains the complete finding and, on a plan
 with several branches, returns the findings to the coordinator to replan
 (`review_findings_unowned`) instead of fixing every branch; the same applies after
@@ -1035,9 +1185,12 @@ observed checkout digest, which stops the task at the second failure, or when
 (`cycle_cap`) five consecutive failures share the same commands and scenarios whatever
 the digest did (a snapshot the runtime could not take, or only the task's own probe
 files changing), or (`set_cycle`) six consecutive failures drew on only two or three
-failure signatures that each repeat (two failing checks alternating, A,B,A,B,A,B). A check
-that records no argv is identified by its name (`check:<name>`), so it is guarded like
-a command. An answer resets the window only when it can change something: an answer to the
+failure signatures that each repeat (two failing checks alternating, A,B,A,B,A,B).
+The guard compares exact argument lists, preserving argument boundaries,
+whitespace and empty arguments. A check without arguments has a separate
+identity based on its name. Two commands can look identical in the pause
+message and still count as different checks.
+An answer resets the window only when it can change something: an answer to the
 guard's own question (except "Try once more"), free text (the owner's own words), or a
 typed retry choice. Picking one of the offered options of an ordinary question does not.
 The five-failure `cycle_cap` stays: three direct repairs and the first strategy rung run
@@ -1198,9 +1351,9 @@ two minutes, and a listing past the byte bound is never cut short into a smaller
 the ignored-files listing then leaves the ignored digest unobserved, and any other listing
 refuses with `project_unobservable_too_many_paths` (a nested checkout's is recorded as
 unobserved and sets `incomplete`). A project folder in no Git repository is walked
-instead, and more than 300,000 entries refuses the same way. The owner's question for
-that stop offers `Set up Git: initialize Git here, ignore generated folders, then
-re-check once`. That answer authorizes one runtime-owned action before the re-check:
+instead, and more than 300,000 entries refuses the same way. An explicit
+`Set up Git` answer on a path-limit question authorizes one runtime-owned action
+before the recheck:
 the service runs `git init` in the verified folder when it is in no repository, appends
 anchored rules for generated folders (`node_modules`, `target`, `.venv`, `venv`,
 `__pycache__`, `.tox`, `.pytest_cache`, `.mypy_cache`, `.gradle`, `.next`, `.nuxt`,
@@ -1229,9 +1382,13 @@ have read-only authority. The baseline records `kind: deferred_read_only` and
 read its inputs and publish a report. A newly added writing assignment waits for an
 observed baseline before dispatch. Approved outside commands and explicitly uncontained MCP servers also require an
 observation before launch because they run with the owner's host permissions. The deferred receipt
-remains in history and cannot establish a no-change waiver. If the checkout remains
-unobservable because the bounded path limit is reached, the coordinator can request
-a recheck. The runtime first observes the bound checkout again. Git setup still
+remains in history and cannot establish a no-change waiver. If the bounded path
+limit stops the driver, a coordinator retry reobserves the bound checkout.
+If recovery pauses, Resume restores the same execution, review, verification
+or reconciliation phase and rechecks the observation through its ordinary
+driver, including when it stopped at plan readiness or answer readiness. The
+runtime checks process exits and settles uncertain effects before continuing.
+Another path-limit refusal records a fresh stop for that phase. Git setup still
 requires the owner's authorization.
 
 ### Technical recovery decisions
@@ -1243,15 +1400,45 @@ planning or runtime verification path. The coordinator can assign the remaining
 work through the next plan. The runtime resolves uncertain effects before retrying,
 and preserves completed results and outstanding checks.
 
-The runtime opens an owner question after the coordinator submits its question
-text, optional description, and labels for the authorized actions through that
-channel. An unanswered question created by an earlier runtime is retired and
-its evidence goes back to the coordinator. If a route is unavailable, the turn
-is interrupted, or no valid decision arrives, the task stays in technical
-recovery. Cortex spaces the attempts from one minute to a maximum thirty-minute
-interval. Direct requests for
-permissions and authentication still go to the owner, and established host
-capacity and provider waits continue to use their runtime rechecks.
+Coordinator no-progress, interrupted-turn and missing-plan recovery offers a
+grounded retry through that channel. It cannot ask the owner to authorize retry,
+waiting or another plan for the original request. A different authenticated
+diagnosis is a new planning input, without supplying completion credit or removing
+any outcome, review or failed check. Existing unanswered runtime-loop questions
+about these failures, including coordinator-authored cards, are retired only
+when they match the current revision and exact continuation. Their evidence goes
+back to recovery; ordinary work questions and answered decisions are preserved.
+If a route is unavailable, the turn is interrupted, no valid decision arrives
+or the proposed approach repeats, Cortex schedules another consultation with
+delays of one, two and four minutes. The fourth unsuccessful consultation,
+or exhaustion of the allowed recovery strategies, ends the retry loop.
+The runtime records `LOOP_BROKEN` and stages a delivery decision through the
+authenticated coordinator channel. The task enters `WAITING_USER` while the
+coordinator prepares the decision.
+
+- Once per owner input window, the coordinator can cite an exact retained
+  reference, explain what changed and propose a different available approach.
+  A repeated proposal is refused. The accepted approach returns to ordinary
+  planning through the existing continuation. It preserves completed work,
+  all outstanding checks and independent review. An unchanged verification
+  failure that already tripped the no-progress guard cannot take this route.
+- Otherwise the coordinator asks for a concrete missing input, access boundary
+  or clarification of the required result. The choices concern the work.
+  Neither an option nor a free-text answer authorizes a privileged action.
+- If the coordinator cannot respond, four bounded authoring attempts include
+  delays of one, two and four minutes. Restart cannot replenish this allowance.
+  Cortex then lists the unfinished outcomes and opens a free-text request
+  under its own name (`RUNTIME_DELIVERY_INPUT_REQUESTED`). Both forms of
+  answer return to planning and record a coordinator relaunch.
+- Startup can convert an older runtime pause for `goal_not_met` into that
+  same input request without launching a model. The saved pause must still
+  identify the exact planning revision and recorded unmet outcomes. An owner
+  pause, newer steering, an open question, unsettled work or an unknown effect
+  prevents this conversion.
+
+A checkout observation limit retains its phase-specific recheck. Outstanding
+cancellations and unknown effects retain their reconciliation path. Host
+capacity and provider waits retain their existing runtime rechecks.
 
 A plain project folder, in no Git repository at all, runs the same lifecycle (execution
 baseline, worker change lists, review packet, verification, completion and acceptance) on
@@ -1273,10 +1460,9 @@ recorded continuation names that cause.
 
 A task never has two drivers: installing a driver for a task cancels and awaits any
 prior one, and every exit path of a worker turn in a concurrent batch signals the
-siblings. A worker question normally leaves the task Executing (only the asking worker
-waits); the task moves to WAITING_USER only for a worker without an engine session
-reference, and then sibling workers are stopped because worker channels are authorised
-only while EXECUTING or REVIEWING. An incoming prompt on a paused task is refused
+siblings. A worker question leaves the task Executing (only the asking worker
+waits). A worker without an engine session reference cannot open a question; the
+request is refused instead of stopping sibling workers. An incoming prompt on a paused task is refused
 without any commit while an owned process is unconfirmed, exactly as Resume is.
 
 State, graph and events survive process loss. Retry requires observed engine
@@ -1361,9 +1547,10 @@ question or an owner action leaves the task waiting.
 
 ### Dead ends never loop
 
-The runtime never repeats an identical turn forever and never waits without someone who
-acts next. An exhausted coordinator recovery requires the coordinator to submit
-a question with the recorded blocker, a choice of next actions and a recommendation. The dependency and watchdog paths below
+The runtime does not admit the same recovery guidance again. Coordinator recovery
+stays owed until the authenticated coordinator supplies a different grounded
+approach; failed or unavailable consultations wait on the runtime's bounded timer.
+Only a decision about the actual work goes to the owner. The dependency and watchdog paths below
 can use [the runtime’s own pause](../failures-and-cancellation/index.md#the-runtimes-own-pause).
 
 - **Empty dependency decisions.** Each dependency decision turn has a 10-minute budget of
@@ -1372,28 +1559,32 @@ can use [the runtime’s own pause](../failures-and-cancellation/index.md#the-ru
   the turn. A parked dependency wait whose coordinator ended two turns (the first and its
   one repair) on the same decision snapshot without deciding gets no third turn, however
   long it has been. The runtime records `DEPENDENCY_NO_PROGRESS` once for that snapshot
-  and, while no independent worker is still running, returns the task to its coordinator
-  for a replan: `RETURNED_TO_COORDINATOR` with reason `dependency_no_progress` names the
-  parked node in `handoff` and carries the wait, snapshot and the worker's checkpoint
-  (blocker, needed result, completed work) in `dependency`. The revision's waits and nodes
+  after independent workers and ready work have drained. A live driver rechecks
+  after process and command settlement. When several waits have exhausted their
+  turns, a single `RETURNED_TO_COORDINATOR` with reason `dependency_no_progress`
+  names the first parked node in `handoff` and carries its checkpoint in
+  `dependency`. The `dependencies` list records each exhausted wait, node,
+  snapshot, turn count and checkpoint. A consumer waiting on a blocked
+  prerequisite can follow it into recovery. An unrelated wait with a decision
+  still available takes priority. The revision's unfinished waits and nodes
   are cancelled as for any return, and the planning coordinator adds the step the
   checkpoint needs, for example a repair outside the parked worker's scope, keeping
   retained independent results. When the runtime already replanned a dependency dead end
   of the same node since the owner's last answer, message or Resume of a runtime pause, or
-  the coordinator return budget is spent, it pauses the task with its report
-  (`situation: dependency_no_progress`). The owner's Resume or message is new input and
-  allows a fresh replan. Pausing and resuming the task never restarts the same loop: the
-  resume replans, or pauses again at once when the decision had already ended without
-  progress and no new input arrived.
+  the coordinator return budget is spent, it requests a delivery decision with
+  the unfinished node, checkpoint, snapshot and turn count. A missing checkpoint
+  or missing unfinished node still produces a pause report. Resume rechecks the
+  existing decision before starting another turn.
 - **Stall watchdog.** A task in `PLANNING`, `EXECUTING` or `RECOVERING` whose process holds
   no driver, that records nothing for 10 minutes (`CORTEX_STALL_SECS` overrides), shows no
   open question and has no recorded wait records `STALL_DETECTED`. The first stall since
   the owner's last input takes the runtime's next strategy, the ordinary technical stop
   `task_stalled` (`action: technical_stop`), which hands the task to its coordinator on the
-  strategy ladder. A stall that recurs after that pauses the task with the runtime's report
-  (`action: runtime_pause`, `situation: stall`). The liveness pass checks it with the
-  liveness recovery; a paused task is not stalled, so nothing repeats until the owner
-  resumes it.
+  strategy ladder. A repeated stall requests a delivery decision
+  (`action: delivery_decision`) with the observed idle time, graph and unfinished
+  steps. Both routes wait for process termination, known command effects and
+  cancellation settlement. An existing wait takes precedence and an explicit
+  Pause remains in effect until the owner resumes.
 - **Host commands and a shared file.** A task whose assignment holds only a proposal scope
   for a shared file may still run host commands (a build beside a shared ledger). Only a
   write to the shared file itself is proposal-only: the runtime captures the file before the

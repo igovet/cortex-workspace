@@ -179,6 +179,26 @@ fn require_native_journey(output: &str, backend: &str) -> Res<()> {
         ids.len() == 2,
         "exactly two distinct native task identities are required",
     )?;
+    let drafts: BTreeSet<_> = rows
+        .iter()
+        .filter_map(|r| r.get("draft_id").and_then(Value::as_str))
+        .filter(|v| !v.is_empty())
+        .collect();
+    let projects: BTreeSet<_> = rows
+        .iter()
+        .filter_map(|r| r.get("project_id").and_then(Value::as_str))
+        .filter(|v| !v.is_empty())
+        .collect();
+    require(
+        drafts.len() == 2
+            && projects.len() == 1
+            && rows.iter().all(|r| {
+                r.get("project_id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|v| !v.is_empty())
+            }),
+        "native journey needs two distinct drafts bound to one selected fixture project",
+    )?;
     for r in &rows {
         let ok = r.get("backend").and_then(Value::as_str) == Some(backend)
             && r.get("state").and_then(Value::as_str) == Some("COMPLETED")
@@ -261,6 +281,90 @@ fn run_logged(argv: &[&str], log: &Path, timeout: Duration) -> Res<i32> {
     }
 }
 
+/// Build in a fresh context and use only the immutable ID reported by this invocation.
+pub(super) fn build_checker_image(
+    context: &Path,
+    log: Option<&Path>,
+    mut docker: impl FnMut(&mut Command, Duration) -> Res<Captured>,
+) -> Res<String> {
+    let iid = context.join("image.iid");
+    let mut build = Command::new("docker");
+    build.args(["build", "--load", "--iidfile"]).arg(&iid);
+    if log.is_none() {
+        build.arg("-q");
+    }
+    let built = docker(build.arg(context), Duration::from_secs(1800))?;
+    if let Some(log) = log {
+        write(log, &format!("{}{}", built.stdout, built.stderr))?;
+        print!("{}{}", built.stdout, built.stderr);
+    }
+    require(
+        built.code == 0,
+        &format!(
+            "docker build failed (exit {}): {}",
+            built.code,
+            tail(&built.stderr)
+        ),
+    )?;
+
+    let output = read_to_string(&iid)?;
+    let id = output.trim();
+    require(
+        id.strip_prefix("sha256:").is_some_and(|digest| {
+            digest.len() == 64
+                && digest
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+        }),
+        "invalid Docker build image ID",
+    )?;
+    // An exporter digest is not necessarily a locally runnable image ID.
+    let inspected = docker(
+        Command::new("docker").args(["image", "inspect", "--format", "{{.Id}}", id]),
+        Duration::from_secs(120),
+    )?;
+    require(
+        inspected.code == 0 && inspected.stdout.trim() == id,
+        &format!(
+            "Docker build image ID is not available locally: {id} {}",
+            tail(&inspected.stderr)
+        ),
+    )?;
+    Ok(id.into())
+}
+
+fn scenario_run_argv<'a>(
+    image_id: &'a str,
+    candidate_mount: &'a str,
+    evidence_mount: &'a str,
+    prior_mount: Option<&'a str>,
+) -> Vec<&'a str> {
+    let mut argv = vec![
+        "docker",
+        "run",
+        "--detach",
+        "--privileged",
+        "--cgroupns=private",
+        "--network=none",
+        "--pull=never",
+        "--tmpfs",
+        "/run",
+        "--tmpfs",
+        "/run/lock",
+        "--tmpfs",
+        "/tmp",
+        "--mount",
+        candidate_mount,
+        "--mount",
+        evidence_mount,
+    ];
+    if let Some(prior_mount) = prior_mount {
+        argv.extend(["--mount", prior_mount]);
+    }
+    argv.push(image_id);
+    argv
+}
+
 pub fn find_root(cli: &Cli) -> Res<PathBuf> {
     if let Some(root) = cli.path("root") {
         return Ok(root);
@@ -292,6 +396,22 @@ fn upgrade_archive(cli: &Cli, channel: &Channel) -> Res<Option<PathBuf>> {
         (Some("skip"), None) if channel.name == "dev" => Ok(None),
         _ => Err("provide --prior-archive, or use --upgrade skip for an explicitly authorized Dev clean-only check".into()),
     }
+}
+
+// Cargo may atomically replace its output while this process is running. On
+// Linux, never resolve the procfs handle back to that mutable pathname.
+pub(crate) fn running_harness() -> Res<PathBuf> {
+    #[cfg(target_os = "linux")]
+    return Ok(PathBuf::from("/proc/self/exe"));
+    #[cfg(not(target_os = "linux"))]
+    std::env::current_exe().map_err(|e| e.to_string())
+}
+
+fn verify_harness(running: &Path, staged: &Path, expected: &str) -> Res<()> {
+    require(
+        sha_file(running)? == expected && sha_file(staged)? == expected,
+        "harness changed during check",
+    )
 }
 
 fn run_inner(cli: &Cli, channel: &Channel, close_cycles: u32) -> Res<()> {
@@ -350,19 +470,22 @@ fn run_inner(cli: &Cli, channel: &Channel, close_cycles: u32) -> Res<()> {
         depends.extend(depends_of(prior)?);
     }
     let python_allowed = depends.iter().any(|d| d.starts_with("python3"));
-    let image = format!("cortex-installed-check:{}", &archive_hash[..16]);
-    let me = std::env::current_exe().map_err(|e| e.to_string())?;
-    let harness = obj(vec![("cortex-xtask", s(sha_file(&me)?))]);
-    {
-        let tmp = crate::proc::TempDir::new("installed-")?;
-        // The context lives under the system temp dir, never beside the evidence.
-        let context = &tmp.0;
-        std::fs::copy(&me, context.join("cortex-xtask")).map_err(|e| e.to_string())?;
+    let me = running_harness()?;
+    let harness_hash = sha_file(&me)?;
+    let harness = obj(vec![("cortex-xtask", s(&harness_hash))]);
+    // Keep the exact Docker build inputs private until the final digest check.
+    let tmp = crate::proc::TempDir::new("installed-")?;
+    let context = &tmp.0;
+    chmod(context, 0o700)?;
+    let staged = context.join("cortex-xtask");
+    let image_id = {
+        std::fs::copy(&me, &staged).map_err(|e| e.to_string())?;
         std::fs::copy(&native_engine, context.join("native-fake-engine"))
             .map_err(|e| e.to_string())?;
         for f in ["cortex-xtask", "native-fake-engine"] {
             chmod(&context.join(f), 0o755)?;
         }
+        verify_harness(&me, &staged, &harness_hash)?;
         let packages: Vec<&str> = depends.iter().map(String::as_str).collect();
         // Ubuntu's openbox and mutter-common-bin depend on Python for helper scripts the gate never
         // runs. When no archive needs Python, a files-free shim package satisfies those names so the
@@ -376,9 +499,7 @@ fn run_inner(cli: &Cli, channel: &Channel, close_cycles: u32) -> Res<()> {
                 &stage.join("DEBIAN/control"),
                 "Package: cortex-gate-python-shim\nVersion: 1\nArchitecture: all\nMaintainer: Cortex\nSection: misc\nPriority: optional\nProvides: python3 (= 3.14.0), python3-minimal (= 3.14.0), python3-gi (= 3.56.0)\nDescription: gate image shim, no files; image carries no Python\n",
             )?;
-            // Keep the generated shim byte-stable. The gate image is keyed by the
-            // archive and harness digests, so a wall-clock member mtime would
-            // invalidate Docker's otherwise reusable image layer on every run.
+            // A wall-clock member mtime would invalidate Docker's reusable shim layer.
             let status = Command::new("dpkg-deb")
                 .args([
                     "--root-owner-group",
@@ -393,28 +514,13 @@ fn run_inner(cli: &Cli, channel: &Channel, close_cycles: u32) -> Res<()> {
             "COPY shim.deb /shim.deb\nRUN dpkg -i /shim.deb && printf 'Package: python3 python3-minimal python3-gi python3.* libpython3*\\nPin: release *\\nPin-Priority: -1\\n' > /etc/apt/preferences.d/no-python\n".to_string()
         };
         let dockerfile = format!(
-            "FROM {BASE}\nENV container=docker\n{shim}RUN apt-get update && apt-get install -y --no-install-recommends {} systemd-sysv dbus-user-session xvfb openbox xdotool x11-utils mutter at-spi2-core git libglib2.0-bin xclip wl-clipboard sqlite3 && rm -rf /var/lib/apt/lists/*\nRUN echo 'path-include=/usr/share/doc/{}/*' >> /etc/dpkg/dpkg.cfg.d/excludes\nCOPY cortex-xtask native-fake-engine /harness/\nSTOPSIGNAL SIGRTMIN+3\nCMD [\"/sbin/init\"]\n",
+            "FROM {BASE}\nENV container=docker\n{shim}RUN apt-get update && apt-get install -y --no-install-recommends {} systemd-sysv dbus-user-session xvfb openbox xdotool x11-utils mutter at-spi2-core git libglib2.0-bin xclip wl-clipboard sqlite3 && rm -rf /var/lib/apt/lists/*\nRUN echo 'path-include=/usr/share/doc/{}/*' >> /etc/dpkg/dpkg.cfg.d/excludes\nCOPY cortex-xtask native-fake-engine /harness/\nRUN printf '%s  %s\\n' {harness_hash} /harness/cortex-xtask {engine_hash} /harness/native-fake-engine | sha256sum -c -\nSTOPSIGNAL SIGRTMIN+3\nCMD [\"/sbin/init\"]\n",
             packages.join(" "),
             channel.package
         );
         write(&context.join("Dockerfile"), &dockerfile)?;
-        let built = capture(
-            Command::new("docker")
-                .args(["build", "-t", &image])
-                .arg(context),
-            Duration::from_secs(1800),
-        )?;
-        write(
-            &evidence.join("image-build.log"),
-            &format!("{}{}", built.stdout, built.stderr),
-        )?;
-        print!("{}{}", built.stdout, built.stderr);
-        require(built.code == 0, "docker build failed")?;
-    }
-    let image_id = run_ok(&["docker", "image", "inspect", &image, "--format", "{{.Id}}"])?
-        .stdout
-        .trim()
-        .to_string();
+        build_checker_image(context, Some(&evidence.join("image-build.log")), capture)?
+    };
     let mut scenarios: Vec<Value> = Vec::new();
     let mut result = obj(vec![
         ("channel", s(&channel.name)),
@@ -425,7 +531,7 @@ fn run_inner(cli: &Cli, channel: &Channel, close_cycles: u32) -> Res<()> {
             prior_hash.as_deref().map(s).unwrap_or(Value::Null),
         ),
         ("upgrade_requested", b(prior.is_some())),
-        ("image", s(image_id)),
+        ("image", s(&image_id)),
         ("harness_sha256", harness),
         ("native_engine_sha256", s(&engine_hash)),
         ("python_required_by_archive_depends", b(python_allowed)),
@@ -461,28 +567,12 @@ fn run_inner(cli: &Cli, channel: &Channel, close_cycles: u32) -> Res<()> {
                 let prior_mount = prior
                     .as_deref()
                     .map(|p| mount(p, "/archives/prior.deb", true));
-                let mut argv = vec![
-                    "docker",
-                    "run",
-                    "--detach",
-                    "--privileged",
-                    "--cgroupns=private",
-                    "--network=none",
-                    "--tmpfs",
-                    "/run",
-                    "--tmpfs",
-                    "/run/lock",
-                    "--tmpfs",
-                    "/tmp",
-                    "--mount",
+                let argv = scenario_run_argv(
+                    &image_id,
                     &candidate_mount,
-                    "--mount",
                     &evidence_mount,
-                ];
-                if let Some(prior_mount) = prior_mount.as_deref() {
-                    argv.extend(["--mount", prior_mount]);
-                }
-                argv.push(&image);
+                    prior_mount.as_deref(),
+                );
                 let id = run_ok(&argv)?.stdout.trim().to_string();
                 let scenario = (|| -> Res<()> {
                     let cycles = close_cycles.to_string();
@@ -545,15 +635,7 @@ fn run_inner(cli: &Cli, channel: &Channel, close_cycles: u32) -> Res<()> {
             sha_file(&native_engine)? == engine_hash,
             "fake engine changed during check",
         )?;
-        require(
-            sha_file(&me)?
-                == result
-                    .get("harness_sha256")
-                    .and_then(|h| h.get("cortex-xtask"))
-                    .and_then(Value::as_str)
-                    .unwrap_or(""),
-            "harness changed during check",
-        )?;
+        verify_harness(&me, &staged, &harness_hash)?;
         Ok(())
     })();
     let complete = outcome.is_ok()
@@ -574,6 +656,209 @@ fn run_inner(cli: &Cli, channel: &Channel, close_cycles: u32) -> Res<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn harness_snapshot_survives_cargo_relink_but_rejects_changed_staging() {
+        // Run this test in a disposable copy. The parent replaces only its
+        // private launcher, after spawn and before the child's digest check.
+        const CHILD: &str = "CORTEX_XTASK_GATE_SNAPSHOT_CHILD";
+        if let Some(staged) = std::env::var_os(CHILD) {
+            let running = running_harness().unwrap();
+            let hash = sha_file(&running).unwrap();
+            let staged = Path::new(&staged);
+            std::fs::copy(&running, staged).unwrap();
+            verify_harness(&running, staged, &hash).unwrap();
+            println!("snapshot ready");
+            let mut ready = String::new();
+            std::io::stdin().read_line(&mut ready).unwrap();
+            assert_eq!(ready, "relinked\n");
+            verify_harness(&running, staged, &hash).unwrap();
+            // The archive builder also launches the gate from this handle.
+            let name = std::thread::current();
+            let name = name.name().unwrap();
+            let listed = Command::new(&running)
+                .args(["--list", "--exact", name])
+                .output()
+                .unwrap();
+            assert!(listed.status.success());
+            assert!(String::from_utf8_lossy(&listed.stdout).contains(name));
+            return;
+        }
+        let tmp = crate::proc::TempDir::new("gate-snapshot-").unwrap();
+        let launch = tmp.0.join("launcher");
+        let staged = tmp.0.join("staged");
+        let running = running_harness().unwrap();
+        let hash = sha_file(&running).unwrap();
+        std::fs::copy(&running, &launch).unwrap();
+        let mut child = Command::new(&launch)
+            .args([
+                "--nocapture",
+                "--exact",
+                std::thread::current().name().unwrap(),
+            ])
+            .env(CHILD, &staged)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        use std::io::{BufRead, BufReader, Write};
+        let ready = BufReader::new(child.stdout.as_mut().unwrap())
+            .lines()
+            .any(|line| line.unwrap().ends_with("snapshot ready"));
+        assert!(ready);
+        let changed = tmp.0.join("changed");
+        write(&changed, "new executable").unwrap();
+        std::fs::rename(changed, launch).unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"relinked\n")
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        let log = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success() && log.contains("1 passed"), "{log}");
+        write(&staged, "modified context").unwrap();
+        assert_eq!(
+            verify_harness(&running, &staged, &hash).unwrap_err(),
+            "harness changed during check"
+        );
+    }
+
+    fn docker_reply(code: i32, stdout: &str) -> Captured {
+        Captured {
+            code,
+            stdout: stdout.into(),
+            stderr: String::new(),
+        }
+    }
+
+    #[test]
+    fn image_isolation_same_archive_uses_each_builds_own_id() {
+        let first = crate::proc::TempDir::new("gate-image-test-").unwrap();
+        let second = crate::proc::TempDir::new("gate-image-test-").unwrap();
+        assert_ne!(first.0, second.0);
+        let candidate =
+            "type=bind,source=/fixture/same.deb,target=/archives/candidate.deb,readonly";
+        let prior = "type=bind,source=/fixture/prior.deb,target=/archives/prior.deb,readonly";
+        for (context, digit, previous) in [(&first.0, "a", None), (&second.0, "b", Some(prior))] {
+            let expected = format!("sha256:{}", digit.repeat(64));
+            let iid = context.join("image.iid");
+            let mut replies = [
+                (
+                    Duration::from_secs(1800),
+                    docker_reply(0, "not-an-image-id"),
+                ),
+                (Duration::from_secs(120), docker_reply(0, &expected)),
+            ]
+            .into_iter();
+            let id = build_checker_image(context, None, |command, duration| {
+                let (deadline, reply) = replies.next().unwrap();
+                assert_eq!(duration, deadline);
+                assert_eq!(command.get_program(), "docker");
+                let args: Vec<_> = command.get_args().collect();
+                match args[0].to_str() {
+                    Some("build") => {
+                        assert_eq!(
+                            args,
+                            [
+                                std::ffi::OsStr::new("build"),
+                                "--load".as_ref(),
+                                "--iidfile".as_ref(),
+                                iid.as_os_str(),
+                                "-q".as_ref(),
+                                context.as_os_str(),
+                            ]
+                        );
+                        assert!(!iid.exists());
+                        write(&iid, &format!("{expected}\n"))?;
+                    }
+                    Some("image") => {
+                        assert_eq!(args, ["image", "inspect", "--format", "{{.Id}}", &expected])
+                    }
+                    _ => panic!("unexpected Docker command: {command:?}"),
+                }
+                Ok(reply)
+            })
+            .unwrap();
+            assert!(replies.next().is_none());
+
+            let evidence = "type=bind,source=/fixture/new,target=/evidence";
+            let mut expected_argv = vec![
+                "docker",
+                "run",
+                "--detach",
+                "--privileged",
+                "--cgroupns=private",
+                "--network=none",
+                "--pull=never",
+                "--tmpfs",
+                "/run",
+                "--tmpfs",
+                "/run/lock",
+                "--tmpfs",
+                "/tmp",
+                "--mount",
+                candidate,
+                "--mount",
+                evidence,
+            ];
+            if let Some(prior) = previous {
+                expected_argv.extend(["--mount", prior]);
+            }
+            expected_argv.push(&expected);
+            assert_eq!(
+                scenario_run_argv(&id, candidate, evidence, previous),
+                expected_argv
+            );
+        }
+    }
+
+    #[test]
+    fn image_isolation_rejects_failed_missing_invalid_and_nonlocal_ids() {
+        let valid = format!("sha256:{}", "a".repeat(64));
+        let bad_hex = format!("sha256:{}", "g".repeat(64));
+        let two_ids = format!("{valid}\n{valid}");
+        for (build_code, iid, inspect, error) in [
+            (1, Some(valid.as_str()), None, "docker build failed"),
+            (0, None, None, "image.iid"),
+            (0, Some(""), None, "invalid Docker build image ID"),
+            (
+                0,
+                Some("old-shared:tag"),
+                None,
+                "invalid Docker build image ID",
+            ),
+            (0, Some("sha256:abc"), None, "invalid Docker build image ID"),
+            (0, Some(&bad_hex), None, "invalid Docker build image ID"),
+            (0, Some(&two_ids), None, "invalid Docker build image ID"),
+            (0, Some(&valid), Some((1, "")), "not available locally"),
+            (
+                0,
+                Some(&valid),
+                Some((0, "different-id")),
+                "not available locally",
+            ),
+        ] {
+            let dir = crate::proc::TempDir::new("gate-invalid-image-test-").unwrap();
+            let mut inspected = false;
+            let result = build_checker_image(&dir.0, None, |command, _| {
+                if command.get_args().next().unwrap() == "build" {
+                    if let Some(iid) = iid {
+                        write(&dir.0.join("image.iid"), iid)?;
+                    }
+                    // Build stdout must never substitute for the private IID.
+                    return Ok(docker_reply(build_code, &valid));
+                }
+                let (inspect_code, inspect_output) = inspect.expect("unexpected image inspect");
+                inspected = true;
+                Ok(docker_reply(inspect_code, inspect_output))
+            });
+            assert!(result.unwrap_err().contains(error));
+            assert_eq!(inspected, inspect.is_some());
+        }
+    }
 
     #[test]
     fn clean_only_requires_an_explicit_dev_choice_and_no_prior() {
@@ -657,6 +942,8 @@ mod tests {
             ("step", s("native_task_journey")),
             ("backend", s(backend)),
             ("task_id", s(task)),
+            ("draft_id", s(format!("draft-{task}"))),
+            ("project_id", s("fixture-project")),
             ("state", s("COMPLETED")),
             ("contained_checks", n(checks)),
             ("paused_resumed", b(paused)),
@@ -723,6 +1010,14 @@ mod tests {
         );
         assert!(require_native_journey(&ok, "x11").is_ok());
         assert!(require_native_journey(&ok, "wayland").is_err());
+        assert!(require_native_journey(&ok.replace("draft-t2", "draft-t1"), "x11").is_err());
+        let foreign = format!(
+            "{}\n{}\n",
+            journey("x11", "t1", false, 2),
+            journey("x11", "t2", true, 1).replace("fixture-project", "another-project")
+        );
+        assert!(require_native_journey(&foreign, "x11").is_err());
+        assert!(require_native_journey(&ok.replace("\"draft-t2\"", "\"\""), "x11").is_err());
         let dup = format!(
             "{}\n{}\n",
             journey("x11", "t1", false, 2),

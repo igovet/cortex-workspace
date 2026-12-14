@@ -28,7 +28,9 @@ fn a_refused_preparation_reports_its_cause_and_stage_timings() {
         "profile":"guarded","writes":[project],"protected":[],"output":base.join("out"),
         "status":base.join("status"),"stop":base.join("stop"),"reference":"native-command:fixture",
         "timeout":5});
-    let mut child = Command::new(env!("CARGO_BIN_EXE_workspace-service"))
+    let mut child = Command::new(
+        std::env::var_os("CARGO_BIN_EXE_workspace-service").expect("Cargo test binary: workspace-service"),
+    )
         .arg("--native-command-supervisor")
         .env("CODEX_HOME", &missing)
         .stdin(Stdio::piped())
@@ -139,7 +141,9 @@ fn launch_at_deadline(outside: bool, already_running: bool) {
     if !already_running {
         fs::write(project.join("finish"), "").unwrap();
     }
-    let child = Command::new(env!("CARGO_BIN_EXE_workspace-service"))
+    let child = Command::new(
+        std::env::var_os("CARGO_BIN_EXE_workspace-service").expect("Cargo test binary: workspace-service"),
+    )
         .arg("--native-command-supervisor")
         .env("HOME", base)
         .env("CODEX_HOME", path("codex"))

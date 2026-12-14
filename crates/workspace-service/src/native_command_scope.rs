@@ -1,8 +1,6 @@
-//! Memory isolation for supervised commands. Every command supervisor runs in its
-//! own transient systemd user scope, a sibling of the service's cgroup, so a runaway
-//! command is throttled or OOM-killed alone and never starves the service. Limits are
-//! generous fractions of the machine's RAM. Without a usable `systemd-run` the
-//! supervisor launches directly (previous behavior).
+//! Memory isolation for supervised commands. Separate transient user scopes keep
+//! substantial payloads out of the controller's systemd unit. Available memory
+//! at launch does not make an unisolated payload safe for the rest of its run.
 use std::{path::Path, process::Command, sync::OnceLock};
 
 const SYSTEMD_RUN: &str = "/usr/bin/systemd-run";
@@ -109,28 +107,91 @@ pub(crate) async fn service_stop_queued() -> bool {
     }
 }
 
+pub(crate) const PLACEMENT_UNAVAILABLE: &str = "command_placement_unavailable";
+
+pub(crate) fn controller_group(group: &str) -> Option<&str> {
+    std::iter::once(group)
+        .chain(group.rmatch_indices('/').map(|(index, _)| &group[..index]))
+        .find(|path| path.rsplit('/').next().is_some_and(is_controller_unit))
+}
+
+fn is_controller_unit(leaf: &str) -> bool {
+    matches!(leaf, "cortex-workspace.service" | "cortex-workspace-dev.service")
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static OUTSIDE_PLACEMENT_FIXTURE: Placement;
+}
+
 /// Placement selected once for both admission and the real supervisor spawn.
 #[derive(Clone, Debug)]
 pub(super) struct Placement {
     scope: Option<(u64, Option<String>)>,
+    controller: Option<String>,
     pub(super) group: Option<String>,
 }
 
 impl Placement {
     pub(super) fn select(scoped: bool) -> Self {
-        if scoped {
-            if let Some(parent) = scope_parent() {
-                if let Some(total) = mem_total() {
+        Self::select_with(scoped, false)
+    }
+
+    pub(super) async fn for_outside(
+        scoped: bool,
+        substantial: bool,
+    ) -> cortex_core::CoreResult<Self> {
+        #[cfg(test)]
+        if let Ok(placement) = OUTSIDE_PLACEMENT_FIXTURE.try_with(Clone::clone) {
+            return Ok(placement);
+        }
+        tokio::task::spawn_blocking(move || Self::select_with(scoped, substantial))
+            .await
+            .map_err(|_| cortex_core::CoreError::Refused(PLACEMENT_UNAVAILABLE))
+    }
+
+    fn select_with(scoped: bool, substantial: bool) -> Self {
+        let own = own_cgroup();
+        let controller = own.as_deref().and_then(controller_group).map(str::to_owned);
+        if scoped || (substantial && controller.is_some()) {
+            if let Some(total) = mem_total() {
+                if let Some(parent) = scope_parent(total) {
                     return Self {
                         scope: Some((total, service_unit())),
                         group: parent.clone(),
+                        controller,
                     };
                 }
             }
         }
         Self {
             scope: None,
-            group: own_cgroup(),
+            group: own,
+            controller,
+        }
+    }
+
+    /// The caller checks this both before preparing the supervisor and against its
+    /// observed cgroup before releasing the payload. A scope under the controller
+    /// still dies with it. Headroom and OOM victim preference cannot replace isolation.
+    pub(super) fn isolates_controller(&self, prepared: bool, observed: Option<&str>) -> bool {
+        let Some(controller) = self.controller.as_deref() else {
+            return true;
+        };
+        self.scope.is_some()
+            && (!prepared
+                || observed.is_some_and(|group| {
+                    group.ends_with(".scope")
+                        && !Path::new(group).starts_with(Path::new(controller))
+                }))
+    }
+
+    #[cfg(test)]
+    pub(super) fn fixture(group: Option<&str>, scoped: bool) -> Self {
+        Self {
+            scope: scoped.then_some((8 << 30, None)),
+            controller: group.and_then(controller_group).map(str::to_owned),
+            group: group.map(str::to_owned),
         }
     }
 
@@ -152,35 +213,34 @@ impl Placement {
 /// Probe the same properties used to launch. When the scope is supported but
 /// its cgroup cannot be read, keep that placement and record the parent as unknown.
 /// The user manager (not the service's cgroup path) chooses the default slice.
-fn scope_parent() -> Option<&'static Option<String>> {
-    static AVAILABLE: OnceLock<Option<Option<String>>> = OnceLock::new();
-    AVAILABLE
-        .get_or_init(|| {
-            if !Path::new(SYSTEMD_RUN).exists() || std::env::var_os("XDG_RUNTIME_DIR").is_none() {
-                return None;
-            }
-            let output = Command::new(SYSTEMD_RUN)
-                .args(scope_args(
-                    mem_total().unwrap_or(0),
-                    service_unit().as_deref(),
-                ))
-                .args([
-                    "--",
-                    "/bin/sh",
-                    "-c",
-                    "cat /proc/self/cgroup 2>/dev/null || true",
-                ])
-                .stdin(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .output()
-                .ok()?;
-            output.status.success().then(|| {
-                let group = parse_group(std::str::from_utf8(&output.stdout).ok()?)?;
-                let parent = Path::new(&group).parent()?;
-                parent.to_str().map(str::to_owned)
-            })
+fn scope_parent(total: u64) -> Option<&'static Option<String>> {
+    static AVAILABLE: OnceLock<Option<String>> = OnceLock::new();
+    if let Some(parent) = AVAILABLE.get() {
+        return Some(parent);
+    }
+    if !Path::new(SYSTEMD_RUN).exists() || std::env::var_os("XDG_RUNTIME_DIR").is_none() {
+        return None;
+    }
+    let output = Command::new(SYSTEMD_RUN)
+        .args(scope_args(total, service_unit().as_deref()))
+        .args([
+            "--",
+            "/bin/sh",
+            "-c",
+            "cat /proc/self/cgroup 2>/dev/null || true",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    // A masked unit or unavailable user bus can recover. Cache only success.
+    output.status.success().then(|| {
+        AVAILABLE.get_or_init(|| {
+            let group = parse_group(std::str::from_utf8(&output.stdout).ok()?)?;
+            let parent = Path::new(&group).parent()?;
+            parent.to_str().map(str::to_owned)
         })
-        .as_ref()
+    })
 }
 
 fn parse_group(text: &str) -> Option<String> {
@@ -355,6 +415,30 @@ mod tests {
         let direct = launcher_with(exe, None, None);
         assert_eq!(direct.get_program(), exe);
         assert_eq!(direct.get_args().count(), 0);
+    }
+
+    #[test]
+    fn managed_placement_must_be_outside_the_controller_before_payload_release() {
+        let controller = "/app.slice/cortex-workspace.service";
+        let direct = Placement::fixture(Some(controller), false);
+        assert!(!direct.isolates_controller(false, None));
+
+        let scope = Placement::fixture(Some(controller), true);
+        assert!(scope.isolates_controller(false, None));
+        assert!(!scope.isolates_controller(true, None));
+        assert!(!scope.isolates_controller(true, Some(controller)));
+        assert!(!scope.isolates_controller(
+            true,
+            Some("/app.slice/cortex-workspace.service/child.scope"),
+        ));
+        assert!(scope.isolates_controller(true, Some("/app.slice/run-123.scope")));
+
+        let standalone = Placement::fixture(Some("/session-123.scope"), false);
+        assert!(standalone.isolates_controller(false, None));
+        assert_eq!(
+            controller_group("/app.slice/cortex-workspace-dev.service/sub"),
+            Some("/app.slice/cortex-workspace-dev.service")
+        );
     }
 
     #[test]

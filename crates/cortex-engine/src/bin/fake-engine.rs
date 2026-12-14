@@ -16,6 +16,13 @@ pub const CHECKPOINT_ANSWER_LOG: &str = "checkpoint-answer-deliveries";
 pub const CHECKPOINT_COMMAND: &str = "checkpoint-broker-command";
 pub const VERIFICATION_STOP_SCRIPT: &str = "verification-stop-check.sh";
 
+// A release can arrive while a writer is active. Keep that signal outside its worktree.
+fn desktop_scenario() -> String {
+    std::fs::read_to_string(".git/released-scenario")
+        .or_else(|_| std::fs::read_to_string("scenario.txt"))
+        .unwrap_or_default()
+}
+
 fn config(value: &str) -> Value {
     config_with(value, "medium")
 }
@@ -215,7 +222,7 @@ async fn terminal_fixture_call(server: &Value, params: Value) -> Value {
     child.kill().await.unwrap();
     reply["result"].clone()
 }
-async fn bundled_mcp_catalogue(entry: &Value) {
+async fn bundled_mcp_catalogue(entry: &Value, expected_root: &std::path::Path) {
     let mut child = tokio::process::Command::new(entry["command"].as_str().unwrap())
         .args(
             entry["args"]
@@ -263,8 +270,18 @@ async fn bundled_mcp_catalogue(entry: &Value) {
                 assert_ne!(result["isError"], true, "{reply}");
                 let catalogue: Value =
                     serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
-                assert_eq!(catalogue["total"], 0, "{catalogue}");
-                assert_eq!(catalogue["projects"], json!([]), "{catalogue}");
+                let projects = catalogue["projects"].as_array().unwrap();
+                assert_eq!(catalogue["total"], 1, "{catalogue}");
+                assert_eq!(projects.len(), 1, "{catalogue}");
+                assert_eq!(
+                    projects[0]["root_path"],
+                    expected_root.to_string_lossy().as_ref(),
+                    "{catalogue}"
+                );
+                assert!(
+                    projects[0]["name"].as_str().is_some_and(|name| !name.is_empty()),
+                    "{catalogue}"
+                );
             }
             _ => unreachable!(),
         }
@@ -659,7 +676,9 @@ fn contract_defaults(mut params: Value, mode: &str) -> Value {
         }
         Some("synthesis_submit" | "answer_submit") if arguments["outcomes"].is_null() => {
             arguments["outcomes"] = json!([{"id":"goal","status":"done","evidence":"fixture"}]);
-            if matches!(name.as_deref().unwrap_or(""), "answer_submit") && arguments["informational"].is_null() {
+            if matches!(name.as_deref().unwrap_or(""), "answer_submit")
+                && arguments["informational"].is_null()
+            {
                 arguments["informational"] = json!(true);
                 arguments["informational_reason"] = json!("fixture asks only for information");
             }
@@ -678,9 +697,14 @@ fn contract_defaults(mut params: Value, mode: &str) -> Value {
         }
         // Fixture owner questions are product choices, declared as the contract requires.
         Some("ask_question" | "user_question_request")
-            if ["skill_proposal", "scope_reduction", "worker_question_ref", "owner_action"]
-                .iter()
-                .all(|key| arguments.get(*key).is_none()) =>
+            if [
+                "skill_proposal",
+                "scope_reduction",
+                "worker_question_ref",
+                "owner_action",
+            ]
+            .iter()
+            .all(|key| arguments.get(*key).is_none()) =>
         {
             let declare = |form: &mut Value| {
                 if form.get("question").is_some()
@@ -895,7 +919,7 @@ pub async fn main() {
     let mut patches = HashMap::<String, (std::path::PathBuf, String)>::new();
     // Frames come from one reader task, so the loop can also wake on a timer: a worker
     // prompt held by the plain `hold` scenario finishes its turn normally once
-    // `scenario.txt` no longer names a hold, like a real worker that keeps running,
+    // the scenario no longer names a hold, like a real worker that keeps running,
     // and stays cancellable until then.
     let (frames_in, mut frames) = tokio::sync::mpsc::channel::<Value>(64);
     tokio::spawn(async move {
@@ -922,7 +946,7 @@ pub async fn main() {
                     None => break,
                 },
                 _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {
-                    let scenario = std::fs::read_to_string("scenario.txt").unwrap_or_default();
+                    let scenario = desktop_scenario();
                     if (!scenario.contains("hold")
                         && !matches!(scenario.trim(), "rolling" | CHECKPOINT_SCENARIO))
                             && scenario != "owner-language-probe" && scenario != "active-steering-stop"
@@ -1034,7 +1058,9 @@ pub async fn main() {
                     .unwrap();
                     continue;
                 }
-                "tools/call" if args["die_once"] == true && !std::path::Path::new("died").is_file() => {
+                "tools/call"
+                    if args["die_once"] == true && !std::path::Path::new("died").is_file() =>
+                {
                     std::fs::write("died", b"1").unwrap();
                     std::process::exit(3);
                 }
@@ -1100,8 +1126,13 @@ pub async fn main() {
                     }
                     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
                 }
-                let mut capabilities = if std::fs::read_to_string("prompt-caps.txt").is_ok_and(|v|v.trim()=="none"){json!({})}
-                    else{json!({"promptCapabilities":{"image":true,"embeddedContext":true}})};
+                let mut capabilities = if std::fs::read_to_string("prompt-caps.txt")
+                    .is_ok_and(|v| v.trim() == "none")
+                {
+                    json!({})
+                } else {
+                    json!({"promptCapabilities":{"image":true,"embeddedContext":true}})
+                };
                 // `session/load` is advertised only by the `load-session*` modes or a
                 // project holding `load-session.txt` (`ok` or `fail`), as the real
                 // adapters advertise it in their own `initialize` reply.
@@ -1111,24 +1142,53 @@ pub async fn main() {
                 wire::write_frame(&mut output,&json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":1,"agentCapabilities":capabilities}})).await.unwrap();
             }
             "session/load" => {
-                let sid = r["params"]["sessionId"].as_str().unwrap_or_default().to_owned();
+                let sid = r["params"]["sessionId"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
                 {
                     use std::io::Write as _;
-                    if let Some(mut log) = std::path::Path::new("record-loads").exists().then(|| std::fs::OpenOptions::new().create(true).append(true).open("load-log.jsonl").ok()).flatten() {
-                        let _ = writeln!(log, "{}", json!({"session":sid,"cwd":r["params"]["cwd"],
-                            "servers":r["params"]["mcpServers"].as_array().map_or(0,Vec::len),"meta":r["params"]["_meta"]}));
+                    if let Some(mut log) = std::path::Path::new("record-loads")
+                        .exists()
+                        .then(|| {
+                            std::fs::OpenOptions::new()
+                                .create(true)
+                                .append(true)
+                                .open("load-log.jsonl")
+                                .ok()
+                        })
+                        .flatten()
+                    {
+                        let _ = writeln!(
+                            log,
+                            "{}",
+                            json!({"session":sid,"cwd":r["params"]["cwd"],
+                            "servers":r["params"]["mcpServers"].as_array().map_or(0,Vec::len),"meta":r["params"]["_meta"]})
+                        );
                     }
                 }
                 if load_behavior(&mode) != Some("ok") || !sid.starts_with("fixture-") {
-                    wire::write_frame(&mut output,&json!({"jsonrpc":"2.0","id":id,
-                        "error":{"code":-32002,"message":"Resource not found"}})).await.unwrap();
+                    wire::write_frame(
+                        &mut output,
+                        &json!({"jsonrpc":"2.0","id":id,
+                        "error":{"code":-32002,"message":"Resource not found"}}),
+                    )
+                    .await
+                    .unwrap();
                     continue;
                 }
-                let acp = r["params"]["mcpServers"].as_array().cloned().unwrap_or_default();
+                let acp = r["params"]["mcpServers"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
                 session_metas.insert(sid.clone(), r["params"]["_meta"].clone());
-                session_cwds.insert(sid.clone(), r["params"]["cwd"].as_str().unwrap_or_default().to_owned());
+                session_cwds.insert(
+                    sid.clone(),
+                    r["params"]["cwd"].as_str().unwrap_or_default().to_owned(),
+                );
                 servers.insert(sid.clone(), acp.first().cloned().unwrap_or(Value::Null));
-                external_entries.insert(sid.clone(), acp.iter().skip(1).cloned().collect::<Vec<_>>());
+                external_entries
+                    .insert(sid.clone(), acp.iter().skip(1).cloned().collect::<Vec<_>>());
                 // The saved history, replayed as ordinary notifications ahead of the reply.
                 // A client that acted on the tool call would run a command.
                 for update in [
@@ -1138,7 +1198,12 @@ pub async fn main() {
                 ] {
                     wire::write_frame(&mut output,&json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":update}})).await.unwrap();
                 }
-                wire::write_frame(&mut output,&json!({"jsonrpc":"2.0","id":id,"result":{"configOptions":config("initial")}})).await.unwrap();
+                wire::write_frame(
+                    &mut output,
+                    &json!({"jsonrpc":"2.0","id":id,"result":{"configOptions":config("initial")}}),
+                )
+                .await
+                .unwrap();
             }
             "session/new" => {
                 if mode == "session-hang" {
@@ -1188,21 +1253,41 @@ pub async fn main() {
                     child.wait().await.unwrap();
                 }
                 if mode != "relay" && std::env::var_os("OPENCODE_CONFIG_CONTENT").is_some() {
-                    if let Some(entry) = r["params"]["mcpServers"].get(0).filter(|e| e["command"].is_string()) {
-                        let mut child = tokio::process::Command::new(entry["command"].as_str().unwrap())
-                            .args(entry["args"].as_array().into_iter().flatten().filter_map(Value::as_str))
-                            .stdin(std::process::Stdio::piped())
-                            .stdout(std::process::Stdio::piped())
-                            .kill_on_drop(true)
-                            .spawn()
-                            .unwrap();
+                    if let Some(entry) = r["params"]["mcpServers"]
+                        .get(0)
+                        .filter(|e| e["command"].is_string())
+                    {
+                        let mut child =
+                            tokio::process::Command::new(entry["command"].as_str().unwrap())
+                                .args(
+                                    entry["args"]
+                                        .as_array()
+                                        .into_iter()
+                                        .flatten()
+                                        .filter_map(Value::as_str),
+                                )
+                                .stdin(std::process::Stdio::piped())
+                                .stdout(std::process::Stdio::piped())
+                                .kill_on_drop(true)
+                                .spawn()
+                                .unwrap();
                         let mut stdin = child.stdin.take().unwrap();
                         let mut stdout = BufReader::new(child.stdout.take().unwrap());
                         wire::write_frame(&mut stdin, &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
                             "protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"opencode","version":"fixture"}}})).await.unwrap();
                         let _ = wire::read_frame(&mut stdout).await;
-                        wire::write_frame(&mut stdin, &json!({"jsonrpc":"2.0","method":"notifications/initialized"})).await.unwrap();
-                        wire::write_frame(&mut stdin, &json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).await.unwrap();
+                        wire::write_frame(
+                            &mut stdin,
+                            &json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+                        )
+                        .await
+                        .unwrap();
+                        wire::write_frame(
+                            &mut stdin,
+                            &json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+                        )
+                        .await
+                        .unwrap();
                         let _ = wire::read_frame(&mut stdout).await;
                         // Keep both pipes open: closing them ends the relay and its broker connection.
                         child.stdin = Some(stdin);
@@ -1342,11 +1427,18 @@ pub async fn main() {
                 // A project that holds `usage-update` (`<used> <size>`) gets an ACP
                 // `usage_update` first, as Codex streams its last request's occupancy.
                 if let Ok(figures) = std::fs::read_to_string(logical_root.join("usage-update")) {
-                    let mut figures = figures.split_whitespace().filter_map(|n| n.parse::<u64>().ok());
+                    let mut figures = figures
+                        .split_whitespace()
+                        .filter_map(|n| n.parse::<u64>().ok());
                     if let (Some(used), Some(size)) = (figures.next(), figures.next()) {
-                        wire::write_frame(&mut output, &json!({"jsonrpc":"2.0","method":"session/update",
+                        wire::write_frame(
+                            &mut output,
+                            &json!({"jsonrpc":"2.0","method":"session/update",
                             "params":{"sessionId":sid,"update":{"sessionUpdate":"usage_update",
-                            "used":used,"size":size}}})).await.unwrap();
+                            "used":used,"size":size}}}),
+                        )
+                        .await
+                        .unwrap();
                     }
                 }
                 let raw = r["params"]["prompt"][0]["text"].as_str().unwrap_or("");
@@ -1545,7 +1637,7 @@ pub async fn main() {
                         .iter()
                         .find(|entry| entry["name"] == "codebase-memory-mcp")
                         .expect("bundled CBM must be handed to the adapter");
-                    bundled_mcp_catalogue(entry).await;
+                    bundled_mcp_catalogue(entry, &logical_project_root()).await;
                     wire::write_frame(
                         &mut output,
                         &json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn"}}),
@@ -1722,7 +1814,7 @@ pub async fn main() {
                 .unwrap_or(Value::Null);
                 let is_second = assignment["node"] == "second";
                 let is_third = assignment["node"] == "third";
-                let full_scenario = std::fs::read_to_string("scenario.txt").unwrap_or_default();
+                let full_scenario = desktop_scenario();
                 if mode == "desktop-worker" && full_scenario.starts_with("installed-cbm-") {
                     let codex = full_scenario.starts_with("installed-cbm-codex-acp");
                     assert_eq!(
@@ -1733,7 +1825,7 @@ pub async fn main() {
                         .iter()
                         .find(|entry| entry["name"] == "codebase-memory-mcp")
                         .expect("installed CBM must be handed to the adapter");
-                    bundled_mcp_catalogue(entry).await;
+                    bundled_mcp_catalogue(entry, &logical_project_root()).await;
                     if full_scenario.ends_with("-hold") {
                         held.insert(sid, id);
                         continue;
@@ -2548,7 +2640,9 @@ pub async fn main() {
                 if coordinator_stop
                     && mode == "desktop-worker"
                     && assignment["node"] == "work"
-                    && assignment["objective"].as_str().is_some_and(|o| o.starts_with("Change work.txt"))
+                    && assignment["objective"]
+                        .as_str()
+                        .is_some_and(|o| o.starts_with("Change work.txt"))
                     && *n == 1
                 {
                     let server = &servers[&sid];
@@ -2726,13 +2820,13 @@ pub async fn main() {
                     && matches!(full_scenario.trim(), "degenerate-once" | "degenerate-twice"))
                     || (mode == "desktop-worker" && full_scenario.trim() == "degenerate-worker")
                 {
-                    let turns: u32 = std::fs::read_to_string("degenerate-turns")
+                    let turns: u32 = std::fs::read_to_string(".git/degenerate-turns")
                         .ok()
                         .and_then(|s| s.trim().parse().ok())
                         .unwrap_or(0);
                     let twice = full_scenario.trim() == "degenerate-twice";
                     if twice || turns == 0 {
-                        std::fs::write("degenerate-turns", (turns + 1).to_string()).unwrap();
+                        std::fs::write(".git/degenerate-turns", (turns + 1).to_string()).unwrap();
                         let looped = "guner@".repeat(400);
                         let chunks: Vec<String> = if mode == "desktop-worker" {
                             let mut n: u64 = 11;
@@ -2875,7 +2969,7 @@ pub async fn main() {
                     held.insert(sid, id);
                     continue;
                 }
-                let scenario = std::fs::read_to_string("scenario.txt").unwrap_or_default();
+                let scenario = desktop_scenario();
                 let scenario = if mode == "desktop-worker"
                     || mode == "desktop-reviewer" && scenario.trim() == "review-hold"
                 {
@@ -2895,7 +2989,7 @@ pub async fn main() {
                     continue;
                 }
                 if scenario.trim() == "hold" {
-                    std::fs::write("worker-entered", "ready").unwrap();
+                    std::fs::write(".git/worker-entered", "ready").unwrap();
                 }
                 if scenario.trim() == "separate-task-hold" {
                     std::fs::write("separate-worker-entered", "ready").unwrap();
@@ -2932,7 +3026,7 @@ pub async fn main() {
                         let mut receipt = std::fs::OpenOptions::new()
                             .create(true)
                             .append(true)
-                            .open("worker-question-answer-received")
+                            .open(".git/worker-question-answer-received")
                             .unwrap();
                         writeln!(receipt, "{sid}").unwrap();
                     }
@@ -3214,6 +3308,12 @@ pub async fn main() {
                         json!({"name":"answer_submit","arguments":{
                             "text":"The new session can answer without changing the old project.",
                             "request_key":"legacy-open-answer"}})
+                    } else if mode == "desktop-coordinator" && full_scenario == "handoff-restart-go"
+                        && context["state"] == "RECONCILING"
+                    {
+                        // The restarted handoff replans, so the coordinator must reconcile the verified result.
+                        json!({"name":"synthesis_submit","arguments":{
+                            "text":"The handoff recovery is complete."}})
                     } else if mode == "desktop-coordinator" && routing_path.is_some()
                         && context["state"] == "RECONCILING"
                     {
@@ -3261,6 +3361,12 @@ pub async fn main() {
                             .trim()
                             == "slow-check";
                         let mut tasks = json!([{"id":"work","role":"general","objective":"Change work.txt","dependencies":[],"scope":["work.txt"],"model":"auto"}]);
+                        if full_scenario == "command-scratch-hold" {
+                            // Keep the command read-only even when the fixture task uses Auto.
+                            tasks[0]["read_only"] = json!(true);
+                            tasks[0]["scope"] = json!(["scenario.txt"]);
+                            tasks[0]["objective"] = json!("Observe the running fixture command");
+                        }
                         if let Some(path) = routing_path {
                             let objective = if full_scenario == "routing-authors" {
                                 "Correct the spelling of an author's name in docs/authors.md"
@@ -3314,14 +3420,16 @@ pub async fn main() {
                                 a.iter().any(|e| e["type"] == "VERIFICATION_PASSED")
                             });
                         if verified_guidance {
-                            // The answer names the first message it was handed, so a test can
-                            // see what reached this turn.
-                            let first = raw
-                                .split("\n\n1. ")
-                                .nth(1)
-                                .and_then(|s| s.lines().next())
+                            // Boundary messages are oldest first. A repeated earlier message
+                            // can precede the queued edit in the same handoff.
+                            let latest = raw.rsplit_once("Owner messages received while the work ran")
+                                .and_then(|(_, messages)| messages.rsplit("\n\n").find_map(|block| {
+                                    let (number, text) = block.lines().next()?.split_once(". ")?;
+                                    number.parse::<usize>().ok()?;
+                                    Some(text.trim_start_matches("(repeated) "))
+                                }))
                                 .unwrap_or_default();
-                            json!({"name":"answer_submit","arguments":{"text":format!("Owner guidance applied ({first}); the verified work needs no further change."),"request_key":"guided-answer"}})
+                            json!({"name":"answer_submit","arguments":{"text":format!("Owner guidance applied ({latest}); the verified work needs no further change."),"request_key":"guided-answer"}})
                         } else {
                             json!({"name":"plan_submit","arguments":{"request_key":if coordinator_stop && context["revision"] == 1 {"stop-replacement-plan"} else {"plan"},"plan":{
                             "tasks":tasks,
@@ -3336,9 +3444,11 @@ pub async fn main() {
                         && scenario.trim() == "command-scratch-hold"
                         && *n == 1
                     {
+                        // Keep the payload alive past the stop probe's 40 s budget,
+                        // within command_run's 60 s limit for a single sleep.
                         json!({"name":"command_run","arguments":{"argv":["/bin/sh","-ec",
-                            "printf '%s\\n' scratch-control-ready; exec /bin/sleep 120"],
-                            "timeout_seconds":120,"request_key":"scratch-command-control"}})
+                            "printf '%s\\n' scratch-control-ready; exec /bin/sleep 50"],
+                            "timeout_seconds":60,"request_key":"scratch-command-control"}})
                     } else if mode == "desktop-worker"
                         && scenario.starts_with("command-restart-")
                         && scenario != "command-restart-wait"
@@ -4177,7 +4287,10 @@ pub async fn main() {
                             } else {
                                 "external-job.json"
                             };
-                            let timeout = if matches!(scenario.as_str(), "external-job-wait-deadline" | "external-job-wait-renew") {
+                            let timeout = if matches!(
+                                scenario.as_str(),
+                                "external-job-wait-deadline" | "external-job-wait-renew"
+                            ) {
                                 3
                             } else {
                                 20

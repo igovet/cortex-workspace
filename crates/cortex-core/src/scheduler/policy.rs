@@ -665,21 +665,34 @@ pub(crate) fn outcome_write_pending(
     task: &str,
     scope: &[String],
 ) -> CoreResult<bool> {
-    let root = root_tx(db, task)?;
-    let paths = absolute(&root, scope);
-    if crate::workspace::worktrees::assignments::integration_overlaps(db, &root, |changed| {
-        paths
-            .iter()
-            .any(|path| scope_intersects_literal(path, changed))
-    })?
-    .is_some()
+    Ok(outcome_write_conflict(db, &root_tx(db, task)?, scope, &holdings_tx(db)?)?.is_some())
+}
+
+fn outcome_write_conflict(
+    db: &Connection,
+    root: &str,
+    scope: &[String],
+    holdings: &[Holding],
+) -> CoreResult<Option<Value>> {
+    let paths = absolute(root, scope);
+    if let Some(task) =
+        crate::workspace::worktrees::assignments::integration_overlaps(db, root, |changed| {
+            paths
+                .iter()
+                .any(|path| scope_intersects_literal(path, changed))
+        })?
     {
-        return Ok(true);
+        return Ok(Some(
+            json!({"holder_task":task,"paths":paths,"integration":true}),
+        ));
     }
-    if owner_blocker_tx(db, &root, &paths)?.is_some() {
-        return Ok(true);
+    if let Some(held) = owner_blocker_tx(db, root, &paths)? {
+        return Ok(Some(
+            json!({"reason":"owner_file_lease_held","paths":[held.path],
+            "retry_after_ms":held.remaining_ms}),
+        ));
     }
-    for holding in holdings_tx(db)? {
+    for holding in holdings {
         let Some(held_root) = holding.root.as_deref() else {
             continue;
         };
@@ -687,14 +700,16 @@ pub(crate) fn outcome_write_pending(
             continue;
         }
         let held = absolute(held_root, scope);
-        if held
+        if let Some(path) = held
             .iter()
-            .any(|path| holding.paths.iter().any(|writer| overlaps(writer, path)))
+            .find(|path| holding.paths.iter().any(|writer| overlaps(writer, path)))
         {
-            return Ok(true);
+            let mut conflict = json!({"paths":[path]});
+            holding.identify(&mut conflict);
+            return Ok(Some(conflict));
         }
     }
-    Ok(false)
+    Ok(None)
 }
 
 fn scoped_review_holder(
@@ -1117,21 +1132,37 @@ pub fn review_writer_tx(db: &Connection, task: &str) -> CoreResult<Option<Value>
             }
         }
     }
-    // After external drift exhausted the rebind budget, a review of the live
-    // checkout waits for a quiet checkout: while another task's writer runs in it,
-    // the review is admitted only in a private snapshot (`review_snapshot_candidate`
-    // accepts this holder) or not at all.
-    if matches!(state.as_str(), "EXECUTING" | "REVIEWING")
-        && crate::lifecycle::review::external_drift_exhausted(db, task)?
-    {
-        if let Some(h) = holdings_tx(db)?
-            .into_iter()
-            .find(|h| h.task != task && h.root.as_deref() == Some(&root))
-        {
-            let mut conflict =
-                json!({"node":"review","reason":"external_drift_quiet_checkout","paths":[]});
-            h.identify(&mut conflict);
-            return Ok(Some(conflict));
+    // After a rejected snapshot or repeated external drift, an incomplete
+    // binding still needs a quiet checkout. For an exact lease the checks
+    // above already excluded writers of every bound path.
+    if matches!(state.as_str(), "EXECUTING" | "REVIEWING") {
+        let external_drift = crate::lifecycle::review::external_drift_exhausted(db, task)?;
+        let deferred: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=? AND actor='runtime'
+                AND type='REVIEW_WORKTREE_DEFERRED' AND json_extract(payload_json,'$.revision')=?)",
+            (task, revision),
+            |row| row.get(0),
+        )?;
+        if external_drift || deferred {
+            if reconciliation::review_lease_files(db, task)?.is_some_and(|files| {
+                !files.is_empty()
+                    && absolute(&root, &files.into_iter().collect::<Vec<_>>()) == paths
+            }) {
+                return Ok(None);
+            }
+            if let Some(h) = holdings_tx(db)?
+                .into_iter()
+                .find(|h| h.task != task && h.root.as_deref() == Some(&root))
+            {
+                let reason = if external_drift {
+                    "external_drift_quiet_checkout"
+                } else {
+                    "deferred_review_quiet_checkout"
+                };
+                let mut conflict = json!({"node":"review","reason":reason,"paths":[]});
+                h.identify(&mut conflict);
+                return Ok(Some(conflict));
+            }
         }
     }
     Ok(None)
@@ -1140,6 +1171,21 @@ pub fn review_writer_tx(db: &Connection, task: &str) -> CoreResult<Option<Value>
 /// A reviewer in a private checkout can work while a canonical writer is
 /// active. Owner leases and other ordering barriers use their normal admission.
 pub fn review_snapshot_candidate(db: &Connection, task: &str) -> CoreResult<bool> {
+    Ok(review_snapshot_selection(db, task)?.is_some())
+}
+
+pub(super) enum ReviewSnapshot {
+    Initial,
+    Retry {
+        deferral: i64,
+        changed: &'static str,
+    },
+}
+
+pub(super) fn review_snapshot_selection(
+    db: &Connection,
+    task: &str,
+) -> CoreResult<Option<ReviewSnapshot>> {
     let (state, revision): (String, i64) = db.query_row(
         "SELECT state,revision FROM runtime_tasks WHERE task_id=?",
         [task],
@@ -1150,35 +1196,78 @@ pub fn review_snapshot_candidate(db: &Connection, task: &str) -> CoreResult<bool
         || crate::lifecycle::plan::plan_in_force(db, task)?
             .is_some_and(|p| p.get("private_handoff_review").is_some())
     {
-        return Ok(false);
-    }
-    let (deferrals, source_changes): (i64, i64) = db.query_row(
-        "SELECT count(*), count(*) FILTER(WHERE json_extract(payload_json,'$.reason')='review_worktree_source_changed')
-         FROM runtime_events WHERE task_id=? AND actor='runtime'
-           AND type='REVIEW_WORKTREE_DEFERRED' AND json_extract(payload_json,'$.revision')=?",
-        (task, revision),
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
-    // A changed source invalidates that copy before launch. Give this revision
-    // one new capture while the current canonical writer still holds its gate.
-    if deferrals > 0 && (deferrals != 1 || source_changes != 1) {
-        return Ok(false);
+        return Ok(None);
     }
     let root = root_tx(db, task)?;
     if !Path::new(&root).join(".git").exists() {
-        return Ok(false);
+        return Ok(None);
+    }
+    let (deferrals, last, reason, had_writer): (i64, i64, String, bool) = db.query_row(
+        "SELECT count(*), coalesce(max(id),0), coalesce(max(json_extract(payload_json,'$.reason')),''),
+                coalesce(max(json_extract(payload_json,'$.canonical_writer_active')),0)
+         FROM runtime_events WHERE task_id=? AND actor='runtime'
+           AND type='REVIEW_WORKTREE_DEFERRED' AND json_extract(payload_json,'$.revision')=?",
+        (task, revision),
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    )?;
+    if deferrals > 1 {
+        return Ok(None);
+    }
+    if deferrals == 1 && reason != "review_worktree_source_changed" {
+        // A failed comparison cannot be retried on the same inputs. Require a
+        // quiet checkout, an exhausted live review and an observed transition.
+        // A selection spends this retry even if the new copy is never launched.
+        if !matches!(
+            reason.as_str(),
+            "review_snapshot_inventory_mismatch" | "review_snapshot_bound_paths_mismatch"
+        ) || review_writer_tx(db, task)?.is_some()
+            || shared_checkout_active_tx(db, task, &root)?
+            || !crate::lifecycle::review::external_drift_exhausted(db, task)?
+        {
+            return Ok(None);
+        }
+        let (spent, unstable_since): (bool, bool) = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=?1 AND actor='runtime' AND id>?2
+                AND (type='TASK_REOPENED' OR (type='REVIEW_WORKTREE_SELECTED'
+                     AND json_extract(payload_json,'$.revision')=?3))),
+              EXISTS(SELECT 1 FROM runtime_events WHERE task_id=?1 AND actor='runtime' AND id>?2
+                AND type='REVIEW_REVISION_UNSTABLE' AND json_extract(payload_json,'$.drift')='external')",
+            (task, last, revision),
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        if spent || !(had_writer || unstable_since) {
+            return Ok(None);
+        }
+        return Ok(Some(ReviewSnapshot::Retry {
+            deferral: last,
+            changed: if had_writer {
+                "canonical_writer_released"
+            } else {
+                "live_review_became_unstable"
+            },
+        }));
     }
     // A canonical writer of the reviewed paths: the review works in a frozen copy
     // instead of waiting. Another blocker (an owner lease, a sprint settlement)
     // keeps its normal admission.
-    if let Some(blocker) = review_writer_tx(db, task)? {
-        return Ok(blocker["holder_assignment"].is_string());
-    }
-    // Another actor's changes already exhausted a review's rebind budget: the next
-    // review reads a stable snapshot even when no writer of another task is
-    // running now (the drift may come from an integration or the owner).
-    Ok(shared_checkout_active_tx(db, task, &root)?
-        || crate::lifecycle::review::external_drift_exhausted(db, task)?)
+    let eligible = if let Some(blocker) = review_writer_tx(db, task)? {
+        blocker["holder_assignment"].is_string()
+    } else {
+        shared_checkout_active_tx(db, task, &root)?
+            || crate::lifecycle::review::external_drift_exhausted(db, task)?
+    };
+    Ok(eligible.then_some(if deferrals == 1 {
+        ReviewSnapshot::Retry {
+            deferral: last,
+            changed: "review_worktree_source_changed",
+        }
+    } else {
+        ReviewSnapshot::Initial
+    }))
+}
+
+pub(crate) fn canonical_writer_active_tx(db: &Connection, task: &str) -> CoreResult<bool> {
+    shared_checkout_active_tx(db, task, &root_tx(db, task)?)
 }
 
 /// Whether another task holds a running writer in this same checkout and may
@@ -1444,8 +1533,12 @@ impl Default for NativePolicy {
     }
 }
 /// The last outstanding timed hold on this node. An explicit owner retry
-/// supersedes earlier holds. The claim policy and the driver's timer share
-/// this predicate so a wake cannot leave a node waiting without a deadline.
+/// supersedes earlier holds. Resume of a runtime infrastructure pause also
+/// clears the exhausted node's own delay (including pre-existing stores).
+/// Older reports name only the lineage. Use the immediately preceding task
+/// event only when it is the retry that produced this pause in the same revision.
+/// A manual pause and a sibling's backoff preserve their original deadlines.
+/// The claim policy and the driver's timer share this predicate.
 fn node_retry_deadline(
     db: &Connection,
     task: &str,
@@ -1459,8 +1552,23 @@ fn node_retry_deadline(
            AND json_extract(e.payload_json,'$.node')=?3
            AND json_type(e.payload_json,'$.retry_not_before') IN ('real','integer')
            AND e.id>coalesce((SELECT max(o.id) FROM runtime_events o
-                 WHERE o.task_id=?1 AND o.type='OWNER_RETRY_REQUESTED'),0)",
-        (task, revision, node),
+                 WHERE o.task_id=?1 AND (o.type='OWNER_RETRY_REQUESTED'
+                   OR (o.type='OWNER_TASK_RESUMED' AND EXISTS(
+                     SELECT 1 FROM runtime_events p WHERE p.task_id=o.task_id
+                       AND p.id=json_extract(o.payload_json,'$.runtime_pause')
+                       AND p.type='TASK_PAUSED_BY_RUNTIME'
+                       AND json_extract(p.payload_json,'$.situation')='worker_infrastructure'
+                       AND json_extract(p.payload_json,'$.revision')=?2
+                       AND json_extract(p.payload_json,'$.node')=?4
+                       AND coalesce(json_extract(p.payload_json,'$.evidence.node_id'),(
+                         SELECT CASE WHEN r.type='ASSIGNMENT_RETRIED'
+                           AND json_extract(r.payload_json,'$.revision')=?2
+                           AND json_extract(r.payload_json,'$.infrastructure_wait')=1
+                           AND json_extract(r.payload_json,'$.failure_class')=json_extract(p.payload_json,'$.reason')
+                           THEN json_extract(r.payload_json,'$.node') END
+                         FROM runtime_events r WHERE r.task_id=p.task_id AND r.id<p.id
+                         ORDER BY r.id DESC LIMIT 1))=?3)))),0)",
+        (task, revision, node, super::retry::node_base(node)),
         |row| row.get(0),
     )?)
 }
@@ -1473,15 +1581,9 @@ pub fn ready_retry_deadline_tx(
     stage: &str,
     now: f64,
 ) -> CoreResult<Option<f64>> {
-    let mut nodes = super::revision_nodes(db, task, revision)?
-        .into_iter()
-        .map(|(node, _)| node)
-        .collect::<Vec<_>>();
-    crate::lifecycle::waits::dependency::apply_edges(db, task, revision, &mut nodes)?;
-    let blocked = crate::lifecycle::waits::dependency::awaiting_decision(db, task, revision)?;
-    let ready = super::dependency_ready(&nodes, stage)?;
+    let graph = super::ready_graph(db, task, revision, stage)?;
     let mut earliest = None;
-    for node in ready.into_iter().filter(|node| !blocked.contains(node)) {
+    for node in graph.ready {
         if let Some(due) = node_retry_deadline(db, task, revision, &node)?
             .filter(|due| due.is_finite() && *due > now)
         {
@@ -1546,8 +1648,9 @@ impl NativePolicy {
         let (role,stage,scope,assignment,revision):(String,String,String,Option<String>,i64)=db.query_row(
             "SELECT role,stage,scope_json,assignment_ref,revision FROM runtime_nodes WHERE task_id=? AND revision=(SELECT revision FROM runtime_tasks WHERE task_id=?) AND node_id=?",
             (task,task,node),|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
-        if node_retry_deadline(db, task, revision, node)?
-            .is_some_and(|due| due.is_finite() && due > self.now_seconds)
+        if super::retry::exhausted(db, task, revision, node)?
+            || node_retry_deadline(db, task, revision, node)?
+                .is_some_and(|due| due.is_finite() && due > self.now_seconds)
         {
             return Ok(false);
         }
@@ -1710,18 +1813,7 @@ pub(crate) fn write_conflict(db: &Connection, task: &str) -> CoreResult<Option<V
         "REVIEWING" => "review",
         _ => return Ok(None),
     };
-    let nodes = db
-        .prepare("SELECT node_id,stage,status,dependencies_json FROM runtime_nodes WHERE task_id=? AND revision=? ORDER BY rowid")?
-        .query_map((task, revision), |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?))
-        })?
-        .collect::<Result<Vec<_>, _>>()?
-        .into_iter()
-        .map(|(id, stage, status, deps)| {
-            Ok(super::Node { id, stage, status, dependencies: serde_json::from_str(&deps)? })
-        })
-        .collect::<CoreResult<Vec<_>>>()?;
-    let ready = super::dependency_ready(&nodes, stage)?;
+    let super::ReadyGraph { nodes, ready, .. } = super::ready_graph(db, task, revision, stage)?;
     if ready.is_empty() {
         if state == "EXECUTING"
             && !nodes.is_empty()
@@ -1734,11 +1826,22 @@ pub(crate) fn write_conflict(db: &Connection, task: &str) -> CoreResult<Option<V
     let holdings = holdings_tx(db)?;
     let root = root_tx(db, task)?;
     for node in ready {
+        if super::retry::exhausted(db, task, revision, &node)? {
+            continue;
+        }
         let (role, node_stage, scope, assignment): (String, String, String, Option<String>) = db.query_row(
             "SELECT role,stage,scope_json,assignment_ref FROM runtime_nodes WHERE task_id=? AND revision=? AND node_id=?",
             (task, revision, &node),
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )?;
+        if node_stage == crate::lifecycle::outcome_review::STAGE {
+            let paths = strings(&serde_json::from_str(&scope)?)?;
+            if let Some(mut conflict) = outcome_write_conflict(db, &root, &paths, &holdings)? {
+                conflict["node"] = json!(node);
+                return Ok(Some(conflict));
+            }
+            continue;
+        }
         if node_read_only(db, task, revision, &node, &role, &node_stage)? {
             continue;
         }
@@ -1821,16 +1924,7 @@ pub fn claim_obstacles_tx(
     } else {
         "execution"
     };
-    let nodes = db
-        .prepare("SELECT node_id,stage,status,dependencies_json FROM runtime_nodes WHERE task_id=? AND revision=? ORDER BY rowid")?
-        .query_map((task, revision), |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?))
-        })?
-        .collect::<Result<Vec<_>, _>>()?
-        .into_iter()
-        .map(|(id, stage, status, deps)| Ok(super::Node { id, stage, status, dependencies: serde_json::from_str(&deps)? }))
-        .collect::<CoreResult<Vec<_>>>()?;
-    let ready = super::dependency_ready(&nodes, stage)?;
+    let ready = super::ready_graph(db, task, revision, stage)?.ready;
     if ready.is_empty() {
         return Ok(vec![json!({"reason":"no_ready_nodes"})]);
     }
@@ -1845,17 +1939,32 @@ pub fn claim_obstacles_tx(
             (task, revision, &node),
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )?;
-        let scope = effective_scope_tx(db, task, assignment.as_deref(), &scope)?;
+        let scope = if node_stage == crate::lifecycle::outcome_review::STAGE {
+            strings(&serde_json::from_str(&scope)?)?
+        } else {
+            effective_scope_tx(db, task, assignment.as_deref(), &scope)?
+        };
         let mut item = json!({"node":node,"role":role,"objective":objective,"scope":scope});
         let backoff = node_retry_deadline(db, task, revision, &node)?
             .is_some_and(|due| due.is_finite() && due > now_seconds);
-        let reason = if backoff {
+        let reason = if super::retry::exhausted(db, task, revision, &node)? {
+            json!("infrastructure_exhausted")
+        } else if backoff {
             json!("retry_backoff")
         } else if node_stage == "review" {
             if let Some(wait) = review_writer_tx(db, task)? {
                 item["holder_task"] = wait["holder_task"].clone();
                 item["paths"] = wait["paths"].clone();
                 json!("held")
+            } else {
+                json!("claimable")
+            }
+        } else if node_stage == crate::lifecycle::outcome_review::STAGE {
+            if let Some(conflict) = outcome_write_conflict(db, &root, &scope, &holdings)? {
+                item["holder_task"] = conflict["holder_task"].clone();
+                item["paths"] = conflict["paths"].clone();
+                item["retry_after_ms"] = conflict["retry_after_ms"].clone();
+                json!(conflict["reason"].as_str().unwrap_or("held"))
             } else {
                 json!("claimable")
             }

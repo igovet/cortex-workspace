@@ -580,10 +580,19 @@ The active machine/socket dispatcher selects only `Display`; refresh remains a
 typed host-only API, never inferred from socket JSON. Trusted host roots, optional
 resolved project routing and sanitized project observations retain their boundaries.
 The machine read is global (as in Python); project overrides and ceilings use the
-separate project.config.read operation. Dev uses channel-local config/state/data,
+separate project.config.read operation. Its registry validator accepts an optional
+`auth_observed_at_ms` as an unsigned integer no greater than `i64::MAX`; an
+invalid value is refused. Reading does not change the authorization state or
+registry bytes. Dev uses channel-local config/state/data,
 without reading release settings. Release uses HOME/XDG roots. Bundle selection
 is restricted to the installation containing the configured machine tools, with
 the compiled channel package identity, never another channel or a socket path.
+
+When a stale-model cleanup has been committed, the result also carries `modelCleanup` (the latest notice) and
+`modelCleanupHistory` (newest first; each notice is `{id, models: [{engine, model, count, active, profiles}]}`), read from
+`model-cleanup.json` beside the routing files by `routing_cleanup::notices`. A cleanup that was prepared but not fully
+installed is not reported as a notice; the read refuses with `machine_outcome_unknown` instead. The Auto configuration
+panel renders these notices; see [Model cleanup](../features/settings-assistant/index.md#model-cleanup).
 
 The result also carries `catalogueRefresh: {running, failed: [{connectionId, reason}]}`,
 outside the frozen settings envelope: `machine::config_read::read` first plans the

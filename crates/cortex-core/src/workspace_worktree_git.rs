@@ -45,6 +45,10 @@ pub struct Worktree {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) ordinary_declared_scope: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) review_empty_directories: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub(super) review_exact_inputs: std::collections::BTreeMap<String, integration::Fingerprint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     selected_common_identity: Option<(u64, u64)>,
 }
 
@@ -521,6 +525,8 @@ fn plan_checkout(
         ordinary_target_root: None,
         ordinary_batch_id: None,
         ordinary_declared_scope: None,
+        review_empty_directories: None,
+        review_exact_inputs: Default::default(),
         base_sha,
         common,
         selected_common_identity,
@@ -997,7 +1003,11 @@ impl Worktree {
             "status",
             "--porcelain=v1",
             "-z",
-            if ignored_ok { "--ignored=no" } else { "--ignored=matching" },
+            if ignored_ok {
+                "--ignored=no"
+            } else {
+                "--ignored=matching"
+            },
             "--untracked-files=all",
             "--ignore-submodules=none",
         ]))?;
@@ -1037,7 +1047,8 @@ impl Worktree {
     }
 
     pub(super) fn remove(&self, logical: &Path, witness: &Witness) -> CoreResult<()> {
-        self.remove_with_head(logical, witness, false, false).map(|_| ())
+        self.remove_with_head(logical, witness, false, false)
+            .map(|_| ())
     }
 
     /// The caller verified all entries against the retained review snapshot and
@@ -1288,11 +1299,12 @@ impl Worktree {
     /// True when Git ignores anything present in the copy (build output, caches, local files).
     /// Its provenance is not judged here, so a copy holding any is never removed unasked.
     pub(crate) fn has_ignored_entries(&self) -> CoreResult<bool> {
-        let out = checked(
-            git(&self.path)
-                .env("GIT_OPTIONAL_LOCKS", "0")
-                .args(["status", "--porcelain", "--ignored=matching", "-z"]),
-        )?;
+        let out = checked(git(&self.path).env("GIT_OPTIONAL_LOCKS", "0").args([
+            "status",
+            "--porcelain",
+            "--ignored=matching",
+            "-z",
+        ]))?;
         Ok(out.split(|b| *b == 0).any(|e| e.starts_with(b"!! ")))
     }
 
@@ -1591,6 +1603,8 @@ pub(crate) fn remove_unrecorded_clean(
         ordinary_target_root: None,
         ordinary_batch_id: None,
         ordinary_declared_scope: None,
+        review_empty_directories: None,
+        review_exact_inputs: Default::default(),
         selected_common_identity: None,
     };
     if !copy.visible_changes()?.is_empty() {

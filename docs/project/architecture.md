@@ -74,13 +74,49 @@ Native-owned desktop controls enter the same host through the service handlers. 
 Complete report/tool coverage, production route/instruction qualification, permissions and live engine-session reattachment remain incomplete; offline executable/configuration qualification is not live account evidence. A canonical project with recoverable Python-era tasks opens for writing through the Workspace service: it uses the owner fences and recovery, a busy owner is refused, and unsettled effects are not replayed. See [opening Python-era projects](format-migration.md#opening-python-era-projects).
 
 
+[Core effect assessment](../../crates/cortex-core/src/lifecycle/effects.rs)
+reads command and synchronous receipts through one query scoped to the
+task, claim, exact attempt or issuing channel. SQLite orders row identifiers
+and streams each receipt once. The [receipt rules](../../crates/cortex-core/src/lifecycle/transition/worker_retry.rs)
+distinguish process settlement from outcome confirmation. Each caller chooses
+a purpose and receives a clear, historical or blocked verdict. Boot checks
+process settlement. Recovery and projections exclude previously recorded
+uncertainty only for proven retired commands. Completion uses the start of
+independent review as the evidence cutoff and separately validates the
+approval and verification. Replay still requires a known outcome. The
+[cross-restart tests](../../crates/cortex-core/tests/effect_lifecycle.rs)
+exercise these decisions on the same receipts.
+
+For a repeated technical work failure, the coordinator proposes a recovery strategy through its existing scoped decision channel. Core validates the offered strategy, exact continuation/admission/revision and remaining attempts, then executes the normal continuation. Model proposals grant no delegation, permission or acceptance authority.
+
 Runtime strategy, bounded fact memory, graph amendment and worker scheduling use the same Core ownership and evidence boundaries. See [execution modes and review risk](../features/task-lifecycle/index.md#execution-modes-and-review-risk), [amending work](../features/task-lifecycle/index.md#amending-work-during-execution), [fact memory](../features/knowledge-routing/index.md#source-backed-fact-memory) and [worker scheduling](../features/task-lifecycle/index.md#worker-scheduling).
+
+Core calls `lifecycle::transition::task::decide` for task creation and
+subsequent phase changes. It takes the source phase and a typed command,
+then returns the destination or refuses the command. The transaction adapter
+checks the relevant owner and evidence requirements and records the outcome.
+Workspace and native session starts use `domain::insert_started_task_tx`.
+The low-level task machine can also create a task in `CREATED`. Once a task
+exists, `domain::apply_tx` reads its current phase and applies the command
+in the writer transaction. The service test `lifecycle_authority_tests`
+checks literal SQL writes and the callers of the transition and scheduling
+adapters in both crates.
+The [lifecycle model](spec/README.md) provides an independent reference for
+the Rust policy and selected transaction paths.
+
+Core uses deterministic transition functions in `lifecycle/transition.rs`
+for node review reconciliation. The caller collects review rows for a single
+accepted execution and passes the observed scope to `reconcile_node_review`.
+The function returns ordered commands to supersede obsolete packets and
+queue a replacement when needed. The same transaction applies these commands,
+records events and preserves the scheduler’s existing claim checks. Repeating
+the observation against the updated rows produces no further commands.
 
 ## Current source map
 
 - `crates/cortex-core/src`: store, lifecycle, scheduler, routing, events, projections, recovery context, ownership and workspace modules.
 - `crates/cortex-engine/src`: outgoing engine adapters (`engine.rs`, `external.rs`), the MCP gateway and broker (`gateway.rs`, `broker.rs`), permissions (`permission.rs`) and tool contracts (`schema.rs`).
-- `crates/workspace-service/src`: the native host (`native_*`), configuration readers and machine tools.
+- `crates/workspace-service/src`: the native host (`native_*`), configuration readers and machine tools. `native_mcp` prepares and records the bundled checkout index; `native_code_intel` refreshes it. See [the built-in codebase endpoint](../features/permissions-and-containment/index.md#built-in-codebase-endpoint).
 - `agent-sources/`, `skills/`, `profiles.json`: the five [worker instruction bases](adaptive-profiles.md), competency sources and retained role mappings, rendered by `scripts/cortex-xtask.sh profiles write` and checked by `check-generated`.
 
 Fresh sessions durably initialize Development in the project store. The

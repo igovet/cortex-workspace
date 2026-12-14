@@ -339,7 +339,9 @@ export const stopLabel = (resumable: boolean) => resumable ? "Stop" : "End run";
 export const usesMachineRoute = (m: SessionModel) => !m.view.task.settings.model && m.view.task.settings.coordinator?.mode !== "auto";
 export const taskSettings = (m: SessionModel): TaskSettings => {
   const saved = m.view.task.settings, defaults = machineDefaults(m.view.machine).settings;
-  if (usesMachineRoute(m)) return defaults;
+  if (m.view.task.settingsPlaceholder && usesMachineRoute(m)) return defaults;
+  if (usesMachineRoute(m)) return { ...saved, model: defaults.model, effort: defaults.effort,
+    coordinator: saved.coordinator ?? defaults.coordinator };
   if (saved.model) return saved;
   return { ...saved, model: defaults.model, effort: defaults.effort };
 };

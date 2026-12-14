@@ -128,10 +128,9 @@ fn resource(b: &mut Block, root: &Path, total: &mut usize) {
     // The string filter cannot see a link inside the project that points at private
     // state; judge the resolved path too, with the same refusal.
     if real.strip_prefix(allowed).is_ok_and(|rel| {
-            rel.components()
-                .any(|c| PRIVATE_COMPONENTS.iter().any(|p| c.as_os_str() == *p))
-        })
-    {
+        rel.components()
+            .any(|c| PRIVATE_COMPONENTS.iter().any(|p| c.as_os_str() == *p))
+    }) {
         unavailable(b, "inaccessible", "private_path");
         return;
     }

@@ -143,6 +143,20 @@ fn session(root: &Path, model: &str) -> SessionRoute {
 }
 
 impl NativeRoutes for Scripted {
+    fn pin_profile_settings(&self, settings: &mut Value) -> CoreResult<()> {
+        if settings["profile"]["id"] == "team" && settings["profile"]["digest"].is_null() {
+            settings["profile"]["digest"] = json!("a".repeat(64));
+        }
+        Ok(())
+    }
+
+    fn fallback_coordinator(&self, root: &Path, stored: &Value) -> CoreResult<SessionRoute> {
+        if stored["profile"]["id"] == "team" && stored["model"] == "xr_old" {
+            return Ok(session(root, "xr_team"));
+        }
+        self.route(root, "orchestrator")
+    }
+
     fn route(&self, root: &Path, _: &str) -> CoreResult<SessionRoute> {
         if self.default_route.load(Ordering::SeqCst) {
             Ok(session(root, "xr_manual"))
@@ -254,7 +268,11 @@ impl NativeRoutes for Scripted {
         if self.unresolvable.lock().unwrap().iter().any(|u| u == id) {
             return Err(CoreError::Refused("native_task_route_unavailable"));
         }
-        Ok(session(root, id))
+        let mut route = session(root, id);
+        if let Some(profile) = crate::native_routes::profile_scope::current()["id"].as_str() {
+            route.connection = profile.to_owned();
+        }
+        Ok(route)
     }
 
     fn coordinator_escalation(&self, _root: &Path, ask: &Value) -> CoreResult<Value> {
@@ -1610,6 +1628,74 @@ async fn a_manual_pin_under_auto_settings_is_not_an_automatic_route() {
         .store(false, Ordering::SeqCst);
     let route = fx.runtime.coordinator_route(TASK, None).await.unwrap();
     assert!(route.model.starts_with("xr_balanced_"), "{}", route.model);
+    fx.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn auto_and_unbound_sprint_start_resolve_the_pin_in_the_task_profile() {
+    let fx = fixture(true, false).await;
+    for mut settings in [
+        json!({"coordinator":{"mode":"auto","strategy":"balanced","adaptiveEscalation":true}}),
+        json!({"sprintRoute":{"origin":"automatic","complexity":"high"}}),
+    ] {
+        settings["profile"] = json!({"id":"team","digest":"a".repeat(64)});
+        let start = fx.runtime.start_route(Some(&settings)).await.unwrap();
+        assert_eq!(start.route.connection, "team");
+        assert!(crate::native_routes::profile_scope::current().is_null());
+    }
+    fx.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn manual_fallback_keeps_the_profile_when_restoring_an_inherited_pin() {
+    let fx = fixture(true, true).await;
+    fx.event(
+        "NATIVE_TASK_SETTINGS",
+        json!({"settings":{"model":"","effort":"","mode":"guarded","language":"en",
+            "profile":{"id":"team","digest":"a".repeat(64)}}}),
+    )
+    .await;
+    fx.event(
+        "NATIVE_COORDINATOR_ROUTE",
+        json!({"route_id":"xr_old","parameters":{}}),
+    )
+    .await;
+    fx.routes.unresolvable.lock().unwrap().push("xr_old".into());
+    assert_eq!(fx.model().await, "xr_team");
+    let events = fx.events("NATIVE_ROUTE_FALLBACK").await;
+    assert_eq!(events[0]["from"]["model"], "xr_old");
+    fx.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn task_settings_retry_uses_the_original_request_before_profile_pinning() {
+    let fx = fixture(true, true).await;
+    fx.runtime.host.executor.write(|db| {
+        db.execute("INSERT INTO workspace_tasks(task_id,project_id,description,version,execution_id,created_at)
+            VALUES ('fixture','project','Fixture',1,'fixture-ex','now')", [])?;
+        db.execute("INSERT INTO acp_host_sessions
+            SELECT 'fixture-session',project_root,id,?,'{}','[]','now',NULL FROM tasks WHERE id='t'",
+            [r#"{"name":"cortex-native"}"#])?;
+        db.execute("INSERT INTO workspace_executions(execution_id,task_id,runtime_task_id,acp_session_id,owner_epoch,bound_at)
+            SELECT 'fixture-ex','fixture','t','fixture-session',epoch,'now' FROM task_owners WHERE task_id='t'", [])?;
+        cortex_core::lifecycle::event_tx(db, TASK, "NATIVE_TASK_ADOPTED", json!({"execution_host":"rust"}))?;
+        Ok(())
+    }).unwrap().await.unwrap().unwrap();
+    let mut request = json!({"action":"task_settings","projectId":"project",
+        "executionId":"fixture-ex","requestId":"choose-team","settings":{
+            "model":"xr_manual","effort":"","mode":"guarded","language":"en",
+            "profile":{"id":"team"}}});
+    let submit = |request| fx.runtime.owner_control("project".into(), request);
+    let first = submit(request.clone()).await.unwrap();
+    assert_eq!(submit(request.clone()).await.unwrap(), first);
+    let events = fx.events("NATIVE_TASK_SETTINGS").await;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["settings"]["profile"]["digest"], "a".repeat(64));
+    request["settings"]["language"] = json!("ru");
+    assert_eq!(
+        submit(request).await.unwrap_err().code(),
+        "payload_conflict"
+    );
     fx.close().await;
 }
 

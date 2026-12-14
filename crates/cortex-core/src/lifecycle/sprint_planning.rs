@@ -83,6 +83,12 @@ pub fn enabled(db: &Connection, task: &str) -> CoreResult<bool> {
     )?)
 }
 
+/// Both intake and final validation after restoring retained checks must
+/// recognize exactly the same host-bound, command-free study.
+pub(super) fn command_free_study(db: &Connection, task: &str, plan: &Value) -> CoreResult<bool> {
+    Ok(plan["verification"].as_array().is_some_and(Vec::is_empty) && enabled(db, task)?)
+}
+
 /// The ordinary plan validation, except that a bound task's study may name no
 /// verification commands (`[]`): its deliverable is verified by the runtime.
 pub fn validate_plan(
@@ -91,7 +97,7 @@ pub fn validate_plan(
     plan: &Value,
     validate: impl Fn(&Value) -> CoreResult<Value>,
 ) -> CoreResult<Value> {
-    if plan["verification"] != json!([]) || !enabled(db, task)? {
+    if !command_free_study(db, task, plan)? {
         return validate(plan);
     }
     // The same rules for every other field; the placeholder is never stored or run.

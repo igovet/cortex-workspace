@@ -102,7 +102,10 @@ fn board_distinguishes_unconfirmed_execution_from_worker_and_verifier_activity()
     let inactive = board_card();
     assert_eq!(inactive.phase, "execution");
     assert!(unconfirmed(&inactive));
-    assert!(inactive.warnings.iter().any(|w| w == "activity_waiting_for_coordinator_turn"));
+    assert!(inactive
+        .warnings
+        .iter()
+        .any(|w| w == "activity_waiting_for_coordinator_turn"));
 
     let worker = s.write(|db| {
         db.execute("UPDATE runtime_nodes SET status='running',assignment_ref='worker' WHERE node_id='next'", [])?;
@@ -110,7 +113,10 @@ fn board_distinguishes_unconfirmed_execution_from_worker_and_verifier_activity()
     }).unwrap();
     let starting = board_card();
     assert!(unconfirmed(&starting));
-    assert!(starting.warnings.iter().any(|w| w == "activity_waiting_for_worker_session"));
+    assert!(starting
+        .warnings
+        .iter()
+        .any(|w| w == "activity_waiting_for_worker_session"));
     let initial = r
         .query(CoreQuery::TasksBoard(Target { id: "p".into() }))
         .unwrap();
@@ -557,7 +563,10 @@ fn an_answered_task_is_open_and_waits_for_the_owner_rather_than_showing_a_result
     assert_eq!(t.runtime_state.as_deref(), Some("WAITING_USER"));
     assert_eq!(t.execution_state, "waiting_user");
     assert_eq!(t.wait_reason.as_deref(), Some("answer_delivered"));
-    assert!(!t.warnings.iter().any(|w| w.starts_with("task_without_live_attempt")));
+    assert!(!t
+        .warnings
+        .iter()
+        .any(|w| w.starts_with("task_without_live_attempt")));
     // An ordinary wait for the owner keeps its own reason.
     s.write(|db| {
         db.execute(
@@ -567,7 +576,10 @@ fn an_answered_task_is_open_and_waits_for_the_owner_rather_than_showing_a_result
         Ok(())
     })
     .unwrap();
-    assert_ne!(get(&reader(&p)).wait_reason.as_deref(), Some("answer_delivered"));
+    assert_ne!(
+        get(&reader(&p)).wait_reason.as_deref(),
+        Some("answer_delivered")
+    );
 }
 
 #[test]

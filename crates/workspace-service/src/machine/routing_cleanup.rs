@@ -127,7 +127,9 @@ impl Stale {
         match self.exposure.get(engine) {
             Some(seen) => {
                 seen.get(model).map_or(0, |ids| {
-                    ids.iter().filter(|id| accounts.contains(id.as_str())).count()
+                    ids.iter()
+                        .filter(|id| accounts.contains(id.as_str()))
+                        .count()
                 }) == 1
             }
             None => accounts.len() == 1,
@@ -830,7 +832,9 @@ fn prepare(
     if !update_state
         && state.disabled.values().all(BTreeSet::is_empty)
         && state.inventory.is_empty()
-        && inventory.as_ref().is_none_or(|(models, _)| models.is_empty())
+        && inventory
+            .as_ref()
+            .is_none_or(|(models, _)| models.is_empty())
     {
         return Ok(Transaction::default());
     }
@@ -876,7 +880,9 @@ fn prepare(
         .into_iter()
         .flat_map(|m| m.iter())
         .filter(|(_, r)| {
-            r["auth_mode"] == "native_account" && r["qualified"] == true && r["state"] == "configured"
+            r["auth_mode"] == "native_account"
+                && r["qualified"] == true
+                && r["state"] == "configured"
         })
         .map(|(id, _)| id.clone())
         .collect();

@@ -107,9 +107,14 @@ pub fn allowed(method: &str, params: &Value) -> bool {
     if method == "askpass.answer" {
         return sudo_answer_allowed(params, crate::native_askpass::phone_allowed());
     }
-    if matches!(method, "askpass.remember" | "askpass.useSaved" | "askpass.forget") {
+    if matches!(
+        method,
+        "askpass.remember" | "askpass.useSaved" | "askpass.forget"
+    ) {
         return crate::native_askpass::saved::phone_shape(
-            method, params, crate::native_askpass::phone_allowed(),
+            method,
+            params,
+            crate::native_askpass::phone_allowed(),
         );
     }
     if method == "owner_actions.act" {

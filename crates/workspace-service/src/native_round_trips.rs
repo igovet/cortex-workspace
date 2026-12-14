@@ -31,7 +31,7 @@ const MIN_REPLACED: usize = 300;
 const MEMORY: usize = 512;
 
 pub(crate) const READ_TIP: &str =
-    "Tip: read_batch reads several files or reports in one call (up to 8 independent reads), saving round trips.";
+    "Use read_batch for up to 8 independent reads of files or optional reports. Read required reports and sections directly with read_report, including continuation pages.";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -56,8 +56,10 @@ pub(crate) struct RoundTrips {
 
 fn kind(name: &str) -> Option<Kind> {
     match name {
-        "project_read" | "read_report" | "list_reports" | "list_sources" | "read_source"
-        | "read_draft" | "read_skill" => Some(Kind::Read),
+        // A report may require direct delivery, including every continuation page.
+        // The reply here carries no receipt indicating whether it was required.
+        "project_read" | "list_reports" | "list_sources" | "read_source" | "read_draft"
+        | "read_skill" => Some(Kind::Read),
         "command_run" | "outside_command" => Some(Kind::Command),
         _ => None,
     }
@@ -331,8 +333,10 @@ mod tests {
             "start_character":0,"end_character":markdown.len(),"next_cursor":null,"markdown":markdown}))
     }
     fn command(output: &str) -> Value {
-        crate::native_sources::reply(json!({"argv":["git","status"],"complete":true,"exit_code":0,
-            "output":output,"tool_call_ref":"c1","large_output_id":"lo_1"}))
+        crate::native_sources::reply(
+            json!({"argv":["git","status"],"complete":true,"exit_code":0,
+            "output":output,"tool_call_ref":"c1","large_output_id":"lo_1"}),
+        )
     }
     fn text(reply: &Value) -> &str {
         reply["structuredContent"]["markdown"].as_str().unwrap()
@@ -373,7 +377,10 @@ mod tests {
         assert_eq!(first["structuredContent"]["output"], out);
         let mut same = command(&out);
         rt.annotate("command_run", &args, &mut same, Some("e#0"), "T2");
-        assert!(same["structuredContent"]["output"].as_str().unwrap().contains("T1"));
+        assert!(same["structuredContent"]["output"]
+            .as_str()
+            .unwrap()
+            .contains("T1"));
         assert_eq!(same["structuredContent"]["exit_code"], 0);
         assert_eq!(same["structuredContent"]["tool_call_ref"], "c1");
         // The checkout changed: the output differs and is served in full.
@@ -395,13 +402,30 @@ mod tests {
         let v = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
         assert!(read_only(&v(&["git", "-C", "x", "status"])));
         assert!(read_only(&v(&["ls", "-la"])));
-        assert!(read_only(&v(&["sh", "-c", "git status --short; git log --oneline -5 && ls src | head"])));
+        assert!(read_only(&v(&[
+            "sh",
+            "-c",
+            "git status --short; git log --oneline -5 && ls src | head"
+        ])));
         assert!(!read_only(&v(&["git", "commit", "-m", "x"])));
         assert!(!read_only(&v(&["git", "diff", "--output=f"])));
         assert!(!read_only(&v(&["sh", "-c", "git status > out"])));
         assert!(!read_only(&v(&["sh", "-c", "ls; rm -rf x"])));
         assert!(!read_only(&v(&["sh", "-c", "ls $(rm x)"])));
         assert!(!read_only(&v(&["cargo", "test"])));
+    }
+
+    #[test]
+    fn report_pages_never_trigger_a_batching_tip() {
+        let rt = RoundTrips::default();
+        for page in 0..=READ_RUN {
+            let mut reply = report("text", "digest");
+            let args = json!({"report_id":"r_aaaaaaaaaaaa","cursor":format!("page-{page}")});
+            rt.annotate("read_report", &args, &mut reply, None, "T");
+            assert_eq!(tips(&reply), 0);
+        }
+        assert!(READ_TIP.contains("optional reports"));
+        assert!(READ_TIP.contains("continuation pages"));
     }
 
     #[test]
@@ -433,7 +457,10 @@ mod tests {
             rt.annotate("command_run", &cmd, &mut reply, None, "T");
             seen += tips(&reply);
             if tips(&reply) == 1 {
-                assert!(reply["content"][1]["text"].as_str().unwrap().contains("sh -c"));
+                assert!(reply["content"][1]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("sh -c"));
             }
         }
         assert_eq!(seen, 1);

@@ -5,13 +5,16 @@ use super::{
 use crate::lifecycle::loop_guard::{self, History};
 use rusqlite::{Connection, OptionalExtension};
 
+mod upgrade;
+pub use upgrade::recover_targeted_decision_tx;
+
 const STARTED: &str = "AUTOMATIC_TECHNICAL_CONSULTATION_STARTED";
 const SETTLED: &str = "AUTOMATIC_TECHNICAL_CONSULTATION_SETTLED";
 /// Retries the technical consultation may grant one loop (since its window started)
-/// before the next exhaustion of the same loop can pause non-coordinator work.
+/// before the next exhaustion routes a delivery decision.
 pub const CONSULTATION_RETRY_LIMIT: i64 = 2;
 /// Consultation attempts of one stop that ended without a decision (`unavailable`)
-/// after which the runtime can pause non-coordinator work. A required question remains owed.
+/// before the runtime ends the consultation.
 pub const CONSULTATION_ATTEMPT_LIMIT: i64 = 4;
 
 pub(super) fn coordinator_cannot_continue(reason: &str, details: &Value) -> bool {
@@ -27,64 +30,9 @@ pub(super) fn coordinator_cannot_continue(reason: &str, details: &Value) -> bool
         || super::interruption_question(details)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn coordinator_question_tx(
-    db: &Transaction<'_>,
-    task: &str,
-    revision: i64,
-    reason: &str,
-    history: &History,
-    mut evidence: Value,
-    authored: crate::channels::TechnicalRecoveryQuestion,
-    request: &str,
-    assessment: &str,
-) -> CoreResult<()> {
-    let options = authored.stored_options();
-    let actions = authored.action_ids();
-    let labels: Vec<_> = options.iter().filter_map(super::waits::option_label).collect();
-    let description = authored.description.as_deref().unwrap_or(assessment);
-    let id = format!("pq_{}", uuid::Uuid::new_v4().simple());
-    db.execute(
-        "INSERT INTO pending_questions(id,task_id,dedup_key,text,options_json,status,created_at)
-         VALUES (?,?,?,?,?,'open',?)",
-        (&id, task, format!("runtime:loop:{id}"), &authored.text, json!(options).to_string(), crate::now()),
-    )?;
-    if let Some(fields) = evidence.as_object_mut() {
-        fields.remove("technical_consultation");
-    }
-    evidence["reason"] = json!(reason);
-    evidence["strategy"] = json!("repair");
-    evidence["instruction"] = json!(super::strategy_instruction("repair"));
-    evidence["switch_coordinator"] = json!(false);
-    evidence["owner_question"] = json!(id);
-    evidence["authored_option_labels"] = json!(labels);
-    evidence["authored_option_ids"] = json!(actions);
-    let legacy_question = evidence["legacy_question"].clone();
-    let continuation = event_tx(db, task, "AUTOMATIC_CONTINUATION", evidence)?;
-    loop_guard::broken_tx(db, task, history, "stop", "ask_owner", json!([]),
-        json!({"stop":reason,"question_id":id,"continuation_event":continuation}))?;
-    super::waits::record_question_scope_tx(db, task, &id, None, Some(description))?;
-    let mut opening = json!({
-        "question_id":id,"question":authored.text,"description":description,
-        "options":labels,"option_ids":actions,
-        "recommended":options.iter().position(|option| option["recommended"]==true).map(|i| i+1),
-        "resume_state":TaskState::Recovering.as_str(),"revision":revision,"blocker":reason,
-        "asked_by":"coordinator","consultation_request":request,
-        "runtime_loop":{"key":history.key,"stop":reason,"continuation_event":continuation},
-    });
-    if legacy_question.is_string() {
-        opening["supersedes"] = json!([legacy_question]);
-    }
-    event_tx(db, task, "USER_QUESTION_REQUESTED", opening)?;
-    domain::state_tx(db, task, TaskState::WaitingUser, Some(reason))?;
-    Ok(())
-}
-
-/// Every strategy for this loop is used up: the runtime pauses the task itself with a
-/// recorded report ([`crate::lifecycle::runtime_pause`]) instead of asking the owner.
-/// A fresh `repair` continuation is recorded first, so the owner's Resume (or message)
-/// starts a new round of the ladder from a new plan; the loop is recorded broken with
-/// the action `runtime_pause`.
+/// End the technical ladder without selecting an implicit repair. Outstanding
+/// effects and checkout rechecks preserve their original recovery barriers.
+/// Otherwise the coordinator must resolve the delivery decision.
 #[allow(clippy::too_many_arguments)]
 fn exhausted_tx(
     db: &Transaction<'_>,
@@ -93,7 +41,7 @@ fn exhausted_tx(
     reason: &str,
     history: &History,
     items: &[String],
-    mut details: Value,
+    details: Value,
     stop_text: &str,
     consultation: Value,
 ) -> CoreResult<TaskState> {
@@ -132,22 +80,66 @@ fn exhausted_tx(
     if !detail.is_empty() {
         blocked.push_str(&format!(" ({})", detail.join("; ")));
     }
-    let resume_state = details["resume_state"].clone();
-    for key in ["owner_question", "technical_stop", "technical_consultation"] {
-        if let Some(object) = details.as_object_mut() {
-            object.remove(key);
-        }
+    // A path observation stopped the driver before the phase could run. Keep
+    // its revision-bound obstacle for Resume, which checks process exits and
+    // effects before re-entering the phase. Never reuse the settled consultation.
+    let reconcile = details["uncertainty"]
+        .as_array()
+        .is_some_and(|items| !items.is_empty())
+        || super::effects::assess(db, task, super::Purpose::Recovery)?
+            == super::effects::Verdict::Blocked
+        || !domain::recovery_cancellations_tx(db, task)?.1.is_empty();
+    let recheck = reason == "project_unobservable_too_many_paths"
+        && details["path_observation"].is_object()
+        && details["revision"] == revision
+        && matches!(
+            details["resume_state"].as_str(),
+            Some(
+                "PLAN_READY"
+                    | "EXECUTING"
+                    | "ANSWER_READY"
+                    | "REVIEWING"
+                    | "VERIFYING"
+                    | "RECONCILING"
+            )
+        );
+    // Pending cancellations and unknown effects also need the ordinary
+    // settlement path before a new planning turn can be dispatched.
+    if recheck || reconcile {
+        let phase = if recheck && !reconcile {
+            details["resume_state"].clone()
+        } else {
+            json!("PLANNING")
+        };
+        event_tx(
+            db,
+            task,
+            "AUTOMATIC_PAUSED",
+            json!({"reason":reason,"revision":revision,"runtime_pause":true,
+                "pause_kind":super::OBSTACLE_PAUSE,"resume_state":phase,
+                "uncertainty":details["uncertainty"],"reports":details["reports"],"events":details["events"],
+                "path_observation":details["path_observation"],"strategy":"retry_unblocked",
+                "instruction":super::strategy_instruction("retry_unblocked"),"switch_coordinator":false}),
+        )?;
+        domain::state_tx(db, task, TaskState::Recovering, Some(super::PAUSED))?;
+    } else if reason != "project_unobservable_too_many_paths" {
+        return super::delivery::stage_tx(
+            db,
+            task,
+            history,
+            json!({
+                "reason":reason,"items":items,"tried":tried,"blocked":blocked,
+                "consultation":consultation,"details":details,"stop_text":stop_text
+            }),
+        );
+    } else {
+        domain::apply_tx(
+            db,
+            task,
+            crate::lifecycle::transition::task::Command::TechnicalPlanning,
+            None,
+        )?;
     }
-    details["strategy"] = json!("repair");
-    details["instruction"] = json!(super::strategy_instruction("repair"));
-    details["switch_coordinator"] = json!(false);
-    details["runtime_pause"] = json!(true);
-    if details["path_observation"].is_object() {
-        details["pause_kind"] = json!(super::OBSTACLE_PAUSE);
-        details["resume_state"] = resume_state;
-    }
-    let continuation = event_tx(db, task, "AUTOMATIC_CONTINUATION", details)?;
-    domain::state_tx(db, task, TaskState::Recovering, Some(PENDING))?;
     loop_guard::broken_tx(
         db,
         task,
@@ -155,7 +147,7 @@ fn exhausted_tx(
         "stop",
         "runtime_pause",
         json!([]),
-        json!({"stop":reason,"items":items,"continuation_event":continuation}),
+        json!({"stop":reason,"items":items,"decision":"pause"}),
     )?;
     crate::lifecycle::runtime_pause::pause_tx(
         db,
@@ -168,7 +160,7 @@ fn exhausted_tx(
             blocked,
             evidence: json!({"loop_key":history.key,"loop_count":history.count,
                 "revision":revision,"items":items,"stop_text":stop_text,
-                "continuation_event":continuation,"consultation":consultation}),
+                "consultation":consultation,"details":details}),
         },
     )?;
     Ok(domain::task_tx(db, task)?.0)
@@ -205,16 +197,55 @@ pub(in super::super) fn technical_question_tx(
     }
     let (state, _) = domain::task_tx(db, task)?;
     let retries: i64 = db.query_row(
-        "SELECT count(*) FROM runtime_events WHERE task_id=?1 AND type=?2 AND id>?3
-          AND json_extract(payload_json,'$.loop_key')=?4 AND json_extract(payload_json,'$.decision')='retry'",
+        "SELECT count(*) FROM runtime_events WHERE task_id=?1 AND id>?3
+          AND json_extract(payload_json,'$.loop_key')=?4 AND (
+            (type=?2 AND json_extract(payload_json,'$.decision')='retry')
+            OR (type='AUTOMATIC_CONTINUATION' AND json_extract(payload_json,'$.strategy')='reconcile_effects'))",
         (task, SETTLED, history.since, &history.key), |row| row.get(0),
     )?;
+    let strategy_retries: i64 = db.query_row(
+        "SELECT count(*) FROM runtime_events WHERE task_id=?1 AND type=?2 AND id>?3
+         AND json_extract(payload_json,'$.loop_key')=?4 AND json_extract(payload_json,'$.decision')='retry'
+         AND json_extract(payload_json,'$.strategy_owner')='coordinator'",
+        (task, SETTLED, history.since, &history.key), |row| row.get(0))?;
+    let total_retries = retries;
+    let retries = if details["strategy_owner"] == "coordinator" {
+        total_retries
+    } else {
+        total_retries - strategy_retries
+    };
     let earlier_retry = retries > 0;
     // The no-progress guard leaves the consultation nothing to retry, and a loop whose
-    // consultation already granted its retries has no strategy left: the runtime pauses
-    // the task itself instead of another consultation or an owner question.
-    let requires_question = coordinator_cannot_continue(reason, &details);
-    if !requires_question && (details["no_progress"].is_object() || retries >= CONSULTATION_RETRY_LIMIT) {
+    // consultation already granted its retries has no ordinary strategy left.
+    let coordinator_recovery = coordinator_cannot_continue(reason, &details);
+    let strategy_choice = details["strategy_owner"] == "coordinator";
+    // The first automatic repair (or a legacy forced consultation) already
+    // consumed one attempt. A coordinator-led recovery counts every
+    // attempt here, including its first decision in the current window.
+    let coordinator_first = db.query_row(
+        "SELECT coalesce((SELECT json_extract(payload_json,'$.rung')='coordinator_decision'
+             FROM runtime_events WHERE task_id=?1 AND type='LOOP_OBSERVED' AND id>?2
+               AND json_extract(payload_json,'$.key')=?3 ORDER BY id LIMIT 1),0)",
+        (task, history.since, &history.key),
+        |row| row.get::<_, bool>(0),
+    )?;
+    let total_limit =
+        super::STRATEGIES.len() as i64 + CONSULTATION_RETRY_LIMIT - i64::from(!coordinator_first);
+    let retry_limit = if strategy_choice {
+        total_limit
+    } else {
+        CONSULTATION_RETRY_LIMIT.min((total_limit - strategy_retries).max(0))
+    };
+    // Once every changed strategy for these outcomes has been tried, an
+    // unscoped technical retry would silently restore the default repair.
+    // The delivery route still permits its one evidence-bound new approach.
+    let delivery_exhausted = reason == "goal_not_met"
+        && details["strategy_change_required"].is_object()
+        && !strategy_choice;
+    if retries >= retry_limit
+        || delivery_exhausted
+        || (!coordinator_recovery && details["no_progress"].is_object())
+    {
         return exhausted_tx(
             db,
             task,
@@ -238,7 +269,7 @@ pub(in super::super) fn technical_question_tx(
     details["instruction"] = json!("Waiting for a technical recovery consultation");
     details["technical_stop"] = json!({"revision":revision,"reason":reason,"key":history.key,
         "items":items,"text":text,"attempt":attempt,"ru":ru,"original_state":state,"since":history.since,"loop_count":history.count,
-        "recheck_verifier":verifier_retry && !earlier_retry, "previous_recovery":earlier_retry, "requires_question":requires_question});
+        "recheck_verifier":verifier_retry && !earlier_retry, "previous_recovery":earlier_retry, "coordinator_recovery":coordinator_recovery});
     event_tx(db, task, "AUTOMATIC_CONTINUATION", details)?;
     domain::state_tx(db, task, TaskState::Recovering, Some(PENDING))?;
     Ok(TaskState::Recovering)
@@ -281,20 +312,77 @@ pub fn admit_consultation_tx(
     {
         return Ok(ConsultationAdmission::Waiting);
     }
+    if state["last_reason"] == "consultation_effects_uncertain"
+        && state["attempts"].as_i64().is_some_and(|n| n > 0)
+    {
+        let (settlement, prior) = latest(db, task, SETTLED)?
+            .filter(|(_, row)| {
+                row["continuation_event"] == event && row["decision"] == "unavailable"
+            })
+            .ok_or(CoreError::Refused("automatic_evidence_missing"))?;
+        let mut effects = prior["uncertainty"]
+            .as_array()
+            .cloned()
+            .ok_or(CoreError::Refused("automatic_evidence_missing"))?;
+        super::effects::retain_current(db, task, &mut effects)?;
+        let command = |v: &Value| {
+            matches!(
+                v["operation"].as_str(),
+                Some("command_run" | "outside_command")
+            )
+        };
+        // A decision-only session cannot settle a command. Hand the facts to
+        // ordinary planning once, without executing the rejected strategy.
+        // Resume re-reads all command receipts, including any later exits.
+        if effects.iter().any(command) {
+            let stop = &owed.evidence["technical_stop"];
+            let (_, revision) = domain::task_tx(db, task)?;
+            if stop["revision"] != revision || stop["key"] != prior["loop_key"] {
+                return Err(CoreError::Refused("automatic_evidence_missing"));
+            }
+            if super::has_unsettled_execution_effects(db, task)?
+                || super::waits::holds_automatic_continuation(db, task)?
+                || db.query_row("SELECT EXISTS(SELECT 1 FROM pending_questions WHERE task_id=? AND status='open')",
+                    [task], |row| row.get::<_,bool>(0))?
+            {
+                return Ok(ConsultationAdmission::Waiting);
+            }
+            event_tx(
+                db,
+                task,
+                "AUTOMATIC_CONTINUATION",
+                json!({
+                    "strategy":"reconcile_effects","switch_coordinator":false,
+                    "reason":"native_outside_outcome_unknown","process_reason":stop["reason"],
+                    "revision":revision,"loop_key":stop["key"],"loop":owed.evidence["loop"],
+                    "consultation_event":event,"consultation_settlement":settlement,
+                    "events":owed.evidence["events"],"reports":owed.evidence["reports"],
+                    "uncertain":true,"uncertainty":effects,
+                    "instruction":"First reconcile the uncertain effects from existing files, reports and receipts. Do not replay an uncertain command. Preserve completed work and mandatory checks. Ask a concrete question only if an owner decision is indispensable."
+                }),
+            )?;
+            return Ok(ConsultationAdmission::Waiting);
+        }
+    }
     let admission = event_tx(db, task, STARTED, json!({"continuation_event":event}))?;
     Ok(ConsultationAdmission::Run(admission))
 }
 
-/// A stop whose scoped coordinator turn must record a question instead of retrying the work.
+/// A genuine work decision retains its owner route. Coordinator recovery itself
+/// never needs the owner to authorize another attempt at the original request.
 pub fn owner_decision_required(db: &Connection, task: &str, request: &str) -> CoreResult<bool> {
     Ok(consultation_admitted(db, task, request)?
-        && owed(db, task)?.is_some_and(|o| requires_question(&o.evidence) || o.evidence["no_progress"].is_object()))
+        && owed(db, task)?.is_some_and(|o| {
+            !coordinator_recovery(&o.evidence) && o.evidence["no_progress"].is_object()
+        }))
 }
 
-pub fn requires_question(evidence: &Value) -> bool {
+pub fn coordinator_recovery(evidence: &Value) -> bool {
     let stop = &evidence["technical_stop"];
-    stop["requires_question"] == true
-        || stop["reason"].as_str().is_some_and(|reason| coordinator_cannot_continue(reason, evidence))
+    stop["coordinator_recovery"] == true
+        || stop["reason"]
+            .as_str()
+            .is_some_and(|reason| coordinator_cannot_continue(reason, evidence))
 }
 
 pub fn consultation_admitted(db: &Connection, task: &str, request: &str) -> CoreResult<bool> {
@@ -326,8 +414,6 @@ pub fn mediate_legacy_stop_tx(db: &Transaction<'_>, task: &str) -> CoreResult<bo
            AND e.actor='runtime' AND json_extract(e.payload_json,'$.question_id')=q.id
          WHERE q.task_id=?1 AND q.status='open' AND q.assignment_ref IS NULL
            AND json_extract(e.payload_json,'$.revision')=?2
-           AND json_extract(e.payload_json,'$.consultation_request') IS NULL
-           AND coalesce(json_extract(e.payload_json,'$.asked_by'),'runtime')='runtime'
            AND ((q.dedup_key='runtime:stop:'||q.id AND json_extract(e.payload_json,'$.runtime_stop')=1)
              OR (q.dedup_key LIKE 'runtime:loop:%' AND json_type(e.payload_json,'$.runtime_loop')='object'))
            AND NOT EXISTS(SELECT 1 FROM pending_questions other WHERE other.task_id=q.task_id
@@ -355,6 +441,17 @@ pub fn mediate_legacy_stop_tx(db: &Transaction<'_>, task: &str) -> CoreResult<bo
     } else {
         json!({"reason":reason,"revision":revision,"switch_coordinator":false})
     };
+    // A coordinator-authored recovery card from an earlier build may only ask
+    // for another attempt at the same work. Its exact continuation is checked
+    // above. Ordinary work questions have no runtime_loop and are never retired.
+    if opening["asked_by"] == "coordinator"
+        && (!opening["consultation_request"]
+            .as_str()
+            .is_some_and(|r| r.starts_with("stop:"))
+            || !coordinator_cannot_continue(reason, &details))
+    {
+        return Ok(false);
+    }
     let fallback_key = format!("legacy_runtime_stop:{question}");
     let key = opening["runtime_loop"]["key"]
         .as_str()
@@ -413,11 +510,89 @@ pub fn consultation_question_actions(
     Ok(super::loop_question_actions(&owed.evidence, reason).to_vec())
 }
 
+/// A stop fingerprint masks volatile observations. In a proposed remedy,
+/// paths, case, versions, ports and object IDs can be the change itself.
+fn guidance_digest(strategy: &str, reason: &str) -> String {
+    let words = reason.split_whitespace().collect::<Vec<_>>();
+    crate::digest(
+        json!(["recovery-guidance-v2", strategy, words])
+            .to_string()
+            .as_bytes(),
+    )
+}
+
+fn repeated_guidance(
+    db: &Connection,
+    task: &str,
+    since: i64,
+    key: &str,
+    strategy: &str,
+    reason: &str,
+    digest: &str,
+) -> CoreResult<bool> {
+    // Older settlements used either a masked reason alone (implicit repair)
+    // or the selected strategy plus that reason. Resolve possible collisions
+    // against the authenticated decision for that exact stop and admission.
+    let masked = loop_guard::normalize(reason);
+    let legacy = crate::digest(format!("{strategy}|{masked}").as_bytes());
+    let implicit = (strategy == "repair").then(|| crate::digest(masked.as_bytes()));
+    let mut statement = db.prepare(
+        "SELECT json_extract(payload_json,'$.guidance_digest'),
+                json_extract(payload_json,'$.continuation_event'),json_extract(payload_json,'$.admission')
+         FROM runtime_events WHERE task_id=?1 AND type=?2 AND id>?3
+          AND json_extract(payload_json,'$.loop_key')=?4 AND json_extract(payload_json,'$.decision')='retry'
+          AND json_extract(payload_json,'$.guidance_digest') IN (?5,?6,?7)",
+    )?;
+    let rows = statement.query_map(
+        (task, SETTLED, since, key, digest, legacy, implicit),
+        |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<i64>>(1)?,
+                row.get::<_, Option<i64>>(2)?,
+            ))
+        },
+    )?;
+    for row in rows {
+        let (previous, event, admission) = row?;
+        if previous == digest {
+            return Ok(true);
+        }
+        // A digest-only historical entry cannot establish a changed approach.
+        let Some((event, admission)) = event.zip(admission) else {
+            return Ok(true);
+        };
+        let request = format!("stop:{event}:{admission}");
+        let Some((decision, prior)) =
+            crate::channels::technical_recovery_result(db, task, &request)?
+        else {
+            return Ok(true);
+        };
+        let prior_strategy = crate::channels::technical_recovery_strategy(db, task, &request)?;
+        if decision != "retry"
+            || guidance_digest(prior_strategy.as_deref().unwrap_or("repair"), &prior) == digest
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 pub fn finish_consultation_tx(
     db: &Transaction<'_>,
     task: &str,
     event: i64,
     outcome: ConsultationDecision,
+) -> CoreResult<()> {
+    settle_consultation_tx(db, task, event, outcome, None)
+}
+
+fn settle_consultation_tx(
+    db: &Transaction<'_>,
+    task: &str,
+    event: i64,
+    outcome: ConsultationDecision,
+    supersedes: Option<(i64, i64)>,
 ) -> CoreResult<()> {
     let Some(owed) = owed(db, task)?
         .filter(|o| o.event == event && o.evidence["strategy"] == TECHNICAL_CONSULTATION)
@@ -426,10 +601,11 @@ pub fn finish_consultation_tx(
     };
     let consultation = &owed.evidence["technical_consultation"];
     let attempts = consultation["attempts"].as_i64().unwrap_or(1);
-    let Some(admission) = consultation["active"].as_i64() else {
-        return Ok(());
+    let admission = match (consultation["active"].as_i64(), supersedes) {
+        (Some(id), None) | (None, Some((id, _))) => id,
+        _ => return Ok(()),
     };
-    let requires_question = requires_question(&owed.evidence);
+    let coordinator_recovery = coordinator_recovery(&owed.evidence);
     let mut details = owed.evidence;
     let stop = details
         .as_object_mut()
@@ -454,23 +630,31 @@ pub fn finish_consultation_tx(
     super::require_processes_gone(db, task)?;
     let recorded = crate::channels::technical_recovery_result(db, task, &request)?;
     let recorded_decision = recorded.as_ref().map(|(decision, _)| decision.as_str());
+    let selected_strategy = crate::channels::technical_recovery_strategy(db, task, &request)?;
     let authored = crate::channels::technical_recovery_question(db, task, &request)?;
+    let strategy = selected_strategy.as_deref().unwrap_or("repair");
     let guidance = recorded
         .as_ref()
-        .map(|(_, reason)| crate::digest(loop_guard::normalize(reason).as_bytes()));
-    let repeated: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=?1 AND type=?2 AND id>?3
-          AND json_extract(payload_json,'$.loop_key')=?4 AND json_extract(payload_json,'$.decision')='retry'
-          AND json_extract(payload_json,'$.guidance_digest')=?5)",
-        (task, SETTLED, number("since")?, key, &guidance), |row| row.get(0),
-    )?;
+        .map(|(_, reason)| guidance_digest(strategy, reason));
+    let repeated = match (&recorded, &guidance) {
+        (Some((decision, reason)), Some(digest)) if decision == "retry" => {
+            repeated_guidance(db, task, number("since")?, key, strategy, reason, digest)?
+        }
+        _ => false,
+    };
+    let mut uncertainty = Vec::new();
     let outcome = match outcome {
+        ConsultationDecision::AskOwner if coordinator_recovery => {
+            ConsultationDecision::Unavailable("coordinator_recovery_is_runtime_owned")
+        }
         ConsultationDecision::AskOwner
             if recorded_decision != Some("ask_owner") || authored.is_none() =>
         {
             ConsultationDecision::Unavailable("consultation_decision_unconfirmed")
         }
-        ConsultationDecision::Retry if requires_question || details["no_progress"].is_object() => {
+        ConsultationDecision::Retry
+            if !coordinator_recovery && details["no_progress"].is_object() =>
+        {
             ConsultationDecision::Unavailable("consultation_owner_decision_required")
         }
         ConsultationDecision::Retry if recorded_decision != Some("retry") => {
@@ -480,7 +664,8 @@ pub fn finish_consultation_tx(
             ConsultationDecision::Unavailable("consultation_same_approach")
         }
         ConsultationDecision::Retry => {
-            if !super::settle_unknown_effects_tx(db, task)?.is_empty() {
+            uncertainty = super::settle_unknown_effects_tx(db, task)?;
+            if !uncertainty.is_empty() {
                 ConsultationDecision::Unavailable("consultation_effects_uncertain")
             } else {
                 ConsultationDecision::Retry
@@ -492,45 +677,70 @@ pub fn finish_consultation_tx(
         ConsultationDecision::AskOwner => ("ask_owner", None, None),
         ConsultationDecision::Retry => ("retry", None, None),
         ConsultationDecision::Unavailable(reason) => {
-            let delay = if requires_question && attempts == 1 {
-                5
-            } else {
-                (60_i64 << (attempts - 1).clamp(0, 5)).min(1_800)
-            };
-            ("unavailable", Some(reason), Some(super::unix_now() + delay))
+            let delay = (60_i64 << (attempts - 1).clamp(0, 5)).min(1_800);
+            let next = (attempts < CONSULTATION_ATTEMPT_LIMIT).then(|| super::unix_now() + delay);
+            ("unavailable", Some(reason), next)
         }
     };
-    let settlement = event_tx(
-        db,
-        task,
-        SETTLED,
-        json!({"continuation_event":event,"admission":admission,
-        "decision":decision,"loop_key":key,"reason":reason,"not_before":retry,"guidance_digest":guidance}),
-    )?;
-    if requires_question && attempts == 1 && retry.is_some() {
+    let mut receipt = json!({"continuation_event":event,"admission":admission,
+        "decision":decision,"loop_key":key,"reason":reason,"not_before":retry,"guidance_digest":guidance,
+        "uncertainty":uncertainty,"strategy_owner":details["strategy_owner"]});
+    if let Some((_, prior)) = supersedes {
+        if decision != "retry" {
+            return Ok(());
+        }
+        receipt["supersedes"] = json!(prior);
+    }
+    let settlement = event_tx(db, task, SETTLED, receipt)?;
+    if coordinator_recovery && attempts == 1 && retry.is_some() {
         let message = if stop["ru"] == true {
-            "Координатор не вернул вопрос по задаче. Cortex повторно запросит у него вопрос с причиной и вариантами действий."
+            "Cortex восстанавливает работу координатора. Сохранённые результаты и исходная задача остаются в силе; после задержки координатор получит причину остановки для нового плана."
         } else {
-            "The coordinator did not return a question for this task. Cortex will ask the coordinator again for the blocker and the available options."
+            "Cortex is recovering the coordinator. The original request and retained results remain in force; after a cooldown the coordinator receives the stop evidence to make a new plan."
         };
         crate::workspace::record_conversation_update_tx(
-            db, task, &json!({"sessionUpdate":crate::lifecycle::runtime_pause::NOTICE,
-                "noticeEventId":settlement.to_string(),"text":message}), &crate::now(),
+            db,
+            task,
+            &json!({"sessionUpdate":crate::lifecycle::runtime_pause::NOTICE,
+                "noticeEventId":settlement.to_string(),"text":message}),
+            &crate::now(),
         )?;
+    }
+    if matches!(outcome, ConsultationDecision::Unavailable(_))
+        && attempts < CONSULTATION_ATTEMPT_LIMIT
+    {
+        return Ok(());
+    }
+    // A prior admission may already have settled synchronous effects as
+    // unknown. Carry that exact stop's evidence into the next real turn;
+    // a complete settlement receipt is not a successful effect.
+    let mut statement = db.prepare(
+        "SELECT payload_json FROM runtime_events WHERE task_id=?1 AND type=?2
+             AND json_extract(payload_json,'$.continuation_event')=?3 ORDER BY id",
+    )?;
+    for raw in statement.query_map((task, SETTLED, event), |r| r.get::<_, String>(0))? {
+        let prior: Value = serde_json::from_str(&raw?)?;
+        if let Some(effects) = prior["uncertainty"].as_array() {
+            for effect in effects {
+                if !uncertainty.contains(effect)
+                    && !super::effects::retired_or_resolved(db, task, effect)?
+                {
+                    uncertainty.push(effect.clone());
+                }
+            }
+        }
+    }
+    if !uncertainty.is_empty() {
+        details["uncertainty"] = json!(uncertainty);
     }
     match outcome {
         ConsultationDecision::AskOwner => {
             let items = serde_json::from_value::<Vec<String>>(stop["items"].clone())?;
-            let mut history = loop_guard::history(db, task, key, false)?;
+            let mut history = loop_guard::history(db, task, key, coordinator_recovery)?;
             history.count = number("loop_count")?;
             let authored =
                 authored.ok_or(CoreError::Refused("technical_recovery_invalid_question"))?;
             details["consultation_event"] = json!(event);
-            if requires_question {
-                let (_, assessment) = recorded.ok_or(CoreError::Refused("technical_recovery_not_current"))?;
-                return coordinator_question_tx(db, task, revision, field("reason")?, &history,
-                    details, authored, &request, &assessment);
-            }
             exhausted_tx(
                 db,
                 task,
@@ -544,8 +754,23 @@ pub fn finish_consultation_tx(
             )?;
         }
         ConsultationDecision::Retry => {
-            details["strategy"] = json!("repair");
-            details["instruction"] = json!(super::strategy_instruction("repair"));
+            details["strategy"] = json!(strategy);
+            details["instruction"] = json!(super::strategy_instruction(strategy));
+            if details["strategy_owner"] == "coordinator" {
+                details["switch_coordinator"] = json!(strategy == "reassign");
+                event_tx(
+                    db,
+                    task,
+                    "COORDINATOR_RECOVERY_STRATEGY_SELECTED",
+                    json!({
+                        "continuation_event":event,"request":request,"revision":revision,
+                        "strategy":strategy,"loop_key":key,"guidance_digest":guidance
+                    }),
+                )?;
+            }
+            if coordinator_recovery {
+                details["recovery_diagnosis"] = json!({"stop":stop,"consultation_event":event});
+            }
             if details["path_observation"].is_object() || stop["recheck_verifier"] == true {
                 details["pause_kind"] = json!(super::OBSTACLE_PAUSE);
                 details["resume_state"] = stop["original_state"].clone();
@@ -554,13 +779,23 @@ pub fn finish_consultation_tx(
                 details["consultation_guidance"] = json!(reason);
             }
             details["consultation_event"] = json!(event);
-            event_tx(db, task, "AUTOMATIC_CONTINUATION", details)?;
+            let continuation = event_tx(db, task, "AUTOMATIC_CONTINUATION", details)?;
+            if strategy == "consult" {
+                event_tx(
+                    db,
+                    task,
+                    "AUTOMATIC_CONSULTATION_REQUESTED",
+                    json!({
+                        "continuation_event":continuation,"reason":field("reason")?,"revision":revision
+                    }),
+                )?;
+            }
         }
-        ConsultationDecision::Unavailable(reason) if !requires_question && attempts >= CONSULTATION_ATTEMPT_LIMIT => {
+        ConsultationDecision::Unavailable(reason) => {
             // The consultation could not decide after its bounded attempts: the
-            // runtime stops retrying it and pauses the task with its report.
+            // runtime stops retrying it and routes the retained evidence.
             let items = serde_json::from_value::<Vec<String>>(stop["items"].clone())?;
-            let mut history = loop_guard::history(db, task, key, false)?;
+            let mut history = loop_guard::history(db, task, key, coordinator_recovery)?;
             history.count = number("loop_count")?;
             details["consultation_event"] = json!(event);
             exhausted_tx(
@@ -575,7 +810,6 @@ pub fn finish_consultation_tx(
                 json!({"event":event,"decision":"unavailable","reason":reason,"attempts":attempts}),
             )?;
         }
-        ConsultationDecision::Unavailable(_) => {}
     }
     Ok(())
 }

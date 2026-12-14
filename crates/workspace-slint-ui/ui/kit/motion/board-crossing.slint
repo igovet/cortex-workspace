@@ -8,11 +8,15 @@ import { MotionKind, MotionTransition } from "../../motion.slint";
 // lands at once: there is nothing to travel from. An unchanged refresh does
 // not move anything. A crossing redirected mid-way starts from where the card
 // is drawn. Reduced motion places the card at once (no travel, no fade).
+// `lane-change` tells the card that travels sideways (it changed column, or is
+// still drawn in another one after a redirect) from a neighbour that only
+// slides up or down within its column: the host stacks the former above.
 export component KitBoardCrossing inherits Rectangle {
     in property <string> card-key;
     in property <bool> in-view: true;
     out property <bool> crossing: motion.running;
     out property <duration> crossing-duration: motion.duration;
+    out property <bool> lane-change: motion.running && from-x != root.x;
     // Where the content is drawn, relative to the slot (0 when settled).
     out property <length> offset-x: (from-x - root.x) * (1 - motion.travel-value);
     out property <length> offset-y: (from-y - root.y) * (1 - motion.travel-value);

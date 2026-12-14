@@ -23,6 +23,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// Recorded when a scenario failed again and has not been diagnosed yet.
 pub const REQUIRED: &str = "VERIFICATION_DIAGNOSIS_REQUIRED";
+const MEMORY_RERUN: &str = "memory pressure after an exclusive rerun";
 /// Recorded when an accepted plan carries the diagnostic node.
 pub const ASSIGNED: &str = "VERIFICATION_DIAGNOSIS_ASSIGNED";
 /// The runtime-owned diagnostic node of a plan.
@@ -215,11 +216,20 @@ pub fn record_required_tx(
         .optional()?;
     let Some(raw) = raw else { return Ok(None) };
     let failed: Value = serde_json::from_str(&raw)?;
-    let current = recorded_items(&failed);
+    let mut current = recorded_items(&failed);
+    // Pressure can recur without a named test. The paired receipts carry
+    // the previous failure of this argv and exit code even across snapshots.
+    let mut seen_before: BTreeSet<String> = failed["memory_pressure_reruns"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|pair| pair["previous_failure_event"].is_i64())
+        .map(|pair| item(&pair["argv"], &pair["exit_code"], MEMORY_RERUN))
+        .collect();
+    current.extend(seen_before.iter().cloned());
     if current.is_empty() {
         return Ok(None);
     }
-    let mut seen_before: BTreeSet<String> = BTreeSet::new();
     let mut statement = db.prepare(
         "SELECT payload_json FROM runtime_events WHERE task_id=? AND type='VERIFICATION_FAILED' AND id<? ORDER BY id",
     )?;
@@ -345,10 +355,15 @@ pub fn node(open: &Value) -> Value {
             excerpts.push('\n');
         }
     }
+    let memory = if scenarios.iter().any(|s| s.ends_with(MEMORY_RERUN)) {
+        "Compare the original and exclusive rerun diagnostics. Record available memory, process memory and any observed memory limit or OOM evidence at failure time. Distinguish observed resource exhaustion from a product defect and report missing evidence explicitly.\n"
+    } else {
+        ""
+    };
     let objective = format!(
         "Diagnose a repeated failure before any fix is chosen. The runtime's own verification \
 failed the same scenario more than once; replanning, another worker or another model added no \
-evidence about the cause. Do not edit project files.\n\
+evidence about the cause. Do not edit project files.\n{memory}\
 On the main host, at the current checkout revision: (1) run the failing command, or the \
 narrowest filter of it that reproduces the scenario (for a Rust test, that one test by name \
 with --nocapture), under GNU timeout; (2) record the state at failure time, while it runs \

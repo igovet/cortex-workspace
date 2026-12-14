@@ -219,11 +219,37 @@ impl UnseenInput {
         open: Option<&VisibleRow>,
         visible: bool,
     ) -> Option<Self> {
+        Self::collect_rows(index, state, key, open, visible, true)
+    }
+
+    /// The desktop follows only the visible conversation. Keep its persisted
+    /// board marks independent of which conversations happen to be hydrated.
+    pub fn board_rows(
+        index: &WorkspaceIndex,
+        state: &StoreSnapshot,
+        key: &ProjectKey,
+        open: Option<&VisibleRow>,
+        visible: bool,
+    ) -> Option<Self> {
+        Self::collect_rows(index, state, key, open, visible, false)
+    }
+
+    fn collect_rows(
+        index: &WorkspaceIndex,
+        state: &StoreSnapshot,
+        key: &ProjectKey,
+        open: Option<&VisibleRow>,
+        visible: bool,
+        include_sessions: bool,
+    ) -> Option<Self> {
         let summary = index.summaries.get(key)?;
         let cached = state.projects.get(key)?;
         let settled = summary.confirmed && !summary.offline;
         let mut rows = Vec::new();
         let decisions = |view: &TaskView| {
+            if !include_sessions {
+                return &[][..];
+            }
             view.task
                 .execution_id
                 .as_ref()

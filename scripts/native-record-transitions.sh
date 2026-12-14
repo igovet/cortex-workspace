@@ -106,7 +106,7 @@ record() {
 }
 
 record board-crossing "$board" --period-ms 2000 --quit-after-ms 6500
-for clip in inspector-sheet page-switch feed-insert phone-stack; do
+for clip in work-panel-sheet page-switch feed-insert phone-stack; do
     record "$clip" "$screen" --record "$clip"
 done
 [[ $(sha256sum <"$parent/$1/manifest.json") == "$capture_hash" ]] || {
@@ -116,7 +116,7 @@ done
 (
     cd -- "$scratch/recordings"
     printf '%s  ../manifest.json\n' "${capture_hash%% *}"
-    sha256sum -- board-crossing.mp4 inspector-sheet.mp4 page-switch.mp4 feed-insert.mp4 phone-stack.mp4
+    sha256sum -- board-crossing.mp4 work-panel-sheet.mp4 page-switch.mp4 feed-insert.mp4 phone-stack.mp4
 ) >"$scratch/recordings/SHA256SUMS"
 mv -T -n -- "$scratch/recordings" "$out"
 [[ ! -d $scratch/recordings ]] || { echo "recordings appeared at $out during the run" >&2; exit 1; }

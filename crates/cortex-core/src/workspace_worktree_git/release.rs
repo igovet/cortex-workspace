@@ -10,6 +10,7 @@
 use super::{checked, git, line, run};
 use crate::{error::refuse, CoreError, CoreResult};
 use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     fs,
@@ -71,6 +72,42 @@ struct Holder {
     head: String,
 }
 
+/// Durable description of the holders observed before a release.  The native
+/// service stores this before touching Git; it is also the fence used to
+/// reconcile a request whose process died after `switch --detach`.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ReservedHolder {
+    pub path: PathBuf,
+    pub head: String,
+    pub task: String,
+    pub own: bool,
+}
+
+pub fn reservation(
+    repo: &Path,
+    branch: &str,
+    classify: &dyn Fn(&Path) -> Ownership,
+) -> CoreResult<(Outcome, Vec<ReservedHolder>)> {
+    let held = holders(repo, branch)?;
+    if held.is_empty() { return Ok((Outcome::Free, Vec::new())); }
+    let mut plan = Vec::new();
+    let mut foreign = Vec::new();
+    for h in &held {
+        match classify(&h.path) {
+            Ownership::Foreign => foreign.push(h.path.clone()),
+            Ownership::Own { task } => plan.push(ReservedHolder { path: h.path.clone(), head: h.head.clone(), task, own: true }),
+            Ownership::Cortex { task, active, busy } => {
+                if active && (busy || !clean(&h.path)) {
+                    return Ok((Outcome::Waiting { task, path: h.path.clone() }, Vec::new()));
+                }
+                plan.push(ReservedHolder { path: h.path.clone(), head: h.head.clone(), task, own: false });
+            }
+        }
+    }
+    if !foreign.is_empty() { return Ok((Outcome::Foreign { paths: foreign }, Vec::new())); }
+    Ok((Outcome::Released(Vec::new()), plan))
+}
+
 fn holders(repo: &Path, branch: &str) -> CoreResult<Vec<Holder>> {
     let reference = format!("refs/heads/{branch}");
     checked(git(repo).args(["check-ref-format", &reference]))?;
@@ -114,31 +151,44 @@ pub fn release(
     branch: &str,
     classify: &dyn Fn(&Path) -> Ownership,
 ) -> CoreResult<Outcome> {
-    let held = holders(repo, branch)?;
-    if held.is_empty() {
-        return Ok(Outcome::Free);
-    }
+    let (early, expected) = reservation(repo, branch, classify)?;
+    if !matches!(early, Outcome::Released(_)) { return Ok(early); }
+    release_reserved(repo, branch, &expected, classify)
+}
+
+/// Apply a previously committed reservation.  Already detached entries are
+/// accepted only when marker, symbolic branch, owner and HEAD all match the
+/// reservation; this makes retry after a crash idempotent without releasing a
+/// different checkout.
+pub fn release_reserved(
+    repo: &Path,
+    branch: &str,
+    expected: &[ReservedHolder],
+    classify: &dyn Fn(&Path) -> Ownership,
+) -> CoreResult<Outcome> {
     let mut plan = Vec::new();
-    let mut foreign = Vec::new();
-    for h in &held {
-        match classify(&h.path) {
-            Ownership::Foreign => foreign.push(h.path.clone()),
-            Ownership::Own { task } => plan.push((h, Some(task), true)),
-            Ownership::Cortex { task, active, busy } => {
-                if active && (busy || !clean(&h.path)) {
-                    return Ok(Outcome::Waiting {
-                        task,
-                        path: h.path.clone(),
-                    });
-                }
-                plan.push((h, Some(task), false));
-            }
-        }
-    }
-    if !foreign.is_empty() {
-        return Ok(Outcome::Foreign { paths: foreign });
-    }
     let mut done = Vec::new();
+    for item in expected {
+        let current = holders(repo, branch)?.into_iter().find(|h| h.path == item.path);
+        if let Some(h) = current {
+            if h.head != item.head { return refuse("worktree_head_changed"); }
+            let owner = classify(&h.path);
+            let valid = match owner { Ownership::Own { ref task } | Ownership::Cortex { ref task, .. } => task == &item.task, Ownership::Foreign => false };
+            if !valid { return refuse("worktree_owner_changed"); }
+            plan.push((h, Some(item.task.clone()), item.own));
+        } else if detached_by_release(&item.path, branch)
+            && line(&item.path, &["rev-parse", "--verify", "HEAD^{commit}"]).ok().as_deref() == Some(item.head.as_str())
+            && match classify(&item.path) {
+                Ownership::Own { ref task } => item.own && task == &item.task,
+                Ownership::Cortex { ref task, .. } => !item.own && task == &item.task,
+                Ownership::Foreign => false,
+            }
+        {
+            // The exact request already completed its Git mutation.
+            done.push(Released { path: item.path.clone(), branch: branch.to_owned(), commit: item.head.clone(), task: Some(item.task.clone()), own: item.own });
+            continue;
+        } else { return refuse("release_reconciliation_required"); }
+    }
     for (h, task, own) in plan {
         // Re-read inside the step: a holder that moved since the listing is not detached.
         let tip = line(&h.path, &["rev-parse", "--verify", "HEAD^{commit}"])?;
@@ -367,6 +417,56 @@ mod tests {
         assert_eq!(reattach(&f.wt, &f.repo), Reattach::Attached);
         assert_eq!(branch_of(&f.wt).as_deref(), Some("stage"));
         assert_eq!(reattach(&f.wt, &f.repo), Reattach::NotReleased);
+    }
+
+    #[test]
+    fn retry_after_detach_reconciles_without_a_second_git_mutation() {
+        let f = fixture();
+        let own = |p: &Path| {
+            assert_eq!(p, f.wt);
+            Ownership::Own { task: "t".into() }
+        };
+        let (reserved, plan) = reservation(&f.repo, "stage", &own).unwrap();
+        assert!(matches!(reserved, Outcome::Released(_)));
+        assert_eq!(plan.len(), 1);
+
+        // This is the external mutation that can happen immediately before a
+        // process dies, leaving the durable request in its pending state.
+        let first = release_reserved(&f.repo, "stage", &plan, &own).unwrap();
+        assert!(matches!(first, Outcome::Released(ref items) if items.len() == 1));
+        assert!(detached_by_release(&f.wt, "stage"));
+
+        // The same request observes the exact marker/owner/HEAD and reports
+        // completion; it does not attempt another switch --detach.
+        let retry = release_reserved(&f.repo, "stage", &plan, &own).unwrap();
+        assert!(matches!(retry, Outcome::Released(ref items) if items.len() == 1));
+        assert_eq!(branch_of(&f.wt), None);
+    }
+
+    #[test]
+    fn reconciliation_rejects_branch_switch_even_at_same_head() {
+        let f = fixture();
+        sh(&f.repo, &["branch", "other"]);
+        let own = |_: &Path| Ownership::Own { task: "t".into() };
+        let (_, plan) = reservation(&f.repo, "stage", &own).unwrap();
+        release_reserved(&f.repo, "stage", &plan, &own).unwrap();
+        // A same-HEAD branch is still a different symbolic branch and must
+        // not be mistaken for completion of the original request.
+        sh(&f.wt, &["switch", "-q", "other"]);
+        let err = release_reserved(&f.repo, "stage", &plan, &own).unwrap_err();
+        assert_eq!(err.code(), "release_reconciliation_required");
+    }
+
+    #[test]
+    fn pending_plan_detects_head_change_before_detach() {
+        let f = fixture();
+        let own = |_: &Path| Ownership::Own { task: "t".into() };
+        let (_, plan) = reservation(&f.repo, "stage", &own).unwrap();
+        fs::write(f.wt.join("change"), "x").unwrap();
+        sh(&f.wt, &["add", "change"]);
+        sh(&f.wt, &["commit", "-q", "-m", "moved"]);
+        let err = release_reserved(&f.repo, "stage", &plan, &own).unwrap_err();
+        assert_eq!(err.code(), "worktree_head_changed");
     }
 
     #[test]

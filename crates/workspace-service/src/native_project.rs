@@ -699,7 +699,11 @@ pub(super) fn memory_sha256(root: &Path, path: &str) -> Option<String> {
 /// engine session and the number of context generations (each observed compaction adds
 /// one) recorded for that session.
 fn context_epoch(store: &Store, i: &Identity) -> CoreResult<String> {
-    let session = format!("native:{}:{}", i.attempt, i.session.as_deref().unwrap_or(""));
+    let session = format!(
+        "native:{}:{}",
+        i.attempt,
+        i.session.as_deref().unwrap_or("")
+    );
     let generations: i64 = store.read(|db| {
         Ok(db.query_row(
             "SELECT count(*) FROM context_generations WHERE engine_session_ref=?",
@@ -1039,21 +1043,34 @@ pub(super) fn plan_inputs_refusal(
         return Ok(None);
     }
     let total = changed.len();
-    let listed: Vec<String> = changed.iter().take(16).map(|(p, _)| p.clone()).collect();
+    let (listed, reply) = stale_plan_inputs_reply(changed);
     cortex_core::recovery_context::record_owed_plan_inputs(db, task, &listed, total)?;
-    Ok(Some(stale_plan_inputs_reply(changed)))
+    Ok(Some(reply))
 }
 
 #[cfg(test)]
 pub(super) fn changed_plan_inputs_reply(paths: Vec<String>) -> Value {
-    stale_plan_inputs_reply(paths.into_iter().map(|p| (p, "changed")).collect())
+    stale_plan_inputs_reply(paths.into_iter().map(|p| (p, "changed")).collect()).1
 }
 
 /// The `plan_inputs_changed` refusal. A stale directory is also named in
 /// `directories` with why its listing observation no longer holds.
-fn stale_plan_inputs_reply(mut stale: Vec<(String, &'static str)>) -> Value {
+fn stale_plan_inputs_reply(mut stale: Vec<(String, &'static str)>) -> (Vec<String>, Value) {
+    // Limit both recovery work and the repeated path data in the text and
+    // structured replies. Keep at least one whole path to guarantee progress.
+    const MAX_PATHS: usize = 128;
+    const PATH_BYTES: usize = 8 * 1024;
     let total = stale.len();
-    stale.truncate(16);
+    stale.truncate(MAX_PATHS);
+    let mut remaining = PATH_BYTES;
+    for (index, (path, _)) in stale.iter().enumerate() {
+        let bytes = json!(path).to_string().len();
+        if bytes > remaining {
+            stale.truncate(index.max(1));
+            break;
+        }
+        remaining -= bytes;
+    }
     let paths: Vec<String> = stale.iter().map(|(p, _)| p.clone()).collect();
     let directories: Vec<Value> = stale
         .iter()
@@ -1062,13 +1079,14 @@ fn stale_plan_inputs_reply(mut stale: Vec<(String, &'static str)>) -> Value {
         .collect();
     let batches = cortex_core::recovery_context::plan_input_read_batches(&paths);
     let mut value = json!({"code":"plan_inputs_changed","recorded":false,"paths":paths,"total":total,
-        "read_batches":batches,
+        "read_batches":batches,"more_paths_not_listed":total - paths.len(),
         "message":"The proposal's previously read files have changed or cannot be observed. Read every listed path (send each read_batches entry as the arguments of read_batch, or call project_read per path) and revise the proposal before submitting it again; a submission without those reads is refused again."});
     if !directories.is_empty() {
         value["directories"] = json!(directories);
         value["directory_message"] = json!("Each entry of directories is a directory whose planning observation no longer holds. directory_listing_changed: its visible entries now differ from the listing you read (an entry was added, removed or renamed), so read it again and revise the plan for those entries. directory_listing_unbound: your read predates listing-bound observations and the directory's metadata changed; one fresh read binds its listing. not_a_directory or directory_unobservable: the path is gone, is no longer a directory or cannot be read. A metadata-only change (modification time) with the same visible entries never makes a directory stale.");
     }
-    json!({"content":[{"type":"text","text":value.to_string()}],"structuredContent":value,"isError":true})
+    let reply = json!({"content":[{"type":"text","text":value.to_string()}],"structuredContent":value,"isError":true});
+    (paths, reply)
 }
 fn coverage(
     store: &Store,
@@ -1283,13 +1301,23 @@ fn pdf_text(b: &[u8]) -> Result<String, &'static str> {
     }
 }
 /// One page of numbered lines within a byte budget: (text, lines shown, total lines).
-fn page_lines(text: &str, start: usize, limit: usize, budget: usize, numbered: bool) -> (String, usize, usize) {
+fn page_lines(
+    text: &str,
+    start: usize,
+    limit: usize,
+    budget: usize,
+    numbered: bool,
+) -> (String, usize, usize) {
     let total = text.lines().count();
     let mut out = String::new();
     let mut shown = 0;
     for (n, line) in text.lines().enumerate().skip(start - 1).take(limit) {
         let line: String = line.chars().take(2000).collect();
-        let row = if numbered { format!("{}\t{}\n", n + 1, line) } else { format!("{line}\n") };
+        let row = if numbered {
+            format!("{}\t{}\n", n + 1, line)
+        } else {
+            format!("{line}\n")
+        };
         if out.len() + row.len() > budget {
             break;
         }
@@ -1309,8 +1337,18 @@ fn pdf_reply(args: &Value, mut meta: Value, b: &[u8], budget: usize) -> CoreResu
     let limit = args["limit"].as_u64().unwrap_or(2000).clamp(1, 2000) as usize;
     match pdf_text(b) {
         Ok(t) => {
-            let (out, shown, total) = page_lines(&t, start, limit, budget, args["line_numbers"].as_bool().unwrap_or(true));
-            let next = if start - 1 + shown < total { json!(start + shown) } else { Value::Null };
+            let (out, shown, total) = page_lines(
+                &t,
+                start,
+                limit,
+                budget,
+                args["line_numbers"].as_bool().unwrap_or(true),
+            );
+            let next = if start - 1 + shown < total {
+                json!(start + shown)
+            } else {
+                Value::Null
+            };
             meta["pdf_text"] = json!(true);
             meta["note"] = json!("This is text extracted from the PDF (pdftotext), not the PDF itself: figures, scans and page layout are not visible to you. Follow next_offset for more.");
             meta["content"] = json!(out);
@@ -1320,7 +1358,9 @@ fn pdf_reply(args: &Value, mut meta: Value, b: &[u8], budget: usize) -> CoreResu
         Err(reason) => {
             meta["binary"] = json!(true);
             meta["pdf_text"] = json!(false);
-            meta["note"] = json!(format!("The PDF text could not be extracted: {reason}. Only its identity is returned."));
+            meta["note"] = json!(format!(
+                "The PDF text could not be extracted: {reason}. Only its identity is returned."
+            ));
         }
     }
     Ok(crate::native_sources::reply(meta))
@@ -2213,7 +2253,10 @@ fn render_text_page(
         if let Some(identity) = identity {
             covered["file_identity"] = json!(identity);
         }
-        let mut pages = covered["last_pages"].as_array().cloned().unwrap_or_default();
+        let mut pages = covered["last_pages"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
         pages.retain(|p| p["page"] != page_key);
         pages.push(json!({"page":page_key,"context":context,"at":cortex_core::now(),"end_line":end,
             "lines":end.saturating_sub(start - 1),"next_offset":meta["next_offset"],"next_column":meta["next_column"]}));
@@ -2546,37 +2589,67 @@ mod long_line_tests {
     fn a_page_of_a_large_file_is_streamed_and_its_hash_cached_per_file_state() {
         stream::set_racy_window_ns(0);
         let (f, store, i, c) = reviewer();
-        let text: String = (1..=120_000).map(|n| format!("row {n:>7} {}\n", "x".repeat(20))).collect();
+        let text: String = (1..=120_000)
+            .map(|n| format!("row {n:>7} {}\n", "x".repeat(20)))
+            .collect();
         assert!(text.len() > 3_000_000);
         fs::write(f.0.join("big.txt"), &text).unwrap();
         let (before_scans, before_bytes) = (scans(), window_bytes());
-        let first = page(&store, &i, &c, json!({"path":"big.txt","offset":5,"limit":3}));
+        let first = page(
+            &store,
+            &i,
+            &c,
+            json!({"path":"big.txt","offset":5,"limit":3}),
+        );
         assert_eq!(scans(), before_scans + 1, "cold: one streaming pass");
         assert_eq!(first["sha256"], digest(text.as_bytes()));
         assert_eq!(first["total_lines"], 120_000);
         assert_eq!(first["end_line"], 7);
-        assert!(first["content"].as_str().unwrap().starts_with("5\trow       5"));
+        assert!(first["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("5\trow       5"));
         // The page is the only part taken from the file for the window.
         assert!(window_bytes() - before_bytes < 1024);
         // Another page of the same file state: cache warm, no scan, reads near its page only.
         let mid = window_bytes();
-        let tail = page(&store, &i, &c, json!({"path":"big.txt","offset":119_999,"limit":10}));
+        let tail = page(
+            &store,
+            &i,
+            &c,
+            json!({"path":"big.txt","offset":119_999,"limit":10}),
+        );
         assert_eq!(scans(), before_scans + 1, "warm: no second pass");
         assert_eq!(tail["end_line"], 120_000);
         assert!(tail["next_offset"].is_null());
         assert!(window_bytes() - mid <= text.len() as u64);
-        assert_eq!(current_sha256(&f.0, "big.txt"), Some(digest(text.as_bytes())));
-        assert_eq!(scans(), before_scans + 1, "write-precondition hash is served from the cache");
+        assert_eq!(
+            current_sha256(&f.0, "big.txt"),
+            Some(digest(text.as_bytes()))
+        );
+        assert_eq!(
+            scans(),
+            before_scans + 1,
+            "write-precondition hash is served from the cache"
+        );
         // The same size with other bytes is a different file state: hashed again.
         std::thread::sleep(std::time::Duration::from_millis(30));
         let changed = text.replacen("row       5", "row       6", 1);
         assert_eq!(changed.len(), text.len());
         fs::write(f.0.join("big.txt"), &changed).unwrap();
-        let after = page(&store, &i, &c, json!({"path":"big.txt","offset":5,"limit":3}));
+        let after = page(
+            &store,
+            &i,
+            &c,
+            json!({"path":"big.txt","offset":5,"limit":3}),
+        );
         assert_eq!(scans(), before_scans + 2, "changed state: scanned again");
         assert_eq!(after["sha256"], digest(changed.as_bytes()));
         assert_ne!(after["sha256"], first["sha256"]);
-        assert_eq!(current_sha256(&f.0, "big.txt"), Some(digest(changed.as_bytes())));
+        assert_eq!(
+            current_sha256(&f.0, "big.txt"),
+            Some(digest(changed.as_bytes()))
+        );
     }
 
     /// A file whose newest timestamp is within the racy window is never cached: a second
@@ -2588,7 +2661,12 @@ mod long_line_tests {
         fs::write(f.0.join("fresh.txt"), "a\nb\n").unwrap();
         let before = scans();
         for _ in 0..2 {
-            page(&store, &i, &c, json!({"path":"fresh.txt","force_full":true}));
+            page(
+                &store,
+                &i,
+                &c,
+                json!({"path":"fresh.txt","force_full":true}),
+            );
         }
         assert_eq!(scans(), before + 2);
         stream::set_racy_window_ns(0);
@@ -2604,7 +2682,12 @@ mod long_line_tests {
         let reply = page(&store, &i, &c, json!({"path":"data.bin"}));
         assert_eq!(reply["binary"], true);
         assert_eq!(reply["sha256"], digest(&body));
-        assert_eq!(read_state(&store, &i, &c, "data.bin", None).unwrap().unwrap()["content"], "binary");
+        assert_eq!(
+            read_state(&store, &i, &c, "data.bin", None)
+                .unwrap()
+                .unwrap()["content"],
+            "binary"
+        );
         // A multi-byte character split by the read chunk boundary is still text.
         let wide = format!("{}é\n{}\n", "a".repeat(64 * 1024 - 1), "é".repeat(40_000));
         fs::write(f.0.join("wide.txt"), &wide).unwrap();
@@ -2642,12 +2725,27 @@ mod long_line_tests {
             "an unchanged reply records nothing new"
         );
         // Another page is new content; the explicit flag returns the content again.
-        let next = page(&store, &i, &c, json!({"path":"a.txt","offset":11,"limit":10}));
+        let next = page(
+            &store,
+            &i,
+            &c,
+            json!({"path":"a.txt","offset":11,"limit":10}),
+        );
         assert!(next["content"].as_str().unwrap().contains("line 11"));
-        let forced = page(&store, &i, &c, json!({"path":"a.txt","limit":10,"force_full":true}));
+        let forced = page(
+            &store,
+            &i,
+            &c,
+            json!({"path":"a.txt","limit":10,"force_full":true}),
+        );
         assert_eq!(forced["content"], first["content"]);
         // Coverage still accumulates and completes across the repeated and new pages.
-        page(&store, &i, &c, json!({"path":"a.txt","offset":21,"limit":10}));
+        page(
+            &store,
+            &i,
+            &c,
+            json!({"path":"a.txt","offset":21,"limit":10}),
+        );
         assert_eq!(
             read_state(&store, &i, &c, "a.txt", None).unwrap().unwrap()["complete"],
             true
@@ -2732,7 +2830,13 @@ mod long_line_tests {
             .read(|db| Ok(db.query_row("PRAGMA synchronous", [], |r| r.get(0))?))
             .unwrap();
         assert_eq!(level, 2);
-        store.write(|db| Ok(db.execute("UPDATE runtime_tasks SET revision=revision", []).map(|_| ())?)).unwrap();
+        store
+            .write(|db| {
+                Ok(db
+                    .execute("UPDATE runtime_tasks SET revision=revision", [])
+                    .map(|_| ())?)
+            })
+            .unwrap();
         assert_eq!(visible(&store), 1);
     }
 
@@ -3007,7 +3111,10 @@ mod long_line_tests {
                 .clone()
         };
         assert_eq!(owed()["outstanding"], json!(["input.txt", "missing.txt"]));
-        assert_eq!(owed()["read_batches"][0]["calls"][0]["arguments"]["path"], "input.txt");
+        assert_eq!(
+            owed()["read_batches"][0]["calls"][0]["arguments"]["path"],
+            "input.txt"
+        );
         let new_identity = identify(&new);
         std::thread::sleep(std::time::Duration::from_millis(5));
         page(&store, &new_identity, &new, json!({"path":"input.txt"}));
@@ -3023,11 +3130,7 @@ mod long_line_tests {
         assert!(refuse(&new).is_none());
         assert!(owed().is_null());
     }
-    /// A directory planning observation is the listing the coordinator received: an
-    /// incidental metadata change (an entry created and removed again, as a busy
-    /// scratch directory does) keeps it valid, a changed listing is named as such.
-    #[test]
-    fn directory_plan_input_binds_the_received_listing_not_its_metadata() {
+    fn planner() -> (Fixture, Store, Identity, Credential) {
         let (f, store, _, _) = reviewer();
         let coordinator = store
             .write(|db| {
@@ -3049,6 +3152,81 @@ mod long_line_tests {
                 channels::authenticate(db, &coordinator.channel_id, coordinator.secret(), true)
             })
             .unwrap();
+        (f, store, identity, coordinator)
+    }
+
+    #[test]
+    fn plan_inputs_first_refusal_covers_33_changes_and_retains_all_batches() {
+        let (f, store, identity, coordinator) = planner();
+        let paths: Vec<_> = (0..33).map(|n| format!("input-{n:02}.txt")).collect();
+        for path in &paths {
+            fs::write(f.0.join(path), "before").unwrap();
+            page(&store, &identity, &coordinator, json!({"path":path}));
+            fs::write(f.0.join(path), "after").unwrap();
+        }
+        let refuse = || {
+            store
+                .write(|db| plan_inputs_refusal(db, &f.0, "t", &coordinator.channel_id, None))
+                .unwrap()
+        };
+        let refusal = refuse().unwrap();
+        let body = &refusal["structuredContent"];
+        assert_eq!(body["paths"], json!(paths));
+        assert_eq!(body["more_paths_not_listed"], 0);
+        let owed = store
+            .read(|db| cortex_core::recovery_context::snapshot(db, "t"))
+            .unwrap();
+        assert_eq!(owed["plan_inputs_owed"]["outstanding"], body["paths"]);
+        assert_eq!(
+            owed["plan_inputs_owed"]["read_batches"],
+            body["read_batches"]
+        );
+        let batches = body["read_batches"].as_array().unwrap();
+        assert_eq!(batches.len(), 5);
+        for (batch, chunk) in batches.iter().zip(paths.chunks(8)) {
+            let calls = batch["calls"].as_array().unwrap();
+            assert_eq!(calls.len(), chunk.len());
+            for (call, path) in calls.iter().zip(chunk) {
+                assert_eq!(call["tool"], "project_read");
+                assert_eq!(call["arguments"]["path"].as_str(), Some(path.as_str()));
+                if path == paths.last().unwrap() {
+                    let still_stale = store
+                        .read(|db| {
+                            changed_plan_inputs(db, &f.0, "t", &coordinator.channel_id, None)
+                        })
+                        .unwrap();
+                    assert_eq!(still_stale, ["input-32.txt"]);
+                }
+                page(&store, &identity, &coordinator, call["arguments"].clone());
+            }
+        }
+        assert!(refuse().is_none());
+    }
+
+    #[test]
+    fn plan_inputs_refusal_bounds_count_and_escaped_path_bytes() {
+        for (name, expected) in [(String::from("a"), 128), ("\"".repeat(200), 20)] {
+            let paths: Vec<_> = (0..150).map(|n| format!("{name}{n:03}")).collect();
+            let reply = changed_plan_inputs_reply(paths.clone());
+            let body = &reply["structuredContent"];
+            assert_eq!(body["total"], 150);
+            assert_eq!(body["paths"], json!(&paths[..expected]));
+            assert_eq!(body["more_paths_not_listed"], 150 - expected);
+            assert_eq!(
+                body["read_batches"],
+                json!(cortex_core::recovery_context::plan_input_read_batches(
+                    &paths[..expected]
+                ))
+            );
+        }
+    }
+
+    /// A directory planning observation is the listing the coordinator received: an
+    /// incidental metadata change (an entry created and removed again, as a busy
+    /// scratch directory does) keeps it valid, a changed listing is named as such.
+    #[test]
+    fn directory_plan_input_binds_the_received_listing_not_its_metadata() {
+        let (f, store, identity, coordinator) = planner();
         let dir = f.0.join("scratch");
         fs::create_dir(&dir).unwrap();
         for name in ["a", "b", "c"] {
@@ -3419,6 +3597,35 @@ mod long_line_tests {
         assert_eq!(last["total_lines"], 40);
         assert_eq!(last["end_line"], 40);
         assert!(last["next_offset"].is_null());
+
+        let changed = lines
+            .replace("line 10\n", "ten\n")
+            .replace("line 20\n", "twenty\n");
+        fs::write(f.0.join("a.txt"), &changed).unwrap();
+        let mut packet = json!({"changed_files":{"required":1,"files":[{
+            "path":"a.txt","change":"modified","required":true,"current_sha256":digest(changed.as_bytes())
+        }]}});
+        let exact = [[7, 13], [17, 23]];
+        let required = add_review_lines(&f.0, Some(&base), &mut packet);
+        assert_eq!(
+            required,
+            Some(review_read_windows(changed.as_bytes(), &exact).0)
+        );
+        let file = &packet["changed_files"]["files"][0];
+        assert_eq!(file["review_lines"], json!(exact));
+        assert_eq!(file["read_windows"], json!([[7, 23]]));
+        let guidance = packet["changed_files"]["review_lines_guidance"]
+            .as_str()
+            .unwrap();
+        assert!(guidance.contains("advertised page maximum"));
+        assert!(guidance.contains("next_offset") && guidance.contains("next_column"));
+        assert_eq!(
+            add_review_lines(&f.0, None, &mut packet),
+            Some(changed.len())
+        );
+        assert!(packet["changed_files"]["files"][0]
+            .get("read_windows")
+            .is_none());
     }
     /// Owner stores 2026-11: a changed woff2 font could never be covered (a binary
     /// read recorded nothing), and batched pages over the inline bound were not
@@ -3439,11 +3646,24 @@ mod long_line_tests {
         fs::write(f.0.join("doc.pdf"), b"%PDF-1.4\n1 0 obj<<>>endobj\n").unwrap();
         for name in ["shot.png", "photo.jpg"] {
             let direct = read(&store, &i, &c, &json!({"path":name}), false).unwrap();
-            let block = direct["content"].as_array().unwrap().iter().find(|b| b["type"] == "image").unwrap().clone();
+            let block = direct["content"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|b| b["type"] == "image")
+                .unwrap()
+                .clone();
             assert!(block["mimeType"].as_str().unwrap().starts_with("image/"));
             // The absolute host route returns the same block.
             let host = host_read(&json!({"path":f.0.join(name)})).unwrap();
-            assert!(host["content"].as_array().unwrap().iter().any(|b| b == &block), "{name}");
+            assert!(
+                host["content"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|b| b == &block),
+                "{name}"
+            );
             assert_eq!(host["structuredContent"]["host"], true);
         }
         let err = read(&store, &i, &c, &json!({"path":"huge.png"}), false).unwrap_err();
@@ -3457,7 +3677,11 @@ mod long_line_tests {
             let v = &reply["structuredContent"];
             assert_eq!(v["mime"], "application/pdf");
             assert!(v["note"].as_str().unwrap().contains("PDF"));
-            assert!(reply["content"].as_array().unwrap().iter().all(|b| b["type"] == "text"));
+            assert!(reply["content"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|b| b["type"] == "text"));
         }
     }
 
@@ -4105,7 +4329,14 @@ fn execute_inner(
             let denial = lifetime_denial(code, binding);
             db.execute(
                 "INSERT INTO runtime_requests VALUES (?,?,?,?,?,?)",
-                (&i.task, &key, &c.channel_id, name, &hash, denial.to_string()),
+                (
+                    &i.task,
+                    &key,
+                    &c.channel_id,
+                    name,
+                    &hash,
+                    denial.to_string(),
+                ),
             )?;
             return Ok(Some(denial["reply"].clone()));
         }
@@ -4597,7 +4828,7 @@ pub(crate) fn review_text(b: &[u8]) -> Option<&'static str> {
     // An SVG is a picture: its markup is drawing data, not reviewable prose or code.
     let head = text.trim_start_matches('\u{feff}').trim_start();
     if (head.starts_with("<svg") || head.starts_with("<?xml") || head.starts_with("<!--"))
-        && text[..text.len().min(4096)].contains("<svg")
+        && text[..text.floor_char_boundary(4096)].contains("<svg")
     {
         return Some("image");
     }
@@ -4625,17 +4856,38 @@ pub(crate) fn review_text(b: &[u8]) -> Option<&'static str> {
 /// into coverage refusals (owner store 2026-11-21); such a file is a disclosed
 /// limit (`review_content: "bulk"`) unless the review reads it completely.
 const BULK_BYTES: usize = 64 * 1024;
-/// Bytes of the lines in `ranges` (1-based, inclusive), as `project_read` counts lines.
-fn required_bytes(bytes: &[u8], ranges: &[[u64; 2]]) -> usize {
-    let lines: Vec<&[u8]> = bytes.split_inclusive(|b| *b == b'\n').collect();
-    ranges
-        .iter()
-        .map(|[start, end]| {
-            let first = (*start as usize).saturating_sub(1).min(lines.len());
-            let last = (*end as usize).min(lines.len()).max(first);
-            lines[first..last].iter().map(|l| l.len()).sum::<usize>()
-        })
-        .sum()
+/// Count only the exact, sorted, disjoint obligations from `review_line_ranges`.
+/// Optionally bridge small gaps for reading. Limit the cumulative extra lines
+/// per merged window and leave room for numbering and JSON in a batch item.
+/// A long individual range still uses normal project_read pagination.
+fn review_read_windows(bytes: &[u8], ranges: &[[u64; 2]]) -> (usize, Vec<[u64; 2]>) {
+    let mut lines = bytes.split_inclusive(|b| *b == b'\n').map(<[u8]>::len);
+    let mut take_bytes = |count: u64| lines.by_ref().take(count as usize).sum::<usize>();
+    let mut windows: Vec<[u64; 2]> = Vec::new();
+    let mut required = 0;
+    let mut extra = 0;
+    let mut window_bytes = 0;
+    let mut previous_end = 0;
+    for &[start, end] in ranges {
+        let gap = start - previous_end - 1;
+        let gap_bytes = take_bytes(gap);
+        let range_bytes = take_bytes(end - start + 1);
+        previous_end = end;
+        required += range_bytes;
+        if let Some([first, last]) = windows.last_mut() {
+            let merged_bytes = window_bytes + gap_bytes + range_bytes;
+            if extra + gap <= 24 && end - *first < 128 && merged_bytes <= 4096 {
+                extra += gap;
+                window_bytes = merged_bytes;
+                *last = end;
+                continue;
+            }
+        }
+        windows.push([start, end]);
+        window_bytes = range_bytes;
+        extra = 0;
+    }
+    (required, windows)
 }
 /// Adds `review_lines` to each modified, tracked file of a review packet whose
 /// changed lines are fewer than the whole file (`review_line_ranges`), and drops a
@@ -4687,10 +4939,12 @@ fn review_lines(
     };
     let mut any = false;
     let mut bulk = false;
+    let mut hint_budget = 4096usize;
     for file in files {
         let task_file = file["required"] == true;
         if let Some(entry) = file.as_object_mut() {
             entry.remove("review_lines");
+            entry.remove("read_windows");
             entry.remove("review_content");
         }
         let Some(hash) = file["current_sha256"].as_str().map(str::to_owned) else {
@@ -4737,9 +4991,9 @@ fn review_lines(
             .then(|| base.and_then(|base| review_line_ranges(root, base, &path)))
             .flatten();
         // What the review would have to read: the changed ranges, or the whole file.
-        let required = match &ranges {
-            Some(ranges) => required_bytes(&current, ranges),
-            None => current.len(),
+        let (required, windows) = match &ranges {
+            Some(ranges) => review_read_windows(&current, ranges),
+            None => (current.len(), Vec::new()),
         };
         if task_file {
             observed = observed.map(|bytes| bytes.saturating_add(required));
@@ -4750,12 +5004,20 @@ fn review_lines(
             continue;
         }
         if let Some(ranges) = ranges {
+            if task_file && windows.len() < ranges.len() && windows.len() <= hint_budget / 6 {
+                let hints = json!(windows);
+                let size = r#","read_windows":"#.len() + hints.to_string().len();
+                if size <= hint_budget {
+                    hint_budget -= size;
+                    file["read_windows"] = hints;
+                }
+            }
             file["review_lines"] = json!(ranges);
             any = true;
         }
     }
     if any {
-        packet["changed_files"]["review_lines_guidance"] = json!("A file with review_lines needs only those line ranges of its current bytes read completely with project_read (offset and limit), not the whole file: they are every line that differs from the commit the task started on, with context. Read more of it when you need context. A file without review_lines must be read completely.");
+        packet["changed_files"]["review_lines_guidance"] = json!("For outstanding reads, prefer read_windows when present to cover nearby changes together. Group independent project_read calls within the advertised read_batch bounds. For each inclusive [start,end], begin at start and limit each page to the smaller of the remaining lines and the advertised page maximum. Follow next_offset and next_column through the last segment of end. Only review_lines require coverage at the current bytes, including their context. Without review_lines read the whole required text file.");
     }
     let has_sensitive = packet["changed_files"]["files"]
         .as_array()
@@ -4763,12 +5025,19 @@ fn review_lines(
         .flatten()
         .any(|file| file["review_content"] == "sensitive_properties");
     if let Some(changed) = packet["changed_files"].as_object_mut() {
+        if !any {
+            changed.remove("review_lines_guidance");
+        }
         changed.remove("review_content_guidance");
+        let mut guidance = Vec::new();
         if has_sensitive {
-            changed.insert("review_content_guidance".into(), json!("Credential files such as .env are not sent to reviewers. Use project_read with metadata_only: true (and optional property_names) to record a hash-bound property-only receipt; it returns property names and presence only, never values. If the required properties cannot be checked, keep the limitation unverified."));
+            guidance.push("Credential files such as .env are not sent to reviewers. Use project_read with metadata_only: true (and optional property_names) to record a hash-bound property-only receipt. It returns property names and presence only, never values. If the required properties cannot be checked, keep the limitation unverified.");
         }
         if bulk {
-            changed.insert("review_content_guidance".into(), json!("A file with review_content bulk is generated data or longer than about eight project_read pages: it is not required reading. Read what you need of it; unless you read it completely, an approval discloses it as not reviewed in full."));
+            guidance.push("A file with review_content bulk is not required reading. Read what you need of it. Unless you read it completely, an approval discloses it as not reviewed in full.");
+        }
+        if !guidance.is_empty() {
+            changed.insert("review_content_guidance".into(), json!(guidance.join(" ")));
         }
     }
     Ok(observed)
@@ -4799,6 +5068,12 @@ pub(crate) fn review_base(
 mod svg_content_tests {
     use super::review_text;
 
+    #[test]
+    fn review_text_handles_multibyte_xml_at_the_scan_boundary() {
+        let text = format!("<?xml{}é", " ".repeat(4090));
+        assert_eq!(review_text(text.as_bytes()), None);
+    }
+
     /// Owner store 2026-11-21: a review was refused five times for 32 small
     /// generated SVG character parts. An SVG is a picture, never required text.
     #[test]
@@ -4822,7 +5097,7 @@ mod svg_content_tests {
 
 #[cfg(test)]
 mod bulk_content_tests {
-    use super::{add_review_lines, digest, required_bytes, BULK_BYTES};
+    use super::{add_review_lines, digest, review_read_windows, BULK_BYTES};
     use serde_json::json;
 
     /// AI-Frontier 2026-11-21: ~66 KiB generated Playwright page snapshots (about
@@ -4843,11 +5118,17 @@ mod bulk_content_tests {
         let mut packet = json!({"changed_files":{"files":[
             {"path":"page.yml","change":"added","current_sha256":digest(big.as_bytes())},
             {"path":"main.rs","change":"added","current_sha256":digest(small.as_bytes())},
+            {"path":".env","change":"added","current_sha256":digest(b"")},
         ]}});
         let _ = add_review_lines(&root, None, &mut packet);
         let files = &packet["changed_files"]["files"];
         assert_eq!(files[0]["review_content"], "bulk");
         assert!(files[1]["review_content"].is_null());
+        assert_eq!(files[2]["review_content"], "sensitive_properties");
+        assert!(packet["changed_files"]["review_content_guidance"]
+            .as_str()
+            .unwrap()
+            .contains("metadata_only: true"));
         assert!(packet["changed_files"]["review_content_guidance"]
             .as_str()
             .unwrap()
@@ -4858,7 +5139,28 @@ mod bulk_content_tests {
     #[test]
     fn required_bytes_count_only_the_ranges() {
         let text = b"a\nbb\nccc\ndddd\n";
-        assert_eq!(required_bytes(text, &[[2, 3]]), 7);
-        assert_eq!(required_bytes(text, &[[1, 1], [4, 9]]), 7);
+        assert_eq!(review_read_windows(text, &[[2, 3]]).0, 7);
+        assert_eq!(review_read_windows(text, &[[1, 1], [4, 9]]).0, 7);
+    }
+
+    #[test]
+    fn review_read_windows_bound_context_and_preserve_required_bytes() {
+        let lines = "x\n".repeat(2000);
+        let ranges: Vec<_> = (0..193).map(|i| [10 * i + 1, 10 * i + 7]).collect();
+        let (required, windows) = review_read_windows(lines.as_bytes(), &ranges);
+        assert_eq!(required, 193 * 7 * 2);
+        assert_eq!(windows.len(), 22);
+        assert_eq!(windows[0], [1, 87]);
+        assert!(ranges
+            .iter()
+            .all(|[a, b]| windows.iter().any(|[x, y]| x <= a && b <= y)));
+
+        let far = [[1, 1], [27, 27], [28, 155]];
+        assert_eq!(review_read_windows(lines.as_bytes(), &far).1, far);
+        let long_gap = format!("a\n{}\nb", "x".repeat(4096));
+        let narrow = [[1, 1], [3, 3]];
+        let (required, windows) = review_read_windows(long_gap.as_bytes(), &narrow);
+        assert_eq!(required, 3);
+        assert_eq!(windows, narrow);
     }
 }

@@ -3,7 +3,8 @@
 Commands below are taken from `AGENTS.md`, `README.md`,
 `docs/project/test-matrix.md`, the package scripts, the `scripts/*.sh`
 wrappers and the `cortex-xtask` / `cortex-owner-tools` usage text. The product contains no
-Python; every check is a Rust, Node or shell command. `scripts/cortex-xtask.sh`
+Python. Release checks use Rust, Node and shell. CI also uses Java for lifecycle
+model checking. `scripts/cortex-xtask.sh`
 and `scripts/cortex-owner-tools.sh` build the tool offline with the checkout lockfile
 and run it. Run Rust builds and tests under `umask 022` with `~/.cargo/bin/cargo`.
 
@@ -112,6 +113,61 @@ later passing runtime receipt closes that argv, or an explicit removal through
 waives the obligation. Automatic continuation follows stricter rules and never
 waives a failed, missing, truncated or unobservable check.
 
+
+## Bounded lifecycle model checks
+
+Run the mandatory source check with
+`scripts/cortex-xtask.sh test-fast --only lifecycle`. The unfiltered no-paid suite
+includes it. [The step](../../scripts/check-lifecycle-release.sh) runs locked,
+offline Rust tests in a private account and target under a shared 1,140 second
+deadline. Every named test must run once, pass and agree with its harness
+summary. Each custom harness must return success and print its exact result
+once. Empty selections, missing features, duplicate results and timeouts fail
+the step.
+
+* The [transition kernel](../../crates/cortex-core/src/lifecycle/transition.rs)
+  and its store adapters are checked against committed TLC outputs for
+  [task transitions](spec/Lifecycle.tsv), [review scheduling](spec/ReviewTransition.tsv),
+  [restart questions](spec/RestartTransition.tsv) and [command outcomes](spec/ReceiptTransition.tsv).
+  Review replay covers both command order and supersession reasons. Restart
+  checks include owner answers between two recoveries.
+* Store and service cases require one review for the upgraded execution,
+  preserve independent work, fence stale or partially answered questions and
+  prohibit a second launch after duplicate recovery. A stored delivery pause
+  must wait for the owner and relaunch once after the answer. Manual pauses
+  and uncertain command effects retain their barriers.
+* The four worker-question restart journeys use the test peer registry and
+  require one exact answer each. The command crash harness exercises dispatch,
+  intent, process registration, settlement, response and confirmation using
+  test-only observations. It verifies recovery through two restarts, including
+  redelivery of the recorded response for the same request. Neither feature
+  enters the packaged service.
+
+The [release workflow](../../.github/workflows/workspace-desktop-release.yml)
+also runs `timeout --kill-after=5 540 bash docs/project/spec/check.sh` before
+the desktop build. It checks all four models and compares their exported
+relations with the committed files. The [model guide](spec/README.md)
+documents the pinned TLC tool, state bounds and weak fairness assumption.
+The liveness check covers eventual settlement with bounded interruptions
+and completion on the uninterrupted path. Offline Rust comparisons use the
+reference relations without invoking Java or downloading anything. They do
+not independently rerun the temporal proof.
+
+For official and local Release builds, CI Dev builds and requested
+`--check-installed` builds, the [builder](../../crates/cortex-xtask/src/driver/qualification.rs)
+stages the source and container recipe in a private directory before running
+the lifecycle check. It checks the staged copy with write permissions removed,
+then verifies the input digest after the check and again after the container
+build. A changed input, missing receipt, truncated result or duplicate test
+selection fails qualification. The build manifest records `source_qualification`
+with the input SHA-256 and a receipt bound to that build stamp.
+
+In-app qualification runs the check within the sandboxed full suite. The
+builder compares the staged inputs with the verified source manifest and
+records its SHA-256 instead of running checkout code on the host.
+Use the current pinned runner for that route. A source pass still requires the
+separate [installed desktop real-input gate](#installed-desktop-real-input-gate)
+for the exact archive.
 
 ## Docker verification in linked checkouts
 
@@ -572,6 +628,52 @@ or the complete Rust migration.
 
 ## Terminal resource regressions
 
+Planning-wait regressions use real disposable Git worktrees. The core
+`cancelled_rebound_checkpoint` case keeps a cancelled checkpoint copy separately
+while a completed transfer waits for another writer, then verifies transfer
+after that writer releases. The core `held_plan` cases cover repeated rechecks,
+continuation and consultation budgets, copy reappearance, and owner/revision
+fencing. They also verify that lost accepted work stays visible in the fresh
+coordinator capsule after settlement. The service `held_plan_driver` case submits
+a plan through the normal
+core route and verifies that the driver selects no model while held and resumes
+once after settlement. These are no-paid tests; their route provider refuses
+before any engine launch.
+
+The coordinator interruption restart regression closes and reopens its store
+between recovery admissions. It verifies an unknown write is retained through
+the cooldown and delivered for re-verification, that the scoped diagnosis
+resumes planning exactly once without an owner question, and that diagnosis
+alone does not reset the interruption history. Batch admission compares each
+member's argument schema with its direct tool; report-reading guidance is a
+branch annotation and cannot change those fields.
+
+The failed-start refill regression uses real fake-ACP subprocesses and a
+database trigger that refuses to mark a timed-out provision terminated before
+its exact attempt-ending cause is visible. It checks the retry's classification,
+sibling liveness and that the sibling command is never signalled. This exposes
+the settlement race deterministically rather than relying on scheduler timing.
+
+The rebuildable runtime read-projection cases verify event watermark
+invalidation, event-log fallback and removal after task deletion. The native
+owner-controls regression
+`worker_rows_sql_materializes_and_preextracts_runtime_event_fields` checks that
+the worker roster materializes its event source once while preserving exact
+assignment and attempt binding. The hot/cold task-options implementation still
+requires a storage regression that verifies complete reads preserve attachments,
+hot reads exclude them and legacy/read-only stores are not modified. These
+checks are deterministic and do not open an owner Release store.
+
+The [projection tests](../../crates/cortex-core/src/read_model.rs) cover
+missing rows, gaps between events, incomplete schema, a mismatched continuation
+payload and repair of a completion ID even when the watermark is current.
+The bounded SQL-counter test is
+`snapshot_is_bounded_and_has_no_operation_details` in
+`crates/cortex-core/src/store/telemetry.rs`. The counter is enabled only when
+`CORTEX_SQL_TELEMETRY` is set before store use; `store::telemetry::snapshot()`
+must remain aggregate-only. A telemetry-disabled run is not evidence that the
+database had no waits or slow statements.
+
 The Rust `workspace-service` and `cortex-engine` suites use disposable stores and real
 local fake ACP subprocesses to check terminal/error/disconnect teardown, another task's
 writer acquisition, repeated cleanup, partial launch quarantine, unknown identity and
@@ -593,9 +695,10 @@ scripts/cortex-xtask.sh test-fast
   test binaries on an idle host, see [the test matrix](test-matrix.md#the-non-paid-default-command): the
   headless crates `workspace-protocol`, `cortex-core`, `cortex-engine`,
   `workspace-service`, `cortex-owner-tools` and `cortex-xtask`),
-  `desktop` (900 s: `cortex-workspace-desktop --no-default-features`), `remote`
-  (900 s: `workspace-remote`, `workspace-client` and `cortex-workspace-android`), `ui`,
-  `desktop-ui` and `phone-ui` (Vitest with `--testTimeout=60000`, 600 s each).
+  `desktop` (1140 s: `cortex-workspace-desktop --no-default-features`), `remote`
+  (1140 s: `workspace-remote`, `workspace-client` and `cortex-workspace-android`), `ui`,
+  `desktop-ui` and `phone-ui` (Vitest with `--testTimeout=60000`, 600 s each),
+  then [`lifecycle`](#bounded-lifecycle-model-checks) (1140 s).
 - `--list` prints the steps without running them; `--only NAMES` and `--skip NAMES`
   select steps by name (comma-separated; an unknown name fails). Every nonzero exit
   propagates.
@@ -633,12 +736,19 @@ scripts/cortex-xtask.sh test-fast
 
 ## Running the suite inside a runtime sandbox
 
+For an individual supervised read-only worker command, Cargo writes both build
+and target output to `$TMPDIR/target`. In an existing checkout,
+`scripts/with-build-storage.sh` preserves this private target and skips the
+shared mount. The supervisor cleans up the output after each command. Run
+checks that depend on the same private build in one command. The separate
+`--worktree` route still requires the configured mount.
+
 The runtime's final verifier allows 20 minutes of child execution and retains up to
 1 MiB per stream for each command. The aggregate suite's sequential deadlines exceed
 that budget. For full default-suite coverage, use `scripts/cortex-xtask.sh test-fast
 --list` to enumerate steps (this does not run tests), then declare independent
 verifier commands using `--only`. Keep the generated order: one command each for
-`build`, `cargo`, `desktop`, `ui`, `remote`, `desktop-ui` and `phone-ui`. For example:
+`build`, `cargo`, `desktop`, `remote`, `ui`, `desktop-ui`, `phone-ui` and `lifecycle`. For example:
 
 ```text
 ["scripts/cortex-xtask.sh", "test-fast", "--only", "build"]
@@ -647,9 +757,35 @@ verifier commands using `--only`. Keep the generated order: one command each for
 
 Use comma-separated names for a group; cover each listed step exactly once, leaving
 room for `check-generated` and `package check` within the 16-command plan limit. Keep all commands sequential, in the same checkout, with `build`
-before suites that launch its service binary. Confirm the ignored `target/`
-directory exists before verification so the sandbox can preserve build artifacts
-between commands. Install the locked dependencies in each Node step directory and
+before suites that launch a service binary. Use the same Cargo target directory
+for every command. With no nonempty `CARGO_TARGET_DIR` override,
+`scripts/cortex-xtask.sh` uses a target keyed by the physical checkout on the
+configured `cortex.buildMount`, or the checkout's `target/` without a mount.
+The mount setting and package store remain shared by linked worktrees; Cargo
+intermediates do not. Direct `cargo test` through `scripts/with-build-storage.sh`
+uses these intermediates and retires its private final executable output. Its
+`--worktree` mode also keeps the disposable checkout's intermediates private.
+Do not point explicit `CARGO_TARGET_DIR` or `CARGO_BUILD_BUILD_DIR` overrides at
+output from another checkout. Confirm that the target directory exists before
+verification so the sandbox can preserve build artifacts between commands.
+
+The `cargo`, `desktop` and `remote` steps receive that target's
+`debug/workspace-service` as `WORKSPACE_TEST_SERVICE_BINARY`. A successful
+`build` saves its exact service as `.cortex-test-service/workspace-service` and
+writes its SHA-256 to `.cortex-test-service.sha256`, both in the same target
+directory. Cargo tests may replace the debug binary without changing the saved
+copy. The `ui` step selects the preserved file and passes the recorded digest
+to the fixture, which checks the file's SHA-256 and confirms that the launched
+PID's `/proc/<pid>/exe` resolves to that file. For ordered verification,
+require the `native-machine: service exe=workspace-service sha256=...` line in
+the UI receipt to match `test-fast: built service sha256=...` in the current
+build receipt. Only a missing record permits the standalone UI debug-binary
+fallback, which does not qualify as ordered verification or attest the current
+revision. An unreadable or invalid record, missing copy, or digest or live
+executable identity mismatch fails closed. See the
+[test matrix](test-matrix.md#the-non-paid-default-command).
+
+Install the locked dependencies in each Node step directory and
 confirm that `timeout --version` resolves to GNU coreutils on the verifier's
 owner tool search path (some distributions expose GNU as `gnutimeout` while
 `timeout` resolves to uutils). Do not substitute shortened or redirected output
@@ -683,6 +819,19 @@ create one (a nested sandbox) asserts explicit fail-closed preparation instead; 
 `CORTEX_REQUIRE_NAMESPACE_FIXTURES=1` on a host that has unprivileged namespaces to
 run the positive journeys. A nested run is not containment qualification. Do not
 change host AppArmor or sysctl policy to make lifecycle tests pass.
+
+## Exact named Rust regression
+
+```bash
+bash scripts/check-named-rust-tests.sh task_access_board_readback_uses_the_bound_access_journal
+```
+
+The runner uses pinned Cargo, locked offline dependencies and GNU `timeout`.
+It runs the exact `workspace-service` library test under
+`native_owner_controls::tests`, with the checkout's default build cache or a
+supervisor's private target. A successful Cargo exit with no matching test
+fails the runner. Retain the named passing test and the one-test summary in
+the same receipt.
 
 ## Discovering project release checks
 
@@ -965,8 +1114,10 @@ project, and an isolated Dev service. Vite serves a development-only entry with
 hot reload on loopback. Open the private URL in the run directory's `url` file;
 its fragment is a capability: do not copy it to logs or reports. The launcher
 removes the run directory and stops its children when the driver exits or it is
-interrupted. The browser smoke saves a screenshot under
-`.workspace-build/web-dev-evidence/`. The bridge restricts operations and refuses
+interrupted. The browser smoke saves its authoritative screenshots in the run's exclusive
+directory under `.workspace-build/web-dev-evidence/run-<run-id>/` and prints that
+directory. A later smoke allocates a new directory, so it cannot overwrite the
+previous run's bytes. The bridge restricts operations and refuses
 engine execution; it is not the shipped native transport. Supply a nonempty
 draft title when saving a task: automatic model-generated titles are refused.
 Without `--seed` the project is empty. With it, the launcher registers the
@@ -975,11 +1126,50 @@ restarts the service: three synthetic tasks have 1,200 transcript rows each,
 and the first has a synthetic completed worker and one queued guidance record
 addressed to that worker. The record is seeded data, not a delivery receipt.
 No worker or engine runs.
-The smoke reads a history page, opens its conversation, checks a Vite module
+The smoke reads a history page, opens its conversation and checks a fresh-document
+reconnect: it loads the Settings diagnostics deep link, reopens the capability URL,
+expects the restored Settings tab on a connected machine and returns to Home through
+the visible `Back to workspace` link. It then checks a Vite module
 update on the existing page and restores the source; screenshots are
-`seeded-history.png` and `connected.png` in the evidence directory. The
+`seeded-history.png` and `connected.png` in the run's evidence directory. The module
+update edits a run-owned copy: the Dev server copies the reviewed
+`production/web-dev-hmr.ts` into the run directory and serves that copy in
+place of the one import of it from `production/web-dev.tsx`, so Vite's normal
+watcher updates the mounted page and the tracked checkout is never written (it
+may be read-only). The smoke first checks that the copy equals the reviewed
+module, then restores the copy's bytes. The
 seed uses Node's experimental SQLite API; it validates the private project
 binding and format before writing, and never opens an owner store.
+
+The **slice seed profile** (`WEBDEV_SEED_PROFILE=slice`; the default profile
+otherwise) makes the same loop a fixed specimen for the native approval slice
+screens. After the store is seeded, the launcher starts the service, observes it,
+restarts it and finalizes the accepted result so its identity is consistent. The
+seed writes the portable default coordinator preset and routing into the
+disposable config without probing an engine, and records the specimen in
+`slice-specimen.json` in the run directory: the project, the question task
+(`webdev-draft-1` with open question `webdev-question`) and the working, review
+and accepted-result tasks (`webdev-draft-2`, `webdev-draft-3`, `webdev-draft-0`).
+The web capture and the native service capture read this file instead of
+guessing task IDs.
+
+`scripts/webview-ref-capture.mjs OUTPUT_DIR` runs under the launcher and captures
+the slice screens in headless Chrome at 1x (`WEBDEV_CHROME` selects the binary):
+
+```bash
+umask 022
+WEBDEV_SEED_PROFILE=slice timeout --kill-after=5 600 bash scripts/web-dev.sh run --seed -- node scripts/webview-ref-capture.mjs "$PWD/.tmp/evidence-web-current"
+```
+
+It first checks that the accepted specimen's result, acceptance and integration
+digests agree, then writes `{screen}-{width}x{height}-{theme}.png` for the
+conversation question and result, Board and Settings Defaults at 960 x 540,
+1280 x 800 and 1920 x 1080, and the phone Home and conversation at 390 x 844,
+in light and dark (28 images), plus `specimen.json`. The reference copy is
+`.design-evidence/webview-ref/`: `index.md` (capture time, source revision,
+routes, known limits), `screens.md` (the webview's styling and structure per
+screen with source references; rewrite it when the webview source changes) and
+`SHA256SUMS`. It is a reference, not an owner approval.
 
 #### Paid live mode
 
@@ -1078,7 +1268,7 @@ strategy sections with Auto, Balanced and Adaptive escalation chosen and the
 classifier and model pool shown; it then selects Quality and turns escalation
 off, requires each saved setting at the scripted transport, and requires the
 resolved route (model, selection reason, confidence) in Run details. The
-screenshot is `coordinator-auto.png`. This proves the control and its
+screenshot is `coordinator-auto.png` in the run's evidence directory. This proves the control and its
 rendering, not what the runtime resolves or escalates: routing, classification,
 escalation and restart behavior are checked by the targeted source tests
 (`native_routes`, `native_runtime` journeys, `native_desktop`) and the exact-archive
@@ -1188,6 +1378,31 @@ umask 022
 bash scripts/native-screen-check.sh <fresh-task-key>      # writes .design-evidence/<key>/
 bash scripts/native-screen-check.sh --verify <task-key>   # re-checks files and hashes, no display
 ```
+
+For the approval slice, `--verify s05` also checks the recordings and
+webview-reference inventories and hashes, the service capture's manifest,
+specimen and hashes, and the 28 side-by-side comparison pairs: each side is
+checked against its source pixels. It needs no display.
+
+`scripts/native-service-capture.sh` captures the same slice screens from the
+real desktop app against the seeded, no-engine service of the slice profile (it
+starts `native-dev.sh --xvfb`, so it needs the same tools):
+
+```bash
+umask 022
+bash scripts/native-service-capture.sh [--output NEW_DIRECTORY] [--question-task ID --result-task ID]
+```
+
+The output directory (default `.design-evidence/s05/service`) must not exist and
+its parent must; the set is moved into place only after every capture succeeds.
+Task IDs default to the specimen file and must be distinct. For each capture the
+app (`--service-capture STATE PNG`) prints a `NATIVE_SERVICE_READY <state> <route>`
+marker once the screen shows service data, and the script rejects a missing or
+different marker. The output is 28 PNGs (`{screen}-{size}-{theme}.png`, the
+webview's names), `manifest.json` (route, readiness marker, binary hash, checkout
+head and tracked-diff hash), `specimen.json` and `SHA256SUMS`. In this mode the
+service serves Settings through a passive configuration read that starts no
+catalogue or usage refresh and still refuses `config.action`.
 
 See [native screen acceptance](../cortex-workspace/testing-and-acceptance.md#native-screen-acceptance)
 for what each ported screen must provide.
@@ -1521,10 +1736,25 @@ task's Stop/Resume to completion. Native execution, settled processes and
 contained checks are observed in that disposable project's store; the result
 must also render. Exactly two distinct completed native task identities per
 scenario are required. The peer is test-only and never part of the Debian payload.
+
+On Linux the builder launches the gate from its running executable. The gate
+stages that executable in its private Docker context and retains the copy until
+the final digest check. Replacing Cargo’s output path does not change the
+running harness. A different harness or fake engine in the image fails the
+build. The builder also checks the harness digest in the returned result.
 The harness checks the project-side anchor and the matching format-12 database
 under the disposable user's channel state root before using store rows as
 evidence. Removal and upgrade checks compare the retained anchor and database
 hashes.
+
+The installed gate and the standalone bundled-engine check build without a shared
+image tag. Each invocation loads its image into the local Docker store and
+checks the full image ID from its private build output. Containers start by that
+ID with pulling disabled. Rechecking the same archive does not rewrite a tag;
+the installed gate records the ID it used in `result.json`. The checks clean
+up only their own containers and scratch files; they do not remove images or
+prune Docker caches. The archive SHA-256 binds the input, not ownership of a
+Docker image or tag. The sequential qualification procedure above still applies.
 
 The installed gate also checks the bundled `codebase-memory-mcp` daemon in a
 checkout whose original runtime path fits the former directory limit but exceeds
@@ -1533,10 +1763,20 @@ peer to exercise the OpenCode ACP handoff and the Codex launcher handoff. In
 each route, the peer discovers `list_projects` and calls it, then the harness
 pauses the worker, restarts the installed service and resumes the same task.
 The replacement worker must discover and call the tool again. Each result is
-bound to its own worker channel and assignment. Evidence includes the installed
-service and daemon hashes and observed distinct service processes. The
+bound to its own worker channel and assignment. The catalogue must contain
+exactly one `main` project whose `root_path` is the fixture checkout; the
+matching `NATIVE_CODE_INDEX` event binds the returned project name to that
+channel, so a foreign or unindexed entry cannot satisfy the gate. Evidence
+includes the installed service and daemon hashes and observed distinct service processes. The
 `--only-phase bundled-mcp` option runs this protocol scenario for diagnostics.
 The full gate is required for archive acceptance.
+
+Before each native journey starts a task, the input driver explicitly selects its
+fixture project in the creation form and checks that form's selected project.
+It then reads the saved, unstarted draft from that project's validated store and
+binds subsequent state checks to that draft's execution. A visible New task
+control during project activation does not prove that navigation has completed.
+The two completed journey receipts must name distinct drafts in that one project.
 
 The build-integrated equivalent is
 `scripts/cortex-xtask.sh build-deb --check-installed --prior-archive /absolute/path/to/previous-owner.deb` (the `scripts/build-dev-deb.sh` and `scripts/build-prod-deb.sh` wrappers pass the same options).

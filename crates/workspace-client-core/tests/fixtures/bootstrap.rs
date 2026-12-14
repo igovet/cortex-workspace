@@ -43,6 +43,56 @@ impl Peer {
         }
     }
 
+    /// Open the fixture's execution as an ordinary task, not hidden Sprint planning.
+    #[allow(dead_code)]
+    pub fn conversation(waiting: bool) -> Self {
+        let mut peer = Self::new();
+        let reads = Arc::make_mut(&mut peer.reads);
+        reads["board"]["boardProduct"]["sprints"] = json!([]);
+        reads["history"]["page"]["items"] = json!([{
+            "historyId":"fixture-message","sequence":"1","revision":"1","kind":"assistant",
+            "text":"The specimen is ready.","recordedAt":"2026-01-02T03:04:05Z",
+            "toolStatus":null,"availability":"available"
+        }]);
+        reads["history"]["page"]["highWatermark"] = json!("1");
+        if waiting {
+            let projection = &mut reads["board"]["projection"]["data"]["value"]["items"][0];
+            projection["phase"] = json!("waiting");
+            projection["runtimeState"] = json!("WAITING_USER");
+            projection["executionState"] = json!("waiting_user");
+            let decision = &mut reads["history"]["decisions"]["items"][0];
+            decision["status"] = json!("pending");
+            decision["allowedOperations"] = json!(["decisions.answer"]);
+            decision["answeredAt"] = Value::Null;
+            decision["answerText"] = Value::Null;
+            decision["answerAttachments"] = json!([]);
+            // The seeded service returns a task-level overlay with no execution
+            // identity, alongside independently execution-bound worker records.
+            reads["facts"]["product"]["tasks"]["fixture-task"] =
+                json!({"projectId":"fixture-project"});
+        }
+        peer
+    }
+
+    /// [`Peer::conversation`] whose history also records dispatching the fixture's
+    /// worker on its current attempt (a `workerDispatch` row after the message).
+    #[allow(dead_code)]
+    pub fn conversation_dispatched(waiting: bool) -> Self {
+        let mut peer = Self::conversation(waiting);
+        let reads = Arc::make_mut(&mut peer.reads);
+        reads["history"]["page"]["items"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "historyId":"fixture-dispatch","sequence":"2","revision":"2","kind":"system",
+                "text":null,"recordedAt":"2026-01-02T03:04:06Z","toolStatus":null,
+                "availability":"available",
+                "workerDispatch":{"workerId":"fixture-worker","attemptId":"fixture-attempt","roleLabel":"General"}
+            }));
+        reads["history"]["page"]["highWatermark"] = json!("2");
+        peer
+    }
+
     /// Settings reads (`config.read`) wait for a permit of the returned gate before
     /// they are answered.
     #[allow(dead_code)]
@@ -130,6 +180,30 @@ impl Peer {
             "projects.list" => self.projects.lock().unwrap().clone(),
             "machine.call" if request["params"] == json!({"op":"overview","params":{}}) => {
                 json!({"ok":true,"result":self.reads["overview"]})
+            }
+            "machine.call" if request["params"]["op"] == "product.facts" => {
+                let args = &request["params"]["params"];
+                assert_eq!(args["scoped"], true);
+                assert_eq!(args["defer"], false);
+                let mut facts = self.reads["facts"].clone();
+                facts["product"]["tasks"]
+                    .as_object_mut()
+                    .unwrap()
+                    .retain(|id, _| {
+                        args["taskIds"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|task| task == id.as_str())
+                    });
+                facts["workers"] = json!([
+                    {"id":"fixture-worker","taskId":"fixture-task","executionId":"fixture-execution",
+                     "runtimeAttemptId":"fixture-attempt",
+                     "role":"general","status":"completed","goal":"Inspect the specimen"},
+                    {"id":"older-worker","taskId":"fixture-task","executionId":"earlier-execution",
+                     "role":"general","status":"completed","goal":"Do not show this worker"}
+                ]);
+                json!({"ok":true,"result":facts})
             }
             "machine.call" if request["params"]["op"] == "config.read" => {
                 if let Some(gate) = &self.held_settings {

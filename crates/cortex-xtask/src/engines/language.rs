@@ -61,7 +61,7 @@ fn fetch(url: &str, path: &Path, expected: &str) -> Res<()> {
                 "--proto",
                 "=https",
                 "--tlsv1.2",
-"--retry",
+                "--retry",
                 "5",
                 "--retry-all-errors",
                 "--retry-delay",

@@ -1,9 +1,6 @@
 //! Dead ends never loop silently: two coordinator turns that ended without a decision on
 //! one wait snapshot start no third turn and return the task to its coordinator for a
-//! replan; a second such dead end of the same node pauses the task with the runtime's
-//! report; a task with no next action is found by the stall watchdog, handed to the
-//! technical stop once and then paused; a resume never restarts the same loop. None of
-//! these requires owner input. An exhausted coordinator planning attempt opens a question.
+//! replan. A repeated dead end routes one delivery decision after settlement.
 mod support;
 use cortex_core::{
     channels::{self, Principal},
@@ -25,10 +22,33 @@ fn open_questions(db: &Transaction<'_>) -> CoreResult<i64> {
 }
 fn reports(db: &Transaction<'_>) -> CoreResult<Vec<Value>> {
     let rows = db
-        .prepare("SELECT payload_json FROM runtime_events WHERE task_id='t' AND type=? ORDER BY id")?
+        .prepare(
+            "SELECT payload_json FROM runtime_events WHERE task_id='t' AND type=? ORDER BY id",
+        )?
         .query_map([lifecycle::runtime_pause::EVENT], |r| r.get::<_, String>(0))?
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows.iter().map(|r| serde_json::from_str(r).unwrap()).collect())
+    Ok(rows
+        .iter()
+        .map(|r| serde_json::from_str(r).unwrap())
+        .collect())
+}
+fn delivery(db: &Transaction<'_>) -> CoreResult<Value> {
+    assert_eq!(
+        domain::task_tx(db, "t")?.0,
+        cortex_core::TaskState::WaitingUser
+    );
+    assert!(lifecycle::question_routing::pending(db, "t")?);
+    assert_eq!(open_questions(db)?, 0);
+    assert!(reports(db)?.is_empty());
+    let (count, raw): (i64, String) = db.query_row(
+        "SELECT count(*),json_extract(payload_json,'$.facts')
+        FROM runtime_events WHERE task_id='t' AND type='OWNER_ROUTING_QUESTION_REQUESTED'
+        AND json_extract(payload_json,'$.kind')='technical_delivery_scope'",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    assert_eq!(count, 1);
+    Ok(serde_json::from_str(&raw)?)
 }
 
 fn setup() -> (Project, Store, OwnerEpoch) {
@@ -59,25 +79,125 @@ fn two_empty_turns(db: &Transaction<'_>, owner: &OwnerEpoch) -> CoreResult<Strin
         "node_id":"pin_pilot_visuals","kind":"dependency","status":"parked",
         "checkpoint":{"needed_result":"npm run build:node was refused"}});
     lifecycle::waits::change_tx(db, &mut wait)?;
-    let prompt = dependency::prompt(db, "t", dependency::pending(db, "t")?.unwrap())?;
-    let snapshot = prompt["decision_snapshot"].as_str().unwrap().to_owned();
-    for repair in [false, true] {
-        assert!(dependency::pending(db, "t")?.is_some(), "turn (repair={repair}) may start");
-        let channel = channels::issue_tx(
-            db,
-            "t",
-            owner,
-            Principal::DependencyHandoff { wait: "ww_zero", snapshot: &snapshot, repair },
-        )?;
-        channels::revoke_tx(db, &channel.channel_id)?;
-        dependency::unresolved_turn(db, "t", "ww_zero", &snapshot, repair)?;
-        db.execute(
-            "UPDATE runtime_events SET created_at=datetime('now','-2 hours')
-             WHERE task_id='t' AND type='DEPENDENCY_COORDINATOR_STARTED'",
-            [],
-        )?;
-    }
+    exhaust_current(db, owner, "ww_zero")
+}
+
+fn exhaust_current(db: &Transaction<'_>, owner: &OwnerEpoch, id: &str) -> CoreResult<String> {
+    let snapshot = exhaust_turn(db, owner, id, false)?;
+    assert_eq!(exhaust_turn(db, owner, id, true)?, snapshot);
     Ok(snapshot)
+}
+
+fn exhaust_turn(
+    db: &Transaction<'_>,
+    owner: &OwnerEpoch,
+    id: &str,
+    repair: bool,
+) -> CoreResult<String> {
+    let pending = dependency::pending(db, "t")?.unwrap();
+    assert_eq!(pending["wait_id"], id);
+    assert_eq!(pending["repair"] == true, repair);
+    let prompt = dependency::prompt(db, "t", pending)?;
+    let snapshot = prompt["decision_snapshot"].as_str().unwrap().to_owned();
+    let channel = channels::issue_tx(
+        db,
+        "t",
+        owner,
+        Principal::DependencyHandoff {
+            wait: id,
+            snapshot: &snapshot,
+            repair,
+        },
+    )?;
+    channels::revoke_tx(db, &channel.channel_id)?;
+    db.execute(
+        "UPDATE delegation_provisioning SET status='terminated' WHERE channel_id=?",
+        [&channel.channel_id],
+    )?;
+    dependency::unresolved_turn(db, "t", id, &snapshot, repair)?;
+    db.execute(
+        "UPDATE runtime_events SET created_at=datetime('now','-2 hours')
+             WHERE task_id='t' AND type='DEPENDENCY_COORDINATOR_STARTED'",
+        [],
+    )?;
+    Ok(snapshot)
+}
+
+#[test]
+fn exhausted_infrastructure_can_reach_its_linked_consumer() {
+    let (_project, store, _owner) = setup();
+    store.write(|db|{
+        node(db,"producer")?;
+        node(db,"consumer")?;
+        let mut wait=json!({"wait_id":"linked","task_id":"t","revision":1,"node_id":"consumer",
+            "kind":"dependency","status":"parked","checkpoint":{"needed_result":"producer output"}});
+        lifecycle::waits::change_tx(db,&mut wait)?;
+        event_tx(db,"t","ASSIGNMENT_RETRIED",json!({"revision":1,"node":"producer",
+            "infrastructure_exhausted":{"reason":"worker_lost","items":["producer"],
+                "blocked":"No worker remained","tried":["worker retries"],
+                "details":{"key":"failure","node_id":"producer"}}}))?;
+        assert!(!cortex_core::scheduler::retry::route_exhausted_tx(db,"t")?);
+        wait["decision"]=json!("linked");
+        wait["producer"]=json!("producer");
+        lifecycle::waits::change_tx(db,&mut wait)?;
+        assert!(cortex_core::scheduler::retry::route_exhausted_tx(db,"t")?);
+        assert_eq!(delivery(db)?["details"]["node_id"],"producer");
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
+fn exhausted_checkpoints_route_together_after_temporary_settlement() {
+    for repeated in [false, true] {
+        let (_project, store, owner) = setup();
+        store.write(|db|{
+            if repeated {
+                event_tx(db,"t","RETURNED_TO_COORDINATOR",json!({
+                    "reason":dependency::REPLAN_REASON,
+                    "dependency":{"node":"old"},"dependencies":[{"node":"old"},{"node":"second"}]
+                }))?;
+            }
+            for id in ["first","second","linked"] {
+                node(db,id)?;
+                let mut wait=json!({"wait_id":id,"task_id":"t","revision":1,"node_id":id,
+                    "kind":"dependency","status":"parked","checkpoint":{"needed_result":id}});
+                if id=="linked" {
+                    wait["decision"]=json!("linked");
+                    wait["producer"]=json!("first");
+                }
+                lifecycle::waits::change_tx(db,&mut wait)?;
+            }
+            let snapshot=exhaust_turn(db,&owner,"first",false)?;
+            assert_eq!(exhaust_turn(db,&owner,"second",false)?,snapshot);
+            assert_eq!(exhaust_turn(db,&owner,"first",true)?,snapshot);
+            assert!(!dependency::no_progress_tx(db,"t")?,"second still has its repair");
+            assert_eq!(exhaust_turn(db,&owner,"second",true)?,snapshot);
+            assert!(dependency::pending(db,"t")?.is_none());
+            db.execute("UPDATE delegation_provisioning SET status='starting' WHERE task_id='t'",[])?;
+            assert!(!dependency::no_progress_tx(db,"t")?);
+            db.execute("UPDATE delegation_provisioning SET status='terminated' WHERE task_id='t'",[])?;
+            assert!(dependency::no_progress_tx(db,"t")?);
+            assert!(!dependency::no_progress_tx(db,"t")?);
+            let details=if repeated {
+                let decision=delivery(db)?;
+                assert_eq!(decision["details"]["undelivered"].as_array().unwrap().len(),2);
+                decision["details"].clone()
+            } else {
+                assert_eq!(domain::task_tx(db,"t")?.0,cortex_core::TaskState::Recovering);
+                let raw:String=db.query_row("SELECT payload_json FROM runtime_events WHERE task_id='t'
+                    AND type='RETURNED_TO_COORDINATOR' ORDER BY id DESC LIMIT 1",[],|row| row.get(0))?;
+                serde_json::from_str(&raw)?
+            };
+            let dependencies=details["dependencies"].as_array().unwrap();
+            assert_eq!(dependencies.len(),2);
+            for id in ["first","second"] {
+                assert!(dependencies.iter().any(|d| d["wait_id"]==id && d["node"]==id
+                    && d["decision_snapshot"]==snapshot && d["checkpoint"]["needed_result"]==id && d["turns"]==2));
+            }
+            assert_eq!(db.query_row("SELECT count(*) FROM runtime_events WHERE task_id='t' AND type='DEPENDENCY_NO_PROGRESS'",[],|r|r.get::<_,i64>(0))?,2);
+            Ok(())
+        }).unwrap();
+    }
 }
 
 /// The runtime already replanned this node's dependency dead end once (since the
@@ -92,21 +212,48 @@ fn replanned_once(db: &Transaction<'_>) -> CoreResult<()> {
     Ok(())
 }
 
+#[test]
+fn repeated_dependency_does_not_replace_an_active_or_uncertain_action() {
+    for blocker in ["session", "command", "cancellation", "question"] {
+        let (_project, store, owner) = setup();
+        store.write(|db| {
+            replanned_once(db)?;
+            two_empty_turns(db,&owner)?;
+            match blocker {
+                "session" => {db.execute("UPDATE delegation_provisioning SET status='starting' WHERE task_id='t'",[])?;}
+                "command" => {db.execute("INSERT INTO runtime_requests VALUES ('t','action','old','outside_command','fixture',?)",
+                    [json!({"complete":true,"settled":true,"reply":{"structuredContent":{"outcome_unknown":true}}}).to_string()])?;}
+                "cancellation" => { event_tx(db,"t","LIVE_ASSIGNMENTS_CANCELLED",json!({"assignment_refs":["a"]}))?; }
+                "question" => {
+                    let mut wait=json!({"wait_id":"worker","task_id":"t","revision":1,"node_id":"peer","kind":"question","status":"open"});
+                    lifecycle::waits::change_tx(db,&mut wait)?;
+                }
+                _ => unreachable!(),
+            }
+            assert!(!dependency::no_progress_tx(db,"t")?,"{blocker}");
+            assert_eq!(domain::task_tx(db,"t")?.0,cortex_core::TaskState::Executing);
+            assert!(!lifecycle::question_routing::pending(db,"t")?);
+            assert!(reports(db)?.is_empty());
+            Ok(())
+        }).unwrap();
+    }
+}
+
 /// Owner store 2026-12-11 (task t_977ec5b7…, revision 10): the `evidence` worker parked
 /// on a checkpoint whose needed result was a repair outside its scope, both decision
 /// turns ended without a decision and the runtime asked the owner a stall question.
 /// The runtime hands the checkpoint to its coordinator as a replan; a repeat after that
-/// replan pauses the task with the runtime's report, and Resume allows a fresh replan.
+/// replan carries the checkpoint into a delivery decision.
 #[test]
-fn a_repeated_dependency_dead_end_after_the_replan_is_paused_by_the_runtime() {
+fn a_repeated_dependency_dead_end_routes_its_checkpoint_once() {
     let (_project, store, owner) = setup();
     store
         .write(|db| {
             replanned_once(db)?;
             let snapshot = two_empty_turns(db, &owner)?;
             assert!(dependency::pending(db, "t")?.is_none(), "no third turn, even hours later");
-            assert!(dependency::no_progress_tx(db, "t")?, "the runtime pauses the task");
-            assert!(!dependency::no_progress_tx(db, "t")?, "paused once");
+            assert!(dependency::no_progress_tx(db, "t")?);
+            assert!(!dependency::no_progress_tx(db, "t")?, "staged once");
             let events: i64 = db.query_row(
                 "SELECT count(*) FROM runtime_events WHERE task_id='t' AND type='DEPENDENCY_NO_PROGRESS'
                  AND json_extract(payload_json,'$.decision_snapshot')=?",
@@ -114,24 +261,14 @@ fn a_repeated_dependency_dead_end_after_the_replan_is_paused_by_the_runtime() {
                 |r| r.get(0),
             )?;
             assert_eq!(events, 1);
-            assert_eq!(open_questions(db)?, 0, "no owner question");
-            assert_eq!(domain::task_tx(db, "t")?.0, cortex_core::TaskState::Paused);
-            let report = reports(db)?;
-            assert_eq!(report.len(), 1);
-            assert_eq!(report[0]["situation"], "dependency_no_progress");
-            assert_eq!(report[0]["node"], "pin_pilot_visuals");
-            assert_eq!(report[0]["tried"].as_array().unwrap().len(), 2);
-            assert!(report[0]["message"].as_str().unwrap().contains("waits on a dependency"));
-            // The owner's Resume is new input: the runtime replans the step again.
-            let version = domain::pause_version_tx(db, "t")?;
-            domain::owner_pause_tx(db, "t", &owner, "resume-1", true, version)?;
-            let returned: i64 = db.query_row(
-                "SELECT count(*) FROM runtime_events WHERE task_id='t' AND type='RETURNED_TO_COORDINATOR'",
-                [],
-                |r| r.get(0),
-            )?;
-            assert_eq!(returned, 2, "a fresh replan after Resume");
-            assert_ne!(domain::task_tx(db, "t")?.0, cortex_core::TaskState::Paused);
+            let facts=delivery(db)?;
+            assert_eq!(facts["reason"],"dependency_no_progress");
+            assert_eq!(facts["details"]["dependency"]["decision_snapshot"],snapshot);
+            assert_eq!(facts["details"]["dependency"]["wait_id"],"ww_zero");
+            assert_eq!(facts["details"]["dependency"]["checkpoint"]["needed_result"],"npm run build:node was refused");
+            assert_eq!(facts["details"]["undelivered"][0]["id"],"pin_pilot_visuals");
+            assert_eq!(facts["tried"].as_array().unwrap().len(),2);
+            assert!(facts["blocked"].as_str().unwrap().contains("waits on a dependency"));
             Ok(())
         })
         .unwrap();
@@ -167,30 +304,31 @@ fn no_owner_question_while_independent_work_is_still_running() {
 }
 
 #[test]
-fn resume_with_an_empty_decision_pauses_instead_of_restarting_the_loop() {
+fn explicit_pause_wins_until_resume_then_routes_without_an_identical_turn() {
     let (_project, store, owner) = setup();
     store
         .write(|db| {
             replanned_once(db)?;
             two_empty_turns(db, &owner)?;
             domain::owner_pause_tx(db, "t", &owner, "pause-1", false, 0)?;
+            assert!(!dependency::no_progress_tx(db, "t")?);
+            assert_eq!(domain::task_tx(db, "t")?.0, cortex_core::TaskState::Paused);
+            assert!(!lifecycle::question_routing::pending(db, "t")?);
             let version = domain::pause_version_tx(db, "t")?;
             domain::owner_pause_tx(db, "t", &owner, "resume-1", true, version)?;
-            assert!(dependency::pending(db, "t")?.is_none(), "resume starts no identical turn");
-            assert_eq!(open_questions(db)?, 0);
-            assert_eq!(
-                domain::task_tx(db, "t")?.0,
-                cortex_core::TaskState::Paused,
-                "the resumed task is paused again by the runtime with its report"
+            assert!(
+                dependency::pending(db, "t")?.is_none(),
+                "resume starts no identical turn"
             );
-            assert_eq!(reports(db)?.len(), 1);
+            assert_eq!(open_questions(db)?, 0);
+            assert_eq!(delivery(db)?["reason"], "dependency_no_progress");
             Ok(())
         })
         .unwrap();
 }
 
 #[test]
-fn a_task_with_no_next_action_is_stopped_then_paused_by_the_stall_watchdog() {
+fn the_stall_watchdog_uses_one_technical_stop_then_routes_the_graph() {
     let (_project, store, _owner) = setup();
     store
         .write(|db| {
@@ -216,16 +354,17 @@ fn a_task_with_no_next_action_is_stopped_then_paused_by_the_stall_watchdog() {
             )?;
             assert_eq!(action, "technical_stop", "the runtime's next strategy first");
             assert_ne!(domain::task_tx(db, "t")?.0, cortex_core::TaskState::Paused);
-            // The continuation ran and the task is idle again: the runtime pauses it.
+            // The continuation ran and the task is idle again.
             db.execute("UPDATE runtime_tasks SET state='EXECUTING',blocker=NULL WHERE task_id='t'", [])?;
+            node(db,"second_orphan")?;
             let again = later + stall::STALL_SECS + 60;
             assert!(stall::detect_tx(db, "t", again, stall::STALL_SECS)?);
-            assert_eq!(domain::task_tx(db, "t")?.0, cortex_core::TaskState::Paused);
-            let report = reports(db)?;
-            assert_eq!(report.len(), 1);
-            assert_eq!(report[0]["situation"], "stall");
+            let facts=delivery(db)?;
+            assert_eq!(facts["reason"],"stall");
+            assert_eq!(facts["details"]["graph"]["ready_unassigned"],json!(["second_orphan"]));
+            assert_eq!(facts["details"]["undelivered"][0]["statement"],"objective");
             assert_eq!(open_questions(db)?, 0);
-            // The paused task is itself the recorded state: nothing repeats.
+            // The delivery decision is itself the recorded state.
             assert!(!stall::stalled(db, "t", again + 3600, stall::STALL_SECS)?);
             assert!(!stall::detect_tx(db, "t", again + 3600, stall::STALL_SECS)?);
             Ok(())
@@ -233,7 +372,7 @@ fn a_task_with_no_next_action_is_stopped_then_paused_by_the_stall_watchdog() {
         .unwrap();
 }
 
-/// The runtime's pause report is written in the task's language; a runtime question an
+/// The delivery report is written in the task's language; a runtime question an
 /// earlier version left open in an owner store with Russian labels still resolves when
 /// answered by one of those labels.
 #[test]
@@ -245,9 +384,10 @@ fn russian_task_gets_a_russian_report_and_old_russian_labels_still_answer() {
             replanned_once(db)?;
             two_empty_turns(db, &owner)?;
             assert!(dependency::no_progress_tx(db, "t")?);
-            let report = reports(db)?.pop().unwrap();
-            let text = report["message"].as_str().unwrap();
-            assert!(text.contains("ждёт зависимость") && text.contains("приостановил"), "the report is Russian: {text}");
+            let report = delivery(db)?;
+            let text = report["blocked"].as_str().unwrap();
+            assert!(text.contains("ждёт зависимость"), "the report is Russian: {text}");
+            assert_eq!(report["language"],"ru");
             let choice = |db: &Transaction<'_>, id: &str| -> CoreResult<String> {
                 Ok(db.query_row(
                     "SELECT json_extract(payload_json,'$.choice') FROM runtime_events
@@ -274,65 +414,36 @@ fn russian_task_gets_a_russian_report_and_old_russian_labels_still_answer() {
 }
 
 #[test]
-fn a_coordinator_turn_without_a_plan_after_consultation_asks_how_to_continue() {
-    use lifecycle::automatic::{self, consultation_dead_end_tx, mediate_legacy_stop_tx, owed, resume_tx, ConsultationAdmission, ConsultationDecision};
+fn a_coordinator_turn_without_a_plan_recovers_without_repeating_an_owner_question() {
+    use lifecycle::automatic::{consultation_dead_end_tx, owed};
     let (_project, store, _owner) = setup();
     store
         .write(|db| {
             db.execute("UPDATE runtime_tasks SET state='PLANNING'", [])?;
             assert!(!consultation_dead_end_tx(db, "t")?);
-            event_tx(db, "t", "AUTOMATIC_RESUMED", json!({"stop_event":1,"evidence":{"strategy":"consult"}}))?;
+            event_tx(
+                db,
+                "t",
+                "AUTOMATIC_RESUMED",
+                json!({"stop_event":1,"evidence":{"strategy":"consult"}}),
+            )?;
             assert!(!consultation_dead_end_tx(db, "t")?);
-            event_tx(db, "t", "NATIVE_COORDINATOR_CONTINUED", json!({"state":"PLANNING"}))?;
+            event_tx(
+                db,
+                "t",
+                "NATIVE_COORDINATOR_CONTINUED",
+                json!({"state":"PLANNING"}),
+            )?;
 
             assert!(consultation_dead_end_tx(db, "t")?);
             assert_eq!(open_questions(db)?, 0);
-            let request = owed(db, "t")?.unwrap();
-            assert!(automatic::consultation_requires_question(&request.evidence));
-            for attempt in 0..=automatic::CONSULTATION_ATTEMPT_LIMIT {
-                let ConsultationAdmission::Run(admission) = automatic::admit_consultation_tx(db, "t", request.event)? else {
-                    panic!("expected an authenticated recovery admission");
-                };
-                assert!(automatic::owner_decision_required(db, "t", &format!("stop:{}:{admission}", request.event))?);
-                let outcome = if attempt == 0 {
-                    ConsultationDecision::AskOwner  // Reported without an authenticated tool receipt.
-                } else {
-                    ConsultationDecision::Unavailable("consultation_no_decision")
-                };
-                automatic::finish_consultation_tx(db, "t", request.event, outcome)?;
-                assert!(matches!(automatic::admit_consultation_tx(db, "t", request.event)?, ConsultationAdmission::Waiting));
-                assert_eq!(domain::task_tx(db, "t")?.0, cortex_core::TaskState::Recovering);
-                assert_eq!(open_questions(db)?, 0);
-                db.execute("UPDATE runtime_events SET payload_json=json_set(payload_json,'$.not_before',0)
-                    WHERE task_id='t' AND type='AUTOMATIC_TECHNICAL_CONSULTATION_SETTLED'", [])?;
-            }
-            assert_eq!(support::coordinator_asks_for_recovery(db, "t")?, cortex_core::TaskState::WaitingUser);
-            assert_eq!(open_questions(db)?, 1);
-            assert_eq!(domain::task_tx(db, "t")?.0, cortex_core::TaskState::WaitingUser);
+            assert_eq!(
+                domain::task_tx(db, "t")?.0,
+                cortex_core::TaskState::WaitingUser
+            );
+            assert!(owed(db, "t")?.is_none());
+            assert!(lifecycle::question_routing::pending(db, "t")?);
             assert!(reports(db)?.is_empty());
-            let raw: String = db.query_row(
-                "SELECT payload_json FROM runtime_events WHERE task_id='t' AND type='USER_QUESTION_REQUESTED'",
-                [], |row| row.get(0),
-            )?;
-            let card: Value = serde_json::from_str(&raw)?;
-            assert!(card["question"].as_str().unwrap().contains("without an accepted plan"));
-            assert_eq!(card["description"], "The retained technical evidence requires an owner decision.");
-            assert_eq!(card["asked_by"], "coordinator");
-            assert!(card["consultation_request"].as_str().unwrap().starts_with("stop:"));
-            assert_eq!(card["option_ids"], json!(["retry_now","other_approach","retry_later"]));
-            assert_eq!(card["recommended"], 1);
-            let id = card["question_id"].as_str().unwrap();
-            assert!(!consultation_dead_end_tx(db, "t")?);
-            assert!(!mediate_legacy_stop_tx(db, "t")?);
-            assert_eq!(open_questions(db)?, 1);
-
-            assert!(lifecycle::waits::answer_tx(db, "t", id, "other_approach", "text", None)?);
-            assert_eq!(open_questions(db)?, 0);
-            let next = owed(db, "t")?.unwrap();
-            assert_eq!(next.evidence["owner_choice"], "other_approach");
-            assert!(resume_tx(db, "t", next.event)?.is_some());
-            assert_eq!(domain::task_tx(db, "t")?.0, cortex_core::TaskState::Planning);
-            assert!(!consultation_dead_end_tx(db, "t")?);
             Ok(())
         })
         .unwrap();
@@ -345,8 +456,18 @@ fn a_plan_after_the_consultation_is_not_a_dead_end() {
     store
         .write(|db| {
             db.execute("UPDATE runtime_tasks SET state='PLANNING'", [])?;
-            event_tx(db, "t", "AUTOMATIC_RESUMED", json!({"stop_event":1,"evidence":{"strategy":"consult"}}))?;
-            event_tx(db, "t", "NATIVE_COORDINATOR_CONTINUED", json!({"state":"PLANNING"}))?;
+            event_tx(
+                db,
+                "t",
+                "AUTOMATIC_RESUMED",
+                json!({"stop_event":1,"evidence":{"strategy":"consult"}}),
+            )?;
+            event_tx(
+                db,
+                "t",
+                "NATIVE_COORDINATOR_CONTINUED",
+                json!({"state":"PLANNING"}),
+            )?;
             event_tx(db, "t", "PLAN_ACCEPTED", json!({}))?;
             assert!(!consultation_dead_end_tx(db, "t")?);
             Ok(())

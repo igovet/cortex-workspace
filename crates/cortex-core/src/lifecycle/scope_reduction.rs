@@ -618,6 +618,69 @@ pub(super) fn retain_bindings(db: &Connection, task: &str, next: &mut Value) -> 
     Ok(())
 }
 
+// Match the entire object, never a keyword or fragment of the statement.
+// "Perform the excluded action." also names "excluded action".
+fn directed_outcomes(text: &str, outcomes: &[Value], ids: &[Value]) -> bool {
+    let targets = super::owner_retirement::removal_targets(text);
+    if targets.is_empty() {
+        return false;
+    }
+    let aliases: Vec<_> = outcomes
+        .iter()
+        .map(|outcome| {
+            let statement = outcome["statement"]
+                .as_str()
+                .unwrap_or("")
+                .trim_end_matches('.');
+            let mut names = vec![outcome["id"].as_str().unwrap_or(""), statement];
+            if let Some(name) = statement
+                .strip_prefix("Perform the ")
+                .filter(|s| s.split_whitespace().count() > 1)
+            {
+                names.push(name);
+            }
+            names.retain(|name| !name.is_empty());
+            names
+        })
+        .collect();
+    let words: Vec<_> = text
+        .split_whitespace()
+        .map(|w| w.trim_matches([',', ';', '.', '!', '"', '\'', '`', '«', '»', '“', '”']))
+        .collect();
+    ids.iter().all(|id| {
+        let Some(index) = outcomes.iter().position(|o| o["id"] == *id) else {
+            return false;
+        };
+        let names = &aliases[index];
+        let exact = targets.iter().any(|target| {
+            names.contains(&target.as_str())
+                && aliases
+                    .iter()
+                    .filter(|other| other.contains(&target.as_str()))
+                    .count()
+                    == 1
+        });
+        if !exact {
+            return false;
+        }
+        // A second reference by another name can qualify or contradict
+        // this instruction. Count overlapping aliases as one mention.
+        let mut ends = BTreeSet::new();
+        for name in names {
+            let phrase: Vec<_> = name.split_whitespace().collect();
+            if phrase.is_empty() {
+                continue;
+            }
+            for (at, span) in words.windows(phrase.len()).enumerate() {
+                if span == phrase.as_slice() {
+                    ends.insert(at + phrase.len());
+                }
+            }
+        }
+        ends.len() == 1
+    })
+}
+
 /// The coordinator cites an owner message of the current revision whose removal or
 /// replacement intent already says the outcomes go: the runtime confirms the scope
 /// reduction itself (`confirmed_by: owner_steering`, with the message id and quoted
@@ -639,33 +702,39 @@ pub(super) fn auto_confirm(
     {
         return Ok(None);
     }
-    let owner: Option<(i64, String)> = db
-        .query_row(
-            "SELECT id,json_extract(payload_json,'$.text') FROM runtime_events
-             WHERE task_id=?1 AND type='USER_STEERING' AND actor='runtime'
-               AND json_extract(payload_json,'$.request')=?2
-               AND json_type(payload_json,'$.text')='text'
-               AND id>coalesce((SELECT max(id) FROM runtime_events WHERE task_id=?1
-                   AND type IN ('TASK_CREATED','TASK_REOPENED')),0)
-             ORDER BY id DESC LIMIT 1",
-            (task, source),
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    let Some((event, text)) = owner.filter(|(_, text)| super::owner_retirement::has_intent(text))
+    let Some((event, _, text)) = latest_source(db, task)?.filter(|(_, key, _)| key == source)
     else {
         return Ok(None);
     };
+    if db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=? AND id>?
+            AND type IN ('PLAN_AMENDED','VERIFICATION_REVISED','TASK_REOPENED'))",
+        (task, event),
+        |r| r.get::<_, bool>(0),
+    )? {
+        return Ok(None);
+    }
     let ids = request["exclude_outcomes"]
         .as_array()
         .ok_or(CoreError::Refused("scope_reduction_outcomes_invalid"))?;
     let mut decision = build_decision(db, task, event, source, ids)?;
+    let Some(outcomes) = plan::plan_in_force(db, task)?
+        .as_ref()
+        .and_then(plan::stored_outcomes)
+    else {
+        return Ok(None);
+    };
+    if !directed_outcomes(&text, &outcomes, ids) {
+        return Ok(None);
+    }
     decision["confirmed_by"] = json!("owner_steering");
     decision["owner_event"] = json!(event);
     decision["owner_text"] = json!(text.chars().take(1000).collect::<String>());
     event_tx(db, task, CONFIRMED, decision.clone())?;
-    Ok(Some(json!({"accepted":true,"scope_reduction":"confirmed_by_owner_steering",
+    Ok(Some(
+        json!({"accepted":true,"scope_reduction":"confirmed_by_owner_steering",
         "owner_event":event,"excluded_outcomes":ids,
         "retired_verification":decision["retired_verification"],
-        "next":"Submit the replacement plan without those outcomes and their exclusively bound checks."})))
+        "next":"Submit the replacement plan without those outcomes and their exclusively bound checks."}),
+    ))
 }

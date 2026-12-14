@@ -10,27 +10,53 @@ fn receipt(
     channel: &str,
     reference: &str,
 ) -> CoreResult<Option<(String, Value)>> {
+    Ok(command_receipt(db, task, channel, reference)?
+        .filter(|row| row.operation != "project_git")
+        .map(|row| (row.operation, row.record)))
+}
+
+pub struct CommandReceipt {
+    pub request_key: String,
+    pub operation: String,
+    pub record: Value,
+}
+
+pub(super) use crate::lifecycle::transition::worker_retry::command_record;
+
+/// Resolve one request for status, wait, supervisor import and output reads.
+/// Count all matching identities before checking eligibility for a given use.
+pub fn command_receipt(
+    db: &Connection,
+    task: &str,
+    channel: &str,
+    reference: &str,
+) -> CoreResult<Option<CommandReceipt>> {
     let mut statement = db.prepare(
-        "SELECT operation, CASE WHEN json_extract(result_json,'$.tool_call_ref')=?3
-          THEN result_json ELSE json_extract(result_json,'$.reply.structuredContent') END
+        "SELECT request_key, operation, result_json
          FROM runtime_requests WHERE task_id=?1 AND actor=?2
-         AND operation IN ('command_run','outside_command')
+         AND (operation IN ('command_run','outside_command')
+              OR (operation='project_git' AND json_type(result_json,'$.checkout')='object'))
          AND (json_extract(result_json,'$.tool_call_ref')=?3 OR
-              (operation='outside_command' AND json_extract(result_json,'$.complete')=1
-               AND json_extract(result_json,'$.reply.isError')=0
-               AND json_extract(result_json,'$.reply.structuredContent.settled')=1
+              (operation='outside_command'
                AND json_extract(result_json,'$.reply.structuredContent.tool_call_ref')=?3))",
     )?;
     let mut rows = statement.query((task, channel, reference))?;
-    let raw: Option<(String, String)> = rows
-        .next()?
-        .map(|row| -> rusqlite::Result<_> { Ok((row.get(0)?, row.get(1)?)) })
-        .transpose()?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    let request_key = row.get(0)?;
+    let operation: String = row.get(1)?;
+    let raw: String = row.get(2)?;
     if rows.next()?.is_some() {
         return Ok(None);
     }
-    raw.map(|(op, raw)| Ok((op, serde_json::from_str(&raw)?)))
-        .transpose()
+    Ok(command_record(&operation, serde_json::from_str(&raw)?)
+        .filter(|record| record["tool_call_ref"] == reference)
+        .map(|record| CommandReceipt {
+            request_key,
+            operation,
+            record,
+        }))
 }
 
 /// A terminal receipt already in the store needs no supervisor reconciliation.
@@ -65,13 +91,26 @@ fn outcome(
 ) -> CoreResult<Option<Value>> {
     if receipt["settled"] == true {
         let known = receipt["complete"] == true && receipt["exit_code"].as_i64().is_some();
-        return Ok(Some(
-            json!({"state":if known {"exited"} else {"incomplete"},
+        let mut result = json!({"state":if known {"exited"} else {"incomplete"},
             "tool_call_ref":reference,"operation":operation,"complete":receipt["complete"],"settled":true,
             "exit_code":receipt["exit_code"],"signal":receipt["signal"],"failure":receipt["failure"],
-            "output_complete":receipt["output_complete"],"large_output_id":receipt["large_output_id"],"retained_truncated":receipt["retained_truncated"]}),
-        ));
+            "output_complete":receipt["output_complete"],"large_output_id":receipt["large_output_id"],"retained_truncated":receipt["retained_truncated"]});
+        if let Some(cause) = receipt["cause"].as_str() {
+            result["cause"] = json!(cause);
+        }
+        return Ok(Some(result));
     }
+    recovered_command_outcome(db, task, reference, operation)
+}
+
+/// Consult only after matching the caller's unique, still unsettled receipt.
+/// A lost monitor can leave an intent in the store even after recovery.
+pub fn recovered_command_outcome(
+    db: &Connection,
+    task: &str,
+    reference: &str,
+    operation: &str,
+) -> CoreResult<Option<Value>> {
     let unknown: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=?
         AND type='NATIVE_COMMAND_RECOVERED' AND json_extract(payload_json,'$.ref')=?
@@ -338,6 +377,43 @@ mod tests {
         assert_eq!(interrupted["failure"], "command_interrupted");
         assert!(current_tx(&db, "t", "a").unwrap().is_none());
 
+        for cause in ["owner_stopped", "runtime_stopped", "authority_changed"] {
+            save(
+                cause,
+                "channel",
+                "command_run",
+                json!({
+                    "tool_call_ref":cause,"settled":true,"complete":false,
+                    "failure":"command_not_started","launched":false,"cause":cause
+                }),
+            );
+            let stopped = request(cause, &format!("stopped-{cause}")).unwrap();
+            assert_eq!(stopped["state"], "incomplete");
+            assert_eq!(stopped["failure"], "command_not_started");
+            assert_eq!(stopped["cause"], cause);
+        }
+
+        save(
+            "lost",
+            "channel",
+            "outside_command",
+            json!({
+                "tool_call_ref":"lost","wait_supported":true,"settled":false,"complete":false
+            }),
+        );
+        crate::lifecycle::event_tx(
+            &db,
+            "t",
+            "NATIVE_COMMAND_RECOVERED",
+            json!({"ref":"lost","handle_state":"unknown"}),
+        )
+        .unwrap();
+        let lost = request("lost", "lost-wait").unwrap();
+        assert_eq!(lost["state"], "unknown");
+        assert_eq!(lost["failure"], "command_outcome_unknown");
+        assert_eq!(lost["settled"], false);
+        assert!(current_tx(&db, "t", "a").unwrap().is_none());
+
         // Legacy unsupervised host commands wrap the terminal receipt in a
         // reply. Only a settled successful observation on this channel counts.
         for (reference, channel, operation, is_error, settled) in [
@@ -366,6 +442,31 @@ mod tests {
             }
         }
         assert!(current_tx(&db, "t", "a").unwrap().is_none());
+
+        for reference in ["duplicate", "mismatch"] {
+            let reply = json!({"isError":false,"structuredContent":{
+                "tool_call_ref":reference,"settled":true,"wait_supported":true,"complete":true,"exit_code":0
+            }});
+            let mut record = json!({"complete":true,"reply":reply});
+            if reference == "duplicate" {
+                save(
+                    "other-copy",
+                    "channel",
+                    "outside_command",
+                    json!({"tool_call_ref":reference,"settled":true,"complete":true,"exit_code":0}),
+                );
+            } else {
+                record["tool_call_ref"] = json!("different-reference");
+            }
+            save(reference, "channel", "outside_command", record);
+            assert_eq!(
+                request(reference, &format!("wait-{reference}"))
+                    .unwrap_err()
+                    .code(),
+                "unknown_command_ref"
+            );
+            assert!(!has_settled_command(&db, "t", "channel", reference).unwrap());
+        }
 
         let waiting = request("owned", "wait").unwrap();
         assert_eq!(waiting["state"], "waiting");

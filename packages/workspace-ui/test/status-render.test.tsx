@@ -29,6 +29,12 @@ async function show(state: WorkspaceState, path: string) {
 const rows = () => [...document.querySelectorAll<HTMLElement>(".task-row")];
 const continuing = (reason: string): Partial<Task> => ({ status: "working", automaticContinuation: { policy: "automatic_continuation", continuationCount: 1, lastContinuationReason: reason, pause: null } });
 
+it("does not let a historical continuation reason mask a current review", async () => {
+  await show(world({ ...continuing("assignment_worktree_conflict_changed"), observedPhase: "review" }, sprint({ queueState: "running" })), `/m/${LOCAL_MACHINE_ID}/t/t`);
+  expect(document.body.textContent).not.toContain("Automatic continuation:");
+  expect(document.body.textContent).toContain("Coffee landing page");
+});
+
 it("the sidebar keeps the task title and a separate plain status for every raw continuation code", async () => {
   for (const code of ["review_incomplete", "review_cycle_limit", "outcome_unknown", "a_brand_new_code"]) {
     await show(world(continuing(code), sprint({ queueState: "running" })), `/m/${LOCAL_MACHINE_ID}/t/t`);

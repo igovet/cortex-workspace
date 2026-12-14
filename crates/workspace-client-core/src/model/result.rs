@@ -22,6 +22,14 @@ pub struct Check {
     pub receipt: Option<CommandReceipt>,
     pub running: Option<bool>,
     pub technical_reason: Option<String>,
+    /// Who recorded the outcome: `runtime` or `worker`.
+    #[serde(default)]
+    pub source: Option<String>,
+    /// The check's command and its retained output, when the result carries them.
+    #[serde(default)]
+    pub command: Option<Vec<String>>,
+    #[serde(default)]
+    pub output: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,6 +54,36 @@ pub struct ResultRecord {
     pub checks: Vec<Check>,
     pub acceptance_available: Option<bool>,
     pub automatic_ready: Option<bool>,
+    /// The task's outcome criteria as the result scope reports them.
+    #[serde(default)]
+    pub criteria: Option<Vec<ResultCriterion>>,
+    /// What the result left unverified, with why (`Remaining checks and limitations`).
+    #[serde(default)]
+    pub open_checks: Option<Vec<ResultOpenCheck>>,
+    /// Some historical criteria could not be included.
+    #[serde(default)]
+    pub criteria_partial: Option<bool>,
+}
+
+/// One outcome criterion of a result: `status` is `reported_done`, `open` or
+/// `owner_closed`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResultCriterion {
+    pub id: String,
+    pub statement: String,
+    pub status: String,
+    #[serde(default)]
+    pub evidence: Option<String>,
+}
+
+/// One remaining check or limitation the result discloses.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResultOpenCheck {
+    pub name: String,
+    #[serde(default)]
+    pub detail: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

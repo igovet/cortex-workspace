@@ -342,14 +342,20 @@ fn the_observed_plan_name_is_kept_for_the_concurrency_limit() {
     let providers = f.providers();
     let mut with_plan = response(10.0);
     with_plan["plan"] = json!("Go");
-    refresh_with(&env.state, providers[0].target().unwrap(), || Some(AT), || {
-        Observed::Windows(with_plan)
-    })
+    refresh_with(
+        &env.state,
+        providers[0].target().unwrap(),
+        || Some(AT),
+        || Observed::Windows(with_plan),
+    )
     .unwrap();
     assert_eq!(plan(&env, "openkodo").as_deref(), Some("Go"));
     assert_eq!(plan(&env, "other"), None);
     // Odd text is not kept.
-    assert_eq!(plan_name(&json!({"api_version":1,"plan":"Go\nrm -rf"})), None);
+    assert_eq!(
+        plan_name(&json!({"api_version":1,"plan":"Go\nrm -rf"})),
+        None
+    );
     assert_eq!(plan_name(&json!({"api_version":2,"plan":"Go"})), None);
 }
 
@@ -405,7 +411,10 @@ fn the_key_comes_from_the_listed_environment_variables_in_order() {
         target_of(&f, &[("OPENKODO_KEY", ""), ("OPENKODO_ALT", OTHER)]),
         target(OTHER)
     );
-    assert_eq!(target_of(&f, &[("OPENKODO_KEY", "sk-other-provider")]), None);
+    assert_eq!(
+        target_of(&f, &[("OPENKODO_KEY", "sk-other-provider")]),
+        None
+    );
 }
 
 #[test]
@@ -508,7 +517,11 @@ fn database(f: &Fixture, rows: &[(&str, Option<&str>, Option<i64>, i64, Value)])
              time_created, time_updated) VALUES (?1, ?2, 'l', ?3, ?4, ?5, ?6, ?6)",
             rusqlite::params![
                 format!("c{n}"),
-                if integration.is_empty() { None } else { Some(*integration) },
+                if integration.is_empty() {
+                    None
+                } else {
+                    Some(*integration)
+                },
                 value.to_string(),
                 connector,
                 active,
@@ -549,7 +562,13 @@ fn the_active_then_newest_api_key_credential_is_selected() {
         &[
             ("openkodo", None, Some(0), 30, key_row(OTHER)),
             ("openkodo", None, Some(1), 10, key_row(KEY)),
-            ("openkodo", None, None, 40, json!({"type":"oauth","access":"x"})),
+            (
+                "openkodo",
+                None,
+                None,
+                40,
+                json!({"type":"oauth","access":"x"}),
+            ),
         ],
     );
     assert_eq!(target_of(&f, &[]), target(KEY));
@@ -560,7 +579,13 @@ fn the_active_then_newest_api_key_credential_is_selected() {
         &[
             ("openkodo", None, None, 10, key_row(KEY)),
             ("openkodo", None, None, 30, key_row(OTHER)),
-            ("openkodo", None, None, 50, json!({"type":"oauth","access":"x"})),
+            (
+                "openkodo",
+                None,
+                None,
+                50,
+                json!({"type":"oauth","access":"x"}),
+            ),
         ],
     );
     assert_eq!(target_of(&g, &[]), target(OTHER));
@@ -714,7 +739,8 @@ fn a_native_provider_with_list_variants_and_a_database_key_resolves_a_credential
     let f = Fixture::new();
     let mut def = definition("https://api.openkodo.ai/v1", KEY);
     def["settings"].as_object_mut().unwrap().remove("apiKey");
-    def["models"] = json!({"m":real_model(json!([{"id":"low","body":{"reasoning_effort":"low"}}]))});
+    def["models"] =
+        json!({"m":real_model(json!([{"id":"low","body":{"reasoning_effort":"low"}}]))});
     f.config(&json!({"providers":{"openkodo":def}}));
     database(&f, &[("openkodo", None, Some(1), 1, key_row(KEY))]);
     let providers = f.providers();
@@ -742,21 +768,42 @@ fn a_missing_key_a_rejected_key_and_a_failed_fetch_are_specific_states() {
     assert_eq!(p.usage_record(&f.0, AT)["status"], "sign_in_needed");
     def["headers"] = json!({"x":"y"});
     f.config(&json!({"providers":{"openkodo":def}}));
-    assert_eq!(f.providers().remove(0).status(&f.0, AT), Some("config_unsupported"));
+    assert_eq!(
+        f.providers().remove(0).status(&f.0, AT),
+        Some("config_unsupported")
+    );
 
     let (p, state) = status_cache(&f);
-    assert_eq!(p.status(&state, AT), None, "before any attempt nothing is claimed");
+    assert_eq!(
+        p.status(&state, AT),
+        None,
+        "before any attempt nothing is claimed"
+    );
     let t = p.target().unwrap();
     refresh_with(&state, t, || Some(AT), || Observed::SignIn).unwrap();
     assert_eq!(p.status(&state, AT + 1.0), Some("sign_in_needed"));
     refresh_with(&state, t, || Some(AT + 100.0), || Observed::Failed).unwrap();
     assert_eq!(p.status(&state, AT + 101.0), Some("provider_error"));
-    refresh_with(&state, t, || Some(AT + 200.0), || Observed::Windows(json!({"api_version":1}))).unwrap();
+    refresh_with(
+        &state,
+        t,
+        || Some(AT + 200.0),
+        || Observed::Windows(json!({"api_version":1})),
+    )
+    .unwrap();
     assert_eq!(p.status(&state, AT + 201.0), Some("provider_error"));
     // A usable response clears the state and reports windows.
-    refresh_with(&state, t, || Some(AT + 300.0), || Observed::Windows(response(5.0))).unwrap();
+    refresh_with(
+        &state,
+        t,
+        || Some(AT + 300.0),
+        || Observed::Windows(response(5.0)),
+    )
+    .unwrap();
     assert_eq!(p.status(&state, AT + 301.0), None);
-    assert!(p.usage_record(&state, AT + 301.0)["windows"].as_array().is_some_and(|w| w.len() == 3));
+    assert!(p.usage_record(&state, AT + 301.0)["windows"]
+        .as_array()
+        .is_some_and(|w| w.len() == 3));
     // A stopped refresh records nothing.
     refresh_with(&state, t, || Some(AT + 400.0), || Observed::Aborted);
     assert_eq!(p.status(&state, AT + 401.0), None);
@@ -773,11 +820,17 @@ async fn an_unauthorized_answer_is_a_sign_in_state_not_a_failure() {
         while r.read_line(&mut line).unwrap() > 2 {
             line.clear();
         }
-        s.write_all(b"HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\n\r\n").unwrap();
+        s.write_all(b"HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\n\r\n")
+            .unwrap();
     });
     let client = client(false).unwrap();
     let bearer = header::HeaderValue::from_static("Bearer ok_live_fixture_one");
-    let seen = fetch(&client, &format!("http://127.0.0.1:{port}/api/plugin/usage"), &bearer).await;
+    let seen = fetch(
+        &client,
+        &format!("http://127.0.0.1:{port}/api/plugin/usage"),
+        &bearer,
+    )
+    .await;
     assert!(matches!(seen, Observed::SignIn));
 }
 

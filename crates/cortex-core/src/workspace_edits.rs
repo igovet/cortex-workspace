@@ -66,17 +66,7 @@ pub fn change_tx(
             "task_started"
         });
     }
-    let raw: Option<String> = db
-        .query_row(
-            "SELECT options_json FROM workspace_task_options WHERE task_id=?",
-            [task],
-            |r| r.get(0),
-        )
-        .optional()?;
-    let mut options: Value = match raw {
-        Some(raw) => serde_json::from_str(&raw)?,
-        None => json!({}),
-    };
+    let mut options: Value = crate::workspace_task_options::read_tx(db, task)?.unwrap_or_else(|| json!({}));
     let map = options
         .as_object_mut()
         .ok_or(CoreError::Refused("state_unreadable"))?;
@@ -140,8 +130,7 @@ pub fn change_tx(
             }
         }
     }
-    db.execute("INSERT INTO workspace_task_options VALUES (?,?) ON CONFLICT(task_id) DO UPDATE SET options_json=excluded.options_json",
-        (task, options.to_string()))?;
+    crate::workspace_task_options::write_tx(db, task, &options)?;
     db.execute(
         "UPDATE workspace_tasks SET version=version+1 WHERE task_id=?",
         [task],
@@ -194,23 +183,12 @@ pub fn revise_draft_tx(
         )?;
     }
     if let Some(title) = title {
-        let raw: Option<String> = db
-            .query_row(
-                "SELECT options_json FROM workspace_task_options WHERE task_id=?",
-                [task],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let mut options: Value = match raw {
-            Some(raw) => serde_json::from_str(&raw)?,
-            None => json!({}),
-        };
+        let mut options: Value = crate::workspace_task_options::read_tx(db, task)?.unwrap_or_else(|| json!({}));
         options
             .as_object_mut()
             .ok_or(CoreError::Refused("state_unreadable"))?
             .insert("draftTitle".into(), json!(title.trim()));
-        db.execute("INSERT INTO workspace_task_options VALUES (?,?) ON CONFLICT(task_id) DO UPDATE SET options_json=excluded.options_json",
-            (task, options.to_string()))?;
+        crate::workspace_task_options::write_tx(db, task, &options)?;
     }
     db.execute(
         "UPDATE workspace_tasks SET version=version+1 WHERE task_id=?",

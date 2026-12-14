@@ -174,6 +174,87 @@ async fn a_stop_bounds_jobs_that_never_end_and_admits_no_recovery() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn worker_local_failure_preserves_batch_and_stale_revision_stops_it() {
+    let root = std::env::temp_dir().join(format!("worker-local-{}", crate::identity().unwrap()));
+    std::fs::create_dir(&root).unwrap();
+    let path = root.clone();
+    let runtime = tokio::task::spawn_blocking(move || {
+        Runtime::open(&path, "project", Arc::new(UnqualifiedRoutes))
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    let owner = runtime.host.executor.publication(|store| {
+        let owner = cortex_core::lifecycle::TaskMachine::new(store).create("t", "Work", "owner")?;
+        store.write(|db| {
+            db.execute_batch("UPDATE runtime_tasks SET state='EXECUTING',revision=1 WHERE task_id='t';
+                INSERT INTO runtime_nodes VALUES
+                ('t',1,'local','worker-explorer','Local','[]','[]','execution','running','a',NULL),
+                ('t',1,'sibling','worker-explorer','Independent','[]','[]','execution','running','b',NULL);")?;
+            Ok(())
+        })?;
+        Ok(owner)
+    }).unwrap().await.unwrap().unwrap();
+    let (batch, sibling) = watch::channel(false);
+    let stale = std::sync::atomic::AtomicBool::new(false);
+    let order = Arc::new(WorkerLaunchOrder::default());
+    let ticket = order.push("a".into(), runtime.host.capacity_changed.clone());
+    let result = runtime.run_assignment("t", &owner,
+        &json!({"assignment_ref":"a","node":"local","role":"worker-explorer","stage":"execution"}),
+        sibling.clone(), ticket).await;
+    runtime
+        .settle_batch_turn("t", 1, result, &batch, &stale)
+        .await
+        .unwrap();
+    assert!(!*sibling.borrow());
+    runtime
+        .host
+        .executor
+        .write(|db| {
+            assert_eq!(
+                db.query_row(
+                    "SELECT status FROM runtime_nodes WHERE assignment_ref='a'",
+                    [],
+                    |r| r.get::<_, String>(0)
+                )?,
+                "failed"
+            );
+            assert_eq!(
+                db.query_row(
+                    "SELECT status FROM runtime_nodes WHERE assignment_ref='b'",
+                    [],
+                    |r| r.get::<_, String>(0)
+                )?,
+                "running"
+            );
+            assert_eq!(
+                db.query_row(
+                    "SELECT count(*) FROM runtime_events WHERE type='WORKER_FAILED'
+            AND json_extract(payload_json,'$.reason')='native_route_authorization_unavailable'",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )?,
+                1
+            );
+            db.execute("UPDATE runtime_tasks SET revision=2 WHERE task_id='t'", [])?;
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
+    runtime
+        .settle_batch_turn("t", 1, Ok(()), &batch, &stale)
+        .await
+        .unwrap();
+    assert!(*sibling.borrow());
+    assert!(stale.load(std::sync::atomic::Ordering::SeqCst));
+    runtime.shutdown().await;
+    drop(runtime);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 // A turn whose state read fails still signals the batch (siblings must not keep running).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_state_read_after_a_turn_still_signals_the_batch() {
@@ -191,7 +272,7 @@ async fn a_failed_state_read_after_a_turn_still_signals_the_batch() {
     let (batch, sibling) = watch::channel(false);
     let stale = std::sync::atomic::AtomicBool::new(false);
     let outcome = runtime
-        .settle_batch_turn("no-such-task", Ok(()), &batch, &stale)
+        .settle_batch_turn("no-such-task", 1, Ok(()), &batch, &stale)
         .await;
     assert!(outcome.is_err());
     assert!(
@@ -201,7 +282,13 @@ async fn a_failed_state_read_after_a_turn_still_signals_the_batch() {
     // A failed turn signals the batch too.
     let (batch, sibling) = watch::channel(false);
     let _ = runtime
-        .settle_batch_turn("no-such-task", Err(CoreError::Refused("x")), &batch, &stale)
+        .settle_batch_turn(
+            "no-such-task",
+            1,
+            Err(CoreError::Refused("x")),
+            &batch,
+            &stale,
+        )
         .await;
     assert!(*sibling.borrow());
     runtime.shutdown().await;

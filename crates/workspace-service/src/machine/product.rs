@@ -245,20 +245,48 @@ mod tests {
     fn a_project_chooses_a_profile_or_follows_the_global_default() {
         use std::os::unix::fs::DirBuilderExt;
         let state = std::env::temp_dir().join(format!("cw-project-profile-{}", settings::unique()));
-        std::fs::DirBuilder::new().mode(0o700).create(&state).unwrap();
-        assert_eq!(project_profile(&state, "p"), None, "a new project follows the global default");
-        let set = |profile: Value| sprint(&state, "p", &json!({"action":"project_profile","profile":profile}), None);
-        assert_eq!(set(json!("profile-2")).unwrap(), json!({"profile":"profile-2"}));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&state)
+            .unwrap();
+        assert_eq!(
+            project_profile(&state, "p"),
+            None,
+            "a new project follows the global default"
+        );
+        let set = |profile: Value| {
+            sprint(
+                &state,
+                "p",
+                &json!({"action":"project_profile","profile":profile}),
+                None,
+            )
+        };
+        assert_eq!(
+            set(json!("profile-2")).unwrap(),
+            json!({"profile":"profile-2"})
+        );
         assert_eq!(project_profile(&state, "p").as_deref(), Some("profile-2"));
-        assert_eq!(project_profile(&state, "other"), None, "another project is unaffected");
+        assert_eq!(
+            project_profile(&state, "other"),
+            None,
+            "another project is unaffected"
+        );
         assert_eq!(set(json!("../x")).unwrap_err().code, "invalid_profile");
         assert_eq!(set(json!(7)).unwrap_err().code, "invalid_profile");
-        assert_eq!(project_profile(&state, "p").as_deref(), Some("profile-2"), "a refused choice changes nothing");
+        assert_eq!(
+            project_profile(&state, "p").as_deref(),
+            Some("profile-2"),
+            "a refused choice changes nothing"
+        );
         set(Value::Null).unwrap();
         assert_eq!(project_profile(&state, "p"), None);
         let made = sprint(&state, "p", &json!({"action":"create","description":"S","settings":{
             "model":"m","effort":"","mode":"guarded","language":"auto","profile":{"id":"profile-3","digest":"a".repeat(64)}}}), None).unwrap();
-        assert_eq!(sprint_profile(&state, "p", made["sprintId"].as_str().unwrap())["id"], "profile-3");
+        assert_eq!(
+            sprint_profile(&state, "p", made["sprintId"].as_str().unwrap())["id"],
+            "profile-3"
+        );
         std::fs::remove_dir_all(state).unwrap();
     }
 
@@ -873,6 +901,12 @@ pub(super) fn automatic_queue(
         return Ok(json!({"changed":false}));
     };
     let saved = &product["sprints"][index];
+    if saved["id"]
+        .as_str()
+        .is_some_and(|id| settings::idle(state, project, id, &_lock).is_err())
+    {
+        return Ok(json!({"changed":false,"deferred":true}));
+    }
     let pause_manual = p["pauseManual"] == true
         && !queue_driven_mode(saved)
         && saved["queueState"] == "running"
@@ -1466,7 +1500,9 @@ fn close_sprint(
             continue;
         }
         let busy = settings::idle(state, project, task, lock).err();
-        let unresolved_git = !record["merge"].is_null() && record["merge"] != false
+        let unresolved_git = !record["merge"].is_null()
+            && record["merge"] != false
+            && !super::integration::beside::history_only(record)
             || !record["conflict"].is_null()
                 && record["conflict"] != false
                 && !matches!(record["conflict"].as_str(), Some("" | "none"))
@@ -1664,11 +1700,18 @@ fn set_project_profile(state: &Path, project: &str, p: &Value) -> Result<Value> 
         Value::String(id)
             if !id.is_empty()
                 && id.len() <= 40
-                && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') =>
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') =>
         {
             Some(id.clone())
         }
-        _ => return Err(refuse("invalid_profile", "Choose a saved profile, or follow the global default.")),
+        _ => {
+            return Err(refuse(
+                "invalid_profile",
+                "Choose a saved profile, or follow the global default.",
+            ))
+        }
     };
     let mut product = product(state, project)?;
     let before = files::held(&product);
@@ -1684,6 +1727,9 @@ fn set_project_profile(state: &Path, project: &str, p: &Value) -> Result<Value> 
 
 pub fn sprint(state: &Path, project: &str, p: &Value, root: Option<&Path>) -> Result<Value> {
     let _lock = Lock::new(state, "machine.lock")?;
+    if let Some(id) = p["sprintId"].as_str() {
+        settings::idle(state, project, id, &_lock)?;
+    }
     let mut product = product(state, project)?;
     let action = string(p, "action")?;
     if action == "project_profile" {
@@ -1940,6 +1986,15 @@ pub fn sprint(state: &Path, project: &str, p: &Value, root: Option<&Path>) -> Re
         if patch.contains_key("queueState") {
             for key in ["pauseKind", "questionExecutions", "automaticQueue"] {
                 sprint.as_object_mut().unwrap().remove(key);
+            }
+        }
+        if let Some(ids) = patch.get("taskIds").and_then(Value::as_array) {
+            if sprint["merge"]["state"] == "merged"
+                && sprint["taskIds"]
+                    .as_array()
+                    .is_some_and(|prior| ids.iter().any(|id| !prior.contains(id)))
+            {
+                super::sprint_materialize::before_adding_members(sprint);
             }
         }
         for (key, value) in patch {

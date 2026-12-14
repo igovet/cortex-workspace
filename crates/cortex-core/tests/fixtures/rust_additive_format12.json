@@ -204,6 +204,12 @@
     "sql": "CREATE INDEX runtime_events_configured_channel ON runtime_events(task_id,json_extract(payload_json,'$.channel_id'),id) WHERE type='NATIVE_SESSION_CONFIGURED' AND json_valid(payload_json)"
   },
   {
+    "name": "runtime_events_code_mode",
+    "type": "index",
+    "tbl_name": "runtime_events",
+    "sql": "CREATE INDEX runtime_events_code_mode ON runtime_events(task_id,json_extract(payload_json,'$.channel_id'),created_at)\n WHERE type IN ('NATIVE_COMMAND_STARTED','REPORT_PAGE_READ','NATIVE_PROJECT_WRITTEN') AND json_valid(payload_json)"
+  },
+  {
     "name": "runtime_events_worker_outcome",
     "type": "index",
     "tbl_name": "runtime_events",
@@ -346,5 +352,53 @@
     "type": "index",
     "tbl_name": "runtime_requests",
     "sql": "CREATE INDEX runtime_requests_handled_commands ON runtime_requests(task_id)\n WHERE operation IN ('command_run','outside_command','project_git')\n   AND json_extract(result_json,'$.settled') IS NOT 1 AND json_type(result_json,'$.handle')='object'"
+  },
+  {
+    "name": "runtime_read_projection",
+    "type": "table",
+    "tbl_name": "runtime_read_projection",
+    "sql": "CREATE TABLE runtime_read_projection (\n task_id TEXT PRIMARY KEY NOT NULL,\n event_id INTEGER NOT NULL,\n continuation_count INTEGER NOT NULL DEFAULT 0,\n latest_continuation_event_id INTEGER,\n latest_continuation_payload TEXT,\n completed_result_count INTEGER NOT NULL DEFAULT 0,\n completed_result_event_id INTEGER NOT NULL DEFAULT 0\n)"
+  },
+  {
+    "name": "runtime_read_projection_event",
+    "type": "index",
+    "tbl_name": "runtime_read_projection",
+    "sql": "CREATE INDEX runtime_read_projection_event\n ON runtime_read_projection(event_id, task_id)"
+  },
+  {
+    "name": "workspace_task_options_hot",
+    "type": "table",
+    "tbl_name": "workspace_task_options_hot",
+    "sql": "CREATE TABLE workspace_task_options_hot (\n task_id TEXT PRIMARY KEY NOT NULL REFERENCES workspace_task_options(task_id) ON DELETE CASCADE,\n options_json TEXT NOT NULL CHECK(json_valid(options_json))\n)"
+  },
+  {
+    "name": "runtime_read_projection_event_insert",
+    "type": "trigger",
+    "tbl_name": "runtime_events",
+    "sql": "CREATE TRIGGER runtime_read_projection_event_insert\nAFTER INSERT ON runtime_events\nBEGIN\n INSERT OR IGNORE INTO runtime_read_projection(task_id,event_id)\n   SELECT NEW.task_id,0\n   WHERE NOT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=NEW.task_id AND id<NEW.id);\n UPDATE runtime_read_projection SET\n   event_id=NEW.id,\n   continuation_count=continuation_count + CASE WHEN NEW.type='AUTOMATIC_CONTINUATION'\n     AND coalesce(json_extract(NEW.payload_json,'$.class'),'technical')='technical'\n     AND coalesce(json_extract(NEW.payload_json,'$.strategy'),'')<>'technical_consultation' THEN 1 ELSE 0 END,\n   latest_continuation_event_id=CASE WHEN NEW.type='AUTOMATIC_CONTINUATION' THEN NEW.id ELSE latest_continuation_event_id END,\n   latest_continuation_payload=CASE WHEN NEW.type='AUTOMATIC_CONTINUATION' THEN NEW.payload_json ELSE latest_continuation_payload END,\n   completed_result_count=completed_result_count + CASE WHEN NEW.type='TASK_STATE_CHANGED'\n     AND json_extract(NEW.payload_json,'$.state')='COMPLETED'\n     AND json_extract(NEW.payload_json,'$.previous') IS NOT 'COMPLETED' THEN 1 ELSE 0 END,\n   completed_result_event_id=CASE WHEN NEW.type='TASK_STATE_CHANGED'\n     AND json_extract(NEW.payload_json,'$.state')='COMPLETED'\n     AND json_extract(NEW.payload_json,'$.previous') IS NOT 'COMPLETED' THEN NEW.id ELSE completed_result_event_id END\n WHERE task_id=NEW.task_id AND NEW.id > event_id\n   AND event_id=coalesce((SELECT max(id) FROM runtime_events\n                          WHERE task_id=NEW.task_id AND id<NEW.id),0);\nEND"
+  },
+  {
+    "name": "runtime_read_projection_task_delete",
+    "type": "trigger",
+    "tbl_name": "runtime_tasks",
+    "sql": "CREATE TRIGGER runtime_read_projection_task_delete\nAFTER DELETE ON runtime_tasks\nBEGIN\n DELETE FROM runtime_read_projection WHERE task_id=OLD.task_id;\nEND"
+  },
+  {
+    "name": "workspace_task_options_hot_invalidate",
+    "type": "trigger",
+    "tbl_name": "workspace_task_options",
+    "sql": "CREATE TRIGGER workspace_task_options_hot_invalidate\nAFTER INSERT ON workspace_task_options\nBEGIN\n DELETE FROM workspace_task_options_hot WHERE task_id=NEW.task_id;\n INSERT INTO workspace_task_options_hot(task_id,options_json)\n SELECT NEW.task_id,json_remove(NEW.options_json,'$.attachments')\n WHERE json_valid(NEW.options_json);\nEND"
+  },
+  {
+    "name": "workspace_task_options_hot_invalidate_update",
+    "type": "trigger",
+    "tbl_name": "workspace_task_options",
+    "sql": "CREATE TRIGGER workspace_task_options_hot_invalidate_update\nAFTER UPDATE OF options_json ON workspace_task_options\nBEGIN\n DELETE FROM workspace_task_options_hot WHERE task_id=NEW.task_id;\n INSERT INTO workspace_task_options_hot(task_id,options_json)\n SELECT NEW.task_id,json_remove(NEW.options_json,'$.attachments')\n WHERE json_valid(NEW.options_json);\nEND"
+  },
+  {
+    "name": "workspace_task_options_hot_invalidate_delete",
+    "type": "trigger",
+    "tbl_name": "workspace_task_options",
+    "sql": "CREATE TRIGGER workspace_task_options_hot_invalidate_delete\nAFTER DELETE ON workspace_task_options\nBEGIN\n DELETE FROM workspace_task_options_hot WHERE task_id=OLD.task_id;\nEND"
   }
 ]

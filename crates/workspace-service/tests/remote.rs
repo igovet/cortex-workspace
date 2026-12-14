@@ -277,12 +277,20 @@ async fn scenario() {
         "remote_operation_refused"
     );
     assert_eq!(
-        err(call(&mut stream, "askpass.remember", json!({
-            "promptId":"abcd","password":"fixture","hours":8,
-        })).await),
+        err(call(
+            &mut stream,
+            "askpass.remember",
+            json!({
+                "promptId":"abcd","password":"fixture","hours":8,
+            })
+        )
+        .await),
         "remote_operation_refused"
     );
-    assert_eq!(call(&mut stream, "askpass.forget", json!({})).await["result"], json!({"forgotten":false}));
+    assert_eq!(
+        call(&mut stream, "askpass.forget", json!({})).await["result"],
+        json!({"forgotten":false})
+    );
     let on = owner(&service, "remote.sudo.set", json!({"allowed":true})).await;
     assert_eq!(on["sudoFromPhone"], true);
     assert_eq!(

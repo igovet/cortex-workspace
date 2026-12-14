@@ -35,6 +35,14 @@ export struct ShellSideRow {
     tile-index: int,
     icon: string,
     tone: string,
+    // A flat Active work row's caption (`.sb-row-meta`: its project).
+    caption: string,
+    // A project's signal (`.proj .sig`): a badge's count with `badge-icon`, or plain
+    // words when `badge-icon` is empty; `badge-tone` is `st-bad`, `st-warn`, `question`
+    // (the accent) or `muted`.
+    badge: string,
+    badge-icon: string,
+    badge-tone: string,
 }
 
 // The nine project tile colours (`.t1` .. `.t9`).
@@ -175,10 +183,12 @@ component ShellViewChoice inherits Rectangle {
     callback activated();
 
     height: root.touch-layout ? Typography.fit(Metrics.touch-segment) : Typography.fit(24px);
-    min-width: words.preferred-width + 20px;
-    preferred-width: self.min-width;
+    min-width: 0px;
+    horizontal-stretch: 1;
     border-radius: 6px;
     background: root.chosen ? Theme.raised : transparent;
+    border-width: root.chosen ? 1px : 0px;
+    border-color: Theme.line;
     accessible-role: button;
     accessible-label: root.label;
     accessible-checkable: true;
@@ -186,12 +196,15 @@ component ShellViewChoice inherits Rectangle {
     accessible-action-default => { root.activated(); }
 
     words := Text {
+        x: 6px;
+        width: max(0px, parent.width - 12px);
         text: root.label;
         font-family: Typography.ui-family;
-        font-size: root.touch-layout ? Typography.content-size : Typography.section-size;
+        font-size: root.touch-layout ? Typography.content-size : Typography.cap-size;
         color: root.chosen || hit.has-hover ? Theme.text : Theme.muted;
         horizontal-alignment: center;
         vertical-alignment: center;
+        overflow: elide;
         accessible-role: none;
     }
     key := FocusScope {
@@ -221,8 +234,8 @@ component ShellViewSwitch inherits Rectangle {
 
     border-radius: 8px;
     background: Theme.tab-strip;
-    min-width: row.preferred-width;
-    preferred-width: row.preferred-width;
+    min-width: 0px;
+    horizontal-stretch: 1;
     height: row.preferred-height;
     accessible-role: groupbox;
     accessible-label: "Sidebar view";
@@ -241,6 +254,63 @@ component ShellViewSwitch inherits Rectangle {
             touch-layout: root.touch-layout;
             activated => { root.selected("active"); }
         }
+    }
+}
+
+// `.sidebar-e .sb-view-head`: always in view above the list: 4 px below the places,
+// 36 px tall with 2 px 8 px padding and a bottom rule; the Projects / Active work switch
+// takes the room, then Sort projects and Add project (28 px `.ib`, 44 px on a touch
+// layout). The native app has no sort menu and no project picker yet, so both are off
+// with their reason.
+export component ShellViewHead inherits VerticalLayout {
+    in property <string> view-id;
+    in property <bool> touch-layout;
+    callback view-selected(string);
+
+    padding-top: 4px;
+    // 36 px with the rule (`box-sizing: border-box`).
+    HorizontalLayout {
+        height: root.touch-layout ? 51px : 35px;
+        padding-top: 2px;
+        padding-bottom: 2px;
+        padding-left: 8px;
+        padding-right: 8px;
+        spacing: 2px;
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 1;
+            ShellViewSwitch {
+                current-id: root.view-id;
+                touch-layout: root.touch-layout;
+                selected(id) => { root.view-selected(id); }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            ShellBareIcon {
+                label: "Sort projects";
+                icon: ShellIcons.sort;
+                size: root.touch-layout ? Metrics.touch-target : 28px;
+                enabled: false;
+                disabled-reason: "Sorting projects is not in the native app yet.";
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            ShellBareIcon {
+                label: "Add project";
+                icon: ShellIcons.plus;
+                size: root.touch-layout ? Metrics.touch-target : 28px;
+                enabled: false;
+                disabled-reason: "Adding a project needs the project picker, which the native app does not have yet.";
+            }
+        }
+    }
+    Rectangle {
+        height: 1px;
+        background: Theme.line;
     }
 }
 
@@ -294,11 +364,20 @@ export component ShellSideRowView inherits VerticalLayout {
     in property <bool> touch-layout;
     in property <string> view-id;
     in property <bool> in-view: true;
+    // A project row that follows another project's group (`.proj-group + .proj-group`).
+    in property <bool> follows-group;
     callback activated();
     callback toggled();
     callback view-selected(string);
 
-    private property <length> row-height: root.touch-layout ? Metrics.touch-row : Typography.fit(30px);
+    // `.sidebar-e .proj-group + .proj-group { margin-top: 2px }`: consecutive project
+    // groups keep 2 px apart, in both layouts.
+    padding-top: root.follows-group && root.item.kind == ShellSideKind.project ? 2px : 0px;
+    // `.sidebar-e .proj`, `.task-row-actions > .task-row` and `.task-row.all`: 32 px.
+    private property <length> row-height: root.touch-layout ? Metrics.touch-row : Typography.fit(32px);
+    // `.sb-scroll > section { margin-inline-end: 10px }` (none on a phone).
+    padding-right: root.touch-layout || root.item.kind == ShellSideKind.pinned
+        || root.item.kind == ShellSideKind.heading ? 0px : 10px;
     // `.sb-row-state > .i`: `st-run` while working, the accent for what waits on the owner
     // (`.sb-row-state > .i.st-warn`), else the fact's tone; a toneless mark takes the
     // row's ink. Pinned and sprint marks are `.faint`.
@@ -311,6 +390,10 @@ export component ShellSideRowView inherits VerticalLayout {
         : root.item.tone == "st-bad" ? StatusStyles.for-kind(StatusKind.danger).color
         : root.item.tone == "st-merge" ? StatusStyles.for-kind(StatusKind.merged).color
         : root.item.tone == "st-idle" ? StatusStyles.for-kind(StatusKind.idle).color : Theme.secondary;
+    private property <color> badge-ink: root.item.badge-tone == "question" ? Theme.accent
+        : root.item.badge-tone == "st-bad" ? StatusStyles.for-kind(StatusKind.danger).color
+        : root.item.badge-tone == "st-warn" ? StatusStyles.for-kind(StatusKind.warning).color
+        : Theme.muted;
 
     // The list is not read yet.
     if root.item.kind == ShellSideKind.loading: KitSkeleton {
@@ -335,34 +418,7 @@ export component ShellSideRowView inherits VerticalLayout {
             accessible-role: none;
         }
     }
-    // `.sidebar-e .sb-view-head`: the Projects / Active work switch and Sort projects
-    // (14 px 4 px 4 px 10 px, pulled 8 px out to the start and 2 px in at the end).
-    if root.item.kind == ShellSideKind.view-head: HorizontalLayout {
-        padding-top: 14px;
-        padding-bottom: 4px;
-        padding-left: 2px;
-        padding-right: 2px;
-        spacing: 2px;
-        min-height: root.touch-layout ? 62px : 48px;
-        ShellViewSwitch {
-            current-id: root.view-id;
-            touch-layout: root.touch-layout;
-            selected(id) => { root.view-selected(id); }
-        }
-        Rectangle { horizontal-stretch: 1; }
-        // The webview's Sort projects menu (m-sort); the native app has no menu for it yet.
-        VerticalLayout {
-            alignment: center;
-            horizontal-stretch: 0;
-            ShellBareIcon {
-                label: "Sort projects";
-                icon: ShellIcons.sort;
-                size: root.touch-layout ? Metrics.touch-target : 30px;
-                enabled: false;
-                disabled-reason: "Sorting projects is not in the native app yet.";
-            }
-        }
-    }
+    // The view head row draws nothing here: `ShellViewHead` stands above the list.
     // `.ws-side-empty`.
     if root.item.kind == ShellSideKind.empty: Text {
         text: root.item.title;
@@ -379,7 +435,6 @@ export component ShellSideRowView inherits VerticalLayout {
     // :not(:focus-within) .proj-x { opacity: 0 }`).
     if root.item.kind == ShellSideKind.project: HorizontalLayout {
         height: root.row-height;
-        padding-top: 2px;
         spacing: 0px;
         project-row := ShellPressRow {
             horizontal-stretch: 1;
@@ -423,6 +478,34 @@ export component ShellSideRowView inherits VerticalLayout {
                     horizontal-stretch: 1;
                     accessible-role: none;
                 }
+                // `.proj .sig`: 12 px/18 px, 14 px before the row's end (none on a
+                // phone); a badge is its 14 px icon, 4 px, and the count at 600 in the
+                // signal's colour (`:has(.i-question)` the accent).
+                if root.item.badge != "": HorizontalLayout {
+                    horizontal-stretch: 0;
+                    spacing: 4px;
+                    padding-right: root.touch-layout ? 0px : 8px;
+                    accessible-role: none;
+                    if root.item.badge-icon != "": VerticalLayout {
+                        alignment: center;
+                        ShellGlyph {
+                            icon: ShellIcons.for-mark(root.item.badge-icon);
+                            box: ShellIcons.box-of(root.item.badge-icon);
+                            line: ShellIcons.line-of(root.item.badge-icon);
+                            size: 14px;
+                            ink: root.badge-ink;
+                        }
+                    }
+                    Text {
+                        text: root.item.badge;
+                        font-family: Typography.ui-family;
+                        font-size: Typography.cap-size;
+                        font-weight: root.item.badge-icon != "" ? Typography.group-weight : Typography.regular-weight;
+                        color: root.badge-ink;
+                        vertical-alignment: center;
+                        accessible-role: none;
+                    }
+                }
                 if root.item.unseen: VerticalLayout {
                     alignment: center;
                     horizontal-stretch: 0;
@@ -444,17 +527,23 @@ export component ShellSideRowView inherits VerticalLayout {
     // from the end, where the webview keeps the row's menu button.
     if root.item.kind == ShellSideKind.task || root.item.kind == ShellSideKind.sprint
         || root.item.kind == ShellSideKind.pinned: task-row := ShellPressRow {
-        height: root.row-height;
+        // `.task-row.flat`: an Active work row is 42 px (52 px on a phone), 10 px in
+        // (14 px on a phone): the title line and the project caption line.
+        height: root.item.caption == "" ? root.row-height
+            : root.touch-layout ? 52px : Typography.fit(42px);
         current: root.item.current;
         touch-layout: root.touch-layout;
         spoken: root.item.spoken;
         activated => { root.activated(); }
         HorizontalLayout {
-            padding-left: root.item.kind == ShellSideKind.pinned ? 8px : root.item.nested ? 46px : 34px;
+            padding-left: root.item.kind == ShellSideKind.pinned ? 8px
+                : root.item.caption != "" ? (root.touch-layout ? 14px : 10px)
+                : root.item.nested ? 46px : 34px;
             padding-right: 34px;
             spacing: 8px;
             VerticalLayout {
-                alignment: center;
+                alignment: root.item.caption != "" ? start : center;
+                padding-top: root.item.caption != "" ? (task-row.height - 36px) / 2 + 3.5px : 0px;
                 horizontal-stretch: 0;
                 // `.i-working` is a filled 5.2 px dot (r 2.6 in the 16 px box).
                 if root.item.icon == "working": Rectangle {
@@ -475,7 +564,7 @@ export component ShellSideRowView inherits VerticalLayout {
                     ink: root.mark-ink;
                 }
             }
-            Text {
+            if root.item.caption == "": Text {
                 text: root.item.title;
                 font-family: Typography.ui-family;
                 font-size: Typography.ui-size;
@@ -485,6 +574,34 @@ export component ShellSideRowView inherits VerticalLayout {
                 overflow: elide;
                 horizontal-stretch: 1;
                 accessible-role: none;
+            }
+            // `.sb-row-title` of a flat row: the 21 px title line over the 15 px caption
+            // line (12 px, faint), centred together in the row.
+            if root.item.caption != "": VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 1;
+                spacing: 0px;
+                Text {
+                    height: 21px;
+                    text: root.item.title;
+                    font-family: Typography.ui-family;
+                    font-size: Typography.ui-size;
+                    font-weight: root.item.unseen ? Typography.group-weight : Typography.regular-weight;
+                    color: root.item.current || root.item.unseen || task-row.hovered ? Theme.text : Theme.secondary;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    accessible-role: none;
+                }
+                Text {
+                    height: 15px;
+                    text: root.item.caption;
+                    font-family: Typography.ui-family;
+                    font-size: Typography.cap-size;
+                    color: Theme.muted;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    accessible-role: none;
+                }
             }
             if root.item.kind == ShellSideKind.sprint && root.item.word != "": Text {
                 text: root.item.word;
@@ -633,11 +750,18 @@ export component ShellSideList inherits KitScroller {
     block-gap: 0px;
     narrow: true;
 
+    // `.sidebar-e .sb-scroll { padding-top: 2px }`.
+    Rectangle { height: 2px; }
     for row[i] in root.rows: ShellSideRowView {
         item: row;
         touch-layout: root.touch-layout;
         view-id: root.view-id;
         in-view: root.in-view;
+        // The row above belongs to a project's group: its project, sprint, task or All row.
+        follows-group: i > 0 && (root.rows[i - 1].kind == ShellSideKind.project
+            || root.rows[i - 1].kind == ShellSideKind.sprint
+            || root.rows[i - 1].kind == ShellSideKind.task
+            || root.rows[i - 1].kind == ShellSideKind.all);
         activated => { root.row-activated(i); }
         toggled => { root.row-toggled(i); }
         view-selected(id) => { root.view-selected(id); }

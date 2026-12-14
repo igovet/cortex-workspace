@@ -1002,11 +1002,12 @@ pub(in crate::machine) fn assistant_mcp_delta(saved: Option<&Value>, proposed: &
         "changed":changed,"referenceOnly":reference_only,"proposalOnly":proposal_only})
 }
 
-/// Compare portable routing/default fields and summarize private registry sections.
-pub(in crate::machine) fn assistant_reference(
+/// The token-checked saved `infinity` entry. The quota compiler and the section
+/// comparison read this one snapshot, so a mapping can never come from a
+/// different revision than the comparison.
+pub(in crate::machine) fn assistant_reference_entry(
     config: &crate::Config,
     tokens: &Value,
-    proposed_mcp: &Value,
 ) -> Result<Option<Value>> {
     let folder = reader::owner_folder(config)?;
     let bytes = reader::read_plain(&folder.join("routing-profiles.json"), true)?;
@@ -1019,9 +1020,15 @@ pub(in crate::machine) fn assistant_reference(
         return Ok(None);
     };
     let (_, parsed) = parse(Some(&bytes))?;
-    let Some(entry) = parsed["document"]["profiles"].get("infinity") else {
-        return Ok(None);
-    };
+    Ok(parsed["document"]["profiles"].get("infinity").cloned())
+}
+
+/// Compare portable routing/default fields and summarize private registry sections.
+pub(in crate::machine) fn assistant_reference(
+    entry: Option<&Value>,
+    proposed_mcp: &Value,
+) -> Option<Value> {
+    let entry = entry?;
     let settings = &entry["settings"];
     let mut routing = json!({});
     for k in [
@@ -1052,13 +1059,13 @@ pub(in crate::machine) fn assistant_reference(
             }
         }
     }
-    Ok(Some(json!({"routing":routing,
+    Some(json!({"routing":routing,
     "coordinator":settings["user_defaults"]["defaults"]["coordinator"],
     "mcpDelta":assistant_mcp_delta(settings.get("mcp_servers"), proposed_mcp),
     "connectionLimits":settings["connections"].as_object().map(|saved| {
         saved.iter().map(|(id, rule)| (id.clone(), rule["max_concurrent_sessions"].clone()))
             .collect::<serde_json::Map<_, _>>()
-    })})))
+    })}))
 }
 
 /// Capture a validated candidate without first installing it on the machine.

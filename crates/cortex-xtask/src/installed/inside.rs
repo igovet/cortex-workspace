@@ -387,10 +387,8 @@ pub fn run(
                      FROM runtime_events ORDER BY id",
                 )
                 .unwrap_or_else(|e| e);
-                let _ = std::fs::write(
-                    format!("/evidence/failure-runtime-events-{name}.log"),
-                    rows,
-                );
+                let _ =
+                    std::fs::write(format!("/evidence/failure-runtime-events-{name}.log"), rows);
             }
         }
         let fixture_error = std::fs::read_to_string(project.join("fixture-error")).ok();

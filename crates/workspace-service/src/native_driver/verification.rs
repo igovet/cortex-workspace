@@ -41,6 +41,12 @@ pub(crate) async fn with_shutdown<F: std::future::Future>(
 }
 
 #[cfg(test)]
+tokio::task_local! {
+    pub(crate) static BEFORE_DURABLE_START: std::sync::Arc<dyn Fn(&[String]) + Send + Sync>;
+    pub(crate) static BEFORE_PROCESS_SPAWN: Box<dyn Fn(&std::process::Command) + Send + Sync>;
+}
+
+#[cfg(test)]
 mod shutdown_admission_regressions {
     use super::*;
 
@@ -57,6 +63,926 @@ mod shutdown_admission_regressions {
         let (stop, _) = watch::channel(false);
         let receiver = stop.subscribe();
         assert!(admit_launch(Some(&receiver)).is_ok());
+    }
+
+    use std::{path::PathBuf, sync::Arc, time::Duration};
+
+    const TASK: &str = "verification-restart";
+    const MARKERS: [&str; 3] = ["prefix-first", "prefix-second", "suffix"];
+
+    /// A repository the verifier can bind, with a quiet, isolated Git config.
+    fn fixture_git(checkout: &std::path::Path, args: &[&str]) {
+        let output = std::process::Command::new("/usr/bin/git")
+            .current_dir(checkout)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args([
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    struct Project(PathBuf);
+
+    impl Project {
+        fn new() -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "cortex-verification-restart-{}",
+                native_effects::identity().unwrap()
+            ));
+            std::fs::create_dir(&root).unwrap();
+            std::fs::create_dir(root.join("project")).unwrap();
+            // The ordinary verifier grants existing ignored build directories.
+            std::fs::create_dir(root.join("project/target")).unwrap();
+            std::fs::create_dir(root.join("proc")).unwrap();
+            std::fs::write(root.join("project/input"), "reviewed input\n").unwrap();
+            std::fs::write(root.join("project/.gitignore"), "/target/\n").unwrap();
+            std::fs::write(root.join("project/target/.keep"), "").unwrap();
+            let checkout = root.join("project");
+            fixture_git(&checkout, &["init", "-q"]);
+            fixture_git(&checkout, &["add", "input", ".gitignore"]);
+            fixture_git(&checkout, &["commit", "-qm", "Fixture"]);
+            Self(root)
+        }
+
+        fn effects(&self) -> String {
+            std::fs::read_to_string(self.0.join("project/target/restart-markers")).unwrap()
+        }
+
+        async fn open(&self) -> (Arc<crate::Service>, Arc<crate::native_runtime::Runtime>) {
+            let service = crate::Service::bind_native(
+                crate::Config {
+                    runtime_dir: self.0.join("runtime"),
+                    state_dir: self.0.join("state"),
+                    allowed_root: self.0.clone(),
+                    launch: crate::LaunchSpec::bare(),
+                    request_timeout: Duration::from_secs(2),
+                    shutdown_timeout: Duration::from_secs(2),
+                    event_capacity: 32,
+                },
+                Arc::new(crate::native_runtime::UnqualifiedRoutes),
+            )
+            .await
+            .unwrap();
+            let registered = service
+                .register(&self.0.join("project"), "Verifier fixture")
+                .await
+                .unwrap();
+            let id = registered["projectId"].as_str().unwrap();
+            service
+                .activate_inner(id, &self.0.join("proc"))
+                .await
+                .unwrap();
+            let runtime = service.state.lock().await.native[id].clone();
+            (service, runtime)
+        }
+    }
+
+    impl Drop for Project {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    async fn seed(host: &NativeHost, failed: bool) -> (OwnerEpoch, i64) {
+        let owner = host
+            .create(
+                TASK.into(),
+                "Verify across shutdown".into(),
+                "fixture-owner".into(),
+            )
+            .await
+            .unwrap();
+        let digest = native_effects::observe(host.root.clone())
+            .await
+            .unwrap()
+            .project_digest
+            .unwrap();
+        let mut commands = MARKERS.map(|marker| {
+            [
+                "/bin/sh",
+                "-c",
+                r#"printf 'effect:%s\n' "$1" | tee -a target/restart-markers"#,
+                "restart-fixture",
+                marker,
+            ]
+        });
+        if failed {
+            commands[1][2] = "printf 'effect:%s\\n' \"$1\" | tee -a target/restart-markers; exit 7";
+        }
+        let revision = recv(
+            host.executor
+                .write(move |db| {
+                    db.execute(
+                        "UPDATE runtime_tasks SET state='VERIFYING',plan_json=? WHERE task_id=?",
+                        (
+                            json!({"tasks":[],"verification":commands}).to_string(),
+                            TASK,
+                        ),
+                    )?;
+                    let revision = domain::task_tx(db, TASK)?.1;
+                    lifecycle::event_tx(
+                        db,
+                        TASK,
+                        "REVIEW_NOT_REQUIRED",
+                        json!({"revision":revision,"revision_digest":digest}),
+                    )?;
+                    Ok(revision)
+                })
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        (owner, revision)
+    }
+
+    fn gate() -> (
+        impl Fn() + Send + Sync + 'static,
+        tokio::sync::oneshot::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (entered, reached) = tokio::sync::oneshot::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        let gate = std::sync::Mutex::new(Some((entered, blocked)));
+        (
+            move || {
+                let (entered, blocked) = gate.lock().unwrap().take().expect("suffix tried twice");
+                entered.send(()).unwrap();
+                blocked.recv_timeout(Duration::from_secs(30)).unwrap();
+            },
+            reached,
+            release,
+        )
+    }
+
+    async fn quiesce_at_gate(
+        service: Arc<crate::Service>,
+        reached: tokio::sync::oneshot::Receiver<()>,
+        release: std::sync::mpsc::Sender<()>,
+    ) {
+        tokio::time::timeout(Duration::from_secs(30), reached)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut stop = service.runtime_shutdown.subscribe();
+        let shutdown = tokio::spawn(async move { service.stop().await.unwrap() });
+        tokio::time::timeout(Duration::from_secs(10), stop.wait_for(|v| *v))
+            .await
+            .unwrap()
+            .unwrap();
+        release.send(()).unwrap();
+        shutdown.await.unwrap();
+    }
+
+    async fn events(host: &NativeHost, kind: &'static str) -> Vec<Value> {
+        task_events(host, TASK, kind).await
+    }
+
+    async fn task_events(host: &NativeHost, task: &'static str, kind: &'static str) -> Vec<Value> {
+        recv(
+            host.executor
+                .read(move |db| {
+                    let mut query = db.prepare(
+                "SELECT payload_json FROM runtime_events WHERE task_id=? AND type=? ORDER BY id"
+            )?;
+                    let rows = query.query_map((task, kind), |row| row.get::<_, String>(0))?;
+                    rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
+                })
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn settled_verification_rechecks_once_before_the_next_decision() {
+        for failed in [false, true] {
+            let project = Project::new();
+            let (service, runtime) = project.open().await;
+            let host = &runtime.host;
+            let (owner, _) = seed(host, failed).await;
+            let advance = || host.advance_step(TASK.into(), owner.clone(), true);
+
+            assert_eq!(advance().await.unwrap(), json!({"recheck":true}));
+            let passes = events(host, "VERIFICATION_PASSED").await;
+            let failures = events(host, "VERIFICATION_FAILED").await;
+            assert_eq!(passes.len(), usize::from(!failed));
+            assert_eq!(failures.len(), usize::from(failed));
+            if failed {
+                assert!(failures[0]["checks"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|check| check["exit_code"] == 7));
+            }
+            let starts = events(host, "NATIVE_COMMAND_STARTED").await;
+            assert!(!starts.is_empty());
+            let effects = project.effects();
+            let next = if failed {
+                json!({"state":"PLANNING"})
+            } else {
+                json!({"state":"RECONCILING","coordinator":true})
+            };
+            for _ in 0..2 {
+                assert_eq!(advance().await.unwrap(), next);
+            }
+            assert_eq!(events(host, "VERIFICATION_PASSED").await, passes);
+            assert_eq!(events(host, "VERIFICATION_FAILED").await, failures);
+            assert_eq!(events(host, "NATIVE_COMMAND_STARTED").await, starts);
+            assert_eq!(project.effects(), effects);
+            assert!(events(host, "USER_QUESTION_REQUESTED").await.is_empty());
+
+            service.stop().await.unwrap();
+            release_service(service, runtime).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn verification_backoff_does_not_launch_a_check_or_request_a_decision() {
+        let project = Project::new();
+        let (service, runtime) = project.open().await;
+        let host = &runtime.host;
+        let (owner, _) = seed(host, false).await;
+        recv(
+            host.executor
+                .write(|db| {
+                    let argv: String = db.query_row(
+                        "SELECT json_extract(plan_json,'$.verification[0]') FROM runtime_tasks
+                         WHERE task_id=?",
+                        [TASK],
+                        |row| row.get(0),
+                    )?;
+                    completion::record_verification_wait_tx(
+                        db,
+                        TASK,
+                        &serde_json::from_str(&argv)?,
+                        "incomplete",
+                        &json!([]),
+                        unix_now()?,
+                        completion::VerificationRetryEvidence {
+                            deterministic: None,
+                            remaining_commands: &[],
+                        },
+                    )
+                })
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+        // Observe the wait via the non-polling advance entry, without sleeping
+        // through backoff or making a real verifier fail for this fixture.
+        for _ in 0..2 {
+            let step = host.advance(TASK.into(), owner.clone()).await.unwrap();
+            assert_eq!(step["state"], "VERIFYING");
+            assert_eq!(step["verificationWait"], true);
+            assert_eq!(step["recheck"], false);
+            assert!(step["retryInSeconds"].as_u64().unwrap() > 0);
+        }
+        assert_eq!(events(host, "VERIFICATION_ENVIRONMENT_WAIT").await.len(), 1);
+        for kind in [
+            "NATIVE_COMMAND_STARTED",
+            "VERIFICATION_PASSED",
+            "VERIFICATION_FAILED",
+            "USER_QUESTION_REQUESTED",
+        ] {
+            assert!(events(host, kind).await.is_empty(), "{kind}");
+        }
+        assert!(!project.0.join("project/target/restart-markers").exists());
+
+        service.stop().await.unwrap();
+        release_service(service, runtime).await;
+    }
+
+    async fn start_and_stop(
+        service: Arc<crate::Service>,
+        host: &NativeHost,
+        spawn_boundary: bool,
+        failed: bool,
+    ) {
+        let (owner, revision) = seed(host, failed).await;
+        let (block, reached, release) = gate();
+        let verify = host.verify_plan(TASK, &owner, revision);
+        let verify = async {
+            if spawn_boundary {
+                BEFORE_PROCESS_SPAWN
+                    .scope(
+                        Box::new(move |cmd| {
+                            if cmd.get_args().any(|arg| arg == MARKERS[2]) {
+                                block();
+                            }
+                        }),
+                        verify,
+                    )
+                    .await
+            } else {
+                BEFORE_DURABLE_START
+                    .scope(
+                        Arc::new(move |argv| {
+                            if argv.iter().any(|arg| arg == MARKERS[2]) {
+                                block();
+                            }
+                        }),
+                        verify,
+                    )
+                    .await
+            }
+        };
+        let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let spawned = observed.clone();
+        let verify = native_effects::PROCESS_SPAWN_OBSERVER.scope(
+            Box::new(move |cmd| {
+                for arg in cmd.get_args() {
+                    if MARKERS.iter().any(|marker| arg == *marker) {
+                        spawned
+                            .lock()
+                            .unwrap()
+                            .push(arg.to_str().unwrap().to_owned());
+                    }
+                }
+            }),
+            verify,
+        );
+        // The spawn hook parks the verifier's polling thread. Drive shutdown in a
+        // separate task so it can close the watch and release either gate.
+        let shutdown = tokio::spawn(quiesce_at_gate(service, reached, release));
+        let outcome = verify.await;
+        shutdown.await.unwrap();
+        assert_eq!(
+            outcome.err().expect("verification ignored quiesce").code(),
+            SERVICE_STOPPED
+        );
+        assert_eq!(*observed.lock().unwrap(), &MARKERS[..2]);
+    }
+
+    async fn release_service(
+        service: Arc<crate::Service>,
+        runtime: Arc<crate::native_runtime::Runtime>,
+    ) {
+        tokio::task::spawn_blocking(move || drop((runtime, service)))
+            .await
+            .unwrap();
+    }
+
+    async fn wait_for_event(host: &NativeHost, kind: &'static str) -> Vec<Value> {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let found = events(host, kind).await;
+                if !found.is_empty() {
+                    return found;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_fences_queued_durable_admission_and_replacement_runs_only_the_suffix() {
+        let project = Project::new();
+        let (service, outgoing) = project.open().await;
+        start_and_stop(service.clone(), &outgoing.host, false, false).await;
+        let starts = events(&outgoing.host, "NATIVE_COMMAND_STARTED").await;
+        let finishes = events(&outgoing.host, "NATIVE_COMMAND_FINISHED").await;
+        assert_eq!(starts.len(), 2);
+        assert_eq!(finishes.len(), 2);
+        assert_eq!(
+            project.effects(),
+            "effect:prefix-first\neffect:prefix-second\n"
+        );
+        let checkpoint_run = starts[0]["verificationRun"].as_str().unwrap().to_owned();
+        let checkpoint: Value = recv(
+            outgoing.host.executor.read(move |db| {
+                let raw: String = db.query_row(
+                    "SELECT result_json FROM runtime_requests
+                     WHERE task_id=? AND actor='native-verifier'
+                       AND operation='native_verification_intent' AND request_key=?",
+                    (TASK, checkpoint_run),
+                    |row| row.get(0),
+                )?;
+                Ok(serde_json::from_str::<Value>(&raw)?["prefix"].clone())
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(checkpoint.as_array().unwrap().len(), 2);
+        for (i, marker) in MARKERS[..2].iter().enumerate() {
+            assert_eq!(finishes[i]["receipt"]["tool_call_ref"], starts[i]["ref"]);
+            assert_eq!(
+                finishes[i]["receipt"]["observation"]["stdout"],
+                format!("effect:{marker}\n")
+            );
+            assert_eq!(finishes[i]["receipt"]["observation"]["exit_code"], 0);
+        }
+        let run = starts[0]["verificationRun"].as_str().unwrap();
+        assert_eq!(
+            events(&outgoing.host, "NATIVE_VERIFICATION_INTERRUPTED").await,
+            [json!({"run":run,"index":2,"reason":SERVICE_STOPPED})]
+        );
+        assert!(events(&outgoing.host, "VERIFICATION_PASSED")
+            .await
+            .is_empty());
+        release_service(service, outgoing).await;
+
+        let (service, incoming) = project.open().await;
+        let pass = wait_for_event(&incoming.host, "VERIFICATION_PASSED").await;
+        assert_eq!(pass.len(), 1);
+        let all_starts = events(&incoming.host, "NATIVE_COMMAND_STARTED").await;
+        let all_finishes = events(&incoming.host, "NATIVE_COMMAND_FINISHED").await;
+        assert_eq!(all_starts.len(), 3);
+        assert_eq!(all_finishes.len(), 3);
+        assert_eq!(
+            project.effects(),
+            "effect:prefix-first\neffect:prefix-second\neffect:suffix\n"
+        );
+        assert_eq!(&all_starts[..2], &starts);
+        assert_eq!(&all_finishes[..2], &finishes);
+        assert_ne!(all_starts[2]["verificationRun"], run);
+        assert_eq!(all_starts[2]["verificationIndex"], 2);
+        assert_eq!(
+            all_finishes[2]["receipt"]["tool_call_ref"],
+            all_starts[2]["ref"]
+        );
+        assert_eq!(
+            all_finishes[2]["receipt"]["observation"]["stdout"],
+            "effect:suffix\n"
+        );
+        for (check, start) in pass[0]["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip(&all_starts)
+        {
+            assert_eq!(check["receipt_ref"], start["ref"]);
+        }
+        assert_eq!(
+            pass[0]["checks"].as_array().unwrap().len(),
+            all_starts.len()
+        );
+        let run = run.to_owned();
+        let retired = recv(
+            incoming
+                .host
+                .executor
+                .read(move |db| {
+                    verification_request(
+                        db,
+                        TASK,
+                        "native-verifier-finish",
+                        "native_verification_finished",
+                        &run,
+                    )
+                })
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(retired["outcome"], "unknown");
+        service.stop().await.unwrap();
+        release_service(service, incoming).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_after_verifier_admission_prevents_subprocess_spawn() {
+        let project = Project::new();
+        let (service, outgoing) = project.open().await;
+        start_and_stop(service.clone(), &outgoing.host, true, false).await;
+        let starts = events(&outgoing.host, "NATIVE_COMMAND_STARTED").await;
+        let finishes = events(&outgoing.host, "NATIVE_COMMAND_FINISHED").await;
+        assert_eq!(
+            starts.len(),
+            3,
+            "the spawn gate must be after durable admission"
+        );
+        assert_eq!(finishes.len(), 3);
+        assert_eq!(finishes[2]["receipt"]["tool_call_ref"], starts[2]["ref"]);
+        assert_eq!(
+            finishes[2]["receipt"]["observation"]["failure"],
+            SERVICE_STOPPED
+        );
+        assert_eq!(finishes[2]["receipt"]["observation"]["complete"], false);
+        assert_eq!(
+            events(&outgoing.host, "NATIVE_VERIFICATION_INTERRUPTED")
+                .await
+                .len(),
+            1
+        );
+        release_service(service, outgoing).await;
+
+        let (service, incoming) = project.open().await;
+        wait_for_event(&incoming.host, "NATIVE_RECOVERY_REQUIRED").await;
+        assert_eq!(
+            events(&incoming.host, "NATIVE_COMMAND_STARTED").await,
+            starts
+        );
+        assert_eq!(
+            events(&incoming.host, "NATIVE_COMMAND_FINISHED").await,
+            finishes
+        );
+        assert_eq!(
+            project.effects(),
+            "effect:prefix-first\neffect:prefix-second\n"
+        );
+        assert!(events(&incoming.host, "VERIFICATION_PASSED")
+            .await
+            .is_empty());
+        service.stop().await.unwrap();
+        release_service(service, incoming).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn replacement_holds_stale_incomplete_and_failed_prefixes() {
+        // A durable checkpoint the replacement must also refuse: its bounded
+        // length, this run's exact identities and their verification order.
+        for control in [
+            "stale",
+            "incomplete",
+            "failed",
+            "overlength",
+            "unmatched",
+            "reordered",
+        ] {
+            let project = Project::new();
+            let (service, outgoing) = project.open().await;
+            start_and_stop(service.clone(), &outgoing.host, false, control == "failed").await;
+            let starts = events(&outgoing.host, "NATIVE_COMMAND_STARTED").await;
+            let finishes = events(&outgoing.host, "NATIVE_COMMAND_FINISHED").await;
+            assert_eq!(starts.len(), 2);
+            assert_eq!(finishes.len(), 2);
+            let key = format!("{}:1", starts[1]["verificationRun"].as_str().unwrap());
+            match control {
+                "failed" => assert_eq!(finishes[1]["receipt"]["observation"]["exit_code"], 7),
+                "stale" | "incomplete" => {
+                    recv(outgoing.host.executor.write(move |db| {
+                        let patch = if control == "stale" {
+                            json!({"observed_checkout_digest":"different-inputs"})
+                        } else {
+                            json!({"observation":{"complete":false}})
+                        };
+                        assert_eq!(db.execute("UPDATE runtime_requests SET result_json=json_patch(result_json,?1)
+                            WHERE task_id=?2 AND actor='native-verifier-output' AND request_key=?3",
+                            (patch.to_string(), TASK, key))?, 1);
+                        Ok(())
+                    }).unwrap()).await.unwrap();
+                }
+                _ => {
+                    let run = starts[0]["verificationRun"].as_str().unwrap().to_owned();
+                    let retained = |index: usize| format!("{run}:{index}");
+                    // Serialized from the production type so these controls reach
+                    // the durable length, identity and order guards instead of
+                    // failing JSON decoding before the validation under test.
+                    let checkpoint: Vec<(usize, String)> = match control {
+                        "overlength" => (0..4).map(|index| (index, retained(index))).collect(),
+                        "unmatched" => (0..3).map(|index| (index, retained(index))).collect(),
+                        _ => vec![(1, retained(1)), (0, retained(0))],
+                    };
+                    let serialized = serde_json::to_string(&checkpoint).unwrap();
+                    recv(outgoing.host.executor.write(move |db| {
+                        assert_eq!(db.execute(
+                            "UPDATE runtime_requests SET result_json=json_set(result_json,'$.prefix',json(?1))
+                             WHERE task_id=?2 AND actor='native-verifier'
+                               AND operation='native_verification_intent' AND request_key=?3",
+                            (&serialized, TASK, run.as_str()),
+                        )?, 1);
+                        let stored: String = db.query_row(
+                            "SELECT json_extract(result_json,'$.prefix') FROM runtime_requests
+                             WHERE task_id=?1 AND actor='native-verifier'
+                               AND operation='native_verification_intent' AND request_key=?2",
+                            (TASK, run.as_str()),
+                            |row| row.get(0),
+                        )?;
+                        let stored: Vec<(usize, String)> = serde_json::from_str(&stored)
+                            .expect("the persisted prefix must decode as the production type");
+                        assert_eq!(stored, checkpoint, "{control}");
+                        Ok(())
+                    }).unwrap()).await.unwrap();
+                }
+            }
+            release_service(service, outgoing).await;
+
+            let (service, incoming) = project.open().await;
+            let recovery = wait_for_event(&incoming.host, "NATIVE_RECOVERY_REQUIRED").await;
+            assert_eq!(
+                recovery.last().unwrap()["reason"],
+                "native_verification_outcome_unknown",
+                "{control}"
+            );
+            assert_eq!(
+                events(&incoming.host, "NATIVE_COMMAND_STARTED").await,
+                starts,
+                "{control}"
+            );
+            assert_eq!(
+                events(&incoming.host, "NATIVE_COMMAND_FINISHED").await,
+                finishes,
+                "{control}"
+            );
+            assert_eq!(
+                project.effects(),
+                "effect:prefix-first\neffect:prefix-second\n",
+                "{control}"
+            );
+            assert!(
+                events(&incoming.host, "VERIFICATION_PASSED")
+                    .await
+                    .is_empty(),
+                "{control}"
+            );
+            service.stop().await.unwrap();
+            release_service(service, incoming).await;
+        }
+    }
+
+    const MIXED_TASK: &str = "verification-restart-mixed";
+    const MIXED: [&str; 4] = ["prefix-first", "prefix-second", "middle", "suffix"];
+    const MARKER_SCRIPT: &str = r#"printf 'effect:%s\n' "$1" | tee -a target/restart-markers"#;
+
+    /// A project the runtime opens directly, so each pass is driven by this test
+    /// and its durable-start boundary can be interrupted deterministically.
+    fn mixed_project() -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "cortex-verification-mixed-{}",
+            native_effects::identity().unwrap()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        // The ordinary verifier grants existing ignored build directories.
+        std::fs::create_dir(root.join("target")).unwrap();
+        std::fs::write(root.join("target/.keep"), "").unwrap();
+        std::fs::write(root.join(".gitignore"), "/target/\n").unwrap();
+        std::fs::write(root.join("input"), "reviewed input\n").unwrap();
+        fixture_git(&root, &["init", "-q"]);
+        fixture_git(&root, &["add", "input", ".gitignore"]);
+        fixture_git(&root, &["commit", "-qm", "Fixture"]);
+        root
+    }
+
+    async fn open_mixed_runtime(root: PathBuf) -> Arc<crate::native_runtime::Runtime> {
+        Arc::new(
+            tokio::task::spawn_blocking(move || {
+                crate::native_runtime::Runtime::open(
+                    &root,
+                    MIXED_TASK,
+                    Arc::new(crate::native_runtime::UnqualifiedRoutes),
+                )
+                .unwrap()
+            })
+            .await
+            .unwrap(),
+        )
+    }
+
+    async fn close_mixed_runtime(runtime: Arc<crate::native_runtime::Runtime>) {
+        runtime.shutdown().await;
+        tokio::task::spawn_blocking(move || drop(runtime))
+            .await
+            .unwrap();
+    }
+
+    fn mixed_effects(root: &std::path::Path) -> String {
+        std::fs::read_to_string(root.join("target/restart-markers")).unwrap()
+    }
+
+    /// A reviewed task whose four checks each append one marker, in plan order.
+    async fn seed_mixed(host: &NativeHost, root: &std::path::Path) -> OwnerEpoch {
+        let digest = native_effects::observe(root.to_owned())
+            .await
+            .unwrap()
+            .project_digest
+            .unwrap();
+        let commands: Vec<Value> = MIXED
+            .iter()
+            .map(|marker| json!(["/bin/sh", "-c", MARKER_SCRIPT, "restart-fixture", marker]))
+            .collect();
+        host.executor
+            .publication(move |store| {
+                let owner = cortex_core::lifecycle::TaskMachine::new(store).create(
+                    MIXED_TASK,
+                    "Verify a mixed checkpoint",
+                    "fixture-owner",
+                )?;
+                store.write(|db| {
+                    let publish = json!({"id":"publish","statement":"Publish the artifact",
+                        "deferred":"After preparation verification","after_verification":true});
+                    let plan = json!({
+                        "tasks":[{"id":"next","delivers":["prepare"]}],
+                        "outcomes":[{"id":"prepare","statement":"Prepare the artifact"}, publish],
+                        "verification_requires_outcomes":["prepare"],
+                        "verification":commands
+                    });
+                    db.execute(
+                        "UPDATE runtime_tasks SET state='VERIFYING',revision=1,plan_json=? WHERE task_id=?",
+                        (plan.to_string(), MIXED_TASK),
+                    )?;
+                    db.execute(
+                        "INSERT INTO runtime_nodes VALUES (?1,1,'next','worker-devops-engineer','Work','[]','[\"src\"]','execution','pending',NULL,NULL)",
+                        [MIXED_TASK],
+                    )?;
+                    db.execute(
+                        "UPDATE runtime_nodes SET status='completed',result_json='{}' WHERE task_id=? AND node_id='next'",
+                        [MIXED_TASK],
+                    )?;
+                    let result = json!({"verdict":"APPROVE","report_ref":"fixture-review","project_digest":digest});
+                    db.execute(
+                        "INSERT INTO runtime_nodes VALUES (?1,1,'review','worker-code-reviewer','Review','[]','[]','review','completed','fixture-review-assignment',?2)",
+                        (MIXED_TASK, result.to_string()),
+                    )?;
+                    lifecycle::event_tx(
+                        db,
+                        MIXED_TASK,
+                        "WORKER_COMPLETED",
+                        json!({"assignment_ref":"fixture-review-assignment","result":result}),
+                    )?;
+                    lifecycle::event_tx(
+                        db,
+                        MIXED_TASK,
+                        "OUTCOMES_AWAITING_VERIFICATION",
+                        json!({"revision":1,"report_ref":"fixture-review","outcomes":[publish]}),
+                    )?;
+                    Ok(())
+                })?;
+                Ok(owner)
+            })
+            .unwrap()
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    /// Interrupt the next pass exactly before it would admit `marker`: every
+    /// earlier command of that pass stays a durable, settled prefix.
+    async fn interrupt_before(
+        runtime: &Arc<crate::native_runtime::Runtime>,
+        owner: &OwnerEpoch,
+        marker: &'static str,
+    ) {
+        let shutdown = runtime.host.shutdown.clone();
+        let step = BEFORE_DURABLE_START
+            .scope(
+                Arc::new(move |argv: &[String]| {
+                    if argv.iter().any(|arg| arg == marker) {
+                        shutdown.send_replace(true);
+                    }
+                }),
+                runtime
+                    .host
+                    .advance_step(MIXED_TASK.into(), owner.clone(), false),
+            )
+            .await;
+        assert_eq!(
+            step.err()
+                .expect("the pass was not interrupted before its next command")
+                .code(),
+            SERVICE_STOPPED
+        );
+    }
+
+    async fn checkpoint(runtime: &Arc<crate::native_runtime::Runtime>, run: String) -> Value {
+        recv(
+            runtime
+                .host
+                .executor
+                .read(move |db| {
+                    let raw: String = db.query_row(
+                        "SELECT result_json FROM runtime_requests WHERE task_id=?1 AND actor='native-verifier'
+                           AND operation='native_verification_intent' AND request_key=?2",
+                        (MIXED_TASK, run),
+                        |row| row.get(0),
+                    )?;
+                    Ok(serde_json::from_str::<Value>(&raw)?["prefix"].clone())
+                })
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn repeated_interruption_continues_a_mixed_checkpoint_with_only_the_new_suffix() {
+        let root = mixed_project();
+        let runtime = open_mixed_runtime(root.clone()).await;
+        let owner = seed_mixed(&runtime.host, &root).await;
+
+        // First pass: two settled commands, then a stop before the third.
+        interrupt_before(&runtime, &owner, MIXED[2]).await;
+        let first_starts = task_events(&runtime.host, MIXED_TASK, "NATIVE_COMMAND_STARTED").await;
+        let first_finishes =
+            task_events(&runtime.host, MIXED_TASK, "NATIVE_COMMAND_FINISHED").await;
+        assert_eq!(first_starts.len(), 2);
+        assert_eq!(first_finishes.len(), 2);
+        let run = first_starts[0]["verificationRun"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(
+            checkpoint(&runtime, run.clone()).await,
+            json!([[0, format!("{run}:0")], [1, format!("{run}:1")]])
+        );
+        assert_eq!(
+            mixed_effects(&root),
+            "effect:prefix-first\neffect:prefix-second\n"
+        );
+        assert_eq!(
+            task_events(&runtime.host, MIXED_TASK, "NATIVE_VERIFICATION_INTERRUPTED").await,
+            [json!({"run":run,"index":2,"reason":SERVICE_STOPPED})]
+        );
+        close_mixed_runtime(runtime).await;
+
+        // Second pass: the replacement keeps the retained prefix, runs one new
+        // command and is interrupted again, so the writer durably checkpoints a
+        // legitimate mixed list of earlier-run keys followed by its own key.
+        let runtime = open_mixed_runtime(root.clone()).await;
+        interrupt_before(&runtime, &owner, MIXED[3]).await;
+        let starts = task_events(&runtime.host, MIXED_TASK, "NATIVE_COMMAND_STARTED").await;
+        let finishes = task_events(&runtime.host, MIXED_TASK, "NATIVE_COMMAND_FINISHED").await;
+        assert_eq!(&starts[..2], &first_starts[..]);
+        assert_eq!(&finishes[..2], &first_finishes[..]);
+        assert_eq!(starts.len(), 3);
+        let next_run = starts[2]["verificationRun"].as_str().unwrap().to_owned();
+        assert_ne!(next_run, run);
+        assert_eq!(
+            checkpoint(&runtime, next_run.clone()).await,
+            json!([
+                [0, format!("{run}:0")],
+                [1, format!("{run}:1")],
+                [2, format!("{next_run}:2")]
+            ])
+        );
+        assert_eq!(
+            mixed_effects(&root),
+            "effect:prefix-first\neffect:prefix-second\neffect:middle\n"
+        );
+        close_mixed_runtime(runtime).await;
+
+        // Third pass: reconciliation must accept that mixed checkpoint and run
+        // only the genuinely missing suffix, once.
+        let runtime = open_mixed_runtime(root.clone()).await;
+        let decision = tokio::time::timeout(
+            Duration::from_secs(120),
+            runtime
+                .host
+                .advance_step(MIXED_TASK.into(), owner.clone(), false),
+        )
+        .await
+        .expect("replacement did not reach a durable decision");
+        let pass = task_events(&runtime.host, MIXED_TASK, "VERIFICATION_PASSED").await;
+        assert_eq!(
+            pass.len(),
+            1,
+            "the mixed checkpoint was not continued: {decision:?}"
+        );
+        assert!(
+            task_events(&runtime.host, MIXED_TASK, "NATIVE_RECOVERY_REQUIRED")
+                .await
+                .is_empty()
+        );
+        let all_starts = task_events(&runtime.host, MIXED_TASK, "NATIVE_COMMAND_STARTED").await;
+        let all_finishes = task_events(&runtime.host, MIXED_TASK, "NATIVE_COMMAND_FINISHED").await;
+        assert_eq!(all_starts.len(), 4);
+        assert_eq!(all_finishes.len(), 4);
+        assert_eq!(&all_starts[..3], &starts[..]);
+        assert_eq!(&all_finishes[..3], &finishes[..]);
+        assert_eq!(
+            all_starts
+                .iter()
+                .map(|start| start["verificationIndex"].as_u64().unwrap())
+                .collect::<Vec<_>>(),
+            vec![0, 1, 2, 3]
+        );
+        let last_run = all_starts[3]["verificationRun"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(all_starts[..3]
+            .iter()
+            .all(|start| start["verificationRun"] != json!(last_run)));
+        for (finish, start) in all_finishes.iter().zip(&all_starts) {
+            assert_eq!(finish["receipt"]["tool_call_ref"], start["ref"]);
+        }
+        assert_eq!(
+            mixed_effects(&root),
+            "effect:prefix-first\neffect:prefix-second\neffect:middle\neffect:suffix\n"
+        );
+        let checks = pass[0]["checks"].as_array().unwrap();
+        assert_eq!(checks.len(), 4);
+        for (check, start) in checks.iter().zip(&all_starts) {
+            assert_eq!(check["receipt_ref"], start["ref"]);
+        }
+        close_mixed_runtime(runtime).await;
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }
 
@@ -294,10 +1220,6 @@ impl NativeHost {
             if scheduler::policy::review_writer_tx(db, &t)?.is_some() {
                 return Err(CoreError::Refused("verification_checkout_busy"));
             }
-            // A run of this revision that started and never finished (a restart or crash
-            // mid-run) has an unknown outcome: it is settled as unknown and verification
-            // runs again, instead of every later verification of the revision being refused.
-            completion::settle_interrupted_verification_tx(db, &t)?;
             match completion::verification_preflight_tx(db, &t, &preflight) {
                 Err(e) if e.code() == "verification_review_revision_changed" => {
                     completion::review_changed_checkout_tx(db, &t, &preflight)?;
@@ -319,9 +1241,56 @@ impl NativeHost {
                 completion::verification_commands(db, &t, &serde_json::from_str::<Value>(&p)?)?;
             let bound = completion::current_binding_digest(db, &t, &preflight)?;
             let authority = completion::verification_authority(db, &t)?;
-            let retained = json!({"revision":revision,"digest":intent_digest,"binding_digest":bound,
+            // A targeted verification repair runs its previously failed commands first.
+            let first = verification_repair::rerun_first(db, &t)?;
+            let mut order: Vec<usize> = (0..commands.len())
+                .filter(|i| first.contains(&json!(commands[*i])))
+                .collect();
+            let prioritized = order.len();
+            order.extend((0..commands.len()).filter(|i| !first.contains(&json!(commands[*i]))));
+            let mut retained = json!({
+                "revision":revision,"digest":intent_digest,"binding_digest":bound,
                 "review_event":authority.0,"owner_close_event":authority.1,"owner_epoch":o.epoch,
-                "checkout":intent_checkout.evidence(o.epoch),"commands":commands});
+                "checkout":intent_checkout.evidence(o.epoch),"cwd":intent_checkout.path(),
+                "plan_digest":format!("{:x}", Sha256::digest(p.as_bytes())),
+                "commands":commands,"order":order
+            });
+            let Some(prefix) = interrupted_prefix(db, &t, &retained, &order)? else {
+                // Keep the original open intent and receipts. The existing recovery
+                // barrier prevents retries on unconfirmed effects without owner action.
+                let reason = "native_verification_outcome_unknown";
+                let (interrupted_run, checkpoint) = completion::interrupted_verification_runs(db, &t)?
+                    .into_iter()
+                    .next()
+                    .map(|(run, intent)| {
+                        let checkpoint = intent
+                            .get("prefix")
+                            .filter(|value| value.is_array())
+                            .cloned()
+                            .unwrap_or_else(|| json!([]));
+                        (run, checkpoint)
+                    })
+                    .unwrap_or_default();
+                lifecycle::event_tx(
+                    db,
+                    &t,
+                    "NATIVE_RECOVERY_REQUIRED",
+                    // Keep the durable checkpoint visible with the recovery
+                    // barrier.  It is deliberately informational: an
+                    // unfinished command is never promoted into the prefix and
+                    // is never replayed after an upgrade/restart.
+                    json!({
+                        "reason":reason,
+                        "replayed":false,
+                        "run": interrupted_run,
+                        "checkpoint": checkpoint,
+                    }),
+                )?;
+                domain::native_recovery_required_tx(db, &t, reason)?;
+                return Ok(None);
+            };
+            completion::settle_interrupted_verification_tx(db, &t)?;
+            retained["prefix"] = json!(prefix);
             lifecycle::request_tx(
                 db,
                 &t,
@@ -340,20 +1309,13 @@ impl NativeHost {
                 checkout: intent_checkout,
             };
             intent.check(db, &t, &o)?;
-            // After a targeted verification repair the commands that failed run
-            // first; the rest of the set still runs before anything passes.
-            let first = cortex_core::lifecycle::verification_repair::rerun_first(db, &t)?;
-            let mut order: Vec<usize> = (0..commands.len())
-                .filter(|i| first.contains(&json!(commands[*i])))
-                .collect();
-            let prioritized = order.len();
-            order.extend((0..commands.len()).filter(|i| !first.contains(&json!(commands[*i]))));
             Ok(Some((
                 commands,
                 bound,
                 std::sync::Arc::new(intent),
                 order,
                 prioritized,
+                prefix,
             )))
         })?)
         .await;
@@ -363,20 +1325,23 @@ impl NativeHost {
             }
             result => result?,
         };
-        let Some((commands, bound, intent, order, prioritized)) = intent else {
+        let Some((commands, bound, intent, order, prioritized, mut keys)) = intent else {
             return Ok(Verified::Recorded);
         };
         let run = intent.run.clone();
+        let merge_witness = self
+            .verification_merge_witness(task, owner, revision)
+            .await?
+            .filter(|w| w["digest"].as_str() == digest.as_deref() && digest.is_some());
         let t = task.to_owned();
         let peer_candidate = recv(self.executor.read(move |db| {
             Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM tasks src JOIN tasks peer ON peer.project_root=src.project_root AND peer.id!=src.id JOIN runtime_tasks r ON r.task_id=peer.id LEFT JOIN task_workspaces sw ON sw.task_id=src.id LEFT JOIN task_workspaces pw ON pw.task_id=peer.id WHERE src.id=?1 AND coalesce(sw.workspace_root,src.project_root)=coalesce(pw.workspace_root,peer.project_root) AND r.state IN ('PLANNING','EXECUTING','REVIEWING','VERIFYING','RECONCILING')) OR EXISTS(SELECT 1 FROM runtime_events WHERE task_id=?1 AND type='VERIFICATION_HANDOFF_RECEIVED')", [&t], |r| r.get::<_, bool>(0))?)
         })?).await?;
         let mut final_snapshot = e.clone();
-        let mut keys = Vec::new();
         let mut observed_failure = false;
         let mut failures: Vec<(Vec<String>, Value)> = Vec::new();
         let mut all_exits_observed = true;
-        for (position, index) in order.iter().copied().enumerate() {
+        for (position, index) in order.iter().copied().enumerate().skip(keys.len()) {
             let argv = commands[index].clone();
             let before = final_snapshot.clone();
             // A separate, complete whole-checkout observation is needed for any
@@ -478,7 +1443,9 @@ impl NativeHost {
                     let checking = intent.clone();
                     recv(self.executor.write(move |db| {
                         checking.check(db, &t, &o)?;
-                        verification_repair::record_flaky_tx(db, &t, &a, &first, &second, &scenarios)
+                        verification_repair::record_flaky_tx(
+                            db, &t, &a, &first, &second, &scenarios,
+                        )
                     })?)
                     .await?;
                 }
@@ -683,6 +1650,8 @@ impl NativeHost {
             keys.push((index, key.clone()));
             let witness = matching_peer_witness(before_peer, after_peer, &receipt);
             let checking = intent.clone();
+            let checkpoint = serde_json::to_string(&keys)?;
+            let checkpoint_run = run.clone();
             recv(self.executor.write(move |db| {
                 checking.check(db, &t, &o)?;
                 if let Some(witness) = witness {
@@ -713,6 +1682,16 @@ impl NativeHost {
                     &fresh,
                     Some(&before),
                 )?;
+                // Advance the intent's durable checkpoint only after the
+                // command receipt has been retained.  A replacement driver
+                // consumes this exact prefix; an admitted-but-unsettled
+                // command therefore remains outside it and is never replayed.
+                db.execute(
+                    "UPDATE runtime_requests SET result_json=json_set(result_json,'$.prefix',json(?1))
+                     WHERE task_id=?2 AND actor='native-verifier' AND operation='native_verification_intent'
+                       AND request_key=?3",
+                    (&checkpoint, &t, &checkpoint_run),
+                )?;
                 Ok(())
             })?)
             .await?;
@@ -740,6 +1719,9 @@ impl NativeHost {
                     let passed =
                         completion::record_verification_tx(db, &t, &keys, &final_snapshot)?;
                     if passed && !keys.is_empty() {
+                        if let Some(witness) = &merge_witness {
+                            crate::native_controls::record_verified_merge_tx(db, &t, witness)?;
+                        }
                         let checkouts = match &checkout_id {
                             Some(id) => vec![id.clone()],
                             None => cortex_core::workspace::worktrees::assignments::integrated_checkout_ids(db, &t)?,
@@ -817,7 +1799,8 @@ impl NativeHost {
     ) -> CoreResult<(Value, Option<&'static str>, Option<String>)> {
         let run = &intent.run;
         if let Err(stopped) = check_shutdown() {
-            self.record_verification_interruption(task, run, index).await?;
+            self.record_verification_interruption(task, run, index)
+                .await?;
             return Err(stopped);
         }
         let mut receipt = match self
@@ -839,7 +1822,8 @@ impl NativeHost {
             }
         };
         if receipt["observation"]["failure"] == SERVICE_STOPPED {
-            self.record_verification_interruption(task, run, index).await?;
+            self.record_verification_interruption(task, run, index)
+                .await?;
             return Err(CoreError::Refused(SERVICE_STOPPED));
         }
         // An immutable snapshot must match the complete preflight checkout
@@ -966,6 +1950,272 @@ impl NativeHost {
         })?).await?;
         Ok((raw, environment, stale))
     }
+}
+
+/// Reuse original keys, not copied receipts. A new intent carries those keys
+/// forward so a second interruption cannot cause the original prefix to run
+/// again. The writer checkpoints the whole accumulated list after each receipt,
+/// so a replacement's checkpoint legitimately holds earlier-run keys followed
+/// by its own retained keys; only genuinely new starts become the suffix.
+fn interrupted_prefix(
+    db: &rusqlite::Connection,
+    task: &str,
+    current: &Value,
+    order: &[usize],
+) -> CoreResult<Option<Vec<(usize, String)>>> {
+    let pending = completion::interrupted_verification_runs(db, task)?;
+    let (run, previous) = match pending.as_slice() {
+        [] => return Ok(Some(Vec::new())),
+        [intent] => intent,
+        _ => return Ok(None),
+    };
+    let starts = db.prepare(
+        "SELECT id,payload_json FROM runtime_events WHERE task_id=?1 AND type='NATIVE_COMMAND_STARTED'
+         AND json_extract(payload_json,'$.verificationRun')=?2 ORDER BY id",
+    )?.query_map((task, run), |row| {
+        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+    })?.collect::<Result<Vec<_>, _>>()?;
+    let records = |actor, operation| -> CoreResult<i64> {
+        Ok(db.query_row(
+            "SELECT count(*) FROM runtime_requests WHERE task_id=?1 AND actor=?2 AND operation=?3
+             AND substr(request_key,1,length(?4)+1)=?4||':'",
+            (task, actor, operation, run),
+            |row| row.get(0),
+        )?)
+    };
+    // A start without both records may have had effects. A record without a start,
+    // a retry or a non-contiguous sequence is not safe to treat as a prefix either.
+    let count = starts.len() as i64;
+    if records("native-verifier-output", "native_command_output")? != count
+        || records("runtime-verifier", "verification_command")? != count
+    {
+        return Ok(None);
+    }
+    if starts.is_empty()
+        && (previous["prefix"].as_array().is_some_and(Vec::is_empty)
+            || (previous.get("prefix").is_none() && previous.get("plan_digest").is_none()))
+    {
+        // Even old intents can be replaced when no command was ever admitted.
+        return Ok(Some(Vec::new()));
+    }
+    let same_inputs = |intent: &Value| {
+        current["digest"].is_string()
+            && current
+                .as_object()
+                .unwrap()
+                .iter()
+                .all(|(key, value)| intent.get(key) == Some(value))
+    };
+    if !same_inputs(previous) {
+        return Ok(None);
+    }
+    let Ok(mut prefix) = serde_json::from_value::<Vec<(usize, String)>>(previous["prefix"].clone())
+    else {
+        return Ok(None);
+    };
+    // Bound the durable checkpoint before `order` is indexed with it: its keys
+    // are plan positions, so each entry occupies exactly one of them.
+    if prefix.len() > order.len() {
+        return Ok(None);
+    }
+    // This run's own keys can only be the checkpoint's trailing segment: the
+    // writer appended them after the prefix it inherited from the earlier runs.
+    let own = format!("{run}:");
+    let retained_here = prefix
+        .iter()
+        .rev()
+        .take_while(|(_, key)| key.starts_with(&own))
+        .count();
+    if retained_here
+        != prefix
+            .iter()
+            .filter(|(_, key)| key.starts_with(&own))
+            .count()
+        || retained_here > starts.len()
+        || prefix
+            .len()
+            .saturating_add(starts.len().saturating_sub(retained_here))
+            > order.len()
+    {
+        return Ok(None);
+    }
+    let inherited = prefix.len() - retained_here;
+    for (offset, (index, key)) in prefix.iter().enumerate() {
+        if *index != order[offset] {
+            return Ok(None);
+        }
+        let Some((source, slot)) = key.rsplit_once(':') else {
+            return Ok(None);
+        };
+        let original = verification_request(
+            db,
+            task,
+            "native-verifier",
+            "native_verification_intent",
+            source,
+        )?;
+        // An earlier run's key keeps its own successful, bound receipt.  This
+        // run's own key must also match the exact start event that produced it,
+        // consumed once and in order.
+        let start = if offset >= inherited {
+            let (event, raw) = &starts[offset - inherited];
+            Some((*event, serde_json::from_str::<Value>(raw)?))
+        } else {
+            None
+        };
+        if slot != index.to_string()
+            || !same_inputs(&original)
+            || !settled_prefix_check(
+                db,
+                task,
+                current,
+                source,
+                *index,
+                key,
+                start.as_ref().map(|(event, start)| (*event, start)),
+            )?
+        {
+            return Ok(None);
+        }
+    }
+    // Only genuinely new, contiguous starts of this run are appended, in the
+    // verification order, and only with a settled matching receipt.
+    for (event, raw) in &starts[retained_here..] {
+        let index = order[prefix.len()];
+        let key = format!("{run}:{index}");
+        let start = serde_json::from_str::<Value>(&raw)?;
+        if !settled_prefix_check(db, task, current, run, index, &key, Some((*event, &start)))? {
+            return Ok(None);
+        }
+        prefix.push((index, key));
+    }
+    Ok(Some(prefix))
+}
+
+fn verification_request(
+    db: &rusqlite::Connection,
+    task: &str,
+    actor: &str,
+    operation: &str,
+    key: &str,
+) -> CoreResult<Value> {
+    let raw: Option<String> = db
+        .query_row(
+            "SELECT result_json FROM runtime_requests
+         WHERE task_id=? AND actor=? AND operation=? AND request_key=?",
+            (task, actor, operation, key),
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(raw
+        .map(|s| serde_json::from_str(&s))
+        .transpose()?
+        .unwrap_or(Value::Null))
+}
+
+fn settled_prefix_check(
+    db: &rusqlite::Connection,
+    task: &str,
+    intent: &Value,
+    run: &str,
+    index: usize,
+    key: &str,
+    start: Option<(i64, &Value)>,
+) -> CoreResult<bool> {
+    let output = verification_request(
+        db,
+        task,
+        "native-verifier-output",
+        "native_command_output",
+        key,
+    )?;
+    let check = verification_request(db, task, "runtime-verifier", "verification_command", key)?;
+    let Some(reference) = output["tool_call_ref"].as_str().filter(|s| !s.is_empty()) else {
+        return Ok(false);
+    };
+    let argv = &intent["commands"][index];
+    let digest = &intent["digest"];
+    let success = |obs: &Value| {
+        obs["complete"] == true
+            && obs["exit_code"] == 0
+            && obs["failure"].is_null()
+            && obs["signal"].is_null()
+    };
+    if output["run"] != run
+        || check["receipt_ref"] != reference
+        || [&output, &check].into_iter().any(|receipt| {
+            receipt["argv"] != *argv
+                || receipt["owner_epoch"] != intent["owner_epoch"]
+                || receipt["revision"] != intent["revision"]
+                || receipt["revision_digest"] != intent["binding_digest"]
+                || receipt["checkout"] != intent["checkout"]["checkout"]
+                || receipt["output_truncated"] == true
+                || receipt["truncated"] == true
+        })
+        || check["review_event"] != intent["review_event"]
+        || check["owner_close_event"] != intent["owner_close_event"]
+        || output["cwd"] != intent["cwd"]
+        || (intent["checkout"].is_object()
+            && (check["cwd"] != intent["cwd"] || check["task"] != task || output["task"] != task))
+        || output["source_evidence"] != check["source_evidence"]
+        || output["observed_checkout_digest"] != *digest
+        || output["rerun_checkout_digest"] != *digest
+        || output["cargo_artifact_status"] == "stale"
+        || !success(&check)
+        || !success(&output["observation"])
+        || output["observation"]["output_truncated"] != false
+    {
+        return Ok(false);
+    }
+    let events = |kind, field| -> CoreResult<Vec<(i64, Value)>> {
+        let mut stmt = db.prepare(
+            "SELECT id,payload_json FROM runtime_events WHERE task_id=? AND actor='runtime'
+             AND type=? AND json_extract(payload_json,?)=? LIMIT 2",
+        )?;
+        let rows = stmt.query_map((task, kind, field, reference), |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?;
+        rows.map(|row| {
+            let (id, raw) = row?;
+            Ok((id, serde_json::from_str(&raw)?))
+        })
+        .collect()
+    };
+    let started = events("NATIVE_COMMAND_STARTED", "$.ref")?;
+    let finished = events("NATIVE_COMMAND_FINISHED", "$.receipt.tool_call_ref")?;
+    let ([(start_id, recorded)], [(finish_id, terminal)]) =
+        (started.as_slice(), finished.as_slice())
+    else {
+        return Ok(false);
+    };
+    let terminal = &terminal["receipt"];
+    if start.is_some_and(|(id, event)| id != *start_id || event != recorded)
+        || start_id >= finish_id
+        || recorded["verificationRun"] != run
+        || recorded["verificationIndex"] != index
+        || recorded["argv"] != *argv
+        || recorded["revision"] != intent["revision"]
+        || terminal["argv"] != *argv
+        || terminal["owner_epoch"] != intent["owner_epoch"]
+        || terminal["revision"] != intent["revision"]
+        || terminal["observation"] != output["observation"]
+    {
+        return Ok(false);
+    }
+    // A receipt already consumed by a verification result (or repeated under a
+    // different output/check key) must be rejected before the suffix can start.
+    Ok(db.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM runtime_events e, json_each(e.payload_json,'$.checks') c
+             WHERE e.task_id=?1 AND e.type IN ('VERIFICATION_PASSED','VERIFICATION_FAILED')
+             AND json_extract(c.value,'$.receipt_ref')=?2)
+         AND NOT EXISTS(SELECT 1 FROM runtime_requests WHERE task_id=?1 AND request_key!=?3
+             AND ((actor='runtime-verifier' AND operation='verification_command'
+                 AND json_extract(result_json,'$.receipt_ref')=?2)
+             OR (actor='native-verifier-output' AND operation='native_command_output'
+                 AND json_extract(result_json,'$.tool_call_ref')=?2)))",
+        (task, reference, key),
+        |row| row.get(0),
+    )?)
 }
 
 /// The retained check keys of a run in plan order, whatever order the commands ran in.
@@ -1149,6 +2399,16 @@ mod cargo_provenance_tests {
             }
         }
         let _scratch = Scratch(project.clone());
+        // Keep Git discovery inside this fixture even in project-local scratch.
+        assert!(std::process::Command::new("/usr/bin/git")
+            .current_dir(&project)
+            .env_clear()
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["init", "-q"])
+            .status()
+            .unwrap()
+            .success());
         std::fs::write(project.join("input"), "original\n").unwrap();
         let key = cortex_core::ProjectKey::new(&project, cortex_core::StoreChannel::Dev).unwrap();
         let host = tokio::task::spawn_blocking(move || NativeHost::open(key))
@@ -1275,33 +2535,75 @@ mod cargo_provenance_tests {
                 .unwrap()
                 .success());
         }
-        let key = cortex_core::ProjectKey::new(&project, cortex_core::StoreChannel::Dev).unwrap();
+        // A verifier can run this test in a Git checkout's own scratch.
+        // Native worktree provisioning requires a machine root outside every
+        // checkout. In nested scratch, open a real Git-linked project directly.
+        let nested = !native_effects::no_checkout_marker(&scratch.root);
+        let fixture = if nested {
+            let linked = worktrees.join("fixture");
+            assert!(Command::new("/usr/bin/git")
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .current_dir(&project)
+                .args([
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "worktree",
+                    "add",
+                    "-q",
+                    "--detach"
+                ])
+                .arg(&linked)
+                .status()
+                .unwrap()
+                .success());
+            scratch.checkout = Some(linked.clone());
+            linked
+        } else {
+            project.clone()
+        };
+        let key = cortex_core::ProjectKey::new(&fixture, cortex_core::StoreChannel::Dev).unwrap();
         let host = tokio::task::spawn_blocking(move || NativeHost::open(key))
             .await
             .unwrap()
             .unwrap();
-        let started = host.executor.publication(move |store| {
-            store.write(|db| {
-                db.execute("INSERT INTO workspace_projects VALUES ('p',?,'owner','now',1)",
-                    [store.key().checkout_root().to_str().unwrap()])?;
-                Ok(())
-            })?;
-            let protocol = json!({"major":1,"minor":8});
-            let draft = cortex_core::workspace::create_draft(store, "p", "owner", &json!({
-                "protocol":protocol,"projectId":"p","actorId":"owner","operation":"tasks.create",
-                "requestId":"create-a","target":"p","expectedVersion":"0","ownerEpoch":null,
-                "payload":{"description":"Shared host verification A","checkout":{"kind":"worktree"}}
-            }))?.receipt;
-            cortex_core::workspace::start_native_worktree(store, "p", "owner", &json!({
-                "protocol":protocol,"projectId":"p","actorId":"owner","operation":"tasks.start",
-                "requestId":"start-a","target":draft["target"],"expectedVersion":"1",
-                "ownerEpoch":null,"payload":{}
-            }), &worktrees)
-        }).unwrap().await.unwrap().unwrap();
-        let task = started["task"].as_str().unwrap().to_owned();
-        let owner = OwnerEpoch {
-            owner: "owner".into(),
-            epoch: started["owner"]["epoch"].as_i64().unwrap(),
+        let (task, owner) = if nested {
+            let owner = host
+                .create(
+                    "verification-a".into(),
+                    "Shared host verification A".into(),
+                    "owner".into(),
+                )
+                .await
+                .unwrap();
+            ("verification-a".to_owned(), owner)
+        } else {
+            let started = host.executor.publication(move |store| {
+                store.write(|db| {
+                    db.execute("INSERT INTO workspace_projects VALUES ('p',?,'owner','now',1)",
+                        [store.key().checkout_root().to_str().unwrap()])?;
+                    Ok(())
+                })?;
+                let protocol = json!({"major":1,"minor":8});
+                let draft = cortex_core::workspace::create_draft(store, "p", "owner", &json!({
+                    "protocol":protocol,"projectId":"p","actorId":"owner","operation":"tasks.create",
+                    "requestId":"create-a","target":"p","expectedVersion":"0","ownerEpoch":null,
+                    "payload":{"description":"Shared host verification A","checkout":{"kind":"worktree"}}
+                }))?.receipt;
+                cortex_core::workspace::start_native_worktree(store, "p", "owner", &json!({
+                    "protocol":protocol,"projectId":"p","actorId":"owner","operation":"tasks.start",
+                    "requestId":"start-a","target":draft["target"],"expectedVersion":"1",
+                    "ownerEpoch":null,"payload":{}
+                }), &worktrees)
+            }).unwrap().await.unwrap().unwrap();
+            let task = started["task"].as_str().unwrap().to_owned();
+            let owner = OwnerEpoch {
+                owner: "owner".into(),
+                epoch: started["owner"]["epoch"].as_i64().unwrap(),
+            };
+            (task, owner)
         };
         let other_owner = host
             .create(
@@ -1321,14 +2623,24 @@ mod cargo_provenance_tests {
             .project_digest
             .unwrap();
         let task_id = task.clone();
-        let evidence = checkout.evidence(owner.epoch).unwrap();
+        let evidence = checkout.evidence(owner.epoch);
+        assert_eq!(evidence.is_some(), !nested);
         let command = json!(["/bin/sh", "verify-fixture"]);
         host.executor.write(move |db| {
             db.execute("UPDATE runtime_tasks SET state='VERIFYING',plan_json=? WHERE task_id=?",
                 (json!({"tasks":[],"verification":[command]}).to_string(), &task_id))?;
             let revision = domain::task_tx(db, &task_id)?.1;
-            lifecycle::event_tx(db, &task_id, "REVIEW_NOT_REQUIRED",
-                json!({"revision":revision,"revision_digest":digest,"checkout":evidence["checkout"],"cwd":evidence["cwd"]}))?;
+            // With a linked project the independent writer owns the primary checkout.
+            if nested {
+                db.execute("INSERT INTO task_workspaces VALUES ('independent-b',?,?)",
+                    (project.to_str(),cortex_core::now()))?;
+            }
+            let mut reviewed = json!({"revision":revision,"revision_digest":digest});
+            if let Some(binding) = evidence {
+                reviewed["checkout"] = binding["checkout"].clone();
+                reviewed["cwd"] = binding["cwd"].clone();
+            }
+            lifecycle::event_tx(db, &task_id, "REVIEW_NOT_REQUIRED", reviewed)?;
             db.execute("UPDATE runtime_tasks SET state='EXECUTING',plan_json='{}' WHERE task_id='independent-b'", [])?;
             let revision = domain::task_tx(db, "independent-b")?.1;
             db.execute("INSERT INTO runtime_nodes VALUES ('independent-b',?,'independent','worker-backend-dev',

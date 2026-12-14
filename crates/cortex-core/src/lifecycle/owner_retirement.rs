@@ -16,54 +16,30 @@ use serde_json::{json, Value};
 /// Recorded once per retired command and owner message.
 pub const RETIRED_BY_OWNER: &str = "PLAN_VERIFICATION_RETIRED_BY_OWNER";
 
-/// Phrases (lowercase) that turn a message into a removal, refusal or substitution
-/// of what it names.
-const INTENT: &[&str] = &[
-    "удали",
-    "удалить",
-    "убери",
-    "убрать",
-    "выкини",
-    "сотри",
-    "не используй",
-    "не использовать",
-    "не надо использовать",
-    "не нужен",
-    "не нужна",
-    "не нужно",
-    "только те",
-    "только тесты проекта",
-    "только проектные",
-    "заложены в проект",
-    "remove",
-    "delete",
+// Complete imperative prefixes only. Verbs inside paths, descriptions or
+// negated instructions cannot supply intent for a different object.
+const REMOVE: &[&str] = &[
+    "удали ",
+    "удалить ",
+    "убери ",
+    "убрать ",
+    "выкини ",
+    "сотри ",
+    "не используй ",
+    "не использовать ",
+    "не надо использовать ",
+    "не нужен ",
+    "не нужна ",
+    "не нужно ",
+    "remove ",
+    "delete ",
     "drop ",
-    "get rid of",
-    "don't use",
-    "do not use",
-    "dont use",
-    "stop using",
-    "no longer use",
-    "only the project",
-    "only use the project",
-    "project's own",
-    "only those in the project",
-];
-/// Phrases that negate an intent word they contain; they are removed before matching.
-const NEGATED: &[&str] = &[
-    "не удаляй",
-    "не удалять",
-    "не убирай",
-    "не убирать",
-    "не стирай",
-    "don't delete",
-    "do not delete",
-    "don't remove",
-    "do not remove",
-    "never delete",
-    "never remove",
-    "dont delete",
-    "dont remove",
+    "get rid of ",
+    "don't use ",
+    "do not use ",
+    "dont use ",
+    "stop using ",
+    "no longer use ",
 ];
 
 /// One owed command the owner retired.
@@ -74,28 +50,181 @@ pub struct Retired {
     pub owner_event: i64,
 }
 
-pub(super) fn has_intent(text: &str) -> bool {
-    let mut lower = text.to_lowercase().replace('’', "'");
-    for phrase in NEGATED {
-        lower = lower.replace(phrase, " ");
-    }
-    INTENT.iter().any(|word| lower.contains(word))
+fn path_token(word: &str) -> Option<&str> {
+    let path = word
+        .strip_prefix("./")
+        .unwrap_or(word)
+        .trim_end_matches('/');
+    (path.len() >= 3
+        && !path.starts_with(['-', '/'])
+        && path.split('/').all(|part| !matches!(part, "" | "." | ".."))
+        && (path.contains('/') || !GENERIC.contains(&path.to_lowercase().as_str())))
+    .then_some(path)
 }
 
 fn path_tokens(text: &str) -> Vec<String> {
     text.split(|c: char| !(c.is_alphanumeric() || matches!(c, '.' | '_' | '-' | '/' | '+' | '~')))
-        .map(|t| t.trim_matches(|c| matches!(c, '.' | '-' | '/')))
-        .map(|t| t.strip_prefix("./").unwrap_or(t))
-        .filter(|t| t.len() >= 3 && (t.contains('/') || !GENERIC.contains(&t.to_lowercase().as_str())))
+        .filter_map(|word| path_token(word.trim_end_matches('.')))
         .map(str::to_owned)
         .collect()
 }
 
+fn object(text: &str) -> &str {
+    [('"', '"'), ('\'', '\''), ('«', '»'), ('“', '”'), ('`', '`')]
+        .into_iter()
+        .find_map(|(a, b)| text.strip_prefix(a)?.strip_suffix(b))
+        .unwrap_or(text)
+}
+
+// A quoted argument is allowed. A quoted instruction, example or conditional
+// is never an instruction, even when it contains a comma or a line break.
+fn uncertain(text: &str) -> bool {
+    text.contains(['?', '？'])
+        || text.contains("```")
+        || text.split_whitespace().any(|word| {
+            let word = word.trim_matches([',', ';', ':', '.', '!']);
+            (word.starts_with(['"', '\'', '«', '“', '‘', '`']) && object(word) == word)
+                || matches!(
+                    word.to_lowercase().as_str(),
+                    "if" | "unless"
+                        | "whether"
+                        | "maybe"
+                        | "perhaps"
+                        | "example"
+                        | "or"
+                        | "when"
+                        | "suppose"
+                        | "hypothetically"
+                        | "assuming"
+                        | "если"
+                        | "ли"
+                        | "возможно"
+                        | "например"
+                        | "или"
+                        | "бы"
+                        | "когда"
+                        | "допустим"
+                        | "предположим"
+                        | "пример"
+                )
+        })
+}
+
+fn strip_phrase<'a>(text: &'a str, phrases: &[&str]) -> Option<&'a str> {
+    let lower = text.to_lowercase();
+    phrases.iter().find_map(|phrase| {
+        lower.strip_prefix(phrase)?;
+        text.get(phrase.len()..)
+    })
+}
+
+/// Only direct objects of affirmative imperatives are eligible. An explicit
+/// verb on the other side of a conjunction starts its own instruction.
+pub(super) fn removal_targets(text: &str) -> Vec<String> {
+    let text = text.replace('’', "'");
+    if uncertain(&text) {
+        return Vec::new();
+    }
+    let mut targets = Vec::new();
+    let mut antecedent = None;
+    let mut list = false;
+    let mut clause = Vec::new();
+    let mut finish = |words: &mut Vec<&str>, conjunction: bool| {
+        let joined = words.join(" ");
+        words.clear();
+        let body = strip_phrase(&joined, &["please ", "пожалуйста "]).unwrap_or(&joined);
+        let mut target = strip_phrase(body, REMOVE);
+        if target.is_none() {
+            let lower = body.to_lowercase();
+            if let Some((_, name)) = lower
+                .split_once(" instead of ")
+                .filter(|(what, _)| {
+                    matches!(
+                        *what,
+                        "only the project's tests"
+                            | "only use the project's tests"
+                            | "only those in the project"
+                            | "use only the project's tests"
+                    )
+                })
+                .or_else(|| {
+                    lower.split_once(" вместо ").filter(|(what, _)| {
+                        matches!(
+                            *what,
+                            "только тесты проекта"
+                                | "только проектные"
+                                | "только те что в проекте"
+                                | "только те что заложены в проект"
+                        )
+                    })
+                })
+            {
+                target = body.get(body.len().saturating_sub(name.len())..);
+            } else {
+                target = [" не нужен", " не нужна", " не нужно"]
+                    .into_iter()
+                    .find_map(|suffix| body.strip_suffix(suffix));
+            }
+        }
+        if target.is_none() && list && body.split_whitespace().count() == 1 {
+            target = Some(body);
+        }
+        // In a direct question about one named path, "удали его" can
+        // refer to that one path. Never guess between multiple antecedents.
+        if let Some(about) =
+            strip_phrase(body, &["а зачем ты используешь ", "зачем ты используешь "])
+        {
+            let mut paths = about.split_whitespace().filter(|w| w.contains('/'));
+            antecedent = paths
+                .next()
+                .filter(|_| paths.next().is_none())
+                .map(str::to_owned);
+        }
+        list = false;
+        if let Some(raw) = target {
+            let raw = raw.strip_suffix(" anymore").unwrap_or(raw);
+            let name = object(raw);
+            if matches!(name, "его" | "её" | "ее") {
+                if let Some(path) = antecedent.take() {
+                    targets.push(path);
+                }
+            } else if !name.is_empty() {
+                targets.push(name.to_owned());
+            }
+            list = conjunction && !name.contains(' ');
+        }
+    };
+    for word in text.split_whitespace() {
+        let trimmed = word.trim_end_matches([',', ';', '!', '.']);
+        let lower = trimmed.to_lowercase();
+        if matches!(lower.as_str(), "and" | "и" | "but" | "но" | "а") {
+            finish(&mut clause, matches!(lower.as_str(), "and" | "и"));
+        } else if matches!(trimmed, "-" | "—")
+            && strip_phrase(
+                &clause.join(" "),
+                &["а зачем ты используешь ", "зачем ты используешь "],
+            )
+            .is_some()
+        {
+            finish(&mut clause, false);
+        } else {
+            if !trimmed.is_empty() {
+                clause.push(trimmed);
+            }
+            if trimmed != word {
+                finish(&mut clause, false);
+            }
+        }
+    }
+    finish(&mut clause, false);
+    targets
+}
+
 /// Bare words that name a whole class of paths; alone they never retire a command.
 const GENERIC: &[&str] = &[
-    "test", "tests", "src", "scripts", "script", "bin", "lib", "build", "check", "checks",
-    "run", "docs", "doc", "packages", "crates", "spec", "specs", "tmp", "temp", "the", "and",
-    "sh", "cargo", "npm", "node", "make", "all", "any", "not", "use",
+    "test", "tests", "src", "scripts", "script", "bin", "lib", "build", "check", "checks", "run",
+    "docs", "doc", "packages", "crates", "spec", "specs", "tmp", "temp", "the", "and", "sh",
+    "cargo", "npm", "node", "make", "all", "any", "not", "use",
 ];
 
 fn names(arg: &str, token: &str) -> bool {
@@ -111,6 +240,41 @@ fn names(arg: &str, token: &str) -> bool {
         || arg
             .strip_prefix(token)
             .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Index the exact targets once for all owed commands. Competing mentions
+/// of the same path in one message leave it owed.
+struct Intent {
+    tokens: std::collections::BTreeMap<String, usize>,
+    targets: std::collections::BTreeSet<String>,
+}
+
+impl Intent {
+    fn parse(text: &str) -> Self {
+        let mut tokens = std::collections::BTreeMap::new();
+        for token in path_tokens(text) {
+            *tokens.entry(token).or_default() += 1;
+        }
+        let targets = removal_targets(text)
+            .into_iter()
+            .filter_map(|target| path_token(&target).map(str::to_owned))
+            .collect();
+        Self { tokens, targets }
+    }
+
+    fn has_intent_for(&self, token: &str) -> bool {
+        self.tokens.get(token) == Some(&1) && self.targets.contains(token)
+    }
+}
+
+fn arguments(argv: &Value) -> impl Iterator<Item = &str> {
+    argv.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|a| !a.starts_with(['-', '/']))
+        .map(|a| a.strip_prefix("./").unwrap_or(a))
+        .filter(|a| a.contains('/') || a.contains('.'))
 }
 
 /// The owner messages of the task since it was last created or reopened, oldest first.
@@ -138,36 +302,46 @@ pub(super) fn retired_among(
     if owed.is_empty() {
         return Ok(Vec::new());
     }
-    let messages: Vec<(i64, String, Vec<String>)> = owner_messages(db, task)?
+    let messages: Vec<_> = owner_messages(db, task)?
         .into_iter()
-        .map(|(id, text)| {
-            let tokens = path_tokens(&text);
-            (id, text, tokens)
-        })
+        .map(|(id, text)| (id, Intent::parse(&text)))
         .collect();
+    let mut files = std::collections::BTreeMap::new();
+    let mut directories = std::collections::BTreeSet::new();
+    for arg in owed.iter().flat_map(arguments) {
+        if let Some((directory, _)) = arg.split_once('/') {
+            directories.insert(directory);
+        }
+        *files
+            .entry(arg.rsplit('/').next().unwrap())
+            .or_insert(0usize) += 1;
+    }
     let mut out = Vec::new();
     for argv in owed {
-        let args: Vec<&str> = argv
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .filter(|a| !a.starts_with('-') && a.contains('/') && !a.starts_with('/'))
-            .collect();
-        'argv: for (id, text, tokens) in messages.iter().rev() {
-            for token in tokens {
-                if args.iter().any(|a| names(a, token)) {
-                    // The newest message that names the path decides.
-                    if has_intent(text) {
-                        out.push(Retired {
-                            argv: argv.clone(),
-                            token: token.clone(),
-                            owner_event: *id,
-                        });
-                    }
-                    break 'argv;
-                }
+        let args: Vec<_> = arguments(argv).collect();
+        for (id, intent) in messages.iter().rev() {
+            let mut mentioned = intent
+                .tokens
+                .keys()
+                .filter(|token| args.iter().any(|arg| names(arg, token)));
+            let Some(token) = mentioned.next() else {
+                continue;
+            };
+            // Directories intentionally cover their descendants. A basename
+            // that also names a directory or occurs twice is ambiguous.
+            if std::iter::once(token).chain(mentioned).all(|name| {
+                intent.has_intent_for(name)
+                    && files
+                        .get(name.as_str())
+                        .is_none_or(|count| *count == 1 && !directories.contains(name.as_str()))
+            }) {
+                out.push(Retired {
+                    argv: argv.clone(),
+                    token: token.clone(),
+                    owner_event: *id,
+                });
             }
+            break;
         }
     }
     Ok(out)
@@ -265,5 +439,69 @@ mod tests {
         assert!(!hit("remove scripts", "scripts/test.sh"));
         assert!(!hit("delete src and tests", "tests/run.sh"));
         assert!(!hit("rm ab", "ab/x.sh"));
+    }
+
+    #[test]
+    fn a_filename_argument_can_be_named_without_a_directory() {
+        assert!(hit("delete verify.sh", "verify.sh"));
+    }
+
+    #[test]
+    fn negation_is_scoped_to_the_named_filename() {
+        for text in [
+            "do not delete keep.sh, remove drop.sh",
+            "remove drop.sh and keep keep.sh",
+            "не удаляй keep.sh, удали drop.sh",
+            "убери drop.sh и сохрани keep.sh",
+            "do not remove keep.sh but не используй drop.sh",
+            "Не удаляй keep.sh, но remove drop.sh",
+            "Удали drop.sh. Don't delete keep.sh.",
+        ] {
+            let intent = Intent::parse(text);
+            assert!(!intent.has_intent_for("keep.sh"), "{text}");
+            assert!(intent.has_intent_for("drop.sh"), "{text}");
+        }
+    }
+
+    #[test]
+    fn only_direct_removal_objects_are_eligible() {
+        for text in [
+            "Please run tests/delete.sh",
+            "run tests/delete.sh and remove something",
+            "Never drop tests/delete.sh",
+            "don't stop using tests/delete.sh",
+            "не надо удалять tests/delete.sh",
+            "не удали tests/delete.sh",
+            "Если сломается, delete tests/delete.sh",
+            "delete tests/delete.sh if needed",
+            "remove tests/delete.sh?",
+            "Example, remove tests/delete.sh",
+            "He said «please, remove tests/delete.sh»",
+            "`remove tests/delete.sh`",
+            "удали tests/delete.sh и оставь tests/delete.sh",
+            "remove tests/delete.sh.bak and keep tests/delete.sh",
+            "remove ../tests/delete.sh",
+            "remove /tests/delete.sh",
+            "remove tests/Delete.sh and keep tests/delete.sh",
+        ] {
+            assert!(
+                !Intent::parse(text).has_intent_for("tests/delete.sh"),
+                "{text}"
+            );
+        }
+        for text in [
+            "Please remove ./tests/delete.sh",
+            "Убери `tests/delete.sh`",
+            "Don't use tests/delete.sh anymore",
+            "удали old.sh и tests/delete.sh",
+            "only the project's tests instead of tests/delete.sh",
+            "только тесты проекта вместо tests/delete.sh",
+            "tests/delete.sh не нужен",
+        ] {
+            assert!(
+                Intent::parse(text).has_intent_for("tests/delete.sh"),
+                "{text}"
+            );
+        }
     }
 }

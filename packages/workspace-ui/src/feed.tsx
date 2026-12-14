@@ -338,18 +338,14 @@ function ToolDetail(props: { view: StepView; taskId: string; args?: string; outp
   const parsedInput = createMemo(() => structuredText(rawInput()));
   const script = () => { const v = parsedInput()?.value as Record<string, unknown> | undefined; return typeof v?.code === "string" ? v.code : typeof v?.script === "string" ? v.script : undefined; };
   const report = () => reportArgument(step());
-  const scriptCalls = () => { const d = step(); return d?.script ? scriptCallViews(d) : []; };
   const plainInput = () => command() ?? (!parsedInput() ? rawInput() : undefined)
-    ?? (!report() && !step()?.path ? props.view.target || undefined : undefined);
+    ?? (!step()?.script && !report() && !step()?.path ? props.view.target || undefined : undefined);
   const inputSummary = createMemo(() => inputFacts(parsedInput()?.value).filter(([, value]) => value !== plainInput()?.slice(0, 200)));
   const batch = () => isBatch(step()?.title) || isBatch(props.view.source);
   return <>
     <Show when={!batch() && step()}>{d => <StepDetail step={d()} taskId={props.taskId} metadataOnly />}</Show>
     <Show when={request()} keyed fallback={<Show when={batch()} fallback={<div class="ws-step-detail">
       <Show when={report()}>{id => <span><ToolReport id={id()} taskId={props.taskId} /></span>}</Show>
-      <Show when={scriptCalls().length > 1}><ul class="ws-script-calls" aria-label="Calls made by this script"><For each={scriptCalls()}>{v =>
-        <li><I n={v.icon} s={12} class="faint" /><span class="step-l">{v.label}</span><Show when={v.target}><span class="step-t"> {v.target}</span></Show></li>
-      }</For></ul></Show>
       <Show when={!command() && script()}>{code => <RecordedText label="Code" text={maskSecrets(code())} missing="" />}</Show>
       <Show when={inputSummary().length && !batch()}><dl class="ws-result-facts"><For each={inputSummary()}>{pair => <><dt>{pair[0]}</dt><dd><Show when={pair[0] === "Report"} fallback={<ToolWords text={pair[1]} taskId={props.taskId} />}><ToolReport id={pair[1]} taskId={props.taskId} /></Show></dd></>}</For></dl></Show>
       <Show when={plainInput() !== undefined}><RecordedText raw full label="Input" text={maskSecrets(plainInput()!)} missing="" /></Show>
@@ -484,6 +480,10 @@ export function StepRow(outer: { view: StepView; taskId: string; outcome?: ToolO
   const waiting = createMemo(() => !!stub() && !loaded());
   const open = () => props.state.is(props.stateKey);
   const detail = () => props.view.detail;
+  const scriptCalls = createMemo(() => {
+    const d = detail();
+    return d?.script ? scriptCallViews(d) : [];
+  });
   const detailId = createUniqueId();
   const editPath = () => props.view.kind === "edit" ? detail()?.path : undefined;
   const legacyEdit = () => props.view.kind === "edit" && props.output !== undefined && !displayStep(props.args);
@@ -514,7 +514,7 @@ export function StepRow(outer: { view: StepView; taskId: string; outcome?: ToolO
   };
   // The row's words are its target (a path, a command, a report). A call with none shows its name after the icon, never an empty row.
   const nameShown = () => !report() && !props.view.target.trim();
-  const row = () => <>
+  const ordinaryRow = () => <>
     <Show when={outcome()} fallback={<I n={props.view.icon} s={14} class="faint" />}>{state =>
       <OutcomeIcon state={state()} size={14} icon={state().tone === "st-ok" ? props.view.icon : state().icon} />
     }</Show>
@@ -527,6 +527,32 @@ export function StepRow(outer: { view: StepView; taskId: string; outcome?: ToolO
     </Show>
     <Show when={props.status}><span class="step-r">{props.status}</span></Show>
   </>;
+  // Keep the outcome on the wrapper. A completed script does not prove that
+  // each conditional call ran, or that each nested operation succeeded.
+  const row = () => <Show when={scriptCalls().length} fallback={ordinaryRow()}>
+    <span class="ws-script-calls">
+      <For each={scriptCalls()}>{call => {
+        const target = call.target || (call.kind === "read" ? "Path unavailable" : "");
+        return <span>
+          <I n={call.icon} s={14} class="faint" />
+          <span class={target && !open() ? "step-l ws-sr" : "step-l step-t"}><ToolWords text={call.label} taskId={props.taskId} inert /></span>
+          <Show when={target}>
+            <span class="step-t ws-script-target" data-tooltip={`${maskSecrets(call.label)} · ${maskSecrets(target)}`}>
+              <ToolWords text={target} taskId={props.taskId} inert />
+            </span>
+          </Show>
+          <Show when={!call.confirmed}><span class="step-r" data-tooltip="Unconfirmed">
+            <Show when={!open()}><I n="question" s={14} class="faint" /></Show>
+            <span classList={{ "ws-sr": !open() }}>Unconfirmed</span>
+          </span></Show>
+        </span>;
+      }}</For>
+    </span>
+    <Show when={outcome()}>{state => <Show when={state().tone !== "st-ok"} fallback={<span class="ws-sr">Script · {state().text}</span>}>
+      <OutcomeIcon state={{ ...state(), text: `Script · ${state().text}` }} size={14} />
+    </Show>}</Show>
+    <Show when={props.status}><span class="step-r">{props.status}</span></Show>
+  </Show>;
   const toggle = () => <button type="button" class="ev-toggle step-row" aria-expanded={open()} aria-controls={open() ? detailId : undefined} onClick={() => props.state.toggle(props.stateKey)}>
     <I n={open() ? "chevron-down" : "chevron-right"} s={12} class="faint" />{row()}
   </button>;
@@ -561,7 +587,9 @@ export function StepRow(outer: { view: StepView; taskId: string; outcome?: ToolO
       }</Show>
     </Show>
     <Show when={open() && expandable()}><div class="step-sub" id={detailId}>
-      <div class="cap muted"><ToolWords text={label()} taskId={props.taskId} inert /></div>
+      <div class="cap muted"><Show when={scriptCalls().length} fallback={<ToolWords text={label()} taskId={props.taskId} inert />}>
+        Script<Show when={outcome()}>{state => <> · {maskSecrets(state().text)}</>}</Show>
+      </Show></div>
       {body()}
       {props.extra}
     </div></Show>

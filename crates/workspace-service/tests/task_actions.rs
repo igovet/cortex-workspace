@@ -325,6 +325,19 @@ async fn sprint_close_refuses_unproven_checks_and_unknown_effects_before_owner_r
         )?, 1);
         Ok(())
     }).unwrap();
+    for state in ["waiting", "unknown"] {
+        product["tasks"]["t1"]["merge"] = json!({"queuedSquash":{"state":state}});
+        save(&product);
+        let reply = sprint(close.clone()).await.unwrap();
+        assert_eq!(reply["code"], "sprint_close_blocked", "{reply}");
+        assert!(reply["message"]
+            .as_str()
+            .unwrap()
+            .contains("unresolved outcome"));
+        assert_unchanged(&product);
+    }
+    product["tasks"]["t1"]["merge"]["queuedSquash"]["state"] = json!("used");
+    save(&product);
     let reply = sprint(close).await.unwrap();
     assert_eq!(reply["ok"], true, "{reply}");
     let saved: Value = serde_json::from_slice(&fs::read(f.path()).unwrap()).unwrap();
@@ -1598,6 +1611,27 @@ async fn owner_rework_after_cleanup_restores_the_verified_unmerged_branch() {
             Ok(())
         })
         .unwrap();
+    // Queue metadata survives Close. A live or uncertain merge still protects
+    // the checkout. Once cancelled, the same folder can be removed and reworked.
+    fs::create_dir_all(f.path().parent().unwrap()).unwrap();
+    for state in ["unknown", "waiting"] {
+        let overlay = json!({"tasks":{(&draft):{"status":"done","merge":{"queuedSquash":{
+            "state":state,"ref":"qs-1","requestId":"qs-1"
+        }}}}});
+        fs::write(f.path(), overlay.to_string()).unwrap();
+        let refusal = f
+            .call(json!({
+                "action":"close_remove_worktree","taskId":draft,"confirmed":true,
+            }))
+            .await;
+        assert_eq!(refusal["code"], "close_worktree_unavailable", "{refusal}");
+        assert!(old.path.is_dir());
+    }
+    let cancelled = f.service.machine(serde_json::from_value(json!({
+        "op":"product.integrate","projectId":f.id,
+        "params":{"method":"release_queued","taskId":draft,"queuedSquashRef":"qs-1","requestId":"cancel"},
+    })).unwrap()).await.unwrap();
+    assert_eq!(cancelled["result"]["released"], true, "{cancelled}");
     let closed = f
         .call(json!({
             "action":"close_remove_worktree","taskId":draft,"confirmed":true,
@@ -1623,6 +1657,7 @@ async fn owner_rework_after_cleanup_restores_the_verified_unmerged_branch() {
         .unwrap();
     let projected = &board["result"]["tasks"][&draft];
     assert_eq!(projected["reworkAvailable"], true, "{board}");
+    assert_eq!(projected["merge"]["queuedSquash"]["state"], "released");
     let request = json!({
         "action":"rework","taskId":draft,"requestId":"rework","text":"Build on the unmerged work.",
         "executionId":execution,"expectedVersion":projected["reworkVersion"],

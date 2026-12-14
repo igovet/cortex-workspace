@@ -437,6 +437,7 @@ export function overlayTask(task: Task, overlay: TaskOverlay | undefined, branch
   const ownerPaused = task.observedPhase === "paused" && !task.automaticContinuation?.pause;
   const reopened = (task.process === "live" || ownerPaused) && status === "ready_to_merge";
   const next: Task = { ...task, ...facts, checkout: facts.checkout ?? checkout, status: reopened ? task.status : status ?? task.status };
+  if (facts.settings) delete next.settingsPlaceholder;
   if (reopened) {
     next.acceptance = null;
     next.observedPhase = task.observedPhase;

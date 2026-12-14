@@ -1,5 +1,5 @@
 //! Cooperative access fences, not a hostile-code boundary.
-use crate::{error::refuse, CoreResult};
+use crate::{CoreResult, error::refuse};
 use std::{
     fs::{File, OpenOptions},
     os::{
@@ -139,7 +139,7 @@ pub fn sync_directory(path: &Path) -> CoreResult<()> {
 mod tests {
     use super::private_directory;
     use std::{
-        os::unix::fs::{symlink, DirBuilderExt, PermissionsExt},
+        os::unix::fs::{DirBuilderExt, PermissionsExt, symlink},
         path::PathBuf,
         sync::{Arc, Barrier},
     };

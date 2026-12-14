@@ -20,6 +20,10 @@ pub use disposition::consultation;
 mod interrupted;
 #[path = "assignments/missing.rs"]
 pub(crate) mod missing;
+#[path = "assignments/planning_wait.rs"]
+mod planning_wait;
+pub(crate) use planning_wait::pending_on as planning_wait_pending;
+pub use planning_wait::recheck_tx as planning_wait_tx;
 #[path = "assignments/recovery.rs"]
 pub(crate) mod recovery;
 #[path = "assignments/retained_ignored.rs"]
@@ -31,8 +35,8 @@ pub(crate) mod seeded;
 #[path = "assignments/sprint.rs"]
 pub(crate) mod sprint;
 pub use review::{
-    cleanup_review, defer_review, provision_review, retired_review_batch, review_bound,
-    review_selected, review_source_digest,
+    cleanup_review, defer_review, defer_snapshot, provision_review, retired_review_batch,
+    review_bound, review_selected, review_source_digest, SnapshotDeferral,
 };
 
 pub fn needs_execution_recovery(db: &Connection, task: &str, revision: i64) -> CoreResult<bool> {
@@ -292,6 +296,16 @@ pub fn unsettled(db: &Connection, task: &str) -> CoreResult<bool> {
     )?)
 }
 
+fn unsettled_copies(db: &Connection, task: &str) -> CoreResult<Vec<(String, i64, String)>> {
+    let mut query = db.prepare(&format!(
+        "SELECT w.assignment_ref,w.revision,w.state FROM assignment_worktrees w
+         WHERE w.task_id=? AND w.state!='integrated' AND {} ORDER BY w.rowid",
+        recovery::NOT_RETIRED,
+    ))?;
+    let rows = query.query_map([task], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
 /// Hold a new plan or sprint revision review before publishing it. The owner
 /// decision binds to the old plan and checkout while the two remain current.
 pub(crate) fn hold_submission_tx(
@@ -306,27 +320,16 @@ pub(crate) fn hold_submission_tx(
     let lost = missing::settle_unreachable_tx(db, task)?;
     if !lost.is_empty() {
         let (state, revision) = crate::lifecycle::domain::task_tx(db, task)?;
-        return Ok(Some(json!({"recorded":false,"state":state,"revision":revision,
+        return Ok(Some(
+            json!({"recorded":false,"state":state,"revision":revision,
             "reason":"assignment_work_lost","lost_work":lost,
-            "message":"Nothing was recorded. The listed nodes' accepted results were in assignment copies that were removed before the runtime integrated them, so that work is not in the project. The runtime closed those copies itself (a branch it left is kept). Plan that work again in this plan and submit it with a fresh request_key. Do not inspect or repair the copies and do not ask the owner about them."})));
+            "message":"Nothing was recorded. The listed nodes' accepted results were in assignment copies that were removed before the runtime integrated them, so that work is not in the project. The runtime closed those copies itself (a branch it left is kept). Plan that work again in this plan and submit it with a fresh request_key. Do not inspect or repair the copies and do not ask the owner about them."}),
+        ));
     }
     if !unsettled(db, task)? {
         return Ok(None);
     }
-    let rows = db
-        .prepare(&format!(
-            "SELECT w.assignment_ref,w.revision,w.state FROM assignment_worktrees w
-             WHERE w.task_id=? AND w.state!='integrated' AND {} ORDER BY w.rowid",
-            recovery::NOT_RETIRED,
-        ))?
-        .query_map([task], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, String>(2)?,
-            ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
+    let rows = unsettled_copies(db, task)?;
     let reason: Option<String> = db
         .query_row(
             "SELECT json_extract(payload_json,'$.reason') FROM runtime_events
@@ -382,14 +385,20 @@ pub(crate) fn hold_submission_tx(
             }
         }
     }
-    // Every copy was settled by the runtime itself (nothing unique, or only the state seeded
-    // at provisioning): the plan is judged now instead of being held for another round.
-    if question.is_none() && !unreachable && !unsettled_except_kept(db, task)? {
+    // Disposition may have retired copies in this transaction. Use one fresh
+    // list for admission and the held reply. Busy transfers wait on execution.
+    let mut blockers = Vec::new();
+    for row in unsettled_copies(db, task)? {
+        if !busy_transfer::kept_on(db, task, Some(&row.0))? {
+            blockers.push(row);
+        }
+    }
+    if question.is_none() && !unreachable && blockers.is_empty() {
         return Ok(None);
     }
     if question.is_none() {
         let (phase, revision) = crate::lifecycle::domain::task_tx(db, task)?;
-        if let Some((assignment, source_revision, _)) = rows
+        if let Some((assignment, source_revision, _)) = blockers
             .iter()
             .find(|(_, _, state)| state == "provisioning")
             .filter(|_| {
@@ -426,36 +435,17 @@ pub(crate) fn hold_submission_tx(
     let message = if question.is_some() {
         "Nothing was recorded. The runtime asked the owner (question_id) what to do with work left in an assignment copy; it holds this plan until that answer. Do not inspect or repair the copies and do not ask the owner about them again. End the turn; planning resumes after the answer."
     } else if unreachable {
-        "Nothing was recorded. An assignment copy cannot be observed right now (for example its folder is on a volume that is not mounted). The runtime keeps its record and checks it again on every plan submission and cleanup pass. Do not inspect or repair it and do not ask the owner about it. Submit the plan again with a fresh request_key in a later turn."
+        "Nothing was recorded. An assignment copy cannot be observed right now (for example its folder is on a volume that is not mounted). End the turn. The runtime keeps its record and rechecks it without another model turn; planning resumes when the copy is settled. Do not inspect or repair it and do not ask the owner about it. When planning resumes, submit the plan with a fresh request_key."
     } else {
-        "Nothing was recorded. The runtime is settling the listed assignment copies itself (a scoped checkout decision or its cleanup pass). Do not inspect or repair them and do not ask the owner about them. End the turn, or submit the plan again with a fresh request_key in a later turn."
+        "Nothing was recorded. End the turn. The runtime settles the listed assignment copies itself through its scoped checkout decision or cleanup pass and resumes planning afterward, without more model turns while it waits. Do not inspect or repair the copies and do not ask the owner about them. When planning resumes, submit the plan with a fresh request_key."
     };
-    Ok(Some(
-        json!({"recorded":false,"state":state,"revision":revision,
-        "reason":reason,"question_id":question,"blocked_worktrees":rows.into_iter().map(|(assignment, revision, state)|
+    let held = json!({"recorded":false,"state":state,"revision":revision,
+        "reason":reason,"question_id":question,"blocked_worktrees":blockers.into_iter().map(|(assignment, revision, state)|
             json!({"assignment_ref":assignment,"revision":revision,"checkout_state":state}))
             .collect::<Vec<_>>(),
-        "message":message}),
-    ))
-}
-
-/// Unsettled copies other than those whose transfer the runtime keeps behind a busy
-/// destination; those wait on the execution pass, never on the plan.
-fn unsettled_except_kept(db: &Connection, task: &str) -> CoreResult<bool> {
-    let rows = db
-        .prepare(&format!(
-            "SELECT w.assignment_ref FROM assignment_worktrees w
-             WHERE w.task_id=? AND w.state!='integrated' AND {}",
-            recovery::NOT_RETIRED,
-        ))?
-        .query_map([task], |row| row.get::<_, String>(0))?
-        .collect::<Result<Vec<_>, _>>()?;
-    for assignment in rows {
-        if !busy_transfer::kept_on(db, task, Some(&assignment))? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+        "message":message});
+    planning_wait::record_tx(db, task, &held)?;
+    Ok(Some(held))
 }
 
 pub(crate) fn ordinary_unsettled(db: &Connection, task: &str) -> CoreResult<bool> {
@@ -1011,14 +1001,28 @@ fn legacy_checkpoint_observation(
 }
 
 fn checkpoint_observation(worktree: &Worktree) -> CoreResult<serde_json::Value> {
-    let input_digest = ordinary::checkpoint_input_digest(
+    checkpoint_observation_for(worktree, None)
+}
+
+fn checkpoint_observation_for(
+    worktree: &Worktree,
+    watch: Option<&str>,
+) -> CoreResult<serde_json::Value> {
+    let (input_digest, status) = ordinary::checkpoint_input_digest(
         &worktree.path,
         &worktree.base_sha,
         worktree
             .ordinary_declared_scope
             .as_deref()
             .unwrap_or_default(),
+        watch,
     )?;
+    if let Some(path) = watch {
+        return Ok(
+            json!({"version":3,"checkout_id":worktree.id,"base":worktree.base_sha,
+            "input_digest":input_digest,"status_path":path,"status_file":status}),
+        );
+    }
     Ok(
         json!({"version":2,"checkout_id":worktree.id,"base":worktree.base_sha,"input_digest":input_digest}),
     )
@@ -1035,6 +1039,12 @@ fn checkpoint_matches(
             Ok(legacy_checkpoint_observation(db, task, worktree)? == *expected)
         }
         Some(version) if version == 2 => Ok(checkpoint_observation(worktree)? == *expected),
+        Some(version) if version == 3 => {
+            let Some(path) = expected["status_path"].as_str() else {
+                return Ok(false);
+            };
+            Ok(checkpoint_observation_for(worktree, Some(path))? == *expected)
+        }
         _ => Ok(false),
     }
 }
@@ -1093,6 +1103,7 @@ pub(crate) fn settled_checkpoint(
     attempt: &str,
     channel: &str,
     epoch: i64,
+    watch: Option<(&str, &str)>,
 ) -> CoreResult<serde_json::Value> {
     let Some(worktree) = checkpoint_checkout(db, task, revision, node, assignment, epoch)? else {
         return Ok(serde_json::Value::Null);
@@ -1117,6 +1128,12 @@ pub(crate) fn settled_checkpoint(
     )?;
     if !settled {
         return refuse("assignment_worktree_not_settled");
+    }
+    if let Some((root, path)) = watch {
+        if worktree.path != Path::new(root) {
+            return refuse("assignment_worktree_stale");
+        }
+        return checkpoint_observation_for(&worktree, Some(path));
     }
     checkpoint_observation(&worktree)
 }
@@ -1241,12 +1258,10 @@ fn parked_bound_assignment(
     if !has_bound {
         return Ok(None);
     }
-    let Some(predecessor) =
-        crate::lifecycle::waits::dependency::parked_predecessor(db, task, revision, node)?
-            .or(crate::lifecycle::waits::external_job_watch::parked_predecessor(
-                db, task, revision, node,
-            )?)
-    else {
+    let Some(predecessor) = crate::lifecycle::waits::dependency::parked_predecessor(
+        db, task, revision, node,
+    )?
+    .or(crate::lifecycle::waits::external_job_watch::parked_predecessor(db, task, revision, node)?) else {
         return Ok(None);
     };
     let exact: bool = db.query_row(
@@ -1287,7 +1302,14 @@ fn retry_bound_assignment(
          WHERE w.task_id=?1 AND w.revision=?2 AND w.node_id=?3 AND w.state='bound'
            AND json_extract(retry.payload_json,'$.previous_assignment')=w.assignment_ref
            AND (json_extract(retry.payload_json,'$.failure_class') IN ('runtime_restart','owner_paused','worker_lost')
-                OR json_extract(retry.payload_json,'$.obstacle_retry')=1)
+                OR json_extract(retry.payload_json,'$.obstacle_retry')=1
+                -- A role handoff may narrow scope. Reuse an ordinary copy only
+                -- when the handoff and successor retain its entire original scope.
+                OR (json_extract(retry.payload_json,'$.failure_class')='other_role_work'
+                    AND json_type(retry.payload_json,'$.handoff')='true'
+                    AND json_type(retry.payload_json,'$.scope')='array'
+                    AND json_extract(retry.payload_json,'$.scope')=n.scope_json
+                    AND json_extract(w.plan_json,'$.ordinary_declared_scope')=n.scope_json))
            AND EXISTS(SELECT 1 FROM runtime_events bound JOIN runtime_events created
              ON created.task_id=w.task_id AND created.id<bound.id AND created.actor='runtime'
                AND created.type='ASSIGNMENT_CREATED'
@@ -1417,11 +1439,14 @@ pub(crate) fn checkpoint_claim_ready(
         .into_iter()
         .rev()
         .find(|wait| {
-            wait["kind"] == "dependency"
-                && wait["status"] == "parked"
-                && wait["decision"] == "linked"
-                && wait["revision"] == revision
+            wait["revision"] == revision
                 && wait["node_id"] == node
+                && ((wait["kind"] == "dependency"
+                    && wait["status"] == "parked"
+                    && wait["decision"] == "linked")
+                    || (wait["kind"] == "external_job"
+                        && wait["watch"] == true
+                        && wait["status"] == "woken"))
         })
         .ok_or(CoreError::Refused("invalid_worker_wait"))?;
     let predecessor = crate::lifecycle::waits::field(&wait, "assignment_ref")?;
@@ -2852,7 +2877,9 @@ fn integrate_ordinary(
         }))?;
         Ok(Some((before, index, effect, after, merged, head, present, effect_paths, work, partial)))
     })?;
-    let Some((before, index, effect, after, merged, head, present, effect_paths, work, partial)) = prepared else {
+    let Some((before, index, effect, after, merged, head, present, effect_paths, work, partial)) =
+        prepared
+    else {
         return refuse("assignment_worktree_conflict");
     };
     let custody = custody.as_ref().filter(|_| !partial);
@@ -3418,8 +3445,10 @@ mod tests {
     include!("assignments/android_recovery_tests.rs");
     include!("assignments/busy_transfer_tests.rs");
     include!("assignments/cleanup_tests.rs");
+    include!("assignments/external_watch_tests.rs");
     include!("assignments/live_sibling_tests.rs");
     include!("assignments/missing_tests.rs");
+    include!("assignments/planning_wait_tests.rs");
     include!("assignments/required_disposition_tests.rs");
     include!("assignments/reproducible_output_tests.rs");
     include!("assignments/seeded_tests.rs");
@@ -3525,6 +3554,149 @@ mod tests {
     }
 
     #[test]
+    fn private_review_retries_one_comparison_after_external_drift_and_writer_release() {
+        struct Host;
+        impl crate::scheduler::SchedulingPolicy for Host {
+            fn may_claim(&self, _: &Transaction<'_>, _: &str, _: &str) -> CoreResult<bool> {
+                Ok(true)
+            }
+
+            fn supports_review_worktrees(&self) -> bool {
+                true
+            }
+        }
+
+        let fixture = Fixture::new();
+        let (store, trees, owner) = setup(&fixture);
+        select_private_review(&store);
+        TaskMachine::new(&store)
+            .create("peer", "Independent writer", "owner")
+            .unwrap();
+        let root = store.key().checkout_root();
+        fs::write(root.join("gamma.txt"), "before").unwrap();
+        store.write(|db| {
+            db.execute("UPDATE runtime_nodes SET status='completed' WHERE task_id='fixture' AND stage='execution'", [])?;
+            event_tx(db, "fixture", "RUNTIME_UNCERTAINTY_RECORDED",
+                json!({"reason":"turn_outcome_unknown"}))?;
+            event_tx(db, "fixture", "REVIEW_REVISION_UNSTABLE",
+                json!({"assignment_ref":"prior","drift":"external"}))?;
+            db.execute("UPDATE runtime_tasks SET state='EXECUTING',revision=1 WHERE task_id='peer'", [])?;
+            db.execute("INSERT INTO runtime_nodes VALUES
+                ('peer',1,'edit','worker-backend-dev','Edit','[]','[\"gamma.txt\"]','execution','running','peer-a',NULL)", [])?;
+            Ok(())
+        }).unwrap();
+        let first = provision_review(&store, "fixture", &owner, "review-1", &trees).unwrap();
+        fs::write(root.join("gamma.txt"), "after").unwrap();
+        assert_eq!(fs::read(first.path().join("gamma.txt")).unwrap(), b"before");
+        let failure = SnapshotDeferral::InventoryMismatch {
+            canonical_only: 0,
+            private_only: 0,
+            changed: 1,
+            empty_directory_differences: 0,
+            index_changed: false,
+        };
+        let deferred = store
+            .write(|db| {
+                defer_snapshot(db, "fixture", &owner, "review-1", failure)?;
+                let (id, raw): (i64, String) = db.query_row(
+                    "SELECT id,payload_json FROM runtime_events WHERE task_id='fixture'
+                 AND type='REVIEW_WORKTREE_DEFERRED'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                let details: serde_json::Value = serde_json::from_str(&raw)?;
+                assert_eq!(details["comparison"], json!(failure)["comparison"]);
+                assert_eq!(details["canonical_writer_active"], true);
+                assert!(!raw.contains("gamma.txt"));
+                assert!(!policy::review_snapshot_candidate(db, "fixture")?);
+                db.execute(
+                    "UPDATE runtime_nodes SET assignment_ref='peer-b' WHERE task_id='peer'",
+                    [],
+                )?;
+                assert!(!policy::review_snapshot_candidate(db, "fixture")?);
+                db.execute(
+                    "UPDATE runtime_nodes SET status='completed' WHERE task_id='peer'",
+                    [],
+                )?;
+                assert!(policy::review_snapshot_candidate(db, "fixture")?);
+                Ok(id)
+            })
+            .unwrap();
+        cleanup_review(&store, "fixture", &owner, "review-1").unwrap();
+        let claims =
+            crate::scheduler::claim_ready(&store, "fixture", &owner, "host", &Host).unwrap();
+        assert_eq!(claims.len(), 1);
+        let retry = &claims[0];
+        let second = provision_review(&store, "fixture", &owner, retry, &trees).unwrap();
+        assert_eq!(fs::read(second.path().join("gamma.txt")).unwrap(), b"after");
+        store.write(|db| {
+            let raw: String = db.query_row(
+                "SELECT payload_json FROM runtime_events WHERE task_id='fixture'
+                 AND type='REVIEW_WORKTREE_SELECTED' AND json_extract(payload_json,'$.assignment_ref')=?",
+                [retry], |row| row.get(0))?;
+            let selected: serde_json::Value = serde_json::from_str(&raw)?;
+            assert_eq!(selected["retry_after_deferral"], deferred);
+            assert_eq!(selected["input_changed"], "canonical_writer_released");
+            assert!(!policy::review_snapshot_candidate(db, "fixture")?);
+            defer_snapshot(db, "fixture", &owner, retry, failure)?;
+            assert!(!policy::review_snapshot_candidate(db, "fixture")?);
+            assert!(policy::review_writer_tx(db, "fixture")?.is_none());
+            Ok(())
+        }).unwrap();
+        cleanup_review(&store, "fixture", &owner, retry).unwrap();
+    }
+
+    #[test]
+    fn private_review_bound_mismatch_requires_new_external_instability_without_a_writer() {
+        let fixture = Fixture::new();
+        let (store, _trees, owner) = setup(&fixture);
+        select_private_review(&store);
+        store
+            .write(|db| {
+                let drift = json!({"assignment_ref":"prior","drift":"external"});
+                event_tx(db, "fixture", "REVIEW_REVISION_UNSTABLE", drift)?;
+                let failure = SnapshotDeferral::BoundPathsMismatch {
+                    required: 2,
+                    canonical_only: 0,
+                    private_only: 0,
+                    content_changed: 1,
+                    mode_only: 0,
+                    private_unsupported: 0,
+                    canonical_changed_since_inventory: 1,
+                };
+                defer_snapshot(db, "fixture", &owner, "review-1", failure)?;
+                let raw: String = db.query_row(
+                    "SELECT payload_json FROM runtime_events WHERE task_id='fixture'
+                 AND type='REVIEW_WORKTREE_DEFERRED'",
+                    [],
+                    |row| row.get(0),
+                )?;
+                let details: serde_json::Value = serde_json::from_str(&raw)?;
+                assert_eq!(details["comparison"], json!(failure)["comparison"]);
+                assert_eq!(details["canonical_writer_active"], false);
+                assert!(!policy::review_snapshot_candidate(db, "fixture")?);
+                event_tx(
+                    db,
+                    "fixture",
+                    "REVIEW_REVISION_UNSTABLE",
+                    json!({"assignment_ref":"live"}),
+                )?;
+                assert!(!policy::review_snapshot_candidate(db, "fixture")?);
+                event_tx(
+                    db,
+                    "fixture",
+                    "REVIEW_REVISION_UNSTABLE",
+                    json!({"assignment_ref":"live","drift":"external"}),
+                )?;
+                assert!(policy::review_snapshot_candidate(db, "fixture")?);
+                event_tx(db, "fixture", "TASK_REOPENED", json!({}))?;
+                assert!(!policy::review_snapshot_candidate(db, "fixture")?);
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
     fn private_review_retries_once_on_source_drift_only_while_canonical_writer_remains() {
         let fixture = Fixture::new();
         let (store, trees, owner) = setup(&fixture);
@@ -3587,6 +3759,83 @@ mod tests {
             assert!(policy::review_snapshot_candidate(db, "fixture")?);
             db.execute("UPDATE runtime_nodes SET status='completed' WHERE task_id='peer'", [])?;
             assert!(!policy::review_snapshot_candidate(db, "fixture")?);
+            Ok(())
+        }).unwrap();
+    }
+
+    #[test]
+    fn a_deferred_private_review_with_exact_files_waits_only_for_overlapping_writers() {
+        let fixture = Fixture::new();
+        let (store, _trees, owner) = setup(&fixture);
+        select_private_review(&store);
+        TaskMachine::new(&store)
+            .create("peer", "Independent writer", "owner")
+            .unwrap();
+        store.write(|db| {
+            db.execute("UPDATE runtime_nodes SET status='completed' WHERE task_id='fixture' AND stage='execution'", [])?;
+            event_tx(db, "fixture", "ASSIGNMENT_WORKTREE_INTEGRATED",
+                json!({"assignment_ref":"a1","paths":["alpha.txt"]}))?;
+            db.execute("UPDATE runtime_tasks SET state='EXECUTING',revision=1 WHERE task_id='peer'", [])?;
+            db.execute("INSERT INTO runtime_nodes VALUES
+                ('peer',1,'edit','worker-backend-dev','Edit','[]',?,'execution','running','peer-a',NULL)",
+                [json!(["beta.txt"]).to_string()])?;
+            defer_review(db, "fixture", &owner, "review-1", "review_snapshot_inventory_mismatch")?;
+            assert!(!policy::review_snapshot_candidate(db, "fixture")?);
+            assert!(policy::review_writer_tx(db, "fixture")?.is_none());
+            db.execute("UPDATE runtime_nodes SET scope_json=? WHERE task_id='peer'",
+                [json!(["alpha.txt"]).to_string()])?;
+            let wait = policy::review_writer_tx(db, "fixture")?.unwrap();
+            assert_eq!(wait["holder_assignment"], "peer-a");
+            Ok(())
+        }).unwrap();
+    }
+
+    /// Without complete attribution the live fallback still waits for the writer.
+    #[test]
+    fn a_deferred_private_review_waits_for_the_canonical_writer_before_live_fallback() {
+        let fixture = Fixture::new();
+        let (store, trees, owner) = setup(&fixture);
+        select_private_review(&store);
+        TaskMachine::new(&store)
+            .create("peer", "Independent writer", "owner")
+            .unwrap();
+        let root = store.key().checkout_root();
+        fs::write(root.join("gamma.txt"), "captured input\n").unwrap();
+        store.write(|db| {
+            db.execute("UPDATE runtime_nodes SET status='completed' WHERE task_id='fixture' AND stage='execution'", [])?;
+            event_tx(db, "fixture", "RUNTIME_UNCERTAINTY_RECORDED",
+                json!({"reason":"turn_outcome_unknown"}))?;
+            db.execute("UPDATE runtime_tasks SET state='EXECUTING',revision=1 WHERE task_id='peer'", [])?;
+            db.execute("INSERT INTO runtime_nodes VALUES
+                ('peer',1,'edit','worker-backend-dev','Edit','[]',?,'execution','running','peer-a',NULL)",
+                [json!(["gamma.txt"]).to_string()])?;
+            assert!(policy::review_snapshot_candidate(db, "fixture")?);
+            assert!(policy::review_writer_tx(db, "fixture")?.is_none());
+            assert!(!crate::lifecycle::review::external_drift_exhausted(db, "fixture")?);
+            Ok(())
+        }).unwrap();
+        let private = provision_review(&store, "fixture", &owner, "review-1", &trees).unwrap();
+        fs::write(root.join("gamma.txt"), "independent writer changed input\n").unwrap();
+        assert_eq!(
+            fs::read_to_string(private.path().join("gamma.txt")).unwrap(),
+            "captured input\n"
+        );
+        store.write(|db| {
+            defer_review(db, "fixture", &owner, "review-1", "review_snapshot_inventory_mismatch")?;
+            assert!(!policy::review_snapshot_candidate(db, "fixture")?);
+            let wait = policy::review_writer_tx(db, "fixture")?.unwrap();
+            assert_eq!(wait["reason"], "deferred_review_quiet_checkout");
+            assert_eq!(wait["holder_assignment"], "peer-a");
+            assert_eq!(wait["holder_task"], "peer");
+            assert_eq!(db.query_row("SELECT count(*) FROM runtime_events WHERE task_id='fixture' AND type='REVIEW_WORKTREE_DEFERRED' AND json_extract(payload_json,'$.reason')='review_snapshot_inventory_mismatch'", [], |r|r.get::<_,i64>(0))?, 1);
+            // Existing admission rechecks release the wait when the writer ends;
+            // no new plan, review budget reset or owner answer is needed.
+            db.execute("UPDATE runtime_nodes SET status='completed' WHERE task_id='peer'", [])?;
+            assert!(policy::review_writer_tx(db, "fixture")?.is_none());
+            assert!(!policy::review_snapshot_candidate(db, "fixture")?);
+            let (state, cycle): (String,i64) = db.query_row("SELECT state,review_cycle FROM runtime_tasks WHERE task_id='fixture'", [], |r|Ok((r.get(0)?,r.get(1)?)))?;
+            assert_eq!(state, "REVIEWING");
+            assert_eq!(cycle, 0);
             Ok(())
         }).unwrap();
     }
@@ -3829,6 +4078,86 @@ mod tests {
     }
 
     #[test]
+    fn private_review_preserves_empty_directory_inventory_and_refuses_new_entries() {
+        let fixture = Fixture::new();
+        let (store, trees, owner) = setup(&fixture);
+        select_private_review(&store);
+        let root = store.key().checkout_root().to_owned();
+        fs::create_dir_all(root.join("removed")).unwrap();
+        fs::write(root.join("removed/file.txt"), "tracked before deletion\n").unwrap();
+        git(&root, &["add", "removed/file.txt"]);
+        git(
+            &root,
+            &["commit", "-qm", "Input with a removable directory"],
+        );
+        fs::remove_dir_all(root.join("removed")).unwrap();
+        fs::create_dir_all(root.join("visible-empty/nested")).unwrap();
+        fs::create_dir_all(root.join("visible empty/пустой каталог")).unwrap();
+        let ignore = fs::read_to_string(root.join(".gitignore")).unwrap_or_default();
+        fs::write(
+            root.join(".gitignore"),
+            format!("{ignore}\n/ignored-empty/\n"),
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("ignored-empty/cache")).unwrap();
+
+        let checkout = provision_review(&store, "fixture", &owner, "review-1", &trees).unwrap();
+        let path = checkout.path().to_owned();
+        assert!(
+            path.join("visible-empty/nested").is_dir(),
+            "review input must preserve visible empty directories"
+        );
+        assert!(path.join("visible empty/пустой каталог").is_dir());
+        assert!(!path.join("ignored-empty").exists());
+        assert!(
+            !path.join("removed").exists(),
+            "deleted tracked input must not leave a new empty directory"
+        );
+        fs::create_dir(path.join("unexpected-empty")).unwrap();
+        store
+            .write(|db| defer_review(db, "fixture", &owner, "review-1", "fixture"))
+            .unwrap();
+        assert!(
+            cleanup_review(&store, "fixture", &owner, "review-1").is_err(),
+            "unrecorded directory changes stay in custody"
+        );
+        fs::remove_dir(path.join("unexpected-empty")).unwrap();
+        cleanup_review(&store, "fixture", &owner, "review-1").unwrap();
+        assert!(!path.exists());
+        assert!(root.join("visible-empty/nested").is_dir());
+        assert!(!root.join("removed").exists());
+    }
+
+    #[test]
+    fn review_directory_inventory_is_relative_and_does_not_follow_foreign_links() {
+        let fixture = Fixture::new();
+        let (store, _trees, _owner) = setup(&fixture);
+        let root = store.key().checkout_root();
+        let outside = fixture.0.join("foreign-target");
+        fs::create_dir_all(outside.join("not-project-content")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("foreign-link")).unwrap();
+        fs::create_dir_all(root.join("visible folder/пусто")).unwrap();
+        fs::create_dir_all(root.join("source/.tmp/empty")).unwrap();
+        fs::create_dir_all(root.join(".tmp/private")).unwrap();
+        fs::create_dir_all(root.join("ignored-cache/private")).unwrap();
+        let ignore = fs::read_to_string(root.join(".gitignore")).unwrap_or_default();
+        fs::write(
+            root.join(".gitignore"),
+            format!("{ignore}\n/ignored-cache/\n"),
+        )
+        .unwrap();
+        fs::create_dir(root.join("nested-repository")).unwrap();
+        git(&root.join("nested-repository"), &["init", "-q"]);
+        assert_eq!(
+            ordinary::review_empty_directories(root).unwrap(),
+            vec![
+                "source/.tmp/empty".to_owned(),
+                "visible folder/пусто".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
     fn private_review_snapshot_survives_a_canonical_change_outside_the_reviewed_scope() {
         let fixture = Fixture::new();
         let (store, trees, owner) = setup(&fixture);
@@ -3845,9 +4174,241 @@ mod tests {
         });
         let checkout = provision_review(&store, "fixture", &owner, "review-1", &trees).unwrap();
         assert_ne!(checkout.path(), root);
-        assert_eq!(fs::read(checkout.path().join("alpha.txt")).unwrap(), b"base alpha\n");
+        assert_eq!(
+            fs::read(checkout.path().join("alpha.txt")).unwrap(),
+            b"base alpha\n"
+        );
         assert!(!checkout.path().join("gamma.txt").exists());
-        assert!(store.read(|db| review_bound(db, "fixture", "review-1")).unwrap());
+        assert!(store
+            .read(|db| review_bound(db, "fixture", "review-1"))
+            .unwrap());
+    }
+
+    #[test]
+    fn private_review_pins_only_exact_readable_ignored_write_receipts() {
+        use crate::channels::{self, Principal};
+        for scenario in [
+            "exact",
+            "changed",
+            "race",
+            "stale",
+            "unreadable",
+            "credential",
+            "unconfirmed",
+        ] {
+            let fixture = Fixture::new();
+            let (store, trees, owner) = setup(&fixture);
+            let root = store.key().checkout_root();
+            let path = if scenario == "credential" {
+                "evidence/.env"
+            } else {
+                "evidence/output.txt"
+            };
+            fs::write(root.join(".gitignore"), "/.cortex-dev/\n/evidence/\n").unwrap();
+            fs::create_dir(root.join("evidence")).unwrap();
+            fs::write(root.join("evidence/unrelated"), "other worker").unwrap();
+            fs::write(root.join(path), "retained").unwrap();
+            store.write(|db|{
+                let channel = channels::issue_tx(db,"fixture",&owner,Principal::Worker{assignment:"a1"})?;
+                let hash = crate::digest(b"retained");
+                let receipt=json!({"revision":1,"complete":scenario!="unconfirmed","reply":{"isError":false,
+                    "structuredContent":{"path":path,"sha256":hash}}});
+                db.execute("INSERT INTO runtime_requests VALUES ('fixture','write',?,'project_write','bound',?)",
+                    (&channel.channel_id,receipt.to_string()))?;
+                event_tx(db,"fixture","NATIVE_PROJECT_WRITTEN",json!({"channel_id":channel.channel_id,
+                    "revision":1,"request_key":"write","operation":"project_write","path":path,"sha256":hash}))?;
+                if scenario=="stale" {
+                    event_tx(db,"fixture","NATIVE_PROJECT_CHANGED",json!({"path":path,"operation":"deleted"}))?;
+                }
+                event_tx(db,"fixture","RUNTIME_UNCERTAINTY_RECORDED",json!({"reason":"turn_outcome_unknown"}))?;
+                channels::revoke_tx(db,&channel.channel_id)?;
+                db.execute("UPDATE delegation_provisioning SET status='terminated' WHERE channel_id=?",[&channel.channel_id])?;
+                Ok(())
+            }).unwrap();
+            select_private_review(&store);
+            if scenario != "unreadable" {
+                store.write(|db|{
+                    db.execute("UPDATE runtime_nodes SET scope_json='[\"**\"]' WHERE assignment_ref='review-1'",[])?;
+                    Ok(())
+                }).unwrap();
+            }
+            if scenario == "changed" {
+                fs::write(root.join(path), "other bytes").unwrap();
+            }
+            if scenario == "race" {
+                let file = root.join(path);
+                review::set_after_capture(move || fs::write(file, "other bytes").unwrap());
+            }
+            let result = provision_review(&store, "fixture", &owner, "review-1", &trees);
+            if scenario == "exact" {
+                let checkout = result.unwrap();
+                assert_ne!(root, checkout.path());
+                fs::write(root.join("beta.txt"), "independent edit").unwrap();
+                assert_eq!(fs::read(checkout.path().join(path)).unwrap(), b"retained");
+                assert_eq!(
+                    fs::read(checkout.path().join("beta.txt")).unwrap(),
+                    b"base beta\n"
+                );
+                assert!(!checkout.path().join("evidence/unrelated").exists());
+                let source = checkout.evidence(owner.epoch).unwrap();
+                let verify = || {
+                    store
+                        .read(|db| review::require_exact_inputs(db, "fixture", "review-1", &source))
+                };
+                verify().unwrap();
+                fs::write(checkout.path().join(path), "replaced").unwrap();
+                assert_eq!(
+                    verify().unwrap_err().code(),
+                    "review_worktree_ignored_input_changed"
+                );
+                fs::write(checkout.path().join(path), "retained").unwrap();
+                verify().unwrap();
+                assert!(store
+                    .read(|db| review_bound(db, "fixture", "review-1"))
+                    .unwrap());
+                assert!(store
+                    .read(|db| crate::lifecycle::reconciliation::review_lease_files(db, "fixture"))
+                    .unwrap()
+                    .is_none());
+                store.write(|db|{
+                    db.execute("UPDATE runtime_nodes SET status='completed' WHERE assignment_ref='review-1'",[])?;
+                    Ok(())
+                }).unwrap();
+                cleanup_review(&store, "fixture", &owner, "review-1").unwrap();
+                assert!(!checkout.path().exists());
+                assert!(root.join(path).exists());
+            } else {
+                let reason = if matches!(scenario, "changed" | "race") {
+                    "review_worktree_ignored_input_changed"
+                } else {
+                    "review_worktree_ignored_input_outside_scope"
+                };
+                assert_eq!(result.unwrap_err().code(), reason, "{scenario}");
+                assert!(!store
+                    .read(|db| review_bound(db, "fixture", "review-1"))
+                    .unwrap());
+                if scenario != "race" {
+                    assert!(fs::read_dir(&trees).unwrap().next().is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn private_review_snapshot_defers_before_copying_ignored_historical_inputs() {
+        let fixture = Fixture::new();
+        let (store, trees, owner) = setup(&fixture);
+        let root = store.key().checkout_root();
+        fs::write(
+            root.join(".gitignore"),
+            "/.cortex-dev/\n/.workspace-build/\n",
+        )
+        .unwrap();
+        fs::create_dir(root.join(".workspace-build")).unwrap();
+        let path = ".workspace-build/old.txt";
+        fs::write(root.join(path), "earlier output").unwrap();
+        store
+            .write(|db| {
+                event_tx(
+                    db,
+                    "fixture",
+                    "NATIVE_PROJECT_WRITTEN",
+                    json!({"path":path}),
+                )?;
+                event_tx(
+                    db,
+                    "fixture",
+                    "RUNTIME_UNCERTAINTY_RECORDED",
+                    json!({"reason":"turn_outcome_unknown"}),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        select_private_review(&store);
+        let error = provision_review(&store, "fixture", &owner, "review-1", &trees).unwrap_err();
+        assert_eq!(error.code(), "review_worktree_ignored_input_outside_scope");
+        assert!(fs::read_dir(&trees).unwrap().next().is_none());
+        store
+            .write(|db| {
+                assert_eq!(
+                    db.query_row("SELECT count(*) FROM review_worktrees", [], |row| {
+                        row.get::<_, i64>(0)
+                    })?,
+                    0
+                );
+                defer_review(db, "fixture", &owner, "review-1", error.code())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn private_review_snapshot_allows_missing_tracked_and_scoped_ignored_inputs() {
+        let fixture = Fixture::new();
+        let (store, trees, owner) = setup(&fixture);
+        let root = store.key().checkout_root();
+        fs::write(root.join(".gitignore"), "/.cortex-dev/\n*.log\n/next.txt\n").unwrap();
+        fs::write(root.join("tracked.log"), "tracked").unwrap();
+        git(root, &["add", "-f", "tracked.log"]);
+        fs::write(root.join("next.txt"), "scoped").unwrap();
+        store
+            .write(|db| {
+                for path in ["missing.log", "tracked.log", "next.txt"] {
+                    event_tx(
+                        db,
+                        "fixture",
+                        "NATIVE_PROJECT_WRITTEN",
+                        json!({"path":path}),
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        select_private_review(&store);
+        let checkout = provision_review(&store, "fixture", &owner, "review-1", &trees).unwrap();
+        assert!(!checkout.path().join("missing.log").exists());
+        assert_eq!(
+            fs::read(checkout.path().join("tracked.log")).unwrap(),
+            b"tracked"
+        );
+        assert_eq!(
+            fs::read(checkout.path().join("next.txt")).unwrap(),
+            b"scoped"
+        );
+    }
+
+    #[test]
+    fn private_review_snapshot_pins_recorded_files_within_declared_scopes() {
+        for changed in ["beta.txt", "alpha.txt"] {
+            let fixture = Fixture::new();
+            let (store, trees, owner) = setup(&fixture);
+            let root = store.key().checkout_root().to_owned();
+            fs::write(root.join("alpha.txt"), "reviewed work\n").unwrap();
+            store
+                .write(|db| {
+                    event_tx(
+                        db,
+                        "fixture",
+                        "ASSIGNMENT_WORKTREE_INTEGRATED",
+                        json!({"assignment_ref":"a1","paths":["alpha.txt"]}),
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            select_private_review(&store);
+            review::set_after_capture(move || {
+                fs::write(root.join(changed), "concurrent edit\n").unwrap()
+            });
+            let result = provision_review(&store, "fixture", &owner, "review-1", &trees);
+            if changed == "alpha.txt" {
+                assert_eq!(result.unwrap_err().code(), "review_worktree_source_changed");
+            } else {
+                let private = result.unwrap();
+                assert_eq!(
+                    fs::read(private.path().join("beta.txt")).unwrap(),
+                    b"base beta\n"
+                );
+            }
+        }
     }
 
     #[test]
@@ -3866,7 +4427,9 @@ mod tests {
                 .code(),
             "review_worktree_source_changed"
         );
-        assert!(!store.read(|db| review_bound(db, "fixture", "review-1")).unwrap());
+        assert!(!store
+            .read(|db| review_bound(db, "fixture", "review-1"))
+            .unwrap());
     }
 
     #[test]
@@ -3987,13 +4550,22 @@ mod tests {
             .unwrap()
             .is_some());
 
-        let held = store.write(|db| {
-            // a1's result stays accepted, and its transfer conflicts with a2's.
-            db.execute("UPDATE runtime_tasks SET state='PLANNING' WHERE task_id='fixture'", [])?;
-            event_tx(db, "fixture", "NATIVE_DRIVER_STOPPED",
-                json!({"reason":"assignment_worktree_unsupported_patch"}))?;
-            hold_submission_tx(db, "fixture")
-        }).unwrap();
+        let held = store
+            .write(|db| {
+                // a1's result stays accepted, and its transfer conflicts with a2's.
+                db.execute(
+                    "UPDATE runtime_tasks SET state='PLANNING' WHERE task_id='fixture'",
+                    [],
+                )?;
+                event_tx(
+                    db,
+                    "fixture",
+                    "NATIVE_DRIVER_STOPPED",
+                    json!({"reason":"assignment_worktree_unsupported_patch"}),
+                )?;
+                hold_submission_tx(db, "fixture")
+            })
+            .unwrap();
         // The runtime keeps the conflicting copy separately and untouched and the plan
         // is judged at once: no owner question, no retry loop.
         assert!(held.is_none(), "{held:?}");
@@ -4071,18 +4643,33 @@ mod tests {
                     plan::accept_tx(db, "fixture", "coordinator", key, &proposal)
                 }
             };
-            let receipt = store.write(|db| {
-                // The copy holds an accepted result the runtime could not transfer.
-                db.execute("UPDATE runtime_tasks SET state='PLANNING' WHERE task_id='fixture'", [])?;
-                db.execute("UPDATE runtime_nodes SET status='cancelled',result_json=NULL
-                    WHERE task_id='fixture' AND assignment_ref IS NOT 'a1'", [])?;
-                event_tx(db, "fixture", "NATIVE_DRIVER_STOPPED", json!({"reason":reason}))?;
-                submit(db, "proposal")
-            }).unwrap();
+            let receipt = store
+                .write(|db| {
+                    // The copy holds an accepted result the runtime could not transfer.
+                    db.execute(
+                        "UPDATE runtime_tasks SET state='PLANNING' WHERE task_id='fixture'",
+                        [],
+                    )?;
+                    db.execute(
+                        "UPDATE runtime_nodes SET status='cancelled',result_json=NULL
+                    WHERE task_id='fixture' AND assignment_ref IS NOT 'a1'",
+                        [],
+                    )?;
+                    event_tx(
+                        db,
+                        "fixture",
+                        "NATIVE_DRIVER_STOPPED",
+                        json!({"reason":reason}),
+                    )?;
+                    submit(db, "proposal")
+                })
+                .unwrap();
             // The runtime kept the copy separately itself and judged the plan at once:
             // no refusal, no owner question.
-            assert!(receipt["state"] == "PLAN_READY" || receipt["review"] == "scheduled",
-                "{receipt}");
+            assert!(
+                receipt["state"] == "PLAN_READY" || receipt["review"] == "scheduled",
+                "{receipt}"
+            );
             store.read(|db| {
                 assert!(!unsettled(db, "fixture")?);
                 let questions: i64 = db.query_row(
@@ -5000,8 +5587,14 @@ mod tests {
         );
         // Only alpha.txt, which the earlier member still writes, waits; the evidence
         // files nobody holds are already in the shared checkout.
-        assert_eq!(fs::read(shared.path.join(&extra_screenshot)).unwrap(), b"\x89PNG\x00new-2");
-        assert_eq!(fs::read_to_string(shared.path.join("alpha.txt")).unwrap(), earlier);
+        assert_eq!(
+            fs::read(shared.path.join(&extra_screenshot)).unwrap(),
+            b"\x89PNG\x00new-2"
+        );
+        assert_eq!(
+            fs::read_to_string(shared.path.join("alpha.txt")).unwrap(),
+            earlier
+        );
         git(
             &shared.path,
             &[
@@ -5230,7 +5823,7 @@ mod tests {
             db.execute("UPDATE runtime_nodes SET status='pending',assignment_ref=NULL,result_json=NULL
                 WHERE task_id='fixture' AND node_id='first'", [])?;
             let observation = settled_checkpoint(
-                db, "fixture", 1, "first", "a1", "attempt-a1", "old-channel", old_owner.epoch,
+                db, "fixture", 1, "first", "a1", "attempt-a1", "old-channel", old_owner.epoch, None,
             )?;
             event_tx(db, "fixture", "WORKER_WAIT_CHANGED", json!({
                 "wait_id":"parked","task_id":"fixture","kind":"dependency","status":"parked",
@@ -5319,6 +5912,7 @@ mod tests {
                 "attempt-a1",
                 "old-channel",
                 old_owner.epoch,
+                None,
             )
         };
         assert_eq!(
@@ -5715,6 +6309,7 @@ mod tests {
         for phase in [TaskState::Planning, TaskState::Reconciling] {
             store
                 .write(|db| {
+                    domain::state_tx(db, "fixture", TaskState::Recovering, None)?;
                     domain::state_tx(db, "fixture", phase, None)?;
                     let held = hold_submission_tx(db, "fixture")?.unwrap();
                     assert_eq!(
@@ -5850,6 +6445,14 @@ mod tests {
             store
                 .write(|db| {
                     db.execute_batch("DROP TRIGGER interrupt_receipt;")?;
+                    if phase != TaskState::Executing {
+                        crate::lifecycle::domain::state_tx(
+                            db,
+                            "fixture",
+                            TaskState::Recovering,
+                            None,
+                        )?;
+                    }
                     crate::lifecycle::domain::state_tx(db, "fixture", phase, None)?;
                     Ok(())
                 })

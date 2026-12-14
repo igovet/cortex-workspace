@@ -39,8 +39,10 @@ pub(super) fn inline(
         if delivered.is_empty() && digests.is_empty() {
             return None;
         }
-        return Some(json!({"delivered_as_read":true,"digests":digests,"items":delivered,
-            "note":"Each required report was delivered to you as a digest and counts as read, except the essential sections the digest names; those pages were read for you and count as read. A section requirement and anything not delivered stays listed in missing and the next refusal continues where this one stopped. Submit the same result again."}));
+        return Some(
+            json!({"delivered_as_read":true,"digests":digests,"items":delivered,
+            "note":"Each required report was delivered to you as a digest and counts as read, except the essential sections the digest names; those pages were read for you and count as read. A section requirement and anything not delivered stays listed in missing and the next refusal continues where this one stopped. Submit the same result again."}),
+        );
     }
     if i.stage.as_deref() != Some("review") {
         return None;
@@ -58,7 +60,7 @@ pub(super) fn inline(
     let note = if code == "review_project_revision_changed" {
         "These pages are from the rebound checkout and count as read. Assess the new bytes, finish anything still missing, and submit your current verdict with a fresh request key."
     } else {
-        "These pages were read for you on this channel and count as read. Submit the same review again; anything not delivered stays listed in missing."
+        "These pages were read for you on this channel and count as read. Assess the delivered pages and finish any remaining reads before resubmitting."
     };
     Some(json!({"delivered_as_read":true,"items":delivered,"note":note}))
 }
@@ -131,13 +133,22 @@ fn read_file(
     out: &mut Vec<Value>,
 ) -> CoreResult<()> {
     // Continue after the lines this channel already read of these exact bytes.
-    let seen: Vec<u64> = crate::native_project::read_state(store, i, c, path, binding)?
+    let state = crate::native_project::read_state(store, i, c, path, binding)?
         .filter(|v| v["sha256"] == sha)
-        .and_then(|v| v["lines"].as_array().cloned())
-        .map(|a| a.iter().filter_map(Value::as_u64).collect())
-        .unwrap_or_default();
+        .unwrap_or(Value::Null);
+    if state["complete"] == true {
+        return Ok(());
+    }
+    let seen: std::collections::HashSet<u64> = state["lines"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_u64)
+        .collect();
     let mut offset = (1u64..).find(|n| !seen.contains(n)).unwrap_or(1);
-    let mut column = 1u64;
+    // Let project_read resume the contiguous prefix of a split line on
+    // this channel, including when a previous refusal exhausted its budget.
+    let mut column = Value::Null;
     loop {
         let reply = crate::native_project::execute(
             store,
@@ -161,7 +172,9 @@ fn read_file(
         }
         let content = page["content"].as_str().unwrap_or_default();
         *spent += content.len();
-        let next = page["next_offset"].as_u64();
+        let next = page["next_offset"]
+            .as_u64()
+            .filter(|_| page["read_coverage_complete"] != true);
         let mut entry = json!({"path":path,"sha256":page["sha256"],"start_line":page["start_line"],
             "end_line":page["end_line"],"total_lines":page["total_lines"],"content":content});
         if next.is_some() {
@@ -176,7 +189,7 @@ fn read_file(
             return Ok(());
         }
         offset = next;
-        column = page["next_column"].as_u64().unwrap_or(1);
+        column = page["next_column"].clone();
     }
 }
 
@@ -278,9 +291,11 @@ fn read_range(
         };
         *spent += markdown.len();
         let next = page["next_cursor"].clone();
-        out.push(json!({"report_id":id,"markdown":markdown,"next_cursor":next,
+        out.push(
+            json!({"report_id":id,"markdown":markdown,"next_cursor":next,
             "sha256":page["sha256"],"total_characters":page["total_characters"],
-            "start_character":page["start_character"],"end_character":page["end_character"]}));
+            "start_character":page["start_character"],"end_character":page["end_character"]}),
+        );
         let reached = page["end_character"].as_u64().is_some_and(|got| got >= end);
         let Some(cursor) = next
             .as_str()
@@ -305,7 +320,10 @@ fn required(store: &Store, c: &Credential, i: &Identity) -> (Vec<Value>, Vec<Val
     let (mut digests, mut pages) = (Vec::new(), Vec::new());
     let mut spent = 0usize;
     for item in pending.iter().take(MAX_ITEMS) {
-        let Some(id) = item["report_id"].as_str().filter(|_| item["reason"].is_null()) else {
+        let Some(id) = item["report_id"]
+            .as_str()
+            .filter(|_| item["reason"].is_null())
+        else {
             continue;
         };
         if spent >= REQUIRED_INLINE_BYTES {
@@ -378,6 +396,37 @@ pub(super) fn at_dispatch(store: &Store, c: &Credential, i: &Identity) -> Option
 
 /// The refusal reply with its inline delivery attached (and the message naming it).
 pub(super) fn attach(mut reply: Value, delivery: Value) -> Value {
+    // Keep an incomplete inline page actionable without inventing a new
+    // protocol. The project_read reply already carries the exact continuation
+    // offset and column. Surface those values in a bounded list so the worker
+    // can issue the matching next read on the same channel.
+    let mut delivery = delivery;
+    if let Some(items) = delivery["items"].as_array() {
+        // Mark each path before checking its cursor. A final page without
+        // a cursor supersedes every earlier continuation for that path.
+        let mut seen = std::collections::HashSet::new();
+        let mut next_reads: Vec<Value> = items
+            .iter()
+            .rev()
+            .filter_map(|item| {
+                let path = item["path"].as_str()?;
+                if !seen.insert(path) {
+                    return None;
+                }
+                let offset = item["next_offset"].as_u64()?;
+                Some(json!({
+                    "path": path,
+                    "offset": offset,
+                    "column": item["next_column"].as_u64().unwrap_or(1),
+                }))
+            })
+            .collect();
+        next_reads.reverse();
+        next_reads.truncate(8);
+        if !next_reads.is_empty() {
+            delivery["next_reads"] = json!(next_reads);
+        }
+    }
     reply["structuredContent"]["inline_reads"] = delivery;
     let text = reply["structuredContent"].to_string();
     reply["content"] = json!([{"type":"text","text":text}]);
@@ -427,6 +476,58 @@ mod tests {
 
     fn missing(path: &str) -> String {
         format!("{path} ({READ_REASON})")
+    }
+
+    #[test]
+    fn inline_resumes_a_split_line_and_stops_at_recorded_coverage() {
+        let (root, store, i, c) = reviewer();
+        let path = "split.rs";
+        std::fs::write(
+            root.join(path),
+            format!("{}tail\nalready read\n", "x".repeat(2000)),
+        )
+        .unwrap();
+        for offset in [2, 1] {
+            crate::native_project::execute(
+                &store,
+                &i,
+                &c,
+                "project_read",
+                &json!({"path":path,"offset":offset}),
+                false,
+                &root,
+                false,
+            )
+            .unwrap();
+        }
+        let pages = files(&store, &c, &i, &root, false, &[missing(path)]);
+        assert_eq!(pages.len(), 1);
+        assert!(pages[0]["content"].as_str().unwrap().contains("tail"));
+        assert!(pages[0]["next_offset"].is_null());
+        assert!(files(&store, &c, &i, &root, false, &[missing(path)]).is_empty());
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn inline_continuations_skip_pages_already_delivered() {
+        let reply = attach(
+            json!({"structuredContent":{}}),
+            json!({"items":[
+                {"path":"done","next_offset":2},
+                {"path":"partial","next_offset":2},
+                {"path":"done"},
+                {"path":"partial","next_offset":3,"next_column":5}
+            ]}),
+        );
+        assert_eq!(
+            reply["structuredContent"]["inline_reads"]["next_reads"],
+            json!([{"path":"partial","offset":3,"column":5}])
+        );
+        assert_eq!(
+            reply["content"][0]["text"],
+            reply["structuredContent"].to_string()
+        );
     }
 
     /// Owner stores 2026-11 (365 `review_file_coverage_required` refusals): a refusal
@@ -481,6 +582,18 @@ mod tests {
             .collect();
         assert!(paths.contains(&"small.rs") && paths.contains(&"big.rs"));
         assert!(!paths.contains(&".env") && !paths.contains(&"secret.rs"));
+        let next = first["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rfind(|item| item["path"] == "big.rs")
+            .expect("large file page");
+        let attached = attach(json!({"structuredContent":{}}), first.clone());
+        let offset = next["next_offset"].as_u64().expect("incomplete page");
+        assert_eq!(
+            attached["structuredContent"]["inline_reads"]["next_reads"],
+            json!([{"path":"big.rs","offset":offset,"column":next["next_column"].as_u64().unwrap_or(1)}])
+        );
         assert!(complete("small.rs"), "delivered file counts as read");
         assert!(!complete("big.rs"), "the budget stops a very large file");
         assert!(
@@ -504,7 +617,7 @@ mod tests {
             &[missing("big.rs")],
         )
         .expect("continued delivery");
-        assert!(second["items"][0]["start_line"].as_u64().unwrap() > 1);
+        assert_eq!(second["items"][0]["start_line"], offset);
         let mut guard = 0;
         while !complete("big.rs") && guard < 10 {
             inline(

@@ -360,7 +360,13 @@ fn evaluate(db: &Connection, logical: &Path, row: &Row) -> CoreResult<Option<Can
             // no accepted result for this assignment's node, nothing is pending integration from
             // it: close the binding itself instead of leaving the task blocked on a missing copy.
             if missing && !terminal(row) && !row.paused {
-                let accepted = super::missing::accepted_work(db, &row.task, row.revision, &row.assignment, &plan.id)?;
+                let accepted = super::missing::accepted_work(
+                    db,
+                    &row.task,
+                    row.revision,
+                    &row.assignment,
+                    &plan.id,
+                )?;
                 if !accepted {
                     return Ok(Some(candidate(
                         "bound_worktree_removed_outside_cortex_no_unique_work",
@@ -700,7 +706,10 @@ pub fn plan(
     // Records whose folder is gone and that hold nothing are closed first, so no task waits
     // on them; a failure here never hides the scan below.
     if let Err(error) = store.write(|db| super::missing::close_missing_all(db)) {
-        eprintln!("cortex-core: closing missing assignment checkouts failed ({})", error.code());
+        eprintln!(
+            "cortex-core: closing missing assignment checkouts failed ({})",
+            error.code()
+        );
     }
     let mut retained = Vec::new();
     let mut cursor: Option<Cursor> = None;

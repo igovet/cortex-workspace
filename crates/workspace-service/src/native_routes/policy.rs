@@ -833,6 +833,50 @@ impl RouteResolver {
             .map(|s| s.to_string())
             .collect())
     }
+    /// Connections advertising the same model can offer different efforts.
+    /// Only accounts that can honour the exact request compete on usage.
+    fn named_connection<'a>(
+        &self,
+        candidates: impl Iterator<Item = &'a Candidate>,
+        effort: Option<&str>,
+        route_error: &'static str,
+        effort_error: &'static str,
+    ) -> CoreResult<&'a Candidate> {
+        let mut matches = Vec::new();
+        let mut unsupported = None;
+        for c in candidates {
+            let view = self.usage_view(c)?;
+            if view.exhausted {
+                continue;
+            }
+            if let Some(level) = effort {
+                match self.efforts_any(c) {
+                    Ok(levels) if levels.iter().any(|e| e == level) => {}
+                    Ok(_) => {
+                        unsupported = Some(CoreError::Refused(effort_error));
+                        continue;
+                    }
+                    Err(error) => {
+                        unsupported.get_or_insert(error);
+                        continue;
+                    }
+                }
+            }
+            matches.push((c, view));
+        }
+        let keys = usage_keys(&matches.iter().map(|(_, v)| *v).collect::<Vec<_>>());
+        matches
+            .into_iter()
+            .zip(keys)
+            .min_by(|a, b| {
+                hot(a.0 .1.ranked())
+                    .cmp(&hot(b.0 .1.ranked()))
+                    .then_with(|| a.1.total_cmp(&b.1))
+            })
+            .map(|((c, _), _)| c)
+            .ok_or_else(|| unsupported.unwrap_or(CoreError::Refused(route_error)))
+    }
+
     /// The owner's explicit coordinator list (`coordinator_models`), when the
     /// profile has one. Without it, the coordinator falls back to the worker
     /// tiers (the legacy coupling of profiles written before the list).
@@ -1934,36 +1978,17 @@ impl RouteResolver {
             }
             let route = grant["family"].as_str().unwrap();
             // Purpose requirements override a hint; non-purpose user consent is exact-hint only.
-            let candidates: Vec<_> = self
-                .candidates
-                .iter()
-                .filter(|c| {
+            let c = self.named_connection(
+                self.candidates.iter().filter(|c| {
                     label(c) == route
                         && self.allowed(c, true)
                         && self.window_open(c)
                         && self.blocked(c, evidence).is_none()
-                })
-                .collect();
-            let mut matches = Vec::new();
-            for c in candidates {
-                let view = self.usage_view(c)?;
-                if !view.exhausted {
-                    matches.push((c, view));
-                }
-            }
-            // A credit-covered account is neither hot nor compared on its plan
-            // percentage: it takes the neutral usage of the others.
-            let keys = usage_keys(&matches.iter().map(|(_, v)| *v).collect::<Vec<_>>());
-            let mut ranked: Vec<_> = matches.into_iter().zip(keys).collect();
-            ranked.sort_by(|a, b| {
-                hot(a.0 .1.ranked())
-                    .cmp(&hot(b.0 .1.ranked()))
-                    .then_with(|| a.1.total_cmp(&b.1))
-            });
-            let (c, _) = ranked
-                .first()
-                .map(|(m, _)| m)
-                .ok_or(CoreError::Refused("user_requested_route_unavailable"))?;
+                }),
+                grant["effort"].as_str(),
+                "user_requested_route_unavailable",
+                "user_requested_effort_unavailable",
+            )?;
             let tier =
                 matching_tier(c).ok_or(CoreError::Refused("user_requested_route_unavailable"))?;
             let source = if grant["source"] == "project_instruction" {
@@ -2025,30 +2050,19 @@ impl RouteResolver {
             let (route, effort) = pin
                 .rsplit_once(':')
                 .map_or((pin, None), |(r, e)| (r, Some(e)));
-            let mut candidates = Vec::new();
-            for c in self.candidates.iter().filter(|c| {
-                label(c) == route
-                    && self.allowed(c, true)
-                    && self.window_open(c)
-                    && self.blocked(c, evidence).is_none()
-                    && (kind != "implementation_frontend_design" || Some(c.engine()) == affinity)
-            }) {
-                let view = self.usage_view(c)?;
-                if !view.exhausted {
-                    candidates.push((c, view));
-                }
-            }
-            let keys = usage_keys(&candidates.iter().map(|(_, v)| *v).collect::<Vec<_>>());
-            let mut ranked: Vec<_> = candidates.into_iter().zip(keys).collect();
-            ranked.sort_by(|a, b| {
-                hot(a.0 .1.ranked())
-                    .cmp(&hot(b.0 .1.ranked()))
-                    .then_with(|| a.1.total_cmp(&b.1))
-            });
-            let (c, _) = ranked
-                .first()
-                .map(|(m, _)| m)
-                .ok_or(CoreError::Refused("pinned_route_unavailable"))?;
+            let c = self.named_connection(
+                self.candidates.iter().filter(|c| {
+                    label(c) == route
+                        && self.allowed(c, true)
+                        && self.window_open(c)
+                        && self.blocked(c, evidence).is_none()
+                        && (kind != "implementation_frontend_design"
+                            || Some(c.engine()) == affinity)
+                }),
+                effort,
+                "pinned_route_unavailable",
+                "pinned_effort_unavailable",
+            )?;
             let tier = matching_tier(c).ok_or(CoreError::Refused("policy_missing"))?;
             if tier == "flagship" && !escalated {
                 return refuse("pinned_route_unavailable");

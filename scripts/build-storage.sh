@@ -21,7 +21,11 @@ if [ -n "$build_storage_mount" ]; then
     build_tmp="$build_base/tmp"
     (umask 077; mkdir -p -- "$build_tmp")
     export TMPDIR="$build_tmp"
-    export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$build_base/$key/target}"
+    # Cargo fingerprints can reuse a test harness from another worktree even
+    # when each test run uses private final output. Keep intermediates local to
+    # the physical checkout, while package retention and its lock stay shared.
+    checkout_key=$(printf '%s' "$root" | sha256sum | cut -d' ' -f1)
+    export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$build_base/$key/checkouts/$checkout_key/target}"
     (umask 077; mkdir -p -- "$build_output")
 fi
 

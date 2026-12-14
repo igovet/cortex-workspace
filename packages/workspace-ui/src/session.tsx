@@ -411,7 +411,7 @@ function TeamBar(props: { m: SessionModel; questionWaiting: boolean; now: number
   // The capsule above the input: the lead worker while one is at work, otherwise the coordinator's own state.
   const liveStatus = (): ComposerStatusProps | undefined => {
     if (props.questionWaiting) return { tone: "waiting", who: planning() ? "Planner" : "Coordinator", what: "waiting for your answer" };
-    const w = lead();
+    const w = props.m.view.workerAdmissionPending ? undefined : lead();
     if (w && !isFinished(w)) {
       const f = workerState(w);
       const wait = w.externalWait?.open && !w.externalWait.historical ? w.externalWait : undefined;
@@ -1890,7 +1890,10 @@ export function TaskPage(props: { id: string }) {
   // The owner's confirmed merge waits for files another task still writes: it runs by itself, and the owner may withdraw it.
   const queuedMerge: StripItem = { id: "queued-merge", tone: "info", role: "status", icon: <I n="hourglass" s={14} class="st-run" />,
     get text() { const q = queuedSquash(m().view.task); return q ? queuedSquashLine(q) : ""; },
-    action: <button class="btn btn-line btn-sm" data-cancel-queued-merge {...ws.needs("cancel_queued_merge")} onClick={() => void ws.busy(ws.run({ type: "cancel_queued_merge", taskId: props.id, now: ws.store.clock() }))}>Cancel queued merge</button> };
+    action: <button class="btn btn-line btn-sm" data-cancel-queued-merge {...ws.needs("cancel_queued_merge")} onClick={() => {
+      const queued = m().view.task.merge?.queuedSquash;
+      if (queued?.state === "waiting") void ws.busy(ws.run({ type: "cancel_queued_merge", taskId: props.id, queuedSquashRef: queued.ref, now: ws.store.clock() }));
+    }}>Cancel queued merge</button> };
   const releasedMerge: StripItem = { id: "released-merge", tone: "warn", role: "status", icon: <I n="alert" s={14} class="st-warn" />, get text() { return releasedSquash(m().view.task) ?? ""; } };
   const unverified: StripItem = { id: "unverified", tone: "warn", icon: <I n="alert" s={14} class="st-warn" />, text: "Not verified. This task was closed as is, and the warning stays with its result." };
   // Authentication loss is an owner action, even when another engine is still

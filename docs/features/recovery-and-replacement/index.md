@@ -6,6 +6,48 @@ Resuming the same logical task from current authoritative state after a
 Cortex process restart, without duplicate work, stale permissions, or two
 mutating coordinators live at once.
 
+If a restart parked a review while command receipts were unsettled, the
+[review restart check](../../../crates/cortex-core/src/lifecycle/automatic/review_restart.rs)
+can restore the interrupted reviewer to ordinary worker retry. The runtime
+requires one automatically cancelled reviewer with no result and completed
+siblings. It checks the exact terminated attempt, revoked channel, process exit
+and unchanged revision. Owner input, new work or a pending question prevents
+this shortcut. Any commands whose outcomes remain unknown must have settled
+and belong to earlier revisions. Their records remain available for
+reconciliation. The reviewer must still complete the independent review.
+
+[Effect assessment](../../../crates/cortex-core/src/lifecycle/effects.rs) records an
+uncertain command once it has stopped. A later consultation can proceed when
+the recorded command matches the same retired worker, attempt, request and
+command reference from an earlier plan revision. A current or unmatched
+effect still blocks the repair. On startup, the runtime can also recover a
+[previously declined decision](../../../crates/cortex-core/src/lifecycle/automatic/technical/upgrade.rs)
+for the same review, including a runtime pause after the consultation limit.
+For a targeted repair it rechecks the original review packet. For a change
+of coordinator it checks the latest review report and recomputes which
+outcomes remain missing across reviews since the last owner input. Either
+path uses the recorded authenticated choice without starting a new
+consultation. An owner pause stays in force.
+
+If a later receipt records the exit of a current command, recovery drops
+the earlier uncertainty from the next handoff only when the channel,
+request, operation and command reference match. A missing receipt,
+transport acknowledgement or conflicting exit evidence leaves it unresolved.
+
+The original receipts and uncertainty events remain unchanged. When the
+current checkout passes independent review and all bound verification checks
+after the uncertainty was recorded, [completion](../../../crates/cortex-core/src/lifecycle/completion.rs)
+records the new evidence in `HISTORICAL_COMMANDS_REVIEWED`. This event
+identifies the review and verification and keeps the old outcomes unknown.
+
+The runtime uses the same receipt interpretation when the service starts,
+when a coordinator chooses a repair and when Workspace displays a blocker.
+A confirmed process exit can release a checkout while the command outcome
+remains unknown. A worker retry checks the exact attempt again. An explicit
+owner close ends the process wait without granting permission to run the
+command again. An incomplete receipt on a later page blocks settlement
+before the runtime changes any earlier receipts.
+
 Worker-loss reconciliation closes the optional work-graph attempt in the same
 transaction as the failure event. Only a missing `work_assignment_attempts`
 table is tolerated for older stores. I/O errors, invalid historical payloads
@@ -28,12 +70,40 @@ input or a dependency update, with a timed fallback. Pause and Resume preserve
 the recovery obligation. The original command receipt must settle before
 recovery starts a new turn.
 
+When a worker failure requires a coordinator handoff, the driver first
+checks for running workers, claims that have yet to launch, ready siblings,
+scheduled retries and recorded waits. It keeps the failed node's dependents
+blocked while the scheduler admits independent work. A revision change ends
+the old batch even if the new revision is already executing.
+
+A lost final reviewer stays in review while the driver waits for the
+replacement deadline. When another driver owns the verification lease,
+the waiting driver checks again after a wake or a one-second interval.
+Only execution admits an active steering turn during these waits.
+
 A task that is active but has no live driver and no recorded wait is found by the
 [liveness invariant](../task-lifecycle/index.md#liveness-invariant) and handed to its
 coordinator by the same technical stop and continuation; a restart finds it again from the
 store, and repeats are spaced by a backoff.
 
 ## Sequence
+
+Recovery checks the entire set of unsettled commands before resolving any
+unknown synchronous effects. It binds each receipt to the task, issuing
+actor, request key and operation. The 32-entry limit applies to a page of
+observations. The owner can retry a delayed assignment without cancelling
+its siblings. Retry cannot settle a still-running command. When a worker
+exhausts its infrastructure retries, the scheduler holds that node even
+across a restart. Independent workers keep their timers. Once the driver
+is idle and command outcomes are settled, it requests a delivery decision
+for the unfinished objective. An explicit owner pause still takes priority.
+
+Before resuming, [the runtime](../../../crates/cortex-core/src/lifecycle/automatic.rs)
+combines unknown outcomes saved in the continuation with those discovered
+during receipt settlement. A receipt already settled as unknown no longer
+appears in the unsettled list. If either source records uncertainty, the
+coordinator returns to planning to verify the effects before a parked step
+or a targeted repair can run.
 
 `_ensure_coordinator` used
 to fail closed (`coordinator_session_not_cached`) whenever a
@@ -357,6 +427,20 @@ computer lets the next recovery settle it.
 Once settled, the runtime continues the task by itself (an owner message waits
 for that boundary), an answered stop question an earlier version stored
 relaunches it, and a closed task can be deleted.
+
+## Verification during service quiesce
+
+Quiesce closes admission for both new verification-command start records and
+subprocess launches. It is not a claim that the active command has finished.
+The outgoing service retains observed terminal receipts and records a
+shutdown interruption for the exact run. A replacement settles the unfinished
+run as unknown. When the saved plan, order, checkout, content and authority
+match, and each command in a contiguous prefix has uniquely bound successful
+start, terminal, output and check records, a new intent retains those receipts
+and runs only the remaining suffix. A mismatch, incomplete receipt or failure
+holds for recovery rather than replaying an uncertain effect. It does not replay
+an old command reference or turn an unknown exit into a pass. See
+[Task lifecycle and scheduling](../task-lifecycle/index.md).
 
 ## Worker answer deliveries during restart recovery
 

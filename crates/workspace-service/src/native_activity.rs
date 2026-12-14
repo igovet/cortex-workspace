@@ -1,5 +1,6 @@
 //! Display-only native ACP activity. Never tool authority or engine context.
 use cortex_core::{channels::Credential, store::executor::StoreExecutor, CoreError, CoreResult};
+use cortex_engine::gateway::{invalid_field_message, VALIDATION_HINT};
 use rusqlite::OptionalExtension;
 use serde_json::{json, Value};
 use std::{
@@ -110,10 +111,14 @@ fn input(raw: &Value) -> Option<Value> {
 /// The text a result carries, in the shapes both engines send: a plain string, text
 /// blocks (`content`, `result.content`) or a structured object, never a diff or a terminal handle.
 fn output_text(v: &Value, depth: usize) -> Option<String> {
+    extract_output(v, depth, &mut false)
+}
+fn extract_output(v: &Value, depth: usize, captured_empty: &mut bool) -> Option<String> {
     if depth > 6 {
         return None;
     }
     if let Some(s) = v.as_str() {
+        *captured_empty |= s.is_empty();
         return Some(s.to_owned());
     }
     if let Some(a) = v.as_array() {
@@ -121,7 +126,7 @@ fn output_text(v: &Value, depth: usize) -> Option<String> {
             .iter()
             .take(64)
             .filter(|b| b["type"] != "diff" && b["type"] != "terminal")
-            .filter_map(|b| output_text(b, depth + 1))
+            .filter_map(|b| extract_output(b, depth + 1, captured_empty))
             .filter(|s| !s.is_empty())
             .collect();
         return (!parts.is_empty()).then(|| parts.join("\n"));
@@ -137,7 +142,10 @@ fn output_text(v: &Value, depth: usize) -> Option<String> {
         "formatted_output",
         "result",
     ] {
-        if let Some(t) = v.get(key).and_then(|c| output_text(c, depth + 1)) {
+        if let Some(t) = v
+            .get(key)
+            .and_then(|c| extract_output(c, depth + 1, captured_empty))
+        {
             return Some(t);
         }
     }
@@ -150,12 +158,27 @@ fn output_text(v: &Value, depth: usize) -> Option<String> {
     None
 }
 /// The call's result as display text: bounded and credential-redacted like an input.
-fn result_text(update: &Value) -> Option<String> {
+fn result_text(update: &Value, command: bool) -> Option<String> {
     let raw = &update["rawOutput"];
-    let text = output_text(raw, 0)
+    let mut captured_empty = false;
+    let text = extract_output(raw, 0, &mut captured_empty)
         .filter(|t| !t.is_empty())
-        .or_else(|| output_text(&update["content"], 0).filter(|t| !t.is_empty()))
         .or_else(|| {
+            extract_output(&update["content"], 0, &mut captured_empty).filter(|t| !t.is_empty())
+        })
+        .or_else(|| {
+            // A terminal handle or exit status alone is not captured command text.
+            if command {
+                for key in ["stderr", "message"] {
+                    if let Some(text) = raw[key].as_str().filter(|s| !s.is_empty()) {
+                        return Some(text.to_owned());
+                    }
+                }
+                if !raw["error"].is_null() {
+                    return Some(raw["error"].to_string());
+                }
+                return captured_empty.then(String::new);
+            }
             (raw.is_object() && !raw.as_object().unwrap().is_empty()).then(|| raw.to_string())
         })?;
     Some(redacted(unfenced(&text), TEXT_LIMIT))
@@ -252,8 +275,11 @@ fn command_failure_hint(v: &Value) -> Option<&'static str> {
         "timeout" => "The command exceeded its time limit. Check its retained output and any effects before retrying.",
         "process_signalled" => "A signal ended the command. Check its retained output and any effects before retrying.",
         "owner_stopped" => "The command was stopped. Check its retained output and any effects; do not automatically restart it.",
-        "runtime_stopped" => "Cortex stopped the command, not the owner. Check its retained output and any effects before running it again.",
-        "authority_changed" => "The command lost authority while running. Check its retained output and any effects; do not rerun it through another route.",
+        "runtime_stopped" => "Cortex stopped the command. Check its retained output and any effects before running it again.",
+        "authority_changed" => "The command lost authority while running. Check its retained output and any effects before continuing.",
+        "execution_policy_changed" => "The execution policy changed while the command was running. Check its retained output and any effects before continuing.",
+        "authority_lease_lost" => "Cortex could no longer confirm the command’s authority lease. Check its retained output and any effects before continuing.",
+        "stop_origin_unknown" => "The command stopped and the source of the stop is unknown. Check its retained output and any effects before continuing.",
         "wait_failed" | "interrupted_or_timeout" => "Cortex could not confirm a normal command exit. Inspect the retained receipt and reconcile any effects before retrying.",
         _ => return None,
     })
@@ -358,9 +384,6 @@ fn codex_cortex_tool(update: &Value) -> Option<&str> {
     .then_some(tool)
 }
 
-const VALIDATION_HINT: &str =
-    "Consult tools_discover for this tool and correct the indicated argument.";
-
 fn validated_rpc_field(
     error: &Value,
     tool: &str,
@@ -373,13 +396,13 @@ fn validated_rpc_field(
         .filter(|_| error.as_object().is_some_and(|object| object.len() == 1))
     {
         let prefix = format!(
-            "tool call error: tool call failed for `cortex/{tool}`\n\nCaused by:\n    Mcp error: -32602: invalid_arguments("
+            "tool call error: tool call failed for `cortex/{tool}`\n\nCaused by:\n    Mcp error: -32602: "
         );
         if message.len() > 2048 {
             return None;
         }
-        Some(message.strip_prefix(&prefix)?.strip_suffix(')')?)
-    } else if error["code"] == -32602 && error["message"] == "invalid_arguments" {
+        Some(message.strip_prefix(&prefix)?)
+    } else if error["code"] == -32602 {
         None
     } else {
         return None;
@@ -402,11 +425,17 @@ fn validated_rpc_field(
     };
     let data =
         json!({"code":"invalid_arguments","field":field,"reason":reason,"hint":VALIDATION_HINT});
+    // Both the original short message and the current actionable message
+    // must match verbatim, including the complete recomputed error data.
+    let current = invalid_field_message(&field, reason);
     if let Some(body) = wrapped {
-        if body != data.to_string() {
+        if body != format!("{current}({data})") && body != format!("invalid_arguments({data})") {
             return None;
         }
-    } else if *error != json!({"code":-32602,"message":"invalid_arguments","data":data}) {
+    } else if error.as_object()?.len() != 3
+        || error["data"] != data
+        || (error["message"] != current && error["message"] != "invalid_arguments")
+    {
         return None;
     }
     // Unexpected-property paths contain caller-controlled names. Keep the
@@ -447,15 +476,30 @@ fn project_codex_mcp_failure(
     {
         return;
     }
-    let raw = &update["rawOutput"];
-    if !raw
-        .as_object()
-        .is_some_and(|o| o.len() == 2 && o.contains_key("result") && o.contains_key("error"))
+    // The static credential refusal is only meaningful for the same metadata
+    // read that was announced. Reject changed arguments and clipped inputs.
+    let arguments = &update["rawInput"]["arguments"];
+    if tool == "project_read"
+        && (arguments["metadata_only"] == true
+            || prior["rawInput"]["arguments"]["metadata_only"] == true)
+        && (prior["rawInput"]["arguments"] != *arguments || !arguments["path"].is_string())
     {
         return;
     }
-    let arguments = &update["rawInput"]["arguments"];
-    let (code, field) = if raw["result"].is_null() {
+    let raw = &update["rawOutput"];
+    let direct = raw
+        .as_str()
+        .and_then(|_| crate::native_tool_errors::registered_activity_refusal(tool, arguments, raw));
+    if !raw
+        .as_object()
+        .is_some_and(|o| o.len() == 2 && o.contains_key("result") && o.contains_key("error"))
+        && direct.is_none()
+    {
+        return;
+    }
+    let (code, field) = if let Some(code) = direct {
+        (code, None)
+    } else if raw["result"].is_null() {
         let Some(field) = validated_rpc_field(&raw["error"], tool, arguments, role, stage) else {
             return;
         };
@@ -679,10 +723,14 @@ fn codebase_index_abort(update: &Value, title: Option<&str>) -> Option<Value> {
         "index_refresh_aborted" => "code_index_refresh_aborted_before_publication",
         _ => "code_index_aborted_before_publication",
     };
-    Some(json!({
+    let mut failure = json!({
         "code": status,"reason":reason,"stage":"before_publication",
         "tool":"index_repository","previous_index_available":available,
-    }))
+    });
+    if payload["cause"] == "semantic_manifest_failed" {
+        failure["cause"] = json!("semantic_manifest_failed");
+    }
+    Some(failure)
 }
 
 /// What a row shows of one tool update: its kind, its input, its result, file
@@ -741,8 +789,20 @@ fn selected(update: &Value, safe: &mut Value, prior: &Value, role: &str) {
     {
         safe["rawInput"] = raw;
     }
+    // Codex also labels ordinary MCP tools as execute.
+    let command = matches!(
+        tool,
+        Some(
+            "mcp.cortex.command_run"
+                | "mcp__cortex__command_run"
+                | "mcp.cortex.outside_command"
+                | "mcp__cortex__outside_command"
+        )
+    ) || (own.or_else(|| prior["kind"].as_str()) == Some("execute")
+        && !tool.is_some_and(|t| t.starts_with("mcp.") || t.starts_with("mcp__"))
+        && update["_meta"]["is_mcp_tool_call"] != true);
     if let Some(text) =
-        result_text(update).or_else(|| prior["rawOutput"].as_str().map(str::to_owned))
+        result_text(update, command).or_else(|| prior["rawOutput"].as_str().map(str::to_owned))
     {
         safe["rawOutput"] = json!(text);
     }
@@ -925,6 +985,85 @@ pub(crate) async fn record(
     record_in_turn(executor, credential, engine_session, engine, params, None).await
 }
 
+/// OpenCode exposes an ACP execute wrapper, without an identity shared with
+/// the nested MCP requests. Keep separate attempt-bound rows for successful
+/// reads and refused result submissions. Never attach them to a wrapper by order
+/// or wall-clock proximity.
+pub(crate) async fn record_project_reads(
+    executor: &Arc<StoreExecutor>,
+    credential: &Credential,
+    session: &str,
+    engine: cortex_engine::environment::EngineKind,
+    name: &str,
+    reply: &Value,
+) {
+    if engine != cortex_engine::environment::EngineKind::OpenCode {
+        return;
+    }
+    let data = &reply["structuredContent"];
+    if name == "result_submit" && reply["isError"] == true && data["recorded"] == false {
+        if let Some(code) = data["code"].as_str().filter(|code| {
+            (1..=64).contains(&code.len())
+                && code.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+                && !crate::machine::secret_name(code)
+                && redacted(code, 64) == *code
+        }) {
+            if let Ok(id) = crate::native_effects::identity() {
+                let params = json!({"sessionId":session,"update":{
+                    "sessionUpdate":"tool_call","toolCallId":format!("gateway-result:{id}"),
+                    "kind":"other","title":"mcp__cortex__result_submit","status":"failed",
+                    "rawOutput":{"structuredContent":{"code":code},"isError":true}
+                }});
+                let _ = record(executor, credential, session, engine, params).await;
+            }
+        }
+        return;
+    }
+    let mut paths = Vec::<String>::new();
+    let mut observe = |result: &Value| {
+        let Some(path) = result["path"].as_str() else {
+            return;
+        };
+        if result["exists"] != false
+            && path.len() <= 4096
+            && path.trim() == path
+            && !path.chars().any(char::is_control)
+            && !path.contains(':')
+            && crate::native_project::safe(path).is_ok()
+            && crate::machine::redact_display_text(path) == path
+            && !paths.iter().any(|seen| seen == path)
+        {
+            paths.push(path.to_owned());
+        }
+    };
+    match name {
+        "project_read" if reply["isError"] == false => observe(data),
+        "read_batch" => {
+            for item in data["results"].as_array().into_iter().flatten().take(8) {
+                if item["tool"] == "project_read" && item["status"] == "ok" {
+                    observe(&item["result"]);
+                }
+            }
+        }
+        _ => return,
+    }
+    if paths.is_empty() {
+        return;
+    }
+    let Ok(id) = crate::native_effects::identity() else {
+        return;
+    };
+    for (index, path) in paths.into_iter().enumerate() {
+        let params = json!({"sessionId":session,"update":{
+            "sessionUpdate":"tool_call","toolCallId":format!("gateway-read:{id}:{index}"),
+            "kind":"read","title":"mcp__cortex__project_read","status":"completed",
+            "rawInput":{"path":path}
+        }});
+        // A missing display binding cannot change the gateway response.
+        let _ = record(executor, credential, session, engine, params).await;
+    }
+}
+
 /// The newest still-pending message job of one stream: the chunks that directly follow it
 /// are appended to its text instead of becoming rows of their own.
 struct PendingChunk {
@@ -1050,7 +1189,14 @@ pub(crate) async fn record_in_turn(
         None => Ok(()),
         Some(Display::Message(text, engine_id)) => {
             let reply_turn = reply_turn.map(str::to_owned);
-            coalesced_chunk(executor, &credential, &engine_session, text, engine_id, reply_turn)
+            coalesced_chunk(
+                executor,
+                &credential,
+                &engine_session,
+                text,
+                engine_id,
+                reply_turn,
+            )
         }
         // A tool/progress update is observational like a message chunk: it joins the
         // deferred batch (one transaction, <= DEFER_WINDOW). Its announcement is committed
@@ -1058,7 +1204,15 @@ pub(crate) async fn record_in_turn(
         Some(Display::Update(_)) => {
             bump_epoch(&credential.channel_id);
             executor.write_deferred(move |db| {
-                record_tx(db, &credential, &engine_session, &params, None, Some(engine)).map(|_| ())
+                record_tx(
+                    db,
+                    &credential,
+                    &engine_session,
+                    &params,
+                    None,
+                    Some(engine),
+                )
+                .map(|_| ())
             })?;
             Ok(())
         }
@@ -1160,6 +1314,11 @@ fn record_tx(
                 return Ok(None);
             };
             if let (Display::Update(update), Some(engine)) = (&mut item, engine) {
+                if engine == cortex_engine::environment::EngineKind::OpenCode
+                    && params["update"]["title"].as_str().map(str::trim) == Some("execute")
+                {
+                    update["cortexProjectReadRows"] = json!(true);
+                }
                 if engine == cortex_engine::environment::EngineKind::Codex {
                     project_codex_mcp_failure(
                         &params["update"],
@@ -1531,7 +1690,11 @@ mod tests {
         // A row after another update starts a new message, exactly as before.
         assert_eq!(
             tail[1],
-            (call + 1, "after".into(), Some(format!("{attempt}:display:{}", call + 1)))
+            (
+                call + 1,
+                "after".into(),
+                Some(format!("{attempt}:display:{}", call + 1))
+            )
         );
     }
     /// A chunk after an update, a different message or another reply turn is never joined
@@ -1540,12 +1703,20 @@ mod tests {
     #[tokio::test]
     async fn coalescing_never_crosses_an_update_a_message_or_a_taken_job() {
         let s = Streaming::new();
-        let msg = |text: &str, id: &str| json!({"sessionId":"wire","update":{"sessionUpdate":"agent_message_chunk",
-            "messageId":id,"content":{"type":"text","text":text}}});
+        let msg = |text: &str, id: &str| {
+            json!({"sessionId":"wire","update":{"sessionUpdate":"agent_message_chunk",
+            "messageId":id,"content":{"type":"text","text":text}}})
+        };
         let send = |update: Value| async {
-            record(s.executor(), &s.credential, "wire", cortex_engine::environment::EngineKind::Claude, update)
-                .await
-                .unwrap()
+            record(
+                s.executor(),
+                &s.credential,
+                "wire",
+                cortex_engine::environment::EngineKind::Claude,
+                update,
+            )
+            .await
+            .unwrap()
         };
         s.chunk("one ").await;
         s.chunk("two ").await;
@@ -1555,14 +1726,36 @@ mod tests {
         send(msg("again", "m-b")).await;
         tokio::time::sleep(cortex_core::store::executor::DEFER_WINDOW * 4).await;
         s.chunk("late").await;
-        let texts: Vec<String> = s.rows().await.into_iter().filter(|r| !r.1.starts_with("xa_")).map(|r| r.1).collect();
+        let texts: Vec<String> = s
+            .rows()
+            .await
+            .into_iter()
+            .filter(|r| !r.1.starts_with("xa_"))
+            .map(|r| r.1)
+            .collect();
         let joined = texts.concat();
         assert!(joined.contains("one two "), "{texts:?}");
         // The update sits between "two " and "three"; engine ids keep m-a and m-b apart.
         let at = |needle: &str| texts.iter().position(|t| t.contains(needle));
-        assert!(at("one ") < at("three") && at("three") < at("m2 ") && at("m2 ") < at("again") && at("again") < at("late"), "{texts:?}");
-        assert!(texts.iter().all(|t| !(t.contains("two ") && t.contains("three"))), "{texts:?}");
-        assert!(texts.iter().all(|t| !(t.contains("m2 ") && t.contains("again"))), "{texts:?}");
+        assert!(
+            at("one ") < at("three")
+                && at("three") < at("m2 ")
+                && at("m2 ") < at("again")
+                && at("again") < at("late"),
+            "{texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .all(|t| !(t.contains("two ") && t.contains("three"))),
+            "{texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .all(|t| !(t.contains("m2 ") && t.contains("again"))),
+            "{texts:?}"
+        );
     }
     /// Display rows still pending when the process is lost are simply absent after a
     /// restart: the store opens, task state and the committed rows are untouched, and
@@ -1576,7 +1769,9 @@ mod tests {
         s.chunk("pending-a ").await;
         s.chunk("pending-b").await;
         let executor = s.executor.take().unwrap();
-        tokio::task::spawn_blocking(move || drop(executor)).await.unwrap();
+        tokio::task::spawn_blocking(move || drop(executor))
+            .await
+            .unwrap();
         // The kill never reaches the shutdown flush: the pending rows are not there.
         let key = s.key.clone();
         let store = Store::open(key.clone(), OpenMode::Initialize).unwrap();
@@ -1591,7 +1786,11 @@ mod tests {
         let (state, rows): (String, i64) = store
             .read(|db| {
                 Ok((
-                    db.query_row("SELECT state FROM runtime_tasks WHERE task_id='t'", [], |r| r.get(0))?,
+                    db.query_row(
+                        "SELECT state FROM runtime_tasks WHERE task_id='t'",
+                        [],
+                        |r| r.get(0),
+                    )?,
                     db.query_row("SELECT count(*) FROM host_transcript", [], |r| r.get(0))?,
                 ))
             })
@@ -1677,9 +1876,22 @@ mod tests {
         let rows = s.rows().await;
         let last = rows.len() - 1;
         assert!(rows.len() >= 2, "{rows:?}");
-        assert!(rows[..last].iter().all(|r| r.2 == rows[0].2), "one message within the turn");
-        assert_eq!(rows[..last].iter().map(|r| r.1.as_str()).collect::<String>(), "first turn");
-        assert_ne!(rows[last - 1].2, rows[last].2, "a new turn starts a new message");
+        assert!(
+            rows[..last].iter().all(|r| r.2 == rows[0].2),
+            "one message within the turn"
+        );
+        assert_eq!(
+            rows[..last]
+                .iter()
+                .map(|r| r.1.as_str())
+                .collect::<String>(),
+            "first turn"
+        );
+        assert_ne!(
+            rows[last - 1].2,
+            rows[last].2,
+            "a new turn starts a new message"
+        );
         assert_eq!(rows[last].1, "second");
     }
     /// Deferred text commits on its own within the window, and on executor shutdown.
@@ -1750,6 +1962,11 @@ mod tests {
             ("exited", true, None, Some(7)),
             ("incomplete", false, Some("process_signalled"), None),
             ("incomplete", false, Some("owner_stopped"), None),
+            ("incomplete", false, Some("runtime_stopped"), None),
+            ("incomplete", false, Some("authority_changed"), None),
+            ("incomplete", false, Some("execution_policy_changed"), None),
+            ("incomplete", false, Some("authority_lease_lost"), None),
+            ("incomplete", false, Some("stop_origin_unknown"), None),
         ] {
             let body = json!({"state":state,"tool_call_ref":"native-command:fixture",
                 "operation":"outside_command","settled":true,"complete":complete,
@@ -1895,7 +2112,12 @@ mod tests {
     /// Display rows are deferred writes: an ordinary writer job runs after them and
     /// returns once they are committed, which a reader-pool read alone does not wait for.
     async fn settle(f: &Streaming) {
-        f.executor().write(|_| Ok(())).unwrap().await.unwrap().unwrap();
+        f.executor()
+            .write(|_| Ok(()))
+            .unwrap()
+            .await
+            .unwrap()
+            .unwrap();
     }
     async fn recorded_mcp_rows(f: &Streaming) -> Vec<Value> {
         settle(f).await;
@@ -1913,10 +2135,183 @@ mod tests {
             .unwrap()
     }
 
+    #[tokio::test]
+    async fn opencode_gateway_records_only_typed_inner_result_refusals() {
+        use cortex_engine::environment::EngineKind::{Codex, OpenCode};
+        let f = Streaming::new();
+        let refusal = json!({"isError":true,"structuredContent":{
+            "code":"review_file_coverage_required","recorded":false,"private":"SECRET BODY"}});
+        for (engine, name, reply) in [
+            (OpenCode, "result_submit", refusal.clone()),
+            (Codex, "result_submit", refusal.clone()),
+            (OpenCode, "other", refusal),
+            (OpenCode, "result_submit", json!({"isError":false,"structuredContent":{"code":"review_file_coverage_required","recorded":false}})),
+            (OpenCode, "result_submit", json!({"isError":true,"content":[{"text":"review_file_coverage_required"}]})),
+        ] {
+            record_project_reads(f.executor(), &f.credential, "wire", engine, name, &reply).await;
+        }
+        record(f.executor(), &f.credential, "wire", OpenCode, json!({"sessionId":"wire","update":{
+            "sessionUpdate":"tool_call","toolCallId":"wrapper","kind":"execute",
+            "title":"execute","status":"completed","rawOutput":"review_file_coverage_required"
+        }})).await.unwrap();
+        let rows = recorded_mcp_rows(&f).await;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["status"], "failed");
+        assert_eq!(rows[0]["_meta"]["cortexToolFailure"]["code"], "review_file_coverage_required");
+        assert!(!rows[0].to_string().contains("SECRET BODY"));
+        assert_eq!(rows[1]["status"], "completed");
+        assert!(rows[1]["_meta"]["cortexToolFailure"].is_null());
+    }
+
+    #[tokio::test]
+    async fn opencode_project_read_rows_use_only_successful_runtime_paths() {
+        use cortex_engine::environment::EngineKind::{Claude, Codex, OpenCode};
+        let f = Streaming::new();
+        let direct = json!({"isError":false,"structuredContent":{
+            "path":"src/computed.rs","content":"PRIVATE BODY"}});
+        for engine in [Claude, Codex, OpenCode] {
+            record_project_reads(
+                f.executor(),
+                &f.credential,
+                "wire",
+                engine,
+                "project_read",
+                &direct,
+            )
+            .await;
+        }
+        for reply in [
+            json!({"isError":true,"structuredContent":{"path":"denied"}}),
+            json!({"isError":false,"structuredContent":{"path":"missing","exists":false}}),
+            json!({"isError":false,"structuredContent":{}}),
+            json!({"isError":false,"structuredContent":{"path":" . "}}),
+        ] {
+            record_project_reads(
+                f.executor(),
+                &f.credential,
+                "wire",
+                OpenCode,
+                "project_read",
+                &reply,
+            )
+            .await;
+        }
+        let batch = json!({"isError":true,"structuredContent":{"results":[
+            {"tool":"project_read","status":"ok","result":{"path":"src/b.rs","text":"PRIVATE BODY"}},
+            {"tool":"project_read","status":"ok","result":{"path":"src/b.rs"}},
+            {"tool":"project_read","status":"ok","result":{"path":"../outside"}},
+            {"tool":"project_read","status":"ok","result":{"path":"/absolute"}},
+            {"tool":"project_read","status":"error","result":{"path":"error"}},
+            {"tool":"project_read","status":"deferred","result":{"path":"deferred"}},
+            {"tool":"read_source","status":"ok","result":{"path":"foreign"}},
+            {"tool":"project_read","status":"ok","result":{"path":"src/c.rs"}}
+        ]}});
+        record_project_reads(
+            f.executor(),
+            &f.credential,
+            "wire",
+            OpenCode,
+            "read_batch",
+            &batch,
+        )
+        .await;
+        let rows = recorded_mcp_rows(&f).await;
+        assert_eq!(rows.len(), 3);
+        for (row, path) in rows.iter().zip(["src/computed.rs", "src/b.rs", "src/c.rs"]) {
+            assert_eq!(row["rawInput"], json!({"path":path}));
+            assert_eq!(row["kind"], "read");
+            assert_eq!(row["status"], "completed");
+            assert!(!row.to_string().contains("PRIVATE BODY"));
+            assert!(row["toolCallId"]
+                .as_str()
+                .unwrap()
+                .contains(":gateway-read:"));
+        }
+        assert_ne!(rows[1]["toolCallId"], rows[2]["toolCallId"]);
+        f.executor()
+            .read(|db| {
+                let attempt: String = db.query_row(
+                    "SELECT attempt_id FROM delegation_provisioning WHERE engine_session_ref='wire'",
+                    [],
+                    |row| row.get(0),
+                )?;
+                let (seq, raw): (i64, String) = db.query_row(
+                    "SELECT seq,update_json FROM host_updates WHERE session_id='display' ORDER BY seq LIMIT 1",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                let (text, status) =
+                    cortex_core::projections::tool_step(db, "display", seq, &raw)?.unwrap();
+                let step: Value = serde_json::from_str(text.strip_prefix("Workspace step: ").unwrap())?;
+                assert_eq!(status.as_deref(), Some("completed"));
+                assert_eq!(step["path"], "src/computed.rs");
+                assert!(step["callId"].as_str().unwrap().starts_with(&format!("{attempt}:gateway-read:")));
+                assert!(step.get("output").is_none());
+                Ok(())
+            })
+            .unwrap()
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn opencode_wrappers_leave_project_reads_to_gateway_rows() {
+        let f = Streaming::new();
+        let params = json!({"sessionId":"wire","update":{
+            "sessionUpdate":"tool_call","kind":"other","title":"execute","toolCallId":"wrapper",
+            "rawInput":{"code":"await tools.cortex.project_read({path:'literal'}); await tools.cortex.project_read({path:file}); await tools.cortex.project_search({query:'needle'});"}
+        }});
+        record(
+            f.executor(),
+            &f.credential,
+            "wire",
+            cortex_engine::environment::EngineKind::OpenCode,
+            params,
+        )
+        .await
+        .unwrap();
+        let rows = recorded_mcp_rows(&f).await;
+        let calls = cortex_core::projections::code_mode_calls_for_update(&rows[0]);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["tool"], "project_search");
+    }
+
     fn validation_message(tool: &str, data: &Value) -> Value {
+        wrapped_validation_message(tool, "invalid_arguments", data)
+    }
+
+    fn wrapped_validation_message(tool: &str, message: &str, data: &Value) -> Value {
         json!({"message": format!(
-            "tool call error: tool call failed for `cortex/{tool}`\n\nCaused by:\n    Mcp error: -32602: invalid_arguments({data})"
+            "tool call error: tool call failed for `cortex/{tool}`\n\nCaused by:\n    Mcp error: -32602: {message}({data})"
         )})
+    }
+
+    #[test]
+    fn validation_activity_requires_the_exact_message_and_data_in_both_formats() {
+        let args = json!({"path":"README.md","limit":2001});
+        let data = json!({"code":"invalid_arguments","field":"arguments.limit",
+            "reason":"number_out_of_bounds","hint":VALIDATION_HINT});
+        let current = invalid_field_message("arguments.limit", "number_out_of_bounds");
+        let wrong = invalid_field_message("arguments.path", "number_out_of_bounds");
+        let parse = |error: &Value| {
+            validated_rpc_field(error, "project_read", &args, "orchestrator", None)
+        };
+        for (message, valid) in [
+            ("invalid_arguments", true),
+            (current.as_str(), true),
+            (wrong.as_str(), false),
+        ] {
+            for error in [
+                json!({"code":-32602,"message":message,"data":data}),
+                wrapped_validation_message("project_read", message, &data),
+            ] {
+                assert_eq!(
+                    parse(&error),
+                    valid.then(|| Some("arguments.limit".to_owned()))
+                );
+            }
+        }
     }
 
     struct ActivityGateway {
@@ -2033,8 +2428,10 @@ mod tests {
                     "code":"invalid_arguments","field":field,"reason":reason,"hint":VALIDATION_HINT
                 })
             );
+            let message = rpc["error"]["message"].as_str().unwrap();
+            assert!(message.contains(*field) && message.contains(*reason));
             let error = if *wrap {
-                validation_message(tool, &rpc["error"]["data"])
+                wrapped_validation_message(tool, message, &rpc["error"]["data"])
             } else {
                 rpc["error"].clone()
             };
@@ -2102,10 +2499,85 @@ mod tests {
         assert_eq!(row["_meta"]["cortexToolFailure"]["tool"], "project_read");
     }
 
+    #[tokio::test]
+    async fn codex_activity_retains_only_complete_direct_text_metadata_refusals() {
+        let f = Streaming::new();
+        let start = codex_mcp_item(
+            "metadata-text",
+            "cortex",
+            "project_read",
+            &json!({"path":"README.md","metadata_only":true}),
+        );
+        record_codex_mcp(&f, start.clone()).await;
+        let reply = crate::native_tool_errors::reply("metadata_only_requires_credential_file");
+        let text = reply["content"][0]["text"].clone();
+        let mut end = codex_mcp_end(&start, "failed", Value::Null, Value::Null);
+        end["rawOutput"] = text;
+        record_codex_mcp(&f, end).await;
+        let rows = recorded_mcp_rows(&f).await;
+        let failure = &rows[1]["_meta"]["cortexToolFailure"];
+        assert_eq!(failure["code"], "metadata_only_requires_credential_file");
+        assert_eq!(failure["reason"], "tool_reported_code");
+        assert_eq!(failure["tool"], "project_read");
+        let mut forged = reply["content"][0]["text"].as_str().unwrap().to_owned();
+        forged.push_str(" trailing text");
+        assert!(crate::native_tool_errors::registered_activity_refusal(
+            "project_read",
+            &json!({"metadata_only":true}),
+            &json!(forged)
+        )
+        .is_none());
+    }
+
+    #[tokio::test]
+    async fn codex_activity_matches_parallel_metadata_reads_to_their_own_arguments() {
+        let f = Streaming::new();
+        let mut calls = Vec::new();
+        for n in 0..20 {
+            let start = codex_mcp_item(
+                &format!("parallel-{n}"),
+                "cortex",
+                "project_read",
+                &json!({"path":format!("source-{n}.rs"),"metadata_only":n != 0}),
+            );
+            record_codex_mcp(&f, start.clone()).await;
+            calls.push(start);
+        }
+        // McpToolReporter.completed forwards the App Server result in
+        // rawOutput.result. Failure is carried by the item status.
+        let reply = crate::native_tool_errors::reply("metadata_only_requires_credential_file");
+        let result = json!({"content":reply["content"],
+            "structuredContent":reply["structuredContent"],"_meta":null});
+        for (n, start) in calls.iter().enumerate().rev() {
+            let mut end = codex_mcp_end(start, "failed", result.clone(), Value::Null);
+            match n {
+                0 => end["rawInput"]["arguments"]["metadata_only"] = json!(true),
+                1 => end["rawInput"]["arguments"]["metadata_only"] = json!(false),
+                2 => end["rawInput"] = calls[3]["rawInput"].clone(),
+                _ => {}
+            }
+            record_codex_mcp(&f, end).await;
+        }
+        let rows = recorded_mcp_rows(&f).await;
+        assert_eq!(rows.len(), 40);
+        for (n, row) in rows[20..].iter().rev().enumerate() {
+            let failure = &row["_meta"]["cortexToolFailure"];
+            if n < 3 {
+                assert_eq!(failure["code"], "cortex_tool_failed");
+                assert!(failure.get("tool").is_none());
+            } else {
+                assert_eq!(failure["code"], "metadata_only_requires_credential_file");
+                assert_eq!(failure["tool"], "project_read");
+                assert_eq!(failure["reason"], "tool_reported_code");
+            }
+        }
+    }
+
     #[test]
     fn codebase_abort_activity_retains_the_normalized_stage_and_status() {
         let body = json!({"status":"index_bootstrap_aborted","stage":"before_publication",
-            "previous_index_available":false,"project":"local","hint":"use direct project reads"});
+            "previous_index_available":false,"project":"local","hint":"use direct project reads",
+            "cause":"semantic_manifest_failed","path":"/private/fixture"});
         let update = json!({"rawOutput":{"result":{"isError":true,"content":[
             {"type":"text","text":body.to_string()}
         ]}}});
@@ -2114,7 +2586,7 @@ mod tests {
                 .unwrap(),
             json!({"code":"index_bootstrap_aborted","reason":"code_index_bootstrap_aborted_before_publication",
                 "stage":"before_publication","tool":"index_repository",
-                "previous_index_available":false}),
+                "previous_index_available":false,"cause":"semantic_manifest_failed"}),
         );
         assert!(codebase_index_abort(&update, Some("mcp.another.index_repository")).is_none());
     }
@@ -2425,6 +2897,65 @@ mod tests {
     fn displayed(update: Value) -> Value {
         displayed_after(update, &json!({}))
     }
+
+    #[test]
+    fn command_output_distinguishes_empty_from_absent_in_split_updates() {
+        let prior = displayed(json!({"sessionUpdate":"tool_call","toolCallId":"c",
+            "title":"Bash","kind":"execute","rawInput":{"command":"true"}}));
+        for (fields, expected) in [
+            (json!({}), None),
+            (json!({"rawOutput":null,"content":[]}), None),
+            (
+                json!({"rawOutput":{"exit_code":0},"content":[{"type":"terminal","terminalId":"t"}]}),
+                None,
+            ),
+            (json!({"rawOutput":""}), Some("")),
+            (json!({"rawOutput":{"stdout":""}}), Some("")),
+            (
+                json!({"rawOutput":{"stdout":"","error":{"message":"failed"}}}),
+                Some(r#"{"message":"failed"}"#),
+            ),
+            (
+                json!({"content":[{"type":"content","content":{"type":"text","text":""}}]}),
+                Some(""),
+            ),
+            (
+                json!({"rawOutput":"","content":[{"type":"text","text":"recorded"}]}),
+                Some("recorded"),
+            ),
+            (
+                json!({"rawOutput":{"stdout":"","stderr":"OPENAI_API_KEY=sk-qa0123456789abcdefghijklmnop"}}),
+                Some("OPENAI_API_KEY=[REDACTED]"),
+            ),
+        ] {
+            let mut update = json!({"sessionUpdate":"tool_call_update","toolCallId":"c",
+                "status":"completed"});
+            update
+                .as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            let shown = displayed_after(update, &prior);
+            assert_eq!(
+                shown.get("rawOutput"),
+                expected.map(Value::from).as_ref(),
+                "{fields}"
+            );
+        }
+    }
+
+    #[test]
+    fn command_output_does_not_change_other_mcp_execute_results() {
+        for (title, expected) in [
+            ("mcp.cortex.command_run", ""),
+            ("mcp__cortex__outside_command", ""),
+            ("mcp.cortex.plan_submit", r#"{"stdout":""}"#),
+        ] {
+            let shown = displayed(json!({"sessionUpdate":"tool_call","toolCallId":"c",
+                "title":title,"kind":"execute","rawOutput":{"stdout":""}}));
+            assert_eq!(shown["rawOutput"], expected, "{title}");
+        }
+    }
+
     /// What `record` retains for each update in order, the call's first titled
     /// retained row standing in for `prior_call`.
     fn retained(updates: Vec<Value>) -> Vec<Value> {

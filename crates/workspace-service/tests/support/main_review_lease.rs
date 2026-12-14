@@ -605,11 +605,28 @@ pub(super) async fn review_during_writer() -> CoreResult<()> {
         .unwrap();
     assert!(historic_wait < selected.0 && selected.0 < bound.0 && bound.0 < started.0);
     let packet = events(&store, &review, "REVIEW_PACKET").pop().unwrap();
-    assert_eq!(packet.1["binding"]["kind"], "checkout", "{packet:?}");
+    // Unknown turn attribution retains the declared-scope binding: the exact
+    // reviewed file must match, while the composer's unrelated file is context.
+    assert_eq!(packet.1["binding"]["kind"], "task_files", "{packet:?}");
+    assert_eq!(
+        packet.1["binding"]["scope"], "declared_scopes",
+        "{packet:?}"
+    );
+    assert_eq!(
+        packet.1["binding"]["scopes"],
+        json!(["files/shared.txt"]),
+        "{packet:?}"
+    );
+    assert_eq!(
+        packet.1["binding"]["paths"],
+        json!(["files/shared.txt"]),
+        "{packet:?}"
+    );
     assert_eq!(
         packet.1["binding"]["reason"], "turn_outcome_unknown",
         "{packet:?}"
     );
+    assert!(events(&store, &review, "REVIEW_WORKTREE_DEFERRED").is_empty());
     assert_eq!(
         std::fs::read_to_string(root.join("files/peer-only.txt"))?,
         "unrelated peer bytes\n"

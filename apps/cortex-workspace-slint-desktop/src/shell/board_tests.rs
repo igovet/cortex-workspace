@@ -108,8 +108,9 @@ fn focus(shell: &Shell, element: &ElementHandle) {
 }
 
 /// The webview geometry at 1280 px: the 1008 px main column holds four open columns
-/// and two 34 px strips, so each open column is (1008 - 68) / 4 = 235 px.
-const COLUMN: f32 = 235.;
+/// and two 34 px strips; the lanes stop 6 px short of its end, so each open column is
+/// (1008 - 6 - 68) / 4 = 233.5 px (the webview draws 233 and 234 px columns).
+const COLUMN: f32 = 233.5;
 const STRIP: f32 = 34.;
 
 /// The demo board with t1 moved to `status`, as a refreshed board reply.
@@ -206,7 +207,7 @@ fn the_board_shows_columns_and_cards_in_the_webview_places() {
 
     let main_x = w.get_laid_out_sidebar();
     assert_eq!(main_x, 272.);
-    // `.col-h`: the open columns' heads, 38 px tall, `.col` 235 px wide here.
+    // `.col-h`: the open columns' heads, 38 px tall, `.col` 233.5 px wide here.
     let needs = one(&shell, "Needs you, 1", AccessibleRole::Text);
     let working = one(&shell, "Working, 2", AccessibleRole::Text);
     one(&shell, "Review, 1", AccessibleRole::Text);
@@ -226,8 +227,9 @@ fn the_board_shows_columns_and_cards_in_the_webview_places() {
     assert_eq!(first.absolute_position().x, head.x + 8.);
     assert_eq!(first.absolute_position().y, head.y + 38. + 2.);
     assert_eq!(first.size().width, COLUMN - 1. - 16.);
-    // A one-line title: the line, `.card-m` with title, project and state, and the 34 px
-    // `.card-f`; each further title line adds 22 px.
+    // A one-line title: the line, `.card-m` (9 px, the 22 px title, the project on the
+    // body's 20 px line and the 16 px state, each 5 px under the last, 7 px) and the
+    // 34 px `.card-f`, 119 px; each further title line adds 22 px.
     let cards = w.get_board_cards();
     let lines = |key: &str| {
         cards
@@ -236,7 +238,7 @@ fn the_board_shows_columns_and_cards_in_the_webview_places() {
             .unwrap()
             .title_lines as f32
     };
-    assert_eq!(first.size().height, 115. + (lines("t1") - 1.) * 22.);
+    assert_eq!(first.size().height, 119. + (lines("t1") - 1.) * 22.);
     assert_eq!(
         second.absolute_position().y,
         first.absolute_position().y + first.size().height + 8.
@@ -279,10 +281,10 @@ fn a_long_title_takes_two_lines_and_moves_the_cards_below_it() {
     );
     let first = card(&shell, long);
     let second = card(&shell, "Port the board");
-    assert_eq!(first.size().height, 115. + 22.);
+    assert_eq!(first.size().height, 119. + 22.);
     assert_eq!(
         second.absolute_position().y,
-        first.absolute_position().y + 137. + 8.
+        first.absolute_position().y + 141. + 8.
     );
     let t2 = cards.iter().find(|card| card.key == "t2").unwrap();
     assert_eq!((t2.lines_before, t2.details_before), (1, 0));
@@ -375,17 +377,32 @@ fn a_card_crosses_to_its_new_column_over_280_ms() {
         "still"
     );
 
-    // Nothing else moved by animation: t5 went down within Review and t2 up within
-    // Working, both at once.
+    // The card t1 leaves slides up with it (list displacement, DESIGN.md): t5 goes up
+    // within Review over the same 280 ms and then rests in t1's old place.
+    let t5_from = card(&shell, "Review the cache change")
+        .absolute_position()
+        .y;
     move_t1(&shell, "done");
     advance(0);
     assert_eq!(
         one(&shell, "t5", AccessibleRole::ListItem)
             .accessible_value()
             .unwrap(),
-        "still"
+        "moving"
     );
     advance(300);
+    assert_eq!(
+        one(&shell, "t5", AccessibleRole::ListItem)
+            .accessible_value()
+            .unwrap(),
+        "still"
+    );
+    assert!(
+        card(&shell, "Review the cache change")
+            .absolute_position()
+            .y
+            < t5_from
+    );
 
     // An unchanged refresh moves nothing.
     move_t1(&shell, "done");
@@ -398,6 +415,76 @@ fn a_card_crosses_to_its_new_column_over_280_ms() {
             "still",
             "{task}"
         );
+    }
+}
+
+/// The drawn rectangle of a card: (left, top, right, bottom).
+fn drawn(shell: &Shell, title: &str) -> (f32, f32, f32, f32) {
+    let card = card(shell, title);
+    let (at, size) = (card.absolute_position(), card.size());
+    (at.x, at.y, at.x + size.width, at.y + size.height)
+}
+
+/// Presses and releases at one window point: the card drawn on top there takes it.
+fn click_at(shell: &Shell, x: f32, y: f32) {
+    let position = LogicalPosition::new(x, y);
+    let button = PointerEventButton::Left;
+    let window = shell.window().window();
+    window.dispatch_event(WindowEvent::PointerMoved { position });
+    window.dispatch_event(WindowEvent::PointerPressed { position, button });
+    window.dispatch_event(WindowEvent::PointerReleased { position, button });
+    advance(0);
+}
+
+/// Mid-crossing, t1 (changing column) and t5 (sliding down within Review to make room)
+/// both move and overlap. The card changing column is drawn and hit on top even though
+/// t5 comes later in the model; a neighbour sliding within its column is not lifted
+/// over it. The point where both are drawn opens t1, the one on top.
+fn the_crossing_card_is_on_top_of_the_sliding_neighbour_at(ms: u64) {
+    let shell = open(1280., 800.);
+    let t5_rest = drawn(&shell, "Review the cache change");
+    move_t1(&shell, "review");
+    advance(0);
+    for task in ["t1", "t5"] {
+        assert_eq!(
+            one(&shell, task, AccessibleRole::ListItem)
+                .accessible_value()
+                .unwrap(),
+            "moving",
+            "{task}"
+        );
+    }
+    advance(ms);
+    let t1 = drawn(&shell, "Fix the login form");
+    let t5 = drawn(&shell, "Review the cache change");
+    assert!(t5.1 > t5_rest.1, "t5 slides down: {t5:?} from {t5_rest:?}");
+    assert_eq!(t5.0, t5_rest.0, "t5 stays in its column");
+    let overlap = (
+        t1.0.max(t5.0),
+        t1.1.max(t5.1),
+        t1.2.min(t5.2),
+        t1.3.min(t5.3),
+    );
+    assert!(
+        overlap.2 - overlap.0 > 20. && overlap.3 - overlap.1 > 10.,
+        "t1 {t1:?} and t5 {t5:?} overlap at {ms} ms"
+    );
+    // Left part of the overlap: the middle of t1, away from its corner menu.
+    click_at(&shell, overlap.0 + 6., (overlap.1 + overlap.3) / 2.);
+    advance(300);
+    assert_eq!(
+        shell.href(),
+        "/m/local/t/t1",
+        "the card drawn on top at {ms} ms"
+    );
+}
+
+#[test]
+fn a_card_changing_column_is_drawn_above_a_neighbour_sliding_down() {
+    // The recorded defect sat in the middle of the 280 ms crossing: earlier the two cards
+    // barely touch, later t5 has slid below t1.
+    for ms in [110, 140, 170] {
+        the_crossing_card_is_on_top_of_the_sliding_neighbour_at(ms);
     }
 }
 

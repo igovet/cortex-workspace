@@ -16,9 +16,10 @@ fn local_failed(db: &Connection, task: &str) -> CoreResult<Option<Failed>> {
             continue;
         }
         let classification = classified(db, task, &failed.assignment)?;
-        if classification.as_ref().and_then(|c| c["rule"].as_str())
-            != Some("blocker_other_role_work")
-        {
+        if !matches!(
+            classification.as_ref().and_then(|c| c["rule"].as_str()),
+            Some("blocker_other_role_work" | "access_requires_diagnosis")
+        ) {
             return Ok(None);
         }
         let spent: bool = db.query_row(
@@ -86,7 +87,7 @@ pub fn return_handoff_to_coordinator_tx(db: &Transaction<'_>, task: &str) -> Cor
             "reason":"worker_handoff", "revision":revision, "node": failed.0,
             "assignment_ref": failed.1, "channel_role":"coordinator", "role":failed.2,
             "objective":failed.3, "scope":scope_value,
-            "blocker":blocker
+            "blocker":blocker, "classification":classified(db, task, &failed.1)?
         }),
     )?;
     Ok(true)
@@ -104,6 +105,7 @@ pub struct HandoffTrigger {
     pub objective: String,
     pub scope: Value,
     pub blocker: Value,
+    pub classification: Value,
     pub read_only: bool,
 }
 
@@ -112,7 +114,7 @@ pub fn handoff_trigger(db: &Connection, task: &str) -> CoreResult<Option<Handoff
         "SELECT json_extract(e.payload_json,'$.revision'),json_extract(e.payload_json,'$.node'),
                 json_extract(e.payload_json,'$.assignment_ref'),json_extract(e.payload_json,'$.role'),
                 json_extract(e.payload_json,'$.objective'),json_extract(e.payload_json,'$.scope'),
-                json_extract(e.payload_json,'$.blocker')
+                json_extract(e.payload_json,'$.blocker'),json_extract(e.payload_json,'$.classification')
          FROM runtime_events e JOIN runtime_tasks t ON t.task_id=e.task_id
          JOIN runtime_nodes n ON n.task_id=e.task_id AND n.node_id=json_extract(e.payload_json,'$.node')
            AND n.revision=json_extract(e.payload_json,'$.revision')
@@ -126,12 +128,13 @@ pub fn handoff_trigger(db: &Connection, task: &str) -> CoreResult<Option<Handoff
         [task],
         |r| {
             let revision: i64 = r.get(0)?;
-            Ok((revision, r.get::<_, String>(1)?, r.get(2)?, r.get::<_, String>(3)?, r.get(4)?, r.get::<_, String>(5)?, r.get::<_, Option<String>>(6)?))
+            Ok((revision, r.get::<_, String>(1)?, r.get(2)?, r.get::<_, String>(3)?, r.get(4)?, r.get::<_, String>(5)?, r.get::<_, Option<String>>(6)?, r.get::<_, Option<String>>(7)?))
         },
-    ).optional()?.map(|(revision, node, assignment, role, objective, scope, blocker)| {
+    ).optional()?.map(|(revision, node, assignment, role, objective, scope, blocker, classification)| {
         let read_only = crate::scheduler::policy::node_read_only(db, task, revision, &node, &role, "execution")?;
         Ok(HandoffTrigger { revision, node, assignment, role, objective, read_only, scope: serde_json::from_str(&scope)?,
-            blocker: blocker.as_deref().map(serde_json::from_str).transpose()?.unwrap_or(Value::Null) })
+            blocker: blocker.as_deref().map(serde_json::from_str).transpose()?.unwrap_or(Value::Null),
+            classification: classification.as_deref().map(serde_json::from_str).transpose()?.unwrap_or(Value::Null) })
     }).transpose()
 }
 
@@ -180,6 +183,7 @@ pub fn coordinator_handoff_retry_tx(
         let requested_role = arguments["role"].as_str().unwrap_or_default();
         let objective = arguments["objective"].as_str().unwrap_or_default().trim();
         let replan_reason = arguments["replan_reason"].as_str().map(str::trim);
+        let owner_action_reason = arguments["owner_action_reason"].as_str().map(str::trim);
         let scope = arguments["scope"]
             .as_array()
             .ok_or(CoreError::Refused("handoff_scope_required"))?;
@@ -187,9 +191,16 @@ pub fn coordinator_handoff_retry_tx(
             || previous.is_empty()
             || objective.is_empty()
             || scope.is_empty()
-            || replan_reason.map_or(requested_role.is_empty(), |reason| {
-                reason.is_empty() || reason.chars().count() > 1000 || !requested_role.is_empty()
+            || owner_action_reason.is_some_and(|reason| {
+                reason.is_empty()
+                    || reason.chars().count() > 1000
+                    || replan_reason.is_some()
+                    || !requested_role.is_empty()
             })
+            || (owner_action_reason.is_none()
+                && replan_reason.map_or(requested_role.is_empty(), |reason| {
+                    reason.is_empty() || reason.chars().count() > 1000 || !requested_role.is_empty()
+                }))
         {
             return refuse("handoff_proposal_invalid");
         }
@@ -245,15 +256,52 @@ pub fn coordinator_handoff_retry_tx(
         if occupied {
             return refuse("handoff_effect_unsettled");
         }
-        let mut receipts = db.prepare(
-            "SELECT r.result_json FROM runtime_requests r JOIN trusted_channels c ON c.channel_id=r.actor AND c.task_id=r.task_id
-             WHERE r.task_id=? AND c.assignment_id=? AND r.operation IN ('command_run','outside_command','outside_write',
-               'project_write','project_edit','project_mkdir','project_delete','project_skill_link','external_call','draft_write')")?;
-        for raw in receipts.query_map((task, previous), |r| r.get::<_, String>(0))? {
-            let receipt = serde_json::from_str(&raw?)?;
-            if !crate::scheduler::retry::action_outcome_known(&receipt) {
-                return refuse("handoff_effect_unsettled");
+        if crate::lifecycle::effects::claim_blocked(db, task, previous, None)? {
+            return refuse("handoff_effect_unsettled");
+        }
+        if let Some(reason) = owner_action_reason {
+            if trigger.classification["rule"] != "access_requires_diagnosis" {
+                return refuse("handoff_access_evidence_required");
             }
+            let service = trigger.classification["service"]
+                .as_str()
+                .filter(|s| access_service_ok(s) && *s != "unknown")
+                .ok_or(CoreError::Refused("handoff_access_evidence_required"))?;
+            let mut found = Classification::new(
+                ACCESS,
+                "access_coordinator_confirmed",
+                clip(reason, DETAIL_CHARS),
+            );
+            found.service = Some(service.to_owned());
+            let obstacle = open_obstacle_tx(db, task, &found, Some(node), revision)?;
+            let mut classification = found.to_json();
+            classification.as_object_mut().unwrap().extend(
+                json!({
+                    "node":node,"revision":revision,"assignment_ref":previous,"obstacle":obstacle,
+                    "channel_id":channel,"diagnosis":reason
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            );
+            event_tx(db, task, "FAILURE_CLASSIFIED", classification)?;
+            event_tx(
+                db,
+                task,
+                "HANDOFF_COORDINATOR_FALLBACK",
+                json!({
+                    "reason":"access_confirmed","revision":revision,"node":node,
+                    "assignment_ref":previous,"channel_id":channel,"obstacle":obstacle
+                }),
+            )?;
+            return Ok(
+                json!({"node":node,"revision":revision,"status":"waiting_access","handoff":false,"obstacle":obstacle}),
+            );
+        }
+        if trigger.classification["rule"] == "access_requires_diagnosis"
+            && objective == trigger.objective.trim()
+        {
+            return refuse("handoff_approach_unchanged");
         }
         let mut conflicts = crate::deliverables::conflicting_outputs(db, task, previous)?;
         if !conflicts.is_empty() {
@@ -281,7 +329,10 @@ pub fn coordinator_handoff_retry_tx(
             .iter()
             .any(|path| !current.iter().any(|allowed| contains_scope(allowed, path)));
         if let Some(detail) = replan_reason {
-            if !outside_scope && !trigger.read_only {
+            if !outside_scope
+                && !trigger.read_only
+                && trigger.classification["rule"] != "access_requires_diagnosis"
+            {
                 return refuse("handoff_replan_scope_unchanged");
             }
             event_tx(
@@ -329,6 +380,7 @@ pub fn coordinator_handoff_retry_tx(
             plan_node["role"] = json!(role);
             plan_node["objective"] = json!(objective);
             plan_node["scope"] = json!(requested);
+            crate::lifecycle::plan::validate_worker_access(plan_node, false)?;
         } else {
             let created_by_review: bool = db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM runtime_events e, json_each(e.payload_json,'$.fixes') f
@@ -394,7 +446,8 @@ pub fn coordinator_handoff_retry_tx(
             "ASSIGNMENT_RETRIED",
             json!({
                 "node":node,"revision":revision,"retry":retry+1,"previous_assignment":previous,
-                "previous_report":previous_report,"failure_class":"other_role_work","handoff":true,"channel_id":channel,
+                "previous_report":previous_report,"failure_class":if trigger.classification["rule"] == "access_requires_diagnosis" {"missing_access"} else {"other_role_work"},
+                "obstacle_retry":trigger.classification["rule"] == "access_requires_diagnosis","handoff":true,"channel_id":channel,
                 "from_role":current_role,"role":role,"objective":objective,"scope":requested
             }),
         )?;

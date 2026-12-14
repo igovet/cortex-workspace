@@ -58,8 +58,11 @@ fn args(total: u64, unit: Option<&str>) -> Vec<String> {
 }
 
 fn available() -> bool {
-    static AVAILABLE: OnceLock<bool> = OnceLock::new();
-    *AVAILABLE.get_or_init(|| {
+    static AVAILABLE: OnceLock<()> = OnceLock::new();
+    if AVAILABLE.get().is_some() {
+        return true;
+    }
+    let supported = (|| {
         let Some(total) = mem_total() else {
             return false;
         };
@@ -74,7 +77,36 @@ fn available() -> bool {
             .stderr(std::process::Stdio::null())
             .status()
             .is_ok_and(|status| status.success())
-    })
+    })();
+    if supported {
+        AVAILABLE.get_or_init(|| ());
+    }
+    supported
+}
+
+pub(crate) fn launcher_for_engine(
+    executable: &Path,
+    payload: &BTreeMap<String, String>,
+) -> crate::Result<Command> {
+    let cgroup = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    let managed = cgroup.lines().any(|line| {
+        line.strip_prefix("0::").is_some_and(|group| {
+            group.split('/').any(|part| {
+                matches!(part, "cortex-workspace.service" | "cortex-workspace-dev.service")
+            })
+        })
+    });
+    require_engine_scope(managed, build_launcher(executable, payload, available))
+}
+
+fn require_engine_scope(
+    managed: bool,
+    (command, scoped): (Command, bool),
+) -> crate::Result<Command> {
+    if managed && !scoped {
+        return Err(crate::Error::Refused("engine_scope_unavailable"));
+    }
+    Ok(command)
 }
 
 /// Keep the current user manager's transport on the scope client. The
@@ -84,6 +116,14 @@ pub(crate) fn launcher_for_environment(
     executable: &Path,
     payload: &BTreeMap<String, String>,
 ) -> Command {
+    build_launcher(executable, payload, available).0
+}
+
+fn build_launcher(
+    executable: &Path,
+    payload: &BTreeMap<String, String>,
+    supported: impl FnOnce() -> bool,
+) -> (Command, bool) {
     let transport =
         ["DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR"].map(|key| (key, std::env::var_os(key)));
     let custom = transport.iter().any(|(key, host)| {
@@ -91,7 +131,7 @@ pub(crate) fn launcher_for_environment(
             .get(*key)
             .is_some_and(|value| Some(std::ffi::OsStr::new(value)) != host.as_deref())
     });
-    if !custom && !payload.contains_key("INVOCATION_ID") && available() {
+    if !custom && !payload.contains_key("INVOCATION_ID") && supported() {
         let mut command = Command::new(SYSTEMD_RUN);
         command.args(args(mem_total().unwrap_or(0), service_unit().as_deref()));
         command.args(["--", "/usr/bin/env", "-u", "INVOCATION_ID"]);
@@ -105,11 +145,11 @@ pub(crate) fn launcher_for_environment(
             }
         }
         command.arg(executable);
-        command
+        (command, true)
     } else {
         let mut command = Command::new(executable);
         command.env_clear().envs(payload);
-        command
+        (command, false)
     }
 }
 
@@ -161,6 +201,20 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn engine_scope_unavailable_never_falls_back_in_controller_unit() {
+        let exe = Path::new("/bin/true");
+        let env = BTreeMap::new();
+        assert!(matches!(
+            require_engine_scope(true, build_launcher(exe, &env, || false)),
+            Err(crate::Error::Refused("engine_scope_unavailable"))
+        ));
+        let direct = require_engine_scope(false, build_launcher(exe, &env, || false)).unwrap();
+        assert_eq!(direct.get_program(), exe);
+        let scoped = require_engine_scope(true, build_launcher(exe, &env, || true)).unwrap();
+        assert_eq!(scoped.get_program(), SYSTEMD_RUN);
     }
 
     #[test]

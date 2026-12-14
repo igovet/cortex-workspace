@@ -239,6 +239,7 @@ export type TaskView = {
   column: ColumnId | "archive"; unknown: boolean; fact: Fact; at: number | null;
   target: string; workers: Worker[]; running: number;
   resourceFact?: Fact;
+  workerAdmissionPending?: boolean;
   waitFact?: Fact & { workContinues?: boolean };
   filesWait?: { text: string; paths?: string[]; holderTitle?: string; link?: { taskId: string; title: string; before: string; after: string } };
   automaticFact?: Fact; liveDecision?: TaskDecision; ownerDecision?: TaskDecision; ownerIntegration?: NonNullable<Sprint["automaticQueue"]>;
@@ -352,13 +353,18 @@ function automaticStatusFact(task: Task, sprint: Sprint | null): Fact | undefine
   if (hold?.taskId === task.id && hold.kind !== "owner_integration")
     return { text: hold.kind === "continuation" ? stopReason(hold.reason) : humanStatus(hold.reason), tone: "st-warn", icon: hold.kind === "continuation" ? "pause" : "alert" };
   const continuation = task.automaticContinuation;
-  if (continuation?.lastContinuationReason === "technical_consultation_pending")
+  // A continuation reason is historical evidence. Only expose it as the
+  // current automatic status while the task is actually in recovery; otherwise
+  // a later review/worker state would be masked by the old recovery reason.
+  const currentRecovery = !["review", "verification", "finalizing", "result"].includes(task.observedPhase ?? "")
+    || task.issue === "automatic_continuation_pending";
+  if (currentRecovery && continuation?.lastContinuationReason === "technical_consultation_pending")
     return { text: "Waiting for the coordinator's recovery decision", tone: "st-warn", icon: "hourglass" };
-  if (continuation?.lastContinuationReason === "technical_consultation_unavailable")
+  if (currentRecovery && continuation?.lastContinuationReason === "technical_consultation_unavailable")
     return { text: "Waiting for an available coordinator recovery decision", tone: "st-warn", icon: "hourglass" };
   if (continuation?.pause && task.status === "paused")
     return { text: stopReason(continuation.pause.reason), tone: "st-warn", icon: "pause" };
-  if (continuation && task.status === "working" && continuation.lastContinuationReason)
+  if (currentRecovery && continuation && task.status === "working" && continuation.lastContinuationReason)
     return { text: `Automatic continuation: ${humanStatus(continuation.lastContinuationReason)}`, tone: "st-run", icon: "loader", spin: true };
   if (continuation && task.issue === "automatic_continuation_pending")
     return { text: "Preparing automatic continuation", tone: "st-idle", icon: "hourglass" };
@@ -421,11 +427,35 @@ export function queuedSquash(task: Task): { text: string; holder: string; holder
 /** The words under the queued merge block: what it waits for and that nothing else is needed. */
 export const queuedSquashLine = (q: NonNullable<ReturnType<typeof queuedSquash>>) =>
   `Merge into ${q.target} is queued. It runs as soon as «${q.holderTitle}» finishes writing ${q.files} file${q.files === 1 ? "" : "s"}. Nothing else is needed from you.`;
-/** A queued merge the runtime released (or the owner cancelled) without merging: why, in plain words. The merge entry points are back. */
+/** Older versions released even an unconfirmed dispatch, sometimes with a generic refusal. */
+function unconfirmedSquash(task: Task): boolean {
+  const q = task.merge?.queuedSquash;
+  return q?.state === "unknown" || (q?.state === "released" &&
+    /_(unknown|timeout|unconfirmed)$|^(unknown_outcome|machine_refused|machine_tool_failed|machine_tool_cancelled|index_restore_failed|squash_not_completed)$/.test(q.reason ?? ""));
+}
+
+export function worktreeMergeBlock(task: Task): string | undefined {
+  const merge = task.merge;
+  if (!merge) return;
+  if (unconfirmedSquash(task)) return "Check the unconfirmed merge in Git first.";
+  if (merge.queuedSquash?.state === "waiting") return "Cancel the queued merge first.";
+  if (task.conflict === "none" && Object.keys(merge).length === 1 &&
+      (merge.queuedSquash?.state === "released" || merge.queuedSquash?.state === "used")) return;
+  if (!merge.finished) return "Finish or abort the merge first.";
+}
+
 export function releasedSquash(task: Task): string | null {
   const q = task.merge?.queuedSquash;
-  if (!q || q.state !== "released" || !q.reason || task.status === "done" || task.status === "closed_unverified") return null;
-  return `The queued merge into ${q.targetBranch} did not run. ${q.reason.replace(/[.\s]+$/, "")}. You can merge it again.`;
+  if (!q || task.status === "done" || task.status === "closed_unverified") return null;
+  if (unconfirmedSquash(task)) {
+    const why = q.reason === "git_timeout" ? "Git timed out. " : "";
+    return `${why}The queued merge into ${q.targetBranch} could not be confirmed. Check Git history and the working files, then refresh the task before taking another action.`;
+  }
+  if (q.state !== "released" || !q.reason) return null;
+  if (["integration_failed", "integration_conflict", "git_failed"].includes(q.reason))
+    return `The queued merge into ${q.targetBranch} stopped. Check the target checkout for changes and conflicts, then refresh the task.`;
+  const reason = humanStatus(q.reason, "Check the task and target branch");
+  return `The queued merge into ${q.targetBranch} did not run. ${reason.replace(/[.\s]+$/, "")}. You can merge it again.`;
 }
 
 /** Observed phases of a working task that are not running work. */
@@ -434,6 +464,8 @@ function statusFact(task: Task, filesWait: TaskView["filesWait"], ctx: { target:
   if (task.status === "closed_unverified") return { text: "Closed by you · Not verified", tone: "st-idle", icon: "alert" };
   const queued = queuedSquash(task);
   if (queued) return { text: "Merge queued", tone: "st-run", icon: "hourglass" };
+  if (task.status === "ready_to_merge" && unconfirmedSquash(task))
+    return { text: "Merge outcome unconfirmed", tone: "st-warn", icon: "alert" };
   const updating = finishUpdateState(task);
   if (updating) return updating.kind === "question" ? { text: updating.text, tone: "st-warn", icon: "question" } : { text: updating.text, tone: "st-run", icon: "loader", spin: true };
   const handoff = task.merge?.handoff?.state;
@@ -577,8 +609,13 @@ export function buildIndex(state: WorkspaceState, now: number, orders: ReadonlyM
     // last seen running under a task that has since ended is not confirmed: it never shows as working or counts as running.
     const ended = ["review", "ready_to_merge", "done", "closed_unverified", "failed", "cancelled", "paused"].includes(task.status);
     const phase = boardPhaseForTask(task, machine.connection);
+    // A worker row can report the running claim before its session is bound. The
+    // board's explicit admission wait is the authoritative signal in that case.
+    const workerAdmissionPending = phase !== "unknown" && phase !== "archive" && task.process === "live" && task.status === "working"
+      && task.warnings?.includes("execution_activity_unconfirmed") && task.warnings.includes("activity_waiting_for_worker_session");
     const own = (workers.get(task.id) ?? []).map((worker): Worker => {
-      const w: Worker = ended && (worker.status === "working" || worker.status === "waiting_you")
+      const unconfirmed = (ended && worker.status === "waiting_you") || ((ended || workerAdmissionPending) && worker.status === "working");
+      const w: Worker = unconfirmed
         ? { ...worker, status: "unknown", now: null, runningSince: null, stale: true } : worker;
       if (w.externalWait?.open && (phase === "unknown" || task.status !== "working" || task.executionId !== w.executionId
         || w.stale || w.superseded || w.replacedIn !== undefined || ["completed", "failed", "cancelled"].includes(w.status))) {
@@ -601,8 +638,18 @@ export function buildIndex(state: WorkspaceState, now: number, orders: ReadonlyM
       return w;
     }).reverse();
     // The machine lists workers oldest first; every screen shows the newest one on top, so the order is turned once, here.
+    // A generic activity warning can lag behind a current worker read. Old,
+    // superseded, stale or replaced rows do not resolve it, and neither does a
+    // running claim that conflicts with the explicit admission wait above. A
+    // reviewer runs under its own execution, so its current lane is matched to
+    // the observed review or verification phase, not to the execution id.
+    const atWork = (w: Worker) => w.status === "working" && !w.stale && !w.superseded && w.replacedIn === undefined
+      && (w.executionId === task.executionId
+        || (w.lane === "review" && (task.observedPhase === "review" || task.observedPhase === "verification")));
+    const sameActiveAssignment = phase !== "unknown" && phase !== "archive" && task.process === "live"
+      && own.some(atWork);
     const activityUnconfirmed = phase !== "unknown" && phase !== "archive" && task.process === "live"
-      && task.warnings?.includes("execution_activity_unconfirmed");
+      && task.warnings?.includes("execution_activity_unconfirmed") && !sameActiveAssignment;
     const running = activityUnconfirmed ? 0 : own.filter(w => w.status === "working" && !w.resourceWait && !w.waitLabel).length;
     const target = task.targetBranch ?? (task.sprintId ? sprintById.get(task.sprintId)?.targetBranch : null) ?? project.defaultBranch;
     const unknown = phase === "unknown";
@@ -663,7 +710,7 @@ export function buildIndex(state: WorkspaceState, now: number, orders: ReadonlyM
     const ownerIntegration = !unknown && phase !== "archive" && task.status === "ready_to_merge" && queue?.kind === "owner_integration" && queue.taskId === task.id ? queue : undefined;
     // Only a real pending question or permission is actionable, not a recovery's text or coarse native "waiting" phase.
     const liveDecision = !ended && !unknown && phase !== "archive" && phase !== "closed_unverified" && task.status !== "stopping"
-      ? sessions.get(task.id)?.decisions.find(d => isOpen(d) && !d.suspended && !d.unavailable
+      ? sessions.get(task.id)?.decisions.find(d => isOpen(d) && !d.sent && !d.suspended && !d.unavailable
         && !(authoringFact && d.kind === "question" && !d.workerId)) : undefined;
     const ownerDecision = sprint?.runMode === "automatic" ? liveDecision : undefined;
     const automaticFact = !unknown && !ownerIntegration && !ownerDecision ? automaticStatusFact(task, sprint) : undefined;
@@ -681,7 +728,7 @@ export function buildIndex(state: WorkspaceState, now: number, orders: ReadonlyM
       : replanStopping(task) ? { text: replanStopping(task)!.replace(/\..*$/, ""), tone: "st-warn", icon: "hourglass" }
       : { text: "Process state unknown", tone: "st-idle", icon: "help" };
     const seen = last.get(task.id);
-    return { id: task.id, task, project, machine, sprint, column, unknown, fact, filesWait, resourceFact, waitFact, automaticFact, liveDecision, ownerDecision, ownerIntegration, at: task.doneAt ?? (seen ? Date.parse(seen) : task.lastConfirmedAt ?? null), target, workers: own, running };
+    return { id: task.id, task, project, machine, sprint, column, unknown, fact, filesWait, resourceFact, waitFact, workerAdmissionPending, automaticFact, liveDecision, ownerDecision, ownerIntegration, at: task.doneAt ?? (seen ? Date.parse(seen) : task.lastConfirmedAt ?? null), target, workers: own, running };
   });
 
   // A sprint's planning task reads only on its sprint: no list, count, badge or search below sees it.

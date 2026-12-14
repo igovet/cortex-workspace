@@ -45,6 +45,34 @@ await main(async () => {
     await js("document.querySelectorAll('.stream .step-row')[2].click()");
     await sleep(.2);
     await capture("worker-shell-open-1440");
+    // Same file and shell command as nested Code Mode calls and direct ACP steps.
+    // Measure the dock itself. A phone viewport gives its feed different gutters.
+    for (const width of [420, 320]) {
+      await load("worker&script");
+      await wait("document.querySelector('.stream .fold')");
+      await js(`document.querySelector('.work-dock').style.setProperty('--work-dock-width', '${width}px');
+        document.querySelector('.stream .fold[aria-expanded=false]')?.click()`);
+      await wait("document.querySelector('.stream .ws-script-calls')");
+      await capture("script-" + width);
+      const rows = await js(`const calls = document.querySelector('.stream .ws-script-calls');
+        const direct = [...document.querySelectorAll('.stream .step-row')].filter(row => !row.contains(calls));
+        return { width: calls.closest('.work-dock').offsetWidth,
+          heights: [...calls.children, ...direct].map(row => row.offsetHeight),
+          targets: [...calls.querySelectorAll('.step-t'), ...direct.map(row => row.querySelector('.step-t'))]
+            .map(el => ({ text: el.textContent, width: el.clientWidth })) }`);
+      results["script_" + width] = rows;
+      assert.equal(rows.width, width);
+      assert.equal(rows.heights.length, 7);
+      assert.ok(rows.heights.every(h => h > 0 && h <= 30), JSON.stringify(rows));
+      assert.ok(rows.targets.every(t => t.width >= 100), JSON.stringify(rows));
+      assert.deepEqual(rows.targets.slice(3, 5).map(t => t.text), rows.targets.slice(5).map(t => t.text));
+      await js("document.querySelector('.stream .ws-script-calls').closest('button').click()");
+      await capture("script-expanded-" + width);
+      assert.ok(await js(`const calls = document.querySelector('.stream .ws-script-calls');
+        const command = calls.lastElementChild.querySelector('.ws-script-target');
+        return command.offsetHeight > 30 && command.scrollWidth <= command.clientWidth + 1 &&
+          [...calls.querySelectorAll('.step-r')].filter(el => el.innerText === 'Unconfirmed' && el.offsetWidth > 40).length === 3`));
+    }
     await load("worker", 1440, 1000, "light");
     await capture("worker-light-1440");
     await load("working");

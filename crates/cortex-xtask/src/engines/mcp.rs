@@ -50,7 +50,7 @@ fn download(path: &Path, url: &str, expected: &Value) -> Res<()> {
                 "--proto",
                 "=https",
                 "--tlsv1.2",
-"--retry",
+                "--retry",
                 "5",
                 "--retry-all-errors",
                 "--retry-delay",

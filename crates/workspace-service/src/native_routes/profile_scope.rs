@@ -11,7 +11,7 @@
 //! A snapshot only replaces what a profile section stores: the model policy, the
 //! `defaults` map of `defaults.json` and the connections' session limits. The owner
 //! ceiling and MCP policy are not task-scoped and keep following the machine files.
-use super::{digest, read, read_bytes, refuse, RouteEnvironment};
+use super::{digest, read_bytes, refuse, RouteEnvironment};
 use cortex_core::{CoreError, CoreResult};
 use serde_json::{json, Map, Value};
 use std::{io::Write, os::unix::fs::OpenOptionsExt, path::PathBuf};
@@ -53,7 +53,7 @@ pub(crate) fn scoped<T>(profile: &Value, decide: impl FnOnce() -> T) -> T {
     let _restore = Restore(Some(previous));
     decide()
 }
-pub(super) fn current() -> Value {
+pub(crate) fn current() -> Value {
     CURRENT.with(|c| c.borrow().clone())
 }
 
@@ -100,17 +100,22 @@ pub(crate) fn pin(environment: &RouteEnvironment, id: &str) -> CoreResult<Value>
     }
     let sections = Value::Object(sections);
     let digest = sections_digest(&sections)?;
-    let path = directory(environment).join(format!("{digest}.json"));
-    if read_bytes(&path, true).ok().flatten().is_none() {
-        write(
-            environment,
-            &path,
-            &json!({
-                "format": FORMAT, "id": id, "digest": digest, "sections": sections,
-            }),
-        )?;
+    let reference = json!({"id": id, "digest": digest});
+    match load(environment, &reference) {
+        Ok(_) => return Ok(reference),
+        Err(CoreError::Refused("task_profile_snapshot_missing")) => {}
+        Err(error) => return Err(error),
     }
-    Ok(json!({"id": id, "digest": digest}))
+    let path = directory(environment).join(format!("{digest}.json"));
+    write(
+        environment,
+        &path,
+        &json!({"format": FORMAT, "id": id, "digest": digest, "sections": sections}),
+    )?;
+    // Another writer may have published this digest first. Verify the file
+    // that actually won publication before returning its reference.
+    load(environment, &reference)?;
+    Ok(reference)
 }
 
 /// Fix the settings profile of a new task, sprint or settings change.
@@ -131,11 +136,11 @@ pub(crate) fn pin_settings(
     };
     match map.get("profile").cloned() {
         Some(reference) => {
-            let id = reference["id"].as_str().unwrap_or_default().to_owned();
-            let kept = reference["digest"].as_str().is_some_and(valid_digest)
-                && load(environment, &reference).is_ok();
-            if !kept {
-                map.insert("profile".into(), pin(environment, &id)?);
+            if reference.get("digest").is_some() {
+                load(environment, &reference)?;
+            } else {
+                let id = reference["id"].as_str().unwrap_or_default();
+                map.insert("profile".into(), pin(environment, id)?);
             }
         }
         None => {
@@ -158,18 +163,40 @@ fn write(environment: &RouteEnvironment, path: &std::path::Path, body: &Value) -
     let folder = directory(environment);
     locks::private_directory(&environment.config.join("cortex"), false)?;
     locks::private_directory(&folder, true)?;
-    let temporary = folder.join(format!(".snapshot.{}.tmp", std::process::id()));
+    let temporary = folder.join(format!(".snapshot.{}.tmp", crate::identity()?));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&temporary)?;
     let result = (|| -> CoreResult<()> {
-        let _ = std::fs::remove_file(&temporary);
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(&temporary)?;
         file.write_all(&serde_json::to_vec(body)?)?;
         file.sync_all()?;
-        std::fs::rename(&temporary, path)?;
+        // A digest is immutable. Replacing an existing inode could also make
+        // a concurrent reader see its link count drop to zero.
+        let name = |p: &std::path::Path| {
+            std::ffi::CString::new(p.as_os_str().as_encoded_bytes())
+                .map_err(|_| CoreError::Refused("task_profile_snapshot_invalid"))
+        };
+        let source = name(&temporary)?;
+        let target = name(path)?;
+        if unsafe {
+            libc::renameat2(
+                libc::AT_FDCWD,
+                source.as_ptr(),
+                libc::AT_FDCWD,
+                target.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        } != 0
+        {
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::AlreadyExists {
+                return Err(error.into());
+            }
+            std::fs::remove_file(&temporary)?;
+        }
         locks::sync_directory(&folder)
     })();
     if result.is_err() {
@@ -190,8 +217,18 @@ pub(crate) fn load(environment: &RouteEnvironment, reference: &Value) -> CoreRes
         return refuse("task_profile_unpinned");
     }
     let path = directory(environment).join(format!("{wanted}.json"));
-    let snapshot = read(&path, true)?.ok_or(CoreError::Refused("task_profile_snapshot_missing"))?;
-    if snapshot["format"] != FORMAT || sections_digest(&snapshot["sections"])? != wanted {
+    let bytes =
+        read_bytes(&path, true)?.ok_or(CoreError::Refused("task_profile_snapshot_missing"))?;
+    let snapshot: Value = serde_json::from_slice(&bytes)
+        .map_err(|_| CoreError::Refused("task_profile_snapshot_invalid"))?;
+    // Identical sections share a file across profiles. Its id names the
+    // original publisher, while the digest identifies the pinned settings.
+    if snapshot["format"] != FORMAT
+        || !snapshot["id"].as_str().is_some_and(valid_id)
+        || snapshot["digest"] != wanted
+        || !snapshot["sections"].is_object()
+        || sections_digest(&snapshot["sections"])? != wanted
+    {
         return refuse("task_profile_snapshot_invalid");
     }
     Ok(snapshot)
@@ -400,6 +437,101 @@ mod tests {
             "task_profile_snapshot_missing"
         );
     }
+    #[test]
+    fn concurrent_profile_pins_publish_only_their_own_sections() {
+        let owner = Owner::new("concurrent");
+        owner.profiles(&[
+            ("profile-2", json!({"codex-acp":["a"]})),
+            ("profile-3", json!({"codex-acp":["b"]})),
+            ("profile-4", json!({"codex-acp":["a"]})),
+        ]);
+        let environment = &owner.environment;
+        let folder = directory(environment);
+        cortex_core::store::locks::private_directory(&folder, true).unwrap();
+        // A staging name left by another writer is never ours to remove.
+        let other = folder.join(format!(".snapshot.{}.tmp", std::process::id()));
+        std::fs::write(&other, b"other writer").unwrap();
+        let pins = [
+            ("profile-2", "a"),
+            ("profile-3", "b"),
+            ("profile-4", "a"),
+            ("profile-3", "b"),
+        ];
+        let barrier = std::sync::Barrier::new(pins.len());
+        std::thread::scope(|scope| {
+            let barrier = &barrier;
+            for (id, model) in pins {
+                scope.spawn(move || {
+                    barrier.wait();
+                    let reference = pin(environment, id).unwrap();
+                    assert_eq!(reference["id"], id);
+                    let snapshot = load(environment, &reference).unwrap();
+                    assert_eq!(
+                        snapshot["sections"]["routing"]["enabled"],
+                        json!({"codex-acp":[model]})
+                    );
+                });
+            }
+        });
+        assert_eq!(std::fs::read(other).unwrap(), b"other writer");
+        // Two immutable contents plus the unrelated staging name, no leftovers.
+        assert_eq!(std::fs::read_dir(folder).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn pin_by_id_refuses_corrupt_existing_snapshots_without_replacing_them() {
+        let owner = Owner::new("pin-corrupt");
+        owner.profiles(&[("profile-2", json!({"codex-acp":["a"]}))]);
+        let reference = pin(&owner.environment, "profile-2").unwrap();
+        let digest = reference["digest"].as_str().unwrap();
+        let path = directory(&owner.environment).join(format!("{digest}.json"));
+        let mut altered = load(&owner.environment, &reference).unwrap();
+        let mut wrong_digest = altered.clone();
+        altered["sections"]["routing"]["enabled"] = json!({"codex-acp":["b"]});
+        wrong_digest["digest"] = json!("0".repeat(64));
+        for bytes in [
+            serde_json::to_vec(&altered).unwrap(),
+            serde_json::to_vec(&wrong_digest).unwrap(),
+            b"{".to_vec(),
+        ] {
+            std::fs::write(&path, &bytes).unwrap();
+            assert_eq!(
+                pin(&owner.environment, "profile-2").unwrap_err().code(),
+                "task_profile_snapshot_invalid"
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn saving_pinned_settings_never_repins_a_missing_or_altered_snapshot() {
+        let owner = Owner::new("save-stale");
+        owner.profiles(&[("profile-2", json!({"codex-acp":["a"]}))]);
+        let reference = pin(&owner.environment, "profile-2").unwrap();
+        let digest = reference["digest"].as_str().unwrap();
+        let path = directory(&owner.environment).join(format!("{digest}.json"));
+        owner.profiles(&[("profile-2", json!({"codex-acp":["b"]}))]);
+        let mut settings = json!({"profile":reference});
+        std::fs::write(&path, b"{}").unwrap();
+        assert_eq!(
+            pin_settings(&owner.environment, &mut settings, None)
+                .unwrap_err()
+                .code(),
+            "task_profile_snapshot_invalid"
+        );
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(
+            pin_settings(&owner.environment, &mut settings, None)
+                .unwrap_err()
+                .code(),
+            "task_profile_snapshot_missing"
+        );
+        assert_eq!(settings["profile"], reference);
+        settings["profile"] = json!({"id":"profile-2"});
+        pin_settings(&owner.environment, &mut settings, None).unwrap();
+        assert_ne!(settings["profile"]["digest"], digest);
+    }
+
     #[test]
     fn settings_take_their_own_profile_then_the_projects_then_the_global_default() {
         let owner = Owner::new("order");

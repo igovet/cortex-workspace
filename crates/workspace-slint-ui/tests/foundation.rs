@@ -37,6 +37,8 @@ slint::slint! {
         out property <length> sweep-offset: bar.sweep-offset;
         out property <int> reply-step: reply.step;
         out property <int> working-step: working.step;
+        out property <float> reply-alpha: reply.alpha;
+        out property <float> working-alpha: working.alpha;
         out property <length> default-end-padding: Metrics.scroll-end-padding(Metrics.inset, Metrics.scroll-track);
         out property <length> narrow-end-padding: Metrics.scroll-end-padding(Metrics.inset, Metrics.narrow-scroll-track);
         out property <length> touch-size: Metrics.control-touch;
@@ -271,6 +273,7 @@ fn pending_delay_excludes_offscreen_and_suspended_time() {
     advance(0);
     advance(75);
     let at_pause = ui.get_reply_step();
+    let alpha_at_pause = ui.get_reply_alpha();
     assert!(at_pause > 0);
     assert!(!ui.get_bar_shown());
 
@@ -293,7 +296,7 @@ fn pending_delay_excludes_offscreen_and_suspended_time() {
     assert!(!ui.get_bar_shown());
     advance(1);
     assert!(ui.get_bar_shown());
-    assert!(ui.get_reply_step() > at_pause);
+    assert!(ui.get_reply_alpha() < alpha_at_pause);
 }
 
 #[test]
@@ -312,6 +315,7 @@ fn pending_gallery_preview_is_fixed_without_running_a_live_timer() {
         ui.get_working_step(),
     );
     assert!(frame.1 > frame.2);
+    assert!(ui.get_reply_alpha() < ui.get_working_alpha());
     advance(1_000);
     assert_eq!(
         frame,
@@ -340,6 +344,7 @@ fn pending_bar_has_a_delay_and_sweep_and_preserves_geometry() {
     ui.global::<Theme>().set_reduced_motion(true);
     assert_eq!(ui.get_sweep_offset(), 0.0);
     assert_eq!(ui.get_reply_step(), 0);
+    assert!((ui.get_reply_alpha() - 0.85).abs() < 0.001);
     ui.set_pending(false);
     advance(0);
     assert!(!ui.get_bar_shown());

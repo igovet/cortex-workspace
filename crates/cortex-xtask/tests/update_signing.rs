@@ -27,7 +27,9 @@ impl Drop for Temp {
 }
 
 fn command(root: &Path, key: &Path) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_cortex-xtask"));
+    let mut cmd = Command::new(
+        std::env::var_os("CARGO_BIN_EXE_cortex-xtask").expect("Cargo test binary: cortex-xtask"),
+    );
     cmd.arg("--root")
         .arg(root)
         .env("CORTEX_UPDATE_SIGNING_KEY", key);

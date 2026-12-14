@@ -405,7 +405,7 @@ it("shows the coordinator's recorded feed instead of an empty note",async()=>{
   expect(pane.textContent).toContain("Planning the work.");
   expect(pane.textContent).not.toContain("Nothing to report");
   expect(pane.textContent).not.toContain("Submit plan");
-  expect(pane.querySelector("button.fold")?.textContent).toContain("Read 1 file");
+  expect(pane.querySelector("button.fold")?.textContent).toContain("Performed 1 read");
   expect(pane.querySelector(".composer")).toBeNull();
   page={...page,activity:[...page.activity!,{sequence:3,kind:"note",text:"Second step.",at:null}]};
   state.tasks[0].title="Coordinator renamed";

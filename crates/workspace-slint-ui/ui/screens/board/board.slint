@@ -10,12 +10,16 @@
 // Motion (DESIGN.md "Native app motion"): every card is drawn in one layer positioned
 // by card identity (KitBoardCrossing), so a card whose column changed crosses from where
 // it was drawn to its new place over the 280 ms board token, continues from its drawn
-// position when redirected, and lands at once under reduced motion. The host keeps a
-// card's `motion-key` while it crosses and changes it when the card only moved within
-// its column, so nothing else animates. A change of the window width also lands at once.
+// position when redirected, and lands at once under reduced motion. The cards it leaves
+// or joins slide along their column with it (list displacement). The host keeps a
+// card's `motion-key` for both and changes it when the columns themselves were laid out
+// anew, so nothing else animates. A change of the window width also lands at once. A
+// card is filled and one changing column is drawn above the others, the sliding
+// neighbours included, so they never show through.
 //
-// Columns grow like the webview's `flex: 1 0 216px; max-width: 340px`; when they do not
-// fit the board scrolls sideways. The lanes scroll together below sticky column heads.
+// Columns grow like the webview's `flex: 1 0 200px; max-width: 340px` inside lanes that
+// stop 6 px short of the page's end and foot; when they do not fit the board scrolls
+// sideways. The lanes scroll together below sticky column heads.
 // A card is as tall as its content: its title takes one or two lines (the webview clamps
 // it to two) and its branch line shows only when the task has one. Each card measures
 // its own title and reports the line count (`card-measured`); the host places the cards
@@ -113,14 +117,19 @@ export struct BoardView {
     menu-reason: string,
 }
 
-// A card's lines (`.card-m`): the 22 px title line (`500 16px/1.4` Charter) and a 5 px
-// gap over a 16 px detail line (`.card-project`, `.task-branch`, `.card-s`).
+// A card's lines (`.card-m`): the 22 px title line (page-surfaces.css `.board-wrap
+// .card-t`, `600 16px/1.4` Inter), then a 5 px gap over each detail line: the project
+// (`.card-project`) and the branch (`.card .task-branch`) take the body's 20 px line, the
+// state (`.card-s`) its own 16 px line.
 export global BoardMetrics {
     out property <length> title-line: round(Typography.reading-size * 1.4 / 1px) * 1px;
-    out property <length> detail-line: 5px + Typography.cap-line-height;
+    // A project or branch line with its gap.
+    out property <length> detail-line: 5px + Typography.body-line-height;
+    // The state line with its gap.
+    out property <length> state-line: 5px + Typography.cap-line-height;
     // One card with a one-line title and no branch: the 1 px line, `.card-m` 9 px 10 px
     // 7 px around the title, project and state, then the 34 px `.card-f`.
-    out property <length> card-base: 1px + 9px + title-line + 2 * detail-line + 7px
+    out property <length> card-base: 1px + 9px + title-line + detail-line + state-line + 7px
         + Typography.fit(Metrics.card-bar-height);
 }
 
@@ -157,13 +166,14 @@ component StripName inherits HorizontalLayout {
     }
 }
 
-// One 16 px detail line of a card: an optional 12 px mark, then its words.
+// One detail line of a card (12 px words on the body's 20 px line): an optional 12 px
+// mark, then its words.
 component CardLine inherits HorizontalLayout {
     in property <string> text;
     in property <string> icon;
     in property <color> ink: Theme.muted;
     in property <string> family: Typography.ui-family;
-    height: Typography.cap-line-height;
+    height: Typography.body-line-height;
     spacing: 4px;
     if root.icon != "": VerticalLayout {
         alignment: center;
@@ -211,7 +221,10 @@ component BoardCardView inherits Rectangle {
         if (root.focus-key == root.card.key) { key.focus(); }
     }
 
-    background: root.hovered ? Theme.hover-surface : transparent;
+    // The card is filled with the lane's canvas, so a card crossing over another one
+    // covers it instead of mixing their words.
+    background: Theme.canvas;
+    Rectangle { background: root.hovered ? Theme.hover-surface : transparent; }
     Rectangle { y: 0px; height: 1px; background: Theme.line; }
     if root.edge > 0px: Rectangle {
         x: 0px;
@@ -224,18 +237,18 @@ component BoardCardView inherits Rectangle {
         visible: false;
         width: max(0px, root.width - root.edge - 20px);
         text: root.card.title;
-        font-family: Typography.prose-family;
+        font-family: Typography.ui-family;
         font-size: Typography.reading-size;
-        font-weight: Typography.control-weight;
+        font-weight: Typography.group-weight;
         wrap: word-wrap;
         accessible-role: none;
     }
     one-line := Text {
         visible: false;
         text: "X";
-        font-family: Typography.prose-family;
+        font-family: Typography.ui-family;
         font-size: Typography.reading-size;
-        font-weight: Typography.control-weight;
+        font-weight: Typography.group-weight;
         accessible-role: none;
     }
 
@@ -285,13 +298,13 @@ component BoardCardView inherits Rectangle {
             padding-right: 10px;
             padding-bottom: 7px;
             spacing: 5px;
-            // `.card-t`: 500 16 px Charter at 1.4, at most two lines.
+            // `.card-t`: 600 16 px Inter at 1.4, at most two lines.
             Text {
                 height: BoardMetrics.title-line * root.card.title-lines;
                 text: root.card.title;
-                font-family: Typography.prose-family;
+                font-family: Typography.ui-family;
                 font-size: Typography.reading-size;
-                font-weight: Typography.control-weight;
+                font-weight: Typography.group-weight;
                 color: Theme.text;
                 line-height-factor: KitSizing.line-factor(BoardMetrics.title-line, self.font-metrics.ascent, self.font-metrics.descent);
                 wrap: word-wrap;
@@ -396,20 +409,38 @@ component ColumnHead inherits Rectangle {
         padding-left: 12px;
         padding-right: 12px;
         spacing: 7px;
-        VerticalLayout {
+        // Working's `loader` mark in a head is the still dot (kit.tsx `I`: a 5 px
+        // circle in the 24 px box; it pulses only with `.spin`).
+        if root.column.icon == "working": VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: Metrics.icon-size;
+                height: Metrics.icon-size;
+                Rectangle {
+                    width: Metrics.icon-size * 10 / 24;
+                    height: self.width;
+                    border-radius: self.width / 2;
+                    background: root.column.toned ? StatusStyles.for-kind(root.column.tone).color : Theme.muted;
+                }
+            }
+        }
+        if root.column.icon != "working": VerticalLayout {
             alignment: center;
             ShellGlyph {
                 icon: ShellIcons.for-mark(root.column.icon);
+                box: ShellIcons.box-of(root.column.icon);
+                line: ShellIcons.line-of(root.column.icon);
                 size: Metrics.icon-size;
                 ink: root.column.toned ? StatusStyles.for-kind(root.column.tone).color : Theme.muted;
             }
         }
+        // The name takes the column's tone (`.col-h.st-warn`, `.st-run`, `.st-ok`).
         Text {
             text: root.column.label;
             font-family: Typography.ui-family;
             font-size: Typography.section-size;
             font-weight: Typography.control-weight;
-            color: Theme.text;
+            color: root.column.toned ? StatusStyles.for-kind(root.column.tone).color : Theme.text;
             vertical-alignment: center;
             overflow: elide;
             horizontal-stretch: 1;
@@ -427,7 +458,8 @@ component ColumnHead inherits Rectangle {
 }
 
 // `.seg > *` in the toolbar: 24 px inside the 28 px track, 8 px sides, the 14 px mark
-// 5 px before 12 px words; the chosen one on the canvas with a strong line.
+// 5 px before 12 px words; the chosen one on the raised surface with elevation 1 and
+// 6 px corners (polish.css `.seg > *`, `.seg > [aria-selected]`).
 component ViewChoice inherits Rectangle {
     in property <string> label;
     in property <string> icon;
@@ -437,10 +469,14 @@ component ViewChoice inherits Rectangle {
     in property <bool> touch-layout;
     height: root.touch-layout ? Typography.fit(Metrics.touch-segment) - 4px : Typography.fit(24px);
     min-width: row.preferred-width;
-    border-width: 1px;
-    border-radius: 5px;
-    border-color: root.chosen ? Theme.strong-line : transparent;
-    background: root.chosen ? Theme.canvas : transparent;
+    border-width: root.chosen ? 0.5px : 0px;
+    border-radius: 6px;
+    // `--elev-1`: 0 1px 2px, with a half-pixel ring.
+    border-color: Theme.dark ? #0000004d : #3c2c180f;
+    background: root.chosen ? Theme.raised : transparent;
+    drop-shadow-offset-y: root.chosen ? 1px : 0px;
+    drop-shadow-blur: root.chosen ? 2px : 0px;
+    drop-shadow-color: root.chosen ? (Theme.dark ? #00000047 : #3c2c1814) : transparent;
     opacity: root.enabled ? 1 : 0.5;
     accessible-role: tab;
     accessible-label: root.label;
@@ -490,11 +526,13 @@ export component BoardScreen inherits Rectangle {
     callback archive-requested();
     callback home-requested();
 
-    // `.col`: `flex: 1 0 216px; max-width: 340px`, 34 px strips.
+    // `.col`: `flex: 1 0 200px; max-width: 340px`, 34 px strips.
     out property <length> strip-width: 34px;
     private property <int> strips: root.view.strip-count + (root.view.archive-label != "" ? 1 : 0);
+    // The webview's lanes (`.board-wrap`) stop 6 px short of the page's end and foot.
+    out property <length> lanes-inset: root.touch-layout ? 0px : 6px;
     out property <length> column-width: clamp(
-        (body.width - root.strips * root.strip-width) / max(1, root.view.open-count), 216px, 340px);
+        (body.width - root.lanes-inset - root.strips * root.strip-width) / max(1, root.view.open-count), 200px, 340px);
     out property <length> head-height: Typography.fit(38px);
     out property <length> toolbar-height: Typography.fit(Metrics.toolbar-height);
     // A card with a one-line title and no branch: the 1 px line, `.card-m` with three
@@ -505,6 +543,14 @@ export component BoardScreen inherits Rectangle {
     out property <length> board-width: root.view.open-count * root.column-width + root.strips * root.strip-width;
     out property <length> lanes-height: root.head-height + 2px + max(0, root.view.rows) * (root.card-height + root.card-gap)
         + root.view.tallest-lines * BoardMetrics.title-line + root.view.tallest-details * BoardMetrics.detail-line + 10px;
+    // How far the lanes scroll sideways.
+    out property <length> lanes-width: body.width - root.lanes-inset;
+    // `.board-wrap { overflow-x: auto }`: when the columns do not fit, the webview draws
+    // its 11 px scrollbar under the lanes (mockup-styles.css `::-webkit-scrollbar`), and
+    // the lanes end above it. A phone draws none (phone.css `scrollbar-width: none`).
+    out property <bool> sideways-track: !root.touch-layout && root.view.state == BoardState.ready
+        && root.board-width > root.lanes-width + 0.5px;
+    out property <length> sideways-track-height: root.sideways-track ? Metrics.scroll-track : 0px;
     out property <length> offset: -flick.content-y;
 
     public function scroll-to(offset: length) {
@@ -550,6 +596,8 @@ export component BoardScreen inherits Rectangle {
                     horizontal-stretch: 0;
                     Rectangle {
                         height: root.touch-layout ? Typography.fit(Metrics.touch-segment) : Typography.fit(Metrics.control-standard);
+                        // `.l-toolbar .l-scope`: at least 140 px.
+                        min-width: root.touch-layout ? 0px : 140px;
                         border-width: 1px;
                         border-color: Theme.control-line;
                         border-radius: Metrics.control-radius;
@@ -587,7 +635,7 @@ export component BoardScreen inherits Rectangle {
                     alignment: center;
                     horizontal-stretch: 0;
                     Rectangle {
-                        border-radius: 7px;
+                        border-radius: 8px;
                         background: Theme.input-surface;
                         accessible-role: tab-list;
                         accessible-label: "View";
@@ -647,8 +695,10 @@ export component BoardScreen inherits Rectangle {
             }
             flick := Flickable {
                 visible: root.view.state == BoardState.ready;
-                width: parent.width;
-                height: parent.height;
+                x: 0px;
+                y: 0px;
+                width: root.lanes-width;
+                height: max(0px, parent.height - root.lanes-inset - root.sideways-track-height);
                 content-width: max(self.width, root.board-width);
                 content-height: max(self.height, root.lanes-height);
                 accessible-role: list;
@@ -673,7 +723,13 @@ export component BoardScreen inherits Rectangle {
                             spacing: 8px;
                             HorizontalLayout {
                                 alignment: center;
-                                ShellGlyph { icon: ShellIcons.for-mark(column.icon); size: Metrics.icon-size; ink: Theme.muted; }
+                                ShellGlyph {
+                                    icon: ShellIcons.for-mark(column.icon);
+                                    box: ShellIcons.box-of(column.icon);
+                                    line: ShellIcons.line-of(column.icon);
+                                    size: Metrics.icon-size;
+                                    ink: Theme.muted;
+                                }
                             }
                             StripName {
                                 path: column.strip-path;
@@ -686,7 +742,13 @@ export component BoardScreen inherits Rectangle {
                     }
                 }
                 // The cards, one layer by identity, so a card crosses between columns.
+                // A card changing column is drawn above the cards it passes, including
+                // the neighbours that slide up or down to make room for it (they move
+                // too, and a later card in the model would otherwise cover it), and
+                // under the heads. A neighbour sliding within its column stays above
+                // the cards that rest.
                 for card in root.cards: KitBoardCrossing {
+                    z: self.lane-change ? 0.5 : self.crossing ? 0.25 : 0;
                     x: root.column-x(card.open-before, card.strips-before) + 8px;
                     y: root.card-y(card);
                     width: max(0px, root.column-width - 1px - 16px);
@@ -712,6 +774,7 @@ export component BoardScreen inherits Rectangle {
                 }
                 // Sticky column heads over the lanes.
                 for column in root.columns: Rectangle {
+                    z: 1;
                     x: root.column-x(column.open-before, column.strips-before);
                     y: -flick.content-y;
                     width: column.open ? root.column-width - 1px : 0px;
@@ -773,6 +836,55 @@ export component BoardScreen inherits Rectangle {
                             path-height: root.view.archive-path-height;
                             fallback: root.view.archive-strip-label;
                             color: archive-hit.has-hover ? Theme.text : Theme.secondary;
+                        }
+                    }
+                }
+            }
+            // The lanes' sideways scrollbar (`::-webkit-scrollbar` 11 px, its thumb inset
+            // 3 px with an 8 px radius, at least 32 px long, `--scroll`).
+            if root.sideways-track: Rectangle {
+                x: 0px;
+                y: flick.height;
+                width: root.lanes-width;
+                height: root.sideways-track-height;
+                accessible-role: groupbox;
+                accessible-label: "Horizontal board scrollbar";
+                private property <length> range: max(0px, flick.content-width - flick.width);
+                private property <length> inset: Metrics.scroll-thumb-inset;
+                lanes-thumb := Rectangle {
+                    y: parent.inset;
+                    height: max(0px, parent.height - 2 * parent.inset);
+                    width: min(max(0px, parent.width - 2 * parent.inset), max(Metrics.scroll-thumb-min,
+                        parent.width * flick.width / max(flick.content-width, 1px) - 2 * parent.inset));
+                    x: parent.inset + max(0px, parent.width - 2 * parent.inset - self.width)
+                        * (-flick.content-x) / max(parent.range, 1px);
+                    border-radius: Metrics.scroll-thumb-radius;
+                    background: Theme.scroll-thumb;
+                }
+                TouchArea {
+                    accessible-role: none;
+                    private property <bool> dragging;
+                    private property <length> press-x;
+                    private property <length> start-at;
+                    pointer-event(event) => {
+                        if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+                            InputModality.pointer-pressed();
+                            if (self.mouse-x >= lanes-thumb.x && self.mouse-x <= lanes-thumb.x + lanes-thumb.width) {
+                                self.dragging = true;
+                                self.press-x = self.mouse-x;
+                                self.start-at = -flick.content-x;
+                            } else {
+                                flick.content-x = -clamp(-flick.content-x
+                                    + (self.mouse-x < lanes-thumb.x ? -flick.width : flick.width), 0px, parent.range);
+                            }
+                        } else if (event.kind == PointerEventKind.move && self.dragging) {
+                            let travel = parent.width - 2 * parent.inset - lanes-thumb.width;
+                            if (travel > 0px) {
+                                flick.content-x = -clamp(self.start-at
+                                    + parent.range * (self.mouse-x - self.press-x) / travel, 0px, parent.range);
+                            }
+                        } else if (event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel) {
+                            self.dragging = false;
                         }
                     }
                 }

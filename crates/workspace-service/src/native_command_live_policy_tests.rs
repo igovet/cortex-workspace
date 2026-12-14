@@ -116,14 +116,12 @@ fn trivial_command_latency_event_driven_wait_and_git_dirs_cache() {
     let f = Fixture::new();
     let root = f.0.join("bench");
     fs::create_dir(&root).unwrap();
-    assert!(
-        std::process::Command::new("/usr/bin/git")
-            .args(["init", "-q"])
-            .arg(&root)
-            .status()
-            .unwrap()
-            .success()
-    );
+    assert!(std::process::Command::new("/usr/bin/git")
+        .args(["init", "-q"])
+        .arg(&root)
+        .status()
+        .unwrap()
+        .success());
     let n = 40u32;
     let timed = |mut one: Box<dyn FnMut()>| {
         let start = std::time::Instant::now();

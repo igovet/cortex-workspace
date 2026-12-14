@@ -1,5 +1,16 @@
 # Automatic routing, mixed teams, and authorized fallback
 
+Worker admission checks launch order, provider holds, connection capacity and
+memory before taking a session slot. A waiting worker leaves the slot free for
+an eligible sibling. Cancelling a wait removes the waiter from the counters.
+When an effort is pinned, connection ranking considers only accounts that
+offer that effort.
+
+Auto startup and manual recovery resolve routes in the task's pinned profile.
+An explicit snapshot digest must resolve to its original content. A profile
+selection by ID creates or validates the snapshot. Settings retries match
+the original owner's request before normalization.
+
 > Status: migrated from the former ACP reference. Statements were not re-verified line by line against source in this pass; claims without a source path are unverified until reviewed. The former Python runtime was removed on 2026-11-16: references to its modules and tests were dropped, and statements that cited them describe behavior carried from that implementation that has not been re-verified against the Rust runtime.
 
 > **Current contract:** former built-in name/family/position-based model rules described in historical sections below are removed. Current automatic and coordinator routing requires explicit version-2 owner settings and observed catalog identities. See [settings-only routing](#settings-only-routing).
@@ -1759,20 +1770,24 @@ To avoid delaying a start:
 
 - a short plain edit request (up to 160 characters, no attachments, no risk
   vocabulary) is classified Light without any model call (`fast_path`);
-- when the title job and the classification job resolve to the same route, one
-  call answers both. It runs when the draft is named, before Start, with the
-  title job's budget, and it also carries the attachment names and sizes; Start
-  then finds the answer in the cache. Otherwise a separate call runs in the
-  admission job after Start has been acknowledged, so the UI and the store are
-  not held;
+- when the title and classification choices resolve to the same route, a title
+  attempt asks for both in one call under the title job's budget. It also
+  carries the attachment names and sizes. Start uses a valid cached answer
+  when available. If model classification is still needed, one separate call
+  runs in the admission job after Start is acknowledged, without holding the
+  UI or a store transaction;
 - a valid classification is cached for unchanged input (description,
   attachments, classifier route and prompt version; 256 entries);
-- the call has a 20-second budget and runs outside the store's transactions. A
-  warm light-route call takes about 6 to 7 seconds from launch to answer. Every
-  short text (title, classification, translation) takes the one engine-start slot
-  of the host user for its engine's start, so a call that finds it taken waits for
-  it, for up to half its budget and at most 10 seconds, instead of failing the
-  other call;
+- the separate classifier takes no title/draft permit and has a 20-second run
+  budget after admission. Each machine short-text attempt has one 120-second
+  admission deadline: a title or Git draft first queues for one of the service's
+  two permits, so a third waits within the same deadline instead of failing at
+  once, and reaching it returns `short_text_capacity_timeout`; the deadline then
+  covers provider session and request limits, then host slot and memory
+  admission. Only after the provider gates clear can a short text hold the shared
+  host admission turn ahead of ordinary starts. Owner side chat and
+  worker-question translation keep their interactive bounds. See [short model texts](../../cortex-workspace/local-task-execution.md#short-model-texts)
+  for admission and task-title retries;
 - if no classification arrives, the target is Standard at medium effort, or Deep at
   high effort when adaptive escalation is off because a wrong guess could not be
   corrected. The fallback is never Frontier and never the owner's default
@@ -1798,7 +1813,8 @@ To avoid delaying a start:
   `classifier_engine_failed` (an ACP request to the engine failed),
   `classifier_engine_unavailable` (the engine could not be started: no hardened
   launcher, no read-only mode, no private directory), `classifier_engine_busy` (the
-  start slot stayed taken for the whole wait, or the host had no memory headroom),
+  admission deadline expired waiting for a provider limit, a start slot or
+  memory headroom, or resource admission was unavailable),
   `classifier_permission_requested`, `classifier_tool_call` (the session tried to
   use a tool), `classifier_model_refused` (the turn did not end normally),
   `classifier_no_answer`, `classifier_timeout`, `classifier_invalid` (the answer was
@@ -1952,7 +1968,8 @@ line naming the model and effort Auto is using, for example "Auto (Balanced) is
 using 6 Sol, Extra high", and it follows a later escalation. The menu groups
 its settings under their own titles (Coordinator, Routing strategy, Auto
 options, Manual: coordinator model, Access mode, Message language) with a
-divider between groups.
+divider between groups. Auto routing selects models; it does not select Auto
+access. The task keeps its saved access mode even when it inherits its model.
 
 ### Auto for sprints
 
@@ -2278,10 +2295,54 @@ real use.
 
 ## Auto configuration
 
-The machine-level [settings assistant](../settings-assistant/index.md) picks its own model with this section's coordinator
-selection (`RouteResolver::assistant_route`): the owner's goal maps to a strategy (minimal spend: `fast`, balance:
-`balanced`, quality first: `quality`) and a declared complexity, on the machine's routing alone. It then writes
-`routing`, `model_availability`, `auxiliary_models` and `user_defaults` through the same save path as Settings.
+The machine-level [settings assistant](../settings-assistant/index.md) compiles a goal (minimal spend, balance, quality
+first) into a complete routing proposal locally from the owner's selected models: providers, automatic lists, a primary
+and a backup for each work kind (the backup is a generated `preferred_when` condition), the coordinator, tiers, effort
+ranges, quota windows and connection caps. Only Claude and Codex subscription models enter automation unless the owner
+opts selected OpenCode models in. The owner reviews a comparison with the active settings and `infinity` and confirms it
+explicitly; the write goes through the same revision-checked save paths as Settings, or into an inactive named profile.
+
+Free-text messages run on an assistant model that is independent of the generated routing: **Auto** uses this section's
+coordinator selection (`RouteResolver::assistant_route`, the remembered goal's strategy `fast`, `balanced` or `quality`
+and a declared complexity, on the machine's routing alone), and the owner may instead pick an exact Claude or Codex model
+(`RouteResolver::manual_assistant_route`).
+
+When a model is switched off, removed from an engine's catalogue or no longer offered, the service removes every exact
+reference to it from the active routing and every saved profile (enabled and automatic lists, tiers, policy, pins, allow
+and deny entries, engine affinity, coordinator models, quota windows and the default coordinator); see
+[Model cleanup](../settings-assistant/index.md#model-cleanup). Pinned task snapshots are not rewritten.
+
+A removed default coordinator is replaced by the next enabled, allowed entry of `coordinator_models`, in list order,
+that dispatch would also resolve: the portable default names `{engine, model}` without an account, and dispatch accepts
+it only when exactly one qualified connection offers that model. A candidate offered by two accounts, or on an engine with no
+qualified connection (`portable_coordinator_unavailable`), is skipped (the list keeps it) and a later one that resolves
+on a single account is installed. The per-connection offers come from the last
+complete catalogue observation of the engine; without it an engine with several qualified connections is not guessed, so
+no default is installed, `coordinator_models` stays intact and the owner picks the coordinator. An engine with exactly one
+qualified connection needs no observation; an engine with none is never chosen.
+
+What counts as evidence for that removal is deliberately narrow. Only these establish it:
+
+- a Settings > Models save that takes an exact id out of an engine's explicit `enabled` list (recorded as a disable);
+- on a first start, or any later reconcile, a disable made before events were recorded: the machine `routing.json`
+  has an explicit `enabled` array for the engine that no longer lists an exact id, while the profile named by the
+  profile document's `applied` record (the profile last written to, or captured from, the machine file; no pending
+  activation, machine file revision different from the recorded one) still lists it in its own explicit array. The
+  machine file is the one global input, and that comparison shows it was edited after the last synchronization. It
+  does not depend on a catalogue observation, so it also works when providers are unreachable;
+- a refresh in which every known connection of the engine answered completely and the exact id is gone. The same
+  complete inventory also removes an OpenCode provider namespace entry `<provider>/*` (written bare or as
+  `opencode/<provider>/*`) once no model of that provider remains; it is the only wildcard that is ever removed, and
+  only by this evidence.
+
+Nothing else deletes: a profile that selects fewer models than another, a model omitted from one profile, a profile
+activated with a smaller `enabled` list, a missing `enabled` array (implicit default), an unavailable, partial or stale
+inventory and any wildcard that is not an empty OpenCode provider namespace under a complete inventory are all
+preserved. A family or wildcard is never read as an exact disable: a disable inferred from `enabled` lists or recorded by
+the editor removes exact ids only, and `<engine>/*` (for example `claude-agent-acp/*`) is always kept. Limit: when an old state has no
+applied profile, a pending activation, or an `enabled` list that matches what the applied profile wrote, there is no
+authoritative distinction between a disable and a profile selection, so the references are kept and a later explicit
+disable or complete catalogue observation removes them.
 
 ## Settings profiles per project, sprint and task
 

@@ -27,7 +27,11 @@ const GOLDEN: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/tests/config-parity-golden.json"
 );
-const TOOL: &str = env!("CARGO_BIN_EXE_cortex-owner-tools");
+fn tool() -> PathBuf {
+    std::env::var_os("CARGO_BIN_EXE_cortex-owner-tools")
+        .expect("Cargo test binary: cortex-owner-tools")
+        .into()
+}
 struct Fixture {
     base: PathBuf,
     routing_override: bool,
@@ -168,7 +172,7 @@ impl Fixture {
     }
 
     fn rust(&self, input: &str) -> (Vec<u8>, Option<i32>) {
-        self.run(Path::new(TOOL), &["config"], Path::new("/"), input)
+        self.run(&tool(), &["config"], Path::new("/"), input)
     }
 
     /// Every file and directory under the fixture with its mode and bytes.

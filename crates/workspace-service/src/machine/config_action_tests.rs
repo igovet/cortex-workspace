@@ -553,13 +553,17 @@ fn a_profile_named_by_a_project_cannot_be_deleted() {
         br#"{"profile":"fast"}"#,
     )
     .unwrap();
-    fs::write(f.config.state_dir.join("product/p_c.json"), br#"{"profile":"other"}"#).unwrap();
-    let refused = management_profile(&f.config, &json!({"verb":"delete","name":"fast"}))
-        .unwrap_err();
+    fs::write(
+        f.config.state_dir.join("product/p_c.json"),
+        br#"{"profile":"other"}"#,
+    )
+    .unwrap();
+    let refused =
+        management_profile(&f.config, &json!({"verb":"delete","name":"fast"})).unwrap_err();
     assert_eq!(refused.code, "profile_in_use");
     assert_eq!(refused.detail.unwrap()["projects"], json!(["p_a", "p_b"]));
     // A profile no project names reaches the ordinary delete path (and its own refusals).
-    let other = management_profile(&f.config, &json!({"verb":"delete","name":"unused"}))
-        .unwrap_err();
+    let other =
+        management_profile(&f.config, &json!({"verb":"delete","name":"unused"})).unwrap_err();
     assert_ne!(other.code, "profile_in_use");
 }

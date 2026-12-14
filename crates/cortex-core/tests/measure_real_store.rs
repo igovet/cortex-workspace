@@ -52,7 +52,8 @@ fn measure_briefs_and_capsules() {
     let mut digests = vec![];
     let mut sections: std::collections::BTreeMap<String, Vec<usize>> = Default::default();
     for (task, node, role, assignment) in attempts {
-        let before = recovery_context::snapshot_untrimmed_for(&db, &task, Some(&assignment)).unwrap();
+        let before =
+            recovery_context::snapshot_untrimmed_for(&db, &task, Some(&assignment)).unwrap();
         capsules_before.push(len(&before));
         let capsule = recovery_context::snapshot_for(&db, &task, Some(&assignment)).unwrap();
         capsules.push(len(&capsule));

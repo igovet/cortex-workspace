@@ -174,6 +174,19 @@ pub(crate) fn supports(stage: Option<&str>, name: &str) -> bool {
         }
     }
 }
+/// Discovery and the mechanically rendered cheat sheet use the final native
+/// capability set, including batch member schemas and paging guidance.
+pub(crate) fn catalogue(
+    role: &str,
+    profile: Option<&str>,
+    stage: Option<&str>,
+) -> Result<Vec<Value>, cortex_engine::Error> {
+    let mut tools = schema::catalogue(role, profile, stage)?;
+    tools.retain(|tool| supports(stage, tool["name"].as_str().unwrap_or("")));
+    schema::describe_batch_members(&mut tools);
+    Ok(tools)
+}
+
 pub(crate) fn read_skill(name: &str, skill: &str) -> CoreResult<&'static str> {
     let p = profile(name)?;
     // The role's own id is advertised in its read_skill enum: serve its own body.
@@ -291,11 +304,8 @@ pub(crate) fn compose(name: &str, stage: Option<&str>, engine: EngineKind) -> Co
     } else {
         "worker"
     };
-    let tools = schema::catalogue(role, (role == "worker").then_some(name), stage)
-        .map_err(|_| CoreError::Refused("native_profile_unavailable"))?
-        .into_iter()
-        .filter(|t| supports(stage, t["name"].as_str().unwrap_or("")))
-        .collect::<Vec<_>>();
+    let tools = catalogue(role, (role == "worker").then_some(name), stage)
+        .map_err(|_| CoreError::Refused("native_profile_unavailable"))?;
     // Claude execution workers and reviewers get the no-text rule first and last.
     let silent = engine == EngineKind::Claude
         && role == "worker"
@@ -339,7 +349,9 @@ pub(crate) fn compose(name: &str, stage: Option<&str>, engine: EngineKind) -> Co
     if tools.iter().any(|tool| tool["name"] == "project_read") {
         text.push_str("\nProject skills come only from the startup Project skills catalogue for this execution checkout (complete it with list_project_skills when the catalogue continues) and are read through read_skill; an empty catalogue means none are available. Never search for skills in the checkout, HOME, engine skill directories or other projects. If a skill request does not identify one published entry, or it is unclear whether to use or create a skill, ask one focused owner question. Use an explicitly selected bundled skill through its read_skill entry.\n");
     } else {
-        text.push_str("\nUse only the bundled skill entries available to this role through read_skill.\n");
+        text.push_str(
+            "\nUse only the bundled skill entries available to this role through read_skill.\n",
+        );
     }
     text.push_str(&format!(
         "\nUse {discovery} only for the Cortex server's tools. For external MCP tools, such as code indexes, use the engine's tool list or search if offered and the exact name advertised by the engine. Do not guess a tool name. If the code index offers no text search, search the task checkout with project_search (file contents) and project_glob (file names) where offered, otherwise with rg or grep through command_run where available; for other missing external tools, use authorized project reads where available. After a JSON parsing error, split a large edit into smaller changes.\n"
@@ -531,7 +543,9 @@ mod tests {
             let stable = without_competencies(&backend, &backend_modules);
             assert_eq!(stable, without_competencies(&frontend, &frontend_modules));
             assert!(!stable.contains("## Competency:"));
-            assert!(stable.ends_with("route instructions") || stable.contains("route instructions\n"));
+            assert!(
+                stable.ends_with("route instructions") || stable.contains("route instructions\n")
+            );
             let sections = competency_sections(&frontend_modules);
             assert_eq!(sections.len(), 1);
             assert!(frontend.contains(&sections[0]));
@@ -970,20 +984,39 @@ mod tests {
             ("worker-general", Some("execution"), 17_000, 22_000),
             ("worker-explorer", Some("execution"), 17_000, 22_000),
             ("worker-code-reviewer", Some("review"), 17_500, 22_000),
-            ("worker-build-verification", Some("execution"), 17_000, 22_000),
-            ("worker-senior-consultant", Some("execution"), 10_000, 14_000),
+            (
+                "worker-build-verification",
+                Some("execution"),
+                17_000,
+                22_000,
+            ),
+            (
+                "worker-senior-consultant",
+                Some("execution"),
+                10_000,
+                14_000,
+            ),
         ] {
-            let role = if name == "orchestrator" { "coordinator" } else { "worker" };
-            let tools: Vec<Value> = schema::catalogue(role, (role == "worker").then_some(name), stage)
-                .unwrap()
-                .into_iter()
-                .filter(|t| supports(stage, t["name"].as_str().unwrap_or("")))
-                .collect();
+            let role = if name == "orchestrator" {
+                "coordinator"
+            } else {
+                "worker"
+            };
+            let tools: Vec<Value> =
+                schema::catalogue(role, (role == "worker").then_some(name), stage)
+                    .unwrap()
+                    .into_iter()
+                    .filter(|t| supports(stage, t["name"].as_str().unwrap_or("")))
+                    .collect();
             let tool_json: usize = tools.iter().map(|t| t.to_string().chars().count()).sum();
             for engine in [EngineKind::Claude, EngineKind::Codex, EngineKind::OpenCode] {
                 let size = compose(name, stage, engine).unwrap().chars().count();
                 println!("{name} {stage:?} {engine:?}: instructions={size} tool_json={tool_json}");
-                let budget = if engine == EngineKind::Codex { codex_budget } else { other_budget };
+                let budget = if engine == EngineKind::Codex {
+                    codex_budget
+                } else {
+                    other_budget
+                };
                 assert!(size <= budget, "{name} {engine:?}: {size} > {budget}");
             }
         }

@@ -341,7 +341,7 @@ async fn execute(mut input: Inputs, spec: Spec, flight: Arc<Flight>) -> CoreResu
     verification::check_shutdown()?;
     image_available(&spec, &input.scratch.path).await?;
     if *flight.cancel.borrow() {
-        return Err(CoreError::Refused("owner_stopped"));
+        return Err(CoreError::Refused("runtime_stopped"));
     }
     // The durable daemon name prevents a second physical run after a restart.
     // A name collision is a refusal, never permission to remove another run.
@@ -402,7 +402,7 @@ async fn execute(mut input: Inputs, spec: Spec, flight: Arc<Flight>) -> CoreResu
         .args(&spec.argv);
     // Keep the private source if the daemon may still have a live mount.
     input.scratch.removable = false;
-    let result = native_effects::run_verifier(
+    let result = native_effects::run_container_verifier(
         command,
         PathBuf::from("/source"),
         &spec.argv,
@@ -505,7 +505,7 @@ pub(super) async fn verify_bound(
         return Err(CoreError::Refused("shared_verification_snapshot_mismatch"));
     }
     if *cancel.borrow() {
-        return Err(CoreError::Refused("owner_stopped"));
+        return Err(CoreError::Refused("stop_origin_unknown"));
     }
     use crate::native_driver::verification;
 
@@ -517,8 +517,12 @@ pub(super) async fn verify_bound(
     if leader {
         let flight = consumer.0.clone();
         tokio::spawn(async move {
-            let result = verification::with_shutdown(shutdown, execute(input, spec, flight.clone()))
-                .await.unwrap_or_else(
+            let result = verification::with_shutdown(
+                shutdown,
+                execute(input, spec, flight.clone()),
+            )
+            .await
+            .unwrap_or_else(
                 |e| json!({"observation":{"complete":false,"exit_code":null,"failure":e.code()}}),
             );
             flight.result.send_replace(Some(result));
@@ -527,14 +531,14 @@ pub(super) async fn verify_bound(
     let mut result = consumer.0.result.subscribe();
     loop {
         if *cancel.borrow() {
-            return Err(CoreError::Refused("owner_stopped"));
+            return Err(CoreError::Refused("stop_origin_unknown"));
         }
         if let Some(value) = result.borrow().clone() {
             return Ok(value);
         }
         tokio::select! {
             changed = result.changed() => { changed.map_err(|_| refused())?; },
-            changed = cancel.changed() => { if changed.is_err() { return Err(CoreError::Refused("owner_stopped")); } }
+            changed = cancel.changed() => { if changed.is_err() { return Err(CoreError::Refused("stop_origin_unknown")); } }
         }
     }
 }
@@ -788,7 +792,7 @@ mod tests {
             two["shared_verification"]["run_id"]
         );
         assert!(one["shared_verification"]["run_id"].is_string());
-        assert_eq!(three.unwrap_err().code(), "owner_stopped");
+        assert_eq!(three.unwrap_err().code(), "stop_origin_unknown");
 
         // Exercise the real task driver as well: its project-wide scheduling
         // mutex must not serialize independent tasks before they can subscribe.

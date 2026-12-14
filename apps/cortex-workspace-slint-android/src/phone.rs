@@ -1,6 +1,13 @@
 //! Native phone navigation. The pair registry owns the selected transport;
 //! closing or replacing it discards outstanding replies along with its inbox.
-use std::{cell::RefCell, collections::VecDeque, io, path::PathBuf, rc::Rc};
+use std::{
+    cell::RefCell,
+    collections::VecDeque,
+    io,
+    path::PathBuf,
+    rc::Rc,
+    time::{Duration, Instant},
+};
 
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use workspace_client_core::{
@@ -10,7 +17,9 @@ use workspace_client_core::{
         ReadScope, StoreInput,
     },
     persist::{prefs::Preferences, storage::FileStorage},
-    store::{selectors::home_view, ColumnId, WorkspaceIndex, WorkspaceStore},
+    store::{
+        selectors::home_view, ColumnId, StoreEffect, WorkspaceIndex, WorkspaceStore, PUSH_GAP_MS,
+    },
     transport::{
         PairingController, PairingEvent, PairingId, PairingInbox, PairingState, RemoteConfig,
         RemoteMachineState, RemoteSession,
@@ -91,6 +100,8 @@ struct Home {
     store: WorkspaceStore,
     index: WorkspaceIndex,
     pending: Option<(RequestId, ReadKind)>,
+    subscribed: bool,
+    refresh_after: Option<Instant>,
     remaining: VecDeque<ProjectKey>,
     confirmed: bool,
     board_failed: bool,
@@ -107,6 +118,8 @@ impl Home {
             store: WorkspaceStore::default(),
             index: WorkspaceIndex::default(),
             pending: None,
+            subscribed: false,
+            refresh_after: None,
             remaining: VecDeque::new(),
             confirmed: false,
             board_failed: false,
@@ -126,6 +139,7 @@ impl Home {
             return;
         }
         self.board_failed = false;
+        self.refresh_after = None;
         self.remaining.clear();
         window.set_issue("".into());
         self.submit(
@@ -155,7 +169,7 @@ impl Home {
         if let Some(project) = self.remaining.pop_front() {
             self.submit(window, ReadKind::Board, ClientRequest::Board { project });
         } else {
-            self.attention_ready = !self.board_failed;
+            self.attention_ready = !self.board_failed && self.refresh_after.is_none();
             window.set_attention_ready(self.attention_ready);
             window.set_loading(false);
         }
@@ -228,6 +242,7 @@ impl Home {
                 }
                 if !self.connected() || !was_connected {
                     self.pending = None;
+                    self.refresh_after = None;
                     self.remaining.clear();
                     self.attention_ready = false;
                     window.set_loading(
@@ -268,6 +283,18 @@ impl Home {
                             })
                             .collect();
                         if self.store.apply_registry(&read, projects).is_ok() {
+                            if !self.subscribed {
+                                self.subscribed = self
+                                    .session
+                                    .client
+                                    .try_submit(ClientRequest::Subscribe {
+                                        scope: ReadScope::Machine(self.session.machine.clone()),
+                                    })
+                                    .is_ok();
+                                if !self.subscribed {
+                                    window.set_issue(HOME_ERROR.into());
+                                }
+                            }
                             self.confirmed = true;
                             self.last_read = Some(chrono::Local::now());
                             self.remaining = keys;
@@ -292,6 +319,25 @@ impl Home {
                         self.next_board(window);
                     }
                 }
+                true
+            }
+            ClientEvent::Subscription { input, .. } if self.connected() => {
+                match self.store.apply_board_push(*input) {
+                    Ok(changes)
+                        if !changes
+                            .effects
+                            .iter()
+                            .any(|effect| matches!(effect, StoreEffect::Refresh { .. })) =>
+                    {
+                        return changes.rows_changed();
+                    }
+                    _ => {}
+                }
+                // A missing frame or an invalidation can arrive during an earlier
+                // read. Remember one trailing refresh until that read drains.
+                self.refresh_after
+                    .get_or_insert_with(|| Instant::now() + Duration::from_millis(PUSH_GAP_MS));
+                self.attention_ready = false;
                 true
             }
             _ => false,
@@ -632,6 +678,11 @@ impl Phone {
             }
             if changed {
                 home.publish(window);
+            }
+            if home.refresh_after.is_some_and(|at| Instant::now() >= at) {
+                home.fetch(window);
+            }
+            if changed {
                 self.update_machines(window);
             }
         }

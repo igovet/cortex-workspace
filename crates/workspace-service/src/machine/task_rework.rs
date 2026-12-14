@@ -73,7 +73,11 @@ fn archived(record: &Value) -> bool {
 
 fn active_merge(record: &Value) -> bool {
     let merge = &record["merge"];
+    if super::integration::beside::unresolved(&merge["queuedSquash"]) {
+        return true;
+    }
     merge.is_object()
+        && !super::integration::beside::history_only(record)
         && !(merge["finished"] == true
             && merge["gitState"] == "completed"
             && record["conflict"] == "none")
@@ -124,7 +128,22 @@ fn normalize(record: &mut Value, event: Option<i64>) -> bool {
     true
 }
 
-fn reopen_sprint(product: &mut Value, task: &str) {
+/// The previous squash, if any, that covered this member. A member's own
+/// commit on the shared branch has not yet reached the sprint's target.
+fn landed_in<'a>(sprint: &'a Value, task: &str) -> Option<&'a Value> {
+    if sprint["merge"]["state"] == "merged" {
+        Some(&sprint["merge"])
+    } else if sprint["landedMembers"]
+        .as_array()
+        .is_some_and(|ids| ids.iter().any(|id| id == task))
+    {
+        Some(&sprint["previousMerge"])
+    } else {
+        None
+    }
+}
+
+fn reopen_sprint(product: &mut Value, task: &str, prior: &Value) {
     let id = product["tasks"][task]["sprintId"].clone();
     if id.is_null() {
         return;
@@ -133,11 +152,99 @@ fn reopen_sprint(product: &mut Value, task: &str) {
         if sprint["id"] != id {
             continue;
         }
+        if sprint["checkout"]["kind"] == "worktree" && sprint["checkout"]["shared"] == true {
+            // A squash closes only the members that landed in that round. Their
+            // removed worktrees are not inputs to the next sprint merge.
+            super::sprint_materialize::reopen_shared_round(sprint);
+            let landed = sprint
+                .get_mut("landedMembers")
+                .and_then(Value::as_array_mut)
+                .is_some_and(|members| {
+                    let before = members.len();
+                    members.retain(|member| member != task);
+                    members.len() != before
+                });
+            if !landed && prior["method"] == "commit" {
+                // This member's earlier commit is still on the same sprint branch.
+                let commits = sprint
+                    .as_object_mut()
+                    .unwrap()
+                    .entry("reworkedCommits")
+                    .or_insert_with(|| json!([]));
+                if let Some(commits) = commits.as_array_mut() {
+                    commits.push(
+                        json!({"method":"commit","targetBranch":prior["targetBranch"],
+                        "sourceHead":prior["sourceHead"]}),
+                    );
+                }
+            }
+        }
         if sprint["queueState"] == "complete" || sprint["automaticQueue"]["taskId"] == task {
             sprint["queueState"] = json!("paused");
             sprint["pauseReason"] = json!("A task was returned for rework.");
             sprint.as_object_mut().unwrap().remove("automaticQueue");
         }
+    }
+}
+
+#[cfg(test)]
+mod shared_sprint_tests {
+    use super::*;
+
+    fn shared() -> Value {
+        json!({"tasks":{"a":{"sprintId":"s"},"b":{"sprintId":"s"}},
+            "sprints":[{"id":"s","checkout":{"kind":"worktree","shared":true},
+                "taskIds":["a","b"],"queueState":"complete"}]})
+    }
+
+    #[test]
+    fn shared_sprint_rework_preserves_the_unmerged_member_commit() {
+        let mut saved = shared();
+        let prior = json!({"method":"commit","targetBranch":"cw/shared","sourceHead":"abc"});
+        assert!(landed_in(&saved["sprints"][0], "b").is_none());
+        reopen_sprint(&mut saved, "b", &prior);
+        let sprint = &saved["sprints"][0];
+        assert!(landed_in(sprint, "b").is_none());
+        assert_eq!(sprint["reworkedCommits"], json!([prior]));
+        assert_eq!(sprint["queueState"], "paused");
+    }
+
+    #[test]
+    fn shared_sprint_rework_of_prior_member_keeps_new_members_unmerged() {
+        let mut saved = shared();
+        let sprint = &mut saved["sprints"][0];
+        sprint["merge"] = json!({"state":"merged","branch":"cw/prior","target":"main"});
+        super::super::sprint_materialize::before_adding_members(sprint);
+        sprint["taskIds"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("later"));
+        saved["tasks"]["later"] = json!({"sprintId":"s"});
+        reopen_sprint(&mut saved, "a", &Value::Null);
+        let sprint = &saved["sprints"][0];
+        assert!(landed_in(sprint, "later").is_none());
+        assert_eq!(sprint["landedMembers"], json!(["b"]));
+    }
+
+    #[test]
+    fn shared_sprint_rework_reopens_a_landed_sprint_once_for_all_returning_members() {
+        let mut saved = shared();
+        let merge = json!({"state":"merged","branch":"cw/shared","target":"main","commit":"def"});
+        saved["sprints"][0]["merge"] = merge.clone();
+        assert_eq!(landed_in(&saved["sprints"][0], "b"), Some(&merge));
+        let prior = json!({"method":"commit","targetBranch":"cw/shared","sourceHead":"abc"});
+        reopen_sprint(&mut saved, "b", &prior);
+        let sprint = &saved["sprints"][0];
+        assert!(sprint.get("merge").is_none());
+        assert_eq!(sprint["queueState"], "paused");
+        assert_eq!(sprint["landedMembers"], json!(["a"]));
+        assert!(landed_in(sprint, "b").is_none());
+        assert_eq!(landed_in(sprint, "a"), Some(&merge));
+        reopen_sprint(&mut saved, "a", &prior);
+        let sprint = &saved["sprints"][0];
+        assert_eq!(sprint["landedMembers"], json!([]));
+        assert!(sprint["reworkedCommits"].is_null());
+        assert_eq!(sprint["previousMerge"], merge);
     }
 }
 
@@ -379,6 +486,11 @@ pub(super) fn normalize_on(
 ) -> CoreResult<()> {
     let event = control::owner_rework_event(db, runtime)?;
     let record = &mut product["tasks"][task];
+    let prior = if event.is_some() {
+        record["integration"].clone()
+    } else {
+        Value::Null
+    };
     if normalize(record, event) {
         let (base, target, reset_changes_base, replacement, previous_pr):
             (Option<String>, Option<String>, bool, Option<String>, Option<String>) = db.query_row(
@@ -420,7 +532,7 @@ pub(super) fn normalize_on(
         if let Some(tree) = cortex_core::workspace::worktrees::owned_on(db, project, task)? {
             context::set_worktree(record, &tree);
         }
-        reopen_sprint(product, task);
+        reopen_sprint(product, task, &prior);
     }
     Ok(())
 }
@@ -667,10 +779,10 @@ pub(crate) fn admit(
         "worktreeCleanup":record["worktreeCleanup"],"baseRevision":record["baseRevision"]});
     let (mut receipt, b) = if let Some(b) = binding {
         let contained_target = record["alreadyInTargetBranch"].as_str();
-        let integrated = contained_target.is_some()
+        let mut integrated = contained_target.is_some()
             || record["work"] == "merged"
             || (record["integration"].is_object() && record["integration"]["method"] != "pr");
-        let target = contained_target
+        let mut target = contained_target
             .or_else(|| record["integration"]["targetBranch"].as_str())
             .or_else(|| record["targetBranch"].as_str())
             .or_else(|| {
@@ -679,6 +791,25 @@ pub(crate) fn admit(
                     .flatten()
             })
             .filter(|name| !name.is_empty());
+        if let Some(sprint) = product["sprints"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|s| {
+                s["id"] == record["sprintId"]
+                    && s["checkout"]["kind"] == "worktree"
+                    && s["checkout"]["shared"] == true
+            })
+        {
+            // A member's own commit lands on the sprint branch. Until the sprint
+            // itself lands it must reuse that witnessed checkout. After landing,
+            // start the next shared round at the actual sprint target.
+            let merge = landed_in(sprint, task);
+            integrated = merge.is_some();
+            if let Some(merge) = merge {
+                target = merge["target"].as_str().filter(|name| !name.is_empty());
+            }
+        }
         let directory = if cortex_core::workspace::worktrees::owned(store, project, &b.draft)
             .map_err(|e| error(e.code()))?
             .is_some()

@@ -12,8 +12,8 @@
 //! field, keeps only native-account connections (references retained as metadata,
 //! authorization required again), disables MCP servers for review, and refuses
 //! symlinks and any overlap between source, target and the production paths.
-use crate::pretty_json::render;
 use crate::config::{owner_roots, Environment};
+use crate::pretty_json::render;
 use crate::py::{self, Py};
 use regex::Regex;
 use serde_json::{json, Value};
@@ -404,12 +404,8 @@ fn clone_settings(
         Regex::new(r"(?i)secret|token|password|credential|authorization|api.?key|cookie|headers?")
             .map_err(|e| e.to_string())?;
     if [source, target].iter().any(|p| {
-        p.components().any(|c| {
-            matches!(
-                c.as_os_str().to_str(),
-                Some(".codex" | ".claude")
-            )
-        })
+        p.components()
+            .any(|c| matches!(c.as_os_str().to_str(), Some(".codex" | ".claude")))
     }) {
         return Err("account paths are not settings sources or targets".into());
     }

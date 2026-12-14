@@ -15,9 +15,15 @@ mod github_release_evidence;
 mod hermetic;
 pub mod incoming_prompt;
 pub mod launch;
+#[cfg(test)]
+mod lifecycle_authority_tests;
 mod local;
 mod machine;
 mod native_store_policy;
+#[cfg(test)]
+mod registry_tests;
+#[cfg(test)]
+mod seeded_native_tests;
 mod sidebar;
 pub use machine::{settings_api, update_user_defaults};
 /// Trusted same-binary maintenance worker, not a socket or model operation.
@@ -36,12 +42,12 @@ mod native_activity;
 pub mod native_askpass;
 mod native_attachments;
 mod native_batch;
+mod native_branch_release;
 mod native_build_cache;
 mod native_cargo;
+mod native_change_set;
 mod native_check_selection;
 mod native_code_intel;
-mod native_early_checks;
-mod native_change_set;
 #[doc(hidden)]
 pub mod native_codex_runtime;
 #[doc(hidden)]
@@ -53,13 +59,12 @@ mod native_command_sandbox;
 mod native_command_scope;
 #[doc(hidden)]
 pub mod native_command_supervisor;
-mod native_branch_release;
 mod native_commands;
-mod native_shared_guard;
 mod native_context_tools;
 mod native_controls;
 mod native_documents;
 mod native_driver;
+mod native_early_checks;
 mod native_effects;
 mod native_engine_policy;
 mod native_git_setup;
@@ -73,6 +78,7 @@ mod native_output_index;
 mod native_outside_test_gate;
 mod native_owner_controls;
 mod native_owner_decisions;
+mod native_shared_guard;
 mod native_shared_verification;
 mod native_visual_evidence;
 mod native_workflow_dispatch;
@@ -87,32 +93,32 @@ mod native_check_audit;
 pub mod native_preflight;
 mod native_project;
 mod native_project_ops;
-mod native_search;
 mod native_publication_language;
 mod native_recovery;
 mod native_related;
 mod native_release_verification;
-mod native_resources;
 mod native_required_progress;
+mod native_resources;
 mod native_results;
 mod native_review_delivery;
+mod native_round_trips;
 mod native_route_hold;
 mod native_route_request;
-mod native_slots;
-mod native_technical_timeout;
 pub mod native_routes;
 pub mod native_runtime;
 mod native_sandbox;
+mod native_search;
 pub mod native_sessions;
 mod native_skill_receipts;
 mod native_skills;
+mod native_slots;
 mod native_sources;
 mod native_sprint_plan;
 mod native_sprint_revision;
 mod native_task_proposals;
+mod native_technical_timeout;
 mod native_timing;
 mod native_tool_errors;
-mod native_round_trips;
 mod native_turn_guard;
 mod native_work_set;
 mod notifier;
@@ -123,8 +129,8 @@ mod release_failure_log;
 mod release_verification;
 mod remote;
 pub mod remote_policy;
-pub mod service_tmp;
 mod service_hold;
+pub mod service_tmp;
 mod session_bus;
 pub mod short_text_engine;
 pub mod shutdown_progress;
@@ -254,13 +260,13 @@ impl Config {
         })
     }
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Activation {
     actor_id: String,
     recorded_at: u64,
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Project {
     project_id: String,
@@ -279,8 +285,19 @@ struct State {
     projects: Vec<Project>,
     /// A runtime being started. The registry stays available while it opens.
     activating: BTreeSet<String>,
+    queued: BTreeSet<String>,
+    // ProjectKey equality includes logical root, channel and store placement.
+    // Keep ownership even when a registration for a live runtime is detached.
+    owners: BTreeMap<cortex_core::ProjectKey, String>,
+    blocked: BTreeMap<String, cortex_core::ProjectKey>,
     failures: BTreeMap<String, Failure>,
     native: BTreeMap<String, Arc<native_runtime::Runtime>>,
+}
+struct RegistryCommit<T> {
+    _writer: tokio::sync::OwnedMutexGuard<()>,
+    value: T,
+    durability: io::Result<()>,
+    pollers: Vec<tokio::task::JoinHandle<()>>,
 }
 /// How often the service looks for an activated project with no working child.
 const SUPERVISE_EVERY: Duration = Duration::from_secs(1);
@@ -293,7 +310,8 @@ pub struct Service {
     endpoint: local::Endpoint,
     seeded_native: bool,
     config: Config,
-    state: Mutex<State>,
+    state: Arc<Mutex<State>>,
+    registry_writer: Arc<Mutex<()>>,
     native_activation: tokio::sync::RwLock<()>,
     stopping: AtomicBool,
     /// Closes runtime admission at quiesce. `shutdown` signals completed drain.
@@ -422,12 +440,16 @@ impl Service {
             endpoint,
             seeded_native,
             config,
-            state: Mutex::new(State {
+            state: Arc::new(Mutex::new(State {
                 projects,
                 activating: BTreeSet::new(),
+                queued: BTreeSet::new(),
+                owners: BTreeMap::new(),
+                blocked: BTreeMap::new(),
                 failures: BTreeMap::new(),
                 native: BTreeMap::new(),
-            }),
+            })),
+            registry_writer: Arc::default(),
             native_activation: tokio::sync::RwLock::new(()),
             stopping: AtomicBool::new(false),
             runtime_shutdown: watch::channel(false).0,
@@ -507,22 +529,27 @@ impl Service {
     async fn sudo_prompts(&self) -> Value {
         let state = self.state.lock().await;
         let prompts: Vec<Value> = native_askpass::pending_with_projects(|root| {
-            state.projects.iter().find(|p| p.canonical_root == root).map(|p| p.project_id.clone())
-        }).into_iter()
-            .map(|mut prompt| {
-                let root = prompt
-                    .as_object_mut()
-                    .and_then(|p| p.remove("projectRoot"))
-                    .unwrap_or(Value::Null);
-                let project = state
-                    .projects
-                    .iter()
-                    .find(|p| root.as_str() == p.canonical_root.to_str());
-                prompt["projectId"] = json!(project.map(|p| &p.project_id));
-                prompt["projectName"] = json!(project.map(|p| &p.display_name));
-                prompt
-            })
-            .collect();
+            state
+                .projects
+                .iter()
+                .find(|p| p.canonical_root == root)
+                .map(|p| p.project_id.clone())
+        })
+        .into_iter()
+        .map(|mut prompt| {
+            let root = prompt
+                .as_object_mut()
+                .and_then(|p| p.remove("projectRoot"))
+                .unwrap_or(Value::Null);
+            let project = state
+                .projects
+                .iter()
+                .find(|p| root.as_str() == p.canonical_root.to_str());
+            prompt["projectId"] = json!(project.map(|p| &p.project_id));
+            prompt["projectName"] = json!(project.map(|p| &p.display_name));
+            prompt
+        })
+        .collect();
         json!({"prompts":prompts,"phoneAnswers":native_askpass::phone_allowed()})
     }
     pub async fn projects(&self) -> Value {
@@ -719,152 +746,211 @@ impl Service {
             Err(error) => Err(error),
         };
         // A folder made for a project that was refused is not left behind.
-        if registered.is_err() {
+        if registered.is_err()
+            && !self
+                .state
+                .lock()
+                .await
+                .projects
+                .iter()
+                .any(|p| p.canonical_root == created)
+        {
             let _ = std::fs::remove_dir(&created);
         }
         registered
     }
-    async fn register_root(&self, canonical_root: PathBuf, name: &str) -> io::Result<Value> {
-        project_guard::check(&canonical_root)?;
-        let mut state = self.state.lock().await;
+    /// Keep a cancellable caller from abandoning a published registry before
+    /// the in-memory view catches up. Only registry writers queue behind disk I/O.
+    async fn edit_registry<T: Send + 'static>(
+        &self,
+        removed: Option<String>,
+        edit: impl FnOnce(&mut Vec<Project>) -> io::Result<T> + Send + 'static,
+    ) -> io::Result<RegistryCommit<T>> {
+        let writer = self.registry_writer.clone().lock_owned().await;
         self.accepting()?;
-        if let Some(p) = state
-            .projects
-            .iter()
-            .find(|p| p.canonical_root == canonical_root)
-        {
-            return Ok(json!(p));
-        }
-        project_guard::reserve(&canonical_root)?;
-        let detached = local::read_registry(&self.config.state_dir.join("removed-projects.json"))?;
-        let previous = detached.iter().find(|p| p.canonical_root == canonical_root);
-        let p = Project {
-            project_id: match previous {
-                Some(p) => p.project_id.clone(),
-                None => identity()?,
-            },
-            canonical_root,
-            display_name: name.into(),
-            activation: None,
-        };
-        let mut updated = state.projects.clone();
-        updated.push(p.clone());
-        local::save_registry(&self.config.state_dir.join("projects.json"), &updated)?;
-        state.projects = updated;
-        Ok(json!(p))
+        let path = self.config.state_dir.join("projects.json");
+        let state = self.state.clone();
+        let core = self.core.clone();
+        let previous = state.lock().await.projects.clone();
+        tokio::task::spawn_blocking(move || {
+            let lock = local::registry_lock(&path)?;
+            let mut projects = local::read_registry(&path)?;
+            if projects != previous {
+                // A different service updated the registry. Never overwrite
+                // registrations with this service's stale snapshot.
+                return Err(failure("registry_changed"));
+            }
+            let value = edit(&mut projects)?;
+            let durability = if projects != previous {
+                local::publish_registry(&path, &projects)?.durability
+            } else {
+                Ok(())
+            };
+            drop(lock);
+            let mut state = state.blocking_lock();
+            state.projects = projects;
+            let pollers = if let Some(id) = removed {
+                state.failures.remove(&id);
+                state.blocked.remove(&id);
+                native_askpass::saved::revoke_project(&id);
+                core.remove(&id)
+            } else {
+                Vec::new()
+            };
+            Ok(RegistryCommit {
+                _writer: writer,
+                value,
+                durability,
+                pollers,
+            })
+        })
+        .await
+        .map_err(|_| failure("registry_unavailable"))?
+    }
+
+    async fn register_root(&self, canonical_root: PathBuf, name: &str) -> io::Result<Value> {
+        let path = self.config.state_dir.join("removed-projects.json");
+        let name = name.to_owned();
+        let commit = self
+            .edit_registry(None, move |projects| {
+                project_guard::check(&canonical_root)?;
+                if let Some(p) = projects.iter().find(|p| p.canonical_root == canonical_root) {
+                    return Ok(json!(p));
+                }
+                project_guard::reserve(&canonical_root)?;
+                let detached = local::read_registry(&path)?;
+                let previous = detached.iter().find(|p| p.canonical_root == canonical_root);
+                let project = Project {
+                    project_id: match previous {
+                        Some(p) => p.project_id.clone(),
+                        None => identity()?,
+                    },
+                    canonical_root,
+                    display_name: name,
+                    activation: None,
+                };
+                let view = json!(project);
+                projects.push(project);
+                Ok(view)
+            })
+            .await?;
+        commit.durability?;
+        Ok(commit.value)
     }
     pub async fn rename(&self, id: &str, name: &str) -> io::Result<Value> {
         self.accepting()?;
         if name.trim().is_empty() || name.chars().count() > 256 {
             return Err(failure("invalid_display_name"));
         }
-        let mut state = self.state.lock().await;
-        let mut updated = state.projects.clone();
-        let project = updated
-            .iter_mut()
-            .find(|p| p.project_id == id)
-            .ok_or_else(|| failure("project_not_found"))?;
-        project.display_name = name.into();
-        let renamed = json!(project);
-        local::save_registry(&self.config.state_dir.join("projects.json"), &updated)?;
-        state.projects = updated;
-        Ok(renamed)
+        let (id, name) = (id.to_owned(), name.to_owned());
+        let commit = self
+            .edit_registry(None, move |projects| {
+                let project = projects
+                    .iter_mut()
+                    .find(|p| p.project_id == id)
+                    .ok_or_else(|| failure("project_not_found"))?;
+                project.display_name = name;
+                Ok(json!(project))
+            })
+            .await?;
+        commit.durability?;
+        Ok(commit.value)
     }
     pub async fn remove(&self, id: &str) -> io::Result<Value> {
         self.accepting()?;
-        let pollers = {
-            let mut state = self.state.lock().await;
-            if !state.projects.iter().any(|p| p.project_id == id) {
-                return Err(failure("project_not_found"));
-            }
-            let mut detached =
-                local::read_registry(&self.config.state_dir.join("removed-projects.json"))?;
-            if !detached.iter().any(|p| p.project_id == id) {
-                detached.push(
-                    state
-                        .projects
-                        .iter()
-                        .find(|p| p.project_id == id)
-                        .unwrap()
-                        .clone(),
-                );
-                local::save_registry(
-                    &self.config.state_dir.join("removed-projects.json"),
-                    &detached,
-                )?;
-            }
-            let updated: Vec<_> = state
-                .projects
-                .iter()
-                .filter(|p| p.project_id != id)
-                .cloned()
-                .collect();
-            local::save_registry(&self.config.state_dir.join("projects.json"), &updated)?;
-            state.projects = updated;
-            native_askpass::saved::revoke_project(id);
-            state.failures.remove(id);
-            self.core.remove(id)
-        };
-        for poller in pollers {
+        let path = self.config.state_dir.join("removed-projects.json");
+        let target = id.to_owned();
+        let commit = self
+            .edit_registry(Some(target.clone()), move |projects| {
+                let index = projects
+                    .iter()
+                    .position(|p| p.project_id == target)
+                    .ok_or_else(|| failure("project_not_found"))?;
+                let removed = projects.remove(index);
+                let mut detached = local::read_registry(&path)?;
+                if !detached.iter().any(|p| p.project_id == target) {
+                    detached.push(removed);
+                    local::save_registry(&path, &detached)?;
+                }
+                Ok(())
+            })
+            .await?;
+        for poller in commit.pollers {
             let _ = poller.await;
         }
         self.code_lsp.close(Some(id)).await;
         self.terminals.lock().await.remove(id).await;
+        commit.durability?;
         Ok(json!({"outcome":"removed"}))
     }
     pub async fn activate(&self, id: &str) -> io::Result<Value> {
         self.activate_inner(id, Path::new(native_recovery::SYSTEM_PROC))
             .await
     }
-    /// Claims the start of this project's runtime and records the owner's intent. The lock is held
-    /// only for this bookkeeping, never across the runtime opening.
-    async fn prepare_activation(&self, id: &str) -> io::Result<Result<PathBuf, Value>> {
+    async fn prepare_activation(
+        &self,
+        id: &str,
+        recovering: bool,
+    ) -> io::Result<Option<cortex_core::ProjectKey>> {
+        let allowed = self.config.allowed_root.clone();
+        let target = id.to_owned();
+        let commit = self
+            .edit_registry(None, move |projects| {
+                let project = projects
+                    .iter_mut()
+                    .find(|p| p.project_id == target)
+                    .ok_or_else(|| failure("project_not_found"))?;
+                // A queued retry can outlive removal and re-registration. It may
+                // consume an existing activation but cannot create a fresh one.
+                if recovering && project.activation.is_none() {
+                    return Err(failure("project_inactive"));
+                }
+                let root = project_path(&allowed, &project.canonical_root)?;
+                project_guard::activate(&root)?;
+                if project.activation.is_none() {
+                    project.activation = Some(Activation {
+                        actor_id: actor(),
+                        recorded_at: SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map_err(|_| failure("clock_error"))?
+                            .as_secs(),
+                    });
+                }
+                Ok(native_runtime::key(&root).map_err(local::core_failure))
+            })
+            .await?;
+        commit.durability?;
+        let key = commit.value?;
         let mut state = self.state.lock().await;
         self.accepting()?;
-        let index = state
-            .projects
-            .iter()
-            .position(|p| p.project_id == id)
-            .ok_or_else(|| failure("project_not_found"))?;
-        if !state.activating.insert(id.into()) {
+        if state.activating.contains(id) {
             return Err(failure("project_activation_running"));
         }
-        let mut prepare = || {
-            let root = project_path(
-                &self.config.allowed_root,
-                &state.projects[index].canonical_root,
-            )?;
-            project_guard::check(&root)?;
-            let already_active = state.native.contains_key(id);
-            if already_active && state.projects[index].activation.is_some() {
-                return Ok(Err(json!({"projectId":id,"alreadyActive":true})));
+        // Only a runtime bound to this exact registration can serve its requests.
+        // Another checkout's scheduler owns the store, never this checkout.
+        if state.native.contains_key(id) {
+            if state
+                .owners
+                .get_key_value(&key)
+                .is_some_and(|(active, owner)| {
+                    owner == id && active.checkout_root() == key.checkout_root()
+                })
+            {
+                return Ok(None);
             }
-            project_guard::activate(&root)?;
-            // Persist intent before opening, so an interrupted start is not mistaken for inactivity.
-            if state.projects[index].activation.is_none() {
-                let mut updated = state.projects.clone();
-                updated[index].activation = Some(Activation {
-                    actor_id: actor(),
-                    recorded_at: SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .map_err(|_| failure("clock_error"))?
-                        .as_secs(),
-                });
-                local::save_registry(&self.config.state_dir.join("projects.json"), &updated)?;
-                state.projects = updated;
-            }
-            // Removal detaches the registry entry, not live work in the runtime.
-            // Re-adding it must still restore the activation flag the read API uses.
-            if already_active {
-                return Ok(Err(json!({"projectId":id,"alreadyActive":true})));
-            }
-            Ok(Ok(root))
-        };
-        let result: io::Result<Result<PathBuf, Value>> = prepare();
-        if !matches!(result, Ok(Ok(_))) {
-            state.activating.remove(id);
+            return Err(failure("project_context_conflict"));
         }
-        result
+        if state.owners.get(&key).is_some_and(|owner| {
+            state.native.contains_key(owner) || state.activating.contains(owner)
+        }) {
+            state.blocked.insert(id.into(), key);
+            return Err(failure("scheduler_owner_busy"));
+        }
+        state.blocked.remove(id);
+        state.owners.remove(&key);
+        state.owners.insert(key.clone(), id.into());
+        state.activating.insert(id.into());
+        Ok(Some(key))
     }
     fn note_failure(state: &mut State, id: &str, error: &io::Error) {
         let attempts = state
@@ -886,17 +972,32 @@ impl Service {
         );
     }
     async fn activate_inner(&self, id: &str, engine_proc: &Path) -> io::Result<Value> {
+        self.start_runtime(id, engine_proc, false).await
+    }
+    async fn start_runtime(
+        &self,
+        id: &str,
+        engine_proc: &Path,
+        recovering: bool,
+    ) -> io::Result<Value> {
         self.accepting()?;
-        let root = match self.prepare_activation(id).await {
-            Ok(Ok(root)) => root,
-            Ok(Err(active)) => return Ok(active),
+        let key = match self.prepare_activation(id, recovering).await {
+            Ok(Some(key)) => key,
+            Ok(None) => return Ok(json!({"projectId":id,"alreadyActive":true})),
             Err(error) => {
                 if !matches!(
                     error.to_string().as_str(),
-                    "project_activation_running" | "project_not_found" | "service_stopping"
+                    "project_activation_running"
+                        | "project_not_found"
+                        | "project_inactive"
+                        | "service_stopping"
                 ) {
                     let mut state = self.state.lock().await;
-                    Self::note_failure(&mut state, id, &error);
+                    if state.projects.iter().any(|p| p.project_id == id)
+                        && !state.native.contains_key(id)
+                    {
+                        Self::note_failure(&mut state, id, &error);
+                    }
                     drop(state);
                     self.project_changed(id);
                 }
@@ -908,8 +1009,14 @@ impl Service {
             // Stop must observe every owner opened before its settlement boundary,
             // without holding the machine state mutex over store recovery.
             let _activation = self.native_activation.read().await;
-            self.accepting()?;
+            if let Err(error) = self.accepting() {
+                let mut state = self.state.lock().await;
+                state.activating.remove(id);
+                state.owners.remove(&key);
+                return Err(error);
+            }
             let opened = {
+                let key = key.clone();
                 let id = id.to_owned();
                 let routes = self
                     .config
@@ -921,22 +1028,29 @@ impl Service {
                 let shutdown = self.runtime_shutdown.clone();
                 let observe = self.relocation_observer(id.clone());
                 tokio::task::spawn_blocking(move || {
-                    let key = native_runtime::key(&root)?.observe_relocation(observe);
+                    let root = key.checkout_root().to_owned();
+                    if native_runtime::key(&root)? != key {
+                        return Err(cortex_core::CoreError::Refused("project_context_conflict"));
+                    }
+                    let key = key.observe_relocation(observe);
                     // History lives only in the channel's state root: a project-local
                     // store is moved there by this open, then its verified project-side
                     // copy is removed (only for a store moved by this very activation; any
                     // other retained original is left to `cleanup-original`). A refused move
                     // leaves the store in place and the next activation retries it.
-                    let local_before = key
-                        .clone()
-                        .resolve_existing()
-                        .is_ok_and(|k| k.directory() == key.anchor_directory());
-                    if cortex_core::store::Store::open(
-                        key.clone(),
-                        cortex_core::store::OpenMode::Initialize,
-                    )
-                    .is_ok()
-                        && local_before
+                    // A missing store can resolve to the local path too. Only an
+                    // actual local database needs the relocation/cleanup pass.
+                    // Otherwise the fenced writer is the sole initializer.
+                    let local_before = key.store_root().is_some()
+                        && key.clone().resolve_existing().is_ok_and(|k| {
+                            k.directory() == key.anchor_directory() && k.database().is_file()
+                        });
+                    if local_before
+                        && cortex_core::store::Store::open(
+                            key.clone(),
+                            cortex_core::store::OpenMode::Initialize,
+                        )
+                        .is_ok()
                     {
                         match cortex_core::store::administration::discard_relocated_originals(&key)
                         {
@@ -1005,7 +1119,10 @@ impl Service {
                     return Ok(json!({"projectId":id,"executionHost":"rust","recovery":"fresh"}));
                 }
                 Err(e) => {
-                    Self::note_failure(&mut state, id, &e);
+                    state.owners.remove(&key);
+                    if state.projects.iter().any(|p| p.project_id == id) {
+                        Self::note_failure(&mut state, id, &e);
+                    }
                     drop(state);
                     self.project_changed(id);
                     return Err(e);
@@ -1038,7 +1155,7 @@ impl Service {
     async fn recover(self: &Arc<Self>) -> bool {
         let now = tokio::time::Instant::now();
         let due: Vec<_> = {
-            let state = self.state.lock().await;
+            let mut state = self.state.lock().await;
             let activated: Vec<_> = state
                 .projects
                 .iter()
@@ -1049,7 +1166,15 @@ impl Service {
             for id in activated {
                 if state.activating.contains(&id)
                     || state.native.contains_key(&id)
+                    || state
+                        .blocked
+                        .get(&id)
+                        .and_then(|key| state.owners.get(key))
+                        .is_some_and(|owner| {
+                            state.native.contains_key(owner) || state.activating.contains(owner)
+                        })
                     || state.failures.get(&id).is_some_and(|f| f.retry_at > now)
+                    || !state.queued.insert(id.clone())
                 {
                     continue;
                 }
@@ -1061,7 +1186,10 @@ impl Service {
         for id in due {
             let service = self.clone();
             tokio::spawn(async move {
-                let _ = service.activate(&id).await;
+                let _ = service
+                    .start_runtime(&id, Path::new(native_recovery::SYSTEM_PROC), true)
+                    .await;
+                service.state.lock().await.queued.remove(&id);
             });
         }
         pending
@@ -1074,7 +1202,11 @@ impl Service {
             && !self.stopping.load(std::sync::atomic::Ordering::SeqCst)
         {
             // Nothing waiting to be restarted: look again rarely instead of every second.
-            let every = if self.recover().await { SUPERVISE_EVERY } else { SUPERVISE_IDLE };
+            let every = if self.recover().await {
+                SUPERVISE_EVERY
+            } else {
+                SUPERVISE_IDLE
+            };
             tokio::select! {
                 _ = shutdown.changed() => (),
                 _ = tokio::time::sleep(every) => (),
@@ -1354,9 +1486,11 @@ impl Service {
             })
             .await;
         progress
-            .stage("terminals", progress.within(Duration::from_secs(1)), async {
-                self.terminals.lock().await.stop().await
-            })
+            .stage(
+                "terminals",
+                progress.within(Duration::from_secs(1)),
+                async { self.terminals.lock().await.stop().await },
+            )
             .await;
         let _ = self.shutdown.send_replace(true);
         progress.note(
@@ -1467,7 +1601,8 @@ impl Service {
         result
     }
     async fn client(self: Arc<Self>, stream: UnixStream) -> io::Result<()> {
-        self.client_from(stream, native_askpass::saved::Origin::Desktop).await
+        self.client_from(stream, native_askpass::saved::Origin::Desktop)
+            .await
     }
 
     async fn client_from(
@@ -1581,8 +1716,13 @@ impl Service {
                         use std::os::fd::AsFd;
                         let caller = reader.as_ref().as_fd().try_clone_to_owned()?;
                         native_askpass::saved::request(
-                            self.clone(), &request.method, request.params, origin, caller,
-                        ).await
+                            self.clone(),
+                            &request.method,
+                            request.params,
+                            origin,
+                            caller,
+                        )
+                        .await
                     }
                 }
                 _ if probe
@@ -1751,7 +1891,10 @@ impl Service {
             }
             // Owner-only: the remote tunnel's policy refuses every `remote.*` method.
             method if method.starts_with("remote.") => {
-                let _authority = if matches!(method, "remote.enable" | "remote.devices.revoke" | "remote.sudo.set") {
+                let _authority = if matches!(
+                    method,
+                    "remote.enable" | "remote.devices.revoke" | "remote.sudo.set"
+                ) {
                     Some(self.remote_authority.write().await)
                 } else {
                     None
@@ -1866,6 +2009,7 @@ fn seeded_native_request(method: &str, params: &Value) -> bool {
             Some(
                 "overview"
                     | "workflow.describe"
+                    | "config.read"
                     | "product.read"
                     | "product.board"
                     | "product.facts"

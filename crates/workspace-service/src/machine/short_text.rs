@@ -27,8 +27,8 @@ use std::{
 pub(super) const RUN_BUDGET: Duration = Duration::from_secs(25);
 /// How long a generated title waits for a free `machine.lock` before it is dropped.
 const SAVE_BUDGET: Duration = Duration::from_secs(20);
-/// Model runs at once on this machine; a job over it uses its fallback text.
-const MAX_RUNNING: usize = if cfg!(test) { 64 } else { 2 };
+/// Two waits between at most three attempts of one automatic task title job.
+const TITLE_BACKOFF: [Duration; 2] = [Duration::from_secs(5), Duration::from_secs(15)];
 const MAX_DESCRIPTION: usize = 6000;
 const MAX_LISTED: usize = 200;
 const MAX_PATCH_FILES: usize = 12;
@@ -69,10 +69,6 @@ fn jobs() -> std::sync::MutexGuard<'static, BTreeMap<String, Job>> {
     JOBS.get_or_init(Default::default)
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-}
-fn running_models() -> &'static Mutex<usize> {
-    static RUNNING: OnceLock<Mutex<usize>> = OnceLock::new();
-    RUNNING.get_or_init(|| Mutex::new(0))
 }
 fn new_id() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -256,31 +252,8 @@ pub(super) fn generate(
     let mut selected = fields.clone();
     selected["purpose"] = json!(purpose);
     log(state, "short_text_selected", selected);
-    {
-        let mut running = running_models().lock().unwrap_or_else(|e| e.into_inner());
-        if *running >= MAX_RUNNING {
-            drop(running);
-            log(
-                state,
-                "short_text_fallback",
-                json!({"purpose":purpose,"outcome":"too_many_running"}),
-            );
-            return (Err("too_many_running"), fields);
-        }
-        *running += 1;
-    }
     let started = Instant::now();
-    // The slot is given back even if the run panics.
-    struct Slot;
-    impl Drop for Slot {
-        fn drop(&mut self) {
-            let mut running = running_models().lock().unwrap_or_else(|e| e.into_inner());
-            *running = running.saturating_sub(1);
-        }
-    }
-    let slot = Slot;
     let result = (chosen.run)(prompt, budget);
-    drop(slot);
     let mut done = fields.clone();
     done["purpose"] = json!(purpose);
     done["ms"] = json!(started.elapsed().as_millis() as u64);
@@ -464,28 +437,40 @@ pub(super) fn description(root: &Path, project: &str, task: &str) -> Result<Opti
         .map_err(context::core)
 }
 
-/// Save a title unless the owner named the task meanwhile. Takes `machine.lock`
-/// only when it is free, retrying until `budget` ends. Whether it was saved.
-pub(super) fn save_title(
+fn title_blocked(record: &Value) -> bool {
+    record["titleState"] == "user"
+        || record["purged"] == true
+        || (record["titleState"] == "generated" && record["title"].is_string())
+}
+
+fn title_lock(state: &Path, budget: Duration) -> Result<Option<settings::Lock>> {
+    let deadline = Instant::now() + budget;
+    loop {
+        if let Some(lock) = settings::Lock::try_new(state, "machine.lock")? {
+            return Ok(Some(lock));
+        }
+        if Instant::now() >= deadline {
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Record the job identity before a model call can start. Neither a duplicate
+/// request nor a service that lost the in-memory job may replay this claim.
+fn claim_title(
     state: &Path,
     project: &str,
     task: &str,
-    title: &str,
-    generated: bool,
-    owner_titled: impl Fn() -> bool,
-    budget: Duration,
+    job: &str,
+    previous: Option<&str>,
+    label: &str,
+    blocked: impl Fn() -> bool,
 ) -> Result<bool> {
-    let deadline = Instant::now() + budget;
-    let _lock = loop {
-        if let Some(lock) = settings::Lock::try_new(state, "machine.lock")? {
-            break lock;
-        }
-        if Instant::now() >= deadline {
-            return Ok(false);
-        }
-        std::thread::sleep(Duration::from_millis(100));
+    let Some(_lock) = title_lock(state, SAVE_BUDGET)? else {
+        return Ok(false);
     };
-    if owner_titled() {
+    if blocked() {
         return Ok(false);
     }
     let mut product = super::native::product(state, project)?;
@@ -493,14 +478,49 @@ pub(super) fn save_title(
         return Err(refuse("state_unreadable", "Saved tasks are unreadable."));
     }
     let record = &mut product["tasks"][task];
+    if title_blocked(record)
+        || record["titleJobId"].as_str() != previous
+        || (previous.is_some() && record["titleState"] != "failed")
+    {
+        return Ok(false);
+    }
     if !record.is_object() {
         *record = json!({});
     }
-    if record["titleState"] == "user"
-        || record["purged"] == true
-        || (record["titleState"] == "generated" && record["title"].is_string())
-    {
+    record["titleJobId"] = json!(job);
+    record["title"] = json!(label);
+    record["titleState"] = json!("pending");
+    settings::write_json(&product_path(state, project)?, &product)?;
+    Ok(true)
+}
+
+/// Save a title unless the owner named the task meanwhile. Only takes a free
+/// `machine.lock`, retrying until `budget` ends. No model call holds this lock.
+pub(super) fn save_title(
+    state: &Path,
+    project: &str,
+    task: &str,
+    title: &str,
+    generated: bool,
+    blocked: impl Fn() -> bool,
+    budget: Duration,
+) -> Result<bool> {
+    let Some(_lock) = title_lock(state, budget)? else {
         return Ok(false);
+    };
+    if blocked() {
+        return Ok(false);
+    }
+    let mut product = super::native::product(state, project)?;
+    if !product["tasks"].is_object() {
+        return Err(refuse("state_unreadable", "Saved tasks are unreadable."));
+    }
+    let record = &mut product["tasks"][task];
+    if title_blocked(record) {
+        return Ok(false);
+    }
+    if !record.is_object() {
+        *record = json!({});
     }
     record["title"] = json!(title);
     record["titleState"] = json!(if generated { "generated" } else { "failed" });
@@ -524,10 +544,14 @@ pub(super) fn title_job(
         project,
         task,
         description,
-        chosen,
+        {
+            let mut chosen = Some(chosen);
+            move || (chosen.take().unwrap(), None)
+        },
         owner_titled,
         budget,
-        None,
+        &TITLE_BACKOFF,
+        |_| panic!("unexpected retry"),
     )
 }
 
@@ -592,67 +616,95 @@ pub(super) fn combined_for(
     })
 }
 
-/// [`title_job`] with an optional combined classification: the one answer is the
-/// title and the task's difficulty. A valid classification is cached under the
-/// key Start uses, so Start needs no model call of its own; an answer without
-/// one is an ordinary failed title.
+type TitleAttempt = (std::result::Result<Chosen, &'static str>, Option<Combined>);
+
+/// Retry only known pre-prompt admission failures or a completed answer with
+/// no usable title. A timeout or transport failure may have spent a paid call.
+fn title_retryable(reason: &str) -> bool {
+    matches!(
+        reason,
+        "short_text_capacity_timeout"
+            | "engine_start_busy"
+            | "waiting_for_memory"
+            | "no_answer"
+            | "unusable_answer"
+    )
+}
+
+/// One task title job, optionally combining title and Auto classification.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn title_job_with(
+fn title_job_with(
     state: &Path,
     project: &str,
     task: &str,
     description: &str,
-    chosen: std::result::Result<Chosen, &'static str>,
-    owner_titled: impl Fn() -> bool,
+    mut choose_attempt: impl FnMut() -> TitleAttempt,
+    blocked: impl Fn() -> bool,
     budget: Duration,
-    combined: Option<Combined>,
+    backoff: &[Duration],
+    mut wait: impl FnMut(Duration),
 ) -> Value {
     use crate::native_routes::{auto_policy, classify};
-    let prompt = match &combined {
-        Some(c) => auto_policy::classifier_prompt(
-            &bounded(description, MAX_DESCRIPTION),
-            &c.attachments,
-            &c.language,
-            true,
-        ),
-        None => title_prompt(description),
-    };
-    let (answer, route) = generate(state, "title", &prompt, chosen, budget);
-    let (title, reason) = if let Some(c) = &combined {
-        let parsed = answer
-            .as_ref()
-            .ok()
-            .and_then(|a| auto_policy::Classification::parse(a).ok());
-        let title = parsed
-            .as_ref()
-            .and_then(|p| p.title.as_deref())
-            .and_then(title_of);
-        if let Some(parsed) = parsed {
-            classify::put(c.key.clone(), parsed);
+    let mut delays = backoff.iter().copied();
+    let mut attempt = 0;
+    loop {
+        if blocked() {
+            return json!({"state":"done","reason":"title_not_needed","saved":false});
         }
-        match (title, answer) {
-            (Some(title), _) => (title, None),
-            (None, Err(reason)) => (fallback_title(description), Some(reason)),
-            (None, Ok(_)) => (fallback_title(description), Some("unusable_answer")),
+        attempt += 1;
+        let (chosen, combined) = choose_attempt();
+        let prompt = match &combined {
+            Some(c) => auto_policy::classifier_prompt(
+                &bounded(description, MAX_DESCRIPTION),
+                &c.attachments,
+                &c.language,
+                true,
+            ),
+            None => title_prompt(description),
+        };
+        let (answer, route) = generate(state, "title", &prompt, chosen, budget);
+        let title = answer.and_then(|answer| {
+            let title = match combined {
+                Some(c) => auto_policy::Classification::parse(&answer)
+                    .ok()
+                    .and_then(|parsed| {
+                        let title = parsed.title.as_deref().and_then(title_of);
+                        // A valid classification is still useful if its title is missing.
+                        classify::put(c.key, parsed);
+                        title
+                    }),
+                None => title_of(&answer),
+            };
+            title.ok_or("unusable_answer")
+        });
+        if let Err(reason) = title {
+            if title_retryable(reason) {
+                if let Some(delay) = delays.next() {
+                    log(
+                        state,
+                        "short_text_retry",
+                        json!({"purpose":"title","attempt":attempt,"outcome":reason,
+                            "backoffMs":delay.as_millis() as u64}),
+                    );
+                    wait(delay);
+                    continue;
+                }
+            }
         }
-    } else {
-        match answer.map(|a| title_of(&a).ok_or("unusable_answer")) {
-            Ok(Ok(title)) => (title, None),
-            Ok(Err(reason)) | Err(reason) => (fallback_title(description), Some(reason)),
-        }
-    };
-    let saved = save_title(
-        state,
-        project,
-        task,
-        &title,
-        reason.is_none(),
-        owner_titled,
-        SAVE_BUDGET,
-    )
-    .unwrap_or(false);
-    json!({"state":"done","source":if reason.is_none(){"model"}else{"fallback"},
-        "reason":reason,"saved":saved,"route":route})
+        let reason = title.as_ref().err().copied();
+        let saved = save_title(
+            state,
+            project,
+            task,
+            &title.unwrap_or_else(|_| fallback_title(description)),
+            reason.is_none(),
+            blocked,
+            SAVE_BUDGET,
+        )
+        .unwrap_or(false);
+        return json!({"state":"done","source":if reason.is_none(){"model"}else{"fallback"},
+            "reason":reason,"saved":saved,"route":route});
+    }
 }
 
 // ---------------------------------------------------------------- sprint titles
@@ -1522,12 +1574,33 @@ pub(super) async fn run(
     match action {
         "short_text_poll" => {
             let id = p["jobId"].as_str().unwrap_or("");
-            let table = jobs();
-            let job = table
+            if let Some(reply) = jobs()
                 .get(id)
                 .filter(|j| j.project == project && j.task == task)
-                .ok_or_else(|| refuse("unknown_job", "This text is no longer being written."))?;
-            Ok(job.done.clone().unwrap_or(json!({"state":"running"})))
+                .map(|job| job.done.clone().unwrap_or(json!({"state":"running"})))
+            {
+                return Ok(reply);
+            }
+            // Completed titles outlive the in-memory poll table. A pending
+            // claim with no live job is uncertain; polling never replays it.
+            if !id.is_empty() && p["taskId"].is_string() {
+                let product = super::native::product(state, project)?;
+                let record = &product["tasks"][&task];
+                if record["titleJobId"] == id && record["purged"] != true {
+                    let source = match record["titleState"].as_str() {
+                        Some("generated") => Some("model"),
+                        Some("failed") => Some("fallback"),
+                        _ => None,
+                    };
+                    if let Some(source) = source {
+                        return Ok(json!({"state":"done","source":source,"saved":true}));
+                    }
+                }
+            }
+            Err(refuse(
+                "unknown_job",
+                "This text is no longer being written.",
+            ))
         }
         "generate_title" => {
             super::task_actions::require_consistent_records(root, project, &task)?;
@@ -1536,43 +1609,87 @@ pub(super) async fn run(
             if record["titleState"] == "user" || owner_titled(root, project, &task)? {
                 return Ok(json!({"jobId":null,"skipped":"owner_title"}));
             }
-            let description = description(root, project, &task)?
+            let task_description = description(root, project, &task)?
                 .ok_or_else(|| refuse("unknown_task", "Unknown task."))?;
+            if record["purged"] == true {
+                return Ok(json!({"jobId":null,"skipped":"title_not_needed"}));
+            }
+            let previous = record["titleJobId"].as_str();
+            let retry_of = p["retryOf"].as_str();
+            if let Some(previous) = previous {
+                // A manual retry identifies the exact failure it replaces, so
+                // repeating that RPC cannot start another replacement job.
+                if retry_of != Some(previous) || record["titleState"] != "failed" {
+                    return Ok(json!({"jobId":previous}));
+                }
+            } else if retry_of.is_some() || title_blocked(record) {
+                return Ok(json!({"jobId":null,"skipped":"title_not_needed"}));
+            }
             let (id, fresh) = begin(project, &task, "title");
             if fresh {
-                let (root, project, state, config, task_for_job) = (
+                let (root, project, state, config, task, previous, job) = (
                     root.to_owned(),
                     project.to_owned(),
                     state.to_owned(),
                     config.clone(),
-                    task.clone(),
+                    task,
+                    previous.map(str::to_owned),
+                    id.clone(),
                 );
                 spawn(id.clone(), move || {
-                    #[cfg(test)]
-                    let chosen =
-                        tests::held_route(&root).unwrap_or_else(|| choose(&config, &root, "title"));
-                    #[cfg(not(test))]
-                    let chosen = choose(&config, &root, "title");
-                    let owner = || {
-                        super::task_actions::require_consistent_records(
-                            &root,
-                            &project,
-                            &task_for_job,
-                        )
-                        .is_err()
-                            || owner_titled(&root, &project, &task_for_job).unwrap_or(true)
+                    let unavailable = || {
+                        super::task_actions::require_consistent_records(&root, &project, &task)
+                            .is_err()
+                            || owner_titled(&root, &project, &task).unwrap_or(true)
+                            || !description(&root, &project, &task).is_ok_and(|d| d.is_some())
                     };
-                    let combined =
-                        combined_for(&config, &root, &project, &task_for_job, &description);
+                    if !claim_title(
+                        &state,
+                        &project,
+                        &task,
+                        &job,
+                        previous.as_deref(),
+                        &fallback_title(&task_description),
+                        unavailable,
+                    )
+                    .unwrap_or(false)
+                    {
+                        return json!({"state":"done","reason":"title_not_claimed","saved":false});
+                    }
+                    let blocked = || {
+                        unavailable()
+                            || !super::native::product(&state, &project).is_ok_and(|product| {
+                                let record = &product["tasks"][&task];
+                                record["titleJobId"] == job && !title_blocked(record)
+                            })
+                    };
+                    #[cfg(test)]
+                    let fixture = tests::title_fixture(&root);
                     title_job_with(
                         &state,
                         &project,
-                        &task_for_job,
-                        &description,
-                        chosen,
-                        owner,
+                        &task,
+                        &task_description,
+                        || {
+                            #[cfg(test)]
+                            if let Some(fixture) = &fixture {
+                                return (fixture.choose)();
+                            }
+                            (
+                                choose(&config, &root, "title"),
+                                combined_for(&config, &root, &project, &task, &task_description),
+                            )
+                        },
+                        blocked,
                         RUN_BUDGET,
-                        combined,
+                        &TITLE_BACKOFF,
+                        |delay| {
+                            #[cfg(test)]
+                            if let Some(fixture) = &fixture {
+                                return (fixture.wait)(delay);
+                            }
+                            std::thread::sleep(delay);
+                        },
                     )
                 })?;
             }

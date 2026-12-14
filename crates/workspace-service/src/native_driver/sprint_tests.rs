@@ -516,7 +516,8 @@ async fn native_sprint_plans_read_only_and_runs_its_queue_in_dependency_order() 
         .as_str()
         .unwrap()
         .to_owned();
-    // No-stop policy: a turn that ends without a plan is a continuation (RECOVERING).
+    // No-stop policy: a turn that ends without a plan is a continuation (RECOVERING); once the
+    // bounded rounds are used up the runtime pauses the task itself (TASK_PAUSED_BY_RUNTIME).
     wait("the planning coordinator's turn to settle", || async {
         let runtime = service.state.lock().await.native.get(&id).unwrap().clone();
         let t = planning.clone();
@@ -524,7 +525,8 @@ async fn native_sprint_plans_read_only_and_runs_its_queue_in_dependency_order() 
             "SELECT EXISTS(SELECT 1 FROM workspace_tasks w JOIN workspace_executions e ON e.execution_id=w.execution_id
              JOIN runtime_tasks r ON r.task_id=e.runtime_task_id WHERE w.task_id=?
              AND (r.state IN ('WAITING_USER','FAILED','CANCELLED','BLOCKED','RECOVERING')
-                  OR EXISTS(SELECT 1 FROM pending_questions q WHERE q.task_id=r.task_id AND q.status='open'))
+                  OR EXISTS(SELECT 1 FROM pending_questions q WHERE q.task_id=r.task_id AND q.status='open')
+                  OR (r.state='PAUSED' AND EXISTS(SELECT 1 FROM runtime_events p WHERE p.task_id=r.task_id AND p.type='TASK_PAUSED_BY_RUNTIME')))
              AND NOT EXISTS(SELECT 1 FROM capacity_reservations c WHERE c.task_id=r.task_id AND c.state!='released'))",
             [&t], |r| r.get::<_, bool>(0))?)).unwrap().await.unwrap().unwrap()
     })

@@ -84,6 +84,13 @@ recorded start order. An unknown run is refused as `verification_run_not_found`;
 an unknown or foreign task is refused as `invalid_task`. A client should discard
 run pages on collapse and refresh an open run after a summary update. Thoughts, read bodies, raw envelopes and private report
 bodies remain excluded.
+
+The native desktop task selector keeps the execution identity as the join key for
+session facts. When a session roster and task snapshot refer to the same current
+execution, the roster is merged into the selector snapshot before activity-wait
+presentation. A history-only task delta therefore cannot reintroduce a stale
+"waiting for activity" state over a worker that the current session already
+advertises; a roster from another execution is ignored.
 Every history page also carries `tailCursor`, an opaque forward cursor at the
 last source row the page consumed (the frozen high-water mark once `nextCursor`
 is null). Sending it as `cursor` reads the rows written after that position, up
@@ -408,6 +415,8 @@ facts poll to wait for. `native.pick_folder` is the desktop's own folder chooser
 shell, not the service. The bridge marks a refusal `refused:<text>` so a client can tell it from a reply
 that never came, which stays an unknown outcome.
 
+**Sudo prompts.** `askpass.list {}` returns open prompt metadata and the phone-answer setting, never an answer. Prompt metadata may include the challenge text, `savedAvailable` and `savedExpiresAt` (Unix milliseconds); availability can change before delivery. The client derives whether to show the duration selector from the advertised remember method and the prompt's task identity. The advertised `askpass.answer` takes `promptId` and either a password or `cancel: true`. `askpass.remember` takes `promptId`, `password` and numeric `hours` (1, 3, 8 or 24). `askpass.useSaved` takes only `promptId`. Both timed actions answer one exact prompt; `outcome: "answered"` records delivery, not authentication. `askpass.forget {}` clears saved entries and returns `forgotten`, not secret data. Timed actions require the advertised capability; older services retain one-time answers. Paired phones need the owner's credential setting for password-bearing actions and saved use, not for cancel or forget. See the [security boundary](../../SECURITY.md#owner-password-for-sudo-askpass-and-host-rerouting).
+
 **Folder search.** `directories.search {session, query, limit?}` finds folders on the machine for the Add project flow, and `directories.cancel {session}` stops one. Shared closed Rust types live in `crates/workspace-protocol/src/directories.rs`: a client sends only the text the owner typed, and `limit` is 1 to 100, 30 by default. The reply is `{query, home, entries:[{path, git}], complete, stopped?, scanned?, cancelled?}`. `query` echoes the request, `home` is that machine's home, `git` says a `.git` exists there, and `complete` is false when a limit ended the walk. A blank query answers at once with the home and starts nothing. A newer search in the same `session` replaces the one before it, which answers `cancelled: true`.
 
 The service runs the native directory search (`crates/workspace-service/src/directory_search.rs`), one
@@ -459,6 +468,57 @@ sprints, unsent queue and review comments) live in the service's private state a
 `product/<project>.json`, never in a project's `.cortex`. Archive purge now removes the bound runtime and
 adapter rows through journaled cleanup and attempts SQLite space reclamation. Active or unknown executions
 are protected; unmerged work requires the owner decision. See [task execution](local-task-execution.md).
+
+#### Read-only Settings comparison
+
+On the authenticated local Settings transport, call `machine.call` with the following arguments. This example uses a
+fixture catalogue and treats the inactive saved profile `balance` as the intended target without requesting replacement;
+use the exact enabled model IDs from the local catalogue in a real request.
+
+```json
+{
+  "op": "settings.assistant",
+  "params": {
+    "action": "compare",
+    "goal": "balanced",
+    "models": [
+      {"engine": "claude-agent-acp", "id": "opus"},
+      {"engine": "claude-agent-acp", "id": "sonnet"},
+      {"engine": "claude-agent-acp", "id": "haiku"},
+      {"engine": "codex-acp", "id": "gpt-6.2-sol"},
+      {"engine": "codex-acp", "id": "gpt-6.2-astra"},
+      {"engine": "codex-acp", "id": "gpt-6-luna"},
+      {"engine": "codex-acp", "id": "gpt-6.1-terra"},
+      {"engine": "opencode", "id": "openkodo/demo"}
+    ],
+    "target": {"kind": "saved_profile", "name": "balance", "replace": false}
+  }
+}
+```
+
+No `projectId` is needed. The supported goals are `saving`, `balanced` and `quality`. Supply a nonempty `models`
+array of exact `{engine, id}` pairs for enabled catalogue models. An optional `automationModels` array uses the same
+shape and may contain only selected OpenCode models; without it OpenCode remains manual-only. `target` also accepts
+`{"kind":"active"}` or `{"kind":"new_profile","name":"<name>"}`. Omitting the target means active settings. Defaults
+do not come from chat. The request names a preset, not a free-text message or an assistant model.
+
+A success returns the normal `ok: true` envelope with `result.comparison`. It contains `goal`, `models`,
+`automationModels` (opt-ins actually automated), `manualOnlyAutomationModels`, `target`, `activeProfile`,
+`reference`, `sections`, `work`, `coordinator` and `reasons`. The six sections are `routing`,
+`model_availability`, `auxiliary_models`, `user_defaults`, `mcp_policy` and `connection_limits`. Each has an
+`active` comparison against current settings and an `infinity` comparison against that saved reference. If that
+profile is absent, `reference` is `absent` and each `infinity.status` is `reference_absent`. If it is present,
+the machine-wide model availability and auxiliary models have `infinity.status: "global_only"`; those two sections
+also have `disposition: "global_only_not_saved"` for named targets.
+
+The action uses the same compiler, validation and redacted display projection as the staged preview. It returns MCP
+counts and anonymized connection slots, not raw settings, credentials, connection IDs or launch configuration. Neither
+a success nor a refusal dispatches a model, starts a refresh, changes chat history or a pending preview, or saves or
+activates a profile. A refusal uses the normal machine error envelope (for example `invalid_goal` or `invalid_models`).
+Apply-only target checks do not run for comparison, so a displayed target is not evidence that an apply would succeed.
+There is no preview `id`, private binding or revision token in the response. `Confirm` requires a separately staged
+preview and retains the usual freshness and replacement checks. See
+[Preview, comparison and confirmation](../features/settings-assistant/index.md#preview-comparison-and-confirmation).
 
 `task.diff` is an owner read for one retained task path. It accepts a registered
 `taskId` and checkout-relative `path`, validates the path, and reuses the task's

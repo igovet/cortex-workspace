@@ -13,7 +13,9 @@ fn root() -> PathBuf {
 }
 
 fn xtask(root: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_cortex-xtask"))
+    Command::new(
+        std::env::var_os("CARGO_BIN_EXE_cortex-xtask").expect("Cargo test binary: cortex-xtask"),
+    )
         .args(args)
         .arg("--root")
         .arg(root)
@@ -124,7 +126,7 @@ fn test_fast_preserves_the_invokers_tmpdir_and_target_dir_for_steps() {
     let fixture = r#"#!/bin/sh
 [ "${TMPDIR:-}" = "$EXPECTED_TMPDIR" ] || { echo "Unexpected TMPDIR: $TMPDIR" >&2; exit 73; }
 [ "$CARGO_TARGET_DIR" = "$EXPECTED_TARGET_DIR" ] || { echo "Unexpected CARGO_TARGET_DIR: $CARGO_TARGET_DIR" >&2; exit 74; }
-mkdir -p "$CARGO_TARGET_DIR" && touch "$CARGO_TARGET_DIR/build-finished"
+mkdir -p "$CARGO_TARGET_DIR/debug" && touch "$CARGO_TARGET_DIR/build-finished" "$CARGO_TARGET_DIR/debug/workspace-service"
 "#;
     // Parallel test threads spawn children. They can briefly inherit a writable
     // descriptor opened by this process, even with close-on-exec, and Linux
@@ -151,7 +153,9 @@ mkdir -p "$CARGO_TARGET_DIR" && touch "$CARGO_TARGET_DIR/build-finished"
     let checkout = scratch.join("checkout");
     fs::create_dir(&checkout).unwrap();
     let target = scratch.join("private-build");
-    let out = Command::new(env!("CARGO_BIN_EXE_cortex-xtask"))
+    let out = Command::new(
+        std::env::var_os("CARGO_BIN_EXE_cortex-xtask").expect("Cargo test binary: cortex-xtask"),
+    )
         .current_dir(&scratch)
         .args(["test-fast", "--only", "build", "--root"])
         .arg(&checkout)
@@ -401,4 +405,3 @@ fn instruction_sources_state_the_evidence_and_publication_boundaries() {
             .contains("runtime")
     );
 }
-

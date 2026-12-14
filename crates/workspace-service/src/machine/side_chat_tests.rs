@@ -216,8 +216,9 @@ async fn a_side_question_never_enters_the_task_or_its_store_and_its_history_is_p
     assert_eq!(seen.checkout, f.root);
     // The task folder's read-only facts travel with the question.
     assert!(
-        seen.prompt
-            .contains("<checkout>\nTask folder: the project folder\nThe task folder is not a Git repository."),
+        seen.prompt.contains(
+            "<checkout>\nTask folder: the project folder\nThe task folder is not a Git repository."
+        ),
         "{}",
         seen.prompt
     );
@@ -609,7 +610,9 @@ async fn result_questions_pin_completed_synthesis_and_replay_without_touching_th
         // and is told so, with the task folder's facts in its prompt.
         assert_eq!(seen.checkout, f.root);
         assert!(seen.system.contains("read-only tools (Read, Grep, Glob)"));
-        assert!(seen.prompt.contains("<checkout>\nTask folder: the project folder"));
+        assert!(seen
+            .prompt
+            .contains("<checkout>\nTask folder: the project folder"));
         assert!(seen
             .prompt
             .contains("Exact retained synthesis: three retries."));
@@ -832,11 +835,20 @@ async fn checkout_facts_describe_branches_without_changing_the_repository() {
             .current_dir(dir)
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")
-            .args(["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid"])
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+            ])
             .args(args)
             .output()
             .unwrap();
-        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         String::from_utf8_lossy(&out.stdout).into_owned()
     };
     git(&root, &["init", "-q", "-b", "main"]);
@@ -844,7 +856,17 @@ async fn checkout_facts_describe_branches_without_changing_the_repository() {
     git(&root, &["add", "a.txt"]);
     git(&root, &["commit", "-q", "-m", "first"]);
     git(&root, &["branch", "dev"]);
-    git(&root, &["worktree", "add", "-q", "-b", "cortex/task-1", tree.to_str().unwrap()]);
+    git(
+        &root,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "cortex/task-1",
+            tree.to_str().unwrap(),
+        ],
+    );
     std::fs::write(tree.join("b.txt"), "two\n").unwrap();
     git(&tree, &["add", "b.txt"]);
     git(&tree, &["commit", "-q", "-m", "task work"]);
@@ -866,10 +888,16 @@ async fn checkout_facts_describe_branches_without_changing_the_repository() {
     }
     std::fs::write(tree.join("b.txt"), "changed\n").unwrap();
     let facts = checkout_facts(&root, &tree, &mut reader).await;
-    assert!(facts.contains("Uncommitted changes in the task folder: yes\n"), "{facts}");
+    assert!(
+        facts.contains("Uncommitted changes in the task folder: yes\n"),
+        "{facts}"
+    );
     // The project folder itself: no comparison with its own branch.
     let facts = checkout_facts(&root, &root, &mut reader).await;
-    assert!(facts.starts_with("Task folder: the project folder\nTask branch: main at commit "), "{facts}");
+    assert!(
+        facts.starts_with("Task folder: the project folder\nTask branch: main at commit "),
+        "{facts}"
+    );
     assert!(!facts.contains("Against main"), "{facts}");
     // Nothing was written: the same refs, and the same status apart from the owner-like edit above.
     assert_eq!(git(&root, &["for-each-ref"]), refs);

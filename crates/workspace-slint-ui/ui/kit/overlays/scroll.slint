@@ -6,18 +6,34 @@ import { FocusLine, InputModality } from "../../focus.slint";
 export component KitScroller inherits Rectangle {
     in property <string> label: "Scrollable content";
     in property <bool> narrow;
+    // `scrollbar-width: thin`: the engine's own thin bar (10 px, a painted track, a 6 px
+    // mid-grey thumb and a step arrow at each end) in place of the styled 11 px one.
+    in property <bool> thin;
+    // CSS overflow-y:auto with equal padding inside the scrollable viewport.
+    in property <bool> auto-gutter;
     in property <bool> touch-layout;
     in property <length> inline-gap: Metrics.inset;
     in property <length> block-gap: 0px;
     in property <length> item-gap: 0px;
     out property <length> offset: -view.content-y;
-    out property <length> track-width: touch-layout ? Metrics.phone-scroll-track
-        : narrow ? Metrics.narrow-scroll-track : Metrics.scroll-track;
-    out property <length> content-width: max(0px, view.width - inline-gap - Metrics.scroll-end-padding(inline-gap, track-width));
+    out property <length> track-width: auto-gutter && !measured-overflow ? 0px : touch-layout ? Metrics.phone-scroll-track
+        : thin ? Metrics.thin-scroll-track : narrow ? Metrics.narrow-scroll-track : Metrics.scroll-track;
+    // The thin bar's step arrows take the track's ends; the thumb travels between them.
+    private property <length> arrow: root.thin ? Metrics.thin-scroll-arrow : 0px;
+    private property <length> end-padding: auto-gutter ? inline-gap : Metrics.scroll-end-padding(inline-gap, track-width);
+    out property <length> content-width: max(0px, view.width - inline-gap - end-padding);
     out property <bool> can-scroll: scroll-range > 0px;
+    // Update after layout: text wrapping already depends on viewport width. A view that
+    // overflows from its first layout reports no change, so the start reads it too.
+    private property <bool> measured-overflow;
+    init => { measured-overflow = can-scroll; }
+    changed can-scroll => { measured-overflow = can-scroll; }
     out property <length> natural-height: content.preferred-height;
+    // How far the view can scroll now (its laid-out content less its height); it can lag
+    // behind natural-height while a long list is still being laid out.
+    out property <length> range: scroll-range;
     private property <length> scroll-range: max(0px, view.content-height - view.height);
-    private property <length> thumb-inset: narrow ? Metrics.narrow-scroll-thumb-inset : Metrics.scroll-thumb-inset;
+    private property <length> thumb-inset: narrow || thin ? Metrics.narrow-scroll-thumb-inset : Metrics.scroll-thumb-inset;
     accessible-role: groupbox;
     accessible-label: label;
     forward-focus: keys;
@@ -61,7 +77,7 @@ export component KitScroller inherits Rectangle {
                 height: self.preferred-height;
                 spacing: root.item-gap;
                 padding-left: root.inline-gap;
-                padding-right: Metrics.scroll-end-padding(root.inline-gap, root.track-width);
+                padding-right: root.end-padding;
                 padding-top: root.block-gap;
                 padding-bottom: root.block-gap;
                 @children
@@ -74,16 +90,43 @@ export component KitScroller inherits Rectangle {
         x: parent.width - self.width;
         width: root.track-width;
         visible: root.track-width > 0px && root.can-scroll;
+        background: root.thin ? Theme.thin-scroll-track : transparent;
         accessible-role: none;
+        // The room the thumb travels in: the track less its arrows (the thin bar keeps
+        // no inset at the ends; the styled bar keeps its thumb inset there).
+        property <length> lane-top: root.thin ? root.arrow : root.thumb-inset;
+        property <length> lane: max(0px, self.height - 2 * self.lane-top);
+        if root.thin: Path {
+            x: (parent.width - self.width) / 2;
+            y: (root.arrow - self.height) / 2;
+            width: 6px;
+            height: 3px;
+            viewbox-width: 6;
+            viewbox-height: 3;
+            commands: "M 0 3 L 3 0 L 6 3 Z";
+            fill: Theme.thin-scroll-thumb;
+            stroke-width: 0px;
+        }
+        if root.thin: Path {
+            x: (parent.width - self.width) / 2;
+            y: parent.height - root.arrow + (root.arrow - self.height) / 2;
+            width: 6px;
+            height: 3px;
+            viewbox-width: 6;
+            viewbox-height: 3;
+            commands: "M 0 0 L 6 0 L 3 3 Z";
+            fill: Theme.thin-scroll-thumb;
+            stroke-width: 0px;
+        }
         thumb := Rectangle {
             x: root.thumb-inset;
             width: max(0px, parent.width - 2 * self.x);
-            height: min(max(0px, parent.height - 2 * root.thumb-inset), max(Metrics.scroll-thumb-min,
-                parent.height * view.height / max(view.content-height, 1px) - 2 * root.thumb-inset));
-            y: root.thumb-inset + max(0px, parent.height - 2 * root.thumb-inset - self.height)
+            height: min(track.lane, max(root.thin ? Metrics.thin-scroll-thumb-min : Metrics.scroll-thumb-min,
+                track.height * view.height / max(view.content-height, 1px) - 2 * track.lane-top));
+            y: track.lane-top + max(0px, track.lane - self.height)
                 * root.offset / max(root.scroll-range, 1px);
-            border-radius: Metrics.scroll-thumb-radius;
-            background: Theme.scroll-thumb;
+            border-radius: root.thin ? self.width / 2 : Metrics.scroll-thumb-radius;
+            background: root.thin ? Theme.thin-scroll-thumb : Theme.scroll-thumb;
         }
         TouchArea {
             enabled: track.visible;
@@ -94,7 +137,12 @@ export component KitScroller inherits Rectangle {
             pointer-event(event) => {
                 if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
                     InputModality.pointer-pressed();
-                    if (self.mouse-y >= thumb.y && self.mouse-y <= thumb.y + thumb.height) {
+                    // The thin bar's step arrows scroll by one line's step.
+                    if (root.thin && self.mouse-y < root.arrow) {
+                        root.scroll-to(root.offset - 40px);
+                    } else if (root.thin && self.mouse-y > track.height - root.arrow) {
+                        root.scroll-to(root.offset + 40px);
+                    } else if (self.mouse-y >= thumb.y && self.mouse-y <= thumb.y + thumb.height) {
                         self.dragging = true;
                         self.press-y = self.mouse-y;
                         self.start-at = root.offset;
@@ -102,7 +150,7 @@ export component KitScroller inherits Rectangle {
                         root.scroll-to(root.offset + (self.mouse-y < thumb.y ? -view.height : view.height));
                     }
                 } else if (event.kind == PointerEventKind.move && self.dragging) {
-                    let travel = track.height - 2 * root.thumb-inset - thumb.height;
+                    let travel = track.height - 2 * (root.thin ? root.arrow : root.thumb-inset) - thumb.height;
                     if (travel > 0px) {
                         root.scroll-to(self.start-at + root.scroll-range * (self.mouse-y - self.press-y) / travel);
                     }

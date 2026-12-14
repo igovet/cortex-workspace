@@ -6,7 +6,7 @@
 import type { CommandOutputRef } from "@cortex/workspace-domain";
 import { presentToolSemantics, readableToolName } from "@cortex/workspace-domain/tool-presentation";
 import { isBatch, requestedReads, toolTarget } from "./tool-details";
-import { chatToolIcon, nativeRow, scriptRow, summarizeToolRun } from "@cortex/workspace-domain/worker-panel-groups";
+import { chatToolIcon, linkedScriptEvents, nativeRow, scriptRow, summarizeToolRun } from "@cortex/workspace-domain/worker-panel-groups";
 import type { ScriptCall } from "@cortex/workspace-domain/tool-presentation";
 import { isHiddenOperation, isPlumbingOperation } from "@cortex/workspace-domain/timeline-visibility";
 // Framework-free domain presentation keeps both clients' rows consistent without importing a host plugin.
@@ -91,11 +91,13 @@ function readStep(text: string): DisplayStep | null {
       if (typeof value[key] === "string") out[key] = key === "title" ? bareTitle(value[key]) : value[key];
     if (value.lazy === true && Number.isSafeInteger(value.rowSeq) && value.rowSeq > 0) { out.lazy = true; out.rowSeq = value.rowSeq; }
     for (const key of ["editAdd", "editDel"] as const) if (Number.isSafeInteger(value[key]) && value[key] >= 0) out[key] = value[key];
-    if (value.script === true) out.script = true;
+    // Older worker snapshots can lack the script marker when the projection
+    // had no calls to list. Match the service's wrapper shape, never its code.
+    if (value.script === true || (out.kind === "other" && out.title === "execute" && !out.command)) out.script = true;
     if (Array.isArray(value.calls)) {
       const calls = value.calls.slice(0, 12).filter((c: any) => c && typeof c.tool === "string" && c.tool).map((c: any): ScriptCall => {
         const call: ScriptCall = { tool: c.tool };
-        for (const key of ["server", "path", "command", "query", "ref"] as const) if (typeof c[key] === "string" && c[key]) call[key] = c[key];
+        for (const key of ["server", "path", "command", "query", "ref"] as const) if (typeof c[key] === "string" && c[key].trim()) call[key] = c[key];
         if (c.source === "linked" || c.source === "script") call.source = c.source;
         return call;
       });
@@ -135,8 +137,12 @@ export function editDiff(d: Pick<DisplayStep, "oldText" | "newText">): EditDiff 
   const before = old.slice(Math.max(0, head - 3), head), after = old.slice(old.length - tail, old.length - tail + 3);
   return { add: added.length, del: removed.length, lines: [...before.map(l => ` ${l}`), ...removed.map(l => `-${l}`), ...added.map(l => `+${l}`), ...after.map(l => ` ${l}`)] };
 }
-/** The project folder itself, as a read names it (`.`): it reads as words, never as a one-character link. */
-export const isProjectRoot = (path?: string) => path !== undefined && /^\.?\/?$/.test(path.trim());
+/** The project folder itself, as a read names it (`.` or `./`). A bare `/` is
+ * the host filesystem root and must never be presented as the task project. */
+export const isProjectRoot = (path?: string) => {
+  const value = path?.trim();
+  return value === "." || value === "./";
+};
 export const PROJECT_ROOT = "project root";
 
 /** The kinds and icons of the reference chat's rows (workspace-domain/worker-panel-groups.ts): eye for reads, pencil for edits, a terminal for commands. */
@@ -152,17 +158,19 @@ export function stepWords(v: Pick<StepView, "label" | "target">): string {
 }
 
 /** The rows an OpenCode Code Mode script made, each exactly as the same call made directly would read. */
-export function scriptCallViews(d: DisplayStep): StepView[] {
+export function scriptCallViews(d: DisplayStep): (StepView & { confirmed: boolean })[] {
   return (d.calls ?? []).map(call => {
     const row = scriptRow([call]);
-    return { kind: row.kind, icon: ICONS[row.kind], label: row.action, target: row.target, detail: null };
+    const target = row.kind === "read" && isProjectRoot(row.target) ? PROJECT_ROOT : row.target;
+    return { ...view(row.kind, row.action, target), confirmed: call.source === "linked" };
   });
 }
 
 export function viewOfDetail(d: DisplayStep): StepView {
   if (d.script) {
-    // The wrapper collapses into what the script did; its code and result stay in the opened detail.
+    // One wrapper owns the status, code and result shared by its calls.
     const row = scriptRow(d.calls ?? []);
+    if (!d.calls?.length && d.status !== "completed") return { ...view("other", "Script", "", d), source: d.title };
     return { ...view(row.kind, row.action, row.kind === "read" && isProjectRoot(row.target) ? PROJECT_ROOT : row.target, d), source: d.title };
   }
   // Adapt only the service's selected display fields, never raw protocol payloads.
@@ -203,11 +211,17 @@ export const stepLabel = (s: DisplayStep) => viewOfDetail(s).label;
 export function summarizeSteps(steps: readonly StepView[]): string {
   const other = steps.filter(s => !isBatch(s.detail?.title ?? s.source ?? s.label));
   const batches = steps.length - other.length;
-  const summary = summarizeToolRun(other.map((s, id) => ({
-    ...(s.event ?? { type: "tool_call", text: "", createdAt: "", title: s.label,
+  const events: PresentedEvent[] = [];
+  for (const s of other) {
+    if (s.detail?.script) {
+      for (const event of linkedScriptEvents(s.detail.calls ?? [])) events.push({ ...event, id: events.length });
+      continue;
+    }
+    events.push({ ...(s.event ?? { type: "tool_call", text: "", createdAt: "", title: s.label,
       tool_kind: s.kind === "shell" ? "execute" : s.kind,
-      raw_input: s.kind === "shell" ? {command:s.target} : {path:s.target} }), id,
-  })));
+      raw_input: s.kind === "shell" ? {command:s.target} : {path:s.target} }), id: events.length });
+  }
+  const summary = summarizeToolRun(events) || (!batches && other.length ? "Script activity" : "");
   if (!batches) return summary;
   const label = `Requested ${batches} read batch${batches === 1 ? "" : "es"}`;
   return summary ? `${summary}, ${label.toLowerCase()}` : label;

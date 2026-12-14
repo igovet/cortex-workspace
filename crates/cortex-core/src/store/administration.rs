@@ -1,6 +1,6 @@
 //! Owner-local inspection and confirmed removal of one home store.
-use super::{location, locks, migration, schema, ProjectKey, StoreRoot};
-use crate::{error::refuse, CoreError, CoreResult};
+use super::{ProjectKey, StoreRoot, location, locks, migration, schema};
+use crate::{CoreError, CoreResult, error::refuse};
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use std::{

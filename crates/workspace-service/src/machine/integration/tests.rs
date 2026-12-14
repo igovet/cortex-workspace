@@ -1768,14 +1768,24 @@ async fn an_update_conflict_is_the_tasks_own_and_abort_returns_the_reviewed_tree
     assert_eq!(saved["merge"]["finishUpdate"]["target"], "main");
     assert_eq!(saved["merge"]["finishUpdate"]["origin"], "update");
     assert!(saved["merge"]["finishUpdate"]["confirmation"].is_null());
-    assert!(refused.message.contains("coordinator"), "{}", refused.message);
+    assert!(
+        refused.message.contains("coordinator"),
+        "{}",
+        refused.message
+    );
     let request = crate::machine::merge_control::finish_update_request(&saved, "p1", "e1")
         .expect("an owner update conflict is handed to the coordinator");
     assert_eq!(request["action"], "handoff_merge");
     assert_eq!(request["conflictId"], saved["merge"]["conflictId"]);
     let text = request["text"].as_str().unwrap();
-    assert!(text.starts_with("The owner asked to update this task branch from main"), "{text}");
-    assert!(text.contains("mechanical") && text.contains("recommendation"), "{text}");
+    assert!(
+        text.starts_with("The owner asked to update this task branch from main"),
+        "{text}"
+    );
+    assert!(
+        text.contains("mechanical") && text.contains("recommendation"),
+        "{text}"
+    );
     // The task's Abort merge puts back the reviewed tree, and with it a current result.
     let mut product = super::super::native::product(&env.state, "p1").unwrap();
     let lock = Lock::new(&env.state, "machine.lock").unwrap();
@@ -2526,24 +2536,28 @@ async fn an_owner_git_action_waits_for_a_background_fetch_but_not_for_a_merge() 
 }
 
 /// Deleting the worktree folder is offered when its only local work is the accepted result
-/// that Finish commits first; ignored files, other edits or a committed acceptance are not.
+/// that Finish commits first; other tracked or untracked edits and a committed acceptance are not.
 #[tokio::test]
 async fn the_folder_can_go_when_its_only_local_work_is_the_accepted_result() {
     let env = Env::new("cleanup-after-commit");
-    let (wt, mut record) = accepted_worktree(&env);
+    let (wt, record) = accepted_worktree(&env);
     let all_local = |record: Value| async move {
         crate::machine::task_facts_git::accepted_result_is_all_local_work(&record, &mut Git::new())
             .await
     };
-    // The fixture keeps an ignored file, which a commit never takes.
-    assert!(!all_local(record.clone()).await);
-    fs::remove_file(wt.join("ignored.log")).unwrap();
-    record["acceptedRevision"] =
-        json!(crate::machine::legacy_source::capture_for_acceptance(&wt).unwrap());
+    // The fixture keeps a gitignored file. A commit never takes it, and after a confirmed
+    // Finish merge the folder goes with it, so an ignored leftover is not local work.
+    assert!(wt.join("ignored.log").is_file());
+    assert_eq!(git(&wt, &["check-ignore", "ignored.log"]), "ignored.log");
     assert!(all_local(record.clone()).await);
+    // A committed acceptance is already integrated, so cleanup does not claim to commit it again.
     let mut committed = record.clone();
     committed["acceptance"]["committedDigest"] = json!("x");
     assert!(!all_local(committed).await);
+    // Unrelated untracked and tracked work still blocks the folder.
+    fs::write(wt.join("stray.txt"), "unrelated\n").unwrap();
+    assert!(!all_local(record.clone()).await);
+    fs::remove_file(wt.join("stray.txt")).unwrap();
     fs::write(wt.join("a.txt"), "edited after acceptance\n").unwrap();
     assert!(!all_local(record).await);
 }
@@ -2567,8 +2581,39 @@ async fn a_finish_confirmation_follows_a_moving_target_twice_then_is_released() 
             "message":"Owner squash","deleteWorktree":false});
         if cycle > 1 {
             // The runtime's own run of the same confirmation after a fresh result.
-            params["finishConfirmation"] = reference.clone();
-            product["tasks"]["t1"]["acceptance"] = json!({"version":"3","digest":"d"});
+            let record = &mut product["tasks"]["t1"];
+            record["status"] = json!("ready_to_merge");
+            record["merge"]["freshChecks"]["state"] = json!("requested");
+            record["acceptance"] = json!({"version":"3","digest":"d",
+                "acceptedBy":"runtime","finishConfirmation":reference});
+            let current = finish_update::armed(record).unwrap().clone();
+            params = finish_update::squash_request("t1", &json!("d"), &current);
+            finish_update::validate_squash(record, &params).unwrap();
+            if cycle == 3 {
+                // The last permitted cycle waited for a writer. A queue
+                // handoff cannot reset the original confirmation's budget.
+                settings::write_json(&product_path(&env.state, "p1").unwrap(), &product).unwrap();
+                fs::write(env.root.join("a.txt"), "writer change\n").unwrap();
+                assert!(matches!(
+                    admit_beside(&env, &wt, &params).await,
+                    beside::Admission::Queued(_)
+                ));
+                product = crate::machine::native::product(&env.state, "p1").unwrap();
+                let record = &product["tasks"]["t1"];
+                params = beside::request("t1", beside::waiting(record).unwrap());
+                assert_eq!(params["finishConfirmation"], reference);
+                finish_update::validate_squash(record, &params).unwrap();
+                assert!(!finish_update::release(
+                    &env.root,
+                    &env.state,
+                    "p1",
+                    "t1",
+                    &current,
+                    "late refusal"
+                )
+                .unwrap());
+                git(&env.root, &["checkout", "-q", "--", "a.txt"]);
+            }
         }
         let plan = effects::Plan {
             root: &env.root,
@@ -2623,6 +2668,46 @@ async fn a_finish_confirmation_follows_a_moving_target_twice_then_is_released() 
         product =
             settings::read_json(&product_path(&env.state, "p1").unwrap(), Value::Null).unwrap();
     }
+}
+
+#[tokio::test]
+async fn queued_finish_revalidates_its_parent_and_cancellation_releases_both() {
+    let env = Env::new("queued-finish");
+    let (wt, mut record) = accepted_worktree(&env);
+    let confirmation = json!({"state":"armed","ref":"fc-1","cycle":1,
+        "targetBranch":"main","message":"Owner squash","deleteWorktree":false});
+    record["merge"] = json!({"finishUpdate":{"confirmation":confirmation},
+        "finished":true,"freshChecks":{"state":"requested"}});
+    record["status"] = json!("ready_to_merge");
+    record["acceptance"]["acceptedBy"] = json!("runtime");
+    record["acceptance"]["finishConfirmation"] = json!("fc-1");
+    let params =
+        finish_update::squash_request("t1", &record["acceptance"]["digest"], &confirmation);
+    beside_product(&env, record);
+    fs::write(env.root.join("a.txt"), "writer change\n").unwrap();
+    admit_beside(&env, &wt, &params).await;
+    let saved = env.overlay();
+    let queued = beside::waiting(&saved).unwrap();
+    let request = beside::request("t1", queued);
+    for (field, changed) in [
+        ("state", json!("released")),
+        ("cycle", json!(2)),
+        ("ref", json!("fc-2")),
+        ("message", json!("Other")),
+    ] {
+        let mut current = saved.clone();
+        current["merge"]["finishUpdate"]["confirmation"][field] = changed;
+        env.save(current);
+        assert_eq!(
+            env.run(request.clone()).await.unwrap_err().code,
+            "stale_result"
+        );
+    }
+    env.save(saved.clone());
+    beside::cancel(&env.root, "p1", &env.state, &cancellation(&queued["ref"])).unwrap();
+    assert!(beside::waiting(&env.overlay()).is_none());
+    assert!(finish_update::armed(&env.overlay()).is_none());
+    assert_eq!(env.run(params).await.unwrap_err().code, "stale_result");
 }
 
 /// The runtime accepts under the owner's confirmation only a head that is exactly the
@@ -2724,14 +2809,16 @@ fn a_finish_confirmation_is_released_only_by_its_own_reference() {
         &json!({"tasks":{"t1":record}}),
     )
     .unwrap();
-    assert!(finish_update::armed(&env.overlay()).is_some());
-    assert!(!finish_update::release(&env.root, &env.state, "p1", "t1", "fc-2", "x").unwrap());
+    let armed = finish_update::armed(&env.overlay()).unwrap().clone();
+    let mut stale = armed.clone();
+    stale["ref"] = json!("fc-2");
+    assert!(!finish_update::release(&env.root, &env.state, "p1", "t1", &stale, "x").unwrap());
     assert!(finish_update::release(
         &env.root,
         &env.state,
         "p1",
         "t1",
-        "fc-1",
+        &armed,
         "integration_conflict"
     )
     .unwrap());
@@ -2739,7 +2826,7 @@ fn a_finish_confirmation_is_released_only_by_its_own_reference() {
     assert_eq!(confirmation["state"], "released");
     assert_eq!(confirmation["reason"], "integration_conflict");
     assert!(finish_update::armed(&env.overlay()).is_none());
-    assert!(!finish_update::release(&env.root, &env.state, "p1", "t1", "fc-1", "again").unwrap());
+    assert!(!finish_update::release(&env.root, &env.state, "p1", "t1", &armed, "again").unwrap());
 }
 
 /// A squash while another task is still writing the target checkout.
@@ -2787,6 +2874,7 @@ async fn admit_beside(env: &Env, wt: &Path, params: &Value) -> beside::Admission
             target: "main",
             source: "task",
             params,
+            record: &env.overlay(),
         },
         "t2",
         &mut Git::new(),
@@ -2830,7 +2918,10 @@ async fn a_squash_that_shares_no_file_with_the_active_task_runs_beside_its_uncom
     assert_eq!(git(&env.root, &["show", "main:a.txt"]), "accepted change");
     // Only the squash's files are in the commit; the writer's files are exactly as left.
     let committed = git(&env.root, &["show", "--name-only", "--format=", "main"]);
-    assert!(!committed.contains("other.txt") && !committed.contains("staged.txt"), "{committed}");
+    assert!(
+        !committed.contains("other.txt") && !committed.contains("staged.txt"),
+        "{committed}"
+    );
     assert_eq!(
         fs::read_to_string(env.root.join("other.txt")).unwrap(),
         "writer untracked\n"
@@ -2852,7 +2943,7 @@ async fn a_squash_over_files_the_active_task_writes_waits_and_then_runs_after_th
     let mut product = beside_product(&env, record);
     // The other task has uncommitted changes to a file the squash also changes.
     fs::write(env.root.join("a.txt"), "writer change\n").unwrap();
-    let params = json!({"confirmed":true,"taskId":"t1","digest":"d","method":"squash",
+    let params = json!({"confirmed":true,"taskId":"t1","digest":"d","method":"squash","requestId":"owner-1",
         "message":"Owner squash","deleteWorktree":true});
     let verified = json!({"resultId":"r1","version":2});
     let before = git(&env.root, &["rev-parse", "main"]);
@@ -2880,8 +2971,19 @@ async fn a_squash_over_files_the_active_task_writes_waits_and_then_runs_after_th
     );
     // Asked again while still held, it stays one queued squash.
     let reference = queued["ref"].clone();
-    admit_beside(&env, &wt, &params).await;
+    let request = beside::request("t1", queued);
+    assert_eq!(env.run(params.clone()).await.unwrap(), reply);
+    admit_beside(&env, &wt, &request).await;
     assert_eq!(beside::waiting(&env.overlay()).unwrap()["ref"], reference);
+    assert_eq!(
+        beside::request("t1", beside::waiting(&env.overlay()).unwrap()),
+        request
+    );
+    // The owner command has a receipt. Its eventual Git dispatch does not.
+    assert_eq!(
+        fs::read_dir(env.state.join("operations")).unwrap().count(),
+        1
+    );
     // The files are released: the same squash now runs and uses the queue up.
     git(&env.root, &["checkout", "-q", "--", "a.txt"]);
     let found = match admit_beside(&env, &wt, &params).await {
@@ -2896,6 +2998,197 @@ async fn a_squash_over_files_the_active_task_writes_waits_and_then_runs_after_th
     assert_eq!(git(&env.root, &["show", "main:a.txt"]), "accepted change");
     assert_eq!(env.overlay()["merge"]["queuedSquash"]["state"], "used");
     assert!(beside::waiting(&env.overlay()).is_none());
+}
+
+async fn waiting_squash(env: &Env) -> Value {
+    let digest = env.evidence(&[]).await;
+    let queued = json!({"ref":"qs-1","requestId":"qs-1","state":"waiting","digest":digest,
+        "message":"Confirmed merge","deleteWorktree":false,"targetBranch":"main"});
+    env.save(record(
+        env,
+        &digest,
+        json!({"merge":{"queuedSquash":queued}}),
+    ));
+    beside::request("t1", &queued)
+}
+
+fn cancellation(reference: &Value) -> Value {
+    json!({"taskId":"t1","requestId":"withdraw","method":"release_queued","queuedSquashRef":reference})
+}
+
+#[tokio::test]
+async fn queued_squash_owner_and_cancel_replays_do_not_create_or_cancel_another_queue() {
+    let env = Env::new("queued-redelivery");
+    let (wt, record) = accepted_worktree(&env);
+    beside_product(&env, record);
+    fs::write(env.root.join("a.txt"), "still held\n").unwrap();
+    let mut params = squash("d");
+    admit_beside(&env, &wt, &params).await;
+    let first = env.overlay()["merge"]["queuedSquash"]["ref"].clone();
+    let cancel = cancellation(&first);
+    let withdrawn = beside::cancel(&env.root, "p1", &env.state, &cancel).unwrap();
+    assert_eq!(
+        env.run(params.clone()).await.unwrap_err().code,
+        "stale_result"
+    );
+    assert!(beside::waiting(&env.overlay()).is_none());
+    params["requestId"] = json!("two");
+    admit_beside(&env, &wt, &params).await;
+    let second = env.overlay();
+    assert_ne!(second["merge"]["queuedSquash"]["ref"], first);
+    assert_eq!(
+        beside::cancel(&env.root, "p1", &env.state, &cancel).unwrap(),
+        withdrawn
+    );
+    let mut stale_cancel = cancel;
+    stale_cancel["requestId"] = json!("withdraw-again");
+    assert_eq!(
+        beside::cancel(&env.root, "p1", &env.state, &stale_cancel)
+            .unwrap_err()
+            .code,
+        "stale_result"
+    );
+    assert_eq!(env.overlay(), second);
+}
+
+#[tokio::test]
+async fn queued_squash_rejects_cancelled_replaced_or_changed_confirmations_before_git() {
+    let env = Env::new("queued-stale");
+    let request = waiting_squash(&env).await;
+    let snapshot = env.overlay();
+    let head = env.base_revision();
+    let cancel = beside::cancel(
+        &env.root,
+        "p1",
+        &env.state,
+        &cancellation(&request["queuedSquashRef"]),
+    )
+    .unwrap();
+    assert_eq!(cancel["released"], true);
+    assert_eq!(
+        env.run(request.clone()).await.unwrap_err().code,
+        "stale_result"
+    );
+    assert_eq!(env.overlay()["merge"]["queuedSquash"]["state"], "released");
+    for (field, changed) in [
+        ("ref", json!("qs-2")),
+        ("targetBranch", json!("other")),
+        ("message", json!("Changed")),
+        ("deleteWorktree", json!(true)),
+        ("digest", json!("changed")),
+    ] {
+        let mut current = snapshot.clone();
+        current["merge"]["queuedSquash"][field] = changed;
+        env.save(current);
+        assert_eq!(
+            env.run(request.clone()).await.unwrap_err().code,
+            "stale_result",
+            "{field}"
+        );
+    }
+    assert_eq!(env.base_revision(), head);
+    assert_eq!(
+        fs::read_dir(env.state.join("operations")).unwrap().count(),
+        1
+    );
+    // The exact waiting confirmation alone can complete.
+    env.save(snapshot);
+    assert_eq!(env.run(request).await.unwrap()["done"], true);
+    assert_eq!(env.overlay()["merge"]["queuedSquash"]["state"], "used");
+    assert_ne!(env.base_revision(), head);
+}
+
+#[tokio::test]
+async fn queued_squash_reconciles_dispatch_before_rechecking_git_or_cancelling() {
+    use crate::machine::ledger::{Begin, Intent};
+    let env = Env::new("queued-dispatched");
+    let request = waiting_squash(&env).await;
+    let Begin::Run(intent) = Intent::begin(
+        &env.state,
+        "product.integrate",
+        "p1",
+        Some(&env.root),
+        &request,
+    )
+    .unwrap() else {
+        panic!("expected first dispatch")
+    };
+    // Crash window after durable dispatch, before any recorded result. New
+    // checkout facts would lead to a drift refusal if inspected first.
+    fs::write(env.root.join("a.txt"), "interrupted\n").unwrap();
+    let head = env.base_revision();
+    let resumed = beside::request("t1", beside::waiting(&env.overlay()).unwrap());
+    assert_eq!(resumed, request);
+    assert_eq!(
+        env.run(resumed.clone()).await.unwrap_err().code,
+        "outcome_unknown"
+    );
+    assert_eq!(
+        beside::cancel(
+            &env.root,
+            "p1",
+            &env.state,
+            &cancellation(&request["queuedSquashRef"])
+        )
+        .unwrap_err()
+        .code,
+        "outcome_unknown"
+    );
+    intent
+        .finish(&env.state, &json!({"ok":false,"code":"git_timeout"}))
+        .unwrap();
+    assert_eq!(env.run(resumed).await.unwrap_err().code, "outcome_unknown");
+    assert!(beside::release(
+        &env.root,
+        &env.state,
+        "p1",
+        "t1",
+        "qs-1",
+        Some("git_timeout")
+    )
+    .unwrap());
+    let saved = env.overlay();
+    assert_eq!(saved["merge"]["queuedSquash"]["state"], "unknown");
+    assert_eq!(saved["merge"]["queuedSquash"]["reason"], "git_timeout");
+    assert!(beside::waiting(&saved).is_none());
+    assert_eq!(env.base_revision(), head);
+    // The original Git dispatch and the owner's refused cancellation.
+    assert_eq!(
+        fs::read_dir(env.state.join("operations")).unwrap().count(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn queued_squash_without_a_stable_dispatch_key_requires_inspection() {
+    let env = Env::new("queued-legacy");
+    waiting_squash(&env).await;
+    let mut record = env.overlay();
+    let queued = &mut record["merge"]["queuedSquash"];
+    queued.as_object_mut().unwrap().remove("requestId");
+    let request = beside::request("t1", queued);
+    env.save(record);
+    assert_eq!(env.run(request).await.unwrap_err().code, "outcome_unknown");
+    assert!(!env.state.join("operations").exists());
+}
+
+#[test]
+fn queued_squash_history_excludes_live_or_unconfirmed_merges() {
+    assert!(!beside::history_only(&json!({"merge":{"queuedSquash":{
+        "state":"released","reason":"machine_refused"
+    }}})));
+    for state in ["released", "used", "waiting", "unknown"] {
+        let mut record = json!({"merge":{"queuedSquash":{"state":state}}});
+        assert_eq!(
+            beside::history_only(&record),
+            matches!(state, "released" | "used")
+        );
+        record["conflict"] = json!("resolving");
+        assert!(!beside::history_only(&record));
+        record["conflict"] = json!("none");
+        record["merge"]["gitState"] = json!("unknown");
+        assert!(!beside::history_only(&record));
+    }
 }
 
 #[tokio::test]

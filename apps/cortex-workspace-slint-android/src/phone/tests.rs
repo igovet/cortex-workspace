@@ -209,7 +209,29 @@ async fn pairing_waits_for_owner_then_loads_projects_and_reopens_from_private_st
     assert_eq!(ui.get_projects().row_count(), 2);
     refuse.store(false, Ordering::Relaxed);
     peer.change_projects();
-    ui.invoke_retry();
+    // Two pushes arriving before the refresh deadline share a single trailing read.
+    {
+        use workspace_client_core::{client::SubscriptionId, model::RefreshReason};
+        let mut state = phone.borrow_mut();
+        let home = state.home.as_mut().unwrap();
+        assert!(home.subscribed);
+        let machine = home.session.machine.clone();
+        let connection_generation = home.generation.unwrap();
+        let invalidate = || ClientEvent::Subscription {
+            subscription: SubscriptionId(1),
+            input: Box::new(StoreInput::Invalidate {
+                scope: ReadScope::Machine(machine.clone()),
+                connection_generation,
+                reason: RefreshReason::Invalidated,
+            }),
+        };
+        assert!(home.event(&ui, invalidate()));
+        let due = home.refresh_after.unwrap();
+        assert!(home.event(&ui, invalidate()));
+        assert_eq!(home.refresh_after, Some(due));
+        assert!(!home.attention_ready);
+        home.refresh_after = Some(Instant::now());
+    }
     reach(&ui, &phone, || {
         !ui.get_loading() && ui.get_projects().row_count() == 1
     })

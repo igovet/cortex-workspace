@@ -98,9 +98,17 @@ fn an_oversized_digest_is_cut_with_a_marker_naming_the_original_size_and_source(
         "{digest}"
     );
     assert_eq!(digest["truncated"], true);
-    assert!(digest["truncated_detail"]["original_characters"].as_u64().unwrap() > 1_500);
+    assert!(
+        digest["truncated_detail"]["original_characters"]
+            .as_u64()
+            .unwrap()
+            > 1_500
+    );
     assert_eq!(digest["truncated_detail"]["source"]["report_id"], ID);
-    assert!(!digest["truncated_detail"]["dropped"].as_array().unwrap().is_empty());
+    assert!(!digest["truncated_detail"]["dropped"]
+        .as_array()
+        .unwrap()
+        .is_empty());
 }
 
 fn required_entry() -> Value {
@@ -136,8 +144,18 @@ fn the_digest_receipt_satisfies_a_whole_report_except_its_essential_sections() {
     let s = p.open();
     seed(&s, done_result());
     let coverage = |channel: &str| {
-        s.read(|db| required_reports::read_coverage(db, "t", "a2", channel, "x1", &required_entry(), Some(500)))
-            .unwrap()
+        s.read(|db| {
+            required_reports::read_coverage(
+                db,
+                "t",
+                "a2",
+                channel,
+                "x1",
+                &required_entry(),
+                Some(500),
+            )
+        })
+        .unwrap()
     };
     // Without a receipt the whole report must be read.
     let none = coverage("c1");
@@ -195,15 +213,28 @@ fn older_owner_messages_are_ids_with_one_line_summaries_and_the_newest_stay_whol
     TaskMachine::new(&s).create("t", "Goal", "owner").unwrap();
     s.write(|db| {
         for n in 0..6 {
-            lifecycle::event_tx(db, "t", "USER_STEERING", json!({"text":format!("Message {n}: {}", "x".repeat(900))}))?;
+            lifecycle::event_tx(
+                db,
+                "t",
+                "USER_STEERING",
+                json!({"text":format!("Message {n}: {}", "x".repeat(900))}),
+            )?;
         }
-        lifecycle::event_tx(db, "t", "USER_STEERING", json!({"text":"Short older rule."}))?;
+        lifecycle::event_tx(
+            db,
+            "t",
+            "USER_STEERING",
+            json!({"text":"Short older rule."}),
+        )?;
         Ok(())
     })
     .unwrap();
     let c = s.read(|db| constraints(db, "t")).unwrap();
     assert_eq!(c["owner_messages"].as_array().unwrap().len(), 3);
-    assert!(c["owner_messages"][2]["text"].as_str().unwrap().contains("Short older rule."));
+    assert!(c["owner_messages"][2]["text"]
+        .as_str()
+        .unwrap()
+        .contains("Short older rule."));
     let earlier = c["earlier_owner_messages"].as_array().unwrap();
     assert_eq!(earlier.len(), 4);
     assert!(earlier[0]["summary"].as_str().unwrap().chars().count() <= 120);
@@ -218,22 +249,45 @@ fn a_worker_capsule_lists_owner_messages_by_id_and_stays_within_its_budget() {
     seed(&s, done_result());
     s.write(|db| {
         for n in 0..8 {
-            lifecycle::event_tx(db, "t", "USER_STEERING", json!({"text":format!("Steering {n}: {}", "y".repeat(1_000))}))?;
+            lifecycle::event_tx(
+                db,
+                "t",
+                "USER_STEERING",
+                json!({"text":format!("Steering {n}: {}", "y".repeat(1_000))}),
+            )?;
         }
         Ok(())
     })
     .unwrap();
-    let full = s.read(|db| snapshot_untrimmed_for(db, "t", Some("a2"))).unwrap();
+    let full = s
+        .read(|db| snapshot_untrimmed_for(db, "t", Some("a2")))
+        .unwrap();
     let worker = s.read(|db| snapshot_for(db, "t", Some("a2"))).unwrap();
-    assert!(full["constraints"].as_array().unwrap().iter().any(|r| r["payload"]["text"].is_string() || r["payload"]["text"].is_object()));
+    assert!(full["constraints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["payload"]["text"].is_string() || r["payload"]["text"].is_object()));
     // Owner messages are in the brief, not repeated here: ids and one-line summaries only.
     let index = &worker["constraints"];
     assert!(index["total"].as_u64().unwrap() >= 8);
-    assert!(index["index"][0]["summary"].as_str().unwrap().chars().count() <= 90);
+    assert!(
+        index["index"][0]["summary"]
+            .as_str()
+            .unwrap()
+            .chars()
+            .count()
+            <= 90
+    );
     assert!(!worker.to_string().contains(&"y".repeat(200)));
     assert!(worker["retained_user_messages"]["index"].is_array());
     assert!(worker["retained_decisions"]["index"].is_array());
-    assert_eq!(worker["worker_capsule"]["owner_messages_and_goal"].as_str().is_some(), true);
+    assert_eq!(
+        worker["worker_capsule"]["owner_messages_and_goal"]
+            .as_str()
+            .is_some(),
+        true
+    );
     // The current plan's own node keeps its detail; the capsule is far smaller.
     assert!(worker.to_string().len() < full.to_string().len());
     assert!(worker.to_string().chars().count() <= WORKER_CAPSULE_CHARS);
@@ -309,6 +363,12 @@ fn a_brief_over_budget_sheds_reference_material_and_says_so() {
     assert!(!marker["reduced"].as_array().unwrap().is_empty());
     // The assignment and the owner's words are never reduced.
     assert_eq!(brief["objective"].as_str().unwrap().len(), 2_000);
-    assert_eq!(brief["constraints"]["owner_messages"][0]["text"], "Keep it small.");
-    assert_eq!(brief["constraints"]["owner_decisions"][0]["answer"], "A decision.");
+    assert_eq!(
+        brief["constraints"]["owner_messages"][0]["text"],
+        "Keep it small."
+    );
+    assert_eq!(
+        brief["constraints"]["owner_decisions"][0]["answer"],
+        "A decision."
+    );
 }

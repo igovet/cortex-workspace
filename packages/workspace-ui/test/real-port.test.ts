@@ -23,6 +23,23 @@ const port = (s: ReturnType<typeof service>) => createRealPort({ transport: s.tr
 const loaded = async (s: ReturnType<typeof service>) => { const p = port(s); await p.query("capabilities.get", {}); await p.query("project.snapshot", {}); return p; };
 
 describe("real port", () => {
+  it("keeps an answer across a late decision read and accepts a different question", async () => {
+    const task = wireTask({ executionId: "e", phase: "execution", executionState: "running", runtimeState: "EXECUTING" });
+    const cards = [wireDecision({ version: "9007199254740993", status: "answered", answerText: "Use main", allowedOperations: [] })];
+    const p = await loaded(service([task], cards));
+    const read = async () => {
+      const [update] = await p.query("project.snapshot", {});
+      if (update.scope !== "project") throw Error("Expected project snapshot");
+      return update.slice;
+    };
+    cards[0] = wireDecision({ version: "9007199254740992" });
+    const stale = await read();
+    expect(stale.sessions[0].decisions[0].answer?.text).toBe("Use main");
+    expect(stale.tasks[0].status).toBe("working");
+    cards[0] = wireDecision({ decisionId: "next", questionId: "q2" });
+    expect((await read()).sessions[0].decisions[0]).toMatchObject({ id: "next", answer: null });
+  });
+
   it("registers the four Marketplace operations alongside manual MCP settings", () => {
     expect(MACHINE_OPS.filter(op => op.startsWith("config.mcp.marketplace.")).sort()).toEqual([
       "config.mcp.marketplace.card",
@@ -560,6 +577,17 @@ describe("real port", () => {
       expect(work.overlays["task-1"]).toMatchObject({ reworkEvent: "22", reworkAvailable: false });
       expect(work.overlays["task-1"].result).toBeUndefined();
       expect(work.overlays["task-1"].workerPlan).toBeUndefined();
+    });
+
+    it("binds a shared sprint merge to the owner request id", async () => {
+      const sprint = {id:"sp",projectId:"p",planning:"created",materializedVersion:1,taskIds:[],conversation:[],history:[]};
+      const {p,ready,s} = helper({sprints:[sprint]});
+      await ready();
+      s.answers["machine.call"] = () => ({ok:true,result:{done:true,merged:true}});
+      expect(await p.command(envelope({type:"merge_sprint",sprintId:"sp",confirmed:true},"sprint-attempt"))).toMatchObject({ok:true});
+      expect(s.calls.filter(c => c.operation === "machine.call").at(-1)?.message).toMatchObject({
+        op:"product.integrate",projectId:"p",params:{method:"sprint_merge",sprintId:"sp",confirmed:true,requestId:"sprint-attempt"}
+      });
     });
 
     it("routes sprint controls from held facts without scanning project products", async () => {
@@ -1697,7 +1725,9 @@ describe("real port", () => {
       const {s,p,asked,ready} = helper();
       await ready();
       await p.command(envelope({type:"integrate",taskId:"task-1",method:"squash",confirmed:true,digest:"d",targetBranch:"main",message:"Task",deleteWorktree:true,now:1}));
-      expect(asked.find(a => a.op === "product.integrate")?.params).toMatchObject({deleteWorktree:true});
+      expect(asked.find(a => a.op === "product.integrate")?.params).toMatchObject({requestId:"req-1",deleteWorktree:true});
+      await p.command(envelope({ type:"cancel_queued_merge",taskId:"task-1",queuedSquashRef:"qs-1" }, "req-2"));
+      expect(asked.filter(a => a.op === "product.integrate").at(-1)?.params).toMatchObject({requestId:"req-2",method:"release_queued",queuedSquashRef:"qs-1"});
       s.answers["executions.control"] = () => ({outcome:"partial_effect",message:"Applied: model, effort. Not confirmed: language, mode."});
       expect(await p.command(envelope({type:"set_task_settings",taskId:"task-1",settings:{model:"r"}}))).toMatchObject({ok:false,outcome:"partial_effect",message:expect.stringContaining("Not confirmed: language, mode")});
     });

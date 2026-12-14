@@ -56,9 +56,17 @@ pub const MAX_SET_CYCLES: usize = 6;
 /// The most distinct failure signatures the `set_cycle` rule treats as one repeating set.
 pub const MAX_SET_SIGNATURES: usize = 3;
 
+// Compare the exact argv, including empty arguments and whitespace. The
+// human-readable command in the pause report cannot identify a check.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Check {
+    Command(Vec<String>),
+    Named(String),
+}
+
 struct Failure {
     id: i64,
-    commands: BTreeSet<String>,
+    commands: BTreeSet<Check>,
     digest: Option<String>,
     scenarios: BTreeSet<String>,
 }
@@ -68,7 +76,12 @@ struct Failure {
 fn named_check(check: &Value) -> Option<String> {
     ["name", "check", "kind", "id"]
         .iter()
-        .find_map(|key| check[*key].as_str().map(str::trim).filter(|s| !s.is_empty()))
+        .find_map(|key| {
+            check[*key]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
         .map(|name| format!("check:{name}"))
 }
 
@@ -81,19 +94,22 @@ fn failure(id: i64, payload: &Value) -> Failure {
         .filter(|c| c["argv"].as_array().is_none_or(|a| a.is_empty()))
         .filter(|c| c["exit_code"] != 0 || c["complete"] != true)
         .map(|c| named_check(c).unwrap_or_else(|| "check:unnamed".to_owned()))
-        .chain(payload["check"].as_str().map(|n| format!("check:{}", n.trim())));
+        .chain(
+            payload["check"]
+                .as_str()
+                .map(|n| format!("check:{}", n.trim())),
+        );
     let commands = argvs
         .iter()
         .filter_map(Value::as_array)
-        .map(|argv| {
+        .filter(|argv| !argv.is_empty())
+        .filter_map(|argv| {
             argv.iter()
-                .filter_map(Value::as_str)
-                .map(str::trim)
-                .collect::<Vec<_>>()
-                .join(" ")
+                .map(|arg| arg.as_str().map(str::to_owned))
+                .collect::<Option<Vec<_>>>()
         })
-        .filter(|command| !command.is_empty())
-        .chain(named)
+        .map(Check::Command)
+        .chain(named.map(Check::Named))
         .collect();
     let scenarios = payload["failure_scenarios"]
         .as_array()
@@ -288,7 +304,7 @@ pub fn detect(db: &Connection, task: &str, current: i64) -> CoreResult<Option<Va
         .filter(|f| f.commands == now.commands && f.scenarios == now.scenarios)
         .collect();
     let set_tail: Vec<&Failure> = failures.iter().rev().take(MAX_SET_CYCLES).collect();
-    let mut signatures: Vec<(&BTreeSet<String>, &BTreeSet<String>)> = Vec::new();
+    let mut signatures = Vec::new();
     for f in &set_tail {
         let signature = (&f.commands, &f.scenarios);
         if !signatures.contains(&signature) {
@@ -317,13 +333,21 @@ pub fn detect(db: &Connection, task: &str, current: i64) -> CoreResult<Option<Va
         return Ok(None);
     };
     let digests: BTreeSet<&str> = matched.iter().filter_map(|f| f.digest.as_deref()).collect();
+    let commands: BTreeSet<String> = now
+        .commands
+        .iter()
+        .map(|check| match check {
+            Check::Command(argv) => argv.join(" "),
+            Check::Named(name) => name.clone(),
+        })
+        .collect();
     Ok(Some(json!({
         "rule":rule,
         "failure_event":current,
         "failures":matched.iter().map(|f| f.id).collect::<Vec<_>>(),
         "cycles":failures.len(),
         "signatures":signatures.len(),
-        "commands":now.commands,
+        "commands":commands,
         "digest":now.digest,
         "digests":digests,
         "since":since,

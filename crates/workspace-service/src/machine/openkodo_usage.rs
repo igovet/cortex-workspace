@@ -205,10 +205,7 @@ fn option_map(table: &str, provider: &Value) -> Option<Map<String, Value>> {
     (!merged.is_empty()).then_some(merged)
 }
 
-fn environment_key(
-    provider: &Value,
-    environ: &dyn Fn(&str) -> Option<String>,
-) -> Option<String> {
+fn environment_key(provider: &Value, environ: &dyn Fn(&str) -> Option<String>) -> Option<String> {
     provider["env"]
         .as_array()?
         .iter()
@@ -629,7 +626,9 @@ fn plan_name(response: &Value) -> Option<String> {
     (response["api_version"].as_u64() == Some(1)
         && !plan.is_empty()
         && plan.len() <= 32
-        && plan.chars().all(|c| c.is_ascii_alphanumeric() || c == ' ' || c == '-'))
+        && plan
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == ' ' || c == '-'))
     .then(|| plan.to_owned())
 }
 
@@ -637,7 +636,9 @@ fn plan_name(response: &Value) -> Option<String> {
 pub(crate) fn plan(env: &RouteEnvironment, id: &str) -> Option<String> {
     let providers = providers(&env.home);
     let target = providers.iter().find(|p| p.id == id)?.target()?.to_owned();
-    cached(&env.state, &target)?["plan"].as_str().map(str::to_owned)
+    cached(&env.state, &target)?["plan"]
+        .as_str()
+        .map(str::to_owned)
 }
 
 fn percent(v: &Value) -> Option<f64> {

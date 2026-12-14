@@ -3,14 +3,48 @@
 set -Eeuo pipefail
 umask 022
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
+supervised_target=no
+# A read-only supervisor already supplied private Cargo output. Keep its
+# TMPDIR and skip shared-run cleanup before build-storage.sh touches the mount.
+if [[ $# -gt 0 && $1 != --worktree && ${TMPDIR:-} == "$root"/.tmp/command-* &&
+      ${CARGO_TARGET_DIR:-} == "$TMPDIR/target" && ${CARGO_BUILD_BUILD_DIR:-} == "$TMPDIR/target" ]]; then
+    supervised_target=yes
+    export CORTEX_BUILD_MOUNT=
+    if [[ ${1##*/} == cargo && ${2:-} == test ]]; then
+        export RUST_MIN_STACK="${RUST_MIN_STACK:-16777216}"
+    fi
+fi
 . "$root/scripts/build-storage.sh"
 . "$root/scripts/project-tmp.sh"
 caller_tmp=${TMPDIR:-}
 isolated=no
 if [[ ${1:-} == --worktree ]]; then isolated=yes; shift; fi
 [[ $# -gt 0 ]] || { echo 'Usage: with-build-storage.sh [--worktree] COMMAND [ARG ...]' >&2; exit 2; }
+cargo_test=no
+if [[ ${1##*/} == cargo && ${2:-} == test ]]; then cargo_test=yes; fi
+
+private_target() {
+    # CARGO_BIN_EXE_* points into the final target, where another build can
+    # replace the executable after Cargo starts a test.
+    export CARGO_BUILD_BUILD_DIR="${CARGO_BUILD_BUILD_DIR:-${CARGO_TARGET_DIR:-$root/target}}"
+    export CARGO_TARGET_DIR="$1"
+}
 if [[ -z $build_storage_mount ]]; then
     [[ $isolated == no ]] || { echo 'Configure cortex.buildMount for temporary worktrees.' >&2; exit 1; }
+    if [[ $cargo_test == yes && $supervised_target == no ]]; then
+        scratch_parent=
+        if [[ $caller_tmp == /* ]]; then scratch_parent=$(realpath -e -- "$caller_tmp") || scratch_parent=; fi
+        case "$scratch_parent" in
+            ''|/tmp|/tmp/*|/var/tmp|/var/tmp/*|/dev/shm|/dev/shm/*) scratch_parent=$(project_tmp "$root") ;;
+        esac
+        run=$(mktemp -d -- "$scratch_parent/cargo-target.XXXXXXXX")
+        trap 'rm -rf --one-file-system -- "$run"' EXIT
+        trap 'exit 130' INT
+        trap 'exit 143' TERM
+        private_target "$run"
+        "$@"
+        exit $?
+    fi
     exec "$@"
 fi
 runs="$build_base/$key/runs"
@@ -86,10 +120,14 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 export TMPDIR="$run/tmp"
 if [[ $isolated == yes ]]; then
+    # The detached checkout may differ from the invoking checkout (even at
+    # the same HEAD). Do not inherit its Cargo fingerprints or executable files.
+    export CARGO_TARGET_DIR="$run/tmp/target" CARGO_BUILD_BUILD_DIR="$run/tmp/target"
     git -C "$root" worktree add --quiet --detach "$run/work" HEAD
     cd "$run/work"
-elif [[ ${1##*/} == cargo && ${2:-} == test ]]; then
-    # Share compiler artifacts, not the fsync-heavy fixture databases. Keep
+elif [[ $cargo_test == yes ]]; then
+    private_target "$run/tmp/target"
+    # Reuse this checkout's intermediates, not the fsync-heavy fixture databases. Keep
     # direct Cargo tests in private scratch outside the build mount.
     # Test fixtures use temp_dir() for private homes and project roots. Keep
     # that tree outside a configured build mount: a mount may itself contain a

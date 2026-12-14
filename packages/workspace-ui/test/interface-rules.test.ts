@@ -68,12 +68,20 @@ describe("interface rules", () => {
   it("never spells out a route or connection id in words", () => {
     expect(hits(/\b(?:xr|cn)_/).filter(line => !line.includes(".test("))).toEqual([]);
   });
+  const hoverTitleWrite = /["']?title["']?\s*:\s*reason|\.title\s*=(?!=)/;
+  it("distinguishes hover title assignments from equality checks", () => {
+    expect("button.title = reason").toMatch(hoverTitleWrite);
+    expect("button.title=text").toMatch(hoverTitleWrite);
+    expect("{ title: reason }").toMatch(hoverTitleWrite);
+    expect('out.title === "execute"').not.toMatch(hoverTitleWrite);
+    expect("out.title==name").not.toMatch(hoverTitleWrite);
+  });
   it("has no native hover titles, the owner reads no popups", () => {
     // The tag a title= sits on, walking back past balanced braces so props inside handlers do not count.
     const tagOf = (text: string, at: number) => { let depth = 0; for (let i = at; i >= 0; i--) { const c = text[i]; if (c === "}") depth++; else if (c === "{") depth--; else if (c === "<" && depth === 0 && /[A-Za-z]/.test(text[i + 1] ?? "")) return /^[\w.]+/.exec(text.slice(i + 1))![0]; } return ""; };
     const native = source.flatMap(f => [...f.text.matchAll(/\stitle=/g)].flatMap(m => { const tag = tagOf(f.text, m.index!); return tag === "A" || /^[a-z]/.test(tag) ? [`${f.path}: <${tag} title=`] : []; }));
     expect(native).toEqual([]);
-    expect(hits(/["']?title["']?\s*:\s*reason|\.title\s*=/)).toEqual([]);
+    expect(hits(hoverTitleWrite)).toEqual([]);
   });
   it("gives every disabled control its reason in visible words, never only a state", () => {
     const opened = (text: string) => { const out: string[] = []; for (const m of text.matchAll(/<(?:[a-z][\w-]*|A)\b/g)) { let depth = 0, i = m.index!; for (; i < text.length; i++) { const c = text[i]; if (c === "{") depth++; else if (c === "}") depth--; else if (c === ">" && depth === 0 && text[i - 1] !== "=") break; } out.push(text.slice(m.index!, i)); } return out; };

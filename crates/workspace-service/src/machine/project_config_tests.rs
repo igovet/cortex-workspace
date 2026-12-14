@@ -78,6 +78,68 @@ fn snapshot(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     result
 }
 #[tokio::test]
+async fn project_config_auth_observation_timestamp() {
+    let f = Fixture::new();
+    let root = f.base.join("repo");
+    let config = f.base.join("config");
+    let owner = config.join("cortex");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir_all(&owner).unwrap();
+    fs::set_permissions(&owner, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut launch = crate::LaunchSpec::bare();
+    launch.dev_config = Some(config.clone());
+    let service = crate::Service::bind(crate::Config {
+        runtime_dir: f.base.join("run"),
+        state_dir: f.base.join("ws"),
+        allowed_root: f.base.clone(),
+        launch,
+        request_timeout: Duration::from_secs(5),
+        shutdown_timeout: Duration::from_millis(100),
+        event_capacity: 16,
+    })
+    .await
+    .unwrap();
+    let id = service.register(&root, "Project config").await.unwrap()["projectId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let _store =
+        cortex_core::Store::open(context::key(&root).unwrap(), OpenMode::Initialize).unwrap();
+    let mut registry = json!({"schema_version":1,"connections":{"cn_0123456789ab":{
+        "id":"cn_0123456789ab","name":"Fixture","engine":"codex-acp","provider":"openai",
+        "auth_mode":"native_account","key_kind":null,"endpoint":null,"launch_command":null,
+        "credential_ref":{"kind":"engine_native_dir","path":"/nonexistent/fixture","owned":false},
+        "approved_fingerprint":"fixture","state":"authorization_required","qualified":true,
+        "created_at":"now","updated_at":"now","auth_observed_at_ms":1794614400000_i64
+    }}});
+    let path = owner.join("connections.json");
+    for (timestamp, accepted) in [
+        (json!(1794614400000_i64), true),
+        (json!(0), true),
+        (json!(-1), false),
+        (json!(null), false),
+        (json!("123"), false),
+        (json!(9223372036854775808_u64), false),
+    ] {
+        registry["connections"]["cn_0123456789ab"]["auth_observed_at_ms"] = timestamp;
+        let bytes = registry.to_string();
+        write(&path, bytes.as_bytes(), 0o600);
+        let reply = service
+            .machine(
+                serde_json::from_value(
+                    json!({"op":"project.config.read","projectId":id,"params":{}}),
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply["ok"], accepted, "{reply}");
+        assert_eq!(fs::read(&path).unwrap(), bytes.as_bytes());
+        assert!(!reply.to_string().contains("/nonexistent/fixture"));
+    }
+}
+
+#[tokio::test]
 async fn project_config_matches_the_oracle_without_provider_and_never_mutates_authority() {
     let fixtures: Value = serde_json::from_str(include_str!(
         "../../tests/fixtures/project-config-python.json"

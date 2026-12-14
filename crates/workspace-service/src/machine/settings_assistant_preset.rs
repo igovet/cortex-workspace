@@ -148,12 +148,32 @@ fn automatic(goal: &str, class: Class, strong_pool: bool, named: bool) -> bool {
     }
 }
 
+/// The model family a provider's separate Claude quota window belongs to.
+/// Aggregate Claude/Codex windows and any unknown window carry no family.
+fn family_window(engine: &str, window: &str) -> Option<&'static str> {
+    match (engine, window) {
+        (CLAUDE, "seven_day_opus") => Some("opus"),
+        (CLAUDE, "seven_day_sonnet") => Some("sonnet"),
+        (CLAUDE, "seven_day_haiku") => Some("haiku"),
+        _ => None,
+    }
+}
+
+/// Whether an observed provider window covers this automatic model.
+fn window_covers(engine: &str, window: &str, model: &Model<'_>) -> bool {
+    match (engine, window) {
+        (CLAUDE, "five_hour" | "seven_day") | (CODEX, "primary" | "secondary") => true,
+        _ => family_window(engine, window) == Some(model.family),
+    }
+}
+
 fn build(
     view: &Value,
     current: &Value,
     pool: &[Pair],
     goal: &str,
     custom: &Value,
+    reference_quota: &Value,
 ) -> Result<(Value, Value)> {
     use Class::*;
     // The goal's automatic pool: the only models that receive tiers, work, quota windows
@@ -389,28 +409,69 @@ fn build(
         if !row["auto"].as_array().unwrap().is_empty() {
             routing["providers"].as_array_mut().unwrap().push(json!(e));
         }
-        let observed: BTreeSet<_> = each(&view["config"]["quotaObserved"][e])
-            .filter_map(|r| r["window"].as_str())
-            .collect();
-        for window in observed {
-            let members: Vec<_> = models
+        let engine_models: Vec<&Model> = models.iter().filter(|m| m.engine == e).collect();
+        let mut windows = std::collections::BTreeMap::<&str, Vec<&str>>::new();
+        let mut observed_names = std::collections::BTreeSet::new();
+        for window in each(&view["config"]["quotaObserved"][e]).filter_map(|r| r["window"].as_str())
+        {
+            observed_names.insert(window);
+            let members: Vec<_> = engine_models
                 .iter()
-                .filter(|m| m.engine == e)
-                .filter(|m| match (e, window) {
-                    (CLAUDE, "five_hour" | "seven_day") | (CODEX, "primary" | "secondary") => true,
-                    (CLAUDE, "seven_day_opus") => m.family == "opus",
-                    (CLAUDE, "seven_day_sonnet") => m.family == "sonnet",
-                    (CLAUDE, "seven_day_haiku") => m.family == "haiku",
-                    _ => false,
-                })
+                .filter(|m| window_covers(e, window, m))
                 .map(|m| m.id)
                 .collect();
             if !members.is_empty() {
-                row["quota"]
-                    .as_array_mut()
-                    .unwrap()
-                    .push(json!({"window":window,"models":members}));
+                windows.insert(window, members);
             }
+        }
+        // The saved reference is configured routing, not a usage reading or an
+        // entitlement: retain only its recognized per-family windows, only for the
+        // automatic models of that exact family, and never over an observed window.
+        let mut required = std::collections::BTreeSet::new();
+        for reference in each(&reference_quota[e]) {
+            let Some(window) = reference["window"].as_str() else {
+                continue;
+            };
+            let Some(family) = family_window(e, window) else {
+                continue;
+            };
+            let automatic: Vec<&Model> = engine_models
+                .iter()
+                .copied()
+                .filter(|m| m.family == family)
+                .collect();
+            if automatic.is_empty() {
+                continue;
+            }
+            required.insert(family);
+            if observed_names.contains(window) || windows.contains_key(window) {
+                continue;
+            }
+            let listed = &reference["models"];
+            let members: Vec<&str> = automatic
+                .iter()
+                .filter(|m| each(listed).any(|id| id.as_str() == Some(m.id)))
+                .map(|m| m.id)
+                .collect();
+            if !members.is_empty() {
+                windows.insert(window, members);
+            }
+        }
+        let covered: BTreeSet<&str> = windows
+            .keys()
+            .filter_map(|window| family_window(e, *window))
+            .collect();
+        if let Some(missing) = required.difference(&covered).next() {
+            return Err(refuse(
+                "quota_family_mapping_unavailable",
+                format!("The saved reference routes separate Claude {missing} quota, but no selected automatic {missing} model matches its mapping. Select the referenced model, update the reference, or use a reference without separate family quota windows."),
+            ));
+        }
+        for (window, members) in windows {
+            row["quota"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"window":window,"models":members}));
         }
         routing["engines"][e] = row;
     }
@@ -498,6 +559,7 @@ fn is_base(
     pool: &[Pair],
     goal: &str,
     custom: &Value,
+    reference_quota: &Value,
     work: &Value,
 ) -> bool {
     let Some(overrides) = custom.as_object() else {
@@ -506,7 +568,7 @@ fn is_base(
     if overrides.is_empty() {
         return true;
     }
-    let Ok((_, base)) = build(view, current, pool, goal, &Value::Null) else {
+    let Ok((_, base)) = build(view, current, pool, goal, &Value::Null, reference_quota) else {
         return false;
     };
     overrides
@@ -521,12 +583,20 @@ pub(super) fn compile(
     opt_in: &[Pair],
     goal: &str,
     custom: &Value,
+    reference_quota: &Value,
 ) -> Result<(Value, Value)> {
     let pool = eligible(view, selected, opt_in)?;
-    let (surfaces, work) = build(view, current, &pool, goal, custom)?;
-    if is_base(view, current, &pool, goal, custom, &work) {
+    let (surfaces, work) = build(view, current, &pool, goal, custom, reference_quota)?;
+    if is_base(view, current, &pool, goal, custom, reference_quota, &work) {
         for other in GOALS.iter().filter(|g| g.id != goal) {
-            if let Ok((s, w)) = build(view, current, &pool, other.id, &Value::Null) {
+            if let Ok((s, w)) = build(
+                view,
+                current,
+                &pool,
+                other.id,
+                &Value::Null,
+                reference_quota,
+            ) {
                 if !meaningfully_distinct(&surfaces, &work, &s, &w) {
                     return Err(refuse("presets_not_distinct",
                         format!("These models make {goal} and {} too similar. Select more diverse subscription models.",other.id)));

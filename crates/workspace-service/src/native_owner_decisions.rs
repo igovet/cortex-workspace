@@ -285,7 +285,11 @@ pub(crate) fn details(request: &Value, role: &str, rule: &str, access: &str, ru:
     let command = permission::command_line(request);
     let mcp = permission::mcp_approval(request);
     let mcp_tool = mcp.as_ref().and_then(|m| {
-        Some(format!("mcp__{}__{}", m.server.as_deref()?, m.tool.as_deref()?))
+        Some(format!(
+            "mcp__{}__{}",
+            m.server.as_deref()?,
+            m.tool.as_deref()?
+        ))
     });
     let why = mcp.as_ref().map(|m| mcp_why(m, ru)).or_else(|| command_why(request, command.as_deref(), ru)).or_else(|| {
         // A run the engine declared with no command text and no path: say so
@@ -353,13 +357,24 @@ mod tests {
             "_meta":{"is_mcp_tool_approval":true},
             "options":[{"optionId":"allow_once","name":"Allow","kind":"allow_once"},
                 {"optionId":"cancel","name":"Cancel","kind":"reject_once"}]});
-        let d = super::details(&standalone, "worker-general", "native_uncontained", "guarded", false);
+        let d = super::details(
+            &standalone,
+            "worker-general",
+            "native_uncontained",
+            "guarded",
+            false,
+        );
         assert_eq!(
             d["why"],
             "The engine asks to approve a call of MCP tool \"browser_navigate\" on server \"playwright\". The engine sent no arguments with this approval."
         );
         assert_eq!(d["tool"], "mcp__playwright__browser_navigate");
-        let card = cortex_engine::permission::owner_card(&standalone, "worker-general", "native_uncontained", false);
+        let card = cortex_engine::permission::owner_card(
+            &standalone,
+            "worker-general",
+            "native_uncontained",
+            false,
+        );
         let title = card["toolCall"]["title"].as_str().unwrap();
         assert!(
             title.starts_with("Owner decision: worker-general wants to run MCP tool \"browser_navigate\" on server \"playwright\" because"),
@@ -368,9 +383,14 @@ mod tests {
         let mut correlated = json!({"toolCall":{"toolCallId":"call-7","kind":"execute","status":"pending"},
             "_meta":{"is_mcp_tool_approval":true},
             "options":[{"optionId":"allow_once","name":"Allow","kind":"allow_once"}]});
-        correlated[cortex_engine::engine::MCP_CALL_DISPLAY] =
-            json!({"server":"playwright","tool":"browser_navigate","arguments":"{\"url\":\"https://example.org/\"}"});
-        let d = super::details(&correlated, "worker-general", "native_uncontained", "guarded", false);
+        correlated[cortex_engine::engine::MCP_CALL_DISPLAY] = json!({"server":"playwright","tool":"browser_navigate","arguments":"{\"url\":\"https://example.org/\"}"});
+        let d = super::details(
+            &correlated,
+            "worker-general",
+            "native_uncontained",
+            "guarded",
+            false,
+        );
         assert_eq!(
             d["why"],
             "The engine asks to approve a call of MCP tool \"browser_navigate\" on server \"playwright\". Arguments: {\"url\":\"https://example.org/\"}"
@@ -378,15 +398,30 @@ mod tests {
         // A message in another form still leaves the server and the engine's text.
         let mut other = standalone.clone();
         other["toolCall"]["rawInput"]["description"] = json!("Run a tool?");
-        let d = super::details(&other, "worker-general", "native_uncontained", "guarded", false);
+        let d = super::details(
+            &other,
+            "worker-general",
+            "native_uncontained",
+            "guarded",
+            false,
+        );
         assert_eq!(
             d["why"],
             "The engine asks to approve a call of MCP tool \"not named\" on server \"playwright\". The engine sent no arguments with this approval. (Run a tool?)"
         );
         // An ordinary request keeps the no-command sentence.
         let plain = json!({"toolCall":{"kind":"execute","title":"x"}});
-        let d = super::details(&plain, "worker-general", "native_uncontained", "guarded", false);
-        assert!(d["why"].as_str().unwrap().starts_with("The engine sent no command text"));
+        let d = super::details(
+            &plain,
+            "worker-general",
+            "native_uncontained",
+            "guarded",
+            false,
+        );
+        assert!(d["why"]
+            .as_str()
+            .unwrap()
+            .starts_with("The engine sent no command text"));
     }
 
     /// A pending permission decision raises the notifier's `question`
@@ -434,9 +469,8 @@ mod tests {
         ));
         std::fs::create_dir(&root).unwrap();
         let key = ProjectKey::new(&root, StoreChannel::Dev).unwrap();
-        let executor = std::sync::Arc::new(
-            cortex_core::store::executor::StoreExecutor::open(key).unwrap(),
-        );
+        let executor =
+            std::sync::Arc::new(cortex_core::store::executor::StoreExecutor::open(key).unwrap());
         let credential = super::recv(
             executor
                 .publication(|store| {

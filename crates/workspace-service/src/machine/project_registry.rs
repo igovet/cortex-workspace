@@ -84,8 +84,11 @@ fn record(v: &Value) -> Result<()> {
             "created_at",
             "updated_at",
         ],
-        &["max_concurrent_sessions"],
-    ) {
+        &["max_concurrent_sessions", "auth_observed_at_ms"],
+    ) || v
+        .get("auth_observed_at_ms")
+        .is_some_and(|v| v.as_u64().is_none_or(|n| n > i64::MAX as u64))
+    {
         return Err(err(
             "invalid_connection_record",
             "A connection record has an unexpected or missing field set.",

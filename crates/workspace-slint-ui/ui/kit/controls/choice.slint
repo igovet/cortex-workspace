@@ -341,8 +341,12 @@ component KitSegment inherits Rectangle {
     in property <bool> current;
     in property <bool> tall;
     in property <bool> in-settings-row;
+    // See KitSegmented `settings-page`.
+    in property <bool> settings-page;
+    in property <length> equal-width: 0px;
     in property <bool> touch-layout;
     in property <string> group-reason;
+    out property <length> natural-width: content.preferred-width;
     out property <bool> focus-shown: focus-line.shown;
     out property <bool> hovered: !touch-layout && hit.has-hover;
     out property <length> hit-width: hit.width;
@@ -354,15 +358,27 @@ component KitSegment inherits Rectangle {
     // In a settings row (.srow .ctl > .seg > * { height: 100% }) a segment takes its
     // content height: an 18 px line and its 1 px border.
     // A touch layout paints 44 px segments (native-only; the webview phone shell is 36 px).
-    height: Typography.fit(touch-layout ? Metrics.touch-segment : in-settings-row ? 20px
+    height: Typography.fit(touch-layout ? Metrics.touch-segment
+        : settings-page ? Metrics.control-dialog - 2 * Metrics.segment-inset
+        : in-settings-row ? 20px
         : tall ? Metrics.control-standard : Metrics.control-compact);
-    // On a touch layout a segment is at least a 44 px square target.
-    min-width: max(content.min-width, touch-layout ? self.height : 0px);
-    preferred-width: max(content.preferred-width, touch-layout ? self.height : 0px);
-    border-width: 1px;
-    border-radius: Metrics.segment-item-radius;
-    border-color: current ? Theme.strong-line : transparent;
-    background: current ? Theme.canvas : transparent;
+    // On a touch layout a segment is at least a 44 px square target. On a settings
+    // page every segment takes the widest one's width (`.seg.tall`).
+    min-width: max(content.min-width, touch-layout ? self.height : 0px,
+        settings-page && !touch-layout ? equal-width : 0px);
+    preferred-width: max(content.preferred-width, touch-layout ? self.height : 0px,
+        settings-page && !touch-layout ? equal-width : 0px);
+    // polish.css: the chosen segment is raised with elevation 1 (a half-pixel ring and
+    // a 1 px drop) and 6 px corners; elsewhere the kit keeps its line.
+    private property <bool> raised: settings-page && !touch-layout;
+    border-width: raised ? (current ? 0.5px : 0px) : 1px;
+    border-radius: raised ? 6px : Metrics.segment-item-radius;
+    border-color: raised ? (Theme.dark ? #0000004d : #3c2c180f)
+        : current ? Theme.strong-line : transparent;
+    background: current ? (raised ? Theme.raised : Theme.canvas) : transparent;
+    drop-shadow-offset-y: raised && current ? 1px : 0px;
+    drop-shadow-blur: raised && current ? 2px : 0px;
+    drop-shadow-color: raised && current ? (Theme.dark ? #00000047 : #3c2c1814) : transparent;
     accessible-role: radio-button;
     accessible-checkable: true;
     accessible-checked: current;
@@ -374,10 +390,11 @@ component KitSegment inherits Rectangle {
     // CSS padding plus the 1 px border, which a Slint border does not add to the width.
     content := HorizontalLayout {
         padding-left: root.touch-layout ? 12px
+            : root.settings-page ? 11px + 1px
             : (root.tall ? Metrics.tall-segment-padding : Metrics.compact-control-padding) + root.border-width;
         padding-right: self.padding-left;
         spacing: Metrics.control-gap;
-        alignment: root.touch-layout ? LayoutAlignment.center : LayoutAlignment.stretch;
+        alignment: root.touch-layout || root.settings-page ? LayoutAlignment.center : LayoutAlignment.stretch;
         if root.option.icon != "": Text {
             text: root.option.icon;
             font-size: Metrics.icon-size;
@@ -389,7 +406,8 @@ component KitSegment inherits Rectangle {
             text: root.option.label;
             color: root.current || root.hovered ? Theme.text : Theme.secondary;
             font-family: Typography.ui-family;
-            font-size: root.touch-layout ? Typography.content-size : root.tall ? Typography.section-size : Typography.cap-size;
+            font-size: root.touch-layout ? Typography.content-size
+                : root.tall || root.settings-page ? Typography.section-size : Typography.cap-size;
             vertical-alignment: center;
             accessible-role: none;
         }
@@ -435,14 +453,22 @@ export component KitSegmented inherits Rectangle {
     // Set when the control sits in a KitSettingsRow (Seg in settings-kit.tsx inside
     // .srow .ctl), where the webview's row rule makes the segments 20 px tall.
     in property <bool> in-settings-row: false;
+    // A settings page (forms.css `.set-main .seg`, `.seg.tall`; polish.css): a 32 px
+    // track with an 8 px radius, 28 px segments of one width (the widest), 11 px sides
+    // and 13 px words, the chosen one raised. A touch layout keeps its touch sizes.
+    in property <bool> settings-page: false;
     in property <bool> touch-layout: false;
     in property <string> disabled-reason;
     callback selected(string);
 
+    // The widest segment's natural width, gathered as each segment is laid out. It only
+    // grows: a later, narrower set of options keeps the wider segments.
+    private property <length> widest: 0px;
+
     height: content.preferred-height;
     min-width: content.min-width;
     preferred-width: content.preferred-width;
-    border-radius: Metrics.segment-radius;
+    border-radius: root.settings-page && !root.touch-layout ? 8px : Metrics.segment-radius;
     background: Theme.input-surface;
     accessible-role: radio-group;
     accessible-label: label;
@@ -461,8 +487,12 @@ export component KitSegmented inherits Rectangle {
                 current: option.id == root.current-id;
                 tall: root.tall;
                 in-settings-row: root.in-settings-row;
+                settings-page: root.settings-page;
+                equal-width: root.widest;
                 touch-layout: root.touch-layout;
                 group-reason: root.disabled-reason;
+                init => { root.widest = max(root.widest, self.natural-width); }
+                changed natural-width => { root.widest = max(root.widest, self.natural-width); }
                 chosen(id) => { root.selected(id); }
             }
         }

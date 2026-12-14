@@ -12,6 +12,131 @@ use serde_json::json;
 use support::Project;
 
 #[test]
+fn initial_planning_accepts_new_input_after_unavailable_decisions() {
+    let project = Project::new();
+    let store = project.open();
+    let machine = TaskMachine::new(&store);
+    let owner = machine.create("t", "Goal", "owner").unwrap();
+    machine
+        .transition(
+            "t",
+            &owner,
+            "start",
+            TaskState::Planning,
+            None,
+            &cortex_core::lifecycle::FoundationGuards,
+        )
+        .unwrap();
+    store
+        .write(|db| {
+            use automatic::InitialPlanning;
+            use cortex_core::lifecycle::event_tx;
+            for n in 1..=2 {
+                let c = channels::issue_tx(db, "t", &owner, Principal::Coordinator)?;
+                channels::bind_session_tx(db, &c, &format!("planner-{n}"))?;
+                event_tx(
+                    db,
+                    "t",
+                    "NATIVE_SESSION_CONFIGURED",
+                    json!({"channel_id":c.channel_id}),
+                )?;
+                event_tx(
+                    db,
+                    "t",
+                    "NATIVE_TURN_SETTLED",
+                    json!({"channel_id":c.channel_id,"stop_reason":"end_turn"}),
+                )?;
+                channels::revoke_tx(db, &c.channel_id)?;
+                db.execute(
+                    "UPDATE delegation_provisioning SET status='terminated' WHERE channel_id=?",
+                    [&c.channel_id],
+                )?;
+                if n == 1 {
+                    assert_eq!(
+                        automatic::initial_planning_tx(db, "t")?,
+                        InitialPlanning::CorrectOnce
+                    );
+                }
+            }
+            assert_eq!(
+                automatic::initial_planning_tx(db, "t")?,
+                InitialPlanning::WaitingForOwner
+            );
+            let pending = automatic::owed(db, "t")?.unwrap();
+            assert_eq!(pending.evidence["initial_planning"], true);
+            for n in 1..=automatic::CONSULTATION_ATTEMPT_LIMIT {
+                db.execute(
+                    "UPDATE runtime_events SET payload_json=json_set(payload_json,'$.not_before',0)
+                        WHERE type='AUTOMATIC_TECHNICAL_CONSULTATION_SETTLED'",
+                    [],
+                )?;
+                assert!(matches!(
+                    automatic::admit_consultation_tx(db, "t", pending.event)?,
+                    ConsultationAdmission::Run(_)
+                ));
+                automatic::finish_consultation_tx(
+                    db,
+                    "t",
+                    pending.event,
+                    ConsultationDecision::Unavailable("consultation_no_decision"),
+                )?;
+                if n < automatic::CONSULTATION_ATTEMPT_LIMIT {
+                    assert!(matches!(
+                        automatic::admit_consultation_tx(db, "t", pending.event)?,
+                        ConsultationAdmission::Waiting
+                    ));
+                }
+            }
+            assert_eq!(domain::task_tx(db, "t")?.0, TaskState::WaitingUser);
+            assert!(matches!(
+                automatic::admit_consultation_tx(db, "t", pending.event)?,
+                ConsultationAdmission::Gone
+            ));
+            support::answer_delivery_input(db, "t")?;
+            assert_eq!(domain::task_tx(db, "t")?.0, TaskState::Planning);
+            assert_eq!(
+                automatic::initial_planning_tx(db, "t")?,
+                InitialPlanning::Proceed
+            );
+            assert!(automatic::owed(db, "t")?.is_none());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(support::count(&store, "pending_questions"), 1);
+}
+
+#[test]
+fn exhausted_recovery_cannot_dispatch_planning_over_an_unsettled_command() {
+    let project = Project::new();
+    let store = project.open();
+    let owner = TaskMachine::new(&store)
+        .create("t", "Goal", "owner")
+        .unwrap();
+    store.write(|db| {
+        db.execute("INSERT INTO runtime_requests VALUES ('t','command','channel','command_run','-','{}')", [])?;
+        domain::stop_tx(db, "t", "project_unobservable_too_many_paths")?;
+        assert_eq!(support::coordinator_asks_for_recovery(db, "t")?, TaskState::Paused);
+        let version = domain::pause_version_tx(db, "t")?;
+        domain::owner_pause_tx(db, "t", &owner, "resume", true, version)?;
+        let pending = automatic::owed(db, "t")?.unwrap();
+        assert_eq!(pending.evidence["strategy"], "retry_unblocked");
+        assert_eq!(pending.evidence["resume_state"], "PLANNING");
+        assert_eq!(automatic::resume_tx(db, "t", pending.event).unwrap_err().code(), "native_command_outcome_pending");
+        assert_eq!(domain::task_tx(db, "t")?.0, TaskState::Recovering);
+        // A legacy numeric flag alone is not evidence that the process exited.
+        db.execute("UPDATE runtime_requests SET result_json=json_object('complete',1) WHERE request_key='command'", [])?;
+        assert_eq!(automatic::resume_tx(db, "t", pending.event).unwrap_err().code(), "native_command_outcome_pending");
+        assert_eq!(domain::task_tx(db, "t")?.0, TaskState::Recovering);
+        assert_eq!(automatic::owed(db, "t")?.unwrap().event, pending.event);
+        db.execute("UPDATE runtime_requests SET result_json=json_set(result_json,'$.exit_code',0) WHERE request_key='command'", [])?;
+        assert!(automatic::resume_tx(db, "t", pending.event)?.is_some());
+        assert_eq!(domain::task_tx(db, "t")?.0, TaskState::Planning);
+        assert!(automatic::resume_tx(db, "t", pending.event)?.is_none());
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
 fn temporary_consultation_failures_allow_a_later_coordinator_recovery() {
     let project = Project::new();
     let store = project.open();
@@ -226,13 +351,12 @@ fn path_limit_waits_for_a_channel_bound_coordinator_decision_after_restart() {
                 |row| row.get(0),
             )?;
             assert_eq!(broken, "runtime_pause");
-            // Resume restores the recovery with a fresh repair continuation.
+            // Exhaustion does not manufacture a repair continuation. Resume only
+            // opens a fresh window; the coordinator must choose any next strategy.
             let version = domain::pause_version_tx(db, "t")?;
             domain::owner_pause_tx(db, "t", &owner, "resume", true, version)?;
-            assert_eq!(domain::task_tx(db, "t")?.0, TaskState::Recovering);
-            let owed = automatic::owed(db, "t")?.unwrap();
-            assert_eq!(owed.evidence["strategy"], "repair");
-            assert_eq!(owed.evidence["runtime_pause"], true);
+            assert_eq!(domain::task_tx(db, "t")?.0, TaskState::Planning);
+            assert!(automatic::owed(db, "t")?.is_none());
             Ok(())
         })
         .unwrap();
@@ -245,7 +369,9 @@ fn path_limit_waits_for_a_channel_bound_coordinator_decision_after_restart() {
 fn a_consultation_without_a_decision_is_bounded_then_the_runtime_pauses() {
     let project = Project::new();
     let store = project.open();
-    TaskMachine::new(&store).create("t", "Goal", "owner").unwrap();
+    TaskMachine::new(&store)
+        .create("t", "Goal", "owner")
+        .unwrap();
     let event = store
         .write(|db| {
             domain::stop_tx(db, "t", "project_unobservable_too_many_paths")?;
@@ -276,7 +402,8 @@ fn a_consultation_without_a_decision_is_bounded_then_the_runtime_pauses() {
                 } else {
                     assert_eq!(state, TaskState::Paused, "the last attempt pauses");
                 }
-                let open: i64 = db.query_row("SELECT count(*) FROM pending_questions", [], |r| r.get(0))?;
+                let open: i64 =
+                    db.query_row("SELECT count(*) FROM pending_questions", [], |r| r.get(0))?;
                 assert_eq!(open, 0);
                 Ok(())
             })
@@ -289,7 +416,10 @@ fn a_consultation_without_a_decision_is_bounded_then_the_runtime_pauses() {
                 [],
                 |row| row.get::<_, String>(0),
             )?)?;
-            assert_eq!(report["evidence"]["consultation"]["decision"], "unavailable");
+            assert_eq!(
+                report["evidence"]["consultation"]["decision"],
+                "unavailable"
+            );
             assert_eq!(
                 report["evidence"]["consultation"]["attempts"],
                 automatic::CONSULTATION_ATTEMPT_LIMIT

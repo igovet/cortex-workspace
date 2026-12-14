@@ -232,10 +232,23 @@ pub fn history(db: &Connection, task: &str, key: &str, progress: bool) -> CoreRe
         (task, key, since),
         |r| r.get(0),
     )?;
+    // A coordinator decision is not a strategy already executed. Keep one
+    // observation per stop, and merge only its authenticated selected strategy
+    // into the existing chronological strategy history.
+    let rungs_used = db.prepare(
+        "SELECT CASE WHEN type='LOOP_OBSERVED' THEN json_extract(payload_json,'$.rung')
+                 ELSE json_extract(payload_json,'$.strategy') END FROM runtime_events
+         WHERE task_id=?1 AND id>?3 AND
+           ((type='LOOP_OBSERVED' AND json_extract(payload_json,'$.key')=?2
+               AND json_extract(payload_json,'$.rung') IS NOT NULL
+               AND json_extract(payload_json,'$.rung')!='coordinator_decision')
+            OR (type='COORDINATOR_RECOVERY_STRATEGY_SELECTED' AND json_extract(payload_json,'$.loop_key')=?2))
+         ORDER BY id")?.query_map((task,key,since), |row| row.get::<_,String>(0))?
+         .collect::<Result<Vec<_>,_>>()?;
     Ok(History {
         key: key.to_owned(),
         count: rows.len() as i64 + 1,
-        rungs_used: rows.iter().filter_map(|(_, r)| r.clone()).collect(),
+        rungs_used,
         breaks,
         events: rows.iter().map(|(id, _)| *id).collect(),
         since,

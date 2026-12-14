@@ -769,6 +769,96 @@ fn edge(env: &Env, revision: &Value, task: &str, dep: &str, present: bool) -> Re
 }
 
 #[tokio::test]
+async fn shared_sprint_late_link_respects_merge_claim_and_starts_a_new_round() {
+    let env = env("late-shared", 1);
+    let path = product_path(&env.state, "p").unwrap();
+    let mut saved = env.saved();
+    saved["sprints"][0]["checkout"] = json!({"kind":"worktree","shared":true});
+    settings::write_json(&path, &saved).unwrap();
+    let initial = env.run(1).unwrap()["taskIds"].clone();
+    let mut saved = env.saved();
+    let merge = json!({"state":"merged","branch":"cw/prior","target":"release"});
+    saved["sprints"][0]["merge"] = merge.clone();
+    saved["sprints"][0]["queueState"] = json!("complete");
+    settings::write_json(&path, &saved).unwrap();
+    let store = Store::open(context::key(&env.root).unwrap(), OpenMode::RuntimeValidate).unwrap();
+    let create = json!({"protocol":{"major":1,"minor":8},"requestId":"later",
+        "projectId":"p","actorId":crate::actor(),"operation":"tasks.create","target":"p",
+        "expectedVersion":"0","ownerEpoch":null,"payload":{"description":"Later draft","checkout":{"kind":"worktree"}}});
+    let draft = core_workspace::create_draft(&store, "p", &crate::actor(), &create)
+        .unwrap()
+        .receipt["target"]
+        .clone();
+    let link = json!({"action":"sprint","sprintId":"sp","taskId":draft,"dependencies":[]});
+    let mut git = super::super::git::Git::new();
+    let lock = Lock::new(&env.state, "machine.lock").unwrap();
+    let claim = settings::claim(&env.state, "p", "sp", "Sprint merge in progress.", &lock).unwrap();
+    drop(lock);
+    let before = env.bytes();
+    assert_eq!(
+        super::super::task_actions::run(&env.root, "p", &env.state, &link, &mut git)
+            .await
+            .unwrap_err()
+            .code,
+        "operation_in_progress"
+    );
+    assert_eq!(
+        super::super::task_actions::run_archive(
+            &env.root,
+            "p",
+            &env.state,
+            &json!({"action":"archive","taskId":initial[0]}),
+            None
+        )
+        .await
+        .unwrap_err()
+        .code,
+        "operation_in_progress"
+    );
+    assert_eq!(env.bytes(), before);
+    drop(claim);
+    for _ in 0..2 {
+        super::super::task_actions::run(&env.root, "p", &env.state, &link, &mut git)
+            .await
+            .unwrap();
+    }
+    let saved = env.saved();
+    let sprint = &saved["sprints"][0];
+    assert!(sprint.get("merge").is_none());
+    assert_eq!(sprint["previousMerge"], merge);
+    assert_eq!(sprint["queueState"], "paused");
+    assert_eq!(sprint["landedMembers"], initial);
+    assert_eq!(sprint["taskIds"], json!([initial[0], draft]));
+    let drafts = env.drafts();
+    let options = &drafts.iter().find(|row| draft == row.0).unwrap().2;
+    assert_eq!(
+        options["sprintWorktree"],
+        json!({"sprintId":"sp","title":"Sprint"})
+    );
+}
+
+#[test]
+fn shared_sprint_uncommitted_member_link_restores_prior_merge_and_draft() {
+    let prior = json!({"sprints":[{"id":"sp","checkout":{"kind":"worktree","shared":true},
+        "taskIds":["first"],"queueState":"complete","merge":{"state":"merged","commit":"latest"},
+        "previousMerge":{"state":"merged","commit":"older"}}],"tasks":{"new":{"title":"Before"}}});
+    let mut staged = prior.clone();
+    before_adding_members(&mut staged["sprints"][0]);
+    staged["sprints"][0]["taskIds"] = json!(["first", "new"]);
+    staged["tasks"]["new"]["sprintId"] = json!("sp");
+    stage_draft_link(
+        &mut staged,
+        "/fixture",
+        &prior["sprints"][0],
+        "link",
+        "new",
+        Some(&prior["tasks"]["new"]),
+    );
+    resolve_publication_with(&mut staged, |_| Ok(None)).unwrap();
+    assert_eq!(staged, prior);
+}
+
+#[tokio::test]
 async fn sprint_live_graph_keeps_the_approved_plan_when_ten_later_drafts_are_linked() {
     let env = env("live-later", 2);
     let initial = env.run(1).unwrap()["taskIds"].clone();
@@ -1073,6 +1163,60 @@ fn every_created_task_gets_the_sprints_description_and_chat_files() {
     for (_, _, options) in env.drafts() {
         assert_eq!(options["attachments"], json!(files));
     }
+}
+
+#[test]
+fn sprint_backfill_invalidates_stale_start_and_edit_exactly_once() {
+    use cortex_core::workspace::{self, edits};
+    let env = env("backfill-version", 1);
+    env.run(1).unwrap();
+    let task = env.drafts()[0].0.clone();
+    let files = with_files(&env);
+    let store = Store::open(context::key(&env.root).unwrap(), OpenMode::Initialize).unwrap();
+    let versions = || -> (i64, i64, i64) {
+        store
+            .read(|db| {
+                Ok(db.query_row(
+                    "SELECT t.version, p.version, (SELECT count(*) FROM workspace_outbox
+                 WHERE entity_id=t.task_id AND kind='task') FROM workspace_tasks t
+                 JOIN workspace_projects p USING(project_id) WHERE t.task_id=?",
+                    [&task],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )?)
+            })
+            .unwrap()
+    };
+    let (version, project_version, events) = versions();
+    let snapshot = || super::super::sprint_live::read_snapshot(&store, &env.state, "p", "sp");
+    let held = settings::Lock::new(&env.state, "machine.lock").unwrap();
+    assert!(matches!(snapshot(), Err(e) if e.code == "sprint_snapshot_busy"));
+    drop(held);
+    assert_eq!(versions(), (version, project_version, events));
+    snapshot().unwrap();
+    let updated = (version + 1, project_version + 1, events + 1);
+    assert_eq!(versions(), updated);
+    let actor = crate::actor();
+    let expected = version.to_string();
+    let start = json!({"protocol":{"major":1,"minor":8},"requestId":"stale-start",
+        "projectId":"p","actorId":actor,"operation":"tasks.start","target":task,
+        "expectedVersion":expected,"ownerEpoch":null,"payload":{}});
+    assert_eq!(
+        workspace::start_native(&store, "p", &actor, &start)
+            .unwrap_err()
+            .code(),
+        "stale_version"
+    );
+    let edit = edits::Change::Edit {
+        expected: &expected,
+        payload: &json!({"attachments":[]}),
+    };
+    assert_eq!(
+        edits::change(&store, "p", &task, edit).unwrap_err().code(),
+        "stale_version"
+    );
+    snapshot().unwrap();
+    assert_eq!(versions(), updated);
+    assert_eq!(env.drafts()[0].2["attachments"], json!(files));
 }
 
 #[test]
@@ -1396,10 +1540,20 @@ fn a_sprints_profile_is_inherited_by_its_tasks_with_or_without_an_explicit_route
     assert_eq!(defaults["sprintMemberDefaults"]["profile"], reference);
     // Members the runtime routed by complexity get a full settings object, with the same profile.
     let mut routed = json!({});
-    apply_automatic_member_settings(&mut routed, &sprint, Some(&json!({"routeId":"r","effort":"low","complexity":"low"})), None);
+    apply_automatic_member_settings(
+        &mut routed,
+        &sprint,
+        Some(&json!({"routeId":"r","effort":"low","complexity":"low"})),
+        None,
+    );
     assert_eq!(routed["settings"]["profile"], reference);
     // A sprint without a profile adds nothing: its tasks follow the project and the global default.
     let mut plain = json!({});
-    apply_automatic_member_settings(&mut plain, &json!({"settings":{"mode":"guarded","language":"auto"}}), None, None);
+    apply_automatic_member_settings(
+        &mut plain,
+        &json!({"settings":{"mode":"guarded","language":"auto"}}),
+        None,
+        None,
+    );
     assert!(plain["sprintMemberDefaults"].get("profile").is_none());
 }

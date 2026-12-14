@@ -161,6 +161,7 @@ async fn monitor_outside_command(
         .as_ref()
         .map(tokio::sync::watch::Sender::subscribe);
     let (cancel, cancelled) = tokio::sync::watch::channel(false);
+    let stop_origin = crate::native_owner_controls::StopOrigin::default();
     let rule = waiting.rule.clone();
     let decider = waiting.decider.clone();
     let mut launched = false;
@@ -172,7 +173,7 @@ async fn monitor_outside_command(
             path,
             &args,
             &mode,
-            cancelled,
+            (cancelled, stop_origin.clone()),
             rerouted,
             writing_assignment,
             waiting,
@@ -190,11 +191,15 @@ async fn monitor_outside_command(
                 let authorized = match executor.write(move |db| {
                     still_confirmed_running(db, &c, &expected, reference.as_deref())
                 }) {
-                    Ok(reply) => recv(reply).await.is_ok(),
-                    Err(_) => false,
+                    Ok(reply) => recv(reply).await,
+                    Err(error) => Err(error),
                 };
-                if !authorized {
-                    cancel.send_replace(true);
+                if let Err(error) = authorized {
+                    crate::native_owner_controls::request_stop(
+                        &cancel,
+                        &stop_origin,
+                        crate::native_command_supervisor::StopReason::revoked(&error),
+                    );
                     break;
                 }
             }
@@ -215,7 +220,10 @@ async fn monitor_outside_command(
     let actor = credential.channel_id;
     if launched {
         // Keep the cause: a lost monitor used to drop it, which hid why a command outlived its attempt.
-        eprintln!("cortex: outside command monitor of {key} ended early: {}", error.code());
+        eprintln!(
+            "cortex: outside command monitor of {key} ended early: {}",
+            error.code()
+        );
         // The monitor failed but the process may still run: stop it and settle its receipt.
         let _ = crate::native_command_handles::conclude_after_monitor_loss(
             &executor, &task, &actor, &key,
@@ -1232,7 +1240,10 @@ mod deferred_reply_tests {
         };
         assert_eq!(reply_wait(None), WORKER_REPLY_BUDGET);
         let at_ingress = reply_wait(Some(&wire(Duration::from_secs(240))));
-        assert!(at_ingress <= Duration::from_secs(240) - margin, "{at_ingress:?}");
+        assert!(
+            at_ingress <= Duration::from_secs(240) - margin,
+            "{at_ingress:?}"
+        );
         assert!(at_ingress > Duration::from_secs(170), "{at_ingress:?}");
         assert_eq!(
             reply_wait(Some(&wire(Duration::from_secs(3600)))),
@@ -1279,7 +1290,10 @@ mod deferred_reply_tests {
         assert_eq!(first["request_key"], "request");
         // Not launched yet: the pending reply says it is queued and will run.
         assert_eq!(first["launch_state"], "queued");
-        assert!(first["message"].as_str().unwrap().contains("will run when admitted"));
+        assert!(first["message"]
+            .as_str()
+            .unwrap()
+            .contains("will run when admitted"));
         assert_eq!(
             defer_outside_reply_tx(&db, "t", "channel", "attempt", "request").unwrap(),
             first
@@ -1779,6 +1793,17 @@ mod admission_timeout_reply_tests {
     /// and its retained receipt now say that nothing ran and how to retry.
     #[tokio::test]
     async fn admission_timeout_reply_says_nothing_ran_and_how_to_retry() {
+        no_launch_receipts(false).await;
+    }
+
+    #[tokio::test]
+    async fn unavailable_placement_refuses_heavy_host_commands_before_launch() {
+        no_launch_receipts(true).await;
+    }
+
+    async fn no_launch_receipts(managed: bool) {
+        use crate::native_command_scope::{Placement, OUTSIDE_PLACEMENT_FIXTURE};
+
         for (key, rerouted) in [
             ("direct-host", None),
             (
@@ -1790,7 +1815,10 @@ mod admission_timeout_reply_tests {
                 "cortex-admission-{}",
                 crate::native_effects::identity().unwrap()
             ));
-            std::fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&root)
+                .unwrap();
             let executor = Arc::new(
                 StoreExecutor::open(ProjectKey::new(&root, StoreChannel::Dev).unwrap()).unwrap(),
             );
@@ -1828,8 +1856,13 @@ mod admission_timeout_reply_tests {
             .await
             .unwrap();
             let namespace = format!("cortex.test.{}", crate::native_effects::identity().unwrap());
-            let held = crate::native_resources::hold_command_cycle_for_test(&namespace);
-            let args = json!({"argv":["/usr/bin/touch","effect"],"request_key":key});
+            let held = (!managed)
+                .then(|| crate::native_resources::hold_command_cycle_for_test(&namespace));
+            let args = if managed {
+                json!({"argv":["/bin/sh","-c","touch effect; exec cargo test"],"request_key":key})
+            } else {
+                json!({"argv":["/usr/bin/touch","effect"],"request_key":key})
+            };
             let monitor = monitor_outside_command(
                 executor.clone(),
                 credential.clone(),
@@ -1850,10 +1883,16 @@ mod admission_timeout_reply_tests {
             );
             let reply = tokio::time::timeout(
                 Duration::from_secs(20),
-                crate::native_resources::COMMAND_NAMESPACE_FIXTURE.scope(
-                    namespace,
-                    crate::native_resources::COMMAND_ADMISSION_BOUND_FIXTURE
-                        .scope(Duration::from_millis(400), monitor),
+                OUTSIDE_PLACEMENT_FIXTURE.scope(
+                    Placement::fixture(
+                        managed.then_some("/app.slice/cortex-workspace.service"),
+                        false,
+                    ),
+                    crate::native_resources::COMMAND_NAMESPACE_FIXTURE.scope(
+                        namespace,
+                        crate::native_resources::COMMAND_ADMISSION_BOUND_FIXTURE
+                            .scope(Duration::from_millis(400), monitor),
+                    ),
                 ),
             )
             .await
@@ -1866,14 +1905,61 @@ mod admission_timeout_reply_tests {
             assert_eq!(reply["launched"], false);
             assert_eq!(reply["failure"], "command_not_started");
             assert_eq!(reply["outcome"], "not_started");
-            assert_eq!(reply["cause"], "command_admission_timeout");
-            // ... and the reply itself says that no payload ran and how to retry.
             let message = reply["message"].as_str().unwrap();
             assert!(message.contains("No command payload ran"), "{message}");
-            assert!(message.contains("memory pressure or launch contention"));
             assert!(message.contains("fresh request_key"));
-            assert!(message.contains("limits section"));
+            if managed {
+                assert_eq!(
+                    reply["cause"],
+                    crate::native_command_scope::PLACEMENT_UNAVAILABLE
+                );
+                assert!(message.contains("isolated placement is available"));
+                assert!(!message.contains("memory pressure or launch contention"));
+            } else {
+                assert_eq!(reply["cause"], "command_admission_timeout");
+                assert!(message.contains("memory pressure or launch contention"));
+                assert!(message.contains("limits section"));
+            }
             assert_eq!(reply["retry_request_key"], "fresh");
+            let c = credential.clone();
+            let (identity, process_events, receipts) = recv(
+                executor
+                    .read(move |db| {
+                        let identity = channels::authenticate(db, &c.channel_id, c.secret(), true)?;
+                        let event_count = |kind| {
+                            db.query_row(
+                                "SELECT count(*) FROM runtime_events WHERE task_id='t' AND type=?",
+                                [kind],
+                                |row| row.get::<_, i64>(0),
+                            )
+                        };
+                        Ok((
+                            identity,
+                            event_count("NATIVE_COMMAND_PROCESS")?,
+                            event_count("NATIVE_COMMAND_FINISHED")?,
+                        ))
+                    })
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+            assert_eq!((process_events, receipts), (0, 1));
+            if managed {
+                // Refusing a substantial payload does not disable light work or
+                // hold the shared launch cycle after refusal.
+                crate::native_resources::command_channel(
+                    &executor,
+                    &identity,
+                    &["/usr/bin/cat".to_owned()],
+                    &Placement::fixture(Some("/app.slice/cortex-workspace.service"), false),
+                    None,
+                    None,
+                    None,
+                    || async { Ok(()) },
+                )
+                .await
+                .unwrap();
+            }
             // A repeated delivery of the same request is answered from this retained
             // receipt, guidance included.
             let retained = recv(

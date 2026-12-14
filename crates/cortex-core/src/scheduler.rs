@@ -157,6 +157,76 @@ pub(crate) fn revision_nodes(
         })
         .collect()
 }
+/// The current graph before adapter, checkout and retry admission. Timed nodes
+/// stay ready here so a sleeping driver can retain their wake-up deadline.
+pub(crate) struct ReadyGraph {
+    pub(crate) nodes: Vec<Node>,
+    pub(crate) ready: Vec<String>,
+    pub(crate) held: BTreeSet<String>,
+    pub(crate) held_ready: bool,
+    conflict_node: Option<String>,
+}
+
+pub(crate) fn ready_graph(
+    db: &Connection,
+    task: &str,
+    revision: i64,
+    stage: &str,
+) -> CoreResult<ReadyGraph> {
+    phase_graph(
+        db,
+        task,
+        revision,
+        stage,
+        revision_nodes(db, task, revision)?,
+        &BTreeMap::new(),
+    )
+}
+
+fn phase_graph(
+    db: &Connection,
+    task: &str,
+    revision: i64,
+    stage: &str,
+    rows: Vec<(Node, String)>,
+    estimates: &BTreeMap<String, u64>,
+) -> CoreResult<ReadyGraph> {
+    use crate::lifecycle::{outcome_review, waits::dependency};
+    let mut nodes: Vec<_> = rows.into_iter().map(|(node, _)| node).collect();
+    dependency::apply_edges(db, task, revision, &mut nodes)?;
+    let held: BTreeSet<_> = dependency::awaiting_decision(db, task, revision)?
+        .into_iter()
+        .collect();
+    let mut ready = dependency_ready_with_durations(&nodes, stage, estimates)?;
+    if stage == "execution" {
+        let mut reviews =
+            dependency_ready_with_durations(&nodes, outcome_review::STAGE, estimates)?;
+        reviews.append(&mut ready);
+        ready = reviews;
+    }
+    let held_ready = ready.iter().any(|node| held.contains(node));
+    ready.retain(|node| !held.contains(node));
+    let conflict_node = if let Some(conflict) =
+        crate::workspace::worktrees::assignments::active_conflict(db, task)?
+    {
+        let id = conflict["conflict_id"]
+            .as_str()
+            .ok_or(CoreError::Refused("invalid_shared_conflict"))?;
+        let node = crate::lifecycle::shared_conflict::designated_node(db, task, id)?;
+        ready.retain(|candidate| Some(candidate) == node.as_ref());
+        node
+    } else {
+        None
+    };
+    Ok(ReadyGraph {
+        nodes,
+        ready,
+        held,
+        held_ready,
+        conflict_node,
+    })
+}
+
 fn unfinished(node: &Node) -> bool {
     matches!(node.status.as_str(), "pending" | "running")
 }
@@ -338,34 +408,13 @@ pub fn claim_ready_batch_tx(
         return Ok(ClaimBatch::default());
     }
     let estimates = duration_estimates(db, &nodes, plan.as_deref())?;
-    let mut nodes = nodes.into_iter().map(|(node, _)| node).collect::<Vec<_>>();
-    crate::lifecycle::waits::dependency::apply_edges(db, task, revision, &mut nodes)?;
-    let dependency_waits =
-        crate::lifecycle::waits::dependency::awaiting_decision(db, task, revision)?;
+    let ReadyGraph {
+        nodes,
+        ready,
+        conflict_node,
+        ..
+    } = phase_graph(db, task, revision, stage, nodes, &estimates)?;
     let mut claimed = Vec::new();
-    let mut ready = dependency_ready_with_durations(&nodes, stage, &estimates)?;
-    if stage == "execution" {
-        let mut reviews = dependency_ready_with_durations(
-            &nodes,
-            crate::lifecycle::outcome_review::STAGE,
-            &estimates,
-        )?;
-        reviews.append(&mut ready);
-        ready = reviews;
-    }
-    ready.retain(|node| !dependency_waits.contains(node));
-    let conflict_node = if let Some(conflict) =
-        crate::workspace::worktrees::assignments::active_conflict(db, task)?
-    {
-        let id = conflict["conflict_id"]
-            .as_str()
-            .ok_or(CoreError::Refused("invalid_shared_conflict"))?;
-        let node = crate::lifecycle::shared_conflict::designated_node(db, task, id)?;
-        ready.retain(|candidate| Some(candidate) == node.as_ref());
-        node
-    } else {
-        None
-    };
     for node in &ready {
         if slots == 0 {
             break;
@@ -378,9 +427,11 @@ pub fn claim_ready_batch_tx(
             continue;
         }
         let native = self::policy::NativePolicy::default();
-        let review_checkout = stage == "review"
-            && policy.supports_review_worktrees()
-            && self::policy::review_snapshot_candidate(db, task)?;
+        let review_checkout = if stage == "review" && policy.supports_review_worktrees() {
+            self::policy::review_snapshot_selection(db, task)?
+        } else {
+            None
+        };
         let checkout_supported = stage == "execution"
             && !nodes.iter().any(|entry| {
                 &entry.id == node && entry.stage == crate::lifecycle::outcome_review::STAGE
@@ -436,7 +487,7 @@ pub fn claim_ready_batch_tx(
         let mut ordinary_isolation = false;
         let mut dirty_batch = None;
         let mut retry_checkpoint = None;
-        let isolated = if review_checkout {
+        let isolated = if review_checkout.is_some() {
             false
         } else if retained_checkout {
             dirty_batch = crate::workspace::worktrees::assignments::retained_dirty_batch(
@@ -548,13 +599,13 @@ pub fn claim_ready_batch_tx(
             "ASSIGNMENT_CREATED",
             json!({"node":node,"assignment_ref":assignment,"revision":revision}),
         )?;
-        if review_checkout {
-            event_tx(
-                db,
-                task,
-                "REVIEW_WORKTREE_SELECTED",
-                json!({"node":node,"assignment_ref":assignment,"revision":revision}),
-            )?;
+        if let Some(selection) = review_checkout {
+            let mut selected = json!({"node":node,"assignment_ref":assignment,"revision":revision});
+            if let self::policy::ReviewSnapshot::Retry { deferral, changed } = selection {
+                selected["retry_after_deferral"] = json!(deferral);
+                selected["input_changed"] = json!(changed);
+            }
+            event_tx(db, task, "REVIEW_WORKTREE_SELECTED", selected)?;
         } else if isolated {
             event_tx(
                 db,
@@ -582,7 +633,13 @@ pub fn claim_ready_batch_tx(
             )?;
         }
         crate::lifecycle::waits::dependency::consume(db, task, revision, &node, &assignment)?;
-        crate::lifecycle::waits::external_job_watch::consume(db, task, revision, &node, &assignment)?;
+        crate::lifecycle::waits::external_job_watch::consume(
+            db,
+            task,
+            revision,
+            &node,
+            &assignment,
+        )?;
         claimed.push(assignment);
         slots -= 1;
     }

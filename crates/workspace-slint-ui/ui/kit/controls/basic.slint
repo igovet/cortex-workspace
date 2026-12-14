@@ -89,13 +89,16 @@ export component KitButton inherits Rectangle {
     // A touch layout paints every button at least as wide as it is tall (44 px).
     min-width: icon-only ? self.height : max(content.min-width, touch-layout ? self.height : 0px);
     preferred-width: icon-only ? self.height : max(content.preferred-width, touch-layout ? self.height : 0px);
-    background: looks-disabled ? transparent
+    // A control that cannot be used still looks like a control (layout.css): a disabled
+    // button keeps full opacity in the faint ink, and a disabled primary or danger one
+    // keeps its box in the input fill with a 1 px control line.
+    background: looks-disabled ? (solid && !icon-only ? Theme.input-surface : transparent)
         : variant == ButtonVariant.primary ? Theme.primary
         : variant == ButtonVariant.danger ? danger-style.color
         : selected ? Theme.selected-surface : hovered ? Theme.hover-surface : transparent;
-    opacity: looks-disabled ? (icon-only ? 0.5 : 0.75) : solid && hovered && available ? 0.9 : 1;
+    opacity: looks-disabled ? (icon-only ? 0.5 : 1) : solid && hovered && available ? 0.9 : 1;
     border-radius: Metrics.control-radius;
-    border-width: variant == ButtonVariant.line ? 1px : 0px;
+    border-width: variant == ButtonVariant.line || (looks-disabled && solid && !icon-only) ? 1px : 0px;
     border-color: Theme.control-line;
 
     accessible-role: button;

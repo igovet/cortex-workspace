@@ -932,7 +932,7 @@ fn unresolved_commands_keep_legacy_receipt_precedence_and_start_order() {
         .as_array()
         .unwrap()
         .iter()
-        .map(|row| row["ref"].as_str().unwrap())
+        .map(|row| row["recorded_command_ref"].as_str().unwrap())
         .collect();
     assert_eq!(references, ["earlier", "unrelated"]);
     assert_eq!(
@@ -981,7 +981,10 @@ fn legacy_and_live_read_only_recovery_agree_without_installing_projection() {
         installed["unresolved_commands"].as_array().unwrap().len(),
         1
     );
-    assert_eq!(installed["unresolved_commands"][0]["ref"], "unresolved");
+    assert_eq!(
+        installed["unresolved_commands"][0]["recorded_command_ref"],
+        "unresolved"
+    );
     drop(store);
 
     let database = project.key().database().to_path_buf();
@@ -1036,8 +1039,14 @@ fn legacy_and_live_read_only_recovery_agree_without_installing_projection() {
         .unwrap();
     let reader = Store::open(project.key(), OpenMode::LiveReadOnly).unwrap();
     let journal = read(&reader);
-    assert_eq!(journal["unresolved_commands"][0]["ref"], "settled");
-    assert_eq!(journal["unresolved_commands"][1]["ref"], "unresolved");
+    assert_eq!(
+        journal["unresolved_commands"][0]["recorded_command_ref"],
+        "settled"
+    );
+    assert_eq!(
+        journal["unresolved_commands"][1]["recorded_command_ref"],
+        "unresolved"
+    );
     assert!(reader
         .read(|db| Ok(db.query_row(
             "SELECT EXISTS(SELECT 1 FROM runtime_open_commands_dirty WHERE task_id='t')",
@@ -1201,12 +1210,16 @@ fn owed_plan_input_refusals_are_bounded_and_then_waived() {
     let paths = vec!["a.txt".to_owned()];
     for round in 1..=MAX_OWED_PLAN_INPUT_REFUSALS {
         assert!(
-            !s.write(|db| waive_exhausted_owed_plan_inputs(db, "t")).unwrap(),
+            !s.write(|db| waive_exhausted_owed_plan_inputs(db, "t"))
+                .unwrap(),
             "refusal {round} is still within the cap"
         );
-        s.write(|db| record_owed_plan_inputs(db, "t", &paths, 1)).unwrap();
+        s.write(|db| record_owed_plan_inputs(db, "t", &paths, 1))
+            .unwrap();
     }
-    assert!(s.write(|db| waive_exhausted_owed_plan_inputs(db, "t")).unwrap());
+    assert!(s
+        .write(|db| waive_exhausted_owed_plan_inputs(db, "t"))
+        .unwrap());
     let events: i64 = s
         .read(|db| {
             Ok(db.query_row(
@@ -1218,7 +1231,9 @@ fn owed_plan_input_refusals_are_bounded_and_then_waived() {
         .unwrap();
     assert_eq!(events, 1);
     // The counter restarts after the waiver.
-    assert!(!s.write(|db| waive_exhausted_owed_plan_inputs(db, "t")).unwrap());
+    assert!(!s
+        .write(|db| waive_exhausted_owed_plan_inputs(db, "t"))
+        .unwrap());
 }
 
 /// Owner store 2026-12-11: a worker capsule listed raw capacity reservations
@@ -1254,13 +1269,14 @@ fn a_seeded_replacement_session_starts_from_a_compact_handoff() {
         .write(|db| {
             db.execute("UPDATE runtime_tasks SET state='EXECUTING',revision=1 WHERE task_id='t'", [])?;
             db.execute("INSERT INTO runtime_nodes VALUES ('t',1,'n0','worker-backend-dev','Earlier work','[]','[\"src\"]','execution','completed','a0',NULL)", [])?;
-            db.execute("INSERT INTO runtime_nodes VALUES ('t',1,'n1','worker-backend-dev','Finish the parser η','[\"n0\"]','[\"src\"]','execution','running','a1',NULL)", [])?;
+            db.execute("INSERT INTO runtime_nodes VALUES ('t',1,'n1','worker-backend-dev','Finish the parser η using lo_123456abcdef','[\"n0\"]','[\"src\"]','execution','running','a1',NULL)", [])?;
             db.execute("INSERT INTO runtime_nodes VALUES ('t',1,'n2','worker-backend-dev','Other','[]','[\"docs\"]','execution','running','a2',NULL)", [])?;
             db.execute("INSERT INTO trusted_channels(channel_id,secret_hash,task_id,principal_thread_id,role,assignment_id,attempt_id,owner_epoch,issued_at,revoked_at)
                 VALUES ('c-a0','fixture','t','thread','worker','a0','x-a0',1,'now','now')", [])?;
             lifecycle::event_tx(db, "t", "NATIVE_PROJECT_WRITTEN", json!({"channel_id":"c-a0","path":"src/parser.rs","operation":"project_edit","sha256":"0123456789abcdef"}))?;
             lifecycle::event_tx(db, "t", "NATIVE_COMMAND_STARTED", json!({"channel_id":"c-a0","ref":"native-command:r1","argv":["cargo","test"]}))?;
             lifecycle::event_tx(db, "t", "NATIVE_COMMAND_FINISHED", json!({"receipt":{"tool_call_ref":"native-command:r1","observation":{"exit_code":0}}}))?;
+            lifecycle::event_tx(db, "t", "NATIVE_COMMAND_STARTED", json!({"channel_id":"c-a0","ref":"native-command:pending","argv":["cargo","check"]}))?;
             let seeded = channels::issue_tx(db, "t", &o, Principal::Worker { assignment: "a1" })?;
             channels::bind_session_tx(db, &seeded, "eng-1")?;
             generation_tx(db, &seeded, "session_open", None)?;
@@ -1275,19 +1291,50 @@ fn a_seeded_replacement_session_starts_from_a_compact_handoff() {
     let (id, body) = s.write(|db| delivery_tx(db, &seeded)).unwrap();
     assert_eq!(capsule_kind(&body), "compact_handoff");
     let handoff: serde_json::Value = serde_json::from_str(body.lines().last().unwrap()).unwrap();
-    assert_eq!(handoff["node"]["objective"], "Finish the parser η");
+    assert_eq!(
+        handoff["node"]["objective"],
+        "Finish the parser η using lo_123456abcdef"
+    );
+    assert!(handoff["node"]["command_citations"]
+        .as_str()
+        .unwrap()
+        .contains("grant no access"));
     assert_eq!(handoff["files_changed"]["paths"], json!(["src/parser.rs"]));
-    assert_eq!(handoff["last_receipts"][0]["outcome"], "exit 0");
-    assert_eq!(handoff["last_receipts"][0]["ref"], "native-command:r1");
-    assert_eq!(handoff["last_receipts"][1]["path"], "src/parser.rs");
+    assert_eq!(
+        handoff["last_receipts"][0]["historical_command_ref"],
+        "native-command:pending"
+    );
+    assert_eq!(handoff["last_receipts"][1]["outcome"], "exit 0");
+    assert_eq!(
+        handoff["last_receipts"][1]["historical_command_ref"],
+        "native-command:r1"
+    );
+    assert_eq!(
+        handoff["last_receipts"][0]["command_reference_available"],
+        false
+    );
+    assert!(handoff["last_receipts"][0].get("ref").is_none());
+    assert!(handoff["command_history"]
+        .as_str()
+        .unwrap()
+        .contains("read_report"));
+    assert_eq!(handoff["last_receipts"][2]["path"], "src/parser.rs");
+    let unresolved = &handoff["unresolved_commands"][0];
+    assert_eq!(unresolved["recorded_command_ref"], "native-command:pending");
+    assert_eq!(unresolved["command_reference_available"], false);
+    assert!(unresolved.get("ref").is_none());
+    assert!(unresolved["outcome"]
+        .as_str()
+        .unwrap()
+        .contains("this channel"));
     assert_eq!(handoff["dependencies"][0]["node"], "n0");
     assert_eq!(handoff["full_capsule"]["read_with"], "read_capsule");
     // The full capsule stays readable and is larger than the handoff.
-    let full = s
-        .read(|db| snapshot_for(db, "t", Some("a1")))
-        .unwrap()
-        .to_string();
+    let full = s.read(|db| snapshot_for(db, "t", Some("a1"))).unwrap();
+    assert_eq!(full["unresolved_commands"][0], *unresolved);
+    let full = full.to_string();
     assert!(full.contains("goal ζ"));
+    assert!(full.contains("grant no access"));
     assert!(handoff["full_capsule"]["characters"].as_u64().unwrap() > 0);
     // The size and the session path are recorded with the first delivery.
     s.write(|db| record_delivery_tx(db, &seeded, &id, "instructions", &body, "brief", "cat", &[]))
@@ -1310,7 +1357,10 @@ fn a_seeded_replacement_session_starts_from_a_compact_handoff() {
     );
     // Once confirmed, later prompts carry the handoff reference, which names read_capsule.
     s.write(|db| {
-        db.execute("UPDATE capsule_deliveries SET state='delivery_confirmed' WHERE id=?", [&id])?;
+        db.execute(
+            "UPDATE capsule_deliveries SET state='delivery_confirmed' WHERE id=?",
+            [&id],
+        )?;
         Ok(())
     })
     .unwrap();

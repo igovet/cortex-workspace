@@ -60,27 +60,23 @@ component PendingSpinner inherits Rectangle {
     changed pending => { clock.restart(); }
 
     clock := MotionClock {
-        active: root.pending;
+        active: root.pending && !Theme.reduced-motion;
         in-view: root.in-view;
-        interval: Theme.reduced-motion ? 80ms : root.period / MotionTokens.turn-steps;
+        interval: MotionTokens.frame;
     }
-    pulse := AlternatingPhase { elapsed: clock.elapsed; leg: MotionTokens.pulse; }
+    pulse := AlternatingPhase { elapsed: clock.elapsed; leg: root.period; }
+    out property <float> alpha: Theme.reduced-motion ? 0.85 : 1 - 0.6 * pulse.value;
 
-    Path {
+    // kit.tsx draws a radius-5 circle in a 24-unit icon: 5 px in this 12 px box.
+    Rectangle {
         visible: root.pending;
-        width: 12px;
-        height: 12px;
-        viewbox-x: 0;
-        viewbox-y: 0;
-        viewbox-width: 12;
-        viewbox-height: 12;
-        commands: "M 10.5 6 A 4.5 4.5 0 0 1 1.5 6 A 4.5 4.5 0 0 1 10.5 6";
-        stroke: root.ink;
-        stroke-width: 0.8px;
-        stroke-line-cap: round;
-        stroke-dash-array: [22.38px, 5.89px];
-        stroke-dash-offset: -28.27px * root.step / MotionTokens.turn-steps;
-        opacity: Theme.reduced-motion ? 1 - 0.6 * pulse.value : 1;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: 5px;
+        height: 5px;
+        border-radius: 2.5px;
+        background: root.ink;
+        opacity: root.alpha;
     }
 }
 

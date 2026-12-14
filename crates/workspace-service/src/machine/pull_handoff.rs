@@ -116,7 +116,7 @@ pub(super) async fn remember(
     )
 }
 
-async fn marker(root: &Path, git: &mut Git) -> Result<Value> {
+pub(super) async fn marker(root: &Path, git: &mut Git) -> Result<Value> {
     use std::os::unix::fs::MetadataExt;
     let (path, other) = git.merge_marker(root).await?;
     let info = tokio::fs::symlink_metadata(path).await?;

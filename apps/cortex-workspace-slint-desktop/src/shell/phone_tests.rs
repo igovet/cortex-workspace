@@ -25,6 +25,8 @@ const PHONE: (f32, f32) = (390., 844.);
 /// The phone frame's one 56 px title band (PhoneBar in frame.tsx): Menu, Back through the
 /// history, the title, Details and More; no window controls, tab strip or second row.
 const TITLE_BAND: (f32, f32) = (0., 56.);
+/// A phone Home project: the webview's stacked card, 1 + 8 + 20 + 4 + 20 + 8 px.
+const PHONE_PROJECT_CARD: f32 = 61.;
 
 fn advance(ms: u64) {
     mock_elapsed_time(Duration::from_millis(ms));
@@ -41,7 +43,11 @@ fn home_href() -> String {
     })
 }
 
-fn open((width, height): (f32, f32)) -> Shell {
+fn open(size: (f32, f32)) -> Shell {
+    open_seeded(size, seed::demo())
+}
+
+fn open_seeded((width, height): (f32, f32), seed: seed::Seed) -> Shell {
     PLATFORM.with(|_| ());
     let shell = Shell::new(
         ShellOptions {
@@ -53,7 +59,7 @@ fn open((width, height): (f32, f32)) -> Shell {
     );
     shell.window().show().unwrap();
     advance(0);
-    for event in seed::demo().events() {
+    for event in seed.events() {
         shell.accept(&event);
     }
     settle();
@@ -337,7 +343,9 @@ fn the_sidebar_is_the_first_page_and_its_destinations_open_home() {
     );
     // Its Home destination opens Home on the page above it.
     let destination = one(&shell, &sidebar, "Home", AccessibleRole::Button);
-    assert_eq!(destination.size().height, 52., "the enlarged touch row");
+    // `html[data-shell="phone"] .sidebar-e .nav.sb-tab`: a 48 px place, above the
+    // 44 px touch target.
+    assert_eq!(destination.size().height, 48., "the phone place");
     click(&destination);
     settle();
     assert_eq!(w.get_address(), home_href());
@@ -378,21 +386,58 @@ fn the_sidebar_is_the_first_page_and_its_destinations_open_home() {
 fn home_lines_and_the_conversation_use_the_enlarged_touch_sizes_without_overlap() {
     let shell = open(PHONE);
     let home = page(&shell, "Home");
-    // Rows: a Needs you line reads in three lines and is at least 52 px; the project
-    // lines are 52 px.
+    // Rows: a Needs you line reads in two lines (`.need-shell` at phone width) and is
+    // at least 64 px; beside it the task menu's own 44 px button. The line and its
+    // menu fill the page width less 16 px sides and share only an edge.
     let line = one(&shell, &home, &first_need(&shell), AccessibleRole::Button);
     assert!(
-        line.size().height >= 52.,
+        line.size().height >= 64.,
         "a Needs you line is {} px",
         line.size().height
     );
-    assert!(
-        line.size().width >= 340.,
-        "the line fills the page width less 16 px sides"
+    let menus = within(&shell, &home, Some("Task actions"), AccessibleRole::Button);
+    assert_eq!(menus.len(), 2, "each task line has its menu");
+    let menu = menus
+        .iter()
+        .min_by(|a, b| a.absolute_position().y.total_cmp(&b.absolute_position().y))
+        .unwrap();
+    // Painted and reserved: the menu is a full 44 x 44 px button.
+    assert_eq!((menu.size().width, menu.size().height), (44., 44.));
+    let (line_at, menu_at) = (line.absolute_position(), menu.absolute_position());
+    assert_eq!(line_at.x, 16., "the line starts at the 16 px side");
+    assert_eq!(
+        line_at.x + line.size().width,
+        menu_at.x,
+        "the line ends where its menu begins"
     );
+    assert_eq!(
+        menu_at.x + 44.,
+        390. - 16.,
+        "the menu ends at the 16 px side"
+    );
+    assert!(
+        menu_at.y >= line_at.y && menu_at.y + 44. <= line_at.y + line.size().height,
+        "the menu stands inside its line's height"
+    );
+    assert!(
+        menu.accessible_description()
+            .is_some_and(|why| !why.is_empty()),
+        "the off task menu says why"
+    );
+    // Projects: the webview's stacked card (workspace.css `@container ptable (max-width:
+    // 560px)`): a 1 px top line, 8 px padding, the name line and the counts line, each
+    // the body's 20 px line box, 4 px apart, 8 px padding: 61 px, taller than the 52 px
+    // single-line touch row. The same rule as native_screen_check's Home scenario; the
+    // natural text heights (18 px tile, 15 px caption) once gave 53 px.
     for project in ["Alpha", "Beta"] {
         let row = one(&shell, &home, project, AccessibleRole::Button);
-        assert_eq!(row.size().height, 52., "{project} is an enlarged touch row");
+        assert_eq!(
+            row.size().height,
+            PHONE_PROJECT_CARD,
+            "{project} is the webview's stacked project card"
+        );
+        assert!(row.size().height >= 52., "at least the touch row");
+        assert_eq!(row.size().width, 390. - 32., "{project} fills the column");
     }
     // Reserve the entire target inside the heading, not just the label width.
     let inbox = one(&shell, &home, "Inbox", AccessibleRole::Button);
@@ -404,8 +449,8 @@ fn home_lines_and_the_conversation_use_the_enlarged_touch_sizes_without_overlap(
     let found = controls(&shell, &home);
     assert_eq!(
         found.len(),
-        5,
-        "Inbox, two lines, two projects: {:?}",
+        7,
+        "Inbox, two lines and their menus, two projects: {:?}",
         found.iter().map(|c| &c.0).collect::<Vec<_>>()
     );
     assert_no_overlap(&found);
@@ -457,9 +502,83 @@ fn home_lines_and_the_conversation_use_the_enlarged_touch_sizes_without_overlap(
         found.iter().map(|c| &c.0).collect::<Vec<_>>()
     );
     assert_no_overlap(&found);
-    // The composer fills the phone width less 12 px at each side.
-    let composer = one(&shell, &conversation, "Composer", AccessibleRole::Groupbox);
-    assert_eq!(composer.size().width, 390. - 24.);
+    // The dock (the composer, folded while the question waits) fills the phone width
+    // less the 16 px conversation gutter at each side, as the messages do.
+    let composer = one(
+        &shell,
+        &conversation,
+        "Task composer",
+        AccessibleRole::Groupbox,
+    );
+    assert_eq!(composer.size().width, 390. - 32.);
+    assert_eq!(composer.absolute_position().x, 16.);
+    // It stands whole above the window's foot, with the dock's space under it.
+    let foot = composer.absolute_position().y + composer.size().height;
+    assert!(
+        foot <= 844. - 8.,
+        "the folded composer ends at {foot} px (top {}, height {})",
+        composer.absolute_position().y,
+        composer.size().height
+    );
+}
+
+/// A Needs you line whose task reports a checkout branch ends its second row with it
+/// (workspace.css `.need-shell .task-branch`); without one nothing is shown. The branch
+/// adds no press target and keeps the line's height, its menu and the other targets.
+#[test]
+fn a_phone_needs_you_line_shows_the_reported_branch_without_changing_its_targets() {
+    let measure = |shell: &Shell| {
+        let home = page(shell, "Home");
+        let line = one(shell, &home, &first_need(shell), AccessibleRole::Button);
+        let found = controls(shell, &home);
+        assert_no_overlap(&found);
+        (
+            line.size().height,
+            line.size().width,
+            line.accessible_description()
+                .unwrap_or_default()
+                .to_string(),
+            found.len(),
+        )
+    };
+    let absent = open(PHONE);
+    let (height, width, description, count) = measure(&absent);
+    assert!(
+        !description.contains("branch"),
+        "no branch without one: {description}"
+    );
+    drop(absent);
+
+    // The service reports the branch on t3's board row and on its hydrated facts.
+    let mut seed = seed::demo();
+    for (_, tasks, _) in &mut seed.boards {
+        for row in tasks.iter_mut().filter(|row| row.id.as_str() == "t3") {
+            row.presentation.checkout_branch = Some("cortex/t3-schema".into());
+        }
+    }
+    for (_, overlay) in &mut seed.overlays {
+        if overlay.task_id.as_str() == "t3" {
+            overlay.presentation.checkout_branch = Some("cortex/t3-schema".into());
+        }
+    }
+    let present = open_seeded(PHONE, seed);
+    let need = present
+        .window()
+        .get_home_needs()
+        .row_data(0)
+        .expect("a Needs you line");
+    assert_eq!(need.branch, "cortex/t3-schema");
+    let (branch_height, branch_width, branch_description, branch_count) = measure(&present);
+    assert!(
+        branch_description.contains("branch cortex/t3-schema"),
+        "the line names its branch: {branch_description}"
+    );
+    assert_eq!(
+        (branch_height, branch_width, branch_count),
+        (height, width, count),
+        "the branch keeps the line's size and adds no target"
+    );
+    assert!(branch_height >= 64.);
 }
 
 /// The phone's one title band (PhoneBar, phone.css): 56 px, 44 px controls with full
@@ -586,20 +705,47 @@ fn the_phone_composer_is_pinned_multiline_with_its_team_head_and_touch_controls(
     shell.open_href("/m/local/t/t3");
     settle();
     let conversation = page(&shell, "Conversation");
-    let composer = one(&shell, &conversation, "Composer", AccessibleRole::Groupbox);
-    let c = composer.absolute_position();
-    // `.dock` on the phone: 12 px at each side, pinned to the foot of the page.
-    assert_eq!(c.x, 12.);
-    assert_eq!(composer.size().width, PHONE.0 - 24.);
-    assert!(c.y + composer.size().height <= PHONE.1);
-    assert!(c.y > PHONE.1 / 2., "the composer stays at the foot");
-    // The head says the question waits; the field is multiline and tall enough for two lines.
-    one(&shell, &composer, "Workers now", AccessibleRole::Groupbox);
+    // While the question waits the composer is folded under the status capsule, which
+    // says the coordinator waits for the answer; the fold opens it.
+    let fold = one(
+        &shell,
+        &conversation,
+        "Task composer",
+        AccessibleRole::Groupbox,
+    );
+    assert_eq!(fold.absolute_position().x, 16.);
+    assert_eq!(fold.size().width, PHONE.0 - 32.);
+    one(&shell, &fold, "Workers now", AccessibleRole::Groupbox);
     one(
         &shell,
-        &composer,
-        conversation::WAITING,
+        &fold,
+        &format!("Coordinator, {}", conversation::WAITING),
         AccessibleRole::Text,
+    );
+    let open_fold = one(
+        &shell,
+        &fold,
+        "Send a separate message to the coordinator",
+        AccessibleRole::Button,
+    );
+    assert!(open_fold.size().height >= 44.);
+    open_fold.mock_single_click(PointerEventButton::Left);
+    settle();
+    let composer = one(&shell, &conversation, "Composer", AccessibleRole::Groupbox);
+    let c = composer.absolute_position();
+    // `.dock` on the phone: the 16 px conversation gutter at each side, pinned to the
+    // foot of the page.
+    assert_eq!(c.x, 16.);
+    assert_eq!(composer.size().width, PHONE.0 - 32.);
+    assert!(c.y + composer.size().height <= PHONE.1);
+    assert!(c.y > PHONE.1 / 2., "the composer stays at the foot");
+    // The capsule stays above the opened composer; the field is multiline and tall
+    // enough for two lines.
+    one(
+        &shell,
+        &conversation,
+        "Workers now",
+        AccessibleRole::Groupbox,
     );
     let field = one(&shell, &composer, "Message", AccessibleRole::TextInput);
     assert!(

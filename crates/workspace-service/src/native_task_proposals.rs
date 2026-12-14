@@ -68,11 +68,13 @@ fn readable(preview: &Value) -> String {
     fn shown(value: &Value) -> String {
         match value {
             Value::String(text) => text.clone(),
-            Value::Object(map) if map.len() == 1 && map.contains_key("kind") => match map["kind"].as_str() {
-                Some("main") => "the project folder".into(),
-                Some("worktree") => "its own worktree".into(),
-                other => other.unwrap_or("").into(),
-            },
+            Value::Object(map) if map.len() == 1 && map.contains_key("kind") => {
+                match map["kind"].as_str() {
+                    Some("main") => "the project folder".into(),
+                    Some("worktree") => "its own worktree".into(),
+                    other => other.unwrap_or("").into(),
+                }
+            }
             Value::Array(items) => items.iter().map(shown).collect::<Vec<_>>().join(", "),
             Value::Null => "(none)".into(),
             other => other.to_string(),
@@ -86,16 +88,25 @@ fn readable(preview: &Value) -> String {
         other => {
             let words = other.replace('_', " ");
             let mut chars = words.chars();
-            chars.next().map_or_else(String::new, |c| c.to_uppercase().chain(chars).collect())
+            chars
+                .next()
+                .map_or_else(String::new, |c| c.to_uppercase().chain(chars).collect())
         }
     };
     let mut out = format!(
         "{} in {}.",
-        preview["action"].as_str().unwrap_or("Change Workspace task"),
-        preview["project"]["name"].as_str().unwrap_or("this project")
+        preview["action"]
+            .as_str()
+            .unwrap_or("Change Workspace task"),
+        preview["project"]["name"]
+            .as_str()
+            .unwrap_or("this project")
     );
     if let Some(sprint) = preview["sprint"].as_object() {
-        out.push_str(&format!(" Sprint: {}.", sprint.get("title").and_then(Value::as_str).unwrap_or("")));
+        out.push_str(&format!(
+            " Sprint: {}.",
+            sprint.get("title").and_then(Value::as_str).unwrap_or("")
+        ));
     }
     if let Some(effect) = preview["queue_effect"].as_str() {
         out.push_str(&format!(" {effect}"));
@@ -108,9 +119,13 @@ fn readable(preview: &Value) -> String {
         for key in keys {
             let now = shown(&proposed[&key]);
             match before.and_then(|b| b.get(&key)).map(shown) {
-                Some(was) if was != now => out.push_str(&format!("\n\n{}: {was} → {now}", label(&key))),
+                Some(was) if was != now => {
+                    out.push_str(&format!("\n\n{}: {was} → {now}", label(&key)))
+                }
                 Some(_) => {}
-                None if key == "description" => out.push_str(&format!("\n\n{}:\n{now}", label(&key))),
+                None if key == "description" => {
+                    out.push_str(&format!("\n\n{}:\n{now}", label(&key)))
+                }
                 None => out.push_str(&format!("\n\n{}: {now}", label(&key))),
             }
         }
@@ -625,6 +640,13 @@ impl Request {
                 let attachments = opts.remove("attachments");
                 let title = opts.remove("title").ok_or(INVALID)?;
                 opts.insert("draftTitle".into(), title.clone());
+                if let Some((_, sprint)) = &selected.sprint {
+                    settings::idle(&self.state,project,sprint["id"].as_str().ok_or(UNAVAILABLE)?,&_lock)
+                        .map_err(machine_error)?;
+                    if let Some(shared) = sprint_materialize::shared_worktree(sprint) {
+                        opts.insert("sprintWorktree".into(), shared);
+                    }
+                }
                 let count = workspace::create_drafts_tx(db, &selected.source.root, project, &actor, &[BatchDraft {
                     task_id: task, description: selected.payload["description"].as_str().ok_or(INVALID)?,
                     options: &options, attachments: attachments.as_ref(),
@@ -633,11 +655,8 @@ impl Request {
                     return Err(CoreError::Refused("payload_conflict"));
                 }
                 if let Some((index, sprint)) = selected.sprint.clone() {
+                    sprint_materialize::before_adding_members(&mut product["sprints"][index]);
                     product["sprints"][index]["taskIds"].as_array_mut().ok_or(UNAVAILABLE)?.push(json!(task));
-                    if sprint["queueState"] == "complete" {
-                        product["sprints"][index]["queueState"] = json!("paused");
-                        product["sprints"][index]["pauseReason"] = json!("New task added. Continue the queue when ready.");
-                    }
                     if product["tasks"].is_null() {
                         product["tasks"] = json!({});
                     }
@@ -684,7 +703,12 @@ impl Request {
 
     /// The runtime's decision record ([`APPLIED_BY_RUNTIME`]) and its conversation line,
     /// in the transaction that applied the effect.
-    fn record_runtime_decision(&self, db: &Connection, selected: &Selection, version: &str) -> CoreResult<()> {
+    fn record_runtime_decision(
+        &self,
+        db: &Connection,
+        selected: &Selection,
+        version: &str,
+    ) -> CoreResult<()> {
         let title: Option<String> = db
             .query_row(
                 "SELECT json_extract(options_json,'$.draftTitle') FROM workspace_task_options WHERE task_id=?",
@@ -748,7 +772,11 @@ pub(super) async fn execute(
         .await
         .map_err(|_| CoreError::Refused("native_host_closed"))??;
     if needs_owner(request.proposal.edit, &selected) {
-        let sprint = selected.sprint.as_ref().and_then(|(_, s)| s["title"].as_str()).unwrap_or("");
+        let sprint = selected
+            .sprint
+            .as_ref()
+            .and_then(|(_, s)| s["title"].as_str())
+            .unwrap_or("");
         let card = json!({"toolCall":{"title":format!("Add a task to sprint «{sprint}»?")}});
         let allowed = native_owner_decisions::ask(executor, &request.credential, None, None, &request.token, &card,
             json!({"role":request.identity.role,"operation":name,"paths":[],"reason":"explicit_owner_approval",
@@ -772,16 +800,30 @@ mod tests {
 
     #[test]
     fn the_permission_card_explains_the_draft_in_words() {
-        let text = readable(&json!({"action":"Create saved draft","project":{"name":"Case Unsealed","id":"wp_1"},
+        let text = readable(
+            &json!({"action":"Create saved draft","project":{"name":"Case Unsealed","id":"wp_1"},
             "before":{},"proposed":{"checkout":{"kind":"main"},"description":"Destination: audio podcast.","title":"Topics"},
-            "queue_effect":"Does not start work or change sprint membership."}));
-        assert!(text.starts_with("Create saved draft in Case Unsealed. Does not start work"), "{text}");
-        assert!(text.contains("Title: Topics") && text.contains("Works in: the project folder"), "{text}");
-        assert!(text.ends_with("Description:\nDestination: audio podcast."), "{text}");
+            "queue_effect":"Does not start work or change sprint membership."}),
+        );
+        assert!(
+            text.starts_with("Create saved draft in Case Unsealed. Does not start work"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Title: Topics") && text.contains("Works in: the project folder"),
+            "{text}"
+        );
+        assert!(
+            text.ends_with("Description:\nDestination: audio podcast."),
+            "{text}"
+        );
         assert!(!text.contains('{'), "{text}");
         let edit = readable(&json!({"action":"Edit saved draft","project":{"name":"P"},
             "before":{"title":"Old","description":"Same"},"proposed":{"title":"New","description":"Same"}}));
-        assert!(edit.contains("Title: Old → New") && !edit.contains("Same"), "{edit}");
+        assert!(
+            edit.contains("Title: Old → New") && !edit.contains("Same"),
+            "{edit}"
+        );
     }
 
     #[test]

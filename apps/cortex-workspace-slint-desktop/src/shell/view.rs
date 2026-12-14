@@ -144,6 +144,31 @@ pub fn next_action(route: &Route) -> Option<&'static str> {
     }
 }
 
+/// A task's next action while its question waits (`TaskActions` "answer"): it reveals
+/// the question card.
+pub const ANSWER: &str = "Answer";
+
+/// Whether a task offers Answer (`answering` in task-actions-model.ts): a live task
+/// without an integration conflict that waits on the owner (its column is Needs you,
+/// or a question of it is open). The webview also leaves out a task in recovery and
+/// counts the session's open questions, which the shell frame does not read.
+pub fn answering(view: &workspace_client_core::store::TaskView) -> bool {
+    use workspace_client_core::{
+        model::{ConflictState, Decision},
+        store::{
+            session_model::{composer_mode, ComposerMode},
+            ColumnId,
+        },
+    };
+    composer_mode(view) == ComposerMode::Live
+        && view
+            .presentation()
+            .conflict
+            .is_none_or(|conflict| conflict == ConflictState::None)
+        && (view.column == ColumnId::Needs
+            || matches!(view.owner_decision, Some(Decision::Question(_))))
+}
+
 /// The address the next action opens (`ws.newItem("task")`).
 pub fn next_action_route(machine: &str) -> Route {
     Route::New {

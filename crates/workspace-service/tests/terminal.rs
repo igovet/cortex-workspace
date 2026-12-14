@@ -131,10 +131,9 @@ async fn terminal_real_service_round_trip_detach_resize_close_and_stop() {
         json!({"projectId":p,"sessionId":id,"cols":91,"rows":31}),
     )
     .await;
-    ok(&s,"terminal.write",json!({"projectId":p,"sessionId":id,"data":"printf 'CW_%s' PTY; pwd > cwd; id -u > uid; stty size > dimensions; echo $$ > shell-pid; sleep 60 & echo $! > job-pid\n"})).await;
-    for name in ["cwd", "uid", "dimensions", "shell-pid", "job-pid"] {
-        wait_file(&f.0.join("project").join(name)).await;
-    }
+    ok(&s,"terminal.write",json!({"projectId":p,"sessionId":id,"data":"printf 'CW_%s' PTY; pwd > cwd; id -u > uid; stty size > dimensions; echo $$ > shell-pid; sleep 60 & echo $! > job-pid && touch setup-ready\n"})).await;
+    // Redirection creates an empty file before the shell writes the PID.
+    wait_file(&f.0.join("project/setup-ready")).await;
     assert_eq!(
         std::fs::read_to_string(f.0.join("project/cwd"))
             .unwrap()
@@ -261,10 +260,10 @@ async fn terminal_real_service_round_trip_detach_resize_close_and_stop() {
     ok(
         &s,
         "terminal.write",
-        json!({"projectId":p,"sessionId":id2,"data":"echo $$ > stop-pid\n"}),
+        json!({"projectId":p,"sessionId":id2,"data":"echo $$ > stop-pid && touch stop-ready\n"}),
     )
     .await;
-    wait_file(&f.0.join("project/stop-pid")).await;
+    wait_file(&f.0.join("project/stop-ready")).await;
     let pid = std::fs::read_to_string(f.0.join("project/stop-pid"))
         .unwrap()
         .trim()
@@ -347,10 +346,10 @@ async fn terminal_exit_is_retained_and_removal_reaps_the_shell() {
     ok(
         &s,
         "terminal.write",
-        json!({"projectId":p,"sessionId":id,"data":"echo $$ > remove-pid\n"}),
+        json!({"projectId":p,"sessionId":id,"data":"echo $$ > remove-pid && touch remove-ready\n"}),
     )
     .await;
-    wait_file(&f.0.join("project/remove-pid")).await;
+    wait_file(&f.0.join("project/remove-ready")).await;
     let pid = std::fs::read_to_string(f.0.join("project/remove-pid"))
         .unwrap()
         .trim()

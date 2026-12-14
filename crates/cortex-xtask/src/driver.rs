@@ -14,6 +14,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+mod qualification;
+
 const IMAGE: &str = "cortex-workspace-builder:ubuntu26.04-rust1.99.1-node24.14.1";
 const TREES: &[&str] = &[
     "apps/cortex-workspace-desktop",
@@ -36,6 +38,7 @@ pub struct Options {
     pub local_release: bool,
     pub ci_dev: bool,
     pub engine: String,
+    private_builder_image: bool,
     pub jobs: u32,
     pub test_workspace: bool,
     pub check_install: bool,
@@ -47,6 +50,13 @@ pub struct Options {
 }
 
 impl Options {
+    fn needs_lifecycle_gate(&self) -> bool {
+        // The in-app verifier already ran the complete test-fast suite in
+        // its source sandbox. Never execute that checkout on the host.
+        self.verified_source_inputs.is_none()
+            && (self.release || self.local_release || self.ci_dev || self.check_installed)
+    }
+
     pub fn parse(args: &[String]) -> Res<Options> {
         let mut o = Options {
             build_stamp: None,
@@ -56,6 +66,7 @@ impl Options {
             local_release: false,
             ci_dev: false,
             engine: "docker".into(),
+            private_builder_image: false,
             jobs: std::thread::available_parallelism().map_or(2, |n| n.get().min(6) as u32),
             test_workspace: false,
             check_install: false,
@@ -91,6 +102,7 @@ impl Options {
                         return Err("--engine must be docker or podman".into());
                     }
                 }
+                "--private-builder-image" if inline.is_none() => o.private_builder_image = true,
                 "--jobs" => {
                     o.jobs = value(name)?
                         .parse()
@@ -132,6 +144,11 @@ impl Options {
             > 1
         {
             return Err("--release, --local-release and --ci-dev are mutually exclusive".into());
+        }
+        if o.private_builder_image
+            && (o.release || o.local_release || o.ci_dev || o.engine != "docker")
+        {
+            return Err("--private-builder-image requires a local Dev build with Docker".into());
         }
         if o.check_installed && (o.prior_archive.is_none() || o.engine != "docker") {
             return Err(
@@ -382,6 +399,9 @@ pub fn snapshot(root: &Path, destination: &Path) -> Res<()> {
         "rust-toolchain.toml",
         // The no-paid acceptance peer and workspace tests share this Rust fixture.
         "tests/fixtures/plan-choice-defaults.rs",
+        "scripts/check-lifecycle-release.sh",
+        "docs/project/spec/check.sh",
+        "docs/project/spec/lifecycle.sha256",
         "packaging/voice/package.json",
         "packaging/voice/package-lock.json",
         "packaging/voice/voice.cjs",
@@ -403,6 +423,16 @@ pub fn snapshot(root: &Path, destination: &Path) -> Res<()> {
     .iter()
     .map(|s| s.to_string())
     .collect();
+    for model in [
+        "Lifecycle",
+        "ReviewTransition",
+        "RestartTransition",
+        "ReceiptTransition",
+    ] {
+        for extension in ["tla", "cfg", "tsv"] {
+            names.push(format!("docs/project/spec/{model}.{extension}"));
+        }
+    }
     names.extend(
         [32, 48, 64, 128, 256, 512]
             .iter()
@@ -625,6 +655,88 @@ pub fn new_build_dir(parent: &Path) -> Res<()> {
     Err("cannot create a build directory".into())
 }
 
+struct BuilderImage {
+    recorded_id: String,
+    reference: String,
+    cache_digest: String,
+}
+
+impl BuilderImage {
+    fn append_run_args(&self, container: &mut Command, o: &Options) {
+        if o.private_builder_image {
+            container.arg("--pull=never");
+        }
+        container.arg(&self.reference).arg(o.jobs.to_string());
+        if o.test_workspace {
+            container.arg("test");
+        }
+    }
+}
+
+fn prepare_builder(
+    out: &Path,
+    context: &Path,
+    rust: &str,
+    o: &Options,
+    with_env: &impl Fn(&mut Command),
+) -> Res<BuilderImage> {
+    let image_file = out.join("builder-image.id");
+    let engine = o.engine.as_str();
+    let mut build = Command::new(engine);
+    build.args(["build", "--build-arg", &format!("RUST_VERSION={rust}")]);
+    if o.private_builder_image {
+        // The wrapper allocates a build directory, but direct callers can resume one.
+        // Never allow an IID left by a previous build to authorize this invocation.
+        match fs::remove_file(&image_file) {
+            Ok(()) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(format!("{}: {e}", image_file.display())),
+        }
+        build.arg("--load");
+    } else {
+        build.args(["--tag", IMAGE]);
+    }
+    build.arg("--iidfile").arg(&image_file).arg(context);
+    with_env(&mut build);
+    run(&mut build, Duration::from_secs(6 * 3600))?;
+    let image = read_text(&image_file)?.trim().to_owned();
+    let image_digest = Some(image.strip_prefix("sha256:").unwrap_or(&image))
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or("invalid builder image digest")?;
+    let reference = if o.private_builder_image {
+        format!("sha256:{}", image_digest.to_ascii_lowercase())
+    } else {
+        image.clone()
+    };
+    // BuildKit can attest identical platform images with a different index digest.
+    // Key reusable caches by the actual platform filesystem and runtime configuration.
+    let cache_digest = if engine == "docker" && !o.release && !o.ci_dev {
+        let mut inspect = Command::new(engine);
+        inspect.args([
+            "image",
+            "inspect",
+            "--format",
+            "{{json .RootFS.Layers}} {{json .Config}} {{.Os}} {{.Architecture}}",
+            &reference,
+        ]);
+        with_env(&mut inspect);
+        output(&mut inspect)
+            .ok()
+            .filter(|platform| {
+                platform.starts_with("[\"sha256:") && platform.split_whitespace().count() >= 4
+            })
+            .map(|platform| crate::contract::hex(&Sha256::digest(platform.as_bytes())))
+            .unwrap_or_else(|| image_digest.to_owned())
+    } else {
+        image_digest.to_owned()
+    };
+    Ok(BuilderImage {
+        recorded_id: image,
+        reference,
+        cache_digest,
+    })
+}
+
 pub fn build_deb(root: &Path, o: &Options) -> Res<()> {
     let channel = if o.release || o.local_release {
         "release"
@@ -682,25 +794,35 @@ pub fn build_deb(root: &Path, o: &Options) -> Res<()> {
     let verified = o
         .verified_source_inputs
         .as_ref()
-        .map(|manifest| {
+        .map(|manifest| -> Res<_> {
             let metadata = fs::symlink_metadata(manifest).map_err(|e| e.to_string())?;
             if !manifest.is_absolute() || !metadata.is_file() || metadata.len() > 32 * 1024 * 1024 {
                 return Err("invalid verified source manifest".into());
             }
-            parse(&read_text(manifest)?)
+            let bytes = fs::read_to_string(manifest).map_err(|e| e.to_string())?;
+            Ok((
+                parse(&bytes)?,
+                crate::contract::hex(&Sha256::digest(bytes.as_bytes())),
+            ))
         })
         .transpose()?;
-    let frozen = verified
-        .as_ref()
-        .map(|_| crate::proc::TempDir::new("release-build-input-"))
+    let frozen = (o.needs_lifecycle_gate() || verified.is_some())
+        .then(|| crate::proc::TempDir::new("release-build-input-"))
         .transpose()?;
+    if let Some(dir) = &frozen {
+        crate::proc::chmod(&dir.0, 0o700)?;
+        let private = dir.0.canonicalize().map_err(|e| e.to_string())?;
+        if private.starts_with(out.canonicalize().map_err(|e| e.to_string())?) {
+            return Err("release input aliases writable build output".into());
+        }
+    }
     let input = frozen
         .as_ref()
         .map(|dir| dir.0.join("source"))
         .unwrap_or_else(|| out.join("input"));
     snapshot(root, &input)?;
     // Only the reviewed recipe and Node checksums form the image build context.
-    let context = out.join("context");
+    let context = frozen.as_ref().map_or(&out, |dir| &dir.0).join("context");
     fs::create_dir_all(&context).map_err(|e| e.to_string())?;
     for name in ["Dockerfile", "build.sh", "node-checksums.json"] {
         let dir = if name == "node-checksums.json" {
@@ -719,56 +841,18 @@ pub fn build_deb(root: &Path, o: &Options) -> Res<()> {
     }
     // The builder runs as a non-root user even for a private checkout.
     readable(&context)?;
-    if let Some(verified) = &verified {
-        verify_build_inputs(&input, &context, verified)?;
-    }
+    let qualification = frozen
+        .as_ref()
+        .map(|dir| qualification::check(&dir.0, &stamp, verified.as_ref()))
+        .transpose()?;
     let rust = toolchain_channel(&input)?;
     let env = container_env(&out)?;
     let engine = o.engine.as_str();
     let with_env = |c: &mut Command| {
         c.env_clear().envs(env.iter().cloned());
     };
-    let image_file = out.join("builder-image.id");
-    let mut build = Command::new(engine);
-    build
-        .args([
-            "build",
-            "--build-arg",
-            &format!("RUST_VERSION={rust}"),
-            "--tag",
-            IMAGE,
-        ])
-        .arg("--iidfile")
-        .arg(&image_file)
-        .arg(&context);
-    with_env(&mut build);
-    run(&mut build, Duration::from_secs(6 * 3600))?;
-    let image = read_text(&image_file)?.trim().to_owned();
-    let image_digest = Some(image.strip_prefix("sha256:").unwrap_or(&image))
-        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-        .ok_or("invalid builder image digest")?;
-    // BuildKit can attest identical platform images with a different index digest.
-    // Key reusable caches by the actual platform filesystem and runtime configuration.
-    let cache_digest = if engine == "docker" && !o.release && !o.ci_dev {
-        let mut inspect = Command::new(engine);
-        inspect.args([
-            "image",
-            "inspect",
-            "--format",
-            "{{json .RootFS.Layers}} {{json .Config}} {{.Os}} {{.Architecture}}",
-            &image,
-        ]);
-        with_env(&mut inspect);
-        output(&mut inspect)
-            .ok()
-            .filter(|platform| {
-                platform.starts_with("[\"sha256:") && platform.split_whitespace().count() >= 4
-            })
-            .map(|platform| crate::contract::hex(&Sha256::digest(platform.as_bytes())))
-            .unwrap_or_else(|| image_digest.to_owned())
-    } else {
-        image_digest.to_owned()
-    };
+    let builder = prepare_builder(&out, &context, &rust, o, &with_env)?;
+    let cache_digest = &builder.cache_digest;
     let cache = if o.release || o.ci_dev {
         out.join("cache")
     } else {
@@ -821,14 +905,14 @@ pub fn build_deb(root: &Path, o: &Options) -> Res<()> {
             &format!("CORTEX_WORKSPACE_RELEASE_AUTHORIZED={authorization}"),
         ]);
     }
-    container.arg(&image).arg(o.jobs.to_string());
-    if o.test_workspace {
-        container.arg("test");
-    }
+    builder.append_run_args(&mut container, o);
     with_env(&mut container);
     run(&mut container, Duration::from_secs(12 * 3600))?;
+    if let Some(binding) = &qualification {
+        binding.verify()?;
+    }
     // The installed-package acceptance runners are QA subcommands of this same tool, not build steps.
-    let tool = std::env::current_exe().map_err(|e| format!("cannot locate cortex-xtask: {e}"))?;
+    let tool = crate::installed::gate::running_harness()?;
     if o.check_install {
         let mut c = Command::new(&tool);
         c.arg("check-install")
@@ -869,6 +953,14 @@ pub fn build_deb(root: &Path, o: &Options) -> Res<()> {
         with_env(&mut c);
         run(&mut c, Duration::from_secs(12 * 3600))?;
         accepted = parse(&read_text(&evidence.join("result.json"))?)?;
+        if accepted
+            .get("harness_sha256")
+            .and_then(|identity| identity.get("cortex-xtask"))
+            .and_then(Value::as_str)
+            != Some(sha256_file(&tool)?.as_str())
+        {
+            return Err("installed acceptance did not bind to this harness".into());
+        }
         if accepted.get("accepted").map(Value::truthy) != Some(true)
             || accepted.get("channel").and_then(Value::as_str) != Some(channel)
             || accepted.get("archive_sha256").and_then(Value::as_str)
@@ -898,10 +990,13 @@ pub fn build_deb(root: &Path, o: &Options) -> Res<()> {
         artifacts.push(item);
     }
     let mut manifest = Value::obj();
+    if let Some(binding) = qualification {
+        manifest.set("source_qualification", binding.evidence);
+    }
     manifest.set("build_stamp", Value::str(stamp));
     manifest.set("channel", Value::str(channel));
     manifest.set("cache_key", Value::str(format!("sha256:{cache_digest}")));
-    manifest.set("image", Value::str(image));
+    manifest.set("image", Value::str(builder.recorded_id));
     manifest.set("rust", Value::str(rust));
     manifest.set("artifacts", Value::Arr(artifacts));
     manifest.set("local_release", Value::Bool(o.local_release));
@@ -966,6 +1061,207 @@ fn new_build_dir_quiet(parent: &Path) -> Res<String> {
 mod tests {
     use super::*;
 
+    fn image_options(args: &[&str]) -> Res<Options> {
+        Options::parse(&args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>())
+    }
+
+    fn image_engine_mock() -> crate::proc::TempDir {
+        let temp = crate::proc::TempDir::new("builder-image-test-").unwrap();
+        let executable = temp.0.join("docker");
+        fs::write(
+            &executable,
+            r#"#!/bin/sh
+set -eu
+printf '%s\n' "$@" > "$MOCK_OUT/$1.argv"
+case "$1" in
+    build)
+        shift
+        while [ "$1" != --iidfile ]; do shift; done
+        [ -z "$MOCK_IID" ] || printf '%s\n' "$MOCK_IID" > "$2"
+        ;;
+    image)
+        if [ "$#" = 3 ]; then
+            printf '%s\n' "$3"
+        else
+            printf '%s\n' '["sha256:platform"] {} linux amd64'
+        fi
+        ;;
+    run) ;;
+    *) exit 1 ;;
+esac
+"#,
+        )
+        .unwrap();
+        crate::proc::chmod(&executable, 0o700).unwrap();
+        temp
+    }
+
+    fn mock_image_env<'a>(
+        path: &'a Path,
+        out: &'a Path,
+        iid: &'a str,
+    ) -> impl Fn(&mut Command) + 'a {
+        move |command| {
+            command
+                .env_clear()
+                .env("PATH", path)
+                .env("MOCK_OUT", out)
+                .env("MOCK_IID", iid);
+        }
+    }
+
+    fn assert_image_args(out: &Path, stage: &str, expected: &[&str]) {
+        let actual = fs::read_to_string(out.join(format!("{stage}.argv"))).unwrap();
+        assert_eq!(actual.lines().collect::<Vec<_>>(), expected);
+    }
+
+    #[test]
+    fn image_isolation_concurrent_immutable_handoff() {
+        let mock = image_engine_mock();
+        let start = std::sync::Barrier::new(3);
+        let options = image_options(&["--private-builder-image", "--jobs", "2"]).unwrap();
+        let concurrent_build = |name: &str, iid: &str, reference: &str| {
+            let out = mock.0.join(name);
+            let context = out.join("context");
+            fs::create_dir_all(&context).unwrap();
+            let with_env = mock_image_env(&mock.0, &out, iid);
+            start.wait();
+            let builder = prepare_builder(&out, &context, "1.99.1", &options, &with_env).unwrap();
+            assert_eq!(builder.recorded_id, iid);
+            assert_eq!(
+                builder.cache_digest,
+                crate::contract::hex(&Sha256::digest(b"[\"sha256:platform\"] {} linux amd64\n"))
+            );
+            let mut run_cmd = Command::new("docker");
+            run_cmd.args(["run", "--rm"]);
+            builder.append_run_args(&mut run_cmd, &options);
+            with_env(&mut run_cmd);
+            run(&mut run_cmd, Duration::from_secs(5)).unwrap();
+            assert_image_args(
+                &out,
+                "build",
+                &[
+                    "build",
+                    "--build-arg",
+                    "RUST_VERSION=1.99.1",
+                    "--load",
+                    "--iidfile",
+                    out.join("builder-image.id").to_str().unwrap(),
+                    context.to_str().unwrap(),
+                ],
+            );
+            assert_image_args(
+                &out,
+                "image",
+                &[
+                    "image",
+                    "inspect",
+                    "--format",
+                    "{{json .RootFS.Layers}} {{json .Config}} {{.Os}} {{.Architecture}}",
+                    reference,
+                ],
+            );
+            assert_image_args(
+                &out,
+                "run",
+                &["run", "--rm", "--pull=never", reference, "2"],
+            );
+        };
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let hex = "a".repeat(64);
+                concurrent_build("a", &hex, &format!("sha256:{hex}"));
+            });
+            scope.spawn(|| {
+                let id = format!("sha256:{}", "b".repeat(64));
+                concurrent_build("b", &id, &id);
+            });
+            let reader = mock.0.join("rendered-reader");
+            fs::create_dir(&reader).unwrap();
+            let mut inspect = Command::new("docker");
+            inspect.args(["image", "inspect", crate::rendered::BUILDER]);
+            mock_image_env(&mock.0, &reader, "")(&mut inspect);
+            start.wait();
+            assert_eq!(
+                output(&mut inspect).unwrap().trim(),
+                "cortex-workspace-builder:ubuntu26.04-rust1.99.1-node24.14.1"
+            );
+        });
+    }
+
+    #[test]
+    fn image_isolation_legacy_default_keeps_tag_and_run_args() {
+        let mock = image_engine_mock();
+        let options = image_options(&["--jobs", "2", "--test-workspace"]).unwrap();
+        let context = mock.0.join("context");
+        let iid = "c".repeat(64);
+        let with_env = mock_image_env(&mock.0, &mock.0, &iid);
+        let builder = prepare_builder(&mock.0, &context, "1.99.1", &options, &with_env).unwrap();
+        assert_image_args(
+            &mock.0,
+            "build",
+            &[
+                "build",
+                "--build-arg",
+                "RUST_VERSION=1.99.1",
+                "--tag",
+                crate::rendered::BUILDER,
+                "--iidfile",
+                mock.0.join("builder-image.id").to_str().unwrap(),
+                context.to_str().unwrap(),
+            ],
+        );
+        let mut run_cmd = Command::new("docker");
+        run_cmd.arg("run");
+        builder.append_run_args(&mut run_cmd, &options);
+        with_env(&mut run_cmd);
+        run(&mut run_cmd, Duration::from_secs(5)).unwrap();
+        assert_image_args(&mock.0, "run", &["run", &iid, "2", "test"]);
+    }
+
+    #[test]
+    fn image_isolation_rejects_invalid_or_stale_id_before_inspect() {
+        let mock = image_engine_mock();
+        let options = image_options(&["--private-builder-image"]).unwrap();
+        let context = mock.0.join("context");
+        let bad = mock_image_env(&mock.0, &mock.0, crate::rendered::BUILDER);
+        assert!(matches!(
+            prepare_builder(&mock.0, &context, "1.99.1", &options, &bad),
+            Err(error) if error == "invalid builder image digest"
+        ));
+        let image_file = mock.0.join("builder-image.id");
+        fs::write(&image_file, format!("sha256:{}", "a".repeat(64))).unwrap();
+        let missing = mock_image_env(&mock.0, &mock.0, "");
+        assert!(prepare_builder(&mock.0, &context, "1.99.1", &options, &missing).is_err());
+        assert!(!image_file.exists());
+        assert!(!mock.0.join("image.argv").exists());
+    }
+
+    #[test]
+    fn image_isolation_options_are_local_dev_docker_only() {
+        assert!(!image_options(&[]).unwrap().private_builder_image);
+        assert!(
+            !image_options(&["--engine", "podman"])
+                .unwrap()
+                .private_builder_image
+        );
+        assert!(image_options(&["--resume", "build-ab_12345", "--private-builder-image"]).is_ok());
+        assert!(image_options(&["--private-builder-image=false"]).is_err());
+        for excluded in [
+            &["--release"][..],
+            &["--local-release"][..],
+            &["--ci-dev"][..],
+            &["--engine", "podman"][..],
+        ] {
+            let mut args = vec!["--private-builder-image"];
+            args.extend(excluded);
+            assert!(matches!(
+                image_options(&args),
+                Err(error) if error == "--private-builder-image requires a local Dev build with Docker"
+            ));
+        }
+    }
+
     #[test]
     fn stamp_arithmetic_round_trips() {
         let s = "20261116235959999999";
@@ -979,6 +1275,28 @@ mod tests {
             "20240229000000000000"
         );
         assert!(build_stamp(&now_stamp()).is_ok());
+    }
+
+    #[test]
+    fn lifecycle_gate_precedes_release_and_installed_checks() {
+        for args in [
+            &["--local-release"][..],
+            &["--release"],
+            &["--ci-dev"],
+            &["--check-installed", "--prior-archive", "/prior.deb"],
+        ] {
+            assert!(image_options(args).unwrap().needs_lifecycle_gate());
+        }
+        assert!(!image_options(&[]).unwrap().needs_lifecycle_gate());
+        assert!(!image_options(&[
+            "--local-release",
+            "--output-root",
+            "/outside",
+            "--verified-source-inputs",
+            "/private/files.json",
+        ])
+        .unwrap()
+        .needs_lifecycle_gate());
     }
 
     #[test]

@@ -379,17 +379,25 @@ fn native_binding_is_idempotent_projects_state_and_rejects_wrong_identities() {
 /// `_dispatch_workspace_start`, and reach the coordinator as initial settings.
 #[test]
 fn saved_model_settings_start_and_record_initial_settings_and_access_mode() {
-    use cortex_core::workspace::{draft_settings, start_native};
-    let (_p, s) = setup();
+    use cortex_core::{
+        workspace::{draft_settings, start_native},
+        OpenMode,
+    };
+    let (p, s) = setup();
     let start = |target: &str, request: &str| {
         json!({"protocol":{"major":1,"minor":8},"requestId":request,"projectId":"p","actorId":"owner",
             "operation":"tasks.start","target":target,"expectedVersion":"1","ownerEpoch":null,"payload":{}})
     };
-    for (n, model) in ["xr_b067806096f03b639ac4fcf2", "gpt-6.1-sol"]
-        .into_iter()
-        .enumerate()
+    for (n, settings) in [
+        json!({"model":"xr_b067806096f03b639ac4fcf2","effort":"high","mode":"auto","language":"ru"}),
+        json!({"model":"gpt-6.1-sol","effort":"high","mode":"auto","language":"ru"}),
+        json!({"model":"","effort":"","mode":"auto","language":"ru"}),
+        json!({"model":"","effort":"","mode":"guarded","language":"ru",
+            "coordinator":{"mode":"auto","strategy":"balanced","adaptiveEscalation":true}}),
+    ]
+    .into_iter()
+    .enumerate()
     {
-        let settings = json!({"model":model,"effort":"high","mode":"auto","language":"ru"});
         let mut c = command();
         c["requestId"] = json!(format!("create-{n}"));
         c["payload"]["settings"] = settings.clone();
@@ -405,14 +413,15 @@ fn saved_model_settings_start_and_record_initial_settings_and_access_mode() {
             .unwrap_or_else(|e| panic!("saved settings refused: {}", e.code()));
         assert_eq!(started["receipt"]["outcome"], "recorded");
         let task = started["task"].as_str().unwrap().to_owned();
-        s.read(|db| {
+        let reopened = Store::open(p.key(), OpenMode::LiveReadOnly).unwrap();
+        reopened.read(|db| {
             let recorded: String = db.query_row("SELECT payload_json FROM runtime_events WHERE task_id=? AND type='NATIVE_TASK_SETTINGS'",
                 [&task], |r| r.get(0))?;
             assert_eq!(
                 serde_json::from_str::<Value>(&recorded)?,
                 json!({"settings":settings,"activation":"initial"})
             );
-            assert_eq!(cortex_core::access::current(db, &task)?, "auto");
+            assert_eq!(cortex_core::access::current(db, &task)?, settings["mode"]);
             let (origin, session): (String, String) = db.query_row(
                 "SELECT json_extract(payload_json,'$.origin'),json_extract(payload_json,'$.session_id') FROM runtime_events
                  WHERE task_id=? AND type='NATIVE_ACCESS_SWITCHED'", [&task], |r| Ok((r.get(0)?, r.get(1)?)))?;
@@ -1673,6 +1682,119 @@ fn share_with_sprint(s: &Store, draft: &str, sprint: &str, title: &str) {
         Ok(())
     })
     .unwrap();
+}
+
+#[test]
+fn shared_sprint_rework_uses_one_witnessed_checkout_in_each_round() {
+    use cortex_core::workspace::{control, start_native_worktree, worktrees};
+    let (project, store) = setup();
+    let machine = Project::new();
+    git(&project.0, &["init", "-b", "main"]);
+    git(&project.0, &["commit", "--allow-empty", "-m", "base"]);
+    let mut members = Vec::new();
+    for i in 0..2 {
+        let mut create = command();
+        create["requestId"] = json!(format!("member-{i}"));
+        create["payload"]["description"] = json!(format!("Sprint member {i}"));
+        create["payload"]["checkout"] = json!({"kind":"worktree"});
+        let draft = create_draft(&store, "p", "owner", &create).unwrap().receipt["target"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        share_with_sprint(&store, &draft, "sp_shared", "Shared");
+        let start = start_native_worktree(
+            &store,
+            "p",
+            "owner",
+            &start_command(&draft, &format!("start-{i}")),
+            &machine.0,
+        )
+        .unwrap();
+        members.push((draft, start));
+    }
+    let complete = |i: usize| {
+        let task = members[i].1["task"].as_str().unwrap();
+        store
+            .write(|db| {
+                db.execute(
+                    "UPDATE runtime_tasks SET state='COMPLETED',synthesis='Done' WHERE task_id=?",
+                    [task],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    };
+    let checkout = |i: usize| {
+        worktrees::owned(&store, "p", &members[i].0)
+            .unwrap()
+            .unwrap()
+    };
+    let reopen = |i: usize, landed: bool, target: &str| {
+        let (draft, start) = &members[i];
+        let execution = start["receipt"]["target"].as_str().unwrap();
+        let b = store
+            .read(|db| {
+                control::rework_binding_for_execution(
+                    db,
+                    project.0.to_str().unwrap(),
+                    "p",
+                    "owner",
+                    execution,
+                )
+            })
+            .unwrap();
+        let request = json!({"action":"rework","projectId":"p","taskId":draft,
+            "executionId":execution,"requestId":format!("rework-{i}-{landed}"),
+            "text":"Review the revised description.","expectedVersion":b.version.to_string(),
+            "ownerEpoch":b.owner.epoch.to_string()});
+        control::rework(
+            &store,
+            "p",
+            "owner",
+            &request,
+            None,
+            control::ReworkDisposition {
+                archived: false,
+                closed: true,
+                integrated: landed,
+                target: Some(target),
+                history: json!({"status":"done"}),
+                worktree_root: &machine.0,
+            },
+        )
+        .unwrap();
+    };
+    let initial = checkout(0);
+    git(&initial.path, &["commit", "--allow-empty", "-m", "Member"]);
+    complete(1);
+    reopen(1, false, &initial.branch);
+    assert_eq!(checkout(1).path, initial.path);
+    assert_eq!(checkout(1).branch, initial.branch);
+    for i in 0..2 {
+        complete(i);
+        let draft = &members[i].0;
+        store
+            .write(|db| worktrees::queue_merge_cleanup_tx(db, "p", draft))
+            .unwrap();
+        worktrees::finish_cleanup(&store, "p", draft, worktrees::Cleanup::Close).unwrap();
+    }
+    assert!(!initial.path.exists());
+    git(
+        &project.0,
+        &["commit", "--allow-empty", "-m", "Landed sprint"],
+    );
+    reopen(1, true, "main");
+    let next = checkout(1);
+    assert_ne!(next.branch, initial.branch);
+    assert_eq!(next.base_sha, git(&project.0, &["rev-parse", "main"]));
+    git(
+        &project.0,
+        &["commit", "--allow-empty", "-m", "Unrelated target update"],
+    );
+    reopen(0, true, "main");
+    assert_eq!(checkout(0).base_sha, next.base_sha);
+    assert_eq!(checkout(0).path, next.path);
+    assert_eq!(checkout(0).branch, next.branch);
 }
 
 #[test]

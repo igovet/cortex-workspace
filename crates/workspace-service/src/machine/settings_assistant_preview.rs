@@ -119,8 +119,21 @@ fn automatic_membership(surfaces: &Value, opt_in: &[Pair]) -> Vec<Pair> {
         .collect()
 }
 
-fn compiled(config: &crate::Config, input: &Value, id: &str) -> Result<Value> {
+fn compiled(config: &crate::Config, input: &Value, id: &str, applying: bool) -> Result<Value> {
     let view = config_read::read_passive(config)?;
+    compiled_with(config, &view, input, id, applying)
+}
+
+/// The same compilation over an already observed passive view. `applying`
+/// keeps the target guards a confirmable preview needs; a read-only comparison
+/// skips only those guards, never a compiler check or a passive read.
+fn compiled_with(
+    config: &crate::Config,
+    view: &Value,
+    input: &Value,
+    id: &str,
+    applying: bool,
+) -> Result<Value> {
     if view["config"]["unavailable"].is_string() {
         return Err(refuse(
             "unavailable_settings",
@@ -129,12 +142,12 @@ fn compiled(config: &crate::Config, input: &Value, id: &str) -> Result<Value> {
     }
     let selected = selection_param(&view, &json!({"models":input["models"]}))?
         .ok_or_else(|| refuse("invalid_models", "Select at least one enabled model."))?;
-    let opts = options(input, &empty_chat(), &view, &selected)?;
+    let opts = options(input, &empty_chat(), view, &selected)?;
     let opt_in = if opts["automationModels"]
         .as_array()
         .is_some_and(|a| !a.is_empty())
     {
-        selection_param(&view, &json!({"models":opts["automationModels"]}))?.unwrap_or_default()
+        selection_param(view, &json!({"models":opts["automationModels"]}))?.unwrap_or_default()
     } else {
         Vec::new()
     };
@@ -147,11 +160,26 @@ fn compiled(config: &crate::Config, input: &Value, id: &str) -> Result<Value> {
         goal: goal.id,
         selected: None,
     };
-    let mut current = toolbox.surface_values(&view);
+    let mut current = toolbox.surface_values(view);
     let mcp = config_action::profiles::assistant_mcp(config, &view["tokens"]["mcp_servers"])?;
     current["mcp_policy"] = mcp.current();
-    let (mut surfaces, work) =
-        preset::compile(&view, &current, &selected, &opt_in, goal.id, &input["work"])?;
+    // One token-checked reference snapshot feeds both the quota mapping and the
+    // comparison below; neither can come from a different revision.
+    let reference_entry =
+        config_action::profiles::assistant_reference_entry(config, &view["tokens"])?;
+    let reference_quota = reference_entry
+        .as_ref()
+        .map(|entry| entry["settings"]["routing"]["quota_windows"].clone())
+        .unwrap_or(Value::Null);
+    let (mut surfaces, work) = preset::compile(
+        &view,
+        &current,
+        &selected,
+        &opt_in,
+        goal.id,
+        &input["work"],
+        &reference_quota,
+    )?;
     let automatic = automatic_membership(&surfaces, &opt_in);
     let manual_only: Vec<Pair> = opt_in
         .iter()
@@ -162,27 +190,29 @@ fn compiled(config: &crate::Config, input: &Value, id: &str) -> Result<Value> {
     surfaces["mcp_policy"] = preset::mcp_policy(&current["mcp_policy"], goal.id);
     let proposed_mcp = mcp.project(&surfaces["mcp_policy"])?;
     let active = &view["config"]["active"];
-    if toolbox.target["kind"] == "active" && active == "infinity" {
-        return Err(refuse("protected_reference","Infinity is selected. Save to a different named profile or first select a different active profile."));
-    }
-    if toolbox.target["kind"] != "active" {
-        let name = &toolbox.target["name"];
-        if name == active {
-            return Err(refuse("profile_is_selected","Select a different profile before replacing this named profile without activation."));
+    if applying {
+        if toolbox.target["kind"] == "active" && active == "infinity" {
+            return Err(refuse("protected_reference","Infinity is selected. Save to a different named profile or first select a different active profile."));
         }
-        let profiles = &view["config"]["profiles"];
-        let exists = each(profiles).any(|p| &p["name"] == name);
-        if exists && toolbox.target["replace"] != true {
-            return Err(refuse(
-                "profile_exists",
-                "That profile already exists. Preview again with replacement selected.",
-            ));
-        }
-        if !exists && each(profiles).count() >= 32 {
-            return Err(refuse(
-                "too_many_profiles",
-                "At most 32 profiles are supported.",
-            ));
+        if toolbox.target["kind"] != "active" {
+            let name = &toolbox.target["name"];
+            if name == active {
+                return Err(refuse("profile_is_selected","Select a different profile before replacing this named profile without activation."));
+            }
+            let profiles = &view["config"]["profiles"];
+            let exists = each(profiles).any(|p| &p["name"] == name);
+            if exists && toolbox.target["replace"] != true {
+                return Err(refuse(
+                    "profile_exists",
+                    "That profile already exists. Preview again with replacement selected.",
+                ));
+            }
+            if !exists && each(profiles).count() >= 32 {
+                return Err(refuse(
+                    "too_many_profiles",
+                    "At most 32 profiles are supported.",
+                ));
+            }
         }
     }
     let rules = write::assistant_routing(&surfaces["routing"])?;
@@ -213,7 +243,7 @@ fn compiled(config: &crate::Config, input: &Value, id: &str) -> Result<Value> {
         "user_defaults",
         "connection_limits",
     ] {
-        let c = toolbox.check(&view, s, &surfaces[s]);
+        let c = toolbox.check(view, s, &surfaces[s]);
         if c["valid"] != true {
             return Err(refuse(
                 "invalid_generated_section",
@@ -228,7 +258,7 @@ fn compiled(config: &crate::Config, input: &Value, id: &str) -> Result<Value> {
         }
     }
     let reference =
-        config_action::profiles::assistant_reference(config, &view["tokens"], &proposed_mcp)?;
+        config_action::profiles::assistant_reference(reference_entry.as_ref(), &proposed_mcp);
     let mcp_empty = current["mcp_policy"].as_object().is_some_and(Map::is_empty);
     let mcp_changes = config_action::profiles::assistant_mcp_delta(
         Some(&current["mcp_policy"]),
@@ -256,7 +286,7 @@ fn compiled(config: &crate::Config, input: &Value, id: &str) -> Result<Value> {
     }).collect();
     let limits = &surfaces["connection_limits"]["maxConcurrentSessions"];
     let slots = changed_slots(
-        &view,
+        view,
         &current["connection_limits"]["maxConcurrentSessions"],
         limits,
     );
@@ -282,7 +312,7 @@ fn compiled(config: &crate::Config, input: &Value, id: &str) -> Result<Value> {
         json!(
             "Automation uses selected subscription models unless OpenCode was separately opted in."
         ),
-        json!("Quota mappings use observed windows, not inferred plan entitlements."),
+        json!("Quota mappings combine observed windows with validated per-family mappings from the saved reference; a configured mapping is not a usage reading or an entitlement."),
         json!("Connection caps never increase the existing limit."),
     ];
     if !manual_only.is_empty() {
@@ -317,7 +347,7 @@ fn compiled(config: &crate::Config, input: &Value, id: &str) -> Result<Value> {
             "The preview exceeds the display budget. Reduce the model selection.",
         ));
     }
-    let mut revisions = toolbox.revisions(&view);
+    let mut revisions = toolbox.revisions(view);
     revisions["mcp_policy"] = view["tokens"]["mcp_servers"].clone();
     let inputs = json!({"revisions":revisions,"tokens":view["tokens"],"catalogue":view["config"]["catalogue"],"input":input,"surfaces":surfaces,"public":public});
     let binding = super::super::files::revision(&serde_json::to_vec(&inputs).unwrap());
@@ -325,6 +355,34 @@ fn compiled(config: &crate::Config, input: &Value, id: &str) -> Result<Value> {
         json!({"input":input,"public":public,"binding":binding,"surfaces":surfaces,"revisions":revisions,
         "tokens":view["tokens"]}),
     )
+}
+
+/// A read-only comparison of the same compiled proposal: it observes passive
+/// settings, answers under one display key and creates no pending card, no
+/// binding and no preview identity. Only the apply-only target guards are
+/// skipped, so an owner can inspect the active configuration (including an
+/// active `infinity`) without changing it, and an existing profile can be
+/// inspected before selecting replacement.
+pub(super) fn compare(config: &crate::Config, p: &Value) -> Result<Value> {
+    let view = config_read::read_passive(config)?;
+    if view["config"]["files"]["invalidRouting"] == true {
+        return Err(refuse(
+            "invalid_current_routing",
+            "Repair or migrate the current routing in Settings before comparing a profile.",
+        ));
+    }
+    let input = json!({
+        "goal":p["goal"],
+        "models":p["models"],
+        "target":p["target"],
+        "automationModels":p["automationModels"],
+    });
+    let draft = compiled_with(config, &view, &input, "compare", false)?;
+    let mut comparison = draft["public"].clone();
+    if let Some(map) = comparison.as_object_mut() {
+        map.remove("id");
+    }
+    Ok(json!({"comparison":comparison}))
 }
 
 fn rules_default(surfaces: &Value) -> Value {
@@ -337,7 +395,7 @@ fn rules_default(surfaces: &Value) -> Value {
 pub(super) fn stage(config: &crate::Config, input: Value, entry: Option<&str>) -> Result<Value> {
     let state = &config.state_dir;
     let id = new_id("sp");
-    let draft = compiled(config, &input, &id)?;
+    let draft = compiled(config, &input, &id, true)?;
     // Only the input and binding need persistence; confirm recomputes the proposal.
     // An owner's preview waits for a running reply; the reply's own tool stages its
     // preview while its run is still the current one.
@@ -385,7 +443,7 @@ pub(super) fn confirm(config: &crate::Config, id: &str) -> Result<Value> {
     if pending["public"]["id"] != id {
         return Err(stale());
     }
-    let checked = compiled(config, &pending["input"], id).map_err(|_| stale())?;
+    let checked = compiled(config, &pending["input"], id, true).map_err(|_| stale())?;
     if checked["binding"] != pending["binding"] {
         return Err(stale());
     }

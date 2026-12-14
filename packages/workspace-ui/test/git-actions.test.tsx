@@ -590,7 +590,7 @@ describe("the band on screen", () => {
 });
 
 describe("a merge the owner confirmed that waits for another task's files", () => {
-  const queued = (state: "waiting" | "released", reason?: string) => ({ ...ready, merge: { ...stoppedMerge(), gitState: "completed", finished: true,
+  const queued = (state: "waiting" | "released" | "unknown", reason?: string) => ({ ...ready, merge: { ...stoppedMerge(), gitState: "completed", finished: true,
     queuedSquash: { ref: "qs-1", state, holder: "h", holderTitle: "Other task", files: 3, targetBranch: "main", text: "", ...(reason ? { reason } : {}) } } }) as typeof ready;
   const wt = () => checkout({ id: "p:wt", kind: "worktree", branch: "task/fix", taskId: "t", path: "/w" });
 
@@ -619,7 +619,7 @@ describe("a merge the owner confirmed that waits for another task's files", () =
     expect(view.fact.text).toBe("Merge queued");
     expect(readyLabel(view.task, "main")).toBe("Merge queued");
     root.querySelector<HTMLButtonElement>("[data-cancel-queued-merge]")!.click(); await settle();
-    expect(p.commands.map(c => c.payload)).toEqual([{ type: "cancel_queued_merge", taskId: "t", now: expect.any(Number) }]);
+    expect(p.commands.map(c => c.payload)).toEqual([{ type: "cancel_queued_merge", taskId: "t", queuedSquashRef: "qs-1", now: expect.any(Number) }]);
   });
 
   it("says why it was released in plain words and shows no queued block", async () => {
@@ -627,6 +627,20 @@ describe("a merge the owner confirmed that waits for another task's files", () =
     const text = root.textContent ?? "";
     expect(text).toContain("The queued merge into main did not run. The other task wrote the same files again. You can merge it again.");
     expect(text).not.toContain("is queued");
+    expect(root.querySelector("[data-cancel-queued-merge]")).toBeNull();
+  });
+
+  it.each([
+    ["unknown", "git_timeout"], ["unknown", "outcome_unknown"],
+    ["released", "integration_unknown"], ["released", "machine_refused"],
+  ] as const)("asks for Git inspection after an uncertain queued squash (%s, %s)", async (state, reason) => {
+    const saved = world(wt(), queued(state, reason));
+    const { root } = await open(saved, "/m/local/t/t");
+    const text = root.textContent ?? "";
+    expect(text).toContain("The queued merge into main could not be confirmed. Check Git history");
+    if (reason === "git_timeout") expect(text).toContain("Git timed out.");
+    expect(text).not.toMatch(/did not run|merge it again/);
+    expect(buildIndex(saved, 1).views[0].fact.text).toBe("Merge outcome unconfirmed");
     expect(root.querySelector("[data-cancel-queued-merge]")).toBeNull();
   });
 });

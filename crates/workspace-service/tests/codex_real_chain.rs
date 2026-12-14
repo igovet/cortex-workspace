@@ -92,7 +92,10 @@ fn session(root: &Path, bundle: &Path, session_launch: bool) -> BTreeSet<String>
     write(
         &launcher,
         &workspace_service::native_codex_runtime::artifact(
-            Path::new(env!("CARGO_BIN_EXE_workspace-service")),
+            Path::new(
+                &std::env::var_os("CARGO_BIN_EXE_workspace-service")
+                    .expect("Cargo test binary: workspace-service"),
+            ),
             &codex,
         )
         .unwrap(),

@@ -1,6 +1,6 @@
 use super::{
     Decision, ExecutionKey, LiveSprintGraph, Machine, MachineId, ProjectFacts, ProjectKey,
-    ProjectSlice, TaskKey, Version,
+    ProjectSlice, TaskKey, Version, Worker,
 };
 use serde::{Deserialize, Serialize};
 use workspace_protocol::{
@@ -50,6 +50,8 @@ pub struct ReadIdentity {
 pub struct ScopedProjectFacts {
     pub read: ReadIdentity,
     pub facts: ProjectFacts,
+    /// Complete display worker list for an execution-scoped response, when present.
+    pub workers: Option<Vec<Worker>>,
 }
 
 #[derive(Debug)]

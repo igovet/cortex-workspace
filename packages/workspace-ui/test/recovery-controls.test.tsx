@@ -286,6 +286,40 @@ describe("the file-wait display", () => {
     expect(new URLSearchParams(location.search).get("file")).toBe("src/lib.rs");
   });
 
+  it("keeps the file wait and its verified link through repeated navigation", async () => {
+    const s = world("running");
+    const task = waiting();
+    task.filesWait!.holder!.paths = ["src/lib.rs"];
+    task.checkout = { kind: "worktree", id: "p:waiting", path: "/worktrees/waiting", branch: "waiting" };
+    s.tasks = [task, holder()];
+    s.repos = [{ projectId: "p", remote: "", tree: [], sources: {}, commits: [], branches: [], fetchedAt: null, checkouts: [
+      { id: "p:waiting", projectId: "p", kind: "worktree", path: "/worktrees/waiting", branch: "waiting", taskId: "t", label: null,
+        base: "main", ahead: 0, behind: 0, behindOf: {}, files: [], draft: "", sources: {}, updateConflict: null },
+    ] }];
+    let lookups = 0;
+    await mount(s, undefined, port => {
+      port.listFolders = async (_checkout, request) => { lookups++; return { overview: null, folders: request.dirs.map(dir => ({ dir, more: 0, exact: true,
+        entries: dir === "src" ? [{ name: "lib.rs", dir: false, ignored: false }] : [] })) }; };
+      port.readFile = async () => ({ text: "pub fn fixture() {}", revision: "r" });
+    });
+    const route = (path: string) => { history.pushState(null, "", `/m/${LOCAL_MACHINE_ID}${path}`); window.dispatchEvent(new PopStateEvent("popstate")); };
+    const notice = () => $(".timeline .ws-waiting");
+    const link = () => notice()?.querySelector<HTMLAnchorElement>("a.ws-file-wait-link");
+    for (let round = 0; round < 3; round++) {
+      // The wait is a real one and stays readable, with its verified link, after each round trip; every visit verifies
+      // the file again instead of carrying the last answer over.
+      expect(link()?.textContent, String(round)).toBe("src/lib.rs");
+      expect(notice()?.textContent).toContain("Work resumes automatically when they’re free.");
+      const before = lookups;
+      route("/t/holder"); await settle();
+      route("/t/t"); await settle();
+      expect(lookups, String(round)).toBeGreaterThan(before);
+    }
+    expect(link()?.textContent).toBe("src/lib.rs");
+    expect(document.querySelector(".timeline [aria-busy='true']")).toBeNull();
+    expect(document.querySelector(".ws-first-notice")).toBeNull();
+  });
+
   it.each(["/p", ""])("names the project-folder scope %j without a file link", async path => {
     const s = world("running");
     const task = waiting();

@@ -1032,8 +1032,15 @@ async fn squash(
     let snapshot = IndexSnapshot::capture(&tree, git).await?;
     let result = match &plan.beside {
         Some(beside) => {
-            integration_squash::squash_beside(&tree, plan.source, plan.message, snapshot, beside, git)
-                .await
+            integration_squash::squash_beside(
+                &tree,
+                plan.source,
+                plan.message,
+                snapshot,
+                beside,
+                git,
+            )
+            .await
         }
         None => integration_squash::squash(&tree, plan.source, plan.message, snapshot, git).await,
     };
@@ -1051,23 +1058,34 @@ async fn squash(
         source_head,
     );
     // A squash the owner's confirmation queued behind another task's files is used up.
-    let queued = &mut product["tasks"][plan.task]["merge"]["queuedSquash"];
-    if queued["state"] == "waiting" {
-        queued["state"] = json!("used");
+    // Update only a subtree that already exists: mutable indexing of an absent one would
+    // materialize empty `merge`/`finishUpdate` keys in an ordinary squash's overlay.
+    if let Some(queued) = product["tasks"][plan.task]
+        .get_mut("merge")
+        .and_then(|merge| merge.get_mut("queuedSquash"))
+    {
+        if queued["state"] == "waiting" {
+            queued["state"] = json!("used");
+        }
     }
     // A squash run under the owner's Finish confirmation uses it up.
-    let confirmation = &mut product["tasks"][plan.task]["merge"]["finishUpdate"]["confirmation"];
-    if plan.params["finishConfirmation"].is_string()
-        && confirmation["ref"] == plan.params["finishConfirmation"]
-    {
-        confirmation["state"] = json!("used");
-        super::finish_update::record_decision(
-            plan.root,
-            plan.project,
-            plan.task,
-            json!({"decision":"completed","ref":plan.params["finishConfirmation"],
-                "targetBranch":plan.target,"deleteWorktree":plan.params["deleteWorktree"]}),
-        );
+    if plan.params["finishConfirmation"].is_string() {
+        if let Some(confirmation) = product["tasks"][plan.task]
+            .get_mut("merge")
+            .and_then(|merge| merge.get_mut("finishUpdate"))
+            .and_then(|finish| finish.get_mut("confirmation"))
+        {
+            if confirmation["ref"] == plan.params["finishConfirmation"] {
+                confirmation["state"] = json!("used");
+                super::finish_update::record_decision(
+                    plan.root,
+                    plan.project,
+                    plan.task,
+                    json!({"decision":"completed","ref":plan.params["finishConfirmation"],
+                        "targetBranch":plan.target,"deleteWorktree":plan.params["deleteWorktree"]}),
+                );
+            }
+        }
     }
     save(plan, product)?;
     remove_temp(plan, &temporary, git).await;

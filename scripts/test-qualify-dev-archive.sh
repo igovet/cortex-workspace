@@ -5,22 +5,31 @@ umask 022
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
 . "$root/scripts/project-tmp.sh"
 fixture=$(outside_git_scratch qda)
-trap 'rm -rf -- "$fixture"' EXIT
+trap 'rm -rf -- "$fixture" "${launcher_scratch:-}"' EXIT
+launcher_scratch=$(outside_git_scratch qda-launcher)
+# Use the configured build allocator when present; the launcher still validates
+# the resulting filesystem, markers, mount flags and available capacity itself.
+. "$root/scripts/build-storage.sh"
+fallback_scratch=$(outside_git_scratch qda-fallback "${build_tmp:-$launcher_scratch}")
+trap 'rm -rf -- "$fixture" "$launcher_scratch" "$fallback_scratch"' EXIT
 mkdir -p "$fixture"/{bin,scripts,home,images}
 cp "$root/scripts/qualify-dev-deb.sh" "$root/scripts/build-storage.sh" "$root/scripts/project-tmp.sh" "$fixture/scripts/"
 launcher="$fixture/scripts/qualify-dev-deb.sh"
 helper="$fixture/cortex-install-local-deb"
+config="$fixture/dev-build-root"
+printf '%s\n' "$fixture/.workspace-build/local-dev" >"$config"
 printf '#!/bin/bash\nexit 0\n' >"$helper"
 chmod 0755 "$helper"
 real_stat=$(command -v stat)
 cat >"$fixture/bin-stat" <<EOF
 #!/bin/bash
+if [[ \$4 == "$config" && \$2 == %u ]]; then printf '0\\n'; exit 0; fi
 if [[ \$4 == "$helper" && \$2 == %u ]]; then printf '0\\n'; exit 0; fi
 if [[ \$4 == "$helper" && \$2 == %a ]]; then printf '755\\n'; exit 0; fi
 exec "$real_stat" "\$@"
 EOF
 chmod 0755 "$fixture/bin-stat"
-sed -i "s#/usr/local/sbin/cortex-install-local-deb#$helper#g" "$launcher"
+sed -i "s#/usr/local/sbin/cortex-install-local-deb#$helper#g; s#/etc/cortex-workspace/local-dev-build-root#$config#g" "$launcher"
 build="$fixture/.workspace-build/local-dev/build-test0001"
 smoke="$fixture/.workspace-build/dev-evidence.test0001"
 mkdir -p "$build" "$smoke"
@@ -28,7 +37,7 @@ archive="$build/cortex-workspace-dev_1.0.6_all.deb"
 printf 'current archive fixture\n' >"$archive"
 digest=$(sha256sum <"$archive" | cut -d' ' -f1)
 other=$(printf 'different smoke archive fixture\n' | sha256sum | cut -d' ' -f1)
-for tool in awk bash basename cat cmp cp cut df dirname find flock grep id jq mkdir mktemp mv realpath rm sha256sum tee timeout; do
+for tool in awk bash basename cat cmp cp cut df dirname find findmnt flock grep head id jq mkdir mktemp mv realpath rm sha256sum tee timeout wc; do
     ln -s "$(command -v "$tool")" "$fixture/bin/$tool"
 done
 ln -s "$fixture/bin-stat" "$fixture/bin/stat"
@@ -53,9 +62,12 @@ for tool in codex claude sudo docker; do
 done
 cat >"$fixture/bin/dpkg-deb" <<'EOF'
 #!/bin/bash
-if [[ $1 == -f ]]; then printf 'cortex-workspace-dev\n'; exit 0; fi
-: >"$FIXTURE/extraction.started"
-exit 99
+case $1 in
+    -f) printf 'cortex-workspace-dev\n'; exit 0 ;;
+    --fsys-tarfile) printf 'fixture archive contents'; exit 0 ;;
+    -x) : >"$FIXTURE/extraction.started"; exit 99 ;;
+    *) exit 2 ;;
+esac
 EOF
 cat >"$fixture/scripts/cortex-xtask.sh" <<'EOF'
 #!/bin/bash
@@ -83,7 +95,7 @@ write_manifest() {
 refuses() {
     local expected=$1 rc=0 output
     shift
-    output=$(env -i HOME="$fixture/home" PATH="$fixture/bin" FIXTURE="$fixture" \
+    output=$(env -i TMPDIR="$launcher_scratch" HOME="$fixture/home" PATH="$fixture/bin" FIXTURE="$fixture" \
         /bin/bash "$launcher" "$@" 2>&1) || rc=$?
     if [[ $rc != 1 || $output != *"Dev qualification: $expected"* ||
           -e $fixture/extraction.started || -e $fixture/launch.started || -e $fixture/driver.started ]]; then
@@ -118,6 +130,8 @@ chmod 0644 "$build/manifest.json"
 drive_args=(drive --archive newest --smoke-evidence "$smoke" -- "$fixture/driver")
 refuses 'Expected a trusted private Xvfb smoke pass receipt.' "${drive_args[@]}"
 printf '%s\n' "$other" >"$smoke/smoke-passed.sha256"
+refuses 'Expected a trusted private Xvfb smoke pass receipt.' "${drive_args[@]}"
+printf 'codex-acp\tfixture-model\tlow\tfixture-settings\n' >"$smoke/light-route"
 refuses 'Drive archive differs from the private Xvfb smoke-passed archive.' "${drive_args[@]}"
 [[ ! -e $fixture/bundled.started ]]
 printf '%s\n' "$digest" >"$smoke/smoke-passed.sha256"
@@ -158,7 +172,7 @@ refuses 'Expected trusted package-engines pass evidence.' smoke "${market[@]}" -
 refuses 'Exact archive bundled-engine gate failed.' package-engines --archive newest
 [[ -z $(find "$fixture/.workspace-build" -name bundled-passed -print -quit) ]]
 touch "$fixture/allow-gate"
-gate_output=$(env -i HOME="$fixture/home" PATH="$fixture/bin" FIXTURE="$fixture" \
+gate_output=$(env -i TMPDIR="$launcher_scratch" HOME="$fixture/home" PATH="$fixture/bin" FIXTURE="$fixture" \
     /bin/bash "$launcher" package-engines --archive newest)
 gate=${gate_output#Evidence: }
 [[ -f $gate/bundled-passed && $(<"$fixture/bundled.started") == "$digest" ]]
@@ -177,19 +191,30 @@ write_manifest "$digest"
 printf '%s\n' 'qualification_docker_preflight=not_applicable' >"$smoke/docker-preflight.out"
 refuses 'Drive requires smoke evidence bound' drive "${market[@]}" --smoke-evidence "$smoke" -- "$fixture/driver"
 cp "$gate/bundled-passed" "$smoke/bundled-binding"
+# Force the launcher's primary scratch into the fallback path.
+touch "$launcher_scratch/.cortex"
+# A marked candidate must be rejected, without reaching extraction.
+mkdir -p "$fixture/rejected"
+touch "$fixture/rejected/.cortex"
+rc=0
+output=$(env -i TMPDIR="$launcher_scratch" HOME="$fixture/home" PATH="$fixture/bin" FIXTURE="$fixture" \
+    XDG_RUNTIME_DIR="$fixture/rejected" XDG_CACHE_HOME="$fixture/rejected" \
+    /bin/bash "$launcher" smoke "${market[@]}" 2>&1) || rc=$?
+[[ $rc == 1 && $output == *'Insufficient space for an isolated extraction prefix.'* && ! -e $fixture/extraction.started ]]
 for invocation in smoke drive; do
     args=("$invocation" "${market[@]}")
     if [[ $invocation == drive ]]; then args+=(--smoke-evidence "$smoke" -- "$fixture/driver"); fi
     rc=0
-    output=$(env -i HOME="$fixture/home" PATH="$fixture/bin" FIXTURE="$fixture" \
+    output=$(env -i TMPDIR="$launcher_scratch" HOME="$fixture/home" PATH="$fixture/bin" FIXTURE="$fixture" XDG_RUNTIME_DIR="$fallback_scratch" \
         /bin/bash "$launcher" "${args[@]}" 2>&1) || rc=$?
     [[ $rc == 1 && $output == *'Dev qualification: Extraction failed.'* &&
         -f $fixture/extraction.started && ! -e $fixture/bundled.started && ! -e $fixture/diagnostics ]]
     rm "$fixture/extraction.started"
 done
+rm "$launcher_scratch/.cortex"
 
 # The separately requested broad probe must still report gaps and exit zero.
-probe_output=$(env -i HOME="$fixture/home" PATH="$fixture/bin" FIXTURE="$fixture" \
+probe_output=$(env -i TMPDIR="$launcher_scratch" HOME="$fixture/home" PATH="$fixture/bin" FIXTURE="$fixture" \
     /bin/bash "$launcher" probe)
 [[ $probe_output == *'exit gh: 17'* && $probe_output != *'stub auth '* ]]
 cmp -s "$fixture/diagnostics" <(printf '%s\n' "$fixture"/bin/{codex,claude,sudo,docker})
@@ -202,6 +227,9 @@ cat >"$fixture/bin/sudo" <<'EOF'
 set -eu
 if [[ $# == 3 && $1 == -n && $2 == "$HELPER" ]]; then
     if [[ -f $FIXTURE/helper-pass ]]; then
+        root=$(<"$FIXTURE/dev-build-root")
+        [[ ${3%/*/*} == "$root" && $3 == "$SOURCE" ]] || { printf 'refused: path\n' >&2; exit 1; }
+        [[ -f $3.sha256 && -f $3.sha256.sig ]] || { printf 'cortex-install-local-deb: signed checksum sidecar is missing.\n' >&2; exit 1; }
         printf '%s\n' "$3" >"$FIXTURE/helper.path"
         exit 0
     fi
@@ -217,24 +245,51 @@ fi
    $(stat -c %a -- "${7%/*}") == 700 ]] || exit 1
 cmp -s "$SOURCE" "$7"
 printf '%s\n' "$7" >"$FIXTURE/snapshot.path"
+if [[ -f $FIXTURE/apt-denied ]]; then printf 'sudo: a password is required\n' >&2; exit 1; fi
 EOF
 chmod 0700 "$fixture/bin/sudo"
-env -i HOME="$fixture/home" PATH="$fixture/bin" FIXTURE="$fixture" HELPER="$helper" SOURCE="$archive" SUDO_ASKPASS=/tmp/unused \
+env -i TMPDIR="$launcher_scratch" HOME="$fixture/home" PATH="$fixture/bin" FIXTURE="$fixture" HELPER="$helper" SOURCE="$archive" SUDO_ASKPASS=/tmp/unused \
     /bin/bash "$launcher" install --archive newest
 [[ -s $fixture/snapshot.path && ! -e $(<"$fixture/snapshot.path") ]]
 
-# A passwordless helper route succeeds without handing the archive to apt.
+# A canonical helper route needs its sidecars and never falls back when missing.
 rm -f -- "$fixture/snapshot.path"
 touch "$fixture/helper-pass"
-env -i HOME="$fixture/home" PATH="$fixture/bin" FIXTURE="$fixture" HELPER="$helper" SOURCE="$archive" \
+rc=0
+output=$(env -i TMPDIR="$launcher_scratch" HOME="$fixture/home" PATH="$fixture/bin" FIXTURE="$fixture" HELPER="$helper" SOURCE="$archive" \
+    /bin/bash "$launcher" install --archive newest 2>&1) || rc=$?
+[[ $rc == 1 && $output == *'package_admission_refused:'* && ! -e $fixture/snapshot.path ]]
+touch "$archive.sha256" "$archive.sha256.sig"
+env -i TMPDIR="$launcher_scratch" HOME="$fixture/home" PATH="$fixture/bin" FIXTURE="$fixture" HELPER="$helper" SOURCE="$archive" \
     /bin/bash "$launcher" install --archive newest
 [[ -s $fixture/helper.path && $(<"$fixture/helper.path") == "$archive" && ! -e $fixture/snapshot.path ]]
 
+# A path refusal can use the authorized apt fallback, but its failure retains
+# both receipts and reports the supported root without claiming installation.
+rm -f -- "$fixture/helper.path" "$fixture/snapshot.path"
+mkdir "$fixture/other-canonical-root"
+printf '%s\n' "$fixture/other-canonical-root" >"$config"
+env -i TMPDIR="$launcher_scratch" HOME="$fixture/home" PATH="$fixture/bin" FIXTURE="$fixture" HELPER="$helper" SOURCE="$archive" \
+    /bin/bash "$launcher" install --archive newest
+[[ -s $fixture/snapshot.path && ! -e $(<"$fixture/snapshot.path") ]]
+rm "$fixture/snapshot.path"
+touch "$fixture/apt-denied"
+rc=0
+output=$(env -i TMPDIR="$launcher_scratch" HOME="$fixture/home" PATH="$fixture/bin" FIXTURE="$fixture" HELPER="$helper" SOURCE="$archive" \
+    /bin/bash "$launcher" install --archive newest 2>&1) || rc=$?
+[[ $rc == 1 && $output == *'package_admission_path_refused:'* && $output == *'install-helper.out'* && $output == *'install.out'* && $output == *"Configured Dev build root: $fixture/other-canonical-root"* ]]
+printf '%s\n' "$fixture/.workspace-build/local-dev" >"$config"
+rm -f "$fixture/helper-pass" "$fixture/snapshot.path"
+# With no path refusal, a genuine fallback authorization denial remains access.
+rc=0
+output=$(env -i TMPDIR="$launcher_scratch" HOME="$fixture/home" PATH="$fixture/bin" FIXTURE="$fixture" HELPER="$helper" SOURCE="$archive" \
+    /bin/bash "$launcher" install --archive newest 2>&1) || rc=$?
+[[ $rc == 1 && $output == *'sudo: a password is required'* && $output != *'package_admission_path_refused:'* ]]
+rm -f "$fixture/apt-denied" "$fixture/snapshot.path"
 # A non-legacy helper refusal must not be converted into an apt fallback.
-rm -f -- "$fixture/helper-pass"
 touch "$fixture/helper-file"
 rc=0
-output=$(env -i HOME="$fixture/home" PATH="$fixture/bin" FIXTURE="$fixture" HELPER="$helper" SOURCE="$archive" \
+output=$(env -i TMPDIR="$launcher_scratch" HOME="$fixture/home" PATH="$fixture/bin" FIXTURE="$fixture" HELPER="$helper" SOURCE="$archive" \
     /bin/bash "$launcher" install --archive newest 2>&1) || rc=$?
 [[ $rc == 1 && $output == *'Passwordless helper failed unexpectedly'* && ! -e $fixture/snapshot.path ]]
 
@@ -245,7 +300,7 @@ original="$cleanup_root/$cleanup_id"
 copy="$cleanup_root/local-dev/$cleanup_id"
 dev_deb=${archive##*/}
 run_cleanup() {
-    env -i HOME="$fixture/home" PATH="$fixture/bin" FIXTURE="$fixture" \
+    env -i TMPDIR="$launcher_scratch" HOME="$fixture/home" PATH="$fixture/bin" FIXTURE="$fixture" \
         /bin/bash "$launcher" cleanup "$cleanup_id"
 }
 cleanup_refuses() {

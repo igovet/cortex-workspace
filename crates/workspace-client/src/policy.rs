@@ -245,11 +245,21 @@ fn sudo_prompt(call: &Call) -> Result<(), String> {
     let ok = match call.operation.as_str() {
         "askpass.list" | "askpass.forget" => map.is_empty(),
         "askpass.useSaved" => id && map.len() == 1,
-        "askpass.remember" => id && map.len() == 3
-            && matches!(map.get("hours").and_then(Value::as_u64), Some(1 | 3 | 8 | 24))
-            && map.get("password").and_then(Value::as_str).is_some_and(|p| {
-                !p.is_empty() && p.len() <= SUDO_PASSWORD_BYTES && !p.contains(['\n', '\r', '\0'])
-            }),
+        "askpass.remember" => {
+            id && map.len() == 3
+                && matches!(
+                    map.get("hours").and_then(Value::as_u64),
+                    Some(1 | 3 | 8 | 24)
+                )
+                && map
+                    .get("password")
+                    .and_then(Value::as_str)
+                    .is_some_and(|p| {
+                        !p.is_empty()
+                            && p.len() <= SUDO_PASSWORD_BYTES
+                            && !p.contains(['\n', '\r', '\0'])
+                    })
+        }
         "askpass.answer" => {
             id && map.len() == 2
                 && (map.get("cancel") == Some(&Value::Bool(true))
@@ -1423,10 +1433,19 @@ mod tests {
             ] {
                 assert!(!allowed("askpass.answer", bad.clone()), "{bad}");
             }
-            assert!(allowed("askpass.remember", json!({"promptId":"ab12","password":"fixture","hours":24})));
-            assert!(!allowed("askpass.remember", json!({"promptId":"ab12","password":"fixture","hours":2})));
+            assert!(allowed(
+                "askpass.remember",
+                json!({"promptId":"ab12","password":"fixture","hours":24})
+            ));
+            assert!(!allowed(
+                "askpass.remember",
+                json!({"promptId":"ab12","password":"fixture","hours":2})
+            ));
             assert!(allowed("askpass.useSaved", json!({"promptId":"ab12"})));
-            assert!(!allowed("askpass.useSaved", json!({"promptId":"ab12","hours":1})));
+            assert!(!allowed(
+                "askpass.useSaved",
+                json!({"promptId":"ab12","hours":1})
+            ));
             assert!(!allowed("askpass.other", json!({})));
         }
     }

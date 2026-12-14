@@ -11,7 +11,9 @@ fn lookup(name: &str) -> Option<OsString> {
 }
 
 fn home() -> Option<std::path::PathBuf> {
-    std::env::var_os("HOME").map(Into::into).filter(|p: &std::path::PathBuf| p.is_absolute())
+    std::env::var_os("HOME")
+        .map(Into::into)
+        .filter(|p: &std::path::PathBuf| p.is_absolute())
 }
 
 /// Seed `copy` once from `base` and return the variables for its commands. A command in
@@ -27,10 +29,16 @@ pub(crate) fn prepare(base: &Path, copy: &Path) -> Vec<(String, OsString)> {
     let env = build_cache::environment(base, home().as_deref(), &detected, &lookup);
     let _ = build_cache::prepare_directories(&env, base);
     // One attempt per copy: a completed attempt leaves a marker below the cache root.
-    let marker = build_cache::cache_root(base).join("seeded").join(copy_name(copy));
+    let marker = build_cache::cache_root(base)
+        .join("seeded")
+        .join(copy_name(copy));
     if !marker.exists() && std::fs::create_dir_all(marker.parent().unwrap_or(base)).is_ok() {
         let report = build_cache::seed(base, copy, &detected);
-        if report.0.iter().all(|(_, o)| !matches!(*o, "base_build_running" | "failed")) {
+        if report
+            .0
+            .iter()
+            .all(|(_, o)| !matches!(*o, "base_build_running" | "failed"))
+        {
             let _ = std::fs::write(&marker, format!("{report:?}"));
         }
         build_cache::prune(base, build_cache::CACHE_CAP_BYTES);
@@ -46,7 +54,11 @@ pub(crate) fn prepare(base: &Path, copy: &Path) -> Vec<(String, OsString)> {
 pub(crate) fn early_target(base: &Path, copy: &Path) -> Option<std::path::PathBuf> {
     use std::os::unix::fs::DirBuilderExt;
     let parent = build_cache::cache_root(base).join("early-target");
-    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&parent).ok()?;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&parent)
+        .ok()?;
     let target = parent.join(copy_name(copy));
     if !target.exists() {
         if base != copy {
@@ -54,7 +66,11 @@ pub(crate) fn early_target(base: &Path, copy: &Path) -> Option<std::path::PathBu
                 let _ = build_cache::seed_target(&base.join(relative).join("target"), &target);
             }
         }
-        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&target).ok()?;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&target)
+            .ok()?;
     }
     Some(target)
 }

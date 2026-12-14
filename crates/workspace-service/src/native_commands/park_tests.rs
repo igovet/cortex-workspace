@@ -1,9 +1,7 @@
 //! A worker's command still queued for launch admission near its call's launch budget
 //! is parked: the call answers "queued, will run" instead of expiring.
 use super::*;
-use cortex_core::{
-    channels::Principal, lifecycle::TaskMachine, ProjectKey, StoreChannel,
-};
+use cortex_core::{channels::Principal, lifecycle::TaskMachine, ProjectKey, StoreChannel};
 
 struct Fixture {
     _project: ScratchDir,
@@ -79,8 +77,8 @@ async fn call(f: &Fixture, running: &Running, bound: Duration) -> Value {
     );
     let launch = cortex_engine::broker::with_command_request(wire(), launch);
     let launch = crate::native_resources::COMMAND_ADMISSION_BOUND_FIXTURE.scope(bound, launch);
-    let reply = crate::native_resources::COMMAND_NAMESPACE_FIXTURE
-        .scope(f.namespace.clone(), launch);
+    let reply =
+        crate::native_resources::COMMAND_NAMESPACE_FIXTURE.scope(f.namespace.clone(), launch);
     tokio::time::timeout(Duration::from_secs(10), reply)
         .await
         .expect("a queued command answers before its launch budget runs out")
@@ -183,9 +181,15 @@ async fn a_command_queued_near_its_call_budget_is_parked_and_a_stop_settles_it()
     assert_eq!(status["structuredContent"]["state"], "queued");
     {
         let entries = running.lock().await;
-        let entry = entries.get(&reference).expect("parked command is a running entry");
+        let entry = entries
+            .get(&reference)
+            .expect("parked command is a running entry");
         assert!(!*entry.done.borrow());
-        entry.cancel.send_replace(true);
+        crate::native_owner_controls::request_stop(
+            &entry.cancel,
+            &entry.origin,
+            crate::native_command_supervisor::StopReason::OwnerStopped,
+        );
     }
     let settled = settled(&f, &running, &reference).await;
     assert_eq!(settled["settled"], true, "{settled}");
@@ -242,7 +246,10 @@ async fn admission_after_parking_binds_the_queued_receipt() {
     ));
     *park.state.lock().await = ParkState::Parked;
     park.cancel.send_replace(true);
-    assert_eq!(park.admitted().await.unwrap_err().code(), "owner_stopped");
+    assert_eq!(
+        park.admitted().await.unwrap_err().code(),
+        "stop_origin_unknown"
+    );
 }
 
 #[test]
@@ -251,20 +258,26 @@ fn a_parked_launch_turns_its_queued_receipt_into_the_intent() {
     db.execute_batch(include_str!("../../../cortex-core/src/store/schema.sql"))
         .unwrap();
     let db = db.transaction().unwrap();
-    db.execute_batch("INSERT INTO tasks VALUES ('t','/project','now');").unwrap();
-    let intent = json!({"complete":false,"tool_call_ref":"native-command:q","argv":["cargo","test"]});
+    db.execute_batch("INSERT INTO tasks VALUES ('t','/project','now');")
+        .unwrap();
+    let intent =
+        json!({"complete":false,"tool_call_ref":"native-command:q","argv":["cargo","test"]});
     db.execute(
         "INSERT INTO runtime_requests VALUES ('t','k','ch','command_run','h',?)",
-        [json!({"complete":false,"tool_call_ref":"native-command:q","argv":["cargo","test"],
+        [
+            json!({"complete":false,"tool_call_ref":"native-command:q","argv":["cargo","test"],
             "launch_phase":"queued"})
-        .to_string()],
+            .to_string(),
+        ],
     )
     .unwrap();
     write_intent_tx(&db, true, "t", "k", "ch", "command_run", "h", &intent).unwrap();
     let raw: String = db
-        .query_row("SELECT result_json FROM runtime_requests WHERE request_key='k'", [], |r| {
-            r.get(0)
-        })
+        .query_row(
+            "SELECT result_json FROM runtime_requests WHERE request_key='k'",
+            [],
+            |r| r.get(0),
+        )
         .unwrap();
     assert_eq!(serde_json::from_str::<Value>(&raw).unwrap(), intent);
     // Bound once: the receipt is no longer queued, so a second bind is refused.
@@ -277,9 +290,11 @@ fn a_parked_launch_turns_its_queued_receipt_into_the_intent() {
     // A queued receipt settled while it waited (stopped or recovered) never launches.
     db.execute(
         "INSERT INTO runtime_requests VALUES ('t','s','ch','command_run','h',?)",
-        [json!({"complete":false,"settled":true,"failure":"command_not_started",
+        [
+            json!({"complete":false,"settled":true,"failure":"command_not_started",
             "tool_call_ref":"native-command:s","launch_phase":"queued"})
-        .to_string()],
+            .to_string(),
+        ],
     )
     .unwrap();
     let stopped = json!({"complete":false,"tool_call_ref":"native-command:s"});

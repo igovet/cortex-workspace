@@ -13,6 +13,18 @@ pub struct StorageDiagnostic {
 }
 
 impl CoreError {
+    fn is_read_only_filesystem(&self) -> bool {
+        match self {
+            // EROFS is the kernel's unambiguous answer for an emergency-RO or
+            // explicitly read-only mount. Do not infer this from permissions.
+            Self::Io(error) => error.raw_os_error() == Some(libc::EROFS),
+            Self::Sql(rusqlite::Error::SqliteFailure(error, _)) => {
+                error.code == rusqlite::ErrorCode::ReadOnly
+            }
+            _ => false,
+        }
+    }
+
     /// Explain a storage refusal without changing its machine reason or `Display`.
     /// Non-storage errors return `None`.
     pub fn storage_diagnostic(&self) -> Option<StorageDiagnostic> {
@@ -69,6 +81,9 @@ impl CoreError {
             "busy" => {
                 "The project store is busy. Wait for the other Cortex operation to finish, then try again. Close other Cortex sessions for this project if the store stays busy."
             }
+            "storage_unavailable" if self.is_read_only_filesystem() => {
+                "The project's filesystem is read-only, so Cortex cannot perform writable store initialization. Remount it read-write or reopen the project on a writable filesystem; no store data was changed."
+            }
             "storage_unavailable" => {
                 "Cortex could not access or read the project store. Check that the project's files and disk are available and that your account can access them. If it still cannot be read, keep the files and check a verified backup."
             }
@@ -112,5 +127,40 @@ impl CoreError {
             message,
             retryable: reason == "busy",
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io;
+
+    #[test]
+    fn read_only_filesystem_gets_specific_owner_guidance() {
+        let error = CoreError::Io(io::Error::from_raw_os_error(libc::EROFS));
+        let diagnostic = error.storage_diagnostic().unwrap();
+        assert_eq!(diagnostic.reason, "storage_unavailable");
+        assert!(diagnostic.message.contains("filesystem is read-only"));
+    }
+
+    #[test]
+    fn unrelated_io_failure_keeps_generic_storage_guidance() {
+        let error = CoreError::Io(io::Error::from_raw_os_error(libc::EIO));
+        let diagnostic = error.storage_diagnostic().unwrap();
+        assert!(diagnostic.message.contains("could not access or read"));
+        assert!(!diagnostic.message.contains("filesystem is read-only"));
+    }
+
+    #[test]
+    fn sqlite_read_only_gets_specific_owner_guidance() {
+        let error = CoreError::Sql(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error {
+                code: rusqlite::ErrorCode::ReadOnly,
+                extended_code: 8,
+            },
+            None,
+        ));
+        let diagnostic = error.storage_diagnostic().unwrap();
+        assert!(diagnostic.message.contains("filesystem is read-only"));
     }
 }

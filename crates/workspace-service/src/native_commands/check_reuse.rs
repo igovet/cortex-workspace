@@ -24,9 +24,7 @@ fn base(word: &str) -> &str {
 fn assignment(word: &str) -> bool {
     word.split_once('=').is_some_and(|(name, _)| {
         !name.is_empty()
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
             && !name.as_bytes()[0].is_ascii_digit()
     })
 }
@@ -121,7 +119,9 @@ fn subcommand(words: &[String]) -> Option<(&str, &[String])> {
 }
 
 fn has(words: &[String], flag: &str) -> bool {
-    words.iter().any(|w| w == flag || w.starts_with(&format!("{flag}=")))
+    words
+        .iter()
+        .any(|w| w == flag || w.starts_with(&format!("{flag}=")))
 }
 
 /// A package-manager script name that runs tests or checks.
@@ -153,8 +153,8 @@ fn check_invocation(words: &[String]) -> bool {
             _ => false,
         },
         "go" => matches!(subcommand(args), Some(("test" | "vet", _))),
-        "pytest" | "py.test" | "mypy" | "pyright" | "jest" | "shellcheck" | "phpunit"
-        | "rspec" | "ctest" | "flake8" | "pylint" => !fixes,
+        "pytest" | "py.test" | "mypy" | "pyright" | "jest" | "shellcheck" | "phpunit" | "rspec"
+        | "ctest" | "flake8" | "pylint" => !fixes,
         "vitest" => (has(args, "run") || has(args, "--run")) && !fixes,
         "tsc" | "vue-tsc" => has(args, "--noEmit"),
         "eslint" => !fixes,
@@ -275,7 +275,10 @@ pub(crate) fn latest_passing_tx(
 pub(crate) fn reused_reply(receipt: &Value) -> Value {
     let mut reply = receipt["reply"]["structuredContent"]
         .as_object()
-        .map_or_else(|| receipt.clone(), |_| receipt["reply"]["structuredContent"].clone());
+        .map_or_else(
+            || receipt.clone(),
+            |_| receipt["reply"]["structuredContent"].clone(),
+        );
     if let Some(object) = reply.as_object_mut() {
         for field in ["handle", "reply", "origin_attempt", "reply_deferred"] {
             object.remove(field);
@@ -308,22 +311,24 @@ pub(super) async fn reuse(
         argv.to_vec(),
         cwd.to_path_buf(),
     );
-    let candidate = super::recv(
-        executor.read(move |db| latest_passing_tx(db, &task, &channel, &words, &at))?,
-    )
-    .await?;
+    let candidate =
+        super::recv(executor.read(move |db| latest_passing_tx(db, &task, &channel, &words, &at))?)
+            .await?;
     let Some((receipt, digest)) = candidate else {
         return Ok(None);
     };
     // The same project digest the receipt recorded before and after its run.
-    if super::check_digest(root.to_path_buf(), argv).await.as_deref() != Some(digest.as_str()) {
+    if super::check_digest(root.to_path_buf(), argv)
+        .await
+        .as_deref()
+        != Some(digest.as_str())
+    {
         return Ok(None);
     }
     let (c, i, k) = (credential.clone(), identity.clone(), key.to_owned());
     let reference = receipt["tool_call_ref"].clone();
     super::recv(executor.write(move |db| {
-        let current =
-            cortex_core::channels::authenticate(db, &c.channel_id, c.secret(), true)?;
+        let current = cortex_core::channels::authenticate(db, &c.channel_id, c.secret(), true)?;
         if current != i {
             return Err(cortex_core::CoreError::Refused("channel_or_access_changed"));
         }
@@ -352,11 +357,32 @@ mod tests {
     fn only_test_and_check_invocations_are_reusable() {
         for yes in [
             &["cargo", "test", "-p", "cortex-core"][..],
-            &["/home/u/.cargo/bin/cargo", "test", "--locked", "--offline", "-p", "a", "-p", "b"],
-            &["timeout", "900", "/home/u/.cargo/bin/cargo", "clippy", "--", "-D", "warnings"],
+            &[
+                "/home/u/.cargo/bin/cargo",
+                "test",
+                "--locked",
+                "--offline",
+                "-p",
+                "a",
+                "-p",
+                "b",
+            ],
+            &[
+                "timeout",
+                "900",
+                "/home/u/.cargo/bin/cargo",
+                "clippy",
+                "--",
+                "-D",
+                "warnings",
+            ],
             &["env", "RUST_MIN_STACK=1", "cargo", "check"],
             &["cargo", "fmt", "--all", "--check"],
-            &["bash", "-c", "umask 022 && timeout 900 /home/u/.cargo/bin/cargo test -p x"],
+            &[
+                "bash",
+                "-c",
+                "umask 022 && timeout 900 /home/u/.cargo/bin/cargo test -p x",
+            ],
             &["npx", "vitest", "run", "src/a.test.ts"],
             &["npx", "tsc", "--noEmit", "-p", "."],
             &["npm", "test"],
@@ -442,8 +468,16 @@ mod tests {
                 "complete":true,"exit_code":0,"failure":null,"revision_digest":"rev-1",
                 "output":"test result: ok","handle":{"reference":reference}})
         };
-        assert!(latest_passing_tx(&db, "t", "ch", &test, cwd).unwrap().is_none());
-        record(&db, "first", "ch", passing("native-command:first"), json!([]));
+        assert!(latest_passing_tx(&db, "t", "ch", &test, cwd)
+            .unwrap()
+            .is_none());
+        record(
+            &db,
+            "first",
+            "ch",
+            passing("native-command:first"),
+            json!([]),
+        );
         let (receipt, digest) = latest_passing_tx(&db, "t", "ch", &test, cwd)
             .unwrap()
             .unwrap();
@@ -456,32 +490,64 @@ mod tests {
         assert_eq!(reply["exit_code"], 0);
         assert!(reply.get("handle").is_none());
         // Another channel, another cwd or other argv never see it.
-        assert!(latest_passing_tx(&db, "t", "other", &test, cwd).unwrap().is_none());
-        assert!(latest_passing_tx(&db, "t", "ch", &test, Path::new("/project/sub"))
+        assert!(latest_passing_tx(&db, "t", "other", &test, cwd)
             .unwrap()
             .is_none());
-        assert!(latest_passing_tx(&db, "t", "ch", &argv(&["cargo", "test"]), cwd)
-            .unwrap()
-            .is_none());
+        assert!(
+            latest_passing_tx(&db, "t", "ch", &test, Path::new("/project/sub"))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            latest_passing_tx(&db, "t", "ch", &argv(&["cargo", "test"]), cwd)
+                .unwrap()
+                .is_none()
+        );
         // A later failing run of the same command is the latest outcome: no reuse.
         let mut failing = passing("native-command:second");
         failing["exit_code"] = json!(101);
         failing["complete"] = json!(true);
         record(&db, "second", "ch", failing, json!([]));
-        assert!(latest_passing_tx(&db, "t", "ch", &test, cwd).unwrap().is_none());
+        assert!(latest_passing_tx(&db, "t", "ch", &test, cwd)
+            .unwrap()
+            .is_none());
         // A pass that recorded a changed project path (or no complete listing) is not a
         // read-only check run.
-        record(&db, "third", "ch", passing("native-command:third"), json!(["src/a.rs"]));
-        assert!(latest_passing_tx(&db, "t", "ch", &test, cwd).unwrap().is_none());
-        record(&db, "fourth", "ch", passing("native-command:fourth"), Value::Null);
-        assert!(latest_passing_tx(&db, "t", "ch", &test, cwd).unwrap().is_none());
+        record(
+            &db,
+            "third",
+            "ch",
+            passing("native-command:third"),
+            json!(["src/a.rs"]),
+        );
+        assert!(latest_passing_tx(&db, "t", "ch", &test, cwd)
+            .unwrap()
+            .is_none());
+        record(
+            &db,
+            "fourth",
+            "ch",
+            passing("native-command:fourth"),
+            Value::Null,
+        );
+        assert!(latest_passing_tx(&db, "t", "ch", &test, cwd)
+            .unwrap()
+            .is_none());
         // A pass without a revision digest (the project changed during the run) is not
         // bound to a revision.
         let mut unbound = passing("native-command:fifth");
         unbound["revision_digest"] = Value::Null;
         record(&db, "fifth", "ch", unbound, json!([]));
-        assert!(latest_passing_tx(&db, "t", "ch", &test, cwd).unwrap().is_none());
-        record(&db, "sixth", "ch", passing("native-command:sixth"), json!([]));
+        assert!(latest_passing_tx(&db, "t", "ch", &test, cwd)
+            .unwrap()
+            .is_none());
+        record(
+            &db,
+            "sixth",
+            "ch",
+            passing("native-command:sixth"),
+            json!([]),
+        );
         let (receipt, _) = latest_passing_tx(&db, "t", "ch", &test, cwd)
             .unwrap()
             .unwrap();

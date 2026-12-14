@@ -2,7 +2,7 @@
 //! These are runtime-only primitives, not a filesystem lock or transport authorization.
 //! Mutation/admission calls belong in Store::write; the caller owns process observation,
 //! the final bounded effect, authenticated session identity and post-commit wakeups.
-use crate::{digest, error::refuse, ports::ProcessObservation, CoreError, CoreResult};
+use crate::{CoreError, CoreResult, digest, error::refuse, ports::ProcessObservation};
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use std::{
     ffi::CString,
@@ -124,7 +124,7 @@ impl Checkout {
             let next = match entry(&dir, name) {
                 Ok(next) => next,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound && (last || !file_only) => {
-                    return Ok(())
+                    return Ok(());
                 }
                 Err(_) => return refuse("unsafe_edit_path"),
             };

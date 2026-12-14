@@ -11,7 +11,7 @@ use super::{client::ClientIndex, sidebar};
 use workspace_client_core::{
     model::QueueState,
     nav::router::Route,
-    store::selectors::{sprint_title, ColumnId, InboxKey, InboxRow},
+    store::selectors::{sprint_title, ColumnId, InboxKey, InboxRow, TaskView},
     views::board::card_age,
 };
 use workspace_slint_ui::{HomeNeed, HomeProject, HomeState, HomeView, StatusKind};
@@ -43,17 +43,18 @@ impl HomeModel {
 }
 
 /// The mark and tone of a Needs you line's kind (`decisionOf` and `attentionOf` in
-/// selectors.ts). The shell has no pause, shield or x-circle marks: a pause draws the
-/// circle and the other two the alert mark.
+/// selectors.ts): a permission is the shield, a stopped run and a paused task the
+/// pause in its circle.
 pub fn kind_face(kind: &str, column: Option<ColumnId>) -> (&'static str, StatusKind) {
     match kind {
         "Question" => ("question", StatusKind::Warning),
-        "Permission" | "Verification" => ("alert", StatusKind::Warning),
+        "Permission" => ("shield", StatusKind::Warning),
+        "Verification" => ("alert", StatusKind::Warning),
         // The webview's stopped run waiting on the owner (`pause`, `st-bad`).
-        "Decision" => ("circle", StatusKind::Danger),
+        "Decision" => ("pause", StatusKind::Danger),
         "Conflict" | "Failed" | "Planning failed" => ("alert", StatusKind::Danger),
         "Cancelled" => ("alert", StatusKind::Idle),
-        "Paused" => ("circle", StatusKind::Idle),
+        "Paused" => ("pause", StatusKind::Idle),
         "Review" => ("eye", StatusKind::Warning),
         // A finished task waiting to merge reads as ready; an owner integration hold
         // elsewhere waits on the owner.
@@ -97,6 +98,29 @@ fn count(n: usize) -> String {
     }
 }
 
+/// The project and the task or sprint of a line's place ("Project / Title"), for a line
+/// whose own records are not read: the narrow line shows them apart (`w-place`,
+/// `w-title`).
+fn parts(place: &str) -> (String, String) {
+    match place.split_once(" / ") {
+        Some((project, title)) => (project.to_owned(), title.to_owned()),
+        None => (String::new(), place.to_owned()),
+    }
+}
+
+/// A task's branch on its Needs you line (home.tsx `NeedRow` -> task-branch.tsx
+/// `taskBranch`): the checkout branch the service reports, none in a project without
+/// Git or when the service reports none. Nothing is guessed from the checkout.
+fn branch(view: &TaskView) -> String {
+    if view.has_git == Some(false) {
+        return String::new();
+    }
+    view.presentation()
+        .checkout_branch
+        .clone()
+        .unwrap_or_default()
+}
+
 fn need(client: &ClientIndex, row: &InboxRow, now: i64) -> (HomeNeed, Route) {
     let machine = client.machine_id().as_str();
     match &row.key {
@@ -106,6 +130,10 @@ fn need(client: &ClientIndex, row: &InboxRow, now: i64) -> (HomeNeed, Route) {
             let (icon, tone) = kind_face(row.kind, column);
             let at = view.and_then(|view| view.at);
             let id = key.task_id.as_str();
+            let (project, title) = match view {
+                Some(view) => (view.project.name.clone(), view.title().to_string()),
+                None => parts(&row.where_),
+            };
             (
                 HomeNeed {
                     key: format!("t:{id}").into(),
@@ -114,7 +142,11 @@ fn need(client: &ClientIndex, row: &InboxRow, now: i64) -> (HomeNeed, Route) {
                     tone,
                     ask: row.ask.as_str().into(),
                     place: row.where_.as_str().into(),
+                    project: project.into(),
+                    title: title.into(),
                     age: waiting(at, column == Some(ColumnId::Needs), now).into(),
+                    task: true,
+                    branch: view.map(|view| branch(view)).unwrap_or_default().into(),
                 },
                 sidebar::task_route(machine, id),
             )
@@ -123,6 +155,7 @@ fn need(client: &ClientIndex, row: &InboxRow, now: i64) -> (HomeNeed, Route) {
             let (icon, tone) = kind_face(row.kind, None);
             let project = key.project.project_id.as_str();
             let sprint = key.sprint_id.as_str();
+            let (place, title) = parts(&row.where_);
             (
                 HomeNeed {
                     key: format!("s:{project}/{sprint}").into(),
@@ -131,7 +164,11 @@ fn need(client: &ClientIndex, row: &InboxRow, now: i64) -> (HomeNeed, Route) {
                     tone,
                     ask: row.ask.as_str().into(),
                     place: row.where_.as_str().into(),
+                    project: place.into(),
+                    title: title.into(),
                     age: Default::default(),
+                    task: false,
+                    branch: Default::default(),
                 },
                 sidebar::sprint_route(machine, project, sprint, false),
             )
@@ -256,7 +293,7 @@ mod tests {
                 (
                     "t:t3".into(),
                     "Decision".into(),
-                    "circle".into(),
+                    "pause".into(),
                     StatusKind::Danger
                 ),
                 (
@@ -269,12 +306,74 @@ mod tests {
         );
         assert!(!model.needs[0].ask.is_empty(), "what the task waits for");
         assert_eq!(model.needs[0].place, "Alpha / Answer the schema question");
+        // The narrow line shows the two parts apart; a task's line has its menu.
+        assert_eq!(
+            (
+                model.needs[0].project.as_str(),
+                model.needs[0].title.as_str(),
+                model.needs[0].task
+            ),
+            ("Alpha", "Answer the schema question", true)
+        );
+        assert_eq!(
+            parts("Alpha / Sprint one"),
+            ("Alpha".into(), "Sprint one".into())
+        );
+        assert_eq!(parts("Loose"), (String::new(), "Loose".into()));
         assert_eq!(model.view.needs_count, 2);
         assert_eq!(
             model.route("t:t3").map(href_of).as_deref(),
             Some("/m/local/t/t3"),
             "a line opens its task's Conversation"
         );
+    }
+
+    #[test]
+    fn a_task_line_shows_the_branch_the_service_reports_and_none_without_one() {
+        // Absent: the demo's board rows report no checkout branch, so no line has one.
+        let model = home(&seeded(), 0);
+        assert!(
+            model.needs.iter().all(|need| need.branch.is_empty()),
+            "no branch is made up for a task the service reports none for"
+        );
+        // Present: the service reports `checkoutBranch` on the board row and on the
+        // task's hydrated facts (both pass through task_branches::project_on); t3 is
+        // read with its facts, t5 from its board row alone.
+        let mut seed = seed::demo();
+        with_branch(&mut seed, "t3", "cortex/t3-schema");
+        with_branch(&mut seed, "t5", "review/cache");
+        let mut client = ClientIndex::new("local", None);
+        for event in seed.events() {
+            client.accept(&event);
+        }
+        assert!(client.task("t3").is_some_and(|view| view.overlay.is_some()));
+        let model = home(&client, 0);
+        let lines: Vec<_> = model
+            .needs
+            .iter()
+            .map(|need| (need.key.to_string(), need.branch.to_string()))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                ("t:t3".into(), "cortex/t3-schema".into()),
+                ("t:t5".into(), "review/cache".into()),
+            ]
+        );
+    }
+
+    /// The branch the service reports for `task`: on its board row and on its facts.
+    fn with_branch(seed: &mut seed::Seed, task: &str, branch: &str) {
+        for (_, tasks, _) in &mut seed.boards {
+            for row in tasks.iter_mut().filter(|row| row.id.as_str() == task) {
+                row.presentation.checkout_branch = Some(branch.into());
+            }
+        }
+        for (_, overlay) in &mut seed.overlays {
+            if overlay.task_id.as_str() == task {
+                overlay.presentation.checkout_branch = Some(branch.into());
+            }
+        }
     }
 
     #[test]
@@ -357,7 +456,15 @@ mod tests {
         assert_eq!(kind_face("Planning", None), ("layers", StatusKind::Warning));
         assert_eq!(
             kind_face("Paused", Some(ColumnId::Needs)),
-            ("circle", StatusKind::Idle)
+            ("pause", StatusKind::Idle)
+        );
+        assert_eq!(
+            kind_face("Decision", Some(ColumnId::Needs)),
+            ("pause", StatusKind::Danger)
+        );
+        assert_eq!(
+            kind_face("Permission", Some(ColumnId::Needs)),
+            ("shield", StatusKind::Warning)
         );
     }
 }

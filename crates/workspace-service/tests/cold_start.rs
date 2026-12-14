@@ -97,7 +97,9 @@ impl Fixture {
             .join("service.sock")
     }
     async fn start(&mut self) {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_workspace-service"));
+        let mut command = Command::new(
+            std::env::var_os("CARGO_BIN_EXE_workspace-service").expect("Cargo test binary: workspace-service"),
+        );
         command.arg(self.root.join("projects"));
         command
             .arg(self.root.join("assets"))

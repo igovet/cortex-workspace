@@ -1,4 +1,4 @@
-use crate::{error::refuse, CoreError, CoreResult};
+use crate::{CoreError, CoreResult, error::refuse};
 use rusqlite::{Connection, OptionalExtension};
 use std::collections::BTreeSet;
 pub const APPLICATION_ID: i64 = 1129467218;
@@ -18,6 +18,8 @@ const CHECKOUT_ROOTS: &str = "CREATE TABLE IF NOT EXISTS workspace_checkout_root
 pub const READ_INDEXES: &str = "CREATE INDEX IF NOT EXISTS host_transcript_by_message ON host_transcript(session_id, kind, message_id);
 CREATE INDEX IF NOT EXISTS trusted_channels_by_worker_attempt ON trusted_channels(task_id,attempt_id,assignment_id,role,channel_id);
 CREATE INDEX IF NOT EXISTS runtime_events_configured_channel ON runtime_events(task_id,json_extract(payload_json,'$.channel_id'),id) WHERE type='NATIVE_SESSION_CONFIGURED' AND json_valid(payload_json);
+CREATE INDEX IF NOT EXISTS runtime_events_code_mode ON runtime_events(task_id,json_extract(payload_json,'$.channel_id'),created_at)
+ WHERE type IN ('NATIVE_COMMAND_STARTED','REPORT_PAGE_READ','NATIVE_PROJECT_WRITTEN') AND json_valid(payload_json);
 CREATE INDEX IF NOT EXISTS runtime_events_worker_outcome ON runtime_events(task_id,json_extract(payload_json,'$.attempt_id'),json_extract(payload_json,'$.assignment_ref'),type)
  WHERE type IN ('WORKER_FAILED','WORKER_COMPLETED') AND actor='runtime' AND json_valid(payload_json);";
 // Optional format-12 data for native output persisted by newer services.
@@ -224,6 +226,11 @@ pub fn install(db: &Connection) -> CoreResult<()> {
     db.execute_batch(crate::workspace::worktrees::assignments::review::SCHEMA)?;
     db.execute_batch(super::owner_file_leases::SCHEMA)?;
     db.execute_batch(super::routing_history::SCHEMA)?;
+    // Additive hot/cold options split.  The module is deliberately installed
+    // here, under the same immediate transaction as the rest of the schema, so
+    // backfill and metadata replacement are atomic.
+    db.execute_batch(crate::workspace_task_options::SCHEMA)?;
+    crate::workspace_task_options::install(db)?;
     for (t, c, d) in [
         (
             "work_requirement_revisions",
@@ -274,6 +281,10 @@ pub fn install(db: &Connection) -> CoreResult<()> {
         (SELECT attempt_id FROM attempt_process_registry WHERE terminated_at IS NOT NULL AND termination_reason IS NOT 'timeout_alive')))",[])?;
     legacy_requirements(db)?;
     db.execute_batch(READ_INDEXES)?;
+    // Rebuildable read-side projections. They are never authority and are
+    // intentionally absent from immutable/read-only opens.
+    db.execute_batch(crate::read_model::SQL)?;
+    crate::read_model::backfill_once(db)?;
     db.execute_batch(LARGE_OUTPUT_BLOCKS)?;
     // Setting a pragma rewrites the database header even to the same value, which turns every
     // initializing open of an installed store into a synced write transaction: write only a change.

@@ -380,8 +380,16 @@ async fn committed_local_squash_matches_the_frozen_oracle_reply_state_and_git() 
             .unwrap();
             assert_eq!(intent["state"], "unknown");
             let head = local_git(&target, &["rev-parse", "HEAD"]);
-            let retried = f.call(f.replace(&case["params"])).await.unwrap();
-            assert_eq!(retried["code"], "dirty_target");
+            // The same request reconciles the unresolved dispatch before inspecting Git.
+            let mut params = f.replace(&case["params"]);
+            let retried = f.call(params.clone()).await.unwrap();
+            assert_eq!(retried["code"], "outcome_unknown");
+            assert_eq!(local_git(&target, &["rev-parse", "HEAD"]), head);
+            assert_eq!(fs::read_dir(f.state.join("operations")).unwrap().count(), 1);
+            // A distinct request still has to pass the dirty-target check.
+            params["requestId"] = json!("squash-two");
+            let fresh = f.call(params).await.unwrap();
+            assert_eq!(fresh["code"], "dirty_target");
             assert_eq!(local_git(&target, &["rev-parse", "HEAD"]), head);
             assert_eq!(authority(&store), before);
         }

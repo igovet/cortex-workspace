@@ -1542,6 +1542,53 @@ fn parity_answer_selection_only_uses_actual_answer_never_question_text() {
     );
 }
 #[test]
+fn exact_effort_pins_and_user_requests_rank_only_supporting_connections() {
+    let f = Fixture::new();
+    let mut rules = f.parity();
+    rules["pin"]["worker-backend-dev"] = json!("codex-acp/sol:high");
+    f.write("config/cortex/routing.json", &rules);
+    rekey(&f);
+    add_connection(&f, OTHER_CONN);
+    // The lower-usage account offers the model, but cannot run it at high.
+    let path = format!("state/cortex/catalog/{RENEWAL_CONN}/cs_fixture.json");
+    let mut snapshot: Value =
+        serde_json::from_slice(&std::fs::read(f.base.join(&path)).unwrap()).unwrap();
+    let route = &mut snapshot["entries"][0]["route"];
+    assert_eq!(route["model"], "sol");
+    route["supported_parameters"] = json!([["thought_level", "low"], ["thought_level", "medium"]]);
+    route.as_object_mut().unwrap().remove("id");
+    let hash = digest(&serde_json::to_vec(route).unwrap());
+    route["id"] = json!(format!("xr_{}", &hash[..24]));
+    f.write(&path, &snapshot);
+    let store = f.task("Use codex-acp/sol:high for implementation.");
+    let resolver = f.load().unwrap();
+    let node = json!({"model":"codex-acp/sol"});
+    let choose = |evidence: &cortex_core::routing::Evidence, other_usage: f64| {
+        workspace_service::native_routes::with_quota_snapshots(
+            move |id| {
+                let used = if id == OTHER_CONN { other_usage } else { 10.0 };
+                json!({"primary":{"used":used,"resets_at":4102444800.0}})
+            },
+            || resolver.choose("worker-backend-dev", &node, evidence, false, None),
+        )
+    };
+    for (evidence, basis, refused) in [
+        (Default::default(), "pin", "pinned_effort_unavailable"),
+        (
+            f.evidence(&store),
+            "user_request",
+            "user_requested_effort_unavailable",
+        ),
+    ] {
+        let selection = choose(&evidence, 25.0).unwrap();
+        assert_eq!(selection.connection(), OTHER_CONN);
+        assert_eq!(selection.parameters["thought_level"], "high");
+        assert_eq!(selection.decision["basis"], basis);
+        assert_eq!(code(choose(&evidence, 100.0)), refused);
+    }
+}
+
+#[test]
 fn parity_effort_policy_observed_bounds_explicit_request_and_unsupported_requirement() {
     let f = Fixture::new();
     let mut r = f.parity();
@@ -1931,7 +1978,7 @@ fn recorded_route_option_comment_grants_only_the_selected_route() {
         let f = Fixture::new();
         f.parity();
         use cortex_core::{
-            lifecycle::{skill_proposals, waits, FoundationGuards, TaskMachine},
+            lifecycle::{waits, FoundationGuards, TaskMachine},
             TaskState,
         };
         let (store, owner) = f.task_with_owner("Audit.");
@@ -1945,17 +1992,39 @@ fn recorded_route_option_comment_grants_only_the_selected_route() {
                 &FoundationGuards,
             )
             .unwrap();
+        // The question as it was recorded when the task was opened. The model-authored
+        // question tool now (correctly) refuses a process matter such as model choice
+        // before recording anything, so the fixture seeds the persisted question record
+        // instead of asking it again, and records the owner's real answer through
+        // waits::answer_tx. The test then reads that recorded answer through the same
+        // routing evidence the resolver uses.
         let question = store
             .write(|db| {
-                let receipt = skill_proposals::request(
-                    db,
-                    &f.base.join("project"),
-                    "t_fixture",
-                    "fixture-coordinator",
-                    "ask-audit-route",
-                    &json!({"recommended":1,"question":"Which model for the audit?", "options":labels}),
+                let id = "pq_fixture";
+                let text = "Which model for the audit?";
+                db.execute(
+                    "INSERT INTO pending_questions(id,task_id,dedup_key,text,options_json,status,created_at)
+                     VALUES (?,?,?,?,?,'open',?)",
+                    (id, "t_fixture", "ask-audit-route", text, labels.to_string(), cortex_core::now()),
                 )?;
-                let id = receipt["question_id"].as_str().unwrap();
+                db.execute(
+                    "INSERT INTO runtime_events(task_id,type,actor,payload_json,created_at)
+                     VALUES ('t_fixture','USER_QUESTION_REQUESTED','runtime',?,?)",
+                    (
+                        json!({
+                            "question_id":id,
+                            "question":text,
+                            "options":labels,
+                            "resume_state":"PLANNING",
+                            "revision":1,
+                            "channel_id":"fixture-coordinator",
+                            "coordinator":true,
+                            "asked_by":"coordinator"
+                        })
+                        .to_string(),
+                        cortex_core::now(),
+                    ),
+                )?;
                 assert!(waits::answer_tx(db, "t_fixture", id, answer, "text", None)?);
                 Ok(id.to_owned())
             })
@@ -7235,6 +7304,284 @@ fn single_review(f: &Fixture, node: Value) -> workspace_service::native_routes::
         .unwrap()
 }
 
+/// A generated profile shaped like the preset's output: every automatic policy
+/// entry carries the `cortex-backup:` marker (`native_routes::GENERATED_BACKUP`),
+/// a flagship `tier_efforts` maximum of `max` with lower maxima on its other
+/// tiers, and the flagship placed in the flagship, deep and standard tiers. The
+/// preset (`settings_assistant_preset::build`) emits that marker and those
+/// ranges for Quality first, but it is crate-private, so this integration test
+/// reproduces the shape while `settings_assistant_tests` keeps the compiler side
+/// of the handoff covered. Astra is also named for the work kinds this regression
+/// queries; Sol stays the non-flagship control.
+fn generated_effort_fixture() -> (Fixture, Value) {
+    let f = Fixture::new();
+    let mut r = f.parity();
+    r["models"]["codex-acp"]["tiers"]["astra"] = json!(["flagship", "deep", "standard"]);
+    let astra = &mut r["models"]["codex-acp"]["policy"]["astra"];
+    astra["tier_efforts"] = json!({
+        "flagship":{"min":"low","max":"max"},
+        "deep":{"min":"low","max":"xhigh"},
+        "standard":{"min":"low","max":"xhigh"}
+    });
+    astra["preferred_for"] = json!([
+        "planning",
+        "design",
+        "consultation",
+        "review",
+        "implementation_backend",
+        "testing"
+    ]);
+    astra["preferred_when"] = json!("cortex-backup:");
+    f.write("config/cortex/routing.json", &r);
+    (f, r)
+}
+
+#[test]
+fn generated_policy_reaches_max_only_for_flagship_planning_design_and_consultation() {
+    let (f, rules) = generated_effort_fixture();
+    let evidence = Default::default();
+
+    // An escalated review at high complexity plans at `max` (its own rerun target),
+    // but the generated marker keeps the flagship review below the tier ceiling.
+    let review = f
+        .load()
+        .unwrap()
+        .choose(
+            "worker-code-reviewer",
+            &json!({"complexity":"high","review_rerun":2}),
+            &evidence,
+            true,
+            None,
+        )
+        .unwrap();
+    assert_eq!(review.decision["selection"]["target_effort"], "max");
+    assert_eq!(
+        review.parameters["thought_level"], "xhigh",
+        "{}",
+        review.decision
+    );
+
+    // Observed costs that make `max` by far the cheapest sufficient pair would
+    // take it for automatic implementation without the marker's work-kind cap.
+    write_costs(
+        &f,
+        &[
+            ("cn_fixture", "codex-acp", "astra", "high", 10_000, 1.0),
+            ("cn_fixture", "codex-acp", "astra", "xhigh", 10_000, 1.0),
+            ("cn_fixture", "codex-acp", "astra", "max", 1_000, 0.1),
+        ],
+    );
+    let implementation = f
+        .load()
+        .unwrap()
+        .choose(
+            "worker-backend-dev",
+            &json!({"complexity":"high"}),
+            &evidence,
+            true,
+            None,
+        )
+        .unwrap();
+    assert_eq!(implementation.decision["chosen"], "codex-acp/astra");
+    assert_eq!(
+        implementation.parameters["thought_level"], "high",
+        "{}",
+        implementation.decision
+    );
+
+    // The same priced journal on the generated flagship is enough for the
+    // automatic candidate planner (no model hint, pin or explicit effort) to
+    // choose `max` for the work kinds Quality first allows it. Escalation is the
+    // runtime's automatic second attempt: it moves the role's target to the
+    // flagship tier without naming a model or an effort, which is the only way
+    // these two non-consultant roles reach that tier here. A planner that
+    // stripped `max` from every generated kind, instead of only outside these
+    // kinds and the flagship tier, would choose `high` and fail these assertions.
+    for (role, node, escalated) in [
+        (
+            "worker-planner",
+            json!({"work_kind":"planning","complexity":"high"}),
+            true,
+        ),
+        (
+            "worker-ux-designer",
+            json!({"work_kind":"design","complexity":"high"}),
+            true,
+        ),
+        (
+            "worker-senior-consultant",
+            json!({"work_kind":"consultation","complexity":"high"}),
+            false,
+        ),
+    ] {
+        let selected = f
+            .load()
+            .unwrap()
+            .choose(role, &node, &evidence, escalated, None)
+            .unwrap();
+        let case = format!("{role} {node}: {}", selected.decision);
+        assert_eq!(selected.decision["chosen"], "codex-acp/astra", "{case}");
+        assert_eq!(selected.decision["tier"], "flagship", "{case}");
+        // The automatic rank path, not a pin, owner request or explicit effort.
+        assert_eq!(selected.decision["basis"], "rank", "{case}");
+        assert_eq!(selected.decision["model_hint"], "auto", "{case}");
+        assert_eq!(selected.decision["model_hint_status"], "auto", "{case}");
+        assert_eq!(selected.decision["decided_by"], "only_candidate", "{case}");
+        assert_eq!(
+            selected.decision["work_kind_policy"]["mode"], "listed_only",
+            "{case}"
+        );
+        assert!(
+            selected.decision.get("user_model_request").is_none(),
+            "{case}"
+        );
+        assert_eq!(
+            selected.decision["selection"]["rule"], "cheapest_sufficient",
+            "{case}"
+        );
+        // The automatic candidate planner itself planned the flagship at `max`
+        // before the final resolution ran; a cap applied only there (rather than
+        // in every generated decision) would show `high` here.
+        let candidates = selected.decision["candidates"].as_array().unwrap();
+        assert_eq!(candidates.len(), 1, "{case}");
+        assert_eq!(candidates[0]["route"], "codex-acp/astra", "{case}");
+        assert_eq!(candidates[0]["tier"], "flagship", "{case}");
+        assert_eq!(candidates[0]["effort"], "max", "{case}");
+        // `max` is the observed-cost winner above the planned target, not the
+        // target itself: an unpriced or capped choice would run at `high`.
+        assert_eq!(
+            selected.decision["selection"]["target_effort"], "high",
+            "{case}"
+        );
+        assert_eq!(selected.decision["selection"]["effort"], "max", "{case}");
+        assert_eq!(selected.parameters["thought_level"], "max", "{case}");
+        assert_eq!(selected.decision["selection"]["sufficient"], true, "{case}");
+    }
+
+    // The same observed costs on the same flagship without the generated marker
+    // reach `max`, so the cap (not an unpriced journal) explains the choice above.
+    let mut uncapped_rules = rules.clone();
+    uncapped_rules["models"]["codex-acp"]["policy"]["astra"]["preferred_when"] = json!(null);
+    f.write("config/cortex/routing.json", &uncapped_rules);
+    let uncapped = f
+        .load()
+        .unwrap()
+        .choose(
+            "worker-backend-dev",
+            &json!({"complexity":"high"}),
+            &evidence,
+            true,
+            None,
+        )
+        .unwrap();
+    assert_eq!(uncapped.decision["chosen"], "codex-acp/astra");
+    assert_eq!(
+        uncapped.parameters["thought_level"], "max",
+        "{}",
+        uncapped.decision
+    );
+
+    // An explicit request for the supported `max` is honoured for planning, design
+    // and consultation on the generated flagship tier, and refused for every other
+    // kind even though the same route offers it.
+    let mut pinned = rules.clone();
+    pinned["pin"] = json!({
+        "worker-planner":"codex-acp/astra:max",
+        "worker-ux-designer":"codex-acp/astra:max",
+        "worker-senior-consultant":"codex-acp/astra:max",
+        "worker-code-reviewer":"codex-acp/astra:max",
+        "worker-backend-dev":"codex-acp/astra:max",
+        "worker-qa-engineer":"codex-acp/astra:max"
+    });
+    f.write("config/cortex/routing.json", &pinned);
+    for (role, expected) in [
+        ("worker-planner", Some("max")),
+        ("worker-ux-designer", Some("max")),
+        ("worker-senior-consultant", Some("max")),
+        ("worker-code-reviewer", None),
+        ("worker-backend-dev", None),
+        ("worker-qa-engineer", None),
+    ] {
+        let outcome =
+            f.load()
+                .unwrap()
+                .choose(role, &json!({"complexity":"high"}), &evidence, true, None);
+        match expected {
+            Some(effort) => {
+                let selected = outcome.unwrap();
+                assert_eq!(
+                    selected.parameters["thought_level"], effort,
+                    "{role}: {}",
+                    selected.decision
+                );
+            }
+            None => assert_eq!(code(outcome), "pinned_effort_unavailable", "{role}"),
+        }
+    }
+
+    // The same cap refuses an owner-requested (not pinned) `max` through the
+    // normal effort decline: the request names the route and effort, and the
+    // generated review may not use it.
+    let (f, _) = generated_effort_fixture();
+    let store = f.task("Use codex-acp/astra:max for review.");
+    let requested = f.load().unwrap().choose(
+        "worker-code-reviewer",
+        &json!({"model":"codex-acp/astra"}),
+        &f.evidence(&store),
+        false,
+        None,
+    );
+    assert_eq!(code(requested), "user_requested_effort_unavailable");
+
+    // A hand-written profile without the marker is not restricted: the same
+    // pinned `max` review runs at `max`.
+    let f = Fixture::new();
+    let mut r = f.parity();
+    r["models"]["codex-acp"]["tiers"]["astra"] = json!(["flagship", "deep", "standard"]);
+    let astra = &mut r["models"]["codex-acp"]["policy"]["astra"];
+    astra["tier_efforts"] = json!({"flagship":{"min":"low","max":"max"}});
+    astra["preferred_for"] = json!(["review"]);
+    r["pin"] = json!({"worker-code-reviewer":"codex-acp/astra:max"});
+    f.write("config/cortex/routing.json", &r);
+    let manual = f
+        .load()
+        .unwrap()
+        .choose(
+            "worker-code-reviewer",
+            &json!({"complexity":"high"}),
+            &evidence,
+            true,
+            None,
+        )
+        .unwrap();
+    assert_eq!(manual.decision["chosen"], "codex-acp/astra");
+    assert_eq!(manual.parameters["thought_level"], "max");
+
+    // A generated model outside the flagship tier stays capped even when its own
+    // range were to name `max`.
+    let f = Fixture::new();
+    let mut r = f.parity();
+    let sol = &mut r["models"]["codex-acp"]["policy"]["sol"];
+    sol["tier_efforts"] = json!({
+        "deep":{"min":"low","max":"max"},
+        "standard":{"min":"low","max":"xhigh"}
+    });
+    sol["preferred_for"] = json!(["implementation_backend"]);
+    sol["preferred_when"] = json!("cortex-backup:implementation=codex-acp/astra");
+    r["pin"] = json!({"worker-backend-dev":"codex-acp/sol:max"});
+    f.write("config/cortex/routing.json", &r);
+    assert_eq!(
+        code(f.load().unwrap().choose(
+            "worker-backend-dev",
+            &json!({"complexity":"high"}),
+            &evidence,
+            true,
+            None,
+        )),
+        "pinned_effort_unavailable"
+    );
+}
+
 #[test]
 fn a_lower_tier_pair_without_calibrated_cost_runs_its_lowest_sufficient_effort() {
     // Sol is placed in Light only, medium to xhigh. A Standard role at medium asks
@@ -8887,7 +9234,10 @@ fn a_task_routes_under_its_pinned_profile_and_others_follow_the_machine_files() 
     };
     let root = f.base.join("project");
     let global = json!({"model":"fixture-model","effort":""});
-    assert!(provider.task_route(&root, &global).is_ok(), "the machine files allow the model");
+    assert!(
+        provider.task_route(&root, &global).is_ok(),
+        "the machine files allow the model"
+    );
     let mut under = global.clone();
     under["profile"] = json!({"id":"profile-2"});
     provider.pin_profile_settings(&mut under).unwrap();
@@ -8902,5 +9252,8 @@ fn a_task_routes_under_its_pinned_profile_and_others_follow_the_machine_files() 
     // A reference that was never pinned cannot fall back to the live profile.
     let mut unpinned = global.clone();
     unpinned["profile"] = json!({"id":"profile-2"});
-    assert_eq!(code(provider.task_route(&root, &unpinned)), "task_profile_unpinned");
+    assert_eq!(
+        code(provider.task_route(&root, &unpinned)),
+        "task_profile_unpinned"
+    );
 }

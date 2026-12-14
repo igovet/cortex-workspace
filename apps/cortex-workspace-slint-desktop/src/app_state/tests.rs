@@ -2,7 +2,7 @@ use super::*;
 use crate::row_model::{apply, WindowModels};
 use slint::{
     private_unstable_api::re_exports::{ModelChangeListener, ModelChangeListenerContainer},
-    Model, VecModel,
+    ComponentHandle, Model, VecModel,
 };
 use std::{
     cell::RefCell,
@@ -214,18 +214,25 @@ async fn local_bootstrap_delivers_incremental_rows_without_selecting_and_closes_
         execution_id: "fixture-execution".into(),
     };
     client.follow_execution(execution.clone()).unwrap();
-    let Event::HistoryReady(stream, ready) = event(&mut inbox).await else {
-        panic!("no ready history stream for the explicitly selected execution");
+    let stream = loop {
+        match event(&mut inbox).await {
+            Event::HistoryReady(stream, ready) => {
+                assert_eq!(ready, execution);
+                break stream;
+            }
+            Event::Store(_) => {} // Scoped facts can arrive before history is ready.
+            _ => panic!("unexpected event while opening Conversation"),
+        }
     };
-    assert_eq!(
-        ready, execution,
-        "the stream says which execution it follows"
-    );
     client.next_history_frame(stream).unwrap();
-    let Event::Store(changes) = event(&mut inbox).await else {
-        panic!("no changes from the explicitly requested history frame");
-    };
-    assert_eq!(changes.decisions_changed, Some(execution));
+    loop {
+        let Event::Store(changes) = event(&mut inbox).await else {
+            panic!("no changes from the explicitly requested history frame");
+        };
+        if changes.decisions_changed.as_ref() == Some(&execution) {
+            break;
+        }
+    }
     client.stop_following(stream).unwrap();
     assert!(matches!(event(&mut inbox).await, Event::HistoryEnded(id, None) if id == stream));
     assert!(peer.calls().iter().any(|request| {
@@ -237,6 +244,150 @@ async fn local_bootstrap_delivers_incremental_rows_without_selecting_and_closes_
     timeout(WAIT, peer.wait_for_close()).await.unwrap();
     server.abort();
     assert!(server.await.unwrap_err().is_cancelled());
+}
+
+#[tokio::test]
+async fn opening_completed_conversation_renders_the_scoped_result_and_worker() {
+    open_conversation_with_worker(false, true).await;
+}
+
+#[tokio::test]
+async fn opening_waiting_conversation_renders_workers_without_a_bound_result() {
+    open_conversation_with_worker(true, true).await;
+}
+
+/// The seeded question's shape: the roster lists a finished worker, but no dispatch
+/// was recorded. The capsule still counts it; the feed shows no worker row.
+#[tokio::test]
+async fn opening_waiting_conversation_without_a_recorded_dispatch_shows_no_worker_row() {
+    open_conversation_with_worker(true, false).await;
+}
+
+#[tokio::test]
+async fn opening_completed_conversation_without_a_recorded_dispatch_shows_no_worker_row() {
+    open_conversation_with_worker(false, false).await;
+}
+
+/// The ordinary task route reads the seed-shaped socket replies and renders them,
+/// without capture mode or an injected StoreChanges overlay/session. `dispatched`
+/// adds the history row that records the worker's attempt; without it the worker is
+/// only on the roster.
+async fn open_conversation_with_worker(waiting: bool, dispatched: bool) {
+    use crate::shell::{Shell, ShellOptions, ShellStorage};
+    use workspace_slint_ui::ConvItemKind;
+
+    i_slint_backend_testing::init_no_event_loop();
+    let peer = if dispatched {
+        fixture::Peer::conversation_dispatched(waiting)
+    } else {
+        fixture::Peer::conversation(waiting)
+    };
+    let (_dir, client, mut inbox, server) = serve(&peer);
+    let client = std::rc::Rc::new(client);
+    let shell = Shell::new(
+        ShellOptions {
+            size: Some((1280., 800.)),
+            startup: false,
+            ..ShellOptions::default()
+        },
+        ShellStorage::memory(),
+    );
+    shell.window().show().unwrap();
+    let board = client.clone();
+    shell.on_board_wanted(move |key| board.open_project(key.clone()).is_ok());
+    let follow = client.clone();
+    shell.on_follow_wanted(move |key| follow.follow_execution(key.clone()).is_ok());
+    let frame = client.clone();
+    shell.on_history_frame(move |stream| frame.next_history_frame(stream).is_ok());
+    shell.open_href("/m/local/t/fixture-task");
+    timeout(WAIT, async {
+        loop {
+            let update = inbox.recv().await.unwrap();
+            match &update {
+                Event::RequestFailed(error) => panic!("Conversation read failed: {error:?}"),
+                Event::SubmitFailed(error) => panic!("Conversation read not submitted: {error:?}"),
+                Event::StoreRejected => panic!("Conversation store rejected a read reply"),
+                _ => {}
+            }
+            shell.accept(&update);
+            i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(32));
+            let view = shell.window().get_conversation();
+            let expected_card = if waiting {
+                view.question.present
+            } else {
+                view.result.present
+            };
+            let items: Vec<_> = shell.window().get_conversation_items().iter().collect();
+            let message = items.iter().any(|item| {
+                item.kind == ConvItemKind::Coordinator && item.text == "The specimen is ready."
+            });
+            let workers: Vec<_> = items
+                .iter()
+                .filter(|item| item.kind == ConvItemKind::Worker)
+                .map(|item| {
+                    (
+                        item.key.to_string(),
+                        item.text.to_string(),
+                        item.status_label.to_string(),
+                    )
+                })
+                .collect();
+            if expected_card && view.team.present && message && (workers.len() == 1) == dispatched {
+                assert_eq!(view.result.present, !waiting);
+                assert!(!view.result.previous);
+                // The capsule reads the roster either way.
+                assert_eq!(view.team.count, "1 finished");
+                if dispatched {
+                    // The recorded attempt, after the message it followed, with the
+                    // roster's face of the worker on that attempt; never the older
+                    // execution's worker.
+                    assert_eq!(
+                        workers,
+                        [(
+                            "a:fixture-attempt".to_string(),
+                            "General".to_string(),
+                            "Finished".to_string()
+                        )]
+                    );
+                    let at = |kind| items.iter().position(|item| item.kind == kind);
+                    assert!(at(ConvItemKind::Coordinator) < at(ConvItemKind::Worker));
+                } else {
+                    assert!(workers.is_empty());
+                }
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        let view = shell.window().get_conversation();
+        let calls: Vec<_> = peer
+            .calls()
+            .iter()
+            .map(|call| (call["method"].clone(), call["params"]["op"].clone()))
+            .collect();
+        panic!(
+            "Conversation {} ({:?}, {:?}): result {}, team {}. Service calls: {calls:?}",
+            shell.href(),
+            shell.window().get_page(),
+            view.state,
+            view.result.present,
+            view.team.count
+        );
+    });
+    let facts_calls: Vec<_> = peer
+        .calls()
+        .into_iter()
+        .filter(|call| call["params"]["op"] == "product.facts")
+        .collect();
+    assert_eq!(facts_calls.len(), 1);
+    assert_eq!(
+        facts_calls[0]["params"]["params"]["taskIds"],
+        serde_json::json!(["fixture-task"])
+    );
+
+    drop(shell);
+    stop(std::rc::Rc::try_unwrap(client).ok().unwrap(), &peer, server).await;
 }
 
 /// The shell's UI-thread index follows the real bootstrap's events: the machine, the

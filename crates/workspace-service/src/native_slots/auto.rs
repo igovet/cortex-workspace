@@ -28,7 +28,8 @@ use std::{
 };
 
 /// Concurrent requests per OpenKodo plan from https://openkodo.ai/pricing, checked 2026-12-10.
-pub(crate) const PLAN_TIERS: [(&str, u32); 4] = [("lite", 5), ("go", 20), ("pro", 40), ("max", 200)];
+pub(crate) const PLAN_TIERS: [(&str, u32); 4] =
+    [("lite", 5), ("go", 20), ("pro", 40), ("max", 200)];
 
 /// Concurrent-request limit of a plan name from the usage response.
 pub(crate) fn concurrency_of_plan(plan: &str) -> Option<u32> {
@@ -95,7 +96,10 @@ impl Learned {
         if known.is_some_and(|c| now - c.at < BURST && now >= c.at) {
             return false;
         }
-        let standing = known.and_then(|c| c.current(now, step)).or(if slots_mode { tier } else { None });
+        let standing =
+            known
+                .and_then(|c| c.current(now, step))
+                .or(if slots_mode { tier } else { None });
         let value = standing.map_or(seen, |s| s.min(seen)).max(1);
         map.insert(key.to_owned(), Ceiling { value, at: now });
         true
@@ -124,9 +128,17 @@ impl Learned {
                 .into_iter()
                 .flatten()
                 .filter_map(|(k, v)| {
-                    let value = u32::try_from(v["value"].as_u64()?).ok().filter(|n| *n >= 1)?;
+                    let value = u32::try_from(v["value"].as_u64()?)
+                        .ok()
+                        .filter(|n| *n >= 1)?;
                     let at = v["at"].as_f64().filter(|a| a.is_finite())?;
-                    Some((k.clone(), Ceiling { value, at: at.min(now) }))
+                    Some((
+                        k.clone(),
+                        Ceiling {
+                            value,
+                            at: at.min(now),
+                        },
+                    ))
                 })
                 .collect()
         };
@@ -151,7 +163,10 @@ impl Learned {
         let mut copy = self.clone();
         copy.forget_decayed(now);
         let _ = cortex_core::store::locks::private_directory(dir, true);
-        let _ = crate::config_read_model::usage_refresh::write_private(&dir.join(FILE), &copy.to_json());
+        let _ = crate::config_read_model::usage_refresh::write_private(
+            &dir.join(FILE),
+            &copy.to_json(),
+        );
     }
 }
 
@@ -172,14 +187,19 @@ pub(crate) fn tier_of(plan: Option<&str>) -> Option<(u32, String)> {
 pub(crate) fn resolve(plan: Option<&str>, learned: &Learned, key: &str, now: f64) -> Auto {
     let tier = tier_of(plan);
     let slots = match (tier, learned.slots(key, now)) {
-        (Some((t, _)), Some(l)) if l < t => Some((l, format!("auto: {l} learned from rate-limit errors"))),
+        (Some((t, _)), Some(l)) if l < t => {
+            Some((l, format!("auto: {l} learned from rate-limit errors")))
+        }
         (Some(tier), _) => Some(tier),
         (None, Some(l)) => Some((l, format!("auto: {l} learned from rate-limit errors"))),
         (None, None) => None,
     };
-    let rpm = learned
-        .rpm(key, now)
-        .map(|l| (l, format!("auto: {l} per minute learned from rate-limit errors")));
+    let rpm = learned.rpm(key, now).map(|l| {
+        (
+            l,
+            format!("auto: {l} per minute learned from rate-limit errors"),
+        )
+    });
     Auto { slots, rpm }
 }
 
@@ -206,7 +226,10 @@ mod tests {
     #[test]
     fn an_unknown_provider_is_unlimited_until_a_signal() {
         let learned = Learned::default();
-        assert_eq!(resolve(None, &learned, "codex-acp", 1000.0), Auto::default());
+        assert_eq!(
+            resolve(None, &learned, "codex-acp", 1000.0),
+            Auto::default()
+        );
     }
 
     #[test]
@@ -250,7 +273,10 @@ mod tests {
         let mut learned = Learned::default();
         learned.observe_rate_limit("opencode/openkodo", 8, 0, Some(20), 0.0);
         let found = resolve(Some("Go"), &learned, "opencode/openkodo", 0.0);
-        assert_eq!(found.slots.unwrap(), (8, "auto: 8 learned from rate-limit errors".into()));
+        assert_eq!(
+            found.slots.unwrap(),
+            (8, "auto: 8 learned from rate-limit errors".into())
+        );
         // After recovery past the tier the tier applies again.
         let found = resolve(Some("Go"), &learned, "opencode/openkodo", SLOT_STEP * 20.0);
         assert_eq!(found.slots.unwrap().0, 20);
@@ -268,7 +294,10 @@ mod tests {
         assert_eq!(restored.slots("codex-acp", 2030.0), Some(5));
         assert_eq!(restored.rpm("claude-agent-acp", 2030.0), Some(9));
         // A day later nothing remains; a damaged file forgets quietly.
-        assert_eq!(Learned::load(&dir, 2000.0 + DECAY + 1.0), Learned::default());
+        assert_eq!(
+            Learned::load(&dir, 2000.0 + DECAY + 1.0),
+            Learned::default()
+        );
         std::fs::write(dir.join(FILE), b"not json").unwrap();
         assert_eq!(Learned::load(&dir, 2100.0), Learned::default());
         let _ = std::fs::remove_dir_all(&dir);

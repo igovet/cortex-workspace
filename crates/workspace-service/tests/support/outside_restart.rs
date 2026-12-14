@@ -1,4 +1,4 @@
-//! Kill the actual service process at two durable outside-command boundaries.
+//! Kill the actual service at command dispatch, launch, settlement and reply boundaries.
 use super::{call, Project, SessionRole};
 use cortex_core::{OpenMode, ProjectKey, Store, StoreChannel};
 use serde_json::{json, Value};
@@ -129,13 +129,70 @@ pub(super) async fn child(mode: &str, base: &Path) {
         }),
     );
     let serving = tokio::spawn(service.serve());
-    // Both branches leave the actual peer/relay prompt in flight until the
-    // parent process terminates this service.
+    if mode == "before" {
+        std::fs::write(base.join("rendezvous"), "before").unwrap();
+        std::future::pending::<()>().await;
+    }
+    if matches!(mode, "response" | "confirmed") {
+        // The native-host fixture checks the actual MCP response before it
+        // returns end_turn. A second delivery uses precisely the same key.
+        let mut request: Value =
+            serde_json::from_str(prompt.strip_prefix("call:").unwrap()).unwrap();
+        request["__fixture_expect"] = json!({
+            "/result/structuredContent/settled":true,
+            "/result/structuredContent/complete":true,
+            "/result/structuredContent/exit_code":7
+        });
+        for _ in 0..if mode == "confirmed" { 2 } else { 1 } {
+            assert_eq!(
+                driver
+                    .prompt(&format!("call:{request}"))
+                    .await
+                    .unwrap()
+                    .stop_reason,
+                "end_turn"
+            );
+        }
+        std::fs::write(base.join("rendezvous"), mode).unwrap();
+        std::future::pending::<()>().await;
+    }
     let reply = driver.prompt(&prompt).await;
     panic!(
         "outside command returned before crash rendezvous: {reply:?}; service running={}",
         !serving.is_finished()
     );
+}
+
+fn check_order(store: &Store, expected: &[&str]) {
+    store
+        .read(|db| {
+            let mut statement = db.prepare(
+                "SELECT type FROM runtime_events WHERE type IN (
+                'NATIVE_OUTSIDE_REQUESTED','NATIVE_COMMAND_STARTED','NATIVE_COMMAND_PROCESS',
+                'NATIVE_COMMAND_FINISHED','NATIVE_OUTSIDE_SETTLED') ORDER BY id",
+            )?;
+            let actual = statement
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            assert_eq!(actual, expected);
+            Ok(())
+        })
+        .unwrap();
+}
+
+fn check_absent(store: &Store, sentinel: &Path) {
+    check_order(store, &[]);
+    let rows = store
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT count(*) FROM runtime_requests WHERE request_key=?",
+                [KEY],
+                |r| r.get::<_, i64>(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(rows, 0);
+    assert!(!sentinel.exists());
 }
 
 fn receipt(store: &Store) -> (String, Value) {
@@ -199,10 +256,10 @@ fn active_process(pid: u32) -> bool {
 // The fake engine and its relay are not the command supervisor. SIGKILL can
 // leave them waiting for each other after the service's broker has gone away.
 // Capture kernel process handles while they are still this service's children.
-struct FakePeerProcesses(Vec<OwnedFd>);
+struct FakePeerProcesses(Vec<(u32, OwnedFd)>);
 
 impl FakePeerProcesses {
-    fn capture(service: u32, executable: &Path) -> Self {
+    fn capture(service: u32, executable: &Path, in_prompt: bool) -> Self {
         fn children(pid: u32) -> Vec<u32> {
             let Ok(threads) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
                 return Vec::new();
@@ -233,7 +290,8 @@ impl FakePeerProcesses {
             for pid in children(peer)
                 .into_iter()
                 .filter(|&pid| {
-                    same_executable(pid)
+                    in_prompt
+                        && same_executable(pid)
                         && first_arg(pid)
                             .is_some_and(|arg| arg.starts_with(relay_prefix.as_bytes()))
                 })
@@ -245,19 +303,45 @@ impl FakePeerProcesses {
                     "could not capture fake peer fixture: {}",
                     std::io::Error::last_os_error()
                 );
-                processes.push(unsafe { OwnedFd::from_raw_fd(fd as i32) });
+                processes.push((pid, unsafe { OwnedFd::from_raw_fd(fd as i32) }));
             }
         }
         assert_eq!(
             processes.len(),
-            2,
-            "expected the fake ACP peer and its relay"
+            if in_prompt { 2 } else { 1 },
+            "missing fake ACP peer or active relay"
         );
         Self(processes)
     }
 
+    async fn pause_receivers(&self) {
+        for (pid, fd) in &self.0 {
+            assert_eq!(
+                unsafe {
+                    libc::syscall(
+                        libc::SYS_pidfd_send_signal,
+                        fd.as_raw_fd(),
+                        libc::SIGSTOP,
+                        std::ptr::null::<libc::siginfo_t>(),
+                        0,
+                    )
+                },
+                0
+            );
+            while !std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .unwrap()
+                .rsplit_once(") ")
+                .unwrap()
+                .1
+                .starts_with('T')
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    }
+
     fn terminate(&self) {
-        for fd in &self.0 {
+        for (_, fd) in &self.0 {
             unsafe {
                 libc::syscall(
                     libc::SYS_pidfd_send_signal,
@@ -271,7 +355,7 @@ impl FakePeerProcesses {
     }
 
     fn confirm_exited(&self) {
-        for fd in &self.0 {
+        for (_, fd) in &self.0 {
             let mut observed = libc::pollfd {
                 fd: fd.as_raw_fd(),
                 events: libc::POLLIN,
@@ -292,8 +376,31 @@ impl Drop for FakePeerProcesses {
     }
 }
 
+async fn restart(executable: &Path, base: &Path, mode: &str) -> Store {
+    let mut restart = Command::new(executable)
+        .args(["outside-restart-child", "recover"])
+        .arg(base)
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let exit = tokio::time::timeout(Duration::from_secs(15), restart.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(exit.success(), "{mode}: restart failed: {exit}");
+    Store::open(project_key(&base.join("project")), OpenMode::LiveReadOnly).unwrap()
+}
+
 pub(super) async fn run() {
-    for mode in ["pre", "post"] {
+    let events = [
+        "NATIVE_OUTSIDE_REQUESTED",
+        "NATIVE_COMMAND_STARTED",
+        "NATIVE_COMMAND_PROCESS",
+        "NATIVE_COMMAND_FINISHED",
+        "NATIVE_OUTSIDE_SETTLED",
+    ];
+    for mode in ["before", "pre", "post", "recorded", "response", "confirmed"] {
         // The build mount can give TMPDIR a path too long for a Unix socket.
         // The fixture owns and removes this exact mode-0700 directory.
         let base = Project::new_at(&crate::scratch::scratch_parent(), "outside-restart");
@@ -302,6 +409,10 @@ pub(super) async fn run() {
         std::fs::create_dir(base.join("effects")).unwrap();
         let marker = base.join("rendezvous");
         let sentinel = base.join("effects/sentinel");
+        let replied = matches!(mode, "response" | "confirmed");
+        if replied {
+            std::fs::write(base.join("effects/finish"), "exit now").unwrap();
+        }
         let executable = std::env::current_exe().unwrap();
         let mut child = Command::new(&executable)
             .args(["outside-restart-child", mode])
@@ -315,8 +426,13 @@ pub(super) async fn run() {
             .unwrap();
         let child_pid = tokio::time::timeout(Duration::from_secs(15), async {
             loop {
-                if mode == "post"
+                if matches!(mode, "post" | "recorded")
                     && std::fs::read_to_string(&sentinel).is_ok_and(|value| value == "one\n")
+                {
+                    break 0;
+                }
+                if (replied || mode == "before")
+                    && std::fs::read_to_string(&marker).is_ok_and(|value| value == mode)
                 {
                     break 0;
                 }
@@ -340,17 +456,56 @@ pub(super) async fn run() {
         })
         .await
         .expect("service did not reach crash boundary");
-        let peers = FakePeerProcesses::capture(child.id().unwrap(), &executable);
+        let peers = FakePeerProcesses::capture(
+            child.id().unwrap(),
+            &executable,
+            !replied && mode != "before",
+        );
         let key = project_key(&base.join("project"));
         let store = Store::open(key.clone(), OpenMode::LiveReadOnly).unwrap();
+        if mode == "before" {
+            check_absent(&store, &sentinel);
+            drop(store);
+            child.start_kill().unwrap();
+            assert_eq!(child.wait().await.unwrap().signal(), Some(libc::SIGKILL));
+            peers.terminate();
+            peers.confirm_exited();
+            for _ in 0..2 {
+                check_absent(&restart(&executable, base, mode).await, &sentinel);
+            }
+            continue;
+        }
+        if mode == "recorded" {
+            // Hold both consumers before allowing the payload to exit. The
+            // service can commit, but the peer cannot observe the response.
+            check_order(&store, &events[..3]);
+            peers.pause_receivers().await;
+            std::fs::write(base.join("effects/finish"), "exit now").unwrap();
+            tokio::time::timeout(Duration::from_secs(8), async {
+                while receipt(&store).1["settled"] != true {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("service did not persist the outcome");
+        }
         let (task, before) = receipt(&store);
         let reference = before["tool_call_ref"].as_str().unwrap();
         let output_dir = store.key().directory().join(&task).join(".native-output");
         if mode == "pre" {
+            check_order(&store, &events[..2]);
             assert!(child_pid > 0 && active_process(child_pid));
             assert_ne!(before["settled"], true);
             assert!(!sentinel.exists(), "payload started before registration");
+        } else if mode == "recorded" || replied {
+            check_order(&store, &events);
+            check_output(&store, &task, &before);
+            assert_eq!(before["settled"], true);
+            assert_eq!(before["complete"], true);
+            assert_eq!(before["exit_code"], 7);
+            assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "one\n");
         } else {
+            check_order(&store, &events[..3]);
             assert_ne!(before["complete"], true);
             assert_ne!(before["settled"], true);
             assert!(before["exit_code"].is_null());
@@ -374,7 +529,7 @@ pub(super) async fn run() {
             })
             .await
             .expect("gated child survived service death");
-        } else {
+        } else if mode == "post" {
             std::fs::write(base.join("effects/finish"), "exit now").unwrap();
             let handle = &before["handle"];
             let leaf = handle["status"].as_str().unwrap();
@@ -413,25 +568,14 @@ pub(super) async fn run() {
             );
         }
 
-        let mut terminal = None;
+        let mut terminal = (mode == "recorded" || replied).then_some(before.clone());
         for _ in 0..2 {
-            let mut restart = Command::new(&executable)
-                .args(["outside-restart-child", "recover"])
-                .arg(base)
-                .stdin(Stdio::null())
-                .kill_on_drop(true)
-                .spawn()
-                .unwrap();
-            let exit = tokio::time::timeout(Duration::from_secs(15), restart.wait())
-                .await
-                .unwrap()
-                .unwrap();
-            assert!(exit.success(), "{mode}: restart failed: {exit}");
-            let store = Store::open(key.clone(), OpenMode::LiveReadOnly).unwrap();
+            let store = restart(&executable, base, mode).await;
             let (recovered_task, after) = receipt(&store);
             assert_eq!(recovered_task, task);
             assert_eq!(after["tool_call_ref"], reference);
             if mode == "pre" {
+                check_order(&store, &[events[0], events[1], events[3]]);
                 assert_eq!(after["settled"], true);
                 assert_eq!(after["complete"], false);
                 assert_eq!(after["launched"], false);
@@ -439,6 +583,7 @@ pub(super) async fn run() {
                 assert!(after["exit_code"].is_null());
                 assert!(!sentinel.exists(), "restart ran the gated effect");
             } else {
+                check_order(&store, &events);
                 assert_eq!(after["settled"], true);
                 assert_eq!(after["complete"], true);
                 assert_eq!(after["exit_code"], 7);

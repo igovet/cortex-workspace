@@ -262,6 +262,109 @@ fn a_failed_attempts_copy_is_kept_separately_without_an_owner_question() {
         .unwrap();
 }
 
+#[test]
+fn cancelled_rebound_checkpoint_does_not_block_a_plan_or_lose_a_completed_transfer() {
+    assert_cancelled_rebound_checkpoint_settles(json!({
+        "revision":1,"node":"second","previous_assignment":"checkpoint-successor",
+        "failure_class":"dependency_checkpoint"
+    }), true);
+}
+
+#[test]
+fn cancelled_dependency_checkpoint_event_settles_without_blocking_a_completed_transfer() {
+    // This is the event emitted by waits::dependency when it clears the node's
+    // assignment, including for a copy rebound from an earlier checkpoint.
+    assert_cancelled_rebound_checkpoint_settles(json!({
+        "revision":1,"node":"second","assignment_ref":"checkpoint-successor",
+        "reason":"dependency_checkpoint","wait_id":"dependency-wait"
+    }), true);
+}
+
+#[test]
+fn cancelled_checkpoint_cannot_use_an_ambiguous_or_unrelated_retry() {
+    for retry in [
+        json!({"revision":1,"node":"second","assignment_ref":"checkpoint-successor",
+            "reason":"some_other_retry"}),
+        json!({"revision":1,"node":"second","assignment_ref":"checkpoint-successor",
+            "previous_assignment":"another-assignment","reason":"dependency_checkpoint"}),
+        json!({"revision":2,"node":"second","assignment_ref":"checkpoint-successor",
+            "reason":"dependency_checkpoint"}),
+    ] {
+        assert_cancelled_rebound_checkpoint_settles(retry, false);
+    }
+}
+
+fn assert_cancelled_rebound_checkpoint_settles(retry: serde_json::Value, should_settle: bool) {
+    let fixture = Fixture::new();
+    let (store, owner, completed) = busy_sprint_copy(&fixture, false, false);
+    let trees = fixture.0.join("worktrees");
+    store.write(|db| {
+        db.execute("INSERT INTO runtime_nodes VALUES ('fixture',1,'second','worker-backend-dev','Work',
+            '[]','[\"beta.txt\"]','execution','running','a2',NULL)", [])?;
+        event_tx(db, "fixture", "ASSIGNMENT_CREATED", json!({
+            "revision":1,"node":"second","assignment_ref":"a2"
+        }))?;
+        Ok(())
+    }).unwrap();
+    select_ordinary(&store, &["a2"]);
+    let checkpoint = provision(&store, "fixture", &owner, "a2", &trees).unwrap();
+    fs::write(checkpoint.path().join("beta.txt"), "unfinished checkpoint work\n").unwrap();
+    settle(&store, "a2");
+    let observed = checkpoint_observation(checkpoint.worktree.as_ref().unwrap()).unwrap();
+    store.write(|db| {
+        db.execute("UPDATE runtime_nodes SET assignment_ref='checkpoint-successor',status='running',result_json=NULL
+            WHERE task_id='fixture' AND node_id='second'", [])?;
+        event_tx(db, "fixture", "ASSIGNMENT_CREATED", json!({
+            "revision":1,"node":"second","assignment_ref":"checkpoint-successor"
+        }))?;
+        rebind_checkpoint(db, "fixture", 1, "second", "a2", "checkpoint-successor", owner.epoch, &observed)
+    }).unwrap();
+    settle(&store, "checkpoint-successor");
+    store.write(|db| {
+        event_tx(db, "fixture", "ASSIGNMENT_RETRIED", retry.clone())?;
+        db.execute("UPDATE runtime_nodes SET status='cancelled',assignment_ref=NULL,result_json=NULL
+            WHERE task_id='fixture' AND node_id='second'", [])?;
+        Ok(())
+    }).unwrap();
+    assert_eq!(integrate_ready(&store, "fixture", &owner).unwrap_err().code(),
+        "assignment_worktree_target_busy");
+    set_task_state(&store, "PLANNING");
+
+    for _ in 0..2 {
+        let held = store.write(|db| hold_submission_tx(db, "fixture")).unwrap();
+        if !should_settle {
+            assert!(held.is_some(), "an unbound retry cannot authorize settlement");
+            assert!(events_of(&store, "ASSIGNMENT_WORKTREE_RETIRED").is_empty());
+            assert_eq!(questions(&store), 0);
+            assert!(checkpoint.path().exists());
+            assert_eq!(events_of(&store, busy_transfer::KEPT).len(), 1);
+            return;
+        }
+        assert!(held.is_none(), "runtime-owned copies must not block planning: {held:?}");
+    }
+    assert_eq!(questions(&store), 0);
+    let retired = events_of(&store, "ASSIGNMENT_WORKTREE_RETIRED");
+    assert_eq!(retired.len(), 1);
+    assert_eq!(retired[0]["assignment_ref"], "checkpoint-successor");
+    assert_eq!(retired[0]["reason"], busy_transfer::UNACCEPTED);
+    assert_eq!(events_of(&store, busy_transfer::KEPT).len(), 1);
+    assert_eq!(fs::read(checkpoint.path().join("beta.txt")).unwrap(), b"unfinished checkpoint work\n");
+    assert!(!store.key().checkout_root().join(SHELL).exists());
+
+    store.write(|db| {
+        db.execute("UPDATE runtime_tasks SET revision=2,state='EXECUTING' WHERE task_id='fixture'", [])?;
+        event_tx(db, "fixture", "PLAN_ACCEPTED", json!({"revision":2}))?;
+        event_tx(db, "peer", "SPRINT_PARALLEL_WRITER_RELEASED",
+            json!({"batch_id":"batch","draft_id":"draft-two"}))?;
+        Ok(())
+    }).unwrap();
+    integrate_ready(&store, "fixture", &owner).unwrap();
+    assert_eq!(fs::read(store.key().checkout_root().join(SHELL)).unwrap(), b"phone shell\n");
+    assert!(!completed.path().exists());
+    assert!(checkpoint.path().exists(), "cancelled work stays in custody");
+    assert_eq!(questions(&store), 0);
+}
+
 /// A completed copy built an ignored package its result names.
 fn declared_output_copy(
     fixture: &Fixture,

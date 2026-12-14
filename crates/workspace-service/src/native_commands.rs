@@ -1,6 +1,8 @@
 //! Durable command identities, private full output and owner-only running handles.
 //! Brokered execution runs under Landlock (native_command_live); host routing requires the outside-command policy.
 use crate::{
+    native_command_supervisor::StopReason,
+    native_owner_controls::{requested_stop, StopOrigin},
     native_project::{digest, safe, writable},
     native_sessions::ClientPermissions,
 };
@@ -76,6 +78,52 @@ pub(super) fn in_flight(reference: &str) -> bool {
 }
 pub(super) const OUTSIDE_LAUNCH_PROTOCOL: &str = "host_supervisor_v1";
 
+/// A durable finish prevents a no-launch decision even without an exit code.
+/// Conflicting or repeated evidence cannot identify a single outcome.
+pub(super) fn recorded_exit_tx(
+    db: &rusqlite::Connection,
+    task: &str,
+    actor: &str,
+    key: &str,
+    reference: &str,
+) -> CoreResult<Option<Option<i64>>> {
+    let mut statement = db.prepare(
+        "SELECT json_extract(payload_json,'$.receipt.observation.exit_code'),
+                json_extract(payload_json,'$.receipt.request_key'),
+                json_extract(payload_json,'$.receipt.channel_id'),
+                json_extract(payload_json,'$.receipt.operation')
+         FROM runtime_events WHERE task_id=? AND type='NATIVE_COMMAND_FINISHED'
+           AND json_extract(payload_json,'$.receipt.tool_call_ref')=? LIMIT 2",
+    )?;
+    let mut rows = statement.query((task, reference))?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    let code = row.get(0)?;
+    let operation = row.get::<_, Option<String>>(3)?;
+    if row.get::<_, Option<String>>(1)?.is_some_and(|k| k != key)
+        || row.get::<_, Option<String>>(2)?.is_some_and(|c| c != actor)
+        || rows.next()?.is_some()
+    {
+        return Err(CoreError::Refused("command_outcome_unknown"));
+    }
+    // Older finishes only carry a reference. Resolve it to exactly one command
+    // request before using it, even when the process record was lost.
+    let bound: bool = db.query_row(
+        "SELECT count(*)=1 AND count(*) FILTER (WHERE actor=? AND request_key=?
+            AND (? IS NULL OR operation=?))=1
+         FROM runtime_requests WHERE task_id=?
+           AND operation IN ('command_run','outside_command','project_git')
+           AND json_extract(result_json,'$.tool_call_ref')=?",
+        (actor, key, &operation, &operation, task, reference),
+        |r| r.get(0),
+    )?;
+    if !bound {
+        return Err(CoreError::Refused("command_outcome_unknown"));
+    }
+    Ok(Some(code))
+}
+
 /// Reject command arguments which themselves carry credentials before they can
 /// enter a request row, event, or launch receipt.  Credential references are
 /// deliberately not matched here: the trusted credential route uses opaque
@@ -112,6 +160,14 @@ pub(super) fn settle_unrecorded_tx(
     if value["tool_call_ref"].as_str() != reference {
         return Err(CoreError::Refused("command_handle_identity_mismatch"));
     }
+    let finished = match reference {
+        Some(reference) => recorded_exit_tx(db, task, actor, key, reference)?,
+        None => None,
+    };
+    let (failure, exit_code, evidence, cause) = match finished {
+        Some(code) => ("outcome_not_recorded", code, "finished_receipt", None),
+        None => (failure, exit_code, evidence, cause),
+    };
     let started = failure != "command_not_started";
     let object = value
         .as_object_mut()
@@ -160,12 +216,7 @@ pub(super) fn settle_unrecorded_tx(
         "UPDATE runtime_requests SET result_json=? WHERE task_id=? AND actor=? AND request_key=? AND result_json=?",
         (value.to_string(), task, actor, key, &raw),
     )?;
-    let finished: bool = match reference {
-        Some(reference) => db.query_row("SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=? AND type='NATIVE_COMMAND_FINISHED'
-            AND json_extract(payload_json,'$.receipt.tool_call_ref')=?)", (task, reference), |r| r.get(0))?,
-        None => false,
-    };
-    if !finished {
+    if finished.is_none() {
         let mut observation = value.clone();
         if let Some(o) = observation.as_object_mut() {
             o.remove("output");
@@ -190,7 +241,7 @@ pub(super) fn settle_unrecorded_tx(
             task,
             "NATIVE_COMMAND_FINISHED",
             json!({"receipt":{
-            "tool_call_ref":reference,"argv":value["argv"],"request_key":key,"operation":operation,
+            "tool_call_ref":reference,"argv":value["argv"],"channel_id":actor,"request_key":key,"operation":operation,
             "observation":observation}}),
         )?;
         if let Some(reference) = reference {
@@ -397,6 +448,83 @@ pub(super) fn verify_output(
     )
 }
 
+/// A terminal output must identify one command and its reference must, in
+/// turn, identify that same request on the original channel.
+fn command_for_output(
+    db: &rusqlite::Connection,
+    task: &str,
+    channel: &str,
+    id: &str,
+) -> CoreResult<Option<waits::CommandReceipt>> {
+    let reference: Option<String> = db.query_row(
+        "SELECT min(coalesce(json_extract(result_json,'$.tool_call_ref'),
+                            json_extract(result_json,'$.reply.structuredContent.tool_call_ref')))
+         FROM runtime_requests WHERE task_id=?1 AND actor=?2
+           AND operation IN ('command_run','outside_command')
+           AND (json_extract(result_json,'$.large_output_id')=?3 OR
+                (operation='outside_command' AND json_extract(result_json,'$.reply.structuredContent.large_output_id')=?3))
+           AND EXISTS (SELECT 1 FROM large_outputs WHERE task_id=?1 AND id=?3
+                       AND owner_scope=?2 AND source_kind='terminal')
+         HAVING count(*)=1",
+        (task, channel, id),
+        |r| r.get::<_, Option<String>>(0),
+    ).optional()?.flatten();
+    let Some(reference) = reference else {
+        return Ok(None);
+    };
+    Ok(waits::command_receipt(db, task, channel, &reference)?
+        .filter(|row| row.operation != "project_git" && row.record["large_output_id"] == id))
+}
+
+fn checkpoint_output(
+    db: &rusqlite::Connection,
+    task: &str,
+    assignment: &str,
+    owner: &str,
+    id: &str,
+) -> CoreResult<bool> {
+    let Some(row) = command_for_output(db, task, owner, id)? else {
+        return Ok(false);
+    };
+    if row.record["complete"] != true
+        || (row.operation == "outside_command" && row.record["settled"] != true)
+    {
+        return Ok(false);
+    }
+    // Older checkpoints omitted the output ID. Even then the original
+    // request key, channel and reference must all identify this output.
+    Ok(db.query_row(
+        "SELECT count(*)=1 FROM runtime_nodes n JOIN runtime_tasks t USING(task_id)
+         JOIN trusted_channels old ON old.task_id=n.task_id AND old.channel_id=?3
+             AND old.role='worker' AND old.revoked_at IS NOT NULL
+         JOIN runtime_events w ON w.task_id=n.task_id AND w.type='WORKER_WAIT_CHANGED'
+             AND w.actor='runtime'
+             AND json_extract(w.payload_json,'$.kind')='dependency'
+             AND json_extract(w.payload_json,'$.status')='continued'
+             AND json_extract(w.payload_json,'$.revision')=n.revision
+             AND json_extract(w.payload_json,'$.node_id')=n.node_id
+             AND json_extract(w.payload_json,'$.resumed_assignment')=n.assignment_ref
+             AND json_extract(w.payload_json,'$.assignment_ref')=old.assignment_id
+             AND json_extract(w.payload_json,'$.attempt_id')=old.attempt_id
+             AND json_extract(w.payload_json,'$.channel_id')=old.channel_id
+         JOIN json_each(w.payload_json,'$.command_receipts') saved
+         WHERE n.task_id=?1 AND n.revision=t.revision AND n.assignment_ref=?2
+             AND n.status='running' AND n.result_json IS NULL
+             AND json_extract(saved.value,'$.request_key')=?4
+             AND json_extract(saved.value,'$.tool_call_ref')=?5
+             AND coalesce(json_extract(saved.value,'$.large_output_id'),?6)=?6",
+        (
+            task,
+            assignment,
+            owner,
+            row.request_key,
+            row.record["tool_call_ref"].as_str(),
+            id,
+        ),
+        |r| r.get(0),
+    )?)
+}
+
 fn read_output_with_integrity(
     store: &Store,
     i: &Identity,
@@ -412,11 +540,9 @@ fn read_output_with_integrity(
     // Recovery and dependency checkpoints grant read access to exact receipts.
     // The previous channel keeps ownership.
     let (file,count,hash,kind,truncated,code,signal,failure):(String,i64,Option<String>,String,bool,Option<i64>,Option<String>,Option<String>)=store.read(|db| {
-        db.query_row(
-            "SELECT filename,byte_count,source_ref,source_kind,truncated,exit_code,signal,failure
-             FROM large_outputs l WHERE task_id=?1 AND id=?2
-             AND (filename NOT GLOB 'skill-*' OR owner_scope=?3)
-             AND (owner_scope=?3 OR owner_scope=?4 OR EXISTS(
+        let (output,owner,allowed) = db.query_row(
+            "SELECT filename,byte_count,source_ref,source_kind,truncated,exit_code,signal,failure,owner_scope,
+             (owner_scope=?3 OR owner_scope=?4 OR EXISTS(
                  SELECT 1 FROM trusted_channels old WHERE old.task_id=l.task_id
                  AND old.channel_id=l.owner_scope AND ((?4='coordinator' AND old.role='coordinator') OR old.assignment_id=?5)
              ) OR (?6 AND l.source_kind='terminal' AND EXISTS(
@@ -445,34 +571,18 @@ fn read_output_with_integrity(
                      AND json_extract(w.payload_json,'$.command_outcome.large_output_id')=l.id
                  WHERE n.task_id=l.task_id AND n.revision=t.revision AND n.assignment_ref=?5
                      AND n.status='running' AND n.result_json IS NULL
-             )) OR (?6 AND l.source_kind='terminal' AND EXISTS(
-                 SELECT 1 FROM runtime_nodes n JOIN runtime_tasks t USING(task_id)
-                 JOIN trusted_channels old ON old.task_id=n.task_id AND old.channel_id=l.owner_scope
-                     AND old.role='worker' AND old.revoked_at IS NOT NULL
-                 JOIN runtime_events w ON w.task_id=n.task_id AND w.type='WORKER_WAIT_CHANGED'
-                     AND w.actor='runtime'
-                     AND json_extract(w.payload_json,'$.kind')='dependency'
-                     AND json_extract(w.payload_json,'$.status')='continued'
-                     AND json_extract(w.payload_json,'$.revision')=n.revision
-                     AND json_extract(w.payload_json,'$.node_id')=n.node_id
-                     AND json_extract(w.payload_json,'$.resumed_assignment')=n.assignment_ref
-                     AND json_extract(w.payload_json,'$.assignment_ref')=old.assignment_id
-                     AND json_extract(w.payload_json,'$.attempt_id')=old.attempt_id
-                     AND json_extract(w.payload_json,'$.channel_id')=old.channel_id
-                 JOIN json_each(w.payload_json,'$.command_receipts') saved
-                 JOIN runtime_requests r ON r.task_id=n.task_id AND r.actor=old.channel_id
-                     AND r.operation='command_run'
-                     AND r.request_key=json_extract(saved.value,'$.request_key')
-                     AND json_extract(r.result_json,'$.tool_call_ref')=json_extract(saved.value,'$.tool_call_ref')
-                     AND json_extract(r.result_json,'$.complete')=1
-                     AND json_extract(r.result_json,'$.large_output_id')=l.id
-                     AND coalesce(json_extract(saved.value,'$.large_output_id'),l.id)=l.id
-                 WHERE n.task_id=l.task_id AND n.revision=t.revision AND n.assignment_ref=?5
-                     AND n.status='running' AND n.result_json IS NULL
-             )))",
+             )))
+             FROM large_outputs l WHERE task_id=?1 AND id=?2
+             AND (filename NOT GLOB 'skill-*' OR owner_scope=?3)",
             rusqlite::params![i.task,id,c.channel_id,scope,i.assignment,!verify_whole],
-            |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?)),
-        ).optional()?.ok_or(CoreError::Refused("unknown_large_output_ref"))
+            |r| Ok(((r.get(0)?,r.get(1)?,r.get(2)?,r.get::<_,String>(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?),
+                r.get::<_,String>(8)?,r.get::<_,bool>(9)?)),
+        ).optional()?.ok_or(CoreError::Refused("unknown_large_output_ref"))?;
+        if !allowed && (verify_whole || output.3 != "terminal" || i.assignment.is_none()
+            || !checkpoint_output(db, &i.task, scope, &owner, id)?) {
+            return Err(CoreError::Refused("unknown_large_output_ref"));
+        }
+        Ok(output)
     })?;
     if let Some(binding) = hash
         .as_deref()
@@ -496,28 +606,10 @@ fn read_output_with_integrity(
     // A reader may see display text from another attempt. Supply a machine
     // reference only for a unique terminal receipt on this exact channel.
     let command_ref: Option<String> = if !verify_whole && kind == "terminal" {
-        store.read(|db| {
-            Ok(db.query_row(
-                "SELECT min(json_extract(r,'$.tool_call_ref')) FROM (
-                    SELECT result_json AS r FROM runtime_requests WHERE task_id=?1 AND actor=?2
-                      AND operation='command_run'
-                    UNION ALL
-                    SELECT COALESCE(json_extract(result_json,'$.reply.structuredContent'), result_json) AS r
-                    FROM runtime_requests WHERE task_id=?1 AND actor=?2
-                      AND operation='outside_command' AND json_extract(result_json,'$.wait_supported')=1
-                      AND json_extract(result_json,'$.tool_call_ref')=
-                          COALESCE(json_extract(result_json,'$.reply.structuredContent.tool_call_ref'),
-                                   json_extract(result_json,'$.tool_call_ref'))
-                ) WHERE json_extract(r,'$.large_output_id')=?3
-                    AND json_extract(r,'$.settled')=1
-                    AND json_extract(r,'$.tool_call_ref') GLOB 'native-command:*'
-                    AND EXISTS (SELECT 1 FROM large_outputs
-                                WHERE task_id=?1 AND id=?3 AND owner_scope=?2)
-                HAVING count(*)=1",
-                (&i.task, &c.channel_id, id),
-                |row| row.get(0),
-            ).optional()?)
-        })?
+        store
+            .read(|db| command_for_output(db, &i.task, &c.channel_id, id))?
+            .filter(|row| row.record["settled"] == true)
+            .and_then(|row| row.record["tool_call_ref"].as_str().map(str::to_owned))
     } else {
         None
     };
@@ -740,6 +832,7 @@ pub(super) struct Park {
     /// The stop signal of the parked command's running entry; its admission wait
     /// observes it, so the owner (or the runtime) can stop a queued command.
     pub(super) cancel: watch::Sender<bool>,
+    origin: StopOrigin,
 }
 
 impl Park {
@@ -748,6 +841,7 @@ impl Park {
             request,
             state: Mutex::new(ParkState::Queued),
             cancel: watch::channel(false).0,
+            origin: StopOrigin::default(),
         }
     }
 
@@ -758,7 +852,7 @@ impl Park {
         let parked = *state == ParkState::Parked;
         *state = ParkState::Admitted;
         if *self.cancel.borrow() {
-            return Err(CoreError::Refused("owner_stopped"));
+            return Err(CoreError::Refused(requested_stop(&self.origin).code()));
         }
         Ok(parked)
     }
@@ -879,7 +973,6 @@ where
     }
     let flight = Flight::new(&reference);
     let (done, finished) = watch::channel(false);
-    let origin = crate::native_owner_controls::StopOrigin::default();
     running.lock().await.insert(
         reference.clone(),
         crate::native_owner_controls::RunningCommand {
@@ -887,7 +980,7 @@ where
             channel: credential.channel_id.clone(),
             cancel: park.cancel.clone(),
             done: finished.clone(),
-            origin: origin.clone(),
+            origin: park.origin.clone(),
         },
     );
     let (c, i, k, r) = (
@@ -956,11 +1049,7 @@ where
         };
         if let Err(error) = &outcome {
             // A launch that never bound a supervisor never released its payload.
-            let cause = match error.code() {
-                "owner_stopped" => origin.get().copied().unwrap_or("owner_stopped"),
-                code => code,
-            }
-            .to_owned();
+            let cause = error.code().to_owned();
             let (t, a, k, r) = (task.clone(), actor.clone(), key.clone(), reference.clone());
             if let Ok(reply) = executor.write(move |db| {
                 let raw: Option<String> = db
@@ -1103,7 +1192,7 @@ pub(super) async fn outside_capture(
     root: PathBuf,
     args: &Value,
     confirmed_mode: &str,
-    mut cancel: watch::Receiver<bool>,
+    (mut cancel, stop_origin): (watch::Receiver<bool>, StopOrigin),
     rerouted: Option<Value>,
     writing_assignment: bool,
     waiting: OutsideWait,
@@ -1174,11 +1263,11 @@ pub(super) async fn outside_capture(
         confirmed_mode,
     )
     .await?;
-    let scoped = secret_file.is_some();
+    let substantial =
+        crate::native_resources::Work::command(&argv) != crate::native_resources::Work::Light;
     let placement =
-        tokio::task::spawn_blocking(move || crate::native_command_scope::Placement::select(scoped))
-            .await
-            .map_err(|_| CoreError::Refused("command_placement_unavailable"))?;
+        crate::native_command_scope::Placement::for_outside(secret_file.is_some(), substantial)
+            .await?;
     crate::native_resources::command_channel(
         &executor,
         &identity,
@@ -1186,12 +1275,12 @@ pub(super) async fn outside_capture(
         &placement,
         None,
         waiting.wire_cancel.clone(),
-        Some(cancel.clone()),
+        Some((cancel.clone(), stop_origin.clone())),
         || fence.check(&executor, &credential),
     )
     .await?;
     if *cancel.borrow() {
-        return Err(CoreError::Refused("channel_or_access_changed"));
+        return Err(CoreError::Refused(requested_stop(&stop_origin).code()));
     }
     let reference = new_command_reference()?;
     let id = format!("lo_{}", &crate::native_effects::identity()?[..12]);
@@ -1338,11 +1427,7 @@ pub(super) async fn outside_capture(
     };
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
     let executable = std::env::current_exe()?;
-    let mut command = if secret_file.is_some() {
-        Command::from(placement.launcher(&executable))
-    } else {
-        Command::new(executable)
-    };
+    let mut command = Command::from(placement.launcher(&executable));
     command
         .arg(crate::native_command_supervisor::MODE)
         .env_remove("CORTEX_CHANNEL_SECRET")
@@ -1367,7 +1452,7 @@ pub(super) async fn outside_capture(
     }
     crate::native_resources::check_wire_launch(waiting.wire_cancel.as_ref())?;
     if *cancel.borrow() {
-        return Err(CoreError::Refused("command_cancelled_before_start"));
+        return Err(CoreError::Refused(requested_stop(&stop_origin).code()));
     }
     let mut child = command.spawn()?;
     let mut input = child
@@ -1405,11 +1490,14 @@ pub(super) async fn outside_capture(
         &placement,
         Some(pid),
         waiting.wire_cancel.clone(),
-        Some(cancel.clone()),
+        Some((cancel.clone(), stop_origin.clone())),
         || fence.check(&executor, &credential),
     )
     .await?;
-    outside_phases.insert("admission_ms".into(), json!(admission_started.elapsed().as_millis() as u64));
+    outside_phases.insert(
+        "admission_ms".into(),
+        json!(admission_started.elapsed().as_millis() as u64),
+    );
     let denials = {
         let t = task.clone();
         recv(executor.read(move |db| denials(db, &t))?).await?
@@ -1496,7 +1584,11 @@ pub(super) async fn outside_capture(
     let (stop, mut stopped) = watch::channel(false);
     if let Some(channel) = &askpass {
         let (c, task, key, reference, mode) = (
-            credential.clone(), task.clone(), key.clone(), reference.clone(), confirmed_mode.to_owned(),
+            credential.clone(),
+            task.clone(),
+            key.clone(),
+            reference.clone(),
+            confirmed_mode.to_owned(),
         );
         channel.authorize_saved(executor.clone(), cancel.clone(), stopped.clone(), move |db| {
             prompt_fence.check_tx(db, &c)?;
@@ -1515,7 +1607,6 @@ pub(super) async fn outside_capture(
         });
     }
     let (done, finished) = watch::channel(false);
-    let stop_origin = crate::native_owner_controls::StopOrigin::default();
     running.lock().await.insert(
         reference.clone(),
         crate::native_owner_controls::RunningCommand {
@@ -1528,7 +1619,7 @@ pub(super) async fn outside_capture(
     );
     let result = async {
         if *cancel.borrow() || *stopped.borrow() {
-            return Err(CoreError::Refused("channel_or_access_changed"));
+            return Err(CoreError::Refused(requested_stop(&stop_origin).code()));
         }
         crate::native_resources::check_wire_launch(waiting.wire_cancel.as_ref())?;
         launch.released();
@@ -1552,7 +1643,7 @@ pub(super) async fn outside_capture(
                 announced = true;
             }
             if !stop_sent && (*cancel.borrow() || *stopped.borrow()) {
-                crate::native_command_handles::stop(&dir, &handle)?;
+                crate::native_command_handles::stop(&dir, &handle, requested_stop(&stop_origin))?;
                 stop_sent = true;
             }
             // Back off from 1 ms so a trivial command is noticed at once.
@@ -1566,7 +1657,10 @@ pub(super) async fn outside_capture(
         if let Some(channel) = &askpass {
             channel.close();
         }
-        outside_phases.insert("process_wait_ms".into(), json!(process_started.elapsed().as_millis() as u64));
+        outside_phases.insert(
+            "process_wait_ms".into(),
+            json!(process_started.elapsed().as_millis() as u64),
+        );
         let shared_write = shared_capture.as_ref().and_then(|capture| capture.settle());
         let observed = before.finish().await;
         let listing_started = std::time::Instant::now();
@@ -1591,7 +1685,10 @@ pub(super) async fn outside_capture(
         if let Some(record) = &shared_write {
             crate::native_change_set::add(&mut changes, record);
         }
-        outside_phases.insert("change_listing_ms".into(), json!(listing_started.elapsed().as_millis() as u64));
+        outside_phases.insert(
+            "change_listing_ms".into(),
+            json!(listing_started.elapsed().as_millis() as u64),
+        );
         status["phase_ms"] = Value::Object(outside_phases);
         let prompts = askpass
             .as_ref()
@@ -1600,11 +1697,6 @@ pub(super) async fn outside_capture(
         if !prompts.is_empty() {
             status["sudo_prompts"] = json!(prompts);
         }
-        crate::native_owner_controls::stop_failure(
-            &mut status["failure"],
-            *cancel.borrow(),
-            &stop_origin,
-        );
         let (actor, t) = (credential.channel_id, task);
         recv(executor.publication(move |store| {
             crate::native_command_handles::settle(
@@ -1777,12 +1869,16 @@ pub(super) fn supervise_outside(
     let mut status = match supervisor::handshake(input, json!({"ready":owner})) {
         Err(_) => json!({"launched":false,"failure":"command_not_started","cause":"call_ended_before_release",
             "output_complete":false}),
-        Ok(()) if spec.stop.exists() => json!({"launched":false,"failure":"command_not_started",
-            "cause":"owner_stopped","output_complete":false}),
         Ok(()) if scratch.is_err() => json!({"launched":false,"failure":"command_not_started",
             "cause":"scratch_create_failed","output_complete":false}),
         Ok(()) => tokio::runtime::Builder::new_current_thread().enable_all().build()?
             .block_on(async {
+                let not_started = |cause: &str| json!({"launched":false,"failure":"command_not_started",
+                        "cause":cause,"output_complete":false});
+                let stop = || supervisor::stop_reason(&spec.stop, &spec.reference, &owner);
+                if let Some(reason) = stop() {
+                    return Ok(not_started(reason.code()));
+                }
                 let work_start = outside.work_set.as_ref().and_then(|paths|
                     crate::native_work_set::digest(&spec.root, paths));
                 let program = spec.argv.first().ok_or_else(|| std::io::Error::other("invalid_outside_command"))?;
@@ -1808,8 +1904,6 @@ pub(super) fn supervise_outside(
                 for (name, value) in &outside.build_env {
                     cmd.env(name, value);
                 }
-                let not_started = |cause: &str| json!({"launched":false,"failure":"command_not_started",
-                        "cause":cause,"output_complete":false});
                 let (gate, mut spawned) = gated_payload(cmd, spec.launch_deadline_ns)?;
                 let pid = tokio::select! {
                     pid = payload_pid(&gate) => match pid {
@@ -1823,9 +1917,8 @@ pub(super) fn supervise_outside(
                     .ok_or_else(|| std::io::Error::other("command_identity_unavailable"))?;
                 supervisor::publish(&spec.status, &json!({"ref":spec.reference,"supervisor":owner,
                     "state":"ready","group":pid,"payload":identity}))?;
-                if spec.stop.exists() {
-                    return Ok(json!({"launched":false,"failure":"command_not_started",
-                        "cause":"owner_stopped","output_complete":false}));
+                if let Some(reason) = stop() {
+                    return Ok(not_started(reason.code()));
                 }
                 gate.async_io(tokio::io::Interest::WRITABLE, |socket| {
                     gate_io(socket.as_raw_fd(), &mut [b'g'], true)
@@ -1876,7 +1969,7 @@ pub(super) fn supervise_outside(
                         },
                         _ = observe.tick() => {
                             tree.observe();
-                            if spec.stop.exists() { break Some("owner_stopped"); }
+                            if let Some(reason) = stop() { break Some(reason.code()); }
                         },
                         complete = &mut drains, if drained.is_none() => drained = Some(complete),
                     }
@@ -1949,6 +2042,55 @@ mod output_tests {
     use super::{create_command_output, process_is_running, ProcessTree};
     use cortex_core::CoreError;
     use std::{path::Path, time::Duration};
+
+    #[test]
+    fn outside_stop_before_release_retains_reason_without_running_payload() {
+        use super::{supervise_outside, ScratchDir, StopReason};
+        use crate::native_command_supervisor::{identity, status, OutsideSpec, Spec};
+        use serde_json::json;
+        use std::io::Cursor;
+
+        for reason in [StopReason::RuntimeStopped, StopReason::OwnerStopped] {
+            let project = ScratchDir::create(&std::env::temp_dir()).unwrap();
+            let root = &project.0;
+            create_command_output(root, "output").unwrap();
+            create_command_output(root, "late").unwrap();
+            let outside = OutsideSpec {
+                work_set: None,
+                wait_supported: true,
+                late: root.join("late"),
+                scratch: None,
+                build_env: Vec::new(),
+            };
+            let spec = Spec {
+                root: root.clone(),
+                cwd: root.clone(),
+                argv: vec!["/usr/bin/touch".into(), "ran".into()],
+                profile: "outside_confirmed".into(),
+                auto: true,
+                checkout: None,
+                writes: vec![],
+                protected: vec![],
+                secrets: None,
+                output: root.join("output"),
+                status: root.join("status"),
+                stop: root.join("stop"),
+                reference: "native-command:prelaunch".into(),
+                timeout: 10,
+                launch_deadline_ns: None,
+                outside: None,
+            };
+            let handle = json!({"stop":"stop","reference":spec.reference,
+                "identity":identity(std::process::id()).unwrap()});
+            crate::native_command_handles::stop(root, &handle, reason).unwrap();
+            supervise_outside(&spec, &outside, &mut Cursor::new(b"go\n")).unwrap();
+            let result = status(&spec.status).unwrap();
+            assert_eq!(result["launched"], false);
+            assert_eq!(result["failure"], "command_not_started");
+            assert_eq!(result["cause"], reason.code());
+            assert!(!root.join("ran").exists());
+        }
+    }
 
     #[test]
     fn outside_supervisor_records_complete_plain_file_set_across_payload() {
@@ -2168,7 +2310,8 @@ mod output_tests {
         let draft = publisher
             .create_draft("t", "worker", "general", "report")
             .unwrap();
-        let summary = "Check exited with code 1. Retained output ID: `first`.";
+        let summary =
+            "Check native-command:historical exited with code 1. Retained output ID: `first`.";
         let body = format!("{}\n\n{summary}", draft.markdown.lines().next().unwrap());
         publisher
             .write_draft("t", "worker", &draft.draft_id, &body)
@@ -2198,6 +2341,10 @@ mod output_tests {
             )
             .unwrap();
             assert!(page["markdown"].as_str().unwrap().contains(summary));
+            assert!(page["command_citations"]
+                .as_str()
+                .unwrap()
+                .contains("grant no access"));
             assert_eq!(
                 read(reader, "first").unwrap_err().code(),
                 "unknown_large_output_ref"
@@ -2251,7 +2398,7 @@ mod output_tests {
             fingerprints.persist(db, "checkpoint")?;
             let reference = "native-command:checkpoint";
             db.execute(
-                "INSERT INTO runtime_requests VALUES ('t','checkpoint-command',?,'command_run','bound',?)",
+                "INSERT INTO runtime_requests VALUES ('t','checkpoint-command',?,'outside_command','bound',?)",
                 (&replacement.channel_id, json!({"tool_call_ref":reference,"settled":true,
                     "complete":true,"exit_code":0,"large_output_id":"checkpoint"}).to_string()),
             )?;
@@ -2303,6 +2450,150 @@ mod output_tests {
             read(&third, "checkpoint").unwrap_err().code(),
             "unknown_large_output_ref"
         );
+    }
+
+    #[test]
+    fn waited_host_output_crosses_only_the_same_node_dependency_checkpoint() {
+        use super::{channels, read_output, verify_output, waits, File, ScratchDir, Store};
+        use cortex_core::{
+            channels::Principal,
+            lifecycle::{event_tx, waits::dependency, TaskMachine},
+            ports::ProcessObservation,
+            scheduler::{reserve_tx, settle_tx, Reservation, ReservationKind},
+            OpenMode, ProjectKey, StoreChannel,
+        };
+        use serde_json::json;
+        use std::{io::Write, os::unix::fs::DirBuilderExt};
+        let project = ScratchDir::create(&std::env::temp_dir()).unwrap();
+        let store = Store::open(
+            ProjectKey::new(&project.0, StoreChannel::Dev).unwrap(),
+            OpenMode::Initialize,
+        )
+        .unwrap();
+        let owner = TaskMachine::new(&store)
+            .create("t", "wait for output", "owner")
+            .unwrap();
+        let directory = store.key().directory().join("t/.native-output");
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&directory)
+            .unwrap();
+        let reference = "native-command:0123456789ab-0123456789ab";
+        let id = "lo_123456abcdef";
+        let source = store.write(|db| {
+            db.execute_batch(
+                "UPDATE runtime_tasks SET state='EXECUTING',revision=1 WHERE task_id='t';
+                 INSERT INTO runtime_nodes VALUES ('t',1,'node','worker-backend-dev','Run','[]','[]','execution','running','old',NULL);
+                 INSERT INTO runtime_nodes VALUES ('t',1,'producer','worker-backend-dev','Supply','[]','[]','execution','pending',NULL,NULL);",
+            )?;
+            let source = channels::issue_tx(db, "t", &owner, Principal::Worker { assignment:"old" })?;
+            channels::bind_session_tx(db, &source, "old-session")?;
+            let identity = channels::authenticate(db, &source.channel_id, source.secret(), true)?;
+            let reservation = reserve_tx(db, &Reservation {
+                task:"t", connection:"engine", assignment:Some("old"), attempt:&identity.attempt,
+                kind:ReservationKind::Worker, connection_limit:1,
+            })?.unwrap();
+            db.execute(
+                "INSERT INTO runtime_requests VALUES ('t','run',?,'outside_command','bound',?)",
+                (&source.channel_id,json!({"tool_call_ref":reference,"wait_supported":true,
+                    "complete":false,"settled":false}).to_string()),
+            )?;
+            let waiting = waits::request_command_tx(db,&identity,&source.channel_id,"old-session",reference,"wait")?;
+            assert_eq!(waiting["state"],"waiting");
+            writeln!(super::create_command_output(&directory, "command.bin")?, "check passed")?;
+            let hash = crate::native_output_index::fingerprint(&mut File::open(directory.join("command.bin"))?)?;
+            db.execute(
+                "INSERT INTO large_outputs VALUES (?,'t',?,'terminal',?,'command.bin',?,0,0,NULL,NULL,'now')",
+                (id, &source.channel_id, &hash.sha256, hash.size as i64),
+            )?;
+            hash.persist(db,id)?;
+            let reply = crate::native_sources::reply(json!({"tool_call_ref":reference,
+                "wait_supported":true,"settled":true,"complete":true,"exit_code":0,"large_output_id":id}));
+            db.execute(
+                "UPDATE runtime_requests SET result_json=? WHERE task_id='t' AND actor=? AND request_key='run'",
+                (json!({"complete":true,"reply":reply}).to_string(), &source.channel_id),
+            )?;
+            let mut wait = waits::current_tx(db,"t","old")?.unwrap();
+            waits::refresh_command_tx(db, &mut wait, false)?;
+            let delivery = waits::claim_tx(db,"t","old","old-session")?.unwrap();
+            assert_eq!(delivery["wait"]["command_outcome"]["large_output_id"],id);
+            assert!(waits::finish_tx(db,"t",waiting["wait_id"].as_str().unwrap(),
+                delivery["wait"]["delivery_id"].as_str().unwrap(),None)?);
+            let signal = dependency::request(db,&identity,&source.channel_id,&json!({
+                "request_key":"dependency","completed_work":"Ran check","needed_result":"API",
+                "blocker_evidence":"Missing schema","verification":"Check schema","next_action":"Use schema"
+            }))?;
+            let wait_id = signal["wait_id"].as_str().unwrap();
+            dependency::checkpoint(db,&identity,&source.channel_id,&json!({
+                "request_key":"checkpoint","wait_id":wait_id,"completed_work":"Ran check","next_action":"Use schema"
+            }))?;
+            let prompt = dependency::prompt(db,"t",dependency::pending(db,"t")?.unwrap())?;
+            let coordinator = channels::issue_tx(db, "t", &owner, Principal::DependencyHandoff {
+                wait:wait_id, snapshot:prompt["decision_snapshot"].as_str().unwrap(), repair:false,
+            })?;
+            channels::bind_session_tx(db, &coordinator, "coord-session")?;
+            let actor = channels::authenticate(db,&coordinator.channel_id,coordinator.secret(),true)?;
+            dependency::resolve(db,&actor,&coordinator.channel_id,&json!({
+                "request_key":"link","wait_id":wait_id,"expected_plan":prompt["expected_plan"],"producer":"producer"
+            }))?;
+            channels::revoke_tx(db,&source.channel_id)?;
+            assert!(settle_tx(db,&reservation,ProcessObservation::ConfirmedExited)?);
+            db.execute("UPDATE delegation_provisioning SET status='terminated' WHERE channel_id=?", [&source.channel_id])?;
+            dependency::park_settled(db,"t",None)?;
+            Ok(source)
+        }).unwrap();
+        let (successor,identity) = store.write(|db| {
+            let result = json!({"status":"completed","report_ref":"r_aaaaaaaaaaaa"});
+            db.execute("UPDATE runtime_nodes SET status='completed',assignment_ref='p',result_json=? WHERE node_id='producer'",[result.to_string()])?;
+            db.execute("INSERT INTO reports VALUES ('r_aaaaaaaaaaaa','t','report','result.md','now')",[])?;
+            event_tx(db,"t","WORKER_COMPLETED",json!({"assignment_ref":"p","attempt_id":"producer-attempt","result":result}))?;
+            db.execute("UPDATE runtime_nodes SET status='running',assignment_ref='new' WHERE node_id='node' AND status='pending'",[])?;
+            dependency::consume(db,"t",1,"node","new")?;
+            let brief = dependency::continuation(db,"t",1,"node","new")?.unwrap();
+            let receipt = &brief["command_receipts"][0];
+            assert_eq!(receipt["historical_command_ref"],reference);
+            assert!(receipt.get("tool_call_ref").is_none());
+            assert_eq!(receipt["large_output_id"],id);
+            let successor = channels::issue_tx(db,"t",&owner,Principal::Worker { assignment:"new" })?;
+            channels::bind_session_tx(db,&successor,"new-session")?;
+            let identity = channels::authenticate(db,&successor.channel_id,successor.secret(),true)?;
+            Ok((successor,identity))
+        }).unwrap();
+        let read = || {
+            read_output(
+                &store,
+                &identity,
+                &successor,
+                &json!({"large_output_id":id}),
+                false,
+            )
+        };
+        let page = read().unwrap();
+        assert_eq!(page["structuredContent"]["chunk"], "check passed\n");
+        assert_eq!(page["structuredContent"]["complete"], true);
+        assert_eq!(
+            page["structuredContent"]["command_reference_available"],
+            false
+        );
+        assert_eq!(
+            verify_output(&store, &identity, &successor, id)
+                .unwrap_err()
+                .code(),
+            "unknown_large_output_ref"
+        );
+        assert_eq!(
+            crate::native_command_handles::status(&store, "t", &successor.channel_id, reference)
+                .unwrap_err()
+                .code(),
+            "unknown_command_ref"
+        );
+        store.write(|db| {
+            db.execute("INSERT INTO runtime_requests VALUES ('t','duplicate',?,'outside_command','bound',?)",
+                (&source.channel_id,json!({"tool_call_ref":reference,"complete":true,"settled":true,"exit_code":0}).to_string()))?;
+            Ok(())
+        }).unwrap();
+        assert_eq!(read().unwrap_err().code(), "unknown_large_output_ref");
     }
 
     #[tokio::test]
@@ -2457,6 +2748,90 @@ mod recovery_tests {
     use cortex_core::{lifecycle::TaskMachine, OpenMode, ProjectKey, StoreChannel};
 
     #[test]
+    fn restart_preserves_a_recorded_exit_and_rejects_duplicate_finishes() {
+        let project = ScratchDir::create(&std::env::temp_dir()).unwrap();
+        let key = ProjectKey::new(&project.0, StoreChannel::Dev).unwrap();
+        let store = Store::open(key.clone(), OpenMode::Initialize).unwrap();
+        TaskMachine::new(&store)
+            .create("t", "receipt", "owner")
+            .unwrap();
+        store
+            .write(|db| {
+                for (key, count) in [("single", 1), ("ambiguous", 2), ("shared", 1), ("wrong", 1)] {
+                    let reference = format!("native-command:{key}");
+                    let intent = json!({"tool_call_ref":reference,"complete":false});
+                    db.execute(
+                        "INSERT INTO runtime_requests VALUES
+                         ('t',?,'gone','command_run','fixture',?)",
+                        (key, intent.to_string()),
+                    )?;
+                    if key == "shared" {
+                        db.execute(
+                            "INSERT INTO runtime_requests VALUES
+                             ('t',?,'other','command_run','fixture',?)",
+                            (key, intent.to_string()),
+                        )?;
+                    }
+                    for _ in 0..count {
+                        let mut receipt =
+                            json!({"tool_call_ref":reference,"observation":{"exit_code":7}});
+                        if key == "wrong" {
+                            receipt["request_key"] = json!("unrelated");
+                        }
+                        lifecycle::event_tx(
+                            db,
+                            "t",
+                            "NATIVE_COMMAND_FINISHED",
+                            json!({"receipt":receipt}),
+                        )?;
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
+        let store = Store::open(key, OpenMode::Initialize).unwrap();
+        for expected in [1, 0] {
+            let (settled, left) =
+                crate::native_command_handles::resettle(&store, &Default::default(), true).unwrap();
+            assert_eq!(settled, expected);
+            assert_eq!(
+                left,
+                [
+                    "t\0gone\0ambiguous",
+                    "t\0gone\0shared",
+                    "t\0other\0shared",
+                    "t\0gone\0wrong",
+                ]
+            );
+        }
+        store
+            .read(|db| {
+                let raw: String = db.query_row(
+                    "SELECT result_json FROM runtime_requests WHERE request_key='single'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let receipt: Value = serde_json::from_str(&raw)?;
+                assert_eq!(receipt["exit_code"], 7);
+                assert_eq!(receipt["failure"], "outcome_not_recorded");
+                assert_eq!(receipt["complete"], false);
+                assert_eq!(receipt["settled"], true);
+                assert!(receipt["launched"].is_null());
+                assert_eq!(
+                    db.query_row(
+                        "SELECT count(*) FROM runtime_events WHERE type='NATIVE_COMMAND_FINISHED'",
+                        [],
+                        |r| r.get::<_, i64>(0),
+                    )?,
+                    5
+                );
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
     fn retained_command_reference_requires_the_exact_owned_receipt() {
         let project = ScratchDir::create(&std::env::temp_dir()).unwrap();
         let store = Store::open(
@@ -2506,35 +2881,70 @@ mod recovery_tests {
             page()["structuredContent"]["command_reference_available"],
             false
         );
-        let retain = |key| {
+        let retain = |key, operation, wrapped| {
             store
                 .write(|db| {
+                    let mut receipt = json!({"tool_call_ref":reference,"settled":true,
+                        "complete":true,"exit_code":7,"large_output_id":"lo_fixture"});
+                    if operation == "outside_command" {
+                        receipt["wait_supported"] = json!(wrapped);
+                        let reply = crate::native_sources::reply(receipt.clone());
+                        if wrapped {
+                            receipt = json!({"complete":true, "reply":reply});
+                        } else {
+                            receipt["reply"] = reply;
+                        }
+                    }
                     db.execute(
-                        "INSERT INTO runtime_requests VALUES ('t',?,?,'command_run','fixture',?)",
-                        (
-                            key,
-                            &credential.channel_id,
-                            json!({"tool_call_ref":reference,"settled":true,
-                        "complete":true,"exit_code":7,"large_output_id":"lo_fixture"})
-                            .to_string(),
-                        ),
+                        "INSERT INTO runtime_requests VALUES ('t',?,?,?,'fixture',?)",
+                        (key, &credential.channel_id, operation, receipt.to_string()),
                     )?;
                     Ok(())
                 })
                 .unwrap()
         };
-        retain("first");
-        let observed = page();
-        let body = &observed["structuredContent"];
-        assert_eq!(body["output"], display);
-        assert_eq!(body["tool_call_ref"], reference);
-        let from_page = body["tool_call_ref"].as_str().unwrap();
-        let receipt =
-            crate::native_command_handles::status(&store, "t", &credential.channel_id, from_page)
+        for (operation, wrapped) in [
+            ("command_run", false),
+            ("outside_command", false),
+            ("outside_command", true),
+        ] {
+            retain("first", operation, wrapped);
+            let observed = page();
+            let body = &observed["structuredContent"];
+            assert_eq!(body["output"], display);
+            assert_eq!(body["tool_call_ref"], reference);
+            let from_page = body["tool_call_ref"].as_str().unwrap();
+            let receipt = crate::native_command_handles::status(
+                &store,
+                "t",
+                &credential.channel_id,
+                from_page,
+            )
+            .unwrap();
+            assert_eq!(receipt["structuredContent"]["exit_code"], 7);
+            retain("ambiguous", operation, false);
+            assert!(page()["structuredContent"]["tool_call_ref"].is_null());
+            assert_eq!(
+                crate::native_command_handles::status(
+                    &store,
+                    "t",
+                    &credential.channel_id,
+                    reference
+                )
+                .unwrap_err()
+                .code(),
+                "unknown_command_ref"
+            );
+            store
+                .write(|db| {
+                    db.execute(
+                        "DELETE FROM runtime_requests WHERE task_id='t' AND actor=?",
+                        [&credential.channel_id],
+                    )?;
+                    Ok(())
+                })
                 .unwrap();
-        assert_eq!(receipt["structuredContent"]["exit_code"], 7);
-        retain("ambiguous");
-        assert!(page()["structuredContent"]["tool_call_ref"].is_null());
+        }
     }
 
     #[tokio::test]
@@ -2571,7 +2981,7 @@ mod recovery_tests {
                 root.clone(),
                 &args,
                 "auto",
-                cancelled,
+                (cancelled, Default::default()),
                 None,
                 false,
                 OutsideWait {
@@ -2644,7 +3054,7 @@ mod recovery_tests {
                     root.clone(),
                     &args,
                     "auto",
-                    cancelled,
+                    (cancelled, Default::default()),
                     None,
                     false,
                     OutsideWait {
@@ -3847,7 +4257,10 @@ pub(super) async fn execute(
             }
             _ => false,
         };
-        phases.insert("permission_ms".into(), json!(asked.elapsed().as_millis() as u64));
+        phases.insert(
+            "permission_ms".into(),
+            json!(asked.elapsed().as_millis() as u64),
+        );
         if !allowed {
             let h = hash.clone();
             let n = name.clone();
@@ -3901,14 +4314,21 @@ pub(super) async fn execute(
     let tail_park = park;
     let tail_reference = reference;
     let tail = async move {
-        phases.insert("prepare_ms".into(), json!(call_started.elapsed().as_millis() as u64));
+        phases.insert(
+            "prepare_ms".into(),
+            json!(call_started.elapsed().as_millis() as u64),
+        );
         let admission_started = std::time::Instant::now();
         let (permit, fence) = match git_permit {
             Some(permit) => (permit, None),
             None => {
-                let fence =
-                    crate::native_resources::CommandFence::capture(&executor, &credential, &i, &mode)
-                        .await?;
+                let fence = crate::native_resources::CommandFence::capture(
+                    &executor,
+                    &credential,
+                    &i,
+                    &mode,
+                )
+                .await?;
                 let placement = tokio::task::spawn_blocking(|| {
                     crate::native_command_scope::Placement::select(true)
                 })
@@ -3921,14 +4341,19 @@ pub(super) async fn execute(
                     &placement,
                     None,
                     wire_cancel.clone(),
-                    tail_park.as_ref().map(|park| park.cancel.subscribe()),
+                    tail_park
+                        .as_ref()
+                        .map(|park| (park.cancel.subscribe(), park.origin.clone())),
                     || fence.check(&executor, &credential),
                 )
                 .await?;
                 (permit, Some(fence))
             }
         };
-        phases.insert("admission_ms".into(), json!(admission_started.elapsed().as_millis() as u64));
+        phases.insert(
+            "admission_ms".into(),
+            json!(admission_started.elapsed().as_millis() as u64),
+        );
         let reference = tail_reference;
         // Whether the call already answered "queued": the queued receipt then becomes
         // this launch's intent.
@@ -3954,8 +4379,8 @@ pub(super) async fn execute(
         };
         // The managed and linked read-only profiles execute at the real checkout
         // with private output directories, so their project inputs can be bound.
-        let checks_work =
-            name == "command_run" && cortex_core::lifecycle::completion::observes_check_revision(&argv);
+        let checks_work = name == "command_run"
+            && cortex_core::lifecycle::completion::observes_check_revision(&argv);
         let writes = if !linked && !scoped && !readonly && name == "command_run" {
             vec![root.clone()]
         } else {
@@ -4096,7 +4521,8 @@ pub(super) async fn execute(
             {
                 return reply;
             }
-            let (executor, credential, root, permissions, protected_roots, running, cwd) = host_route;
+            let (executor, credential, root, permissions, protected_roots, running, cwd) =
+                host_route;
             let first = json!({"tool_call_ref":reference});
             let (outside, note) = reroute_request(
                 &args_copy,
@@ -4166,7 +4592,7 @@ pub(super) async fn execute(
                 tokio::select!{
                     status=child.wait()=>break status?.code(),
                     _=&mut deadline=>{failure=Some("timeout");break None;},
-                    _=cancelled.changed()=>{if *cancelled.borrow(){failure=Some(stop_origin.get().copied().unwrap_or("owner_stopped"));break None;}},
+                    _=cancelled.changed()=>{if *cancelled.borrow(){failure=Some(requested_stop(&stop_origin).code());break None;}},
                     _=tokio::time::sleep(Duration::from_millis(250))=>{
                         let c=credential.clone();let expected=mode.clone();let denied=denied.clone();let valid=recv(executor.write(move|db|{
                             let i=channels::authenticate(db,&c.channel_id,c.secret(),true)?;
@@ -4174,7 +4600,7 @@ pub(super) async fn execute(
                             if !readonly && (access::current(db,&i.task)?!=expected || denials(db,&i.task)?.iter().any(|p|!denied.contains(p))){return Err(CoreError::Refused("access_changed"));}
                             if !readonly {writable(db,&i,None)?;} Ok(())
                         })?).await;
-                        if valid.is_err(){failure=Some("authority_changed");break None;}
+                        if let Err(error) = valid {failure=Some(StopReason::revoked(&error).code());break None;}
                     }
                 }
             };
@@ -4218,7 +4644,9 @@ pub(super) async fn execute(
 
 #[cfg(test)]
 mod reroute_tests {
-    use super::{administrative, eligible_prestart_receipt, long_sleep, privileged, reroute_request};
+    use super::{
+        administrative, eligible_prestart_receipt, long_sleep, privileged, reroute_request,
+    };
     use crate::native_command_handles::PRESTART_LAUNCHER_FAILURE;
     use serde_json::json;
 

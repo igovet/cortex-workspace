@@ -1873,9 +1873,7 @@ fn recover_task_tx(
     // Apply that exact, still-current owner decision before any tree re-check or
     // recovery stop can create another question. The helper is transactional and
     // idempotent; conflicting steering, comments, and reopened tasks do not bind.
-    let outside_unknown:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM runtime_requests WHERE task_id=?
-            AND operation IN ('outside_command','outside_write','command_run','project_write','project_edit','project_mkdir','project_delete','project_skill_link','draft_write','external_call') AND json_extract(result_json,'$.complete') IS NOT 1 AND json_extract(result_json,'$.status') IS NOT 'complete' AND json_extract(result_json,'$.settled') IS NOT 1)",
-            [&task],|r|r.get(0))?;
+    let outside_unknown = lifecycle::automatic::has_unsettled_execution_effects(db, task)?;
     let held: Option<String> = db.query_row(
         "SELECT blocker FROM runtime_tasks WHERE task_id=?",
         [task],
@@ -1911,6 +1909,34 @@ fn recover_task_tx(
     } else {
         None
     };
+    // Reconcile an already authenticated repair before scheduling another
+    // consultation. Never cross an interruption or an unresolved effect.
+    if !legacy
+        && !interrupted
+        && reason.is_none()
+        && matches!(state, TaskState::Paused | TaskState::Recovering)
+        && lifecycle::automatic::recover_targeted_decision_tx(db, task)?
+    {
+        return Ok(None);
+    }
+    // An obsolete runtime stop can become an actionable delivery question
+    // without starting an engine or manufacturing an owner Resume. Archive
+    // and unsettled-effect barriers take precedence over this repair.
+    if !legacy && !interrupted && reason.is_none() && held.is_none() && state == TaskState::Paused {
+        if let Some(pause) =
+            domain::pause_saved_tx(db, task)?.and_then(|saved| saved["runtimePause"].as_i64())
+        {
+            lifecycle::automatic::route_prior_exhaustion_tx(db, task, pause)?;
+        }
+        return Ok(None);
+    }
+    // The durable answer obligation alone relaunches the coordinator.
+    if state == TaskState::WaitingUser
+        && held.as_deref() == Some("delivery_input_required")
+        && reason.is_none()
+    {
+        return Ok(None);
+    }
     // A restart is infrastructure: a plan being planned, executed, reviewed or
     // verified resumes in its state on the same rung without a new revision once its
     // processes are confirmed gone ([`restart_resume_tx`]). A verification run the
@@ -2045,6 +2071,16 @@ fn recover_task_tx(
             return Ok(Some((task.to_owned(), owner, TaskState::Reconciling)));
         }
     } else if state == TaskState::Recovering {
+        // A crash between a passed verification and the coordinator's
+        // follow-up must revisit the local Git intent before replanning.
+        if !legacy && held.is_none() && db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM runtime_events r WHERE r.task_id=?1 AND r.actor='runtime'
+               AND r.type='WORKSPACE_VERIFIED_MERGE_READY' AND json_extract(r.payload_json,'$.revision')=?2
+               AND NOT EXISTS(SELECT 1 FROM runtime_events e WHERE e.task_id=?1 AND e.id>r.id
+                 AND e.type IN ('TASK_STATE_CHANGED','PLAN_ACCEPTED','OWNER_TASK_PAUSED','TASK_REOPENED')))",
+            (task, domain::task_tx(db, task)?.1), |r|r.get::<_,bool>(0))? {
+            return Ok(Some((task.to_owned(), owner, state)));
+        }
         // Earlier builds stopped a task for a work blocker (a lost worker whose retry
         // gave up, a failed check) into RECOVERING to wait for a Retry that no screen
         // offers, and nothing ever asked the owner. Ask now, with the runtime's own
@@ -4100,9 +4136,46 @@ mod restart_tests {
     }
 
     #[test]
+    fn technical_delivery_upgrade_preserves_owner_pauses_and_recovery_barriers() {
+        for barrier in ["owner", "archive", "interrupted", "unknown_effect", "stale"] {
+            let (root, store) = empty_store();
+            store.write(|db| {
+                let outcomes = json!([{"id":"export","statement":"Publish the export to the approved destination"}]);
+                db.execute("UPDATE runtime_tasks SET state='PLANNING',revision=4,plan_json=?",
+                    [json!({"outcomes":outcomes}).to_string()])?;
+                lifecycle::runtime_pause::pause_tx(db, "t", lifecycle::runtime_pause::Report {
+                    situation:"loop_exhausted".into(), reason:"goal_not_met".into(),
+                    node:String::new(), tried:vec!["repair".into()], blocked:"Missing export destination".into(),
+                    evidence:json!({"details":{"undelivered":outcomes}}),
+                })?;
+                match barrier {
+                    "owner" => {
+                        lifecycle::event_tx(db, "t", "OWNER_TASK_PAUSED",
+                            json!({"initiator":"owner","previous":"PLANNING","resumeState":"PLANNING","waitIds":[],"questionIds":[]}))?;
+                    }
+                    "unknown_effect" => {
+                        db.execute("INSERT INTO runtime_requests VALUES ('t','w1','c1','project_write','digest','{}')", [])?;
+                    }
+                    "stale" => {db.execute("UPDATE runtime_tasks SET revision=5", [])?;}
+                    _ => {}
+                }
+                assert!(recover_task_tx(db, "t", "PAUSED", "owner".into(), 1, false,
+                    barrier=="interrupted", Some("boot"), barrier=="archive")?.is_none());
+                assert_eq!(domain::task_tx(db,"t")?.0, TaskState::Paused, "{barrier}");
+                Ok(())
+            }).unwrap();
+            assert_eq!(count(&store, "RUNTIME_DELIVERY_INPUT_REQUESTED"), 0);
+            assert_eq!(count(&store, "OWNER_TASK_RESUMED"), 0);
+            drop(store);
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
     fn boot_replaces_the_old_runtime_recovery_card_with_a_coordinator_request() {
-        let (root, store) = empty_store();
-        store
+        for authored_by_coordinator in [false, true] {
+            let (root, store) = empty_store();
+            store
             .write(|db| {
                 db.execute(
                     "UPDATE runtime_tasks SET state='WAITING_USER',revision=4,blocker='consultation_no_plan' WHERE task_id='t'",
@@ -4134,7 +4207,8 @@ mod restart_tests {
                         "description":"The coordinator did not return a plan.",
                         "options":["Retry now","Make a different plan","Retry later"],
                         "option_ids":["retry_now","other_approach","retry_later"],
-                        "asked_by":"runtime",
+                        "asked_by":if authored_by_coordinator { "coordinator" } else { "runtime" },
+                        "consultation_request":if authored_by_coordinator { Some("stop:1:2") } else { None },
                         "resume_state":"RECOVERING",
                         "revision":4,
                         "blocker":"consultation_no_plan",
@@ -4174,15 +4248,16 @@ mod restart_tests {
                 )?;
                 assert_eq!(old_status, "superseded");
                 let pending = lifecycle::automatic::owed(db, "t")?.unwrap();
-                assert!(lifecycle::automatic::consultation_requires_question(&pending.evidence));
+                assert!(lifecycle::automatic::consultation_is_coordinator_recovery(&pending.evidence));
                 assert_eq!(pending.evidence["legacy_question"], "coordinator-card");
                 assert_eq!(pending.evidence["technical_stop"]["reason"], "consultation_no_plan");
                 assert_eq!(pending.evidence["technical_stop"]["text"], "The coordinator did not return a plan.");
                 Ok(())
             })
             .unwrap();
-        drop(store);
-        std::fs::remove_dir_all(root).unwrap();
+            drop(store);
+            std::fs::remove_dir_all(root).unwrap();
+        }
     }
 
     #[test]
@@ -4546,7 +4621,7 @@ mod restart_tests {
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
-    fn the_sixth_coordinator_interruption_question_survives_restart_and_resumes_once() {
+    fn the_sixth_coordinator_interruption_repairs_after_restart_and_resumes_once() {
         use cortex_core::lifecycle::automatic;
 
         let (root, mut store) = empty_store();
@@ -4599,9 +4674,7 @@ mod restart_tests {
                     [],
                 )?;
                 lifecycle::event_tx(db, "t", "NATIVE_DRIVER_STOPPED", json!({"reason":reason}))?;
-                // The sixth series is a technical stop: the runtime first owes a
-                // technical recovery consultation (a54a1b1d); the owner question is the
-                // one that consultation authors when it decides to ask.
+                // The sixth series needs a diagnosis, not another owner answer.
                 assert_eq!(domain::stop_tx(db, "t", reason)?, TaskState::Recovering);
                 assert_eq!(domain::stop_tx(db, "t", reason)?, TaskState::Recovering);
                 let owed = automatic::owed(db, "t")?.unwrap();
@@ -4627,42 +4700,27 @@ mod restart_tests {
                 let identity = cortex_core::channels::authenticate(
                     db, &credential.channel_id, credential.secret(), true,
                 )?;
-                let sixth = "Task t: this is the sixth series of identical interruptions without progress. How should it continue?";
                 cortex_core::channels::record_technical_recovery_tx(
                     db,
                     &identity,
                     &credential.channel_id,
-                    &json!({"decision":"ask_owner","reason":"Six series of identical interruptions made no progress.",
-                        "question":{"text":sixth,"description":"The retained evidence requires an owner decision.","recommended":"retry_now",
-                            "options":automatic::consultation_question_actions(db, "t", &request)?
-                                .into_iter().map(|action| json!({"action":action,"label":format!("Choose {action}")}))
-                                .collect::<Vec<_>>()}}),
+                    &json!({"decision":"retry","reason":"Reconcile the interrupted write from files before planning the remaining outcomes in smaller nodes."}),
                 )?;
                 cortex_core::channels::revoke_tx(db, &credential.channel_id)?;
                 db.execute(
                     "UPDATE delegation_provisioning SET status='terminated' WHERE channel_id=?",
                     [&credential.channel_id],
                 )?;
-                automatic::finish_consultation_tx(db, "t", owed.event, automatic::ConsultationDecision::AskOwner)?;
-                // This is a coordinator decision, not a runtime-owned process matter:
-                // retain the coordinator-authored question and its scoped consultation
-                // request rather than silently pausing the task.
-                assert_eq!(domain::task_tx(db, "t")?.0, TaskState::WaitingUser);
-                assert!(automatic::owed(db, "t")?.is_none());
-                let report: Value = serde_json::from_str(&db.query_row(
-                    "SELECT payload_json FROM runtime_events WHERE task_id='t' AND type='USER_QUESTION_REQUESTED'",
-                    [],
-                    |r| r.get::<_, String>(0),
-                )?)?;
-                assert_eq!(report["asked_by"], "coordinator");
-                assert_eq!(report["blocker"], reason);
-                assert_eq!(report["consultation_request"], request);
-                let next_event: i64 = db.query_row(
-                    "SELECT max(id) FROM runtime_events WHERE task_id='t' AND type='AUTOMATIC_CONTINUATION'",
-                    [], |row| row.get(0),
+                automatic::finish_consultation_tx(db, "t", owed.event, automatic::ConsultationDecision::Retry)?;
+                // The unknown effect is recorded for re-verification before a retry
+                // can be admitted. No permission or successful write is inferred.
+                assert_eq!(domain::task_tx(db, "t")?.0, TaskState::Recovering);
+                assert!(automatic::owed(db, "t")?.is_some());
+                let blocked: String = db.query_row(
+                    "SELECT json_extract(payload_json,'$.reason') FROM runtime_events WHERE task_id='t' AND type='AUTOMATIC_TECHNICAL_CONSULTATION_SETTLED' ORDER BY id DESC LIMIT 1",
+                    [], |r| r.get(0),
                 )?;
-                assert_eq!(report["runtime_loop"]["continuation_event"], next_event);
-                assert_eq!(report["question"], sixth);
+                assert_eq!(blocked, "consultation_effects_uncertain");
                 Ok(())
             })
             .unwrap();
@@ -4670,12 +4728,11 @@ mod restart_tests {
         store = reopen();
         store
             .write(|db| {
-                // The startup recovery path keeps the coordinator-authored question;
-                // an unresolved effect cannot turn it back into a retry.
+                // Restart keeps the owed diagnosis and the unknown write receipt.
                 recover_task_tx(
                     db,
                     "t",
-                    "WAITING_USER",
+                    "RECOVERING",
                     "owner".into(),
                     1,
                     false,
@@ -4683,17 +4740,20 @@ mod restart_tests {
                     Some("boot-after-interruption"),
                     false,
                 )?;
-                assert_eq!(domain::task_tx(db, "t")?, (TaskState::WaitingUser, 4));
-                assert!(automatic::owed(db, "t")?.is_none());
-                let question: String = db.query_row(
-                    "SELECT id FROM pending_questions WHERE task_id='t' AND status='open'",
-                    [], |r| r.get(0),
-                )?;
-                assert!(lifecycle::waits::answer_tx(
-                    db, "t", &question, "Choose retry_now", "text", None,
-                )?);
-                // The answer starts a fresh repair continuation, but the retained
-                // unknown effect remains explicit and must be re-verified.
+                assert_eq!(domain::task_tx(db, "t")?, (TaskState::Recovering, 4));
+                let owed = automatic::owed(db, "t")?.unwrap();
+                db.execute("UPDATE runtime_events SET payload_json=json_set(payload_json,'$.not_before',0) WHERE task_id='t' AND type='AUTOMATIC_TECHNICAL_CONSULTATION_SETTLED'", [])?;
+                let automatic::ConsultationAdmission::Run(admission) = automatic::admit_consultation_tx(db, "t", owed.event)? else { panic!("restarted consultation was not eligible"); };
+                let owner = db.query_row("SELECT owner_ref,epoch FROM task_owners WHERE task_id='t'", [], |r| Ok(OwnerEpoch {owner:r.get(0)?,epoch:r.get(1)?}))?;
+                let request = format!("stop:{}:{admission}", owed.event);
+                let credential = cortex_core::channels::issue_tx(db, "t", &owner, cortex_core::channels::Principal::TechnicalRecovery {request:&request,action:"retry"})?;
+                cortex_core::channels::bind_session_tx(db, &credential, "fixture-coordinator-after-restart")?;
+                let identity = cortex_core::channels::authenticate(db, &credential.channel_id, credential.secret(), true)?;
+                cortex_core::channels::record_technical_recovery_tx(db, &identity, &credential.channel_id, &json!({"decision":"retry","reason":"Read back the retained unknown write and accepted reports; replan only unverified remaining outcomes with smaller independent nodes."}))?;
+                cortex_core::channels::revoke_tx(db, &credential.channel_id)?;
+                db.execute("UPDATE delegation_provisioning SET status='terminated' WHERE channel_id=?", [&credential.channel_id])?;
+                automatic::finish_consultation_tx(db, "t", owed.event, automatic::ConsultationDecision::Retry)?;
+                // The fresh repair continuation retains the uncertainty explicitly.
                 let event = automatic::owed(db, "t")?.unwrap().event;
                 let resumed = automatic::resume_tx(db, "t", event)?.unwrap();
                 assert_eq!(resumed["strategy"], "repair");
@@ -4708,17 +4768,19 @@ mod restart_tests {
                 )?;
                 assert_eq!((outcome.as_str(), settlement.as_str()), ("unknown", "runtime_reverify"));
 
-                // The Resume opens a fresh window without consuming a rung or a sighting.
+                // A diagnosis is planning input, not progress: another identical
+                // interruption retains its history and needs another diagnosis.
                 assert_eq!(domain::stop_tx(db, "t", reason)?, TaskState::Recovering);
                 let owed = automatic::owed(db, "t")?.unwrap();
-                assert_eq!(owed.evidence["loop"]["count"], 1);
+                assert_eq!(owed.evidence["loop"]["count"], 9);
+                assert_eq!(owed.evidence["strategy"], automatic::TECHNICAL_CONSULTATION);
                 assert!(owed.waiting.is_empty());
                 Ok(())
             })
             .unwrap();
         assert_eq!(count(&store, "AUTOMATIC_PAUSED"), 5);
         assert_eq!(count(&store, "AUTOMATIC_RESUMED"), 8);
-        assert_eq!(count(&store, "USER_QUESTION_REQUESTED"), 1);
+        assert_eq!(count(&store, "USER_QUESTION_REQUESTED"), 0);
         drop(store);
         std::fs::remove_dir_all(root).unwrap();
     }

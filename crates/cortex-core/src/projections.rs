@@ -141,7 +141,7 @@ pub fn task_detail(
     task_with_disposition(db, project, root, id, true, true)
 }
 
-fn read_orchestration_waits(
+pub(crate) fn read_orchestration_waits(
     db: &Connection,
     task: &str,
     revision: i64,
@@ -449,8 +449,11 @@ fn read_orchestration_waits(
             None,
         );
     }
+    // Older stores may retain an open question from a replaced worker. Use
+    // the same authority as the decision card before showing an owner wait.
+    let mut restart_questions = None;
     let mut stmt = db.prepare(
-        "SELECT n.node_id,n.assignment_ref FROM pending_questions q
+        "SELECT n.node_id,n.assignment_ref,q.id,q.assignment_ref IS NOT NULL FROM pending_questions q
          LEFT JOIN runtime_nodes n ON n.task_id=q.task_id AND n.assignment_ref=q.assignment_ref
          WHERE q.task_id=?1 AND q.status='open' ORDER BY q.id",
     )?;
@@ -458,9 +461,33 @@ fn read_orchestration_waits(
         Ok((
             r.get::<_, Option<String>>(0)?,
             r.get::<_, Option<String>>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, bool>(3)?,
         ))
     })? {
-        let (node, assignment) = row?;
+        let (node, assignment, question, worker) = row?;
+        if worker {
+            use crate::lifecycle::waits;
+            if restart_questions.is_none() {
+                let mut stale = BTreeSet::new();
+                for wait in waits::projection_tx(db, task)? {
+                    use crate::lifecycle::transition::question::RestartDecision;
+                    if matches!(
+                        waits::restart_question_decision(db, &wait)?,
+                        RestartDecision::Replaced | RestartDecision::Superseded
+                    ) {
+                        stale.extend(waits::question_ids(&wait));
+                    }
+                }
+                restart_questions = Some(stale);
+            }
+            if restart_questions
+                .as_ref()
+                .is_some_and(|ids| ids.contains(&question))
+            {
+                continue;
+            }
+        }
         add(
             node,
             assignment,
@@ -510,7 +537,8 @@ fn read_orchestration_waits(
             None,
         );
     }
-    if !crate::lifecycle::automatic::unknown_effects(db, task)?.is_empty() {
+    use crate::lifecycle::effects::{self, Purpose, Verdict};
+    if effects::assess(db, task, Purpose::Recovery)? == Verdict::Blocked {
         add(
             None,
             None,
@@ -555,7 +583,10 @@ pub(crate) fn task_with_disposition(
     include_unconfirmed_close: bool,
     include_waits: bool,
 ) -> CoreResult<Option<TaskProjection>> {
-    let sql = format!("{TASK_CARD_COLUMNS} WHERE t.project_id=? AND t.task_id=?");
+    let sql = format!(
+        "{} WHERE t.project_id=? AND t.task_id=?",
+        task_card_columns(db)?
+    );
     let mut query = db.prepare(&sql)?;
     let Some(row) = query.query_row((project, id), json_row).optional()? else {
         return Ok(None);
@@ -574,16 +605,16 @@ pub(crate) fn task_with_disposition(
 // Keep the large runtime plan and result text out of every card read. The
 // joins still allow a draft, an incomplete start and an unbound execution to
 // reach the same projection and fail-closed binding checks.
-const TASK_CARD_COLUMNS: &str = "
+const TASK_CARD_COLUMNS_BASE: &str = "
     SELECT t.task_id,t.description,t.created_at,t.version,t.execution_id,
-           json_extract(o.options_json,'$.planningSprintId') AS planning_sprint_id,
+           json_extract(%OPTIONS%,'$.planningSprintId') AS planning_sprint_id,
            e.runtime_task_id,e.acp_session_id,e.owner_epoch AS execution_epoch,
            s.task_id AS session_task,s.project_root AS session_root,
            ow.epoch AS owner_epoch,st.state AS start_state,
            r.task_id AS runtime_row,r.state,r.revision,r.blocker,r.updated_at,
            base.project_root,org.wait_reason
     FROM workspace_tasks t
-    LEFT JOIN workspace_task_options o ON o.task_id=t.task_id
+    %OPTIONS_JOIN%
     LEFT JOIN workspace_executions e ON e.execution_id=t.execution_id AND e.task_id=t.task_id
     LEFT JOIN acp_host_sessions s ON s.session_id=e.acp_session_id
     LEFT JOIN task_owners ow ON ow.task_id=e.runtime_task_id
@@ -591,6 +622,24 @@ const TASK_CARD_COLUMNS: &str = "
     LEFT JOIN tasks base ON base.id=e.runtime_task_id
     LEFT JOIN runtime_tasks r ON r.task_id=base.id
     LEFT JOIN task_orchestration org ON org.task_id=r.task_id";
+
+fn task_card_columns(db: &Connection) -> CoreResult<String> {
+    let has_hot: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='workspace_task_options_hot')",
+        [], |r| r.get(0),
+    )?;
+    let (options, join) = if has_hot {
+        ("COALESCE(h.options_json,json_remove(o.options_json,'$.attachments'))", "LEFT JOIN workspace_task_options o ON o.task_id=t.task_id\n    LEFT JOIN workspace_task_options_hot h ON h.task_id=t.task_id")
+    } else {
+        (
+            "json_remove(o.options_json,'$.attachments')",
+            "LEFT JOIN workspace_task_options o ON o.task_id=t.task_id",
+        )
+    };
+    Ok(TASK_CARD_COLUMNS_BASE
+        .replace("%OPTIONS%", options)
+        .replace("%OPTIONS_JOIN%", join))
+}
 
 fn validate_board_size(db: &Connection, project: &str) -> CoreResult<()> {
     let count: i64 = db.query_row(
@@ -605,7 +654,10 @@ fn validate_board_size(db: &Connection, project: &str) -> CoreResult<()> {
 }
 
 fn listed_tasks_on(db: &Connection, project: &str, root: &str) -> CoreResult<Vec<TaskProjection>> {
-    let sql = format!("{TASK_CARD_COLUMNS} WHERE t.project_id=? ORDER BY t.sequence LIMIT 1000");
+    let sql = format!(
+        "{} WHERE t.project_id=? ORDER BY t.sequence LIMIT 1000",
+        task_card_columns(db)?
+    );
     let mut query = db.prepare(&sql)?;
     let mut cards = Vec::new();
     for row in query.query_map([project], json_row)? {
@@ -882,8 +934,13 @@ fn task_card(
                         {
                             warnings.push("execution_activity_unconfirmed".into());
                             warnings.push(
-                                unconfirmed_activity_waiter(db, runtime, raw, number(r, "revision"))?
-                                    .into(),
+                                unconfirmed_activity_waiter(
+                                    db,
+                                    runtime,
+                                    raw,
+                                    number(r, "revision"),
+                                )?
+                                .into(),
                             );
                         }
                     }
@@ -1215,7 +1272,8 @@ fn unconfirmed_activity_waiter(
         "SELECT EXISTS(SELECT 1 FROM runtime_nodes n WHERE n.task_id=?1 AND n.revision=?2
            AND n.status='running' AND n.result_json IS NULL
            AND ((?3='EXECUTING' AND n.stage IN ('execution','outcome_review'))
-                OR (?3='REVIEWING' AND n.stage='review')))",
+                OR (?3='REVIEWING' AND n.stage='review'))
+           AND NOT EXISTS(SELECT 1 FROM task_stopped s WHERE s.task_id=n.task_id))",
         (task, revision, state),
         |r| r.get(0),
     )?;
@@ -1976,6 +2034,11 @@ pub struct TaskDeltaScope {
 struct Model {
     stream: EventStream,
     versions: BTreeMap<String, Version>,
+    /// Last published activity-warning bit per task. History-only runtime
+    /// invalidations normally need no board refresh, but a history event can
+    /// also close/open the activity warning; retain that bit so the delta
+    /// cannot leave a stale card behind.
+    activity_warning: BTreeMap<String, bool>,
     project_version: Version,
     history_heads: Vec<workspace_protocol::read::HistoryHead>,
     task_changes: Vec<TaskDeltaScope>,
@@ -2150,6 +2213,7 @@ impl ProjectionReader {
                     high,
                 ),
                 versions,
+                activity_warning: BTreeMap::new(),
                 project_version: ver(0)?,
                 history_heads: Vec::new(),
                 task_changes: Vec::new(),
@@ -2282,11 +2346,11 @@ impl ProjectionReader {
         let mut timings =
             crate::test_observations::observing(Some(self.store.key().checkout_root()))
                 .then(Vec::new);
-        let (high,changes,history_heads,task_changes)=self.store.read(|db| {
+        let (high,changes,history_heads,task_changes,activity_warning_updates)=self.store.read(|db| {
             project_row(db,&self.project,&self.actor,self.store.key().checkout_root().to_str().unwrap_or(""))?;
             let (high,floor)=position(db,&self.project)?;
             if after<floor || after>high {return refuse("resync_required");}
-            if high==after {return Ok((high,Vec::new(),Vec::new(),Vec::new()));}
+            if high==after {return Ok((high,Vec::new(),Vec::new(),Vec::new(),Vec::new()));}
             let entries=db.prepare("SELECT sequence,entity_id,kind FROM workspace_outbox WHERE project_id=? AND sequence>? ORDER BY sequence LIMIT 10001")?
                 .query_map(rusqlite::params![self.project,after.get()],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?)))?
                 .collect::<Result<Vec<_>,_>>()?;
@@ -2306,6 +2370,7 @@ impl ProjectionReader {
             }
             let mut changes=Vec::new();
             let mut task_changes=Vec::new();
+            let mut activity_warning_updates=Vec::new();
             for (id, (history_only, history_reset)) in scopes {
                 #[cfg(feature = "test-observations")]
                 let started = timings.as_ref().map(|_| std::time::Instant::now());
@@ -2317,7 +2382,17 @@ impl ProjectionReader {
                     None=>(ver(base_version.get().checked_add(1).ok_or(CoreError::Refused("resync_required"))?)?,DeltaOperation::Remove),
                 };
                 let result = matches!(&operation, DeltaOperation::Upsert(PublicEntity::TaskProjection(task)) if task.phase == "result");
-                task_changes.push(TaskDeltaScope {task_id:id.clone(),history:true,history_reset,card:!history_only,decisions:!history_only,result:!history_only && result});
+                let activity_warning = matches!(
+                    &operation,
+                    DeltaOperation::Upsert(PublicEntity::TaskProjection(task))
+                        if task.warnings.iter().any(|warning| warning == "execution_activity_unconfirmed")
+                );
+                let warning_changed = model
+                    .activity_warning
+                    .get(&id)
+                    .is_some_and(|previous| *previous != activity_warning);
+                task_changes.push(TaskDeltaScope {task_id:id.clone(),history:true,history_reset,card:!history_only || warning_changed,decisions:!history_only,result:!history_only && result});
+                activity_warning_updates.push((id.clone(), activity_warning));
                 changes.push(EntityChange {kind:EntityKind::Task,id,base_version,new_version,operation});
                 #[cfg(feature = "test-observations")]
                 if let (Some(timings), Some(started)) = (&mut timings, started) {
@@ -2342,7 +2417,7 @@ impl ProjectionReader {
             // or changes what it authorizes.
             let history_heads = history::heads(db, &self.project, self.store.key().checkout_root().to_str().unwrap_or(""), &head_ids)
                 .unwrap_or_default();
-            Ok((high,changes,history_heads,task_changes))
+            Ok((high,changes,history_heads,task_changes,activity_warning_updates))
         })?;
         if high == after {
             return Ok(());
@@ -2359,6 +2434,9 @@ impl ProjectionReader {
         model.stream.publish(batch.clone())?;
         model.history_heads = history_heads;
         model.task_changes = task_changes;
+        for (task, warning) in activity_warning_updates {
+            model.activity_warning.insert(task, warning);
+        }
         #[cfg(feature = "test-observations")]
         if let Some(timings) = timings {
             use crate::test_observations::{record, Batch, Change, Observation};
@@ -2457,6 +2535,25 @@ pub(super) fn parse_cursor(cursor: Option<&str>, prefix: &str, binding: &str) ->
 }
 mod code_mode;
 mod history;
+pub use code_mode::{
+    argv_text as command_argv_text, calls as code_mode_calls, is_script as is_code_mode_update,
+};
+/// Extract literal calls only from an actual retained Code Mode wrapper.
+/// Ordinary tools carrying a `code` argument are never treated as scripts.
+pub fn code_mode_calls_for_update(update: &serde_json::Value) -> Vec<serde_json::Value> {
+    if !code_mode::is_script(update) {
+        return Vec::new();
+    }
+    let mut calls = code_mode::script_code(update)
+        .map(|code| code_mode::parse_script(&code))
+        .unwrap_or_default();
+    // Older wrappers only have script hints. New OpenCode gateway reads have
+    // separate display rows, including paths the script computed at runtime.
+    if update["cortexProjectReadRows"] == true {
+        calls.retain(|call| call["tool"] != "project_read" || call.get("server").is_some());
+    }
+    calls
+}
 pub use history::{
     is_legacy_language_notice, retained_command_text, tool_step, tool_step_from,
     WORKSPACE_REPLY_PREFIX,
@@ -2544,7 +2641,10 @@ mod latency_diagnostic {
             .unwrap()
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
-        let limit: u16 = std::env::var("CORTEX_BENCH_LIMIT").ok().and_then(|v| v.parse().ok()).unwrap_or(100);
+        let limit: u16 = std::env::var("CORTEX_BENCH_LIMIT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(100);
         // CORTEX_BENCH_COMPACT=1 reads the pages of `history.tailCompact` instead of `history.tail`.
         let compact = std::env::var("CORTEX_BENCH_COMPACT").is_ok_and(|v| v == "1");
         // CORTEX_BENCH_TASK=<task id> walks that task only.
@@ -2553,7 +2653,9 @@ mod latency_diagnostic {
             if only.as_ref().is_some_and(|only| *only != id) {
                 continue;
             }
-            let Some(t) = task(&db, &project, &root, &id).unwrap() else { continue };
+            let Some(t) = task(&db, &project, &root, &id).unwrap() else {
+                continue;
+            };
             if t.execution_id.is_none() {
                 continue;
             }
@@ -2566,7 +2668,11 @@ mod latency_diagnostic {
                 let page = match history::tail_with(
                     &db,
                     &project,
-                    &workspace_protocol::core::Page { target: id.clone(), cursor: cursor.clone(), limit },
+                    &workspace_protocol::core::Page {
+                        target: id.clone(),
+                        cursor: cursor.clone(),
+                        limit,
+                    },
                     &[],
                     compact,
                 ) {
@@ -2585,7 +2691,9 @@ mod latency_diagnostic {
                 rows += page.items.len();
                 bytes += serde_json::to_vec(&page.items).unwrap().len();
                 for item in &page.items {
-                    let entry = kinds.entry(item.kind.clone()).or_insert((0usize, 0usize, 0usize));
+                    let entry = kinds
+                        .entry(item.kind.clone())
+                        .or_insert((0usize, 0usize, 0usize));
                     entry.0 += 1;
                     let n = item.text.as_deref().map_or(0, str::len);
                     entry.1 += n;
@@ -3085,7 +3193,7 @@ mod orchestration_wait_tests {
              CREATE TABLE task_owners(task_id TEXT,epoch INTEGER);
              CREATE TABLE task_stopped(task_id TEXT);
              CREATE TABLE pending_questions(id TEXT,task_id TEXT,assignment_ref TEXT,dedup_key TEXT,status TEXT);
-             CREATE TABLE runtime_requests(task_id TEXT,request_key TEXT,operation TEXT,result_json TEXT);
+             CREATE TABLE runtime_requests(task_id TEXT,actor TEXT,request_key TEXT,operation TEXT,result_json TEXT);
              INSERT INTO runtime_tasks VALUES ('t',2,'EXECUTING');
              INSERT INTO runtime_nodes(task_id,revision,node_id,assignment_ref,status,dependencies_json) VALUES ('t',2,'a','asg-a','running','[]');
              INSERT INTO runtime_nodes(task_id,revision,node_id,assignment_ref,status,dependencies_json) VALUES ('t',2,'b','asg-b','running','[]');
@@ -3171,7 +3279,10 @@ mod orchestration_wait_tests {
             "UPDATE runtime_events SET created_at=strftime('%Y-%m-%dT%H:%M:%f+00:00','now','-3 seconds') WHERE json_extract(payload_json,'$.wait_id')='fresh'",
             [],
         ).unwrap();
-        assert_eq!(resource_waits(&db, "t").unwrap()[0].2, "command_launch_cycle");
+        assert_eq!(
+            resource_waits(&db, "t").unwrap()[0].2,
+            "command_launch_cycle"
+        );
         db.execute("INSERT INTO runtime_events(task_id,type,payload_json) VALUES ('t','NATIVE_RESOURCE_WAIT_ENDED','{\"wait_id\":\"fresh\"}')", []).unwrap();
         assert!(resource_waits(&db, "t").unwrap().is_empty());
         // A start waiting out the package upgrade hold is shown like any other open wait.
@@ -3199,7 +3310,7 @@ mod orchestration_wait_tests {
              CREATE TABLE task_owners(task_id TEXT,epoch INTEGER);
              CREATE TABLE task_stopped(task_id TEXT);
              CREATE TABLE pending_questions(id TEXT,task_id TEXT,assignment_ref TEXT,dedup_key TEXT,status TEXT);
-             CREATE TABLE runtime_requests(task_id TEXT,request_key TEXT,operation TEXT,result_json TEXT);
+             CREATE TABLE runtime_requests(task_id TEXT,actor TEXT,request_key TEXT,operation TEXT,result_json TEXT);
              INSERT INTO runtime_tasks VALUES ('t',0,'PLANNING');
              INSERT INTO pending_questions VALUES ('q','t',NULL,'k','open');",
         ).unwrap();
@@ -3227,7 +3338,7 @@ mod orchestration_wait_tests {
              CREATE TABLE task_owners(task_id TEXT,epoch INTEGER);
              CREATE TABLE task_stopped(task_id TEXT);
              CREATE TABLE pending_questions(id TEXT,task_id TEXT,assignment_ref TEXT,dedup_key TEXT,status TEXT);
-             CREATE TABLE runtime_requests(task_id TEXT,request_key TEXT,operation TEXT,result_json TEXT);
+             CREATE TABLE runtime_requests(task_id TEXT,actor TEXT,request_key TEXT,operation TEXT,result_json TEXT);
              INSERT INTO runtime_tasks VALUES ('t',2,'EXECUTING');
              INSERT INTO runtime_nodes(task_id,revision,node_id,assignment_ref,status,dependencies_json) VALUES ('t',2,'a','asg-a','running','[]');
              INSERT INTO runtime_events(task_id,type,payload_json) VALUES
@@ -3399,7 +3510,7 @@ mod orchestration_wait_tests {
              CREATE TABLE task_owners(task_id TEXT,epoch INTEGER);
              CREATE TABLE task_stopped(task_id TEXT);
              CREATE TABLE pending_questions(id TEXT,task_id TEXT,assignment_ref TEXT,dedup_key TEXT,status TEXT);
-             CREATE TABLE runtime_requests(task_id TEXT,request_key TEXT,operation TEXT,result_json TEXT);
+             CREATE TABLE runtime_requests(task_id TEXT,actor TEXT,request_key TEXT,operation TEXT,result_json TEXT);
              INSERT INTO runtime_tasks VALUES ('t',3,'EXECUTING');
              INSERT INTO runtime_nodes(task_id,revision,node_id,assignment_ref,status,dependencies_json) VALUES ('t',3,'a','asg-a','failed','[]');
              INSERT INTO runtime_nodes(task_id,revision,node_id,assignment_ref,status,dependencies_json) VALUES ('t',3,'b',NULL,'pending','[\"a\"]');

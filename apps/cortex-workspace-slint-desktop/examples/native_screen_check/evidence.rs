@@ -54,6 +54,7 @@ pub fn verify_s05_inventory(out: &Path) {
     for screen in [
         "board-columns",
         "conversation-question",
+        "conversation-result",
         "settings-defaults",
     ] {
         for size in ["960x540", "1280x800", "1920x1080"] {
@@ -69,7 +70,12 @@ pub fn verify_s05_inventory(out: &Path) {
     }
     let web = out.parent().unwrap().join(WEBVIEW_REF);
     let references = regular_files(&web);
-    let native = regular_files_for_names(out, &names);
+    let mut web_files = names.clone();
+    web_files
+        .extend(["index.md", "inputs.sha256", "screens.md", "specimen.json"].map(str::to_owned));
+    verify_hashes(&web, &web_files);
+    let service = out.join("service");
+    let native = regular_files_for_names(&service, &names);
     assert_eq!(native, names, "missing required native capture");
     assert!(
         names.is_subset(&references),
@@ -77,11 +83,68 @@ pub fn verify_s05_inventory(out: &Path) {
     );
     let mut comparisons = regular_files(&out.join("compare"));
     comparisons.remove(COMPARE_HELPER);
+    comparisons.remove("SHA256SUMS");
     assert_eq!(
         comparisons, names,
         "required comparisons differ from inventory"
     );
+    verify_service(&service, &names);
+    verify_hashes(&out.join("compare"), &names);
+    let captures: Vec<String> = names.iter().cloned().collect();
+    verify_comparisons(&out.join("compare"), &web, &service, &captures);
     verify_recordings(&out.join("recordings"), RECORDINGS);
+}
+
+fn verify_hashes(dir: &Path, files: &BTreeSet<String>) {
+    let lines: Vec<String> = fs::read_to_string(dir.join("SHA256SUMS"))
+        .expect("hash inventory")
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    let expected: BTreeSet<String> = files
+        .iter()
+        .map(|name| {
+            format!(
+                "{:x}  {name}",
+                Sha256::digest(fs::read(dir.join(name)).unwrap())
+            )
+        })
+        .collect();
+    assert_eq!(lines.len(), expected.len(), "duplicate or missing hashes");
+    assert_eq!(
+        lines.into_iter().collect::<BTreeSet<_>>(),
+        expected,
+        "hash inventory differs"
+    );
+}
+
+fn verify_service(dir: &Path, names: &BTreeSet<String>) {
+    let mut expected = names.clone();
+    expected.extend(["manifest.json", "specimen.json", "SHA256SUMS"].map(str::to_owned));
+    assert_eq!(regular_files(dir), expected, "service inventory differs");
+    let manifest: Value =
+        serde_json::from_slice(&fs::read(dir.join("manifest.json")).unwrap()).unwrap();
+    let images = manifest["images"]
+        .as_array()
+        .expect("service manifest images");
+    let listed: BTreeSet<String> = images
+        .iter()
+        .map(|image| {
+            image["file"]
+                .as_str()
+                .expect("service image file")
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(
+        images.len(),
+        names.len(),
+        "duplicate or missing service image"
+    );
+    assert_eq!(&listed, names, "service manifest image inventory differs");
+    let mut files = names.clone();
+    files.extend(["manifest.json", "specimen.json"].map(str::to_owned));
+    verify_hashes(dir, &files);
 }
 
 fn regular_files_for_names(dir: &Path, names: &BTreeSet<String>) -> BTreeSet<String> {
@@ -110,7 +173,7 @@ pub fn verify(out: &Path, task_key: &str, cases: &[Case]) {
         verify_recordings(&out.join("recordings"), RECORDINGS);
         println!("Verified {task_key}: {} transition clips", RECORDINGS.len());
     }
-    if out.join("compare").is_dir() {
+    if task_key != "s05" && out.join("compare").is_dir() {
         let web = out
             .parent()
             .expect("the capture directory has a parent")
@@ -157,7 +220,7 @@ fn read_images(out: &Path, cases: &[Case], task_key: &str, manifest_present: boo
                     assert!(kind.is_file(), "{:?} is not a regular file", entry.path());
                     None
                 }
-                (true, "recordings" | "compare") => {
+                (true, "recordings" | "compare" | "service") => {
                     assert!(kind.is_dir(), "{:?} is not a directory", entry.path());
                     None
                 }
@@ -352,6 +415,7 @@ fn verify_comparisons(dir: &Path, web: &Path, native: &Path, captures: &[String]
     );
     let mut found = regular_files(dir);
     found.remove(COMPARE_HELPER);
+    found.remove("SHA256SUMS");
     assert_eq!(
         found, pairs,
         "comparisons differ from the webview/native pairs"
@@ -544,6 +608,44 @@ mod tests {
         let clips = recordings(dir.path());
         fs::write(clips.join("one.mp4"), mp4_box(b"free", b"")).unwrap();
         verify_recordings(&clips, CLIPS);
+    }
+
+    #[test]
+    #[should_panic(expected = "hash inventory differs")]
+    fn changed_service_image_fails() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let names = BTreeSet::from(["image.png".to_string()]);
+        fs::write(dir.join("image.png"), b"original").unwrap();
+        fs::write(
+            dir.join("manifest.json"),
+            br#"{"images":[{"file":"image.png"}]}"#,
+        )
+        .unwrap();
+        fs::write(dir.join("specimen.json"), b"{}").unwrap();
+        let files = ["image.png", "manifest.json", "specimen.json"];
+        let hashes: String = files
+            .iter()
+            .map(|name| {
+                format!(
+                    "{:x}  {name}\n",
+                    Sha256::digest(fs::read(dir.join(name)).unwrap())
+                )
+            })
+            .collect();
+        fs::write(dir.join("SHA256SUMS"), hashes).unwrap();
+        verify_service(dir, &names);
+        fs::write(dir.join("image.png"), b"changed").unwrap();
+        verify_service(dir, &names);
+    }
+
+    #[test]
+    #[should_panic(expected = "comparisons differ from the webview/native pairs")]
+    fn missing_comparison_fails() {
+        let root = tempfile::tempdir().unwrap();
+        let (pairs, web, native, captures) = comparison(root.path());
+        fs::remove_file(pairs.join(PAIRED)).unwrap();
+        verify_comparisons(&pairs, &web, &native, &captures);
     }
 
     const PAIRED: &str = "screen-state-4x3-light.png";

@@ -193,6 +193,15 @@ to an already owned daemon. Legacy-task adoption belongs to workspace-service re
 not this history-load path. Brokered-command
 supervisor attachment is described separately below.
 
+When a technical recovery leaves a question for the coordinator to write,
+the service checks the current request and owner epoch before starting a
+driver. An existing driver handles the request itself. After an upgrade, a
+runtime pause for undelivered work can become a question about the current
+plan without starting an engine. This requires the original planning pause,
+matching evidence, and settled processes and effects. Owner pauses and
+archived work stay untouched. The service counts time waiting for the
+answer separately and relaunches the coordinator once the owner replies.
+
 No-paid fake clients cover pre-task and active switches, reload, fresh-session
 defaults, one-shot outside-write approval/refusal, paused reconnect with explicit
 prompt/queued-message resume, and settled coordinator recovery.
@@ -505,6 +514,13 @@ is empty, or an unsupervised process
 and its group gone. A launch whose payload was never released settles as
 `command_not_started`. See [recovery and replacement](../features/recovery-and-replacement/index.md).
 No branch relaunches a payload. Engine sessions and detached unsandboxed descendants are not adopted.
+
+Service quiesce closes verification admission before the drain completes. The
+verifier checks the fence when it advances to the next check, when it records a
+command start, and before it spawns a process. An interrupted automatic run
+retains observed receipts and records `NATIVE_VERIFICATION_INTERRUPTED`. The
+replacement settles the unfinished run as unknown and verifies under a fresh
+intent; it does not replay the old command reference.
 Read-only Git disables hooks, fsmonitor, external
 diff/text conversion and configured clean/smudge/process filters.
 

@@ -190,6 +190,16 @@ impl Run {
 /// Only the authenticated attempt's channels may be passed here. Keep pending
 /// requests too: a later unknown identity must prevent closing an old failure.
 pub fn load_runs(db: &Connection, task: &str, channel: &str) -> CoreResult<Vec<Run>> {
+    Ok(load_runs_with_checkout_gaps(db, task, channel)?.0)
+}
+
+/// Keep only reference counts for receipts excluded by checkout validation.
+/// A rejected receipt must never become evidence or close an earlier failure.
+pub fn load_runs_with_checkout_gaps(
+    db: &Connection,
+    task: &str,
+    channel: &str,
+) -> CoreResult<(Vec<Run>, std::collections::BTreeMap<String, usize>)> {
     // Request intents are inserted serially before launch. Use their single
     // order domain even for pending requests without a started event.
     let mut q = db.prepare(
@@ -248,6 +258,7 @@ pub fn load_runs(db: &Connection, task: &str, channel: &str) -> CoreResult<Vec<R
         })
         .collect::<CoreResult<Vec<_>>>()?;
     let mut matched = Vec::new();
+    let mut rejected = std::collections::BTreeMap::new();
     for run in runs {
         let matching = match crate::workspace::worktrees::assignments::worker_receipt_matches(
             db,
@@ -263,9 +274,11 @@ pub fn load_runs(db: &Connection, task: &str, channel: &str) -> CoreResult<Vec<R
         } else if run.receipt["complete"] != true && run.receipt["checkout"].is_null() {
             // A not-yet-observed intent is not proof of any checkout.
             matched.push(run);
+        } else if !run.reference().is_empty() {
+            *rejected.entry(run.reference().to_owned()).or_default() += 1;
         }
     }
-    Ok(matched)
+    Ok((matched, rejected))
 }
 
 /// At most this many entries (scope entries plus written paths) form a work set;
@@ -1409,10 +1422,44 @@ fn other_writer(
         )
         .optional()?)
 }
+/// An objective or a published page can quote private IDs verbatim. Keep
+/// that text intact and describe the scope separately, without probing IDs.
+pub fn command_citation_guidance(text: &str) -> Option<&'static str> {
+    let cites_output = text.split("lo_").skip(1).any(|tail| {
+        let id = tail.strip_prefix("s_").unwrap_or(tail);
+        id.as_bytes()
+            .get(..12)
+            .is_some_and(|p| p.iter().all(u8::is_ascii_hexdigit))
+    });
+    (cites_output || text.contains("large_output_id") || text.contains("native-command:"))
+        .then_some("Quoted command references and private output IDs grant no access. Use read_report for the recorded summary. Only use command_status or command_wait for this channel's commands and read_large_output for explicitly authorized output. Do not probe historical IDs or replay commands to obtain handles.")
+}
+
+/// Project retained evidence for a new worker without changing the saved
+/// receipt used by ownership checks and verification.
+pub(crate) fn historical_commands(mut receipts: Value) -> Value {
+    if let Some(items) = receipts.as_array_mut() {
+        for item in items {
+            if let Some(fields) = item.as_object_mut() {
+                if let Some(reference) = fields.remove("tool_call_ref") {
+                    fields.insert("historical_command_ref".into(), reference);
+                    fields.insert("command_reference_available".into(), json!(false));
+                    fields.remove("request_key");
+                    if let Some(outcome) = fields.get_mut("outcome").and_then(Value::as_object_mut)
+                    {
+                        outcome.remove("tool_call_ref");
+                    }
+                }
+            }
+        }
+    }
+    receipts
+}
+
 /// The eligibility rule for a command receipt an earlier attempt produced (a
 /// dependency continuation's `command_receipts`, a restart checkpoint's
 /// `completed_commands`, or a reference remembered from a resumed session).
-pub const EARLIER_ATTEMPT_RECEIPT_RULE: &str = "An earlier attempt's receipt is history: it records what ran and how it ended, and read_large_output reads its retained output by large_output_id. result_submit verifies a check only with a receipt from a command this attempt ran; an earlier attempt's tool_call_ref in checks is recorded unverified (evidence_gap foreign_attempt). To report the check as verified, run it once in this attempt and cite the fresh receipt; otherwise keep it unverified and name the earlier reference in the report";
+pub const EARLIER_ATTEMPT_RECEIPT_RULE: &str = "Earlier receipts are historical. Do not probe them with command_status or command_wait or replay commands to obtain handles. Inspect the retained summary, read_report or explicitly authorized read_large_output pages. result_submit verifies a check only with a receipt from a command this attempt ran. A prior receipt leaves the claim unverified (foreign_attempt). If a fresh check is required and safe, run it once in this attempt and cite the fresh receipt";
 
 /// A cited reference this attempt cannot resolve (`tool_call_ref_unknown`) that is
 /// a command receipt of another attempt of the same task becomes `foreign_attempt`,

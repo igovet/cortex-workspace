@@ -17,8 +17,8 @@ use std::{
 
 const PASS_EVERY: Duration = Duration::from_secs(2);
 mod finish_confirmation;
-mod queued_squash;
 mod planning;
+mod queued_squash;
 #[cfg(test)]
 pub(super) use planning::validate_tasks;
 pub(crate) use planning::{
@@ -1340,6 +1340,7 @@ fn parallel_checkout_sprint(sprint: &Value) -> bool {
 fn active_checkout_batch<'a>(
     snapshot: &'a Snapshot,
     disposition: &Disposition,
+    hybrid: bool,
 ) -> Option<(&'a SprintParallelStart, usize)> {
     if !parallel_checkout_sprint(&snapshot.sprint) {
         return None;
@@ -1347,7 +1348,7 @@ fn active_checkout_batch<'a>(
     let mut batch = None;
     let mut active = 0;
     for id in &snapshot.roster {
-        if dependency_settled(id, &snapshot.records, disposition, false)
+        if dependency_settled(id, &snapshot.records, disposition, hybrid)
             || automatic_skip(&snapshot.records[id], disposition.get(id))
             || snapshot.tasks.get(id)?["phase"] == "not_started"
         {
@@ -1412,7 +1413,8 @@ fn parallel_start_with_limit(
         return None;
     }
     let disposition = queue_disposition(snapshot);
-    if let Some((batch, _)) = active_checkout_batch(snapshot, &disposition) {
+    let hybrid = snapshot.sprint["runMode"] == "hybrid";
+    if let Some((batch, _)) = active_checkout_batch(snapshot, &disposition, hybrid) {
         return (batch_can_admit(snapshot, batch) && batch.members.iter().any(|id| id == task))
             .then(|| batch.clone());
     }
@@ -1433,7 +1435,7 @@ fn parallel_start_with_limit(
                 && record["revisionPending"] != true
                 && record["deliverableBlocker"].is_null()
                 && dependencies_ready(record, |dep| {
-                    dependency_settled(dep, &snapshot.records, &disposition, false)
+                    dependency_settled(dep, &snapshot.records, &disposition, hybrid)
                 })
         })
         .take(limit)
@@ -1471,7 +1473,7 @@ fn observed_step_with_limit<'a>(
     hybrid: bool,
     limit: usize,
 ) -> QueueStep<'a> {
-    let batch = active_checkout_batch(snapshot, disposition);
+    let batch = active_checkout_batch(snapshot, disposition, hybrid);
     let slots = if let Some((batch, active)) = batch {
         Some(if batch_can_admit(snapshot, batch) {
             limit.saturating_sub(active)
@@ -1697,6 +1699,19 @@ pub(crate) fn live_execution_order(snapshot: &Snapshot) -> Value {
 fn other(code: String) -> io::Error {
     io::Error::other(code)
 }
+
+fn product_result(reply: &Value) -> io::Result<&Value> {
+    if reply["ok"] != true {
+        return Err(other(
+            reply["code"]
+                .as_str()
+                .unwrap_or("machine_refused")
+                .to_owned(),
+        ));
+    }
+    Ok(&reply["result"])
+}
+
 /// Least time between two passes of one project, however often it is woken: no wake-up storm
 /// costs more than the fixed two-second loop this replaces did.
 pub(crate) const PASS_FLOOR: Duration = PASS_EVERY;
@@ -1704,6 +1719,9 @@ pub(crate) const PASS_FLOOR: Duration = PASS_EVERY;
 /// automatic settle) is looked at this often even without an event, for a change no event
 /// reports (a runtime whose reader is not open yet, a settle that deferred). Others never are.
 pub(crate) const SAFETY_TICK: Duration = Duration::from_secs(30);
+/// Independent project work may overlap, but activation of a large registry
+/// must not fan out into an unbounded number of concurrent board reads.
+const PROJECT_PASSES: usize = crate::machine::PROJECT_HELPER_SLOTS - 1;
 
 /// Projects whose sprints should be looked at now, named by whatever changed them.
 #[derive(Default)]
@@ -1732,12 +1750,22 @@ impl SprintWake {
 #[derive(Default, Debug)]
 pub(crate) struct Schedule {
     projects: std::collections::BTreeMap<String, Slot>,
+    ready: std::collections::VecDeque<String>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Work {
+    Pass,
+    ProbeExits,
 }
 #[derive(Default, Debug)]
 struct Slot {
     last: Option<tokio::time::Instant>,
     live: bool,
     pending: bool,
+    probe: bool,
+    /// Includes time spent in the FIFO. New wakes remain pending until
+    /// this work finishes, so one project can never overlap itself.
+    occupied: Option<Work>,
     /// When the live re-check of this project's unconfirmed session exits is next owed
     /// (its own backoff), so the pass that settles an exit is not left to the safety tick.
     recheck: Option<tokio::time::Instant>,
@@ -1747,6 +1775,7 @@ impl Schedule {
     pub(crate) fn known<'a>(&mut self, names: impl IntoIterator<Item = &'a str>) {
         let names: BTreeSet<&str> = names.into_iter().collect();
         self.projects.retain(|p, _| names.contains(p.as_str()));
+        self.ready.retain(|p| names.contains(p.as_str()));
         for name in names {
             self.projects.entry(name.to_owned()).or_insert(Slot {
                 pending: true,
@@ -1760,26 +1789,42 @@ impl Schedule {
             slot.pending = true;
         }
     }
-    /// Whether the last pass of `project` found something in motion.
-    pub(crate) fn live(&self, project: &str) -> bool {
-        self.projects.get(project).is_some_and(|s| s.live)
-    }
-    /// A runtime task event: it matters only to a project with a sprint in motion.
+    /// An idle project's task event only warrants a read for unconfirmed
+    /// exits. Never wait for a project's database in the wake receiver.
     pub(crate) fn task_event(&mut self, project: &str) {
-        if let Some(slot) = self.projects.get_mut(project).filter(|s| s.live) {
-            slot.pending = true;
+        if let Some(slot) = self.projects.get_mut(project) {
+            if slot.live || slot.occupied == Some(Work::Pass) {
+                slot.pending = true;
+            } else {
+                slot.probe = true;
+            }
         }
     }
     /// Events were lost: every project with a sprint in motion is looked at again.
     pub(crate) fn lagged(&mut self) {
-        for slot in self.projects.values_mut().filter(|s| s.live) {
+        for slot in self
+            .projects
+            .values_mut()
+            .filter(|s| s.live || s.occupied == Some(Work::Pass))
+        {
             slot.pending = true;
         }
     }
-    /// The projects to pass now, each no sooner than `PASS_FLOOR` after its last pass.
+    #[cfg(test)]
     pub(crate) fn due(&mut self, now: tokio::time::Instant) -> Vec<String> {
-        let mut due = vec![];
+        self.take_work(now, usize::MAX)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect()
+    }
+
+    /// Queue even when all permits are in use. A frequently woken project
+    /// rejoins behind every other project already waiting.
+    fn take_work(&mut self, now: tokio::time::Instant, capacity: usize) -> Vec<(String, Work)> {
         for (name, slot) in &mut self.projects {
+            if slot.occupied.is_some() {
+                continue;
+            }
             if slot.live && slot.last.is_some_and(|at| now >= at + SAFETY_TICK) {
                 slot.pending = true;
             }
@@ -1787,17 +1832,38 @@ impl Schedule {
                 slot.recheck = None;
                 slot.pending = true;
             }
-            if slot.pending && slot.last.is_none_or(|at| now >= at + PASS_FLOOR) {
+            let work = if slot.pending && slot.last.is_none_or(|at| now >= at + PASS_FLOOR) {
                 slot.pending = false;
-                due.push(name.clone());
-            }
+                Work::Pass
+            } else if slot.probe && !slot.pending {
+                Work::ProbeExits
+            } else {
+                continue;
+            };
+            slot.probe = false;
+            slot.occupied = Some(work);
+            self.ready.push_back(name.clone());
         }
-        due
+        self.ready
+            .drain(..capacity.min(self.ready.len()))
+            .map(|name| {
+                let work = self.projects[&name].occupied.expect("queued project");
+                (name, work)
+            })
+            .collect()
+    }
+
+    fn probed(&mut self, project: &str, unconfirmed: bool) {
+        if let Some(slot) = self.projects.get_mut(project) {
+            slot.occupied = None;
+            slot.pending |= unconfirmed;
+        }
     }
     /// A pass of `project` ended; `live` says whether it has a sprint in motion.
     pub(crate) fn passed(&mut self, project: &str, live: bool, now: tokio::time::Instant) {
         if let Some(slot) = self.projects.get_mut(project) {
             slot.last = Some(now);
+            slot.occupied = None;
             slot.live = live;
             slot.recheck = None;
         }
@@ -1842,6 +1908,7 @@ impl Schedule {
     pub(crate) fn next(&self) -> Option<tokio::time::Instant> {
         self.projects
             .values()
+            .filter(|slot| slot.occupied.is_none())
             .filter_map(|slot| {
                 let base = match (slot.pending, slot.live, slot.last) {
                     (true, _, None) => Some(tokio::time::Instant::now()),
@@ -1889,6 +1956,61 @@ mod schedule_tests {
     use super::*;
     use serde_json::json;
     #[test]
+    fn pending_projects_progress_in_order_while_a_peer_is_blocked() {
+        let mut schedule = Schedule::default();
+        let now = tokio::time::Instant::now();
+        schedule.known(["a", "b", "c", "d"]);
+        assert_eq!(
+            schedule.take_work(now, 2),
+            vec![("a".into(), Work::Pass), ("b".into(), Work::Pass)]
+        );
+        schedule.wake("a");
+        schedule.wake("a");
+        schedule.passed("b", true, now);
+        schedule.task_event("b");
+        let later = now + SAFETY_TICK;
+        // Even a new wake from an earlier project has to wait for c and d.
+        assert_eq!(schedule.take_work(later, 1), vec![("c".into(), Work::Pass)]);
+        schedule.passed("c", false, later);
+        assert_eq!(schedule.take_work(later, 1), vec![("d".into(), Work::Pass)]);
+        schedule.passed("d", false, later);
+        assert_eq!(schedule.take_work(later, 1), vec![("b".into(), Work::Pass)]);
+        schedule.passed("b", false, later);
+        assert_eq!(schedule.next(), None, "no busy timer for the blocked pass");
+        schedule.passed("a", false, later);
+        assert_eq!(schedule.next(), Some(later + PASS_FLOOR));
+        assert_eq!(schedule.due(later + PASS_FLOOR), ["a"]);
+    }
+
+    #[test]
+    fn exit_probe_coalesces_events_and_preserves_a_wake_during_the_read() {
+        let mut schedule = Schedule::default();
+        let now = tokio::time::Instant::now();
+        schedule.known(["a"]);
+        assert_eq!(schedule.due(now), ["a"]);
+        schedule.passed("a", false, now);
+        schedule.task_event("a");
+        schedule.task_event("a");
+        assert_eq!(
+            schedule.take_work(now, 1),
+            vec![("a".into(), Work::ProbeExits)]
+        );
+        schedule.wake("a");
+        assert!(schedule.take_work(now + PASS_FLOOR, 1).is_empty());
+        schedule.probed("a", false);
+        assert_eq!(schedule.next(), Some(now + PASS_FLOOR));
+        assert_eq!(schedule.due(now + PASS_FLOOR), ["a"]);
+        schedule.passed("a", false, now + PASS_FLOOR);
+        schedule.task_event("a");
+        assert_eq!(
+            schedule.take_work(now + PASS_FLOOR, 1),
+            vec![("a".into(), Work::ProbeExits)]
+        );
+        schedule.probed("a", true);
+        assert_eq!(schedule.next(), Some(now + PASS_FLOOR * 2));
+    }
+
+    #[test]
     fn a_project_with_no_sprint_in_motion_costs_nothing_until_it_changes() {
         let mut s = Schedule::default();
         s.known(["p"]);
@@ -1897,11 +2019,12 @@ mod schedule_tests {
         assert_eq!(s.due(now), vec!["p".to_owned()]);
         s.passed("p", false, now);
         assert_eq!(s.next(), None, "nothing in motion: no timer at all");
-        // Hours pass, runtime tasks change: nothing is read.
+        // Hours pass. An idle task event probes for exits without a board read.
         let later = now + Duration::from_secs(3600);
         s.task_event("p");
         s.lagged();
-        assert!(s.due(later).is_empty());
+        assert_eq!(s.take_work(later, 1), vec![("p".into(), Work::ProbeExits)]);
+        s.probed("p", false);
         assert_eq!(s.next(), None);
         // An owner change of a sprint (a run mode, Run): one pass.
         s.wake("p");
@@ -1932,9 +2055,13 @@ mod schedule_tests {
             assert_eq!(s.due(at + PASS_FLOOR), vec!["p".to_owned()]);
             s.passed("p", true, at + PASS_FLOOR);
         }
-        // q has nothing in motion: its task events are ignored.
+        // With no sprint in motion q needs only an exit probe.
         s.task_event("q");
-        assert!(!s.due(now + PASS_FLOOR * 100).contains(&"q".to_owned()));
+        assert_eq!(
+            s.take_work(now + PASS_FLOOR * 100, 2),
+            vec![("p".into(), Work::Pass), ("q".into(), Work::ProbeExits)]
+        );
+        s.probed("q", false);
         // With no event, p is looked at on the safety tick only.
         let last = now + PASS_FLOOR * 100;
         s.passed("p", true, last);
@@ -2089,9 +2216,13 @@ mod schedule_tests {
 }
 impl Service {
     pub(crate) async fn native_sprints(self: Arc<Self>) {
+        use futures::{stream::FuturesUnordered, StreamExt};
         let mut shutdown = self.shutdown.subscribe();
         let mut events = self.events.subscribe();
-        let mut jobs = Jobs::default();
+        let mut idle = HashMap::<String, Jobs>::new();
+        // The loop owns these futures. Shutdown drops in-flight passes
+        // together with their jobs, without detached scheduler tasks.
+        let mut running = FuturesUnordered::new();
         let mut seen = BTreeSet::new();
         let mut schedule = Schedule::default();
         // A stop ends the pass loop at entry, not when the stop has settled: no
@@ -2099,7 +2230,7 @@ impl Service {
         while !*shutdown.borrow_and_update()
             && !self.stopping.load(std::sync::atomic::Ordering::SeqCst)
         {
-            let native: Vec<(String, Arc<Runtime>)> = self
+            let native: HashMap<String, Arc<Runtime>> = self
                 .state
                 .lock()
                 .await
@@ -2107,45 +2238,47 @@ impl Service {
                 .iter()
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
-            jobs.0.retain(|_, j| !j.is_finished());
-            jobs.1
-                .retain(|project, _| native.iter().any(|(id, _)| id == project));
-            schedule.known(native.iter().map(|(k, _)| k.as_str()));
+            idle.retain(|project, _| native.contains_key(project));
+            seen.retain(|project| native.contains_key(project));
+            schedule.known(native.keys().map(String::as_str));
             for project in self.sprint_wake.take() {
                 schedule.wake(&project);
             }
-            let due: BTreeSet<String> = schedule
-                .due(tokio::time::Instant::now())
-                .into_iter()
-                .collect();
-            for (project, runtime) in native.iter().filter(|(k, _)| due.contains(k)) {
-                let first = seen.insert(project.clone());
-                // One project's unreadable state must not stop the others; it is looked at again on the safety tick.
-                let outcome = self.sprint_pass(project, runtime, &mut jobs, first).await;
-                finish_pass(
-                    &mut schedule,
-                    project,
-                    runtime,
-                    outcome,
-                    jobs.0.keys().any(|(p, _)| p == project),
-                    tokio::time::Instant::now(),
-                );
+            let capacity = PROJECT_PASSES - running.len();
+            for (project, work) in schedule.take_work(tokio::time::Instant::now(), capacity) {
+                let runtime = native[&project].clone();
+                let mut jobs = idle.remove(&project).unwrap_or_default();
+                jobs.0.retain(|_, job| !job.is_finished());
+                let first = work == Work::Pass && seen.insert(project.clone());
+                let service = self.clone();
+                running.push(async move {
+                    let outcome = match work {
+                        Work::Pass => {
+                            service
+                                .sprint_pass(&project, &runtime, &mut jobs, first)
+                                .await
+                        }
+                        Work::ProbeExits => {
+                            Ok(runtime.unconfirmed_exits_pending().await.unwrap_or(false))
+                        }
+                    };
+                    (project, runtime, jobs, work, outcome)
+                });
             }
             let next = schedule.next();
             tokio::select! {
                 _ = shutdown.changed() => (),
                 _ = self.sprint_wake.notify.notified() => (),
+                Some((project, runtime, jobs, work, outcome)) = running.next(), if !running.is_empty() => {
+                    match work {
+                        Work::Pass => finish_pass(&mut schedule, &project, &runtime, outcome,
+                            !jobs.0.is_empty(), tokio::time::Instant::now()),
+                        Work::ProbeExits => schedule.probed(&project, outcome.unwrap_or(false)),
+                    }
+                    idle.insert(project, jobs);
+                },
                 event = events.recv() => match event {
                     Ok(event) => if let Some(project) = task_event(&event) {
-                        // A session exit recorded as unconfirmed is worth a pass in any
-                        // project (one read, no process scan); the pass re-checks it.
-                        if !schedule.live(project) {
-                            if let Some((_, runtime)) = native.iter().find(|(k, _)| k == project) {
-                                if runtime.unconfirmed_exits_pending().await.unwrap_or(false) {
-                                    schedule.wake(project);
-                                }
-                            }
-                        }
                         schedule.task_event(project);
                     },
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => schedule.lagged(),
@@ -2457,25 +2590,18 @@ impl Service {
         let call = serde_json::from_value(json!({"op":op,"projectId":project,"params":params}))
             .map_err(|_| crate::failure("invalid_request"))?;
         let reply = self.machine(call).await?;
-        if reply["ok"] != true {
-            return Err(other(
-                reply["error"]["code"]
-                    .as_str()
-                    .unwrap_or("machine_refused")
-                    .to_owned(),
-            ));
-        }
+        let result = product_result(&reply)?;
         // Owner state changed here in the background (a planner question, a plan, the
         // queue) has no runtime event of its own. Tell open windows at once, so it never
         // waits for their slow facts poll.
         if !matches!(op, "product.board" | "product.read")
-            && !(settle && reply["result"]["accepted"] != true)
+            && !(settle && result["accepted"] != true)
         {
             let _ = self
                 .events
                 .send(json!({"projectId":project,"type":"invalidation"}));
         }
-        Ok(reply["result"].clone())
+        Ok(result.clone())
     }
     #[cfg(test)]
     async fn sprint_patch(&self, project: &str, sprint: &str, patch: Value) -> io::Result<()> {
@@ -2523,7 +2649,7 @@ impl Service {
             .product_call("product.board", project, json!({}))
             .await?;
         // An owner's Finish that waits for the fresh result of its target update.
-        self.finish_confirmations(project, &product).await;
+        let finish_waiting = self.finish_confirmations(project, &product).await;
         // An owner's Finish queued behind files another task is still writing.
         let squash_waiting = self.queued_squashes(project, &product).await;
         if product["sprints"].as_array().is_some_and(|sprints| {
@@ -2533,7 +2659,8 @@ impl Service {
         }) {
             runtime
                 .release_paused_sprint_writers(project.to_owned())
-                .await?;
+                .await
+                .inspect_err(|error| self.retry_snapshot(project, error))?;
         }
         let sprints = product["sprints"].as_array().into_iter().flatten();
         let ids: BTreeSet<_> = sprints.clone().filter_map(|s| s["id"].as_str()).collect();
@@ -2595,8 +2722,8 @@ impl Service {
                 let _ = self.queue_pass(project, runtime, sprint).await;
             }
         }
-        // In motion: a queue running, planning under way, a result waiting for an automatic settle,
-        // or a session exit still unconfirmed (looked at again on the safety tick). Anything else changes only through an owner or loop write, which wakes the loop itself.
+        // A standalone Finish also needs runtime task events and the safety tick
+        // while its target update is being resolved or checked.
         let sprints = product["sprints"].as_array().into_iter().flatten();
         let live = sprints.clone().any(|s| {
             s["archivedAt"].is_null()
@@ -2605,6 +2732,7 @@ impl Service {
                     || resumable_automatic_queue(s))
         }) || waiting_any
             || automatic_active
+            || finish_waiting
             || squash_waiting
             || exits_pending;
         Ok(live)
@@ -3635,6 +3763,12 @@ impl Service {
         }
     }
 
+    fn retry_snapshot(&self, project: &str, error: &io::Error) {
+        if error.to_string() == "sprint_snapshot_busy" {
+            self.sprint_wake.project(project);
+        }
+    }
+
     /// Scheduler tick for one running sprint. Starts are idempotent by
     /// request identity and never replayed; anything unclear pauses the queue.
     async fn queue_pass(
@@ -3648,7 +3782,8 @@ impl Service {
         };
         let observed = runtime
             .sprint_queue_snapshot(project.to_owned(), id.to_owned())
-            .await?;
+            .await
+            .inspect_err(|error| self.retry_snapshot(project, error))?;
         let sprint = &observed.sprint;
         if !sprint["archivedAt"].is_null()
             || (!sprint["deleting"].is_null() && sprint["deleting"] != false)
@@ -3731,10 +3866,13 @@ impl Service {
                 .automatic_sprint_action(
                     project,
                     "automatic.finish",
-                    json!({"sprintMerge":true,"sprintId":sprint["id"]}),
+                    json!({"sprintMerge":true,"sprintId":sprint["id"],
+                        "requestId":format!("automatic-sprint-merge-{}",observed.queue_revision),
+                        "expected":sprint,"queueRevision":observed.queue_revision}),
                 )
                 .await;
-            if matches!(&reply, Ok(r) if r["result"]["done"] == true) {
+            if matches!(&reply, Ok(r) if r["result"]["done"] == true || r["result"]["deferred"] == true)
+            {
                 return Ok(());
             }
         }

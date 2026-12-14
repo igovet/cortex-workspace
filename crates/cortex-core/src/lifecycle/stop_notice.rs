@@ -1103,23 +1103,22 @@ mod tests {
                 let p = lifecycle::reconciliation::review_packet_tx(db, "t", "_review_2", Some(&current), Some("i0"), &current_raw)?;
                 let files = &p["changed_files"];
                 assert_eq!(files["complete"], true);
-                assert_eq!(files["total"], 5);
+                assert_eq!(files["total"], 2);
                 let paths: Vec<_> = files["files"].as_array().unwrap().iter().map(|f|f["path"].as_str().unwrap()).collect();
-                assert_eq!(paths, ["a.txt","gone.txt","legacy.txt","new.txt","scripts/check.sh"]);
-                assert_eq!(files["files"][4]["by"],json!(["ops","ops2"]));
-                assert_eq!(files["files"][2]["last_write"]["revision"],1);
+                assert_eq!(paths, ["legacy.txt","scripts/check.sh"]);
+                assert_eq!(files["files"][1]["by"],json!(["ops","ops2"]));
+                assert_eq!(files["files"][0]["last_write"]["revision"],1);
                 assert_eq!(p["predecessor_reports"], json!([{"report_id":"r_aaaaaaaaaaaa","node":"ops2","role":"devops-engineer","title":"T","size_bytes":25001,"pages_at_most":3,"page_characters":12000}]));
                 assert_eq!((p["read_scope"].clone(), p["read_scope_covers_change"].clone()), (json!(["**"]), json!(true)));
                 assert!(p["change_boundary"]["baseline_event"].is_number());
-                let current_write = &files["files"][4]["last_write"];
+                let current_write = &files["files"][1]["last_write"];
                 assert_eq!(current_write["revision"], 2);
                 assert_eq!(current_write["node"], "ops2");
                 assert_eq!(current_write["sha256"], "bad");
                 assert_eq!(current_write["matches_current"], false);
-                assert!(files["files"][0]["last_write"].is_null());
-                // Only the task's own writes are required; manifest-only changes are context.
+                // Only the task's own writes are required; unrelated manifest changes are omitted.
                 let required: Vec<_> = files["files"].as_array().unwrap().iter().map(|f| f["required"].as_bool().unwrap()).collect();
-                assert_eq!(required, [false, false, true, false, true]);
+                assert_eq!(required, [true, true]);
                 assert_eq!((files["required"].clone(), files["attribution_complete"].clone()), (json!(2), json!(true)));
                 assert_eq!(p["review_binding"], json!({"kind":"task_files","paths":["legacy.txt","scripts/check.sh"]}));
                 // Without a trustworthy manifest only the recorded writes are listed, and it says so.

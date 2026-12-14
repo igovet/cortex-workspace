@@ -959,6 +959,12 @@ pub const BRIEF_CHARS: usize = 12_000;
 /// Reduced parts become ids and counts, and `brief_budget` records
 /// `truncated: true`, the original size and what was reduced.
 pub fn bound(brief: &mut Value) {
+    if let Some(note) = brief["objective"]
+        .as_str()
+        .and_then(crate::lifecycle::worker_checks::command_citation_guidance)
+    {
+        brief["command_citations"] = json!(note);
+    }
     let size = |v: &Value| v.to_string().chars().count();
     let original = size(brief);
     if original <= BRIEF_CHARS {
@@ -1109,6 +1115,13 @@ pub fn extras(
             }
         }
         if let Some(plan) = crate::lifecycle::plan::plan_in_force(db, task)? {
+            if let Some(tools) = plan["tasks"]
+                .as_array()
+                .and_then(|tasks| tasks.iter().find(|n| n["id"] == node))
+                .and_then(|n| n.get("required_tools"))
+            {
+                v["required_tools"] = tools.clone();
+            }
             if let Some(context) = plan["tasks"]
                 .as_array()
                 .and_then(|tasks| tasks.iter().find(|n| n["id"] == node))
@@ -1181,6 +1194,26 @@ pub fn extras(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn objective_citations_keep_owner_text_and_explain_channel_scope() {
+        for objective in [
+            "Inspect lo_123456abcdef and lo_abcdef123456",
+            "Check native-command:0123456789ab-0123456789ab",
+        ] {
+            let mut brief = json!({"objective":objective});
+            bound(&mut brief);
+            assert_eq!(brief["objective"], objective);
+            let guidance = brief["command_citations"].as_str().unwrap();
+            for phrase in [
+                "read_report",
+                "command_status",
+                "explicitly authorized",
+                "Do not probe",
+            ] {
+                assert!(guidance.contains(phrase));
+            }
+        }
+    }
     fn file_headings(template: &str) -> Vec<String> {
         let text = std::fs::read_to_string(format!(
             "{}/../../report-templates/{template}.md",

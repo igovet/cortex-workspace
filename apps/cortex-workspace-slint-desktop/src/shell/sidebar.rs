@@ -168,6 +168,14 @@ pub struct SideItem {
     pub icon: &'static str,
     /// The mark's status colour (`st-ok`, `st-run`, ...; empty for the row's ink).
     pub tone: &'static str,
+    /// A flat Active work row's caption line (`.sb-row-meta`): its project.
+    pub caption: String,
+    /// A project row's signal (`.proj .sig`): the count of a badge, or the plain words
+    /// ("Offline") when `badge_icon` is empty; empty for none.
+    pub badge: String,
+    pub badge_icon: &'static str,
+    /// The signal's colour (`st-bad`, `st-warn`, `question` for the accent, `muted`).
+    pub badge_tone: &'static str,
 }
 
 impl SideItem {
@@ -191,7 +199,65 @@ impl SideItem {
             tile_index: 0,
             icon: "",
             tone: "",
+            caption: String::new(),
+            badge: String::new(),
+            badge_icon: "",
+            badge_tone: "",
         }
+    }
+}
+
+/// A project's signal (`signal` in selectors.ts `summaries`): Offline, else the first of
+/// its conflicts, the tasks that need the owner, those in review and those ready to
+/// finish, as a badge with an icon and a count. Returns (words, count, icon, tone).
+pub fn project_signal(
+    summary: &ProjectSummary,
+) -> Option<(&'static str, usize, &'static str, &'static str)> {
+    if summary.offline {
+        return Some(("Offline", 0, "", "muted"));
+    }
+    let active: Vec<&Arc<TaskView>> = summary
+        .views
+        .iter()
+        .filter(|view| view.column != ColumnId::Archive)
+        .collect();
+    let conflicts = active
+        .iter()
+        .filter(|view| {
+            view.presentation().conflict.is_some_and(|conflict| {
+                conflict != workspace_client_core::model::ConflictState::None
+            })
+        })
+        .count();
+    // `needsOwnerInSidebar`.
+    let needs_owner = active
+        .iter()
+        .filter(|view| {
+            !view.unknown
+                && view.column == ColumnId::Needs
+                && !matches!(
+                    view.task.status,
+                    Some(TaskStatus::Draft | TaskStatus::Done | TaskStatus::Paused)
+                )
+        })
+        .count();
+    let column = |id: ColumnId| active.iter().filter(|view| view.column == id).count();
+    let (review, merge) = (column(ColumnId::Review), column(ColumnId::Merge));
+    if conflicts > 0 {
+        let words = if conflicts == 1 {
+            "Conflict"
+        } else {
+            "Conflicts"
+        };
+        Some((words, conflicts, "alert", "st-bad"))
+    } else if needs_owner > 0 {
+        Some(("Needs you", needs_owner, "question", "question"))
+    } else if review > 0 {
+        Some(("In review", review, "eye", "st-warn"))
+    } else if merge > 0 {
+        Some(("Ready to finish", merge, "merge", "st-warn"))
+    } else {
+        None
     }
 }
 
@@ -636,9 +702,22 @@ fn project_items(
             if project == id && !matches!(scope, Scope::Sprint(_)));
     let (letter, colour) = tile(&summary.project.name, n);
     let mut spoken = vec![summary.project.name.clone()];
+    let signal = project_signal(summary);
+    if let Some((words, count, icon, _)) = signal {
+        spoken.push(if icon.is_empty() {
+            words.to_owned()
+        } else {
+            format!("{words} {count}")
+        });
+    }
     if cue {
         spoken.push("new updates".into());
     }
+    let (badge, badge_icon, badge_tone) = match signal {
+        Some((words, _, "", tone)) => (words.to_owned(), "", tone),
+        Some((_, count, icon, tone)) => (count.to_string(), icon, tone),
+        None => (String::new(), "", ""),
+    };
     out.push(SideItem {
         project: id.into(),
         spoken: spoken.join(", "),
@@ -648,6 +727,9 @@ fn project_items(
         expandable: has_live,
         tile: letter,
         tile_index: colour,
+        badge,
+        badge_icon,
+        badge_tone,
         ..SideItem::new(SideKind::Project, summary.project.name.clone())
     });
     if !(open && has_live) {
@@ -725,23 +807,37 @@ pub fn sidebar(client: &ClientIndex, route: &Route, prefs: &SidebarPrefs) -> Vec
             projects.sort_by(|a, b| b.at.unwrap_or(-1).cmp(&a.at.unwrap_or(-1)))
         }
     }
+    // Active work lists its tasks flat (`activeTasks`): the newest first, each with its
+    // project as a caption under the title.
+    if active {
+        let mut flat: Vec<Arc<TaskView>> = projects
+            .iter()
+            .filter_map(|summary| active_project(summary))
+            .flat_map(|tree| tree.views)
+            .collect();
+        flat.sort_by(|a, b| b.at.unwrap_or(-1).cmp(&a.at.unwrap_or(-1)));
+        if flat.is_empty() {
+            out.push(SideItem::new(SideKind::Empty, NO_ACTIVE));
+        }
+        for view in &flat {
+            out.push(SideItem {
+                caption: view.project.name.clone(),
+                ..task_item(view, false, view.owner_decision.is_some(), client, route)
+            });
+        }
+        return out;
+    }
     let shown: Vec<(Arc<ProjectSummary>, ProjectSummary)> = projects
         .into_iter()
-        .filter_map(|summary| {
-            let tree = if active {
-                active_project(&summary)?
-            } else {
-                summary.as_ref().clone()
-            };
-            Some((summary, tree))
+        .map(|summary| {
+            let tree = summary.as_ref().clone();
+            (summary, tree)
         })
         .collect();
     if shown.is_empty() {
         out.push(SideItem::new(
             SideKind::Empty,
-            if active {
-                NO_ACTIVE
-            } else if client.loaded() {
+            if client.loaded() {
                 NO_PROJECTS
             } else {
                 NOT_LOADED

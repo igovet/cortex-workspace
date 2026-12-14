@@ -142,16 +142,17 @@ pub(crate) fn reserve(
         if has_unresolved(db, project, draft)? {
             return refuse("worktree_uncertain");
         }
-        let row: Option<(String, i64, Option<String>, String)> = db.query_row(
-            "SELECT t.description,t.version,t.execution_id,o.options_json FROM workspace_tasks t
+        let row: Option<(String, i64, Option<String>)> = db.query_row(
+            "SELECT t.description,t.version,t.execution_id FROM workspace_tasks t
              JOIN workspace_task_options o USING(task_id) WHERE t.project_id=? AND t.task_id=?",
-             (project, draft), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+             (project, draft), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         ).optional()?;
-        let (title, version, execution, options) = row.ok_or(CoreError::Refused("task_not_found"))?;
+        let (title, version, execution) = row.ok_or(CoreError::Refused("task_not_found"))?;
         if command["expectedVersion"] != version.to_string() { return refuse("stale_version"); }
         if execution.is_some() { return refuse("busy"); }
         if !command["ownerEpoch"].is_null() { return refuse("stale_owner_epoch"); }
-        let options: Value = serde_json::from_str(&options)?;
+        let options = crate::workspace_task_options::read_tx(db, draft)?
+            .ok_or(CoreError::Refused("task_not_found"))?;
         if options["checkout"]["kind"] != "worktree" { return refuse("worktree_not_selected"); }
         if options.get("deletingSprint").is_some() { return refuse("sprint_deleting"); }
         super::saved_settings(&options)?;
@@ -320,6 +321,7 @@ pub(super) fn rework_checkout(
     target: Option<&str>,
     integrated: bool,
     replacement: &mut Option<(Worktree, Witness)>,
+    shared_reuse: &mut Option<(Worktree, Witness)>,
 ) -> CoreResult<Option<String>> {
     let root = key.checkout_root();
     let old = rows(db, &binding.task)?;
@@ -365,7 +367,36 @@ pub(super) fn rework_checkout(
         Some((tree, _, _)) => tree.base_sha.clone(),
         None => checkout::rework_base(root, target, old.is_none())?,
     };
-    if old.is_some() {
+    // The first reopened member of a landed sprint provisions its next
+    // checkout. Subsequent members join the same live binding. Keep a borrowed
+    // checkout out of replacement: only a fresh provision may be compensated
+    // after a failed transaction.
+    if integrated && old.is_some() {
+        let sprint: Option<String> = db
+            .query_row(
+                "SELECT json_extract(options_json,'$.sprintWorktree.sprintId')
+             FROM workspace_task_options WHERE task_id=?",
+                [&binding.draft],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        if let Some(sprint) = sprint {
+            if let Some((tree, witness)) =
+                shared_binding_on(db, project, &sprint, &binding.draft, true)?
+            {
+                if old
+                    .as_ref()
+                    .is_some_and(|(previous, _)| previous.id == tree.id)
+                {
+                    return refuse("worktree_unavailable");
+                }
+                tree.verify(root, &witness)?;
+                *shared_reuse = Some((tree, witness));
+            }
+        }
+    }
+    if old.is_some() && shared_reuse.is_none() {
         let mut worktree = checkout::plan_at(
             root,
             machine,
@@ -381,6 +412,8 @@ pub(super) fn rework_checkout(
         *replacement = Some((worktree, witness));
         let (worktree, witness) = replacement.as_ref().unwrap();
         worktree.verify_initial(root, witness)?;
+    }
+    if let Some((worktree, _)) = replacement.as_ref().or(shared_reuse.as_ref()) {
         one(db.execute(
             "UPDATE task_workspaces SET workspace_root=? WHERE task_id=?",
             (worktree.path.to_str(), &binding.task),
@@ -391,6 +424,11 @@ pub(super) fn rework_checkout(
     if integrated && checkout::rework_base(root, target, old.is_none())? != base {
         return refuse("rework_target_changed");
     }
+    // The target may have advanced since the first member reopened. The
+    // checkout still starts at the shared round's witnessed base.
+    let base = shared_reuse
+        .as_ref()
+        .map_or(base, |(tree, _)| tree.base_sha.clone());
     one(db.execute(
         "UPDATE workspace_task_options SET options_json=json_set(options_json,'$.baseRevision',?) WHERE task_id=?",
         (&base, &binding.draft),
@@ -980,31 +1018,38 @@ pub(crate) fn shared_binding(
     sprint: &str,
     draft: &str,
 ) -> CoreResult<Option<(Worktree, Witness)>> {
-    store.read(|db| {
-        if !installed(db)? {
-            return Ok(None);
-        }
-        let row: Option<(String, String)> = db
-            .query_row(
-                "SELECT s.plan_json,s.witness_json FROM native_worktree_starts s
+    store.read(|db| shared_binding_on(db, project, sprint, draft, false))
+}
+
+fn shared_binding_on(
+    db: &Connection,
+    project: &str,
+    sprint: &str,
+    draft: &str,
+    require_active: bool,
+) -> CoreResult<Option<(Worktree, Witness)>> {
+    if !installed(db)? {
+        return Ok(None);
+    }
+    let task: Option<String> = db
+        .query_row(
+            "SELECT s.runtime_task_id FROM native_worktree_starts s
              JOIN workspace_task_options o ON o.task_id=s.draft_id
              WHERE s.project_id=? AND s.state='bound' AND s.draft_id<>?
               AND json_extract(o.options_json,'$.sprintWorktree.sprintId')=?
-              AND COALESCE(json_extract(s.close_cleanup,'$.status'),'')<>'removed'
-              AND COALESCE(json_extract(s.purge_cleanup,'$.status'),'')<>'removed'
-             ORDER BY s.rowid LIMIT 1",
-                (project, draft, sprint),
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        row.map(|(plan, witness)| {
-            Ok((
-                serde_json::from_str(&plan)?,
-                serde_json::from_str(&witness)?,
-            ))
-        })
-        .transpose()
-    })
+              AND s.purge_cleanup IS NULL
+              AND (s.close_cleanup IS NULL OR (NOT ?
+                   AND json_extract(s.close_cleanup,'$.status')='retained'
+                   AND COALESCE(json_extract(s.close_cleanup,'$.afterMerge'),0)=0))
+             ORDER BY s.close_cleanup IS NOT NULL, s.rowid LIMIT 1",
+            (project, draft, sprint, require_active),
+            |r| r.get(0),
+        )
+        .optional()?;
+    match task {
+        Some(task) => rows(db, &task),
+        None => Ok(None),
+    }
 }
 
 /// Another bound member of the same shared worktree has not released it yet.
@@ -1012,9 +1057,10 @@ fn shared_in_use(db: &Connection, project: &str, draft: &str, path: &Path) -> Co
     Ok(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM native_worktree_starts s
          JOIN workspace_task_options o ON o.task_id=s.draft_id
+         JOIN task_workspaces w ON w.task_id=s.runtime_task_id
          WHERE s.project_id=? AND s.state='bound' AND s.draft_id<>?
           AND json_extract(o.options_json,'$.sprintWorktree.sprintId') IS NOT NULL
-          AND json_extract(s.plan_json,'$.path')=?
+          AND w.workspace_root=?
           AND s.close_cleanup IS NULL AND s.purge_cleanup IS NULL)",
         (project, draft, path.to_str()),
         |r| r.get(0),

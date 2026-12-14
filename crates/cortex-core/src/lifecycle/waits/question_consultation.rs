@@ -1,13 +1,13 @@
 //! A worker's proposed owner question and the exact scoped coordinator disposition.
-use super::{QuestionPresentation, field, question_payload};
+use super::{field, question_payload, QuestionPresentation};
 use crate::{
-    CoreError, CoreResult,
     channels::Identity,
     error::refuse,
     lifecycle::{domain, event_tx, request_digest, request_tx},
+    CoreError, CoreResult,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 const REQUESTED: &str = "WORKER_QUESTION_CONSULTATION_REQUESTED";
 const SETTLED: &str = "WORKER_QUESTION_CONSULTATION_SETTLED";

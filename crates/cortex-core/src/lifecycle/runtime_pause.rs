@@ -117,13 +117,13 @@ pub fn pause_tx(db: &Transaction<'_>, task: &str, report: Report) -> CoreResult<
         &json!({"sessionUpdate":NOTICE,"noticeEventId":id.to_string(),"text":text}),
         &crate::now(),
     )?;
-    let blocker = domain::pause_record_tx(
+    let blocker =
+        domain::pause_record_tx(db, task, state, domain::PauseInitiator::Runtime, Some(id))?;
+    domain::apply_tx(
         db,
         task,
-        state,
-        domain::PauseInitiator::Runtime,
-        Some(id),
+        super::transition::task::Command::Pause,
+        blocker.as_deref(),
     )?;
-    domain::state_tx(db, task, TaskState::Paused, blocker.as_deref())?;
     Ok(Some(id))
 }

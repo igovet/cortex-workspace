@@ -55,9 +55,9 @@ fn questions(
         let id = record["question_id"].as_str().unwrap().to_owned();
         let (dedup, authored): (String, Option<String>) = db.query_row(
             "SELECT q.dedup_key,(SELECT json_extract(e.payload_json,'$.asked_by') FROM runtime_events e
-             WHERE e.task_id=q.task_id AND e.type='USER_QUESTION_REQUESTED' AND e.actor='runtime'
+             WHERE e.task_id=q.task_id AND e.type IN ('USER_QUESTION_REQUESTED','RUNTIME_DELIVERY_INPUT_REQUESTED') AND e.actor='runtime'
                AND json_extract(e.payload_json,'$.question_id')=q.id
-               AND (q.dedup_key GLOB 'obstacle:*' OR
+               AND (q.dedup_key GLOB 'obstacle:*' OR e.type='RUNTIME_DELIVERY_INPUT_REQUESTED' OR
                  (json_extract(e.payload_json,'$.asked_by')='coordinator' AND
                   (json_type(e.payload_json,'$.consultation_request')='text' OR
                    json_type(e.payload_json,'$.technical_recovery_request')='text')))

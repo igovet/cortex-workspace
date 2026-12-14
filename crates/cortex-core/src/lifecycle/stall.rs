@@ -6,13 +6,137 @@
 //! question is a dead end, never a wait. It records `STALL_DETECTED` and tries the
 //! runtime's next strategy: once per owner input it hands the task to the ordinary
 //! technical stop (`task_stalled`, the strategy ladder and a fresh continuation). A
-//! stall that recurs after that is paused by the runtime itself with its report
-//! (`retry::stall_pause_tx`); the owner is never asked. The caller decides whether the
+//! stall that recurs after that goes to the delivery decision when safe.
+//! The caller decides whether the
 //! task has a live driver in this process.
-use super::{domain, event_tx, liveness};
-use crate::{CoreResult, TaskState};
+use super::{automatic, domain, event_tx, liveness, waits};
+use crate::{CoreError, CoreResult, TaskState};
 use rusqlite::{Connection, Transaction};
-use serde_json::json;
+use serde_json::{json, Value};
+use std::collections::BTreeSet;
+
+/// A failed node may already belong to an owner decision, access action or
+/// external recheck even before a question card exists.
+pub(super) fn obstacle_pending(db: &Connection, task: &str) -> CoreResult<bool> {
+    Ok(super::obstacles::pending_handoff(db, task)?
+        || db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pending_questions WHERE task_id=? AND status='open')",
+            [task],
+            |row| row.get::<_, bool>(0),
+        )?)
+}
+
+/// A parked consumer cannot make progress on its own if its producer is one
+/// of the exhausted nodes or depends on one. Other waits still take priority.
+pub(crate) fn handoff_ready(
+    db: &Transaction<'_>,
+    task: &str,
+    revision: i64,
+    roots: &BTreeSet<String>,
+) -> CoreResult<bool> {
+    if roots.is_empty() {
+        return Ok(false);
+    }
+    let stage = if domain::task_tx(db, task)?.0 == TaskState::Reviewing {
+        "review"
+    } else {
+        "execution"
+    };
+    let graph = crate::scheduler::ready_graph(db, task, revision, stage)?;
+    if roots.iter().any(|id| {
+        !graph
+            .nodes
+            .iter()
+            .any(|node| &node.id == id && matches!(node.status.as_str(), "pending" | "failed"))
+    }) {
+        return Ok(false);
+    }
+    let mut blocked = roots.clone();
+    for node in graph.ready {
+        if !crate::scheduler::retry::exhausted(db, task, revision, &node)? {
+            return Ok(false);
+        }
+        blocked.insert(node);
+    }
+    loop {
+        let before = blocked.len();
+        for node in &graph.nodes {
+            if node.status == "pending" && node.dependencies.iter().any(|d| blocked.contains(d)) {
+                blocked.insert(node.id.clone());
+            }
+        }
+        if blocked.len() == before {
+            break;
+        }
+    }
+    replanning_ready(db, task, |w| {
+        w["status"] == "parked"
+            && (w["node_id"].as_str().is_some_and(|id| roots.contains(id))
+                || (w["decision"] == "linked"
+                    && w["producer"]
+                        .as_str()
+                        .is_some_and(|producer| blocked.contains(producer))))
+    })
+}
+
+fn replanning_ready(
+    db: &Transaction<'_>,
+    task: &str,
+    included: impl Fn(&Value) -> bool,
+) -> CoreResult<bool> {
+    if automatic::held(db, task)?
+        || obstacle_pending(db, task)?
+        || domain::owner_stop_unhandled_tx(db, task)?
+        || domain::coordinator_stop_pending(db, task)?
+        || !super::steering::pending(db, task)?.is_empty()
+        || waits::holds_automatic_continuation(db, task)?
+        || crate::workspace::worktrees::assignments::planning_wait_pending(db, task)?
+        || crate::scheduler::policy::peer_task_wait::held(db, task)?
+        || crate::scheduler::policy::peer_yield::held(db, task)?
+        || db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM task_stopped WHERE task_id=?1)
+            OR EXISTS(SELECT 1 FROM runtime_nodes n JOIN runtime_tasks t USING(task_id)
+                WHERE n.task_id=?1 AND n.revision=t.revision AND n.status='running')",
+            [task],
+            |row| row.get::<_, bool>(0),
+        )?
+    {
+        return Ok(false);
+    }
+    let revision = domain::task_tx(db, task)?.1;
+    if waits::projection_tx(db, task)?.iter().any(|w| {
+        w["revision"] == revision
+            && w["kind"] == "dependency"
+            && matches!(w["status"].as_str(), Some("signalled" | "parked"))
+            && !included(w)
+    }) {
+        return Ok(false);
+    }
+    use super::effects::{self, Purpose, Verdict};
+    match automatic::require_processes_gone(db, task) {
+        Err(CoreError::Refused("lost_worker_termination_unconfirmed")) => return Ok(false),
+        other => other?,
+    }
+    Ok(domain::recovery_cancellations_tx(db, task)?.1.is_empty()
+        && effects::assess(db, task, Purpose::Delivery)? != Verdict::Blocked)
+}
+
+pub(crate) fn unfinished(
+    db: &Connection,
+    task: &str,
+    revision: i64,
+    node: Option<&str>,
+) -> CoreResult<Vec<Value>> {
+    let mut query = db.prepare(
+        "SELECT node_id,objective,status FROM runtime_nodes
+        WHERE task_id=?1 AND revision=?2 AND (?3 IS NULL OR node_id=?3)
+        AND status NOT IN ('completed','cancelled') ORDER BY node_id LIMIT 12",
+    )?;
+    let rows = query.query_map((task,revision,node),|r|Ok(json!({
+        "id":r.get::<_,String>(0)?,"statement":r.get::<_,String>(1)?,"status":r.get::<_,String>(2)?
+    })))?.collect::<Result<Vec<_>,_>>()?;
+    Ok(rows)
+}
 
 /// Seconds without any recorded event before a task with no driver, no recorded wait
 /// and no open question is stalled.
@@ -50,7 +174,10 @@ pub fn stalled(db: &Connection, task: &str, now: i64, threshold: i64) -> CoreRes
     // Executing: the liveness verdict names a recorded wait (question, action, the
     // retry-limit hold) that already shows the owner who acts next.
     if state == TaskState::Executing
-        && !matches!(liveness::verdict(db, task)?, liveness::Verdict::Violation(_))
+        && !matches!(
+            liveness::verdict(db, task)?,
+            liveness::Verdict::Violation(_)
+        )
     {
         return Ok(false);
     }
@@ -61,13 +188,8 @@ pub fn stalled(db: &Connection, task: &str, now: i64, threshold: i64) -> CoreRes
 }
 
 /// Record the stall and apply the runtime's decision: the technical stop once per owner
-/// input, then its own pause. Returns whether the task was stopped or paused.
-pub fn detect_tx(
-    db: &Transaction<'_>,
-    task: &str,
-    now: i64,
-    threshold: i64,
-) -> CoreResult<bool> {
+/// input, then the delivery decision. Returns whether the runtime acted.
+pub fn detect_tx(db: &Transaction<'_>, task: &str, now: i64, threshold: i64) -> CoreResult<bool> {
     if !stalled(db, task, now, threshold)? {
         return Ok(false);
     }
@@ -83,6 +205,10 @@ pub fn detect_tx(
         (task, STALL_EVENT),
         |r| r.get(0),
     )?;
+    if !replanning_ready(db, task, |_| false)? {
+        return Ok(false);
+    }
+    let graph = liveness::graph_state(db, task)?;
     let mut stopped = false;
     if !stopped_before {
         db.execute_batch("SAVEPOINT stall_stop")?;
@@ -99,13 +225,25 @@ pub fn detect_tx(
         task,
         STALL_EVENT,
         json!({"state":state.as_str(),"revision":revision,"idle_seconds":idle,
-            "threshold_seconds":threshold,"graph":liveness::graph_state(db, task)?,
-            "action":if stopped {"technical_stop"} else {"runtime_pause"}}),
+            "threshold_seconds":threshold,"graph":graph,
+            "action":if stopped {"technical_stop"} else if stopped_before {"delivery_decision"} else {"runtime_pause"}}),
     )?;
     if stopped {
         return Ok(true);
     }
-    crate::scheduler::retry::stall_pause_tx(db, task, "", "stall")
+    if !stopped_before {
+        return crate::scheduler::retry::stall_pause_tx(db, task, "", "stall");
+    }
+    crate::scheduler::retry::stall_delivery_tx(
+        db,
+        task,
+        "",
+        "stall",
+        Some(json!({
+            "revision":revision,"state":state,"idle_seconds":idle,"threshold_seconds":threshold,
+            "graph":graph,"undelivered":unfinished(db, task, revision, None)?
+        })),
+    )
 }
 
 /// One pass for a task without a live driver: the dependency decision that ended
@@ -117,7 +255,7 @@ pub fn sweep_tx(db: &Transaction<'_>, task: &str, now: i64, threshold: i64) -> C
 }
 
 /// After the owner resumed a task: a decision that already ended without progress is
-/// replanned or paused now, never restarted into the same loop.
+/// replanned or routed now, never restarted into the same loop.
 pub fn on_resume_tx(db: &Transaction<'_>, task: &str) -> CoreResult<bool> {
     super::waits::dependency::no_progress_tx(db, task)
 }

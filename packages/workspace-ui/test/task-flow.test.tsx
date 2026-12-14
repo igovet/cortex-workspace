@@ -567,7 +567,7 @@ describe("the runtime's feed as a conversation", () => {
     expect(out).toEqual([
       { id: "history:h1:1", kind: "cortex", text: "Looking.", at: Date.parse("2026-11-05T10:00:01Z") },
       // A worker launch reads in the Workers card, so the fold does not repeat it.
-      { id: "history:h2:1", kind: "fold", text: "Worked 3s, read 2 files, 1 tool call needs attention", steps: ["Read ×2"] },
+      { id: "history:h2:1", kind: "fold", text: "Worked 3s, performed 2 reads, 1 tool call needs attention", steps: ["Read ×2"] },
       { id: "history:h10:1", kind: "cortex", text: "Done.", at: Date.parse("2026-11-05T10:00:10Z") },
     ]);
   });
@@ -862,11 +862,13 @@ describe("checks in Work details", () => {
     const checksFold = all<HTMLDetailsElement>(".work-dock:not([hidden]) details").find(fold => fold.querySelector("summary")?.textContent?.includes("Checks · v1"))!;
     checksFold.querySelector("summary")!.click(); await settled();
     expect(checksFold.open).toBe(true);
-    const rows = [...checksFold.querySelectorAll('[aria-label="Not passed"] .l-row')];
-    expect(rows.map(row => row.querySelector(".l-row-t")?.textContent)).toEqual(["Visual review", "Link check"]);
-    expect(rows[0].textContent).toContain("Unverified, recorded by runtime");
-    expect(rows[1].textContent).toContain("No browser on this machine");
-    expect(rows[1].textContent).toContain("Not run");
+    const unverified = [...checksFold.querySelectorAll('[aria-label="Unverified"] .l-row')];
+    const notRun = [...checksFold.querySelectorAll('[aria-label="Not run"] .l-row')];
+    expect(unverified.map(row => row.querySelector(".l-row-t")?.textContent)).toEqual(["Visual review"]);
+    expect(notRun.map(row => row.querySelector(".l-row-t")?.textContent)).toEqual(["Link check"]);
+    expect(unverified[0].textContent).toContain("Unverified, recorded by runtime");
+    expect(notRun[0].textContent).toContain("No browser on this machine");
+    expect(notRun[0].textContent).toContain("Not run");
   });
 
   it("keeps a check row a row and a checkbox a square, though the mockups name both .chk", () => {

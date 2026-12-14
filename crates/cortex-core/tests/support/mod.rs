@@ -37,6 +37,81 @@ pub fn count(store: &Store, table: &str) -> i64 {
 /// Submit a synthetic provider's explicit decision through the real scoped
 /// channel in policy tests that check the owner response after consultation.
 #[allow(dead_code)]
+pub fn coordinator_repairs_recovery(
+    db: &rusqlite::Transaction<'_>,
+    task: &str,
+) -> cortex_core::CoreResult<cortex_core::TaskState> {
+    coordinator_retries_with_guidance(db, task, "Use the retained reports to split the remaining implementation into independently verifiable nodes; preserve completed results and every original outcome.")
+}
+
+#[allow(dead_code)]
+pub fn coordinator_retries_with_guidance(
+    db: &rusqlite::Transaction<'_>,
+    task: &str,
+    reason: &str,
+) -> cortex_core::CoreResult<cortex_core::TaskState> {
+    use cortex_core::{
+        channels::{self, Principal},
+        lifecycle::automatic::{self, ConsultationAdmission, ConsultationDecision},
+        ownership::OwnerEpoch,
+    };
+    let owner = db.query_row(
+        "SELECT owner_ref,epoch FROM task_owners WHERE task_id=?",
+        [task],
+        |r| {
+            Ok(OwnerEpoch {
+                owner: r.get(0)?,
+                epoch: r.get(1)?,
+            })
+        },
+    )?;
+    let owed = automatic::owed(db, task)?.expect("pending technical stop");
+    let ConsultationAdmission::Run(admission) =
+        automatic::admit_consultation_tx(db, task, owed.event)?
+    else {
+        panic!("technical stop was not eligible for consultation");
+    };
+    let request = format!("stop:{}:{admission}", owed.event);
+    let channel = channels::issue_tx(
+        db,
+        task,
+        &owner,
+        Principal::TechnicalRecovery {
+            request: &request,
+            action: "retry",
+        },
+    )?;
+    channels::bind_session_tx(db, &channel, "fixture-coordinator")?;
+    let identity = channels::authenticate(db, &channel.channel_id, channel.secret(), true)?;
+    if automatic::consultation_is_coordinator_recovery(&owed.evidence) {
+        let refused = channels::record_technical_recovery_tx(
+            db,
+            &identity,
+            &channel.channel_id,
+            &serde_json::json!({"decision":"ask_owner","reason":"Ask to continue","question":{}}),
+        )
+        .unwrap_err();
+        assert_eq!(
+            refused.code(),
+            cortex_core::lifecycle::owner_gate::PROCESS_MATTER
+        );
+    }
+    channels::record_technical_recovery_tx(
+        db,
+        &identity,
+        &channel.channel_id,
+        &serde_json::json!({"decision":"retry","reason":reason}),
+    )?;
+    channels::revoke_tx(db, &channel.channel_id)?;
+    db.execute(
+        "UPDATE delegation_provisioning SET status='terminated' WHERE channel_id=?",
+        [&channel.channel_id],
+    )?;
+    automatic::finish_consultation_tx(db, task, owed.event, ConsultationDecision::Retry)?;
+    Ok(cortex_core::lifecycle::domain::task_tx(db, task)?.0)
+}
+
+#[allow(dead_code)]
 pub fn coordinator_asks_for_recovery(
     db: &rusqlite::Transaction<'_>,
     task: &str,
@@ -81,20 +156,24 @@ pub fn coordinator_asks_for_recovery(
     let no_progress = actions.contains(&"pause");
     let retry_only =
         actions.len() == 3 && owed.evidence["reason"] != "goal_not_met" && !no_progress;
-    let labels = |action| {
-        match (action, ru) {
+    let labels = |action| match (action, ru) {
         ("retry_now", false) if path => "Retry now: re-check the current project folder once",
         ("retry_now", false) if retry_only => "Retry now: continue on the current approach",
         ("retry_now", false) => "Retry now: start a new round of every strategy",
-        ("git_setup", false) => "Set up Git: initialize Git here, ignore generated folders, then re-check once",
-        ("other_approach", false) => "Another approach: describe in your answer what to do differently",
-        ("accept_unverified", false) => "Accept unverified: record this as not verified and finish the task",
+        ("git_setup", false) => {
+            "Set up Git: initialize Git here, ignore generated folders, then re-check once"
+        }
+        ("other_approach", false) => {
+            "Another approach: describe in your answer what to do differently"
+        }
+        ("accept_unverified", false) => {
+            "Accept unverified: record this as not verified and finish the task"
+        }
         ("pause", false) => "Pause until something outside changes",
         ("retry_once", false) => "Try once more",
         ("close_as_is", false) => "Close as is",
         ("retry_later", false) => "Retry later: try again automatically in 30 minutes",
         _ => panic!("missing fixture label for {action}"),
-    }
     };
     let options = actions
         .into_iter()
@@ -148,4 +227,144 @@ pub fn with_goal(plan: &serde_json::Value) -> serde_json::Value {
         }
     }
     plan
+}
+
+/// A scripted coordinator selects a strategy through the real admitted tool.
+#[allow(dead_code)]
+pub fn coordinator_selects_strategy(
+    db: &rusqlite::Transaction<'_>,
+    task: &str,
+    strategy: &str,
+    reason: &str,
+) -> cortex_core::CoreResult<()> {
+    use cortex_core::lifecycle::automatic::{self, ConsultationAdmission};
+    let owed = automatic::owed(db, task)?.expect("strategy decision");
+    let ConsultationAdmission::Run(admission) =
+        automatic::admit_consultation_tx(db, task, owed.event)?
+    else {
+        panic!("no decision admission")
+    };
+    select_admitted_strategy(db, task, owed.event, admission, strategy, reason)
+}
+
+/// Older versions admitted another consultation after an uncertain command.
+/// Reconstruct only that obsolete admission. The channel, decision and receipt
+/// still go through their normal transaction paths.
+#[allow(dead_code)]
+pub fn legacy_coordinator_selects_strategy(
+    db: &rusqlite::Transaction<'_>,
+    task: &str,
+    strategy: &str,
+    reason: &str,
+) -> cortex_core::CoreResult<()> {
+    use cortex_core::lifecycle::{automatic, event_tx};
+    let owed = automatic::owed(db, task)?.expect("prior strategy decision");
+    let status = &owed.evidence["technical_consultation"];
+    if status["attempts"] == 0 {
+        return coordinator_selects_strategy(db, task, strategy, reason);
+    }
+    assert!(status["active"].is_null());
+    assert_eq!(status["last_reason"], "consultation_effects_uncertain");
+    let admission = event_tx(
+        db,
+        task,
+        "AUTOMATIC_TECHNICAL_CONSULTATION_STARTED",
+        serde_json::json!({"continuation_event":owed.event}),
+    )?;
+    select_admitted_strategy(db, task, owed.event, admission, strategy, reason)
+}
+
+fn select_admitted_strategy(
+    db: &rusqlite::Transaction<'_>,
+    task: &str,
+    event: i64,
+    admission: i64,
+    strategy: &str,
+    reason: &str,
+) -> cortex_core::CoreResult<()> {
+    use cortex_core::{
+        channels::{self, Principal},
+        lifecycle::automatic::{self, ConsultationDecision},
+    };
+    let request = format!("stop:{event}:{admission}");
+    let owner = db.query_row(
+        "SELECT owner_ref,epoch FROM task_owners WHERE task_id=?",
+        [task],
+        |r| {
+            Ok(cortex_core::ownership::OwnerEpoch {
+                owner: r.get(0)?,
+                epoch: r.get(1)?,
+            })
+        },
+    )?;
+    let c = channels::issue_tx(
+        db,
+        task,
+        &owner,
+        Principal::TechnicalRecovery {
+            request: &request,
+            action: "retry",
+        },
+    )?;
+    channels::bind_session_tx(db, &c, "fixture-strategy-decision")?;
+    let identity = channels::authenticate(db, &c.channel_id, c.secret(), true)?;
+    channels::record_technical_recovery_tx(
+        db,
+        &identity,
+        &c.channel_id,
+        &serde_json::json!({"decision":"retry","strategy":strategy,"reason":reason}),
+    )?;
+    channels::revoke_tx(db, &c.channel_id)?;
+    db.execute(
+        "UPDATE delegation_provisioning SET status='terminated' WHERE channel_id=?",
+        [&c.channel_id],
+    )?;
+    automatic::finish_consultation_tx(db, task, event, ConsultationDecision::Retry)
+}
+
+/// Exercise the owner-routing authoring limit and the ordinary free-text answer.
+#[allow(dead_code)]
+pub fn answer_delivery_input(
+    db: &rusqlite::Transaction<'_>,
+    task: &str,
+) -> cortex_core::CoreResult<()> {
+    use cortex_core::lifecycle::{automatic, domain, question_routing as routing, waits};
+    let owner = db.query_row(
+        "SELECT owner_ref,epoch FROM task_owners WHERE task_id=?",
+        [task],
+        |r| {
+            Ok(cortex_core::ownership::OwnerEpoch {
+                owner: r.get(0)?,
+                epoch: r.get(1)?,
+            })
+        },
+    )?;
+    assert!(routing::pending(db, task)?);
+    for _ in 0..automatic::CONSULTATION_ATTEMPT_LIMIT {
+        db.execute("UPDATE runtime_events SET created_at='2001-01-01T00:00:00Z' WHERE task_id=? AND type='OWNER_ROUTING_QUESTION_SETTLED'", [task])?;
+        let request = routing::begin(db, task, &owner)?.unwrap();
+        assert_eq!(request.packet["kind"], "technical_delivery_scope");
+        routing::settle(db, task, &owner, &request.key, "provider_unavailable")?;
+    }
+    assert!(!routing::pending(db, task)?);
+    assert!(routing::begin(db, task, &owner)?.is_none());
+    let id: String = db.query_row(
+        "SELECT id FROM pending_questions WHERE task_id=? AND status='open' AND options_json='[]'",
+        [task],
+        |r| r.get(0),
+    )?;
+    assert!(waits::answer_tx(
+        db,
+        task,
+        &id,
+        "Use the supplied acceptance criteria for the local deliverable.",
+        "text",
+        None
+    )?);
+    assert_eq!(
+        domain::task_tx(db, task)?.0,
+        cortex_core::TaskState::Planning
+    );
+    assert!(!waits::answer_tx(db, task, &id, "Duplicate", "text", None)?);
+    Ok(())
 }

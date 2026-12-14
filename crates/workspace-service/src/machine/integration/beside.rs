@@ -4,7 +4,13 @@
 //! overlap, the owner's confirmation is recorded on the task (`merge.queuedSquash`) and
 //! the runtime runs the squash by itself once those files are released (see
 //! `native_driver::sprints::queued_squash`).
-use crate::machine::{context, git::Git, native::*, settings};
+use crate::machine::{
+    context,
+    git::Git,
+    ledger::{Begin, Intent},
+    native::*,
+    settings,
+};
 use serde_json::{json, Value};
 use std::{collections::BTreeSet, path::Path};
 
@@ -29,6 +35,7 @@ pub(super) struct Target<'a> {
     pub target: &'a str,
     pub source: &'a str,
     pub params: &'a Value,
+    pub record: &'a Value,
 }
 
 fn names(text: &str) -> Vec<String> {
@@ -80,7 +87,11 @@ pub(super) async fn admit(t: &Target<'_>, holder: &str, git: &mut Git) -> Result
         .into_keys()
         .collect();
     held.extend(dirty_paths);
-    let overlap: Vec<String> = files.iter().filter(|f| held.contains(*f)).cloned().collect();
+    let overlap: Vec<String> = files
+        .iter()
+        .filter(|f| held.contains(*f))
+        .cloned()
+        .collect();
     if overlap.is_empty() {
         return Ok(Admission::Beside(Beside { files }));
     }
@@ -96,8 +107,13 @@ pub(crate) fn waiting_text(target: &str, title: &str, files: usize) -> String {
 }
 
 fn queue(t: &Target<'_>, holder: &str, overlap: &[String]) -> Result<Value> {
-    let _lock = settings::Lock::new(t.state, "machine.lock")?;
+    let lock = settings::Lock::new(t.state, "machine.lock")?;
+    settings::idle(t.state, t.project, t.task, &lock)?;
     let mut product = crate::machine::native::product(t.state, t.project)?;
+    // Cancellation during the overlap checks must not create another confirmation.
+    if product["tasks"][t.task] != *t.record {
+        return Err(super::stale());
+    }
     let title = product["tasks"][holder]["title"]
         .as_str()
         .filter(|s| !s.is_empty())
@@ -105,19 +121,47 @@ fn queue(t: &Target<'_>, holder: &str, overlap: &[String]) -> Result<Value> {
         .to_owned();
     let record = &mut product["tasks"][t.task]["merge"]["queuedSquash"];
     let fresh = record["state"] != "waiting";
+    // Consume the owner's delivery key before publishing the queue. The key
+    // for the eventual Git dispatch is separate and remains unused while held.
+    let owner = if fresh {
+        if !t.params["requestId"].is_string() {
+            return Err(super::malformed());
+        }
+        match Intent::begin_locked(
+            t.state,
+            "product.integrate",
+            t.project,
+            Some(t.root),
+            t.params,
+            &lock,
+        )? {
+            Begin::Run(intent) => Some(intent),
+            Begin::Replay(_) => return Err(super::stale()),
+        }
+    } else {
+        None
+    };
     let reference = if fresh {
         format!("qs-{}", settings::unique())
     } else {
         record["ref"].as_str().unwrap_or_default().to_owned()
     };
     let text = waiting_text(t.target, &title, overlap.len());
-    *record = json!({"ref":reference,"state":"waiting","holder":holder,"holderTitle":title,
+    *record = json!({"ref":reference,"requestId":reference,"state":"waiting","holder":holder,"holderTitle":title,
         "files":overlap.len(),"paths":overlap.iter().take(20).collect::<Vec<_>>(),
         "targetBranch":t.target,"message":t.params["message"],
-        "deleteWorktree":t.params["deleteWorktree"],"digest":t.params["digest"],
+        "deleteWorktree":t.params["deleteWorktree"] != false,"digest":t.params["digest"],
         "text":text});
+    if let Some(reference) = t.params.get("finishConfirmation") {
+        record["finishConfirmation"] = reference.clone();
+        record["finishCycle"] = t.record["merge"]["finishUpdate"]["confirmation"]["cycle"].clone();
+    }
     settings::write_json(&product_path(t.state, t.project)?, &product)?;
-    if fresh {
+    if let Some(owner) = owner {
+        owner.finish_locked(
+            &json!({"ok":true,"result":{"queued":true,"queuedSquashRef":reference}}),
+            &lock,
+        )?;
         super::finish_update::record_decision(
             t.root,
             t.project,
@@ -126,8 +170,14 @@ fn queue(t: &Target<'_>, holder: &str, overlap: &[String]) -> Result<Value> {
                 "files":overlap.len(),"targetBranch":t.target}),
         );
     }
-    Ok(json!({"done":false,"queued":true,"holder":holder,"holderTitle":title,
-        "files":overlap.len(),"reason":text}))
+    Ok(queued_reply(
+        &product["tasks"][t.task]["merge"]["queuedSquash"],
+    ))
+}
+
+fn queued_reply(queued: &Value) -> Value {
+    json!({"done":false,"queued":true,"holder":queued["holder"],"holderTitle":queued["holderTitle"],
+        "files":queued["files"],"reason":queued["text"]})
 }
 
 /// The queued squash of a task that still waits, if any.
@@ -136,24 +186,175 @@ pub(crate) fn waiting(record: &Value) -> Option<&Value> {
     (queued["state"] == "waiting" && queued["ref"].is_string()).then_some(queued)
 }
 
-/// Release the queued squash `reference` (the runtime could not run it), recording why.
+/// One confirmed squash has one ledger identity, however many times its files
+/// are checked. A wait never consumes this dispatch key.
+pub(crate) fn request(task: &str, queued: &Value) -> Value {
+    let mut params = json!({"taskId":task,"method":"squash","confirmed":true,
+        "digest":queued["digest"],"targetBranch":queued["targetBranch"],
+        "message":queued["message"],"deleteWorktree":queued["deleteWorktree"],
+        "queuedSquashRef":queued["ref"],"requestId":queued["requestId"]});
+    if let Some(reference) = queued.get("finishConfirmation") {
+        params["finishConfirmation"] = reference.clone();
+    }
+    params
+}
+
+fn recorded(
+    root: &Path,
+    state: &Path,
+    project: &str,
+    task: &str,
+    queued: &Value,
+    lock: &settings::Lock,
+) -> Result<Option<Value>> {
+    if queued["requestId"] != queued["ref"] {
+        // Older queues used a different, unrecorded key on each pass.
+        return Err(refuse(
+            "outcome_unknown",
+            "Check Git history before continuing.",
+        ));
+    }
+    Intent::existing_locked(
+        state,
+        "product.integrate",
+        project,
+        Some(root),
+        &request(task, queued),
+        lock,
+    )
+}
+
+/// Reconcile before inspecting Git, which may have changed during a previous
+/// dispatch. The same record is compared again when queueing or claiming.
+pub(super) fn resume(
+    root: &Path,
+    state: &Path,
+    project: &str,
+    record: &Value,
+    params: &Value,
+) -> Result<Option<Value>> {
+    let task = params["taskId"].as_str().ok_or_else(super::malformed)?;
+    let lock = settings::Lock::new(state, "machine.lock")?;
+    if params.get("queuedSquashRef").is_none() {
+        let Some(reply) = Intent::existing_locked(
+            state,
+            "product.integrate",
+            project,
+            Some(root),
+            params,
+            &lock,
+        )?
+        else {
+            return Ok(None);
+        };
+        if reply["result"]["queued"] != true {
+            // A completed, nonqueued update may have withdrawn acceptance.
+            // Leave its normal result checks ahead of replay at Git admission.
+            // An unresolved dispatch must stop before any checkout inspection.
+            return Ok((reply["code"] == "outcome_unknown").then_some(reply));
+        }
+        // A redelivered owner command may report its own still-waiting
+        // confirmation. It can never create a second one or run Git.
+        let saved = crate::machine::native::product(state, project)?;
+        let queued = waiting(&saved["tasks"][task])
+            .filter(|q| q["ref"] == reply["result"]["queuedSquashRef"])
+            .ok_or_else(super::stale)?;
+        if let Some(prior) = recorded(root, state, project, task, queued, &lock)? {
+            return Ok(Some(prior));
+        }
+        return Ok(Some(envelope(Ok(queued_reply(queued)))));
+    }
+    let saved = crate::machine::native::product(state, project)?;
+    let queued = waiting(&saved["tasks"][task]).ok_or_else(super::stale)?;
+    if saved["tasks"][task] != *record
+        || !record["archive"].is_null()
+        || !record["archiveHold"].is_null()
+        || record["purged"] == true
+        || *params != request(task, queued)
+    {
+        return Err(super::stale());
+    }
+    recorded(root, state, project, task, queued, &lock)
+}
+
+fn unconfirmed(reason: &str) -> bool {
+    reason.ends_with("_unknown")
+        || reason.ends_with("_unconfirmed")
+        || reason.ends_with("_timeout")
+        || matches!(
+            reason,
+            "unknown_outcome"
+                | "index_restore_failed"
+                | "machine_tool_failed"
+                | "machine_tool_cancelled"
+                | "machine_refused"
+                | "squash_not_completed"
+        )
+}
+
+/// Older queues were also marked released when dispatch could not be confirmed.
+pub(in crate::machine) fn unresolved(queued: &Value) -> bool {
+    !queued.is_null()
+        && !(queued["state"] == "used"
+            || queued["state"] == "released" && !queued["reason"].as_str().is_some_and(unconfirmed))
+}
+
+/// A queue record by itself carries no active merge after release or success.
+/// Keep all other merge metadata and unresolved outcomes under the usual guards.
+pub(in crate::machine) fn history_only(record: &Value) -> bool {
+    let merge = &record["merge"];
+    merge.as_object().is_some_and(|fields| fields.len() == 1)
+        && !merge["queuedSquash"].is_null()
+        && !unresolved(&merge["queuedSquash"])
+        && (record["conflict"].is_null() || record["conflict"] == "none")
+}
+
+/// Release a runtime refusal, or withdraw an undispatched confirmation when
+/// the owner cancels (`failure` is absent).
 pub(crate) fn release(
     root: &Path,
     state: &Path,
     project: &str,
     task: &str,
     reference: &str,
-    reason: &str,
+    failure: Option<&str>,
 ) -> Result<bool> {
+    let reason = failure.unwrap_or("You cancelled the queued merge");
     let released = {
-        let _lock = settings::Lock::new(state, "machine.lock")?;
+        let lock = settings::Lock::new(state, "machine.lock")?;
+        settings::idle(state, project, task, &lock)?;
         let mut product = crate::machine::native::product(state, project)?;
         let queued = &mut product["tasks"][task]["merge"]["queuedSquash"];
         if queued["ref"] != reference || queued["state"] != "waiting" {
             false
         } else {
-            queued["state"] = json!("released");
+            let prior = recorded(root, state, project, task, queued, &lock);
+            if failure.is_none() && !matches!(prior, Ok(None)) {
+                return Err(refuse(
+                    "outcome_unknown",
+                    "The merge may already have started. Check Git history before continuing.",
+                ));
+            }
+            let uncertain = match prior {
+                Err(_) => true,
+                Ok(Some(reply)) => reply["code"] == "outcome_unknown" || reply["ok"] != false,
+                Ok(None) => false,
+            } || unconfirmed(reason);
+            queued["state"] = json!(if uncertain { "unknown" } else { "released" });
             queued["reason"] = json!(reason);
+            // Cancelling or refusing this queue must not let recovery pick up
+            // the same runtime acceptance and start another squash.
+            if let Some(reference) = queued["finishConfirmation"].as_str().map(str::to_owned) {
+                let cycle = queued["finishCycle"].clone();
+                let parent = &mut product["tasks"][task]["merge"]["finishUpdate"]["confirmation"];
+                if parent["state"] == "armed"
+                    && parent["ref"] == reference
+                    && parent["cycle"] == cycle
+                {
+                    parent["state"] = json!("released");
+                    parent["reason"] = json!(reason);
+                }
+            }
             settings::write_json(&product_path(state, project)?, &product)?;
             true
         }
@@ -177,22 +378,22 @@ pub(in crate::machine) fn cancel(
     state: &Path,
     params: &Value,
 ) -> Result<Value> {
-    let task = params["taskId"].as_str().unwrap_or_default();
-    let reference = {
-        let product = crate::machine::native::product(state, project)?;
-        waiting(&product["tasks"][task])
-            .and_then(|q| q["ref"].as_str().map(str::to_owned))
+    let task = params["taskId"].as_str().ok_or_else(super::malformed)?;
+    let reference = params["queuedSquashRef"]
+        .as_str()
+        .ok_or_else(super::malformed)?;
+    if !params["requestId"].is_string() {
+        return Err(super::malformed());
+    }
+    let intent = match Intent::begin(state, "product.integrate", project, Some(root), params)? {
+        Begin::Run(intent) => intent,
+        Begin::Replay(reply) => return crate::machine::integration_squash::replay(reply),
     };
-    let released = match reference {
-        Some(reference) => release(
-            root,
-            state,
-            project,
-            task,
-            &reference,
-            "You cancelled the queued merge",
-        )?,
-        None => false,
-    };
-    Ok(json!({"done":released,"released":released}))
+    let reply = envelope(match release(root, state, project, task, reference, None) {
+        Ok(true) => Ok(json!({"done":true,"released":true})),
+        Ok(false) => Err(super::stale()),
+        Err(error) => Err(error),
+    });
+    intent.finish(state, &reply)?;
+    crate::machine::integration_squash::replay(reply)
 }

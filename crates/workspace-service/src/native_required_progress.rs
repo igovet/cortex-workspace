@@ -41,12 +41,8 @@ pub(crate) fn compute(
             {
                 progress.insert("review_files".into(), files);
             }
-            let (unread, _) = crate::native_results::predecessor_reading(
-                store,
-                credential,
-                i,
-                &json!({}),
-            )?;
+            let (unread, _) =
+                crate::native_results::predecessor_reading(store, credential, i, &json!({}))?;
             if !unread.is_empty() {
                 progress.insert(
                     "predecessor_reports".into(),
@@ -104,7 +100,8 @@ pub(crate) fn attach(reply: &mut Value, progress: Value) {
         }
         _ => {
             if let Some(content) = reply["content"].as_array_mut() {
-                content.push(json!({"type":"text","text":format!("required_progress: {progress}")}));
+                content
+                    .push(json!({"type":"text","text":format!("required_progress: {progress}")}));
             }
         }
     }
@@ -120,7 +117,10 @@ mod tests {
         let mut json_reply = json!({"content":[{"type":"text","text":"{\"path\":\"a\"}"}],
             "structuredContent":{"path":"a"},"isError":false});
         attach(&mut json_reply, progress.clone());
-        assert_eq!(json_reply["structuredContent"]["required_progress"], progress);
+        assert_eq!(
+            json_reply["structuredContent"]["required_progress"],
+            progress
+        );
         let body: Value =
             serde_json::from_str(json_reply["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(body["required_progress"], progress);
@@ -130,7 +130,10 @@ mod tests {
             "structuredContent":{"path":"a"},"isError":false});
         attach(&mut plain, progress.clone());
         assert_eq!(plain["content"][0]["text"], "file body");
-        assert!(plain["content"][1]["text"].as_str().unwrap().contains("unread"));
+        assert!(plain["content"][1]["text"]
+            .as_str()
+            .unwrap()
+            .contains("unread"));
 
         let mut refused = json!({"content":[],"structuredContent":{"code":"x"},"isError":true});
         let before = refused.clone();

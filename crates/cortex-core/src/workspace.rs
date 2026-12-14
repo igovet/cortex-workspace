@@ -316,11 +316,9 @@ pub fn draft_attachments(
     task: &str,
 ) -> CoreResult<Value> {
     store.read(|db| {
-        let encoded: Option<String> = db
-            .query_row(
-                "SELECT o.options_json FROM workspace_task_options o
-             JOIN workspace_tasks t USING(task_id) JOIN workspace_projects p USING(project_id)
-             WHERE t.task_id=? AND p.project_id=? AND p.project_root=? AND p.activated_by=?",
+        let authorized: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM workspace_tasks t JOIN workspace_projects p USING(project_id)
+                 WHERE t.task_id=? AND p.project_id=? AND p.project_root=? AND p.activated_by=?)",
                 (
                     task,
                     project,
@@ -328,10 +326,10 @@ pub fn draft_attachments(
                     actor,
                 ),
                 |r| r.get(0),
-            )
-            .optional()?;
-        let options: Value =
-            serde_json::from_str(&encoded.ok_or(CoreError::Refused("task_not_found"))?)?;
+            )?;
+        if !authorized { return Err(CoreError::Refused("task_not_found")); }
+        let options = crate::workspace_task_options::read(db, task)?
+            .ok_or(CoreError::Refused("task_not_found"))?;
         let files = options
             .get("attachments")
             .cloned()
@@ -408,11 +406,9 @@ pub fn draft_settings(
     task: &str,
 ) -> CoreResult<Option<Value>> {
     store.read(|db| {
-        let encoded: Option<String> = db
-            .query_row(
-                "SELECT o.options_json FROM workspace_task_options o
-             JOIN workspace_tasks t USING(task_id) JOIN workspace_projects p USING(project_id)
-             WHERE t.task_id=? AND p.project_id=? AND p.project_root=? AND p.activated_by=?",
+        let authorized: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM workspace_tasks t JOIN workspace_projects p USING(project_id)
+                 WHERE t.task_id=? AND p.project_id=? AND p.project_root=? AND p.activated_by=?)",
                 (
                     task,
                     project,
@@ -420,10 +416,10 @@ pub fn draft_settings(
                     actor,
                 ),
                 |r| r.get(0),
-            )
-            .optional()?;
-        match encoded {
-            Some(encoded) => saved_settings(&serde_json::from_str(&encoded)?),
+            )?;
+        if !authorized { return Ok(None); }
+        match crate::workspace_task_options::read(db, task)? {
+            Some(options) => saved_settings(&options),
             None => Ok(None),
         }
     })
@@ -440,10 +436,11 @@ pub fn draft_worktree_selected(
     store.read(|db| {
         Ok(db
             .query_row(
-                "SELECT json_extract(o.options_json,'$.checkout.kind') IS 'worktree'
-         FROM workspace_task_options o JOIN workspace_tasks t USING(task_id)
-         JOIN workspace_projects p USING(project_id)
-         WHERE t.task_id=? AND p.project_id=? AND p.project_root=? AND p.activated_by=?",
+                "SELECT json_extract(options_json,'$.checkout.kind') IS 'worktree'
+         FROM workspace_task_options WHERE task_id=? AND EXISTS(
+           SELECT 1 FROM workspace_tasks t JOIN workspace_projects p USING(project_id)
+           WHERE t.task_id=workspace_task_options.task_id AND p.project_id=?
+             AND p.project_root=? AND p.activated_by=?)",
                 (task, project, store.key().checkout_root().to_str(), actor),
                 |r| r.get(0),
             )
@@ -1068,15 +1065,17 @@ fn admit_native_start(
         if worktree.is_none() {
             worktrees::check_request(db, project, actor, request, &digest, false)?;
         }
-        let row: Option<(String,i64,Option<String>,String)> = db.query_row(
-            "SELECT t.description,t.version,t.execution_id,o.options_json FROM workspace_tasks t
+        let row: Option<(String,i64,Option<String>)> = db.query_row(
+            "SELECT t.description,t.version,t.execution_id FROM workspace_tasks t
              JOIN workspace_task_options o USING(task_id) WHERE t.project_id=? AND t.task_id=?",
-            (project,draft), |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
-        let (goal,version,existing,options) = row.ok_or(CoreError::Refused("task_not_found"))?;
+            (project,draft), |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+        let (goal,version,existing) = row.ok_or(CoreError::Refused("task_not_found"))?;
+        let options = crate::workspace_task_options::read_tx(db, draft)?
+            .ok_or(CoreError::Refused("task_not_found"))?;
         if command["expectedVersion"] != version.to_string() { return refuse("stale_version"); }
         if existing.is_some() { return refuse("busy"); }
         if !command["ownerEpoch"].is_null() { return refuse("stale_owner_epoch"); }
-        let mut options: Value = serde_json::from_str(&options)?;
+        let mut options = options;
         if options.get("deletingSprint").is_some() {return refuse("sprint_deleting");}
         let inputs = crate::deliverables::ready(store, db, project, draft)?
             .map_err(|issue| CoreError::Refused(issue.code))?;
@@ -1137,8 +1136,7 @@ fn admit_native_start(
         if let Some(m) = event_options.as_object_mut() { m.remove("attachments"); }
         store.bind_task_checkout(db)?;
         db.execute("INSERT INTO tasks VALUES (?,?,?)", (&task,store.key().checkout_root().to_str(),crate::now()))?;
-        db.execute("INSERT INTO runtime_tasks(task_id,state,goal,created_at,updated_at) VALUES (?,'PLANNING',?,?,?)",
-            (&task,&goal,crate::now(),crate::now()))?;
+        let initial = crate::lifecycle::domain::insert_started_task_tx(db, &task, &goal)?;
         let owner = crate::ownership::acquire_tx(db,&task,actor,None)?;
         crate::lifecycle::event_tx(db,&task,"TASK_CREATED",json!({"execution_host":"rust"}))?;
         if let Some(designation) = options.get("projectReleaseQualification") {
@@ -1159,7 +1157,7 @@ fn admit_native_start(
             crate::lifecycle::sprint_planning::bind_tx(db, &task)?;
         }
         crate::routing::snapshot_tx(db, &task, store.key().checkout_root())?;
-        crate::lifecycle::event_tx(db,&task,"TASK_STATE_CHANGED",json!({"previous":"CREATED","state":"PLANNING"}))?;
+        crate::lifecycle::event_tx(db,&task,"TASK_STATE_CHANGED",json!({"previous":"CREATED","state":initial}))?;
         crate::lifecycle::event_tx(db,&task,"NATIVE_START_ADMITTED",json!({"draft":draft,"request":request,"goal":goal,"options":event_options}))?;
         if let Some(batch) = parallel {
             crate::lifecycle::event_tx(
@@ -1171,8 +1169,7 @@ fn admit_native_start(
         }
         if let Some((plan, witness, provision_ms)) = worktree {
             worktrees::bind_tx(db, project, actor, request, draft, version, &task, plan, witness)?;
-            db.execute("UPDATE workspace_task_options SET options_json=? WHERE task_id=?",
-                (options.to_string(), draft))?;
+            crate::workspace_task_options::write_tx(db, draft, &options)?;
             if let Some(ms) = provision_ms {
                 crate::lifecycle::event_tx(db, &task, "NATIVE_WORKTREE_PROVISION_TIME",
                     json!({"checkout_id":plan.id,"elapsed_ms":ms}))?;
@@ -1369,7 +1366,7 @@ fn create_draft_with_planner(
             if let Some(sprint) = planning_sprint {
                 options["planningSprintId"] = json!(sprint);
             }
-            db.execute("INSERT INTO workspace_task_options VALUES (?,?)",(&id,serde_json::to_string(&options)?))?;
+            crate::workspace_task_options::write_tx(db, &id, &options)?;
             db.execute("UPDATE workspace_projects SET version=version+1 WHERE project_id=?",[project])?;
             append_public_tx(db,project,&id,"task",1)?;
             receipt(command,"recorded",&id,1)
@@ -1470,22 +1467,14 @@ pub fn create_drafts_tx(
             "INSERT INTO workspace_tasks(task_id,project_id,description,created_at) VALUES (?,?,?,?)",
             (draft.task_id, project, draft.description, crate::now()),
         )?;
-        db.execute(
-            "INSERT INTO workspace_task_options VALUES (?,?)",
-            (
-                draft.task_id,
-                serde_json::to_string(&{
-                    let mut stored = draft.options.clone();
-                    if let Some(files) = draft
-                        .attachments
-                        .filter(|f| f.as_array().is_some_and(|a| !a.is_empty()))
-                    {
-                        stored["attachments"] = files.clone();
-                    }
-                    stored
-                })?,
-            ),
-        )?;
+        let mut stored = draft.options.clone();
+        if let Some(files) = draft
+            .attachments
+            .filter(|f| f.as_array().is_some_and(|a| !a.is_empty()))
+        {
+            stored["attachments"] = files.clone();
+        }
+        crate::workspace_task_options::write_tx(db, draft.task_id, &stored)?;
         append_public_tx(db, project, draft.task_id, "task", 1)?;
         created += 1;
     }

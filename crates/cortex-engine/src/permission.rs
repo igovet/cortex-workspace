@@ -623,7 +623,11 @@ pub fn mcp_approval(request: &Value) -> Option<McpApproval> {
     let named = tool_name(request).and_then(|n| n.strip_prefix("mcp__"));
     let server = text(&started["server"], 128)
         .or_else(|| text(&input["serverName"], 128))
-        .or_else(|| named.and_then(|n| n.split_once("__")).map(|(s, _)| s.to_owned()));
+        .or_else(|| {
+            named
+                .and_then(|n| n.split_once("__"))
+                .map(|(s, _)| s.to_owned())
+        });
     // Codex's fallback message quotes the tool name.
     let quoted = message.as_deref().and_then(|m| {
         let (_, rest) = m.split_once("run tool \"")?;
@@ -631,7 +635,11 @@ pub fn mcp_approval(request: &Value) -> Option<McpApproval> {
         (!tool.is_empty()).then(|| tool.to_owned())
     });
     let tool = text(&started["tool"], 128)
-        .or_else(|| named.and_then(|n| n.split_once("__")).map(|(_, t)| t.to_owned()))
+        .or_else(|| {
+            named
+                .and_then(|n| n.split_once("__"))
+                .map(|(_, t)| t.to_owned())
+        })
         .or(quoted);
     let arguments = text(&started["arguments"], 2001);
     Some(McpApproval {
@@ -1344,10 +1352,7 @@ mod tests {
         assert_eq!(ru["toolCall"]["title"],
             "Требуется ваше решение: worker-explorer запрашивает разрешение прочитать /tmp/exact path. Причина: запрос читает данные за пределами проекта.");
         assert_eq!(ru["toolCall"]["locations"], en["toolCall"]["locations"]);
-        for (card, labels) in [
-            (&en, ["Allow once", "Deny"]),
-            (&ru, ["Allow once", "Deny"]),
-        ] {
+        for (card, labels) in [(&en, ["Allow once", "Deny"]), (&ru, ["Allow once", "Deny"])] {
             assert_eq!(card["options"].as_array().unwrap().len(), 2);
             assert_eq!(card["options"][0]["name"], labels[0]);
             assert_eq!(card["options"][1]["name"], labels[1]);
@@ -1449,66 +1454,168 @@ mod command_card_tests {
             json!({"toolCall":{"kind":kind,"locations":locations,"rawInput":input,
                 "_meta":{"claudeCode":{"toolName":tool}}}})
         };
-        let opencode = |tool: &str, kind: &str, input: Value, locations: Value| {
-            json!({"toolCall":{"name":tool,"kind":kind,"locations":locations,"rawInput":input}})
-        };
+        let opencode = |tool: &str, kind: &str, input: Value, locations: Value| json!({"toolCall":{"name":tool,"kind":kind,"locations":locations,"rawInput":input}});
         let at = |p: &Path| json!([{"path":p}]);
         // (operation, [engine shapes]); the shapes are the ones each adapter sends.
         let cases: Vec<(&str, Vec<Value>)> = vec![
-            ("read inside", vec![
-                claude("Read", "read", json!({"file_path":inside}), at(&inside)),
-                opencode("read", "read", json!({"path":"src/a.rs"}), at(&inside)),
-            ]),
-            ("read outside", vec![
-                claude("Read", "read", json!({"file_path":outside}), at(&outside)),
-                opencode("read", "read", json!({"path":outside}), at(&outside)),
-            ]),
-            ("read credential", vec![
-                claude("Read", "read", json!({"file_path":secret}), at(&secret)),
-                opencode("read", "read", json!({"path":"key.pem"}), at(&secret)),
-            ]),
-            ("search project", vec![
-                claude("Grep", "search", json!({"pattern":"fn main"}), json!([])),
-                opencode("grep", "search", json!({"pattern":"fn main"}), json!([])),
-            ]),
-            ("search with a project path", vec![
-                claude("Grep", "search", json!({"pattern":"x","path":"src"}), json!([])),
-                opencode("grep", "search", json!({"pattern":"x","path":"src"}), json!([])),
-            ]),
-            ("search outside", vec![
-                claude("Grep", "search", json!({"pattern":"x","path":outside}), at(&outside)),
-                opencode("grep", "search", json!({"pattern":"x","path":outside}), at(&outside)),
-            ]),
-            ("glob project", vec![
-                claude("Glob", "search", json!({"pattern":"src/**/*.rs"}), json!([])),
-                opencode("glob", "search", json!({"pattern":"src/**/*.rs"}), json!([])),
-            ]),
-            ("glob escaping the project", vec![
-                claude("Glob", "search", json!({"pattern":"../x/*.rs"}), json!([])),
-                opencode("glob", "search", json!({"pattern":"../x/*.rs"}), json!([])),
-            ]),
-            ("edit inside", vec![
-                json!({"toolCall":{"name":"apply_patch","kind":"edit","locations":at(&inside)}}),
-                opencode("edit", "edit", json!({"path":"src/a.rs","oldString":"a","newString":"b"}), at(&inside)),
-                opencode("write", "edit", json!({"path":"src/a.rs","content":"x"}), at(&inside)),
-            ]),
-            ("edit outside", vec![
-                json!({"toolCall":{"name":"apply_patch","kind":"edit","locations":at(&outside)}}),
-                opencode("edit", "edit", json!({"path":outside,"oldString":"a","newString":"b"}), at(&outside)),
-                opencode("write", "edit", json!({"path":outside,"content":"x"}), at(&outside)),
-            ]),
-            ("edit credential", vec![
-                json!({"toolCall":{"name":"apply_patch","kind":"edit","locations":at(&secret)}}),
-                opencode("write", "edit", json!({"path":"key.pem","content":"x"}), at(&secret)),
-            ]),
-            ("web fetch", vec![
-                claude("WebFetch", "fetch", json!({"url":"https://example.com"}), json!([])),
-                opencode("webfetch", "fetch", json!({"url":"https://example.com"}), json!([])),
-            ]),
-            ("web search", vec![
-                claude("WebSearch", "fetch", json!({"query":"x"}), json!([])),
-                opencode("websearch", "other", json!({"query":"x"}), json!([])),
-            ]),
+            (
+                "read inside",
+                vec![
+                    claude("Read", "read", json!({"file_path":inside}), at(&inside)),
+                    opencode("read", "read", json!({"path":"src/a.rs"}), at(&inside)),
+                ],
+            ),
+            (
+                "read outside",
+                vec![
+                    claude("Read", "read", json!({"file_path":outside}), at(&outside)),
+                    opencode("read", "read", json!({"path":outside}), at(&outside)),
+                ],
+            ),
+            (
+                "read credential",
+                vec![
+                    claude("Read", "read", json!({"file_path":secret}), at(&secret)),
+                    opencode("read", "read", json!({"path":"key.pem"}), at(&secret)),
+                ],
+            ),
+            (
+                "search project",
+                vec![
+                    claude("Grep", "search", json!({"pattern":"fn main"}), json!([])),
+                    opencode("grep", "search", json!({"pattern":"fn main"}), json!([])),
+                ],
+            ),
+            (
+                "search with a project path",
+                vec![
+                    claude(
+                        "Grep",
+                        "search",
+                        json!({"pattern":"x","path":"src"}),
+                        json!([]),
+                    ),
+                    opencode(
+                        "grep",
+                        "search",
+                        json!({"pattern":"x","path":"src"}),
+                        json!([]),
+                    ),
+                ],
+            ),
+            (
+                "search outside",
+                vec![
+                    claude(
+                        "Grep",
+                        "search",
+                        json!({"pattern":"x","path":outside}),
+                        at(&outside),
+                    ),
+                    opencode(
+                        "grep",
+                        "search",
+                        json!({"pattern":"x","path":outside}),
+                        at(&outside),
+                    ),
+                ],
+            ),
+            (
+                "glob project",
+                vec![
+                    claude(
+                        "Glob",
+                        "search",
+                        json!({"pattern":"src/**/*.rs"}),
+                        json!([]),
+                    ),
+                    opencode(
+                        "glob",
+                        "search",
+                        json!({"pattern":"src/**/*.rs"}),
+                        json!([]),
+                    ),
+                ],
+            ),
+            (
+                "glob escaping the project",
+                vec![
+                    claude("Glob", "search", json!({"pattern":"../x/*.rs"}), json!([])),
+                    opencode("glob", "search", json!({"pattern":"../x/*.rs"}), json!([])),
+                ],
+            ),
+            (
+                "edit inside",
+                vec![
+                    json!({"toolCall":{"name":"apply_patch","kind":"edit","locations":at(&inside)}}),
+                    opencode(
+                        "edit",
+                        "edit",
+                        json!({"path":"src/a.rs","oldString":"a","newString":"b"}),
+                        at(&inside),
+                    ),
+                    opencode(
+                        "write",
+                        "edit",
+                        json!({"path":"src/a.rs","content":"x"}),
+                        at(&inside),
+                    ),
+                ],
+            ),
+            (
+                "edit outside",
+                vec![
+                    json!({"toolCall":{"name":"apply_patch","kind":"edit","locations":at(&outside)}}),
+                    opencode(
+                        "edit",
+                        "edit",
+                        json!({"path":outside,"oldString":"a","newString":"b"}),
+                        at(&outside),
+                    ),
+                    opencode(
+                        "write",
+                        "edit",
+                        json!({"path":outside,"content":"x"}),
+                        at(&outside),
+                    ),
+                ],
+            ),
+            (
+                "edit credential",
+                vec![
+                    json!({"toolCall":{"name":"apply_patch","kind":"edit","locations":at(&secret)}}),
+                    opencode(
+                        "write",
+                        "edit",
+                        json!({"path":"key.pem","content":"x"}),
+                        at(&secret),
+                    ),
+                ],
+            ),
+            (
+                "web fetch",
+                vec![
+                    claude(
+                        "WebFetch",
+                        "fetch",
+                        json!({"url":"https://example.com"}),
+                        json!([]),
+                    ),
+                    opencode(
+                        "webfetch",
+                        "fetch",
+                        json!({"url":"https://example.com"}),
+                        json!([]),
+                    ),
+                ],
+            ),
+            (
+                "web search",
+                vec![
+                    claude("WebSearch", "fetch", json!({"query":"x"}), json!([])),
+                    opencode("websearch", "other", json!({"query":"x"}), json!([])),
+                ],
+            ),
         ];
         let mut checked = 0;
         for access in ["guarded", "development", "auto"] {
@@ -1543,10 +1650,18 @@ mod command_card_tests {
         assert!(checked >= 6 * 13);
         // The decisions themselves, for the writing channel in Guarded.
         let guarded = |request: &Value| {
-            classify(request, &Facts {
-                access: "guarded", read_only: false, consultant: false, root: &root,
-                home: None, mcp_servers: &[], class: &class,
-            })
+            classify(
+                request,
+                &Facts {
+                    access: "guarded",
+                    read_only: false,
+                    consultant: false,
+                    root: &root,
+                    home: None,
+                    mcp_servers: &[],
+                    class: &class,
+                },
+            )
         };
         let ask = Action::Ask { deletion: false };
         let table = |operation: &str| {
@@ -1563,13 +1678,29 @@ mod command_card_tests {
         assert_eq!(table("web search"), Action::Allow);
         // OpenCode's native shell is denied in its configuration; a request for it
         // anyway is refused in every mode, like the absent Bash and shell_tool.
-        let shell = opencode("shell", "execute", json!({"command":"ls","cwd":root}), at(&root));
+        let shell = opencode(
+            "shell",
+            "execute",
+            json!({"command":"ls","cwd":root}),
+            at(&root),
+        );
         for access in ["guarded", "development", "auto"] {
-            let verdict = classify(&shell, &Facts {
-                access, read_only: false, consultant: false, root: &root,
-                home: None, mcp_servers: &[], class: &class,
-            });
-            assert_eq!((verdict.action, verdict.rule), (Action::Refuse, "native_shell"));
+            let verdict = classify(
+                &shell,
+                &Facts {
+                    access,
+                    read_only: false,
+                    consultant: false,
+                    root: &root,
+                    home: None,
+                    mcp_servers: &[],
+                    class: &class,
+                },
+            );
+            assert_eq!(
+                (verdict.action, verdict.rule),
+                (Action::Refuse, "native_shell")
+            );
         }
         // A Code Mode script that reaches the runtime is its own `fetch`: a declared
         // command whose text is the program, like any native command.
@@ -1580,10 +1711,18 @@ mod command_card_tests {
             json!([]),
         );
         let decide = |access: &str, read_only: bool| {
-            classify(&script, &Facts {
-                access, read_only, consultant: false, root: &root,
-                home: None, mcp_servers: &[], class: &class,
-            })
+            classify(
+                &script,
+                &Facts {
+                    access,
+                    read_only,
+                    consultant: false,
+                    root: &root,
+                    home: None,
+                    mcp_servers: &[],
+                    class: &class,
+                },
+            )
             .action
         };
         assert_eq!(decide("guarded", false), ask);

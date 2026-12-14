@@ -9,9 +9,10 @@
 //!   deadline (`Elapsed(())`, `deadline has elapsed`, `exceeded 60s`). The service
 //!   reruns only that command once, admitted through the same resource gate as every
 //!   verification command (it waits while the host is under memory pressure), and only
-//!   a repeat failure counts.
+//!   a repeat failure counts. Memory pressure after an exclusive rerun goes to
+//!   the coordinator for diagnosis before another product change.
 //! - **Product**: anything else with complete output (a failed assertion, a compile
-//!   error, a lint), and an infrastructure-like failure that failed again on its rerun.
+//!   error, a lint), and repeat failures outside the diagnostic cases above.
 //!
 //! A product failure whose failing files every belong to current plan branches goes
 //! back to those branches as a targeted repair of the same revision ([`route_tx`]):
@@ -36,6 +37,8 @@ pub const ASSIGNED: &str = "VERIFICATION_REPAIR_ASSIGNED";
 pub const LIMIT_REACHED: &str = "VERIFICATION_REPAIR_LIMIT_REACHED";
 /// Recorded when a product failure has no branch that owns it.
 pub const UNROUTED: &str = "VERIFICATION_REPAIR_UNROUTED";
+const MEMORY_RERUN: &str = "memory_pressure_after_exclusive_rerun";
+const MEMORY_INSTRUCTION: &str = "What caused the command to fail even when run alone? Compare both receipts with memory measurements at failure time. The marker alone cannot establish resource exhaustion or a product defect. Keep the reviewed files unchanged until the cause is understood. If resources were exhausted, wait for recovery. Keep every required check on the final revision.";
 /// Recorded when a failed command passed on its rerun: the flaky test is kept as
 /// evidence and no repair cycle opens.
 pub const FLAKY_TEST: &str = "VERIFICATION_FLAKY_TEST";
@@ -164,8 +167,7 @@ fn is_test_status_line(line: &str) -> bool {
 fn has_memory_pressure_diagnostic(text: &str) -> bool {
     text.lines().any(|line| {
         let line = line.trim().to_ascii_lowercase();
-        !is_test_status_line(&line)
-            && MEMORY_MARKERS.iter().any(|marker| line.contains(marker))
+        !is_test_status_line(&line) && MEMORY_MARKERS.iter().any(|marker| line.contains(marker))
     })
 }
 
@@ -297,7 +299,11 @@ pub fn base_verdict(
 
 /// The identity of one broken verifier: its command and the failure it shows.
 pub fn verifier_fingerprint(argv: &Value, signature: &[String]) -> String {
-    loop_guard::key("verifier_broken", "", &format!("{argv}|{}", signature.join("\n")))
+    loop_guard::key(
+        "verifier_broken",
+        "",
+        &format!("{argv}|{}", signature.join("\n")),
+    )
 }
 
 /// The instruction the coordinator receives for a verifier that fails the same way on
@@ -405,6 +411,104 @@ pub fn failure_classes(db: &Connection, task: &str, checks: &[Value]) -> CoreRes
         out.push(json!({"argv":check["argv"],"class":class}));
     }
     Ok(out)
+}
+
+/// Bind the two native outputs to the same verification run, slot and reviewed
+/// bytes. A previous plan's rerun of the same argv cannot identify this pair.
+pub(super) fn memory_rerun_evidence(
+    db: &Connection,
+    task: &str,
+    check: &Value,
+) -> CoreResult<Option<Value>> {
+    let rows = db.prepare(
+        "SELECT e.id,a.result_json,b.result_json,json_extract(e.payload_json,'$.class')
+         FROM runtime_requests b JOIN runtime_requests a
+           ON a.task_id=b.task_id AND a.actor=b.actor AND a.operation=b.operation
+          AND substr(b.request_key,-6)=':rerun' AND a.request_key=substr(b.request_key,1,length(b.request_key)-6)
+         JOIN runtime_events e ON e.task_id=b.task_id AND e.type='VERIFICATION_RERUN'
+          AND e.actor='runtime' AND json_extract(e.payload_json,'$.exclusive')=1
+          AND json_extract(e.payload_json,'$.first_receipt')=json_extract(a.result_json,'$.tool_call_ref')
+         WHERE b.task_id=?1 AND b.actor='native-verifier-output' AND b.operation='native_command_output'
+           AND json_extract(b.result_json,'$.tool_call_ref')=?2
+           AND json_extract(e.payload_json,'$.revision')=?3 AND json_extract(e.payload_json,'$.argv')=json(?4)
+           AND json_type(e.payload_json,'$.class')='text'
+           AND NOT EXISTS(SELECT 1 FROM runtime_requests x WHERE x.task_id=b.task_id AND x.actor=b.actor
+             AND x.operation=b.operation AND x.request_key NOT IN (a.request_key,b.request_key)
+             AND json_extract(x.result_json,'$.tool_call_ref') IN (?2,json_extract(a.result_json,'$.tool_call_ref')))
+           AND e.id>coalesce((SELECT max(id) FROM runtime_events WHERE task_id=?1 AND type IN
+             ('VERIFICATION_FAILED','VERIFICATION_PASSED','PLAN_ACCEPTED','TASK_REOPENED','USER_STEERING')),0)
+         LIMIT 2",
+    )?.query_map(
+        (task, check["receipt_ref"].as_str(), check["revision"].as_i64(), check["argv"].to_string()),
+        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)),
+    )?.collect::<Result<Vec<_>, _>>()?;
+    let [(event, first, second, first_class)] = rows.as_slice() else {
+        return Ok(None);
+    };
+    let first: Value = serde_json::from_str(first)?;
+    let second: Value = serde_json::from_str(second)?;
+    if first["tool_call_ref"].as_str().is_none_or(str::is_empty)
+        || first["tool_call_ref"] == second["tool_call_ref"]
+        || first["run"].as_str().is_none_or(str::is_empty)
+        || first["run"] != second["run"]
+        || rerun_class(&first["observation"]) != Some(first_class.as_str())
+        || classify(&second["observation"]) != Some("memory_pressure")
+        || first["observed_checkout_digest"] != second["observed_checkout_digest"]
+        || first["checkout"] != second["checkout"]
+        || second["observation"]["exit_code"] != check["exit_code"]
+        || [&first, &second].iter().any(|r| {
+            r["argv"] != check["argv"]
+                || r.get("task").is_some_and(|id| id != task)
+                || r["revision_digest"] != check["revision_digest"]
+                || r["owner_epoch"] != check["owner_epoch"]
+                || r["revision"] != check["revision"]
+                || r["truncated"] == true
+                || r["output_truncated"] == true
+                || r["observation"]["truncated"] == true
+        })
+    {
+        return Ok(None);
+    }
+    let previous: Option<i64> = db.query_row(
+        "SELECT e.id FROM runtime_events e JOIN json_each(e.payload_json,'$.memory_pressure_reruns') c
+         JOIN runtime_events r ON r.task_id=e.task_id AND r.type='VERIFICATION_RERUN' AND r.actor='runtime'
+           AND r.id=json_extract(c.value,'$.rerun_event') AND r.id<e.id
+           AND json_extract(r.payload_json,'$.exclusive')=1
+           AND json_extract(r.payload_json,'$.first_receipt')=json_extract(c.value,'$.first_receipt')
+           AND json_extract(r.payload_json,'$.revision')=json_extract(e.payload_json,'$.revision')
+           AND json_extract(r.payload_json,'$.argv')=json(?2)
+         WHERE e.task_id=?1 AND e.actor='runtime' AND e.type='VERIFICATION_FAILED'
+           AND r.id>coalesce((SELECT max(id) FROM runtime_events WHERE task_id=?1
+             AND type IN ('VERIFICATION_PASSED','TASK_REOPENED','USER_STEERING','AUTOMATIC_CAP_RENEWED')),0)
+           AND json_extract(c.value,'$.argv')=json(?2) AND json_extract(c.value,'$.exit_code')=?3
+           AND json_extract(c.value,'$.revision_digest')=json_extract(e.payload_json,'$.revision_digest')
+           AND EXISTS(SELECT 1 FROM json_each(e.payload_json,'$.checks') k
+             WHERE json_extract(k.value,'$.receipt_ref')=json_extract(c.value,'$.rerun_receipt')
+             AND json_extract(k.value,'$.exit_code')=?3 AND json_extract(k.value,'$.argv')=json(?2))
+         ORDER BY e.id DESC LIMIT 1",
+        (task, check["argv"].to_string(), check["exit_code"].as_i64()),
+        |r| r.get(0),
+    ).optional()?;
+    let marker = |receipt: &Value| {
+        output(&receipt["observation"])
+            .lines()
+            .find(|line| has_memory_pressure_diagnostic(line))
+            .map(|line| {
+                super::completion::redact_diagnostic_line(line)
+                    .chars()
+                    .take(300)
+                    .collect::<String>()
+            })
+    };
+    Ok(Some(json!({
+        "argv":check["argv"],"revision":check["revision"],"revision_digest":check["revision_digest"],
+        "observed_checkout_digest":second["observed_checkout_digest"],"rerun_event":event,
+        "first_receipt":first["tool_call_ref"],"first_exit_code":first["observation"]["exit_code"],
+        "first_class":first_class,"first_marker":marker(&first),
+        "rerun_receipt":second["tool_call_ref"],"exit_code":check["exit_code"],
+        "rerun_marker":marker(&second),"previous_failure_event":previous,
+        "memory_at_failure":"unobserved"
+    })))
 }
 
 /// Whether `argv` failing with `signature` is a verifier recorded as broken in the task.
@@ -605,6 +709,17 @@ pub fn route_tx(
     if failed.is_empty() {
         return Ok(false);
     }
+    if let Some(evidence) = verification["memory_pressure_reruns"].as_array() {
+        let commands: Vec<_> = evidence.iter().map(|item| &item["argv"]).collect();
+        return unrouted_tx(
+            db,
+            task,
+            revision,
+            event,
+            MEMORY_RERUN,
+            json!({"commands":commands,"instruction":MEMORY_INSTRUCTION,"evidence":evidence}),
+        );
+    }
     // Product failures to repair, and infrastructure-like failures this run did not
     // rerun (an earlier failure already failed the run): those are rerun first next time.
     let mut product: Vec<(&Value, Value)> = Vec::new();
@@ -628,11 +743,21 @@ pub fn route_tx(
             );
         }
         let seen = observation(db, task, check["receipt_ref"].as_str().unwrap_or(""))?;
-        if rerun_class(&seen).is_some()
-            && !rerun_in_run(db, task, revision, &check["argv"], event)?
+        if rerun_class(&seen).is_some() && !rerun_in_run(db, task, revision, &check["argv"], event)?
         {
             pending_infrastructure.push(check["argv"].clone());
             continue;
+        }
+        if classify(&seen) == Some("memory_pressure") {
+            // A missing or ambiguous pair cannot justify a product repair either.
+            return unrouted_tx(
+                db,
+                task,
+                revision,
+                event,
+                "memory_pressure_receipts_unconfirmed",
+                json!({"commands":[check["argv"]],"instruction":MEMORY_INSTRUCTION}),
+            );
         }
         product.push((check, seen));
     }
@@ -922,6 +1047,13 @@ pub fn history(db: &Connection, task: &str) -> CoreResult<Vec<Value>> {
                     json!({"event":id,"type":kind,"verification_event":v["verification_event"],
                     "commands":v["commands"],"limit":v["limit"]})
                 }
+                _ if v["reason"] == MEMORY_RERUN
+                    || v["reason"] == "memory_pressure_receipts_unconfirmed" =>
+                {
+                    json!({"event":id,"type":kind,"verification_event":v["verification_event"],
+                    "reason":v["reason"],"commands":v["detail"]["commands"],
+                    "instruction":v["detail"]["instruction"],"evidence":v["detail"]["evidence"]})
+                }
                 _ if v["reason"] == "verifier_broken" => {
                     json!({"event":id,"type":kind,"verification_event":v["verification_event"],
                     "reason":v["reason"],"commands":v["detail"]["commands"],
@@ -940,6 +1072,61 @@ mod tests {
 
     fn observed(code: i64, stdout: &str) -> Value {
         json!({"complete":true,"exit_code":code,"failure":null,"output_truncated":false,"stdout":stdout,"stderr":""})
+    }
+
+    #[test]
+    fn memory_rerun_history_requires_a_bound_pair_in_the_current_steering_window() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE runtime_events(id INTEGER PRIMARY KEY,task_id TEXT,actor TEXT,type TEXT,payload_json TEXT);
+             CREATE TABLE runtime_requests(task_id TEXT,actor TEXT,request_key TEXT,operation TEXT,result_json TEXT);"
+        ).unwrap();
+        let argv = json!(["cargo", "test"]);
+        let event = |id, kind, payload: Value| {
+            db.execute(
+                "INSERT INTO runtime_events VALUES (?,'t','runtime',?,?)",
+                (id, kind, payload.to_string()),
+            )
+            .unwrap();
+        };
+        let rerun = |revision, first: &str| {
+            json!({"revision":revision,"argv":argv,
+            "exclusive":true,"class":"memory_pressure","first_receipt":first})
+        };
+        event(1, "VERIFICATION_RERUN", rerun(1, "old-first"));
+        let prior = json!({"revision":1,"revision_digest":"old","failure_classes":[
+            {"class":"memory_pressure","argv":argv}],
+            "checks":[{"argv":argv,"exit_code":1,"receipt_ref":"old-second"}]});
+        event(2, "VERIFICATION_FAILED", prior.clone());
+        event(4, "VERIFICATION_RERUN", rerun(2, "first"));
+        let check = json!({"revision":2,"revision_digest":"current","owner_epoch":1,
+            "argv":argv,"exit_code":1,"receipt_ref":"second"});
+        for (key, reference) in [("run:0", "first"), ("run:0:rerun", "second")] {
+            let receipt = json!({"tool_call_ref":reference,"argv":argv,"run":"run","revision":2,
+                "revision_digest":"current","owner_epoch":1,"observation":observed(1,"out of memory")});
+            db.execute("INSERT INTO runtime_requests VALUES ('t','native-verifier-output',?,'native_command_output',?)",
+                (key,receipt.to_string())).unwrap();
+        }
+        let read = || memory_rerun_evidence(&db, "t", &check).unwrap();
+        assert!(read().unwrap()["previous_failure_event"].is_null());
+        let mut bound = prior;
+        bound["memory_pressure_reruns"] = json!([{"argv":argv,"exit_code":1,
+            "revision_digest":"old","rerun_event":1,"first_receipt":"old-first","rerun_receipt":"old-second"}]);
+        db.execute(
+            "UPDATE runtime_events SET payload_json=? WHERE id=2",
+            [bound.to_string()],
+        )
+        .unwrap();
+        assert_eq!(read().unwrap()["previous_failure_event"], 2);
+        db.execute("UPDATE runtime_events SET task_id='other' WHERE id=1", [])
+            .unwrap();
+        assert!(read().unwrap()["previous_failure_event"].is_null());
+        db.execute("UPDATE runtime_events SET task_id='t' WHERE id=1", [])
+            .unwrap();
+        event(3, "USER_STEERING", json!({"text":"changed requirement"}));
+        assert!(read().unwrap()["previous_failure_event"].is_null());
+        db.execute("UPDATE runtime_requests SET result_json=json_set(result_json,'$.run','stale') WHERE request_key='run:0'",[]).unwrap();
+        assert!(read().is_none());
     }
 
     #[test]
@@ -1001,7 +1188,8 @@ mod tests {
         let vitest = " FAIL  tests/ui.test.ts > suite > case\nAssertionError: expected 1 to be 2\n";
         assert_eq!(classify(&observed(1, vitest)), Some("test_failure"));
         // A suite-level failure and a compile error are product failures.
-        let suite = " FAIL  tests/ui.test.ts [ tests/ui.test.ts ]\nError: Failed to resolve import\n";
+        let suite =
+            " FAIL  tests/ui.test.ts [ tests/ui.test.ts ]\nError: Failed to resolve import\n";
         assert_eq!(classify(&observed(1, suite)), Some("product"));
         let compile = "error[E0308]: mismatched types\n  --> src/lib.rs:3:5\ntest x ... FAILED\n";
         assert_eq!(classify(&observed(101, compile)), Some("product"));
@@ -1027,7 +1215,11 @@ mod tests {
             "FATAL ERROR: JavaScript heap out of memory\n",
             "Memory cgroup out of memory: oom-kill:constraint=CONSTRAINT_MEMCG\n",
         ] {
-            assert_eq!(classify(&observed(134, marker)), Some("memory_pressure"), "{marker}");
+            assert_eq!(
+                classify(&observed(134, marker)),
+                Some("memory_pressure"),
+                "{marker}"
+            );
         }
         // A passing test may contain an OOM-looking identifier. Its name and status are
         // not host evidence, so a separate failed assertion remains a test failure.
@@ -1044,7 +1236,10 @@ mod tests {
         let mut truncated = observed(101, test);
         truncated["output_truncated"] = json!(true);
         assert_eq!(classify(&truncated), None);
-        assert_eq!(classify(&json!({"complete":false,"failure":"program_not_found"})), None);
+        assert_eq!(
+            classify(&json!({"complete":false,"failure":"program_not_found"})),
+            None
+        );
         // Reruns cover everything except a product failure.
         assert_eq!(rerun_class(&observed(101, test)), Some("test_failure"));
         assert_eq!(rerun_class(&observed(137, "")), Some("memory_pressure"));
@@ -1058,8 +1253,12 @@ mod tests {
         let other = "test c::d ... FAILED\nthread 'c::d' (9) panicked at src/c.rs:1:1:\nassertion failed: y\n";
         let head = ["/work/head".to_owned()];
         let base = ["/work/base".to_owned()];
-        let (verdict, signature) =
-            base_verdict(&observed(101, failing), &head, &observed(101, base_same), &base);
+        let (verdict, signature) = base_verdict(
+            &observed(101, failing),
+            &head,
+            &observed(101, base_same),
+            &base,
+        );
         assert_eq!(verdict, "identical");
         assert_eq!(signature.len(), 1);
         assert_eq!(
@@ -1082,7 +1281,8 @@ mod tests {
             "inconclusive"
         );
         // Without a named scenario the normalized error lines, minus the checkout, compare.
-        let compile = |root: &str| format!("error[E0308]: mismatched types\n  --> {root}/src/lib.rs:3:5\n");
+        let compile =
+            |root: &str| format!("error[E0308]: mismatched types\n  --> {root}/src/lib.rs:3:5\n");
         assert_eq!(
             base_verdict(
                 &observed(101, &compile("/work/head")),

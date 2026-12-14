@@ -335,9 +335,13 @@ mod tests {
         };
         git(&["init", "-q"]);
         fs::write(root.join(".gitignore"), "/target/\n/private-target/\n").unwrap();
+        // The fixture may be created below an enclosing Cargo workspace: the runtime's
+        // temp directory can lie inside this checkout. Without its own workspace root,
+        // Cargo refuses that manifest ("believes it's in a workspace when it's not"),
+        // builds nothing and reports no artifact, so declare the fixture a workspace.
         fs::write(
             root.join("Cargo.toml"),
-            "[package]\nname='fixture'\nversion='0.1.0'\nedition='2021'\n",
+            "[package]\nname='fixture'\nversion='0.1.0'\nedition='2021'\n[workspace]\n",
         )
         .unwrap();
         fs::write(
@@ -384,6 +388,10 @@ mod tests {
                 .current_dir(&root)
                 .args(&args[1..])
                 .env("CARGO_TARGET_DIR", &target)
+                // An inherited build directory (the default suite shares one with the
+                // checkout) would place the reported executable outside this run's
+                // target, so nothing binds. Production sets both to the same target.
+                .env("CARGO_BUILD_BUILD_DIR", &target)
                 .output()
                 .unwrap();
             let receipt = json!({"observation":{"complete":true,"exit_code":output.status.code(),

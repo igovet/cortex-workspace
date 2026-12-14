@@ -1,7 +1,8 @@
 //! Durable supervisor attachment, output settlement and safe owner-stop routing.
 use crate::{
-    native_command_supervisor::{self as supervisor, Spec},
+    native_command_supervisor::{self as supervisor, Spec, StopReason},
     native_commands::{self, Running},
+    native_owner_controls::requested_stop,
 };
 use cortex_core::{
     access,
@@ -251,7 +252,7 @@ pub(super) fn observe(dir: &std::path::Path, h: &Value) -> CoreResult<Value> {
 }
 
 fn bound_status(dir: &std::path::Path, h: &Value) -> CoreResult<Value> {
-    let status = supervisor::status(&dir.join(leaf(h, "status")?))?;
+    let mut status = supervisor::status(&dir.join(leaf(h, "status")?))?;
     if status["ref"] != h["reference"]
         || status["supervisor"] != h["identity"]
         || !h["identity"].is_object()
@@ -260,6 +261,16 @@ fn bound_status(dir: &std::path::Path, h: &Value) -> CoreResult<Value> {
     }
     if status["state"] == "finished" && !terminal_status_complete(&status, h) {
         return Err(CoreError::Refused("command_status_incomplete"));
+    }
+    // Older supervisors used owner_stopped for every marker. Never infer
+    // ownership from a terminal label alone, including after reattachment.
+    for field in ["failure", "cause"] {
+        if status[field] == "owner_stopped" {
+            let reason = leaf(h, "stop").ok().and_then(|name| {
+                supervisor::stop_reason(&dir.join(name), h["reference"].as_str()?, &h["identity"])
+            });
+            status[field] = json!(reason.unwrap_or(StopReason::StopOriginUnknown).code());
+        }
     }
     Ok(status)
 }
@@ -322,7 +333,7 @@ struct StopOnDrop {
 impl Drop for StopOnDrop {
     fn drop(&mut self) {
         if observe(&self.dir, &self.handle).is_ok_and(|s| s["state"] != "finished") {
-            let _ = stop(&self.dir, &self.handle);
+            let _ = stop(&self.dir, &self.handle, StopReason::RuntimeStopped);
         }
     }
 }
@@ -362,22 +373,55 @@ impl Drop for Unreleased {
         }
     }
 }
-pub(super) fn stop(dir: &std::path::Path, h: &Value) -> CoreResult<()> {
-    // No PID signalling from a recovered observer. Only this random private
-    // launch's supervisor interprets the stop marker.
+pub(super) fn stop(dir: &std::path::Path, h: &Value, reason: StopReason) -> CoreResult<()> {
+    // No PID signalling from a recovered observer. Publish a complete marker
+    // atomically and never replace the first reason with a later request.
     let path = dir.join(leaf(h, "stop")?);
-    match OpenOptions::new()
+    if path.symlink_metadata().is_ok() {
+        return Ok(());
+    }
+    let pending = dir.join(format!(".stop-{}", crate::native_effects::identity()?));
+    let file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
-    {
-        Ok(f) => f.sync_all()?,
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(e.into()),
+        .open(&pending)?;
+    let result = (|| {
+        serde_json::to_writer(
+            &file,
+            &json!({
+                "reference":h["reference"],"supervisor":h["identity"],"reason":reason.code()
+            }),
+        )?;
+        file.sync_all()?;
+        let name = |path: &std::path::Path| {
+            std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
+                .map_err(|_| CoreError::Refused("invalid_command_handle"))
+        };
+        let source = name(&pending)?;
+        let target = name(&path)?;
+        if unsafe {
+            libc::renameat2(
+                libc::AT_FDCWD,
+                source.as_ptr(),
+                libc::AT_FDCWD,
+                target.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        } != 0
+        {
+            return Err(CoreError::Io(std::io::Error::last_os_error()));
+        }
+        cortex_core::store::locks::sync_directory(dir)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(pending);
     }
-    Ok(())
+    match result {
+        Err(CoreError::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        other => other,
+    }
 }
 #[derive(Clone)]
 pub(super) struct ScopedAuthority {
@@ -609,7 +653,13 @@ pub(super) fn settle(
             (task,actor,key),|r|r.get(0))?;
         let prior:Value=serde_json::from_str(&raw)?;
         if prior["settled"]==true {return Ok(prior);}
-        if prior["handle"]!=*h {return Err(CoreError::Refused("command_handle_identity_mismatch"));}
+        let reference = h["reference"].as_str().ok_or(CoreError::Refused("invalid_command_handle"))?;
+        if prior["handle"]!=*h || prior["tool_call_ref"] != reference {
+            return Err(CoreError::Refused("command_handle_identity_mismatch"));
+        }
+        if native_commands::recorded_exit_tx(db, task, actor, key, reference)?.is_some() {
+            return Err(CoreError::Refused("command_outcome_unknown"));
+        }
         db.execute("INSERT INTO large_outputs VALUES (?,?,?,'terminal',?,?,?,?,?,?,?,?)",
             rusqlite::params![h["id"].as_str(),task,actor,fingerprints.sha256,filename,size as i64,0,code,signal.map(|s|s.to_string()),failure,cortex_core::now()])?;
         fingerprints.persist(db, h["id"].as_str().ok_or(CoreError::Refused("invalid_output"))?)?;
@@ -651,6 +701,7 @@ pub(super) fn settle(
             else {crate::native_change_set::incomplete("settled_without_listing")});
         crate::native_change_set::add(&mut observation,&changes);
         lifecycle::event_tx(db,task,"NATIVE_COMMAND_FINISHED",json!({"receipt":{
+            "channel_id":actor,"request_key":key,
             "tool_call_ref":h["reference"],"argv":value["argv"],"observation":observation}}))?;
         if outside {
             lifecycle::event_tx(db,task,"NATIVE_OUTSIDE_SETTLED",json!({"channel_id":actor,
@@ -675,10 +726,8 @@ pub(super) fn settle(
                 )?;
             }
         }
-        if let Some(reference) = h["reference"].as_str() {
-            crate::owner_command_output::coordinator_marker(db, task, actor, reference,
-                if value["complete"] == true && code == Some(0) {"completed"} else {"failed"})?;
-        }
+        crate::owner_command_output::coordinator_marker(db, task, actor, reference,
+            if value["complete"] == true && code == Some(0) {"completed"} else {"failed"})?;
         Ok(value)
     })?;
     if outside && late.is_none() {
@@ -1137,7 +1186,7 @@ pub(super) async fn execute(
         let mut authority_pipe = authority_pipe;
         let mut phase = "process_observation";
         let mut last_confirmed = std::time::Instant::now() - AUTHORITY_POLL;
-        let mut confirmed = true;
+        let mut stop_sent = false;
         let result = async {
             let process_started = std::time::Instant::now();
             let mut poll = Duration::from_millis(2);
@@ -1146,16 +1195,16 @@ pub(super) async fn execute(
                 if status["state"] == "finished" {
                     break status;
                 }
-                let owner_stopped = *cancelled.borrow();
                 // Process exit is observed every 50 ms, but the authority check is a
                 // writer-lane transaction: running it at that rate per command starved
                 // every owner-facing write. It is confirmed at `AUTHORITY_POLL`, well
                 // inside the supervisor's two-second lease; an owner stop never waits.
-                let confirm_due = last_confirmed.elapsed() >= AUTHORITY_POLL;
-                let valid = if owner_stopped {
-                    false
-                } else if !confirm_due {
-                    confirmed
+                let reason = if stop_sent {
+                    None
+                } else if *cancelled.borrow() {
+                    Some(requested_stop(&stop_origin))
+                } else if last_confirmed.elapsed() < AUTHORITY_POLL {
+                    None
                 } else {
                     let authorization = authorize(
                         &ex,
@@ -1167,53 +1216,43 @@ pub(super) async fn execute(
                         false,
                         scoped.as_ref(),
                     );
-                    let valid = if lease {
-                        matches!(
-                            tokio::time::timeout(Duration::from_secs(1), authorization).await,
-                            Ok(Ok(()))
-                        )
+                    let result = if lease {
+                        tokio::time::timeout(Duration::from_secs(1), authorization).await
                     } else {
-                        authorization.await.is_ok()
+                        Ok(authorization.await)
                     };
                     last_confirmed = std::time::Instant::now();
-                    confirmed = valid;
-                    valid
+                    match result {
+                        Err(_) => Some(StopReason::AuthorityLeaseLost),
+                        Ok(Err(error)) => Some(StopReason::revoked(&error)),
+                        Ok(Ok(())) => match authority_pipe.as_mut() {
+                            Some(pipe) => (!matches!(
+                                tokio::time::timeout(
+                                    Duration::from_millis(200),
+                                    pipe.write_all(&[supervisor::AUTHORITY_HEARTBEAT])
+                                )
+                                .await,
+                                Ok(Ok(()))
+                            ))
+                            .then_some(StopReason::AuthorityLeaseLost),
+                            None => None,
+                        },
+                    }
                 };
-                let renewed = if !confirm_due && !owner_stopped && valid {
-                    true
-                } else if let Some(pipe) = authority_pipe.as_mut().filter(|_| valid) {
-                    matches!(
-                        tokio::time::timeout(
-                            Duration::from_millis(200),
-                            pipe.write_all(&[supervisor::AUTHORITY_HEARTBEAT])
-                        )
-                        .await,
-                        Ok(Ok(()))
-                    )
-                } else {
-                    !lease
-                };
-                if !valid || !renewed {
+                if let Some(reason) = reason {
                     // EOF is a fail-closed stop even if retaining a stop marker
                     // fails. A stuck monitor also stops renewing the lease.
-                    if owner_stopped || !lease {
-                        stop(&dir, &h)?;
-                    }
+                    let marker = stop(&dir, &h, reason);
                     authority_pipe.take();
+                    marker?;
+                    stop_sent = true;
                 }
                 // Back off from 2 ms: a trivial command is seen at once, a long one polls at 50 ms.
                 tokio::select! { _=tokio::time::sleep(poll)=>{},
                 _=cancelled.changed()=>{} }
-                poll=(poll*2).min(Duration::from_millis(50));
+                poll = (poll * 2).min(Duration::from_millis(50));
             };
             phase = "settlement";
-            // A stop marker this monitor wrote because the command lost its authority
-            // is not the owner's stop; a runtime stop carries its own origin.
-            crate::native_owner_controls::stop_failure(
-                &mut status["failure"],
-                !*cancelled.borrow(),
-                &stop_origin,
-            );
             phases.insert(
                 "process_wait_ms".into(),
                 json!(process_started.elapsed().as_millis() as u64),
@@ -1362,8 +1401,10 @@ pub(super) fn public_status(store: &Store, task: &str, record: &Value) -> CoreRe
     let h = &record["handle"];
     if !h.is_object() && record["launch_phase"] == "queued" {
         // Parked while queued for launch admission: it runs once admitted.
-        return Ok(json!({"state":"queued","tool_call_ref":record["tool_call_ref"],
-            "complete":false,"settled":false,"launched":false,"queued_for":"launch_admission"}));
+        return Ok(
+            json!({"state":"queued","tool_call_ref":record["tool_call_ref"],
+            "complete":false,"settled":false,"launched":false,"queued_for":"launch_admission"}),
+        );
     }
     if !h.is_object() || h["reference"] != record["tool_call_ref"] {
         return Err(CoreError::Refused("command_outcome_unknown"));
@@ -1385,27 +1426,32 @@ pub(super) fn status(
     channel: &str,
     reference: &str,
 ) -> CoreResult<Value> {
-    use rusqlite::OptionalExtension;
-    let raw: String = store.read(|db| Ok(db.query_row(
-        "SELECT result_json FROM runtime_requests WHERE task_id=? AND actor=? AND
-         (operation='command_run' OR (operation='outside_command' AND json_extract(result_json,'$.wait_supported')=1)
-          OR (operation='project_git' AND json_type(result_json,'$.checkout')='object'))
-         AND json_extract(result_json,'$.tool_call_ref')=?",
-        (task,channel,reference), |row| row.get::<_,String>(0)).optional()?))?
+    let row = store
+        .read(|db| lifecycle::waits::command_receipt(db, task, channel, reference))?
+        .filter(|row| {
+            row.operation != "outside_command"
+                || row.record["settled"] == true
+                || row.record["wait_supported"] == true
+        })
         .ok_or(CoreError::Refused("unknown_command_ref"))?;
-    let receipt: Value = serde_json::from_str(&raw)?;
-    if receipt["wait_supported"] == true {
-        if receipt["settled"] != true {
-            // The host monitor owns the process; a PID or an absent in-memory entry
-            // is never proof of a successful command. Recovery settles the same row.
-            return Ok(crate::native_sources::reply(
-                json!({"state":"running","tool_call_ref":reference,
-                "complete":false,"settled":false,"wait_supported":true}),
-            ));
+    let receipt = row.record;
+    if receipt["settled"] == true && receipt["reply"].is_object() {
+        // Synchronous host calls have a terminal reply too. Read that exact
+        // outcome without granting wait admission or relaunching the command.
+        return Ok(receipt["reply"].clone());
+    }
+    if receipt["wait_supported"] == true && receipt["settled"] != true {
+        if let Some(unknown) = store.read(|db| {
+            lifecycle::waits::recovered_command_outcome(db, task, reference, &row.operation)
+        })? {
+            return Ok(crate::native_sources::reply(unknown));
         }
-        if receipt["reply"].is_object() {
-            return Ok(receipt["reply"].clone());
-        }
+        // The host monitor owns the process; a PID or an absent in-memory entry
+        // is never proof of a successful command. Recovery settles the same row.
+        return Ok(crate::native_sources::reply(
+            json!({"state":"running","tool_call_ref":reference,
+            "complete":false,"settled":false,"wait_supported":true}),
+        ));
     }
     public_status(store, task, &receipt).map(crate::native_sources::reply)
 }
@@ -1465,7 +1511,12 @@ pub(super) async fn recover(runtime: &crate::native_runtime::Runtime) -> CoreRes
             let mut confirmed=false;
             let mut recorded: Option<Option<Value>> = None;
             loop {
-                let t=task.clone();let handle=h.clone();let a=actor.clone();let k=key.clone();let stop_requested=*cancelled.borrow() || *shutdown.borrow();
+                let t=task.clone();let handle=h.clone();let a=actor.clone();let k=key.clone();
+                let requested = if *cancelled.borrow() {
+                    Some(requested_stop(&stop_origin))
+                } else {
+                    (*shutdown.borrow()).then_some(StopReason::RuntimeStopped)
+                };
                 // A finished command's change record comes from the "before" listing
                 // persisted at its start; listing the checkout now is asynchronous.
                 if recorded.is_none() {
@@ -1479,13 +1530,10 @@ pub(super) async fn recover(runtime: &crate::native_runtime::Runtime) -> CoreRes
                     }
                 }
                 let changes=recorded.clone().flatten();
-                let origin=stop_origin.clone();
                 let receiver=ex.publication(move|s|{
                     let dir=directory(s,&t);
                     match observe(&dir,&handle) {
-                        Ok(mut status) if status["state"]=="finished" => {
-                            // Only a runtime stop request changes the recorded origin here.
-                            crate::native_owner_controls::stop_failure(&mut status["failure"],false,&origin);
+                        Ok(status) if status["state"]=="finished" => {
                             let confirmed=settle(s,&t,&a,&k,&handle,&status,None,changes,None).is_ok();
                             if !confirmed {unknown(s,&t,&handle)?;}
                             Ok(Some(confirmed))
@@ -1498,9 +1546,15 @@ pub(super) async fn recover(runtime: &crate::native_runtime::Runtime) -> CoreRes
                                 "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=? AND type='WORKER_STOPPED_BY_COORDINATOR'
                                  AND json_extract(payload_json,'$.worker_channel')=?)", (&t, &a), |r| r.get(0),
                             )?))?;
-                            if stop_requested || coordinator_stopped || policy_changed
-                                || matches!(state.as_str(),"PAUSED"|"CANCELLED"|"FAILED"|"COMPLETED") {
-                                stop(&dir,&handle)?;
+                            let reason = requested.or_else(|| {
+                                if coordinator_stopped || matches!(state.as_str(),"PAUSED"|"CANCELLED"|"FAILED"|"COMPLETED") {
+                                    Some(StopReason::RuntimeStopped)
+                                } else {
+                                    policy_changed.then_some(StopReason::ExecutionPolicyChanged)
+                                }
+                            });
+                            if let Some(reason) = reason {
+                                stop(&dir,&handle,reason)?;
                             }
                             Ok(None)
                         },
@@ -1568,7 +1622,7 @@ pub(super) async fn conclude_after_monitor_loss(
                 return Ok(true);
             }
             if write_stop {
-                stop(&dir, &h)?;
+                stop(&dir, &h, StopReason::RuntimeStopped)?;
             }
             Ok(false)
         })?)
@@ -1754,15 +1808,6 @@ pub(super) fn resettle_row_with_boot(
     let reference = v["tool_call_ref"].as_str().map(str::to_owned);
     let boot = boot_id();
     let mut legacy_boot = None;
-    let recorded_exit = |reference: &str| -> CoreResult<Option<Option<i64>>> {
-        let raw: Option<String> = store.read(|db| Ok(db.query_row("SELECT payload_json FROM runtime_events WHERE task_id=? AND type='NATIVE_COMMAND_FINISHED'
-            AND json_extract(payload_json,'$.receipt.tool_call_ref')=? ORDER BY id DESC LIMIT 1", (task, reference), |r| r.get(0)).optional()?))?;
-        Ok(raw.map(|p| {
-            serde_json::from_str::<Value>(&p)
-                .ok()
-                .and_then(|p| p["receipt"]["observation"]["exit_code"].as_i64())
-        }))
-    };
     let decision: Option<(&str, Option<i64>, &str)> =
         if matches!(operation.as_str(), "command_run" | "project_git")
             || operation == "outside_command" && v["handle"].is_object()
@@ -1832,11 +1877,7 @@ pub(super) fn resettle_row_with_boot(
             } else if let Some(reference) = reference.as_deref() {
                 match store.read(|db| process_record(db, task, reference))? {
                     Some(identity) => match inline_gone(&identity, boot.as_deref()) {
-                        Some(e) => Some((
-                            "outcome_not_recorded",
-                            recorded_exit(reference)?.flatten(),
-                            e,
-                        )),
+                        Some(e) => Some(("outcome_not_recorded", None, e)),
                         None => None,
                     },
                     None => Some(("command_not_started", None, "no_supervisor_bound")),
@@ -1853,7 +1894,9 @@ pub(super) fn resettle_row_with_boot(
                 {
                     Some(("command_not_started", None, "payload_never_released"))
                 }
-                Some(reference) => match recorded_exit(reference)? {
+                Some(reference) => match store
+                    .read(|db| native_commands::recorded_exit_tx(db, task, actor, key, reference))?
+                {
                     Some(code) => Some(("outcome_not_recorded", code, "finished_receipt")),
                     None => match store.read(|db| process_record(db, task, reference))? {
                         Some(identity) => inline_gone(&identity, boot.as_deref())
@@ -1885,6 +1928,14 @@ pub(super) fn resettle_row_with_boot(
     };
     let outside = operation == "outside_command";
     let changed = store.write(|db| {
+        // A queued launch can acquire a handle without changing its reference.
+        // Apply the observation only to the exact receipt that was inspected.
+        if !db.query_row("SELECT EXISTS(SELECT 1 FROM runtime_requests WHERE task_id=?
+            AND actor=? AND request_key=? AND operation=? AND result_json=?)",
+            (task, actor, key, &operation, &raw), |row| row.get::<_, bool>(0))?
+        {
+            return Ok(false);
+        }
         if let Some(previous) = &legacy_boot {
             let (Some(reference), Some(current)) = (reference.as_deref(), boot.as_deref()) else {
                 return Ok(false);
@@ -1892,9 +1943,6 @@ pub(super) fn resettle_row_with_boot(
             if native_commands::in_flight(reference)
                 || process_record(db, task, reference)?.is_some()
                 || legacy_command_boot::previous_bridge_boot(db, task, actor, key, reference, current)?.as_ref() != Some(previous)
-                || !db.query_row("SELECT EXISTS(SELECT 1 FROM runtime_requests WHERE task_id=?
-                    AND actor=? AND request_key=? AND operation='outside_command' AND result_json=?)",
-                    (task, actor, key, &raw), |row| row.get::<_, bool>(0))?
             {
                 return Ok(false);
             }
@@ -1904,9 +1952,7 @@ pub(super) fn resettle_row_with_boot(
             && reference.as_deref().is_none_or(|reference| !native_commands::in_flight(reference));
         if outside && v["launch_protocol"] == native_commands::OUTSIDE_LAUNCH_PROTOCOL
             && v["launch_phase"] == "preparing"
-            && (!never_released || !db.query_row("SELECT EXISTS(SELECT 1 FROM runtime_requests
-                WHERE task_id=? AND actor=? AND request_key=? AND result_json=?)",
-                (task, actor, key, &raw), |row| row.get::<_, bool>(0))?)
+            && !never_released
         {
             return Ok(false);
         }
@@ -1964,23 +2010,14 @@ pub(super) fn import_finished(
     actor: &str,
     reference: &str,
 ) -> CoreResult<()> {
-    use rusqlite::OptionalExtension;
-    let row: Option<(String, String)> = store.read(|db| {
-        Ok(db
-            .query_row(
-                "SELECT min(request_key),result_json FROM runtime_requests
-             WHERE task_id=?1 AND actor=?2 AND operation IN ('command_run','outside_command')
-                AND json_extract(result_json,'$.tool_call_ref')=?3
-             HAVING count(*)=1",
-                (task, actor, reference),
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?)
-    })?;
-    let Some((key, raw)) = row else {
+    let Some(row) = store
+        .read(|db| lifecycle::waits::command_receipt(db, task, actor, reference))?
+        .filter(|row| row.operation != "project_git")
+    else {
         return Ok(());
     };
-    let receipt: Value = serde_json::from_str(&raw)?;
+    let key = row.request_key;
+    let receipt = row.record;
     let handle = &receipt["handle"];
     if receipt["settled"] == true || handle["reference"] != reference {
         return Ok(());
@@ -2083,6 +2120,244 @@ mod resettle_tests {
     use super::*;
     use cortex_core::{lifecycle::TaskMachine, OpenMode, ProjectKey, StoreChannel};
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    #[test]
+    fn stop_markers_bind_first_reason_to_launch_across_recovery() {
+        let root = std::env::temp_dir().join(crate::native_effects::identity().unwrap());
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
+        let key = ProjectKey::new(&root, StoreChannel::Dev).unwrap();
+        let store = Store::open(key.clone(), OpenMode::Initialize).unwrap();
+        TaskMachine::new(&store)
+            .create("t", "stops", "owner")
+            .unwrap();
+        let dir = directory(&store, "t");
+        cortex_core::store::locks::private_directory(&store.key().directory().join("t"), true)
+            .unwrap();
+        cortex_core::store::locks::private_directory(&dir, true).unwrap();
+        let identity = supervisor::identity(std::process::id()).unwrap();
+        let cases = [
+            ("owner", StopReason::OwnerStopped),
+            ("runtime", StopReason::RuntimeStopped),
+            ("revoked", StopReason::AuthorityChanged),
+            ("policy", StopReason::ExecutionPolicyChanged),
+            ("lease", StopReason::AuthorityLeaseLost),
+            ("legacy", StopReason::StopOriginUnknown),
+            ("corrupt", StopReason::StopOriginUnknown),
+            ("missing", StopReason::StopOriginUnknown),
+        ];
+        for (case, expected) in cases {
+            let reference = format!("native-command:{case}");
+            let handle = json!({"reference":reference,"identity":identity,
+                "status":format!("{case}.status"),"stop":format!("{case}.stop"),
+                "output":format!("{case}.bin"),"id":format!("lo_{case}"),"argv":["true"],
+                "cwd":"/","profile":"development","mode":"development","denied":[]});
+            let path = dir.join(format!("{case}.stop"));
+            match case {
+                "legacy" | "corrupt" => {
+                    use std::io::Write;
+                    let mut f = OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .mode(0o600)
+                        .open(&path)
+                        .unwrap();
+                    if case == "corrupt" {
+                        f.write_all(br#"{"reason":"owner_stopped""#).unwrap();
+                    }
+                }
+                "missing" => {}
+                _ => {
+                    stop(&dir, &handle, expected).unwrap();
+                    stop(
+                        &dir,
+                        &handle,
+                        if case == "owner" {
+                            StopReason::RuntimeStopped
+                        } else {
+                            StopReason::OwnerStopped
+                        },
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        supervisor::stop_reason(&path, "other", &identity),
+                        Some(StopReason::StopOriginUnknown)
+                    );
+                    assert_eq!(
+                        supervisor::stop_reason(&path, &reference, &json!({"pid":0})),
+                        Some(StopReason::StopOriginUnknown)
+                    );
+                }
+            }
+            let reason = supervisor::stop_reason(&path, &reference, &identity);
+            assert_eq!(reason, (case != "missing").then_some(expected));
+            // Legacy supervisors wrote the same label for every marker.
+            let failure = if expected == StopReason::StopOriginUnknown {
+                "owner_stopped"
+            } else {
+                reason.unwrap().code()
+            };
+            supervisor::publish(
+                &dir.join(format!("{case}.status")),
+                &json!({
+                    "ref":reference,"supervisor":identity,"state":"finished","exit_code":null,
+                    "signal":9,"failure":failure,"byte_count":0,
+                    "hash":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+                }),
+            )
+            .unwrap();
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(dir.join(format!("{case}.bin")))
+                .unwrap();
+            store
+                .write(|db| {
+                    row(
+                        db,
+                        "command_run",
+                        case,
+                        json!({"complete":false,"tool_call_ref":reference,"handle":handle}),
+                    )
+                })
+                .unwrap();
+        }
+        drop(store);
+        let store = Store::open(key, OpenMode::Initialize).unwrap();
+        assert_eq!(
+            resettle(&store, &Default::default(), true).unwrap(),
+            (cases.len(), vec![])
+        );
+        for (case, expected) in cases {
+            let result = receipt(&store, case);
+            assert_eq!(result["failure"], expected.code(), "{case}");
+            assert_eq!(result["settled"], true);
+            assert_eq!(result["complete"], false);
+        }
+        assert_eq!(
+            resettle(&store, &Default::default(), true).unwrap(),
+            (0, vec![])
+        );
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn synchronous_outside_status_returns_the_owned_terminal_reply_without_wait_authority() {
+        let root = std::env::temp_dir().join(format!(
+            "command-sync-status-{}",
+            crate::native_effects::identity().unwrap()
+        ));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
+        let store = Store::open(
+            ProjectKey::new(&root, StoreChannel::Dev).unwrap(),
+            OpenMode::Initialize,
+        )
+        .unwrap();
+        TaskMachine::new(&store)
+            .create("t", "command status", "owner")
+            .unwrap();
+        for (reference, complete, exit) in [
+            ("sync-success", true, json!(0)),
+            ("sync-failure", true, json!(7)),
+            ("sync-unknown", false, Value::Null),
+        ] {
+            let reply = crate::native_sources::reply(json!({
+                "tool_call_ref":reference,"complete":complete,"settled":true,
+                "wait_supported":false,"exit_code":exit,"output":"retained output"
+            }));
+            store
+                .write(|db| {
+                    row(
+                        db,
+                        "outside_command",
+                        reference,
+                        json!({
+                            "tool_call_ref":reference,"complete":complete,"settled":true,
+                            "wait_supported":false,"reply":reply
+                        }),
+                    )
+                })
+                .unwrap();
+            assert_eq!(
+                status(&store, "t", "gone-channel", reference).unwrap(),
+                reply
+            );
+            for (task, channel, reference) in [
+                ("other-task", "gone-channel", reference),
+                ("t", "other-channel", reference),
+                ("t", "gone-channel", "missing-ref"),
+            ] {
+                assert!(matches!(
+                    status(&store, task, channel, reference),
+                    Err(CoreError::Refused("unknown_command_ref"))
+                ));
+            }
+        }
+        store
+            .write(|db| {
+                row(
+                    db,
+                    "outside_command",
+                    "sync-running",
+                    json!({
+                        "tool_call_ref":"sync-running","settled":false,"wait_supported":false
+                    }),
+                )?;
+                row(
+                    db,
+                    "outside_command",
+                    "wait-running",
+                    json!({
+                        "tool_call_ref":"wait-running","settled":false,"wait_supported":true
+                    }),
+                )
+            })
+            .unwrap();
+        assert!(matches!(
+            status(&store, "t", "gone-channel", "sync-running"),
+            Err(CoreError::Refused("unknown_command_ref"))
+        ));
+        let pending = status(&store, "t", "gone-channel", "wait-running").unwrap();
+        assert_eq!(pending["structuredContent"]["settled"], false);
+        assert_eq!(pending["structuredContent"]["wait_supported"], true);
+        unknown(&store, "t", &json!({"reference":"wait-running"})).unwrap();
+        let lost = status(&store, "t", "gone-channel", "wait-running").unwrap();
+        let lost = &lost["structuredContent"];
+        assert_eq!(lost["state"], "unknown");
+        assert_eq!(lost["failure"], "command_outcome_unknown");
+        assert_eq!(lost["settled"], false);
+        assert_eq!(lost["complete"], false);
+        assert!(matches!(
+            status(&store, "t", "other-channel", "wait-running"),
+            Err(CoreError::Refused("unknown_command_ref"))
+        ));
+        // A terminal receipt takes precedence over an earlier lost monitor.
+        store
+            .write(|db| {
+                db.execute(
+                    "UPDATE runtime_requests SET result_json=? WHERE request_key='wait-running'",
+                    [
+                        json!({"tool_call_ref":"wait-running","settled":true,"complete":true,
+                    "wait_supported":true,"exit_code":7})
+                        .to_string(),
+                    ],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let exited = status(&store, "t", "gone-channel", "wait-running").unwrap();
+        assert_eq!(exited["structuredContent"]["exit_code"], 7);
+        assert_eq!(exited["structuredContent"]["settled"], true);
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[tokio::test]
     async fn a_lost_outside_supervisor_distinguishes_unreleased_from_unknown_exit() {
@@ -3102,7 +3377,10 @@ mod resettle_tests {
         raw.insert("text_ms".into(), json!("x"));
         raw.insert("no_suffix".into(), json!(1));
         for n in 0..40 {
-            raw.insert(format!("{}_ms", "p".repeat(n % 5 + 1) + &"q".repeat(n / 5)), json!(n));
+            raw.insert(
+                format!("{}_ms", "p".repeat(n % 5 + 1) + &"q".repeat(n / 5)),
+                json!(n),
+            );
         }
         let kept = phase_timings(&Value::Object(raw));
         assert!(kept.len() <= PHASE_LIMIT);
@@ -3226,7 +3504,10 @@ mod timeout_tests {
             &mut receipt,
             &json!({"timeout_seconds":1200,"timeout_default":true}),
         );
-        assert_eq!(receipt["timeout"], json!({"limit_seconds":1200,"default":true}));
+        assert_eq!(
+            receipt["timeout"],
+            json!({"limit_seconds":1200,"default":true})
+        );
         let message = receipt["message"].as_str().unwrap();
         assert!(message.contains("1200 seconds (the default when timeout_seconds is omitted)"));
         assert!(message.contains("larger timeout_seconds"));

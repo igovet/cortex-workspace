@@ -40,7 +40,8 @@ const OUTPUT_LIMIT: usize = 64 << 20;
 /// Changed paths recorded for one command or turn; more make its record incomplete.
 /// It equals what a review can bind by the task's own files, so a record that fits
 /// here never forces the whole-checkout binding by size alone.
-pub(crate) const CHANGED_LIMIT: usize = cortex_core::lifecycle::reconciliation::REVIEW_BINDING_FILES;
+pub(crate) const CHANGED_LIMIT: usize =
+    cortex_core::lifecycle::reconciliation::REVIEW_BINDING_FILES;
 /// Bytes hashed for the files one observation binds; past it a file is identified
 /// by its metadata (including ctime, which restoring an mtime cannot reset).
 const BINDING_BYTES: u64 = 256 << 20;
@@ -574,7 +575,12 @@ impl Before {
 /// Written next to a command's handle: its complete "before" listing, so that a
 /// command recovered after a service restart can be compared with the checkout as it
 /// is then. Private, replaced atomically; a failed write only means no record.
-async fn persist_before(path: &Path, root: &Path, listed: &BTreeMap<String, u64>, touched: Option<&Touched>) {
+async fn persist_before(
+    path: &Path,
+    root: &Path,
+    listed: &BTreeMap<String, u64>,
+    touched: Option<&Touched>,
+) {
     let body = json!({
         "version":1,"root":root.to_string_lossy(),"listing":listed,
         "touched":touched.map(|t| json!({"files":t.files,"dirs":t.dirs,"git":t.git})),
@@ -627,7 +633,11 @@ pub(crate) async fn record_recovered(sidecar: &Path) -> Option<Value> {
         None => None,
         Some(t) => {
             let set = |key: &str| -> Option<BTreeSet<String>> {
-                t.get(key)?.as_array()?.iter().map(|v| v.as_str().map(str::to_owned)).collect()
+                t.get(key)?
+                    .as_array()?
+                    .iter()
+                    .map(|v| v.as_str().map(str::to_owned))
+                    .collect()
             };
             Some(Touched {
                 files: set("files")?,
@@ -1116,18 +1126,28 @@ mod tests {
         // The observer is lost with the restart: only the sidecar survives.
         let _ = before.finish().await;
         assert_eq!(
-            std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&sidecar).unwrap().permissions()) & 0o777,
+            std::os::unix::fs::PermissionsExt::mode(
+                &std::fs::metadata(&sidecar).unwrap().permissions()
+            ) & 0o777,
             0o600
         );
         std::fs::write(root.join("created.txt"), "c").unwrap();
         let record = record_recovered(&sidecar).await.unwrap();
         assert_eq!(record["changed_paths_complete"], true, "{record}");
         assert_eq!(record["changed_paths_source"], "listing_recovered");
-        assert!(paths(&record).contains(&"src/lib.rs".to_owned()), "{record}");
-        assert!(paths(&record).contains(&"created.txt".to_owned()), "{record}");
+        assert!(
+            paths(&record).contains(&"src/lib.rs".to_owned()),
+            "{record}"
+        );
+        assert!(
+            paths(&record).contains(&"created.txt".to_owned()),
+            "{record}"
+        );
         assert_eq!(paths(&record).len(), 2, "{record}");
         // An unusable sidecar is no record at all, never an empty complete one.
-        assert!(record_recovered(&root.join("target/debug/absent.before")).await.is_none());
+        assert!(record_recovered(&root.join("target/debug/absent.before"))
+            .await
+            .is_none());
         std::fs::write(&sidecar, "{not json").unwrap();
         assert!(record_recovered(&sidecar).await.is_none());
         std::fs::write(&sidecar, r#"{"version":2}"#).unwrap();

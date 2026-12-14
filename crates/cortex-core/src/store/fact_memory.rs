@@ -1,5 +1,5 @@
 //! Bounded, typed memory derived from authenticated project observations.
-use crate::{lifecycle::review, CoreResult};
+use crate::{CoreResult, lifecycle::review};
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

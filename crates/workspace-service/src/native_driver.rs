@@ -83,6 +83,11 @@ pub(crate) fn assignment_brief(
     };
     let mut item = json!({"assignment_ref":assignment, "node":node, "role":role,
         "objective":objective, "scope":serde_json::from_str::<Value>(scope_json)?, "stage":stage});
+    if stage == "review" {
+        item["objective"] = json!(review::effective_review_objective(
+            db, task, node, objective
+        )?);
+    }
     if let Value::Object(extra) =
         cortex_core::assignment_brief::extras(db, task, node, role, stage)?
     {
@@ -221,13 +226,33 @@ pub(crate) fn review_reading(
     packet["predecessor_reading"] = json!(cortex_core::assignment_brief::REVIEW_READING_RULE);
     Ok(())
 }
-fn retry_stopped_workers(db: &rusqlite::Transaction<'_>, task: &str) -> CoreResult<bool> {
+enum RetryBatch {
+    Active {
+        preserved_wait: bool,
+        restart_question: bool,
+    },
+    Paused,
+}
+
+fn retry_stopped_workers(db: &rusqlite::Transaction<'_>, task: &str) -> CoreResult<RetryBatch> {
+    use lifecycle::transition::worker_retry::{RetrySnapshot, WorkerCommand};
+
     lifecycle::waits::dependency::park_settled(db, task, None)?;
     lifecycle::waits::external_job_watch::park_settled(db, task, None)?;
     lifecycle::waits::cancel_lost_tx(db, task)?;
     let now = cortex_core::now();
     let mut preserved_wait = false;
+    let mut restart_question = false;
+    let mut snapshot = RetrySnapshot::default();
     for mut wait in lifecycle::waits::projection_tx(db, task)? {
+        if let (Some(assignment), Some(attempt)) =
+            (wait["assignment_ref"].as_str(), wait["attempt_id"].as_str())
+        {
+            let decision = lifecycle::waits::restart_question_decision(db, &wait)?;
+            if snapshot.observe(assignment, attempt, decision) {
+                continue;
+            }
+        }
         if wait["status"] == "open" && wait["continuation_required"] == true {
             // The prior worker session is gone. Reuse the normal access policy
             // and backoff so a saved reservation can reach ready.
@@ -241,13 +266,24 @@ fn retry_stopped_workers(db: &rusqlite::Transaction<'_>, task: &str) -> CoreResu
         JOIN runtime_tasks t USING(task_id)
         JOIN delegation_provisioning p ON p.task_id=n.task_id AND p.idempotency_key=n.assignment_ref
         WHERE n.task_id=? AND n.revision=t.revision AND n.status='running' AND n.result_json IS NULL
-        AND p.status='terminated'",
+        AND p.status='terminated' ORDER BY n.node_id,n.assignment_ref",
         )?
         .query_map([task], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })?
         .collect::<Result<Vec<_>, _>>()?;
     for (assignment, attempt) in stopped {
+        // Protect the current question from sibling failure through the
+        // first eligible claim. An answer cannot bypass receipt settlement.
+        match snapshot.reconcile_stopped_worker(&assignment, &attempt) {
+            WorkerCommand::WaitForOwner => {
+                restart_question = true;
+                preserved_wait = true;
+                continue;
+            }
+            WorkerCommand::RecoverAnswered => restart_question = true,
+            WorkerCommand::RetryLost => {}
+        }
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_err(|_| CoreError::Refused("clock_unavailable"))?
@@ -266,11 +302,33 @@ fn retry_stopped_workers(db: &rusqlite::Transaction<'_>, task: &str) -> CoreResu
             // This refusal precedes any retry mutation; other stopped siblings
             // can still continue in the same transaction.
             Err(error) if error.code() == "worker_wait_not_ready" => preserved_wait = true,
+            Err(error)
+                if error.code() == "worker_retry_limit"
+                    || lifecycle::automatic::route_blocked(error.code()) =>
+            {
+                if !scheduler::retry::fail_parallel_claim_tx(
+                    db,
+                    task,
+                    domain::task_tx(db, task)?.1,
+                    &assignment,
+                    error.code(),
+                )? {
+                    return Err(error);
+                }
+            }
             Err(error) => return Err(error),
-            Ok(_) => {}
+            // Exhaustion can pause the entire task. Commit the retry and
+            // report before attempting another sibling under a stale phase.
+            Ok(()) if domain::task_tx(db, task)?.0 == TaskState::Paused => {
+                return Ok(RetryBatch::Paused);
+            }
+            Ok(()) => {}
         }
     }
-    Ok(preserved_wait)
+    Ok(RetryBatch::Active {
+        preserved_wait,
+        restart_question,
+    })
 }
 
 #[derive(PartialEq)]
@@ -387,7 +445,9 @@ impl NativeHost {
                     return Ok(Vec::new());
                 }
                 cortex_core::deliverables::continue_tx(store, db, &t)?;
-                retry_stopped_workers(db, &t)?;
+                let RetryBatch::Active { restart_question, .. } = retry_stopped_workers(db, &t)? else {
+                    return Ok(Vec::new());
+                };
                 // Publish localized obstacle state even when owner steering prevents a
                 // refill; only the next claim must wait for that steering boundary.
                 lifecycle::obstacles::classify_failed_tx(db, &t)?;
@@ -396,22 +456,11 @@ impl NativeHost {
                 }
                 lifecycle::obstacles::retry_unblocked_tx(db, &t)?;
                 let localized = lifecycle::obstacles::has_local_handoff_failure(db, &t)?;
-                if localized {
+                if localized && !restart_question {
                     lifecycle::obstacles::return_handoff_to_coordinator_tx(db, &t)?;
                 }
-                use cortex_core::workspace::worktrees::assignments;
-                let settlement_pending = preparation.waits()
-                    || assignments::pending_disposition(db, &t)?
-                    || assignments::required_disposition(db, &t)?;
-                if !settlement_pending
-                    && lifecycle::obstacles::unparked_failure(db, &t)?
-                    && !lifecycle::obstacles::unparked_failures_are_worker_refusals(db, &t)?
-                    && !localized
-                    && !lifecycle::obstacles::parked(db, &t)?.iter()
-                        .any(|(_, class, _)| class == lifecycle::obstacles::OWNER_DECISION)
-                {
-                    return Ok(Vec::new());
-                }
+                // A failed producer holds its dependents. Native scheduling
+                // still admits independent work during the current batch.
                 lifecycle::outcome_review::queue_tx(db, &t)?;
                 let claimed = claim_ready(db, &t, &o, scheduling)?;
                 if !claimed.is_empty() {
@@ -540,7 +589,9 @@ impl NativeHost {
                 );
             }
             if peer_hold {
-                return Ok(json!({"state":state,"revision":revision,"assignments":[],"peerYieldHold":true}));
+                return Ok(
+                    json!({"state":state,"revision":revision,"assignments":[],"peerYieldHold":true}),
+                );
             }
             if waiting {
                 return Ok(json!({"state":state,"assignments":[],"writeConflict":true}));
@@ -658,12 +709,21 @@ impl NativeHost {
                             return Ok(json!({"state":state,"revision":revision,"assignments":[],"peerYieldHold":true}));
                         }
                         cortex_core::deliverables::continue_tx(store, db, &t)?;
-                        let preserved_wait = retry_stopped_workers(db, &t)?;
+                        let RetryBatch::Active { preserved_wait, restart_question } = retry_stopped_workers(db, &t)? else {
+                            return Ok(json!({"continue":true}));
+                        };
                         let active:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM capacity_reservations WHERE task_id=? AND kind=\'worker\' AND state!=\'released\')",[&t],|r|r.get(0))?;
                         use cortex_core::workspace::worktrees::assignments as checkouts;
                         let checkout_decision = state == TaskState::Executing
                             && (checkouts::pending_disposition(db, &t)?
                                 || checkouts::required_disposition(db, &t)?);
+                        if !active && !restart_question && !checkout_wait && !checkout_decision
+                            && domain::resume_deferred_replan_tx(db, &t)? {
+                            return Ok(json!({"continue":true}));
+                        }
+                        // Sample before either claim pass. A retry expiring during
+                        // admission must still wake the driver if it was skipped.
+                        let claim_started = scheduler::policy::NativePolicy::default().now_seconds;
                         match state{
                             TaskState::PlanReady=>{
                                 // An owner message that arrived during the planning turn applies
@@ -730,15 +790,25 @@ impl NativeHost {
                                     if !domain::return_to_coordinator_tx(db, &t, reason)? {
                                         domain::stop_tx(db, &t, reason)?;
                                     }
-                                } else if failed && lifecycle::obstacles::has_local_handoff_failure(db,&t)? {
+                                } else if !restart_question && failed && lifecycle::obstacles::has_local_handoff_failure(db,&t)? {
                                     lifecycle::obstacles::return_handoff_to_coordinator_tx(db, &t)?;
-                                } else if !active && (failed || owner_stopped) && !failure_held {
+                                } else if !restart_question && !active && (failed || owner_stopped) && !failure_held {
                                     let parked = lifecycle::obstacles::parked(db, &t)?;
                                     let refusal = failed && lifecycle::obstacles::unparked_failures_are_worker_refusals(db, &t)?;
-                                    // A refusal never releases its dependents. Drain
-                                    // independent work through the normal claim policy
-                                    // before returning the recorded partial evidence.
-                                    let independent = refusal && !claim_ready(db, &t, &o, scheduling)?.is_empty();
+                                    // A failed producer holds its dependents. Drain
+                                    // independent work, including unprovisioned claims
+                                    // and timed retries, before retiring this graph.
+                                    let independent = failed && (
+                                        preserved_wait
+                                        || db.query_row("SELECT EXISTS(SELECT 1 FROM runtime_nodes
+                                            WHERE task_id=? AND revision=? AND status='running')",
+                                            (&t, revision), |r|r.get::<_,bool>(0))?
+                                        || !claim_ready(db, &t, &o, scheduling)?.is_empty()
+                                        || scheduler::policy::ready_retry_deadline_tx(db, &t, revision, "execution", claim_started)?.is_some()
+                                        || scheduler::policy::write_conflict_tx(db, &t)?.is_some()
+                                        || lifecycle::waits::external_job_watch::parked(db, &t)?
+                                        || lifecycle::waits::dependency::decision_stalled(db, &t)?
+                                    );
                                     if !independent && !parked.iter().any(|(_, class, _)| class == lifecycle::obstacles::OWNER_DECISION) {
                                         if refusal {
                                             match lifecycle::automatic::settle_unknown_effects_tx(db, &t) {
@@ -749,8 +819,23 @@ impl NativeHost {
                                                 Err(error) => return Err(error),
                                             }
                                         }
-                                        let reason = if refusal { "worker_refusal" } else if failed { "worker_failed" } else { "worker_stopped_by_owner" };
-                                        if !domain::return_to_coordinator_tx(db, &t, reason)? {
+                                        // Restore the original worker-local stop only
+                                        // while its exact failed claim is still current.
+                                        let deferred: Option<String> = db.query_row(
+                                            "SELECT json_extract(e.payload_json,'$.reason')
+                                             FROM runtime_events e JOIN runtime_nodes n ON n.task_id=e.task_id
+                                               AND n.revision=?2 AND n.status='failed'
+                                               AND n.assignment_ref=json_extract(e.payload_json,'$.assignment_ref')
+                                             WHERE e.task_id=?1 AND e.type='WORKER_FAILED' AND e.actor='runtime'
+                                               AND json_extract(e.payload_json,'$.revision')=?2
+                                               AND json_extract(e.payload_json,'$.deferred_handoff')=1
+                                             ORDER BY e.id DESC LIMIT 1",(&t,revision),|r|r.get(0)
+                                        ).optional()?;
+                                        let reason = if refusal { "worker_refusal" } else if failed { deferred.as_deref().unwrap_or("worker_failed") } else { "worker_stopped_by_owner" };
+                                        if lifecycle::automatic::route_blocked(reason) || reason == "worker_retry_limit" {
+                                            lifecycle::event_tx(db, &t, "NATIVE_DRIVER_STOPPED", json!({"reason":reason}))?;
+                                            domain::stop_tx(db, &t, reason)?;
+                                        } else if !domain::return_to_coordinator_tx(db, &t, reason)? {
                                             domain::stop_tx(db, &t, reason)?;
                                         }
                                     }
@@ -781,9 +866,40 @@ impl NativeHost {
                                 {
                                     return Ok(json!({"state":state,"assignments":[],"writeConflict":true}));
                                 }
-                                let review_status:String=db.query_row("SELECT coalesce((SELECT n.status FROM runtime_nodes n JOIN runtime_tasks t USING(task_id)
-                                    WHERE n.task_id=? AND n.revision=t.revision AND n.stage='review' ORDER BY n.rowid DESC LIMIT 1),'missing')",[&t],|r|r.get(0))?;
-                                if !active{
+                                // A parallel review is one gate.  Do not let the
+                                // newest row hide a failed slice (or a pending
+                                // sibling); the group must settle as a whole.
+                                let review_status:String=db.query_row("WITH latest AS (
+                                    SELECT node_id FROM runtime_nodes n JOIN runtime_tasks t USING(task_id)
+                                    WHERE n.task_id=? AND n.revision=t.revision AND n.stage='review'
+                                    ORDER BY n.rowid DESC LIMIT 1
+                                ), group_id AS (
+                                    SELECT json_extract(e.payload_json,'$.slice_group') AS id
+                                    FROM runtime_events e, latest
+                                    WHERE e.task_id=? AND e.type='REVIEW_RERUN'
+                                      AND json_extract(e.payload_json,'$.rerun')=latest.node_id
+                                    ORDER BY e.id DESC LIMIT 1
+                                ), members AS (
+                                    SELECT n.status FROM runtime_nodes n JOIN runtime_tasks t USING(task_id)
+                                    WHERE n.task_id=? AND n.revision=t.revision AND n.stage='review'
+                                      AND (n.node_id=(SELECT node_id FROM latest)
+                                        OR (json_type((SELECT id FROM group_id))='text' AND EXISTS(
+                                          SELECT 1 FROM runtime_events e
+                                          WHERE e.task_id=n.task_id AND e.type='REVIEW_RERUN'
+                                            AND json_extract(e.payload_json,'$.rerun')=n.node_id
+                                            AND json_extract(e.payload_json,'$.slice_group')=(SELECT id FROM group_id)
+                                            AND e.id=(SELECT max(e2.id) FROM runtime_events e2
+                                              WHERE e2.task_id=e.task_id AND e2.type='REVIEW_RERUN'
+                                                AND json_extract(e2.payload_json,'$.rerun')=n.node_id
+                                                AND json_extract(e2.payload_json,'$.slice_group')=(SELECT id FROM group_id))
+                                        )))
+                                ) SELECT CASE
+                                    WHEN EXISTS(SELECT 1 FROM members WHERE status IN ('pending','running')) THEN 'pending'
+                                    WHEN EXISTS(SELECT 1 FROM members WHERE status='failed') THEN 'failed'
+                                    WHEN EXISTS(SELECT 1 FROM members WHERE status='cancelled') THEN 'cancelled'
+                                    WHEN EXISTS(SELECT 1 FROM members WHERE status='completed') THEN 'completed'
+                                    ELSE 'missing' END",(&t,&t,&t),|r|r.get(0))?;
+                                if !active && !restart_question {
                                     if review_status=="completed"{review::advance_tx(db,&t)?;}
                                     else if review_status=="failed"{
                                         if lifecycle::obstacles::retry_review_diagnostic_tx(db,&t)? {
@@ -804,7 +920,6 @@ impl NativeHost {
                         }
                         let (current, revision)=domain::task_tx(db,&t)?;
                         if !matches!(current,TaskState::Executing|TaskState::Reviewing){return Ok(json!({"continue":true}));}
-                        let claim_started = scheduler::policy::NativePolicy::default().now_seconds;
                         claim_ready(db, &t, &o, scheduling)?;
                         let rows=db.prepare("SELECT n.assignment_ref,n.node_id,n.role,n.objective,n.scope_json,n.stage FROM runtime_nodes n JOIN runtime_tasks t USING(task_id)
                             WHERE n.task_id=? AND n.revision=t.revision AND n.status='running'
@@ -857,6 +972,10 @@ impl NativeHost {
                                 "retryNotBefore":retry_at}));
                         }
                         let conflict = assignments.is_empty() && scheduler::policy::write_conflict_tx(db,&t)?.is_some();
+                        if assignments.is_empty() && !active && !conflict && retry_at.is_none()
+                            && scheduler::retry::route_exhausted_tx(db, &t)? {
+                            return Ok(json!({"continue":true}));
+                        }
                         Ok(json!({"state":current,"revision":revision,"assignments":assignments,"writeConflict":conflict,"retryNotBefore":retry_at}))
                     }))?).await?;
                     if step["observeExecution"] == true {
@@ -1172,5 +1291,8 @@ use verification::Verified;
 
 #[cfg(test)]
 mod sprint_tests;
+
+#[cfg(test)]
+mod restart_question_tests;
 
 pub(crate) mod sprints;

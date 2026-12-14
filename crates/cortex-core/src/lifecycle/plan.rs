@@ -8,7 +8,9 @@ use crate::{
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
+mod outcome_source;
 pub(crate) mod recovery_execution;
+mod service_order;
 const CONSULTATION: &str = "_consultation";
 const RESERVED_ROLES: [&str; 3] = ["code-reviewer", "build-verification", "senior-consultant"];
 pub const PLANNABLE_ROLES: [&str; 2] = ["explorer", "general"];
@@ -372,6 +374,7 @@ pub fn check_outcome_limit(existing: usize, proposed: usize) -> CoreResult<()> {
 fn validate_outcomes(
     plan: &Value,
     allow_legacy_verification: bool,
+    finish_handoff: bool,
 ) -> CoreResult<BTreeSet<String>> {
     let outcomes = plan["outcomes"]
         .as_array()
@@ -495,6 +498,7 @@ fn validate_outcomes(
         }
     }
     if delivered.is_empty()
+        && !finish_handoff
         && outcomes
             .iter()
             .any(|outcome| outcome["after_verification"] == true)
@@ -545,7 +549,9 @@ fn carried_ids(plan: &Value, ids: &BTreeSet<String>) -> CoreResult<BTreeSet<Stri
         }
         let id = outcome_id(&entry["id"]).ok_or_else(invalid)?;
         // An absent report_ref is allowed: the runtime binds the id to its own record.
-        let report_ok = entry.get("report_ref").is_none_or(|r| r.is_null() || report_id(r).is_some());
+        let report_ok = entry
+            .get("report_ref")
+            .is_none_or(|r| r.is_null() || report_id(r).is_some());
         if !report_ok || !out.insert(id.to_owned()) {
             return Err(invalid());
         }
@@ -687,9 +693,7 @@ fn inherited_carried(
                 .flatten()
                 .any(|c| c["id"] == entry["id"] && c["delivered"] != true)
         });
-        if judged_undelivered
-            || report_digest(db, task, report)?.as_deref() != Some(recorded)
-        {
+        if judged_undelivered || report_digest(db, task, report)?.as_deref() != Some(recorded) {
             continue;
         }
         kept.push(entry.clone());
@@ -882,11 +886,46 @@ pub fn require_kept_outcomes(previous: &Value, next: &Value) -> CoreResult<()> {
         refuse("plan_outcome_dropped")
     }
 }
+/// A read-only investigation can add its own reply outcomes. Returning to
+/// changes retires only those, never the changes the investigation inherited.
+/// Intersect with the current plan so an applied owner exclusion stays applied.
+fn replacement_baseline(
+    db: &Connection,
+    task: &str,
+    mut previous: Value,
+    next: &Value,
+) -> CoreResult<Value> {
+    if previous["deliverable"] == ANSWER && next["deliverable"] != ANSWER {
+        let mut query = db.prepare(
+            "WITH changes AS (
+                SELECT payload_json FROM runtime_events WHERE task_id=?1 AND actor='runtime'
+                  AND type IN ('PLAN_ACCEPTED','PLAN_AMENDED')
+                  AND json_type(payload_json,'$.plan')='object'
+                  AND json_extract(payload_json,'$.plan.deliverable') IS NOT 'answer'
+                ORDER BY id DESC LIMIT 1
+             ) SELECT json_extract(o.value,'$.id') FROM changes,
+                 json_each(changes.payload_json,'$.plan.outcomes') o",
+        )?;
+        let inherited = query
+            .query_map([task], |row| row.get::<_, String>(0))?
+            .collect::<Result<BTreeSet<_>, _>>()?;
+        if let Some(outcomes) = previous["outcomes"].as_array_mut() {
+            outcomes.retain(|o| o["id"].as_str().is_some_and(|id| inherited.contains(id)));
+        }
+    }
+    Ok(previous)
+}
+
 /// Current outcome retention baseline after an explicit scope selection.
-pub fn outcome_retention_baseline(db: &Connection, task: &str) -> CoreResult<Option<Value>> {
+pub fn outcome_retention_baseline(
+    db: &Connection,
+    task: &str,
+    next: &Value,
+) -> CoreResult<Option<Value>> {
     let Some(previous) = plan_in_force(db, task)? else {
         return Ok(None);
     };
+    let previous = replacement_baseline(db, task, previous, next)?;
     Ok(Some(match super::scope_reduction::current(db, task)? {
         Some(scope) => super::scope_reduction::without_excluded(&previous, &scope),
         None => previous,
@@ -1226,10 +1265,10 @@ pub fn refused_outcomes_tx(
     key: &str,
     plan: &Value,
 ) -> CoreResult<Option<Value>> {
-    let Some(previous) = outcome_retention_baseline(db, task)? else {
+    let Some(previous) = outcome_retention_baseline(db, task, plan)? else {
         return Ok(None);
     };
-    let plan = carry_outcomes(Some(&previous), plan)?;
+    let plan = carried_plan(db, task, plan)?;
     let mut missing: Vec<String> = dropped_outcomes(&previous, &plan)
         .iter()
         .filter_map(|o| o["id"].as_str().map(str::to_owned))
@@ -1338,7 +1377,10 @@ pub fn required_verification(
 pub(super) fn required_verification_split(
     db: &rusqlite::Connection,
     task: &str,
-) -> CoreResult<(Vec<(Value, &'static str)>, Vec<super::owner_retirement::Retired>)> {
+) -> CoreResult<(
+    Vec<(Value, &'static str)>,
+    Vec<super::owner_retirement::Retired>,
+)> {
     let mut out: Vec<(Value, &'static str)> = Vec::new();
     let scope = super::scope_reduction::current(db, task)?;
     let sets = [
@@ -1461,7 +1503,63 @@ pub fn carried_plan(db: &rusqlite::Connection, task: &str, plan: &Value) -> Core
     carry_outcomes(plan_in_force(db, task)?.as_ref(), plan)
 }
 pub fn validate(plan: &Value) -> CoreResult<Value> {
-    validate_inner(plan, false, None)
+    validate_inner(plan, false, None, false)
+}
+
+/// Check the exact worker scopes the runtime will accept, including any
+/// authenticated Finish handoff. Admission repeats the check in the writer.
+pub fn validate_submission(db: &Connection, task: &str, plan: &Value) -> CoreResult<Value> {
+    let mut carried = carried_plan(db, task, plan)?;
+    let finish = service_order::restore(db, task, &mut carried)?;
+    super::sprint_planning::validate_plan(db, task, &carried, |p| {
+        validate_inner(p, false, None, finish)
+    })
+}
+
+/// A tool requirement narrows who can do the work. It never grants access.
+/// The service checks the names against the actual execution catalogue.
+pub fn validate_worker_access(node: &Value, answer: bool) -> CoreResult<()> {
+    let restricted = policy::plan_node_read_only(node);
+    if restricted && node["read_only"] == false {
+        return refuse("worker_requires_write_access");
+    }
+    let Some(tools) = node.get("required_tools") else {
+        return Ok(());
+    };
+    let mut names = BTreeSet::new();
+    for tool in tools
+        .as_array()
+        .filter(|v| !v.is_empty() && v.len() <= 16)
+        .ok_or(CoreError::Refused("invalid_required_tools"))?
+    {
+        let name = tool
+            .as_str()
+            .filter(|s| {
+                !s.is_empty()
+                    && s.len() <= 64
+                    && s.bytes()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+            })
+            .ok_or(CoreError::Refused("invalid_required_tools"))?;
+        if !names.insert(name) {
+            return refuse("invalid_required_tools");
+        }
+        if (answer || restricted)
+            && matches!(
+                name,
+                "project_write"
+                    | "project_edit"
+                    | "project_mkdir"
+                    | "project_delete"
+                    | "project_skill_link"
+                    | "outside_write"
+                    | "access_request"
+            )
+        {
+            return refuse("worker_requires_write_access");
+        }
+    }
+    Ok(())
 }
 
 // Recognize direct instructions to call coordinator-only sprint reads. A
@@ -1489,6 +1587,7 @@ fn validate_inner(
     plan: &Value,
     allow_legacy_verification: bool,
     prior_plan: Option<&Value>,
+    finish_handoff: bool,
 ) -> CoreResult<Value> {
     let obj = plan
         .as_object()
@@ -1497,19 +1596,25 @@ fn validate_inner(
     let answer = deliverable == ANSWER;
     if answer {
         // An answer plan changes nothing, so the runtime has nothing to verify.
-        if plan["verification"].as_array().is_some_and(|v| !v.is_empty())
-            || plan.get("verification").is_some_and(|v| !v.is_array() && !v.is_null())
+        if plan["verification"]
+            .as_array()
+            .is_some_and(|v| !v.is_empty())
+            || plan
+                .get("verification")
+                .is_some_and(|v| !v.is_array() && !v.is_null())
         {
             return refuse("answer_plan_verification_unexpected");
         }
     }
     if let Some(piece) = obj.get("missing_piece") {
-        if !answer
-            || piece
-                .as_str()
-                .is_none_or(|s| s.trim().is_empty() || s.chars().count() > MISSING_PIECE_MAX)
+        if !answer {
+            return refuse("plan_missing_piece_unexpected");
+        }
+        if piece
+            .as_str()
+            .is_none_or(|s| s.trim().is_empty() || s.chars().count() > MISSING_PIECE_MAX)
         {
-            return refuse("invalid_plan_fields");
+            return refuse("invalid_plan_missing_piece");
         }
     }
     if !obj.contains_key("tasks")
@@ -1611,6 +1716,7 @@ fn validate_inner(
                 "competencies",
                 "base_sufficiency_reason",
                 "required_reports",
+                "required_tools",
                 "visual_evidence",
                 "test_first_baseline",
                 "isolate",
@@ -1725,6 +1831,16 @@ fn validate_inner(
         crate::visual_evidence::validate(n)?;
         normalized["tasks"][index]["scope"] = json!(canonical);
         normalized["tasks"][index]["role"] = json!(role);
+        let current = &normalized["tasks"][index];
+        if !prior_plan.is_some_and(|prior| {
+            prior["tasks"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|old| old == current)
+        }) {
+            validate_worker_access(current, answer)?;
+        }
         if let Some(items) = n.get("competencies") {
             let ids = validated_competencies(items)?;
             normalized["tasks"][index]["competencies"] = json!(ids);
@@ -1746,7 +1862,7 @@ fn validate_inner(
         });
     }
     scheduler::dependency_ready(&graph, "execution")?;
-    let ids = validate_outcomes(plan, allow_legacy_verification)?;
+    let ids = validate_outcomes(plan, allow_legacy_verification, finish_handoff)?;
     super::scope_reduction::validate_bindings(plan, &ids)?;
     super::outcome_readiness::validate_plan(plan)?;
     // Prerequisites form a set. Reordering their IDs preserves the plan digest
@@ -1833,8 +1949,8 @@ pub fn steerable_plan(stored: &Value) -> CoreResult<Value> {
 }
 
 /// Overlay runtime-owned nodes and edges from the digest-bound plan, never from
-/// the proposal. In a consultation revision even newly added work must wait on
-/// the consultation. Compare and persist only the fully restored graph.
+/// the proposal. Newly added work must wait for the same consultation and
+/// diagnosis as the original work. Compare and persist the restored graph.
 fn restore_runtime_nodes(prior: &[Value], supplied: &mut Vec<Value>) -> CoreResult<()> {
     let runtime_ids = runtime_node_ids(prior);
     if runtime_ids.is_empty() {
@@ -1852,8 +1968,12 @@ fn restore_runtime_nodes(prior: &[Value], supplied: &mut Vec<Value>) -> CoreResu
                     deps.insert(i.min(deps.len()), dep.clone());
                 }
             }
-        } else if runtime_ids.contains(CONSULTATION) {
-            deps.insert(0, json!(CONSULTATION));
+        } else {
+            for gate in [super::diagnosis::NODE, CONSULTATION] {
+                if runtime_ids.contains(gate) {
+                    deps.insert(0, json!(gate));
+                }
+            }
         }
     }
     for (i, node) in prior.iter().enumerate() {
@@ -2071,7 +2191,8 @@ pub fn amend_active_tx(db: &Transaction<'_>, task: &str, args: &Value) -> CoreRe
         proposal["outcomes"].as_array().map_or(0, Vec::len),
     )?;
     super::scope_reduction::keep_exclusions(db, task, &old, &proposal)?;
-    let carried = carry_outcomes(Some(&old), &proposal)?;
+    let mut carried = carry_outcomes(Some(&old), &proposal)?;
+    let finish = service_order::restore(db, task, &mut carried)?;
     // Only a targeted amendment of an existing legacy plan may retain an
     // undeclared relationship, and only while outcomes and checks are identical.
     // Never invent an empty declaration for that unknown relationship.
@@ -2081,7 +2202,7 @@ pub fn amend_active_tx(db: &Transaction<'_>, task: &str, args: &Value) -> CoreRe
         && old["outcomes"] == carried["outcomes"]
         && old["verification"] == carried["verification"];
     let mut next = super::sprint_planning::validate_plan(db, task, &carried, |plan| {
-        validate_inner(plan, legacy_unchanged, Some(&old))
+        validate_inner(plan, legacy_unchanged, Some(&old), finish)
     })?;
     if next["deliverable"] == ANSWER {
         for node in next["tasks"].as_array_mut().into_iter().flatten() {
@@ -2473,17 +2594,18 @@ pub fn accept_routed_tx(
     // verifies its deliverable, the submitted plan (see `sprint_planning`).
     // An id-only outcome entry keeps that outcome of the plan in force with its recorded
     // statement; the receipt still binds the plan exactly as submitted.
-    let carried = carried_plan(db, task, plan)?;
-    let canonical = super::sprint_planning::validate_plan(db, task, &carried, validate)?;
     request_tx(db, task, actor, key, "plan_submit", plan, || {
+        let mut canonical = validate_submission(db, task, plan)?;
         let (state, revision) = domain::task_tx(db, task)?;
         if state != TaskState::Planning {
             return refuse("plan_not_expected");
         }
         // An answer plan is one investigation for the owner's question. Another one is
         // allowed only for a piece the first could not establish, and only once.
-        let mut canonical = canonical.clone();
         if canonical["deliverable"] == ANSWER {
+            if super::automatic::enabled(db, task)? {
+                return refuse("automatic_answer_plan_not_allowed");
+            }
             let earlier = answer_plans_since_owner_input(db, task)?;
             if earlier >= MAX_ANSWER_PLANS {
                 return refuse("answer_plan_replan_limit");
@@ -2491,8 +2613,8 @@ pub fn accept_routed_tx(
             if earlier >= 1 && canonical.get("missing_piece").is_none() {
                 return refuse("answer_plan_missing_piece_required");
             }
-            if earlier == 0 {
-                canonical.as_object_mut().unwrap().remove("missing_piece");
+            if earlier == 0 && canonical.get("missing_piece").is_some() {
+                return refuse("plan_missing_piece_unexpected");
             }
             // Workers of an answer plan never write the project: the runtime marks every
             // node read-only, so no write reservation, project write or outside write exists.
@@ -2538,10 +2660,10 @@ pub fn accept_routed_tx(
         let submitted_tasks = canonical["tasks"].clone();
         // Fusion never applies to an answer plan (its nodes are runtime-marked
         // read-only), a sprint planning task or a sprint member with a declared contract.
-        let fusable = canonical["deliverable"] != ANSWER
+        let ordinary_changes = canonical["deliverable"] != ANSWER
             && !super::sprint_planning::enabled(db, task)?
             && crate::deliverables::runtime_contract(db, task)?.is_none();
-        let merges = if fusable {
+        let merges = if ordinary_changes {
             let keep: BTreeSet<String> = plan_in_force(db, task)?
                 .iter()
                 .flat_map(|p| p["tasks"].as_array().cloned().unwrap_or_default())
@@ -2558,12 +2680,15 @@ pub fn accept_routed_tx(
         // multi-node plan cannot publish an ambiguous artifact.
         crate::deliverables::bind_plan_outputs(db, task, &mut canonical)?;
         let scope = super::scope_reduction::current(db, task)?;
-        // The outcomes of an answer plan were the reply to the owner, which was (or can be)
-        // delivered without changes: a plan for changes that follows starts from the goal.
-        let previous = plan_in_force(db, task)?
-            .filter(|p| !(p["deliverable"] == ANSWER && canonical["deliverable"] != ANSWER));
+        let previous = plan_in_force(db, task)?;
         if let (Some(scope), Some(previous)) = (&scope, &previous) {
             super::scope_reduction::apply_replacement(previous, scope, &mut canonical)?;
+            // `apply_replacement` restores runtime-owned checks after the
+            // submitted plan has been validated.  Reconcile bindings against
+            // that final command list so a retired command (including one
+            // beyond the submitted 16-command prefix) cannot survive only in
+            // `verification_outcomes_by_command`.
+            super::scope_reduction::prune_bindings(&mut canonical);
         }
         // An answer plan changes nothing, so no earlier check is owed to it.
         let kept_verification = if canonical["deliverable"] == ANSWER {
@@ -2572,13 +2697,27 @@ pub fn accept_routed_tx(
             keep_required_verification(db, task, &mut canonical)?
         };
         super::scope_reduction::retain_bindings(db, task, &mut canonical)?;
+        // Runtime additions (retained checks and scope-replacement checks) are
+        // part of the final plan contract too; never persist a plan that has
+        // escaped the advertised command bound or syntax validation.
+        if canonical["deliverable"] != ANSWER
+            && !super::sprint_planning::command_free_study(db, task, &canonical)?
+        {
+            verification(&canonical["verification"])?;
+        }
         // The goal outcomes of the plan in force survive the replan, and a plan whose
         // approved work missed the goal keeps that plan's verification commands.
         if let Some(previous) = &previous {
-            super::scope_reduction::keep_exclusions(db, task, &previous, &canonical)?;
+            super::scope_reduction::keep_exclusions(db, task, previous, &canonical)?;
+            // Only ordinary changes plans. Investigation outcomes have a separate
+            // lifetime and sprint contracts can prescribe their own deliverables.
+            if ordinary_changes && previous["deliverable"] != ANSWER {
+                outcome_source::require_owner_additions(db, task, previous, &canonical)?;
+            }
+            let baseline = replacement_baseline(db, task, previous.clone(), &canonical)?;
             let previous = match &scope {
-                Some(scope) => super::scope_reduction::without_excluded(&previous, scope),
-                None => previous.clone(),
+                Some(scope) => super::scope_reduction::without_excluded(&baseline, scope),
+                None => baseline,
             };
             require_kept_outcomes(&previous, &canonical)?;
             require_verification_order(db, task, &previous, &canonical)?;
@@ -2668,6 +2807,11 @@ pub fn accept_routed_tx(
         let mut stored = canonical.clone();
         stored["tasks"] = json!(proposed);
         let retained = match previous {
+            Some(previous)
+                if previous["deliverable"] == ANSWER && stored["deliverable"] != ANSWER =>
+            {
+                Default::default()
+            }
             Some(previous) => {
                 recovery_execution::select(db, task, revision - 1, &previous, &stored)?
             }

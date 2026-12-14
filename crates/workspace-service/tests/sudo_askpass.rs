@@ -28,7 +28,9 @@ fn script(path: &std::path::Path, body: &str) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 fn shim(base: &std::path::Path, args: &[&str]) -> String {
-    let out = Command::new(env!("CARGO_BIN_EXE_workspace-service"))
+    let out = Command::new(
+        std::env::var_os("CARGO_BIN_EXE_workspace-service").expect("Cargo test binary: workspace-service"),
+    )
         .arg("--sudo-shim")
         .args(args)
         .env_clear()
@@ -71,7 +73,9 @@ fn the_shim_runs_the_next_sudo_with_askpass() {
 #[test]
 fn the_helper_fails_closed_without_its_route() {
     let run = |env: &[(&str, &std::ffi::OsStr)]| {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_workspace-service"));
+        let mut command = Command::new(
+            std::env::var_os("CARGO_BIN_EXE_workspace-service").expect("Cargo test binary: workspace-service"),
+        );
         command
             .arg("--sudo-askpass")
             .arg("[sudo] password: ")

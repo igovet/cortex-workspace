@@ -31,9 +31,12 @@ fn base_of(root: &Path, args: &Value) -> CoreResult<PathBuf> {
     let path = args["path"].as_str().unwrap_or(".");
     if path.starts_with('/') {
         let p = Path::new(path);
-        if p.components()
-            .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::CurDir))
-        {
+        if p.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir | std::path::Component::CurDir
+            )
+        }) {
             return Err(CoreError::Refused("private_or_invalid_path"));
         }
         let real = p
@@ -126,7 +129,13 @@ fn allowed(rel: &str) -> bool {
 /// Relative paths of the regular files below `base`, sorted.
 fn files(base: &Path) -> (Vec<String>, bool) {
     let git = std::process::Command::new("git")
-        .args(["ls-files", "-z", "--cached", "--others", "--exclude-standard"])
+        .args([
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+        ])
         .current_dir(base)
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -158,7 +167,9 @@ fn walk(dir: &Path, prefix: &str, out: &mut Vec<String>) {
     let Ok(read) = fs::read_dir(dir) else { return };
     for entry in read.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        let Ok(kind) = entry.file_type() else { continue };
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
         let rel = if prefix.is_empty() {
             name.clone()
         } else {
@@ -231,13 +242,19 @@ pub(super) fn run(root: &Path, name: &str, args: &Value) -> CoreResult<Value> {
             .clamp(1, cap) as usize
     };
     if name == "project_glob" {
-        let re = glob_regex(args["pattern"].as_str().ok_or(CoreError::Refused("invalid_arguments"))?)?;
+        let re = glob_regex(
+            args["pattern"]
+                .as_str()
+                .ok_or(CoreError::Refused("invalid_arguments"))?,
+        )?;
         let limit = max(200, 2000);
         let mut matched = Vec::new();
         let mut more = false;
         let mut bytes = 0;
         for rel in list.iter().filter(|r| allowed(r) && re.is_match(r)) {
-            let Ok(m) = dir.join(rel).symlink_metadata() else { continue };
+            let Ok(m) = dir.join(rel).symlink_metadata() else {
+                continue;
+            };
             if !m.is_file() {
                 continue;
             }
@@ -285,7 +302,9 @@ pub(super) fn run(root: &Path, name: &str, args: &Value) -> CoreResult<Value> {
             continue;
         }
         let full = dir.join(rel);
-        let Ok(m) = full.symlink_metadata() else { continue };
+        let Ok(m) = full.symlink_metadata() else {
+            continue;
+        };
         if !m.is_file() {
             continue;
         }
@@ -294,7 +313,9 @@ pub(super) fn run(root: &Path, name: &str, args: &Value) -> CoreResult<Value> {
             continue;
         }
         let mut data = Vec::new();
-        let Ok(file) = fs::File::open(&full) else { continue };
+        let Ok(file) = fs::File::open(&full) else {
+            continue;
+        };
         if file.take(FILE_LIMIT).read_to_end(&mut data).is_err() {
             continue;
         }
@@ -315,7 +336,8 @@ pub(super) fn run(root: &Path, name: &str, args: &Value) -> CoreResult<Value> {
                     .iter()
                     .map(|l| clip(l))
                     .collect::<Vec<_>>());
-                item["after"] = json!(lines[(n + 1).min(lines.len())..(n + 1 + context).min(lines.len())]
+                item["after"] = json!(lines
+                    [(n + 1).min(lines.len())..(n + 1 + context).min(lines.len())]
                     .iter()
                     .map(|l| clip(l))
                     .collect::<Vec<_>>());
@@ -346,7 +368,11 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("src")).unwrap();
         fs::create_dir_all(dir.join("ignored")).unwrap();
-        fs::write(dir.join("src/a.rs"), "fn alpha() {}\n// TODO one\nfn beta() {}\n").unwrap();
+        fs::write(
+            dir.join("src/a.rs"),
+            "fn alpha() {}\n// TODO one\nfn beta() {}\n",
+        )
+        .unwrap();
         fs::write(dir.join("src/b.txt"), "todo two\n").unwrap();
         fs::write(dir.join("ignored/c.rs"), "// TODO hidden\n").unwrap();
         fs::write(dir.join("bin.dat"), b"TODO\0\x01\x02").unwrap();
@@ -365,13 +391,28 @@ mod tests {
     #[test]
     fn search_finds_matches_respects_gitignore_and_skips_binary() {
         let root = fixture("find");
-        let r = run(&root, "project_search", &json!({"pattern":"TODO","context_lines":1})).unwrap();
+        let r = run(
+            &root,
+            "project_search",
+            &json!({"pattern":"TODO","context_lines":1}),
+        )
+        .unwrap();
         let s = &r["structuredContent"];
-        let paths: Vec<_> = s["matches"].as_array().unwrap().iter().map(|m| m["path"].as_str().unwrap().to_owned()).collect();
+        let paths: Vec<_> = s["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["path"].as_str().unwrap().to_owned())
+            .collect();
         assert_eq!(paths, ["src/a.rs"]);
         assert_eq!(s["matches"][0]["line"], 2);
         assert_eq!(s["matches"][0]["before"][0], "fn alpha() {}");
-        let r = run(&root, "project_search", &json!({"pattern":"todo","ignore_case":true,"glob":"*.txt","literal":true})).unwrap();
+        let r = run(
+            &root,
+            "project_search",
+            &json!({"pattern":"todo","ignore_case":true,"glob":"*.txt","literal":true}),
+        )
+        .unwrap();
         assert_eq!(r["structuredContent"]["count"], 1);
         assert_eq!(r["structuredContent"]["matches"][0]["path"], "src/b.txt");
         assert!(run(&root, "project_search", &json!({"pattern":"("})).is_err());
@@ -381,12 +422,22 @@ mod tests {
     #[test]
     fn search_output_is_capped_and_glob_lists_files() {
         let root = fixture("cap");
-        let r = run(&root, "project_search", &json!({"pattern":"fn|TODO|todo","max_results":2})).unwrap();
+        let r = run(
+            &root,
+            "project_search",
+            &json!({"pattern":"fn|TODO|todo","max_results":2}),
+        )
+        .unwrap();
         assert_eq!(r["structuredContent"]["count"], 2);
         assert_eq!(r["structuredContent"]["truncated"], true);
         let r = run(&root, "project_glob", &json!({"pattern":"**/*.rs"})).unwrap();
         assert_eq!(r["structuredContent"]["files"], json!(["src/a.rs"]));
-        let r = run(&root, "project_glob", &json!({"pattern":"*.{txt,dat}","path":"src"})).unwrap();
+        let r = run(
+            &root,
+            "project_glob",
+            &json!({"pattern":"*.{txt,dat}","path":"src"}),
+        )
+        .unwrap();
         assert_eq!(r["structuredContent"]["files"], json!(["src/b.txt"]));
         assert!(run(&root, "project_glob", &json!({"pattern":"*","path":"../x"})).is_err());
         let _ = fs::remove_dir_all(root);

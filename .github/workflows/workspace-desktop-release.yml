@@ -39,7 +39,11 @@
           "run": "version=$(sed -n 's/^  \"version\": \"\\(.*\\)\",$/\\1/p' package-identity.json)\nprintf '%s\\n' \"$version\" | grep -Eq '^1\\.0\\.6\\+sha256\\.[0-9a-f]{16}$' || { echo 'invalid package identity' >&2; exit 1; }\nprintf 'version=%s\\n' \"$version\" >> \"$GITHUB_OUTPUT\""
         },
         {
-          "name": "Build selected channel in the shared container",
+          "name": "Verify lifecycle models and prepare locked dependencies for the offline release gate",
+          "run": "set -euo pipefail\numask 022\ntimeout --kill-after=5 540 bash docs/project/spec/check.sh\ntimeout --kill-after=5 300 \"$HOME/.cargo/bin/cargo\" fetch --locked --target x86_64-unknown-linux-gnu"
+        },
+        {
+          "name": "Qualify lifecycle and build selected channel in the shared container",
           "run": "case \"$GITHUB_REF\" in\n  refs/heads/main) channel_flag=--release ;;\n  refs/heads/dev) channel_flag=--ci-dev ;;\n  *) exit 1 ;;\nesac\ncargo run --locked --quiet -p cortex-xtask -- build-deb \"$channel_flag\" --jobs 2"
         },
         {

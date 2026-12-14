@@ -582,7 +582,9 @@ fn process_inside(path: &Path) -> bool {
         return false;
     };
     entries.flatten().any(|e| {
-        e.file_name().to_str().is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()))
+        e.file_name()
+            .to_str()
+            .is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()))
             && std::fs::read_link(e.path().join("cwd")).is_ok_and(|cwd| cwd.starts_with(path))
     })
 }
@@ -623,7 +625,8 @@ pub(super) fn auto_dispose_tx(db: &Connection, task: &str, assignment: &str) -> 
     }
     let loss = retained.tree.loss()?;
     let binding = &retained.binding;
-    let why = "no commit or changed file is missing from the project; every content is already present";
+    let why =
+        "no commit or changed file is missing from the project; every content is already present";
     event_tx(
         db,
         task,

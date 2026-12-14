@@ -235,7 +235,10 @@ async fn a_live_turn_or_a_registered_wait_keeps_the_watchdog_quiet() {
          VALUES('q','t','k','Q?','[]','open','2026-01-01T00:00:00+00:00')",
     )
     .await;
-    assert_eq!(runtime.scheduling_watchdog("t", &owner).await.unwrap(), None);
+    assert_eq!(
+        runtime.scheduling_watchdog("t", &owner).await.unwrap(),
+        None
+    );
     write(&runtime, "UPDATE pending_questions SET status='answered'").await;
     // A write-lease wait recorded by the driver.
     write(
@@ -244,7 +247,10 @@ async fn a_live_turn_or_a_registered_wait_keeps_the_watchdog_quiet() {
          VALUES('t','NATIVE_WRITE_CONFLICT_WAITING','runtime','{}','2026-01-01T00:00:00+00:00')",
     )
     .await;
-    assert_eq!(runtime.scheduling_watchdog("t", &owner).await.unwrap(), None);
+    assert_eq!(
+        runtime.scheduling_watchdog("t", &owner).await.unwrap(),
+        None
+    );
     assert!(firings(&runtime).await.is_empty());
     runtime.shutdown().await;
     drop(runtime);
@@ -337,16 +343,29 @@ async fn an_owner_question_or_pause_keeps_an_interrupted_task_waiting() {
     )
     .await;
     interrupted(&runtime).await;
-    assert_eq!(runtime.continue_interrupted("t", &owner).await.unwrap(), None);
+    assert_eq!(
+        runtime.continue_interrupted("t", &owner).await.unwrap(),
+        None
+    );
     write(&runtime, "UPDATE pending_questions SET status='answered'").await;
     write(
         &runtime,
         "UPDATE runtime_tasks SET state='RECOVERING', blocker='automatic_continuation_paused' WHERE task_id='t'",
     )
     .await;
-    assert_eq!(runtime.continue_interrupted("t", &owner).await.unwrap(), None);
-    write(&runtime, "UPDATE runtime_tasks SET state='PAUSED', blocker=NULL WHERE task_id='t'").await;
-    assert_eq!(runtime.continue_interrupted("t", &owner).await.unwrap(), None);
+    assert_eq!(
+        runtime.continue_interrupted("t", &owner).await.unwrap(),
+        None
+    );
+    write(
+        &runtime,
+        "UPDATE runtime_tasks SET state='PAUSED', blocker=NULL WHERE task_id='t'",
+    )
+    .await;
+    assert_eq!(
+        runtime.continue_interrupted("t", &owner).await.unwrap(),
+        None
+    );
     assert!(interruptions(&runtime).await.is_empty());
     runtime.shutdown().await;
     drop(runtime);

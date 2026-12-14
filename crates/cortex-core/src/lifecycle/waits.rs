@@ -1,7 +1,10 @@
 //! Durable assignment-local waits. Python: orchestration/worker_waits.py:18-292.
 //! A claimed delivery is never replayed. Process recovery orphans it; owner
 //! pause preserves decisions, but cannot revive the old channel or session.
-use super::{domain, event_tx, request_tx};
+use super::{
+    domain, event_tx, request_tx,
+    transition::question::{self, Binding, Member, QuestionFacts, RestartDecision},
+};
 use crate::{error::refuse, CoreError, CoreResult, TaskState};
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use serde_json::{json, Value};
@@ -16,19 +19,19 @@ pub mod mediation;
 pub mod question_consultation;
 pub mod technical_timeout;
 pub use command::{
-    check_command_lease_tx, command_wait_history, has_settled_command, refresh_command_tx,
-    request_command_tx,
+    check_command_lease_tx, command_receipt, command_wait_history, has_settled_command,
+    recovered_command_outcome, refresh_command_tx, request_command_tx, CommandReceipt,
+};
+pub use external_job::{
+    external_job_probe_version, external_job_wait_history, observe_external_job_probe_tx,
+    observe_external_job_source_tx, observe_external_job_tx, request_external_job_renewing_tx,
+    request_external_job_tx, request_external_job_watch_tx, restore_external_job_poll,
+    DEFAULT_OVERALL_SECONDS as EXTERNAL_JOB_DEFAULT_OVERALL_SECONDS,
+    MAX_OVERALL_SECONDS as EXTERNAL_JOB_MAX_OVERALL_SECONDS,
 };
 pub use external_job_watch::{
     DEFAULT_SECONDS as EXTERNAL_JOB_WATCH_DEFAULT_SECONDS,
     MAX_SECONDS as EXTERNAL_JOB_WATCH_MAX_SECONDS,
-};
-pub use external_job::{
-    external_job_probe_version, external_job_wait_history, observe_external_job_source_tx, observe_external_job_tx,
-    request_external_job_renewing_tx, request_external_job_tx, request_external_job_watch_tx,
-    restore_external_job_poll,
-    DEFAULT_OVERALL_SECONDS as EXTERNAL_JOB_DEFAULT_OVERALL_SECONDS,
-    MAX_OVERALL_SECONDS as EXTERNAL_JOB_MAX_OVERALL_SECONDS,
 };
 
 pub(crate) fn field<'a>(v: &'a Value, key: &str) -> CoreResult<&'a str> {
@@ -64,11 +67,12 @@ fn active(v: &Value) -> bool {
     ["open", "ready", "resuming", "checkpoint"].contains(&v["status"].as_str().unwrap_or(""))
 }
 /// An exact worker question can outlive its engine session during recovery.
-pub(super) fn holds_automatic_continuation(db: &Connection, task: &str) -> CoreResult<bool> {
+pub(crate) fn holds_automatic_continuation(db: &Connection, task: &str) -> CoreResult<bool> {
     for wait in projection_tx(db, task)? {
         if restart_question_current(db, &wait)?
             || (active(&wait) && !terminated_command_delivery(db, task, &wait)?)
-            || (wait["watch"] == true && matches!(wait["status"].as_str(), Some("watching" | "woken")))
+            || (wait["watch"] == true
+                && matches!(wait["status"].as_str(), Some("watching" | "woken")))
         {
             return Ok(true);
         }
@@ -188,6 +192,16 @@ pub fn valid_tx(db: &Connection, w: &Value) -> CoreResult<bool> {
         return Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM runtime_nodes WHERE task_id=? AND assignment_ref=? AND revision=? AND status='running')",
             (task,assignment,revision),|r|r.get(0))?);
     }
+    let stage = if state != TaskState::Executing {
+        "review"
+    } else if w["kind"] == "dependency"
+        && w["decision"] == "deferred_replan"
+        && super::outcome_review::scoped_assignment(db, task, assignment)?
+    {
+        super::outcome_review::STAGE
+    } else {
+        "execution"
+    };
     Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM runtime_nodes n JOIN delegation_provisioning p
         ON n.task_id=p.task_id AND n.assignment_ref=p.idempotency_key JOIN trusted_channels c ON c.channel_id=p.channel_id
         WHERE n.task_id=? AND n.assignment_ref=? AND n.revision=? AND n.status='running'
@@ -198,7 +212,7 @@ pub fn valid_tx(db: &Connection, w: &Value) -> CoreResult<bool> {
             AND n.stage=? AND n.result_json IS NULL)))",
         rusqlite::params![task,assignment,revision,field(w,"attempt_id")?,field(w,"engine_session_ref")?,
             field(w,"channel_id")?,w["owner_epoch"].as_i64(),crate::now(),!matches!(w["kind"].as_str(), Some("external_job" | "dependency")),
-            if state == TaskState::Executing { "execution" } else { "review" }],|r|r.get(0))?)
+            stage],|r|r.get(0))?)
 }
 pub fn check_mutation_tx(db: &Transaction<'_>, task: &str, assignment: &str) -> CoreResult<()> {
     if let Some(wait) = current_tx(db, task, assignment)? {
@@ -230,9 +244,10 @@ pub struct QuestionForm {
 pub const QUESTION_DESCRIPTION_SQL: &str = "(SELECT json_extract(e.payload_json,'$.description')
     FROM runtime_events e WHERE e.task_id=pending_questions.task_id
     AND json_extract(e.payload_json,'$.question_id') IN (pending_questions.id)
-    AND e.type IN ('OWNER_QUESTION_SCOPE_RECORDED','USER_QUESTION_REQUESTED')
+    AND e.type IN ('OWNER_QUESTION_SCOPE_RECORDED','USER_QUESTION_REQUESTED','RUNTIME_DELIVERY_INPUT_REQUESTED')
     AND json_type(e.payload_json,'$.description')='text'
-    AND (e.type='OWNER_QUESTION_SCOPE_RECORDED' OR
+    AND (e.type IN ('OWNER_QUESTION_SCOPE_RECORDED','RUNTIME_DELIVERY_INPUT_REQUESTED') OR
+         json_extract(e.payload_json,'$.delivery_input')=1 OR
          (e.type='USER_QUESTION_REQUESTED' AND (json_extract(e.payload_json,'$.node_question')=1
            OR json_extract(e.payload_json,'$.skill_proposal') IS NOT NULL)))
     ORDER BY +e.id DESC LIMIT 1)";
@@ -270,9 +285,10 @@ fn restart_question(w: &Value) -> bool {
 }
 
 pub fn restart_question_current(db: &Connection, w: &Value) -> CoreResult<bool> {
-    if !restart_question(w) {
-        return Ok(false);
-    }
+    Ok(restart_question_decision(db, w)?.current())
+}
+
+fn current_node(db: &Connection, w: &Value) -> CoreResult<bool> {
     Ok(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM runtime_tasks t JOIN task_owners o ON o.task_id=t.task_id
          JOIN runtime_nodes n ON n.task_id=t.task_id AND n.revision=t.revision
@@ -288,6 +304,83 @@ pub fn restart_question_current(db: &Connection, w: &Value) -> CoreResult<bool> 
         ],
         |row| row.get(0),
     )?)
+}
+
+/// A replacement may still be starting or rebinding the question. Once it
+/// submits a result, another retry of that node can never revive the old
+/// question. Look back to the opening, even if a later boot updated the wait.
+fn replacement_reported(db: &Connection, w: &Value) -> CoreResult<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(
+           SELECT 1 FROM runtime_events a JOIN runtime_events r ON r.task_id=a.task_id
+             AND r.id>a.id AND r.actor='runtime' AND r.type IN ('WORKER_FAILED','WORKER_COMPLETED')
+             AND json_extract(r.payload_json,'$.assignment_ref')=json_extract(a.payload_json,'$.assignment_ref')
+             AND json_type(r.payload_json,'$.result')='object'
+           WHERE a.task_id=?1 AND a.type='ASSIGNMENT_CREATED' AND a.actor='runtime'
+             AND json_extract(a.payload_json,'$.revision')=?2
+             AND json_extract(a.payload_json,'$.node')=?3
+             AND a.id>(SELECT min(e.id) FROM runtime_events e
+                 WHERE e.task_id=?1 AND e.type='WORKER_WAIT_CHANGED'
+                   AND json_extract(e.payload_json,'$.wait_id')=?4))",
+        rusqlite::params![field(w, "task_id")?, w["revision"].as_i64(),
+            w["node_id"].as_str(), field(w, "wait_id")?],
+        |r| r.get(0),
+    )?)
+}
+
+/// Read all facts from the caller's snapshot. A retry may park only the exact
+/// terminated provision. During replacement the card may still be rebound.
+pub fn restart_question_decision(db: &Connection, w: &Value) -> CoreResult<RestartDecision> {
+    if !restart_question(w) {
+        return Ok(question::decide(QuestionFacts::NotRestart));
+    }
+    let task = field(w, "task_id")?;
+    let assignment = field(w, "assignment_ref")?;
+    let exact = db
+        .query_row(
+            "SELECT coalesce(p.attempt_id=?5 AND p.channel_id=?6 AND p.engine_session_ref=?7,0)
+         FROM runtime_nodes n JOIN delegation_provisioning p
+         ON p.task_id=n.task_id AND p.idempotency_key=n.assignment_ref
+         WHERE n.task_id=?1 AND n.revision=?2 AND n.node_id=?3 AND n.status='running'
+           AND n.assignment_ref=?4 AND p.status='terminated'",
+            rusqlite::params![
+                task,
+                w["revision"].as_i64(),
+                w["node_id"].as_str(),
+                assignment,
+                w["attempt_id"].as_str(),
+                w["channel_id"].as_str(),
+                w["engine_session_ref"].as_str()
+            ],
+            |r| r.get::<_, bool>(0),
+        )
+        .optional()?;
+    let binding = match exact {
+        Some(true) => Binding::Terminated,
+        Some(false) => Binding::Mismatch,
+        None => Binding::Recovering,
+    };
+    let mut members = Vec::new();
+    let mut status = db.prepare(
+        "SELECT status FROM pending_questions WHERE task_id=? AND id=?
+         AND (status='answered' OR assignment_ref=?)",
+    )?;
+    for id in question_ids(w) {
+        let state = status
+            .query_row((task, id, assignment), |r| r.get::<_, String>(0))
+            .optional()?;
+        members.push(match state.as_deref() {
+            Some("open") => Member::Open,
+            Some("answered") => Member::Answered,
+            _ => Member::Invalid,
+        });
+    }
+    Ok(question::decide(QuestionFacts::Lost {
+        current: current_node(db, w)?,
+        replacement_reported: replacement_reported(db, w)?,
+        binding,
+        members: &members,
+    }))
 }
 
 /// Compare the complete original request (including ordered forms, options,
@@ -307,9 +400,12 @@ fn rebind_question_tx(
         &json!({"operation":"ask_question","payload":payload}),
     )?);
     for mut wait in projection_tx(db, task)?.into_iter().rev() {
-        if wait["node_id"] != node || !restart_question_current(db, &wait)? {
+        if wait["node_id"] != node {
             continue;
         }
+        let Some(status) = restart_question_decision(db, &wait)?.rebound_status() else {
+            continue;
+        };
         let wait_id = field(&wait, "wait_id")?;
         let previous: Option<String> = db.query_row(
             "SELECT result_json FROM runtime_requests WHERE task_id=? AND operation='ask_question'
@@ -317,9 +413,6 @@ fn rebind_question_tx(
             (task,field(&wait,"channel_id")?,&digest,wait_id),|row| row.get(0)
         ).optional()?;
         let ids = question_ids(&wait);
-        if !matches!(wait["status"].as_str(), Some("open" | "orphaned" | "ready")) {
-            continue;
-        }
         let Some(previous) = previous else {
             if !cancel_changed {
                 continue;
@@ -333,26 +426,6 @@ fn rebind_question_tx(
             change_tx(db, &mut wait)?;
             continue;
         };
-        // Read every member exactly once. A mixed group containing a cancelled
-        // or missing member is stale and must not be partially rebound; SQL
-        // errors are propagated rather than interpreted as unanswered.
-        let statuses = ids
-            .iter()
-            .map(|id| {
-                db.query_row(
-                    "SELECT status FROM pending_questions WHERE task_id=? AND id=?",
-                    (task, id),
-                    |row| row.get::<_, String>(0),
-                )
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        if statuses
-            .iter()
-            .any(|status| !matches!(status.as_str(), "open" | "answered"))
-        {
-            continue;
-        }
-        let all_answered = statuses.iter().all(|status| status == "answered");
         for id in &ids {
             db.execute("UPDATE pending_questions SET assignment_ref=? WHERE task_id=? AND id=? AND status='open'", (assignment, task, id))?;
         }
@@ -360,7 +433,7 @@ fn rebind_question_tx(
         wait["attempt_id"] = json!(attempt);
         wait["channel_id"] = json!(channel);
         wait["engine_session_ref"] = json!(session);
-        wait["status"] = json!(if all_answered { "ready" } else { "open" });
+        wait["status"] = json!(status);
         wait["continuation_required"] = json!(false);
         wait.as_object_mut().unwrap().remove("reason");
         change_tx(db, &mut wait)?;
@@ -997,6 +1070,11 @@ fn request_question(
         (task,channel,crate::now()),|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).optional()?;
     let (assignment, attempt, session, epoch, role, node) =
         row.ok_or(CoreError::Refused("stale_worker_authority"))?;
+    // A worker question needs an exact session to receive its answer. Never
+    // promote an unbound worker request into a task-wide owner decision.
+    if session.as_deref().is_none_or(str::is_empty) {
+        return refuse("worker_question_session_required");
+    }
     let asked_by = role
         .strip_prefix("worker-")
         .filter(|slug| !slug.is_empty())
@@ -1037,7 +1115,6 @@ fn request_question(
             refused["status"] = json!("answered");
             return Ok(refused);
         }
-        let (state, _) = domain::task_tx(db, task)?;
         let mut questions = Vec::new();
         let mut members = Vec::new();
         for (i, f) in display.iter().enumerate() {
@@ -1116,21 +1193,6 @@ fn request_question(
                 }),
             )?;
         }
-        if session.as_deref().is_none_or(str::is_empty) {
-            event_tx(
-                db,
-                task,
-                "USER_QUESTION_REQUESTED",
-                json!({"question_id":w["question_id"],"resume_state":state,"questions":questions,"asked_by":asked_by,
-                    "batch_members":w["batch_members"]}),
-            )?;
-            domain::state_tx(db, task, TaskState::WaitingUser, None)?;
-            let mut receipt = json!({"question_id":w["question_id"],"state":"WAITING_USER","complete":reused.is_empty()});
-            if !reused.is_empty() {
-                receipt["answers"] = json!(reused.values().collect::<Vec<_>>());
-            }
-            return Ok(receipt);
-        }
         change_tx(db, &mut w)?;
         let mut receipt = json!({"question_id":w["question_id"],"wait_id":w["wait_id"],
             "status":"waiting_for_answer","complete":true,"questions":questions});
@@ -1141,7 +1203,7 @@ fn request_question(
         Ok(receipt)
     })
 }
-fn question_ids(w: &Value) -> Vec<String> {
+pub(crate) fn question_ids(w: &Value) -> Vec<String> {
     match w["questions"].as_array() {
         Some(q) => q
             .iter()
@@ -1237,17 +1299,21 @@ pub fn cancel_lost_tx(db: &Transaction<'_>, task: &str) -> CoreResult<usize> {
     }
     let mut cancelled = 0;
     for mut w in projection_tx(db, task)? {
+        // Retire old cards left open by earlier builds. The row would otherwise
+        // keep completion waiting for an answer that can no longer be accepted.
+        let decision = restart_question_decision(db, &w)?;
+        let replaced = decision == RestartDecision::Replaced;
         let lost = w["status"] == "open"
             || (w["status"] == "ready"
                 && matches!(w["kind"].as_str(), Some("command" | "external_job")));
-        if lost && w["continuation_required"] == true && !valid_tx(db, &w)? {
+        if replaced || (lost && w["continuation_required"] == true && !valid_tx(db, &w)?) {
             // A service restart revokes the old channel before the replacement
             // attempt can rebind it. Keep the exact worker question actionable
             // during that short recovery window; cancelling its pending row
             // would make it impossible to restore the visible card. Explicit
             // owner cancellation/replan uses a different reason and remains
             // terminal.
-            let restart_question = restart_question_current(db, &w)?;
+            let restart_question = decision.current();
             w["status"] = json!(if restart_question {
                 "orphaned"
             } else {
@@ -1340,7 +1406,11 @@ pub fn answer_selected_tx(
         .rev()
         .find(|w| question_ids(w).iter().any(|q| q == question));
     if let Some(w) = wait.as_mut() {
-        if (w["status"] != "open" || !valid_tx(db, w)?) && !restart_question_current(db, w)? {
+        let current = match restart_question_decision(db, w)? {
+            RestartDecision::NotRestart => w["status"] == "open" && valid_tx(db, w)?,
+            decision => decision.current(),
+        };
+        if !current {
             if active(w) {
                 w["status"] = json!("cancelled");
                 w["reason"] = json!("authority_lost");
@@ -1473,7 +1543,7 @@ pub fn answer_selected_tx(
     } else {
         // The opening of this exact question: a later question of the task (another
         // runtime or coordinator question) must not make this one unanswerable.
-        let saved:Option<String>=db.query_row("SELECT payload_json FROM runtime_events WHERE task_id=?1 AND type='USER_QUESTION_REQUESTED'
+        let saved:Option<String>=db.query_row("SELECT payload_json FROM runtime_events WHERE task_id=?1 AND type IN ('USER_QUESTION_REQUESTED','RUNTIME_DELIVERY_INPUT_REQUESTED')
             AND (json_extract(payload_json,'$.question_id')=?2 OR EXISTS(SELECT 1 FROM json_each(json_extract(payload_json,'$.questions'))
                 WHERE json_extract(value,'$.question_id')=?2)) ORDER BY id DESC LIMIT 1",
             (task,question),|r|r.get(0)).optional()?;
@@ -1516,7 +1586,7 @@ pub fn answer_selected_tx(
         // A coordinator question ends its engine turn while the task waits for
         // the owner. Persist the relaunch obligation with the answer so the
         // native host can start a fresh coordinator turn after this transaction.
-        if saved["coordinator"] == true {
+        if saved["coordinator"] == true || saved["delivery_input"] == true {
             event_tx(
                 db,
                 task,

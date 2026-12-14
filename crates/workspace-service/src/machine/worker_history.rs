@@ -3,6 +3,7 @@ use super::workers::{object, query, text, truthy};
 use cortex_core::{CoreError, CoreResult};
 use rusqlite::Connection;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 
 pub(super) const HIDDEN: &[&str] = &[
     "agent_thought_chunk",
@@ -730,7 +731,23 @@ fn activity(db: &Connection, rows: &[Value]) -> CoreResult<Vec<Value>> {
         if hidden(kind) || (tool && hidden(&py_str(&v["title"]))) {
             continue;
         }
-        let (d, args) = detail(&v)?;
+        let (mut d, mut args) = detail(&v)?;
+        // Worker activity used to retain only the Code Mode wrapper's `execute`
+        // title. When the bridge supplied only rawInput.code, its literal file
+        // calls were therefore displayed as an unqualified/root read. Reuse
+        // the same non-evaluating parser as conversation history and expose
+        // only calls whose arguments were explicit literals in the script.
+        if d.get("path").is_none()
+            && d.get("command").is_none()
+            && cortex_core::projections::is_code_mode_update(&v)
+        {
+            d["script"] = json!(true);
+            let calls = cortex_core::projections::code_mode_calls_for_update(&v);
+            if !calls.is_empty() {
+                d["calls"] = json!(calls);
+            }
+            args = serde_json::to_string(&d)?;
+        }
         let title = ["title", "message", "summary", "text"]
             .iter()
             .find_map(|k| v.get(*k).filter(|v| truthy(v)))
@@ -788,6 +805,23 @@ pub(super) struct History<'a> {
     pub status: &'a str,
     pub binding: &'a str,
 }
+
+fn cached_related<F>(
+    cache: &mut HashMap<String, Vec<Value>>,
+    key: String,
+    load: F,
+) -> CoreResult<Vec<Value>>
+where
+    F: FnOnce() -> CoreResult<Vec<Value>>,
+{
+    if let Some(rows) = cache.get(&key) {
+        return Ok(rows.clone());
+    }
+    let rows = load()?;
+    cache.insert(key, rows.clone());
+    Ok(rows)
+}
+
 impl History<'_> {
     pub fn page(&self, db: &Connection, cursor: &Value, budget: usize) -> CoreResult<Value> {
         let mut before_t: i64 = db.query_row(
@@ -847,6 +881,12 @@ impl History<'_> {
         let mut items: Vec<Value> = vec![];
         let mut messages = vec![];
         let mut consumed = 0;
+        // A task event page commonly contains several projections of the same
+        // tool call.  Keep the raw related rows once per activity ref and clone
+        // them for each projection.  The cache is deliberately scoped to this
+        // bounded page, so it cannot retain unbounded task history or cross a
+        // task/attempt boundary.
+        let mut related_cache: HashMap<String, Vec<Value>> = HashMap::new();
         for (row, is_runtime) in pending.iter().take(200) {
             let (added, said) = if *is_runtime {
                 self.controls(db, row)?
@@ -857,19 +897,22 @@ impl History<'_> {
                         .strip_prefix("tool:")
                         .map(|r| format!("tool-error:{r}"))
                         .unwrap_or_else(|| r.clone());
-                    let sql=format!("SELECT id,event_type,created_at,payload_json FROM task_events WHERE task_id=? AND +assignment_ref IN ({marks}) AND json_extract(payload_json,'$.activity_ref') IN (?,?) AND id<? ");
-                    let mut args = vec![json!(self.runtime)];
-                    args.extend_from_slice(self.refs);
-                    args.extend([json!(r), json!(err), json!(before_t)]);
-                    let mut related =
-                        query(db, &(sql.clone() + "ORDER BY +id DESC LIMIT 100"), &args)?;
-                    related.reverse();
-                    let first = query(db, &(sql + "ORDER BY +id LIMIT 1"), &args)?;
-                    if let Some(first) = first.first() {
-                        if related.first().is_none_or(|r| r["id"] != first["id"]) {
-                            related.insert(0, first.clone());
+                    let mut related = cached_related(&mut related_cache, r.clone(), || {
+                        let sql=format!("SELECT id,event_type,created_at,payload_json FROM task_events WHERE task_id=? AND +assignment_ref IN ({marks}) AND json_extract(payload_json,'$.activity_ref') IN (?,?) AND id<? ");
+                        let mut args = vec![json!(self.runtime)];
+                        args.extend_from_slice(self.refs);
+                        args.extend([json!(r), json!(err), json!(before_t)]);
+                        let mut related =
+                            query(db, &(sql.clone() + "ORDER BY +id DESC LIMIT 100"), &args)?;
+                        related.reverse();
+                        let first = query(db, &(sql + "ORDER BY +id LIMIT 1"), &args)?;
+                        if let Some(first) = first.first() {
+                            if related.first().is_none_or(|r| r["id"] != first["id"]) {
+                                related.insert(0, first.clone());
+                            }
                         }
-                    }
+                        Ok(related)
+                    })?;
                     if related.len() >= 100 {
                         if let Some(last) = related.last_mut() {
                             let mut p = object(last["payload_json"].as_str().unwrap_or(""));
@@ -1028,6 +1071,44 @@ mod tests {
     }
 
     #[test]
+    fn code_mode_activity_retains_literal_nested_paths_without_evaluating_script() {
+        let db = Connection::open_in_memory().unwrap();
+        let rows = [json!({
+            "id": 9,
+            "event_type": "worker_activity",
+            "payload_json": serde_json::json!({
+                "tool_kind": "other",
+                "title": "worker-code-reviewer: execute",
+                "status": "completed",
+                "rawInput": {"code": "await tools.cortex.project_read({path: 'waits.rs'}); await tools.cortex.project_read({path: file});"}
+            }).to_string()
+        })];
+        let activity = activity(&db, &rows).unwrap();
+        assert_eq!(activity.len(), 1);
+        let args: Value = serde_json::from_str(activity[0]["args"].as_str().unwrap()).unwrap();
+        assert_eq!(args["script"], true);
+        assert_eq!(args["calls"][0]["path"], "waits.rs");
+        assert_eq!(args["calls"].as_array().unwrap().len(), 2);
+        assert!(args["calls"][1].get("path").is_none());
+    }
+
+    #[test]
+    fn gateway_read_wrapper_remains_a_script_without_duplicate_path_hints() {
+        let db = Connection::open_in_memory().unwrap();
+        let payload = json!({
+            "kind":"worker_activity","tool_kind":"other","title":"worker-code-reviewer: execute",
+            "cortexProjectReadRows":true,
+            "rawInput":{"code":"await tools.cortex.project_read({path:file});"}
+        });
+        let rows =
+            [json!({"id":10,"event_type":"worker_activity","payload_json":payload.to_string()})];
+        let items = activity(&db, &rows).unwrap();
+        let args: Value = serde_json::from_str(items[0]["args"].as_str().unwrap()).unwrap();
+        assert_eq!(args["script"], true);
+        assert!(args.get("calls").is_none());
+    }
+
+    #[test]
     fn short_or_odd_dates_are_unparsed_never_a_panic() {
         for text in [
             "2026-1-1",
@@ -1136,5 +1217,28 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(d["newText"], "n");
+    }
+
+    #[test]
+    fn related_activity_cache_deduplicates_without_changing_bounded_rows() {
+        let mut cache = HashMap::new();
+        let mut loads = 0;
+        let load = || {
+            loads += 1;
+            Ok((0..100)
+                .map(|id| json!({"id": id, "payload_json": "{}"}))
+                .collect::<Vec<_>>())
+        };
+        let first = cached_related(&mut cache, "tool:duplicate".into(), load).unwrap();
+        let second = cached_related(&mut cache, "tool:duplicate".into(), || {
+            loads += 1;
+            Ok(vec![json!({"id": -1})])
+        })
+        .unwrap();
+
+        assert_eq!(loads, 1);
+        assert_eq!(first.len(), 100);
+        assert_eq!(second, first);
+        assert_eq!(cache.len(), 1);
     }
 }

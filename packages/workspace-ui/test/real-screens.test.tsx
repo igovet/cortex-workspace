@@ -99,7 +99,7 @@ it("opts in only identified controls on the desktop frame and task composer", as
   expect($(".ws-tooltip-host")).not.toBeNull();
 });
 
-it("reconfirms retained worktree cleanup after refresh without reopening the checkout", async () => {
+it.each([null, "released", "used"])("reconfirms retained worktree cleanup after refresh without reopening the checkout (queue %s)", async queue => {
   const s = machine([wireTask()]);
   const checkout = { kind: "worktree", id: "wt", branch: "task", path: "/work/task" };
   const requests: unknown[] = [];
@@ -110,6 +110,9 @@ it("reconfirms retained worktree cleanup after refresh without reopening the che
     const { op, params } = message as { op: string; params: unknown };
     if (op === "product.read") return { ok: true, result: { tasks: { "task-1": {
       ...(state === "initial" ? {} : { status: "done", closedAs: "closed" }),
+      // Queue-only history has no merge.finished flag and no outstanding Git action.
+      merge: queue && { queuedSquash: { ref: "qs-1", state: queue,
+        holder: "other", holderTitle: "Other", files: 1, targetBranch: "main", text: "" } },
       checkout: {
         ...checkout,
         ...(state !== "initial" && state !== "uncertain" ? { unavailable: true } : {}),
@@ -873,6 +876,20 @@ describe("task session on real data", () => {
     expect(inspector.textContent).toContain("What this machine sets for every task.");
     expect(all(".work-dock-overview dd").filter(dd => !dd.textContent?.trim())).toEqual([]);
     expect($(".inspector")).toBeNull();
+  });
+
+  it("shows a saved language and access even when the coordinator comes from the machine", async () => {
+    await open(machine(undefined, [], { taskFacts: { "task-1": {
+      settings: { model: "", effort: "", language: "auto", mode: "guarded" },
+    } } }), TASK);
+    button("Work panel")!.click(); await settled();
+    const fold = all<HTMLDetailsElement>(".work-fold").find(el => el.querySelector("summary")?.textContent?.includes("Run details"))!;
+    fold.open = true; fold.dispatchEvent(new Event("toggle")); await settled();
+    const inspector = $(".work-dock-overview")!;
+    expect(inspector.textContent).toContain("Opus, High");
+    expect(inspector.textContent).toContain("AccessGuarded");
+    expect(inspector.textContent).toContain("LanguageAuto");
+    expect(inspector.textContent).not.toContain("Russian");
   });
 
   it("loads older guidance with its delivery and attachments through the combined cursor", async () => {

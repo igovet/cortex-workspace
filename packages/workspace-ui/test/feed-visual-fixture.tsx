@@ -76,6 +76,25 @@ const port: any = {
 const selectedView = new URLSearchParams(location.search).get("view") ?? "worker";
 const query = new URLSearchParams(location.search);
 const phoneShell = query.has("phone");
+if (selectedView === "worker" && query.has("script")) {
+  const path = "packages/workspace-ui/src/port/worker-activity.ts";
+  const command = "git diff --stat -- packages/workspace-ui/src/port/worker-activity.ts packages/workspace-ui/src/feed.tsx";
+  const calls = [
+    { tool: "read_capsule", source: "script" },
+    { tool: "tools_discover", query: "read_report project_read project_search tools_discover", source: "script" },
+    { tool: "read_report", ref: "r_0123456789ab", source: "script" },
+    { tool: "project_read", path, source: "linked" },
+    { tool: "command_run", command, source: "linked" },
+  ];
+  s.workers = [worker({ status: "working", result: null, activity: [
+    { sequence: 1, kind: "tool", text: "execute", at: 1000, args: step({ title: "worker-code-reviewer: execute",
+      kind: "other", callId: "script", status: "completed", script: true, calls }) },
+    { sequence: 2, kind: "tool", text: "mcp__cortex__project_read", at: 1500,
+      args: step({ title: "Read", kind: "read", path, status: "completed" }) },
+    { sequence: 3, kind: "tool", text: "Shell", at: 1800,
+      args: step({ title: "Shell", kind: "execute", command, status: "completed" }) },
+  ] })];
+}
 if (selectedView === "batch-worker" || selectedView === "batch-conversation") {
   port.readReport = async (task: string, id: string) => {
     if (task !== "t" || id !== "r_0123456789ab") throw Error("Report unavailable");

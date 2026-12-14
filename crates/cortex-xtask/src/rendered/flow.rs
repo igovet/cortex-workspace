@@ -558,12 +558,7 @@ pub(super) fn drive(j: &mut J) -> Res<()> {
         j.loaded()?;
         let engine = j.st.query(ENGINE, 15)?;
         let fonts = engine.req("fonts")?.clone();
-        let observed = [
-            "sansLatin",
-            "sansCyrillic",
-            "monoLatin",
-            "monoCyrillic",
-        ];
+        let observed = ["sansLatin", "sansCyrillic", "monoLatin", "monoCyrillic"];
         let ok = flag(&fonts, "bundledValid")
             && observed
                 .iter()

@@ -5,9 +5,10 @@
 //! Cards are listed in a stable order (by project and task) so each card keeps its
 //! element in the screen's card layer. [`BoardMotion`] decides each card's
 //! `motion-key`: it stays the same while the card's column changes (so the card crosses
-//! to its new place) and changes when the card only moved within its column or the
-//! columns around it opened or closed (so it lands there at once). Nothing animates
-//! unless a card's column actually changed.
+//! to its new place) and while it moves within a column whose place and width stayed
+//! (so the cards a crossing card leaves or joins slide along with it, DESIGN.md list
+//! displacement); it changes when the columns around it opened or closed (so it lands
+//! there at once). Nothing animates unless a card's place actually changed.
 //!
 //! A card is as tall as its content (board.tsx `Card`): its title takes one or two
 //! lines and its branch line shows only when the task has one. Each card reports its
@@ -113,12 +114,30 @@ impl BoardMotion {
     /// The card's motion key for `slot`, and the slot remembered for the next draw.
     fn key(&self, card: &str, slot: Slot) -> (String, u32) {
         let generation = match self.slots.get(card) {
-            Some((was, generation)) if was.column != slot.column || was == &slot => *generation,
+            Some((was, generation))
+                if was.column != slot.column || was == &slot || same_lanes(was, &slot) =>
+            {
+                *generation
+            }
             Some((_, generation)) => generation + 1,
             None => 0,
         };
         (format!("{card}#{generation}"), generation)
     }
+}
+
+/// The card stayed in a column laid out as before (same place, same open columns and
+/// strips) and a card joined or left above it, so it slides to its new row. A card
+/// placed again only because a title above it was measured lands at once.
+fn same_lanes(was: &Slot, now: &Slot) -> bool {
+    was.row != now.row
+        && was.column == now.column
+        && was.index == now.index
+        && was.open_before == now.open_before
+        && was.strips_before == now.strips_before
+        && was.open_total == now.open_total
+        && was.strips_total == now.strips_total
+        && was.archive == now.archive
 }
 
 /// The page's view, columns and cards, and for keyboard moves each card's column and
@@ -151,6 +170,8 @@ pub fn mark(icon: &str) -> &'static str {
         "eye" => "eye",
         "merge" => "merge",
         "check-circle" => "check-circle",
+        // A done card's state (`I n="check"`): the plain tick.
+        "check" => "check",
         "alert" => "alert",
         "archive" => "archive",
         "layers" => "layers",
@@ -551,6 +572,10 @@ mod tests {
         assert_eq!(card("t5").action.as_str(), "Review");
         assert!(card("t5").need_you, "a result to review waits on the owner");
         assert_eq!(card("t4").action.as_str(), "");
+        // A done card's state draws its mark: the merged one here, and the webview's
+        // tick (`I n="check"`) for a closed task's "Done".
+        assert_eq!(card("t4").fact_icon.as_str(), "merge");
+        assert_eq!(mark("check"), "check");
     }
 
     #[test]
@@ -572,13 +597,13 @@ mod tests {
         assert_eq!(keys(&again), first);
 
         // t1 moves from Working to the top of Review: its identity is kept so it
-        // crosses; t2 moves up within Working and t5 down within Review, and both land
-        // there at once; the others stay.
+        // crosses; t2 moves up within Working and t5 down within Review, and both keep
+        // theirs too, so they slide along with it (list displacement); the others stay.
         let after = board(&client(&crossed(&demo)), None, 0, &mut motion);
         let second = keys(&after);
         assert_eq!(second["t1"], first["t1"]);
-        assert_ne!(second["t2"], first["t2"]);
-        assert_ne!(second["t5"], first["t5"]);
+        assert_eq!(second["t2"], first["t2"]);
+        assert_eq!(second["t5"], first["t5"]);
         for key in ["t3", "t4"] {
             assert_eq!(second[key], first[key], "{key} did not move");
         }

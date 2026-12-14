@@ -110,8 +110,11 @@ fn findings(manifest: &Value) -> Vec<String> {
 }
 /// Only the portable contract version applies to this native entry.
 pub async fn verify_pinned(root: &Path) -> Result<(), Vec<String>> {
-    let manifest = load_manifest(&root.join("pinned-dependencies.json"))
-        .map_err(|e| vec![format!("cortex-owner-tools: pinned dependency manifest error: {e}")])?;
+    let manifest = load_manifest(&root.join("pinned-dependencies.json")).map_err(|e| {
+        vec![format!(
+            "cortex-owner-tools: pinned dependency manifest error: {e}"
+        )]
+    })?;
     let errors = findings(&manifest);
     if errors.is_empty() {
         Ok(())

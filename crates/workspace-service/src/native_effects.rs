@@ -18,7 +18,10 @@ use std::{
     ffi::OsString,
     fs::File,
     io::Read,
-    os::{fd::AsRawFd, unix::fs::MetadataExt},
+    os::{
+        fd::AsRawFd,
+        unix::{fs::MetadataExt, process::ExitStatusExt},
+    },
     path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
@@ -46,6 +49,8 @@ fn refused() -> CoreError {
 }
 pub(super) struct Output {
     pub code: Option<i32>,
+    /// The terminating signal when the direct child was reaped by one (no exit code).
+    pub signal: Option<i32>,
     pub complete: bool,
     pub truncated: bool,
     failure: Option<&'static str>,
@@ -248,6 +253,44 @@ tokio::task_local! {
     pub(super) static PROCESS_SPAWN_OBSERVER: ProcessSpawnObserver;
 }
 
+/// Test-only observation of the exact budget decision one verifier invocation made. The
+/// caller scopes it around that invocation, so it is invocation-local input, not a
+/// name-keyed registry: it binds the real-slice smoke's membership and finalization to
+/// this acquisition, and only a genuinely observed `None` may report unbudgeted coverage.
+#[cfg(test)]
+#[derive(Clone, Default)]
+pub(super) struct AcquisitionLog(std::sync::Arc<std::sync::Mutex<Option<Option<Acquired>>>>);
+
+#[cfg(test)]
+#[derive(Clone)]
+pub(super) struct Acquired {
+    pub(super) slice: String,
+    pub(super) observation:
+        std::sync::Arc<crate::native_command_budget::settlement_probe::Observation>,
+}
+
+#[cfg(test)]
+impl AcquisitionLog {
+    fn record(&self, acquired: Option<&Acquired>) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(acquired.cloned());
+    }
+
+    pub(super) fn decision(&self) -> Option<Option<Acquired>> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static ACQUISITION_OBSERVER: AcquisitionLog;
+}
+
 /// `capture` keeping at most `limit` bytes of each stream (the rest is drained and
 /// the output marked truncated, so incomplete).
 pub(super) async fn capture_limited(
@@ -257,7 +300,15 @@ pub(super) async fn capture_limited(
     limit: usize,
     retain_test_fast_failures: bool,
 ) -> CoreResult<Output> {
-    capture_with_shutdown(cmd, deadline, cancel, limit, retain_test_fast_failures, None).await
+    capture_with_shutdown(
+        cmd,
+        deadline,
+        cancel,
+        limit,
+        retain_test_fast_failures,
+        None,
+    )
+    .await
 }
 
 async fn capture_with_shutdown(
@@ -275,6 +326,9 @@ async fn capture_with_shutdown(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     cmd.process_group(0);
+    #[cfg(test)]
+    let _ = crate::native_driver::verification::BEFORE_PROCESS_SPAWN
+        .try_with(|before_spawn| before_spawn(cmd.as_std()));
     let mut child = {
         let _admitted = admit_launch(shutdown.as_ref())?;
         cmd.spawn().map_err(|e| {
@@ -316,7 +370,8 @@ async fn capture_with_shutdown(
             Ok(Err(_)) => Err("command_wait_failed"),
             Err(_) => Err("command_timeout"),
         },
-        _ = async { while !*cancel.borrow_and_update() { if cancel.changed().await.is_err() { std::future::pending::<()>().await; } } } => Err("owner_stopped"),
+        // Only the caller with a matching admitted stop request can name its source.
+        _ = async { while !*cancel.borrow_and_update() { if cancel.changed().await.is_err() { std::future::pending::<()>().await; } } } => Err("stop_origin_unknown"),
         _ = async {
             if let Some(stop) = &mut shutdown {
                 let _ = stop.wait_for(|stopping| *stopping).await;
@@ -325,17 +380,17 @@ async fn capture_with_shutdown(
             }
         } => child.try_wait().ok().flatten().ok_or(SERVICE_STOPPED),
     };
-    let (code, failure) = match status {
+    let (code, signal, failure) = match status {
         Ok(status) => match status.code() {
-            Some(code) => (Some(code), None),
-            None => (None, Some("command_signalled")),
+            Some(code) => (Some(code), None, None),
+            None => (None, status.signal(), Some("command_signalled")),
         },
         Err(reason) => {
             unsafe {
                 libc::kill(-(pid as i32), libc::SIGKILL);
             };
             let _ = tokio::time::timeout(Duration::from_secs(1), child.wait()).await;
-            (None, Some(reason))
+            (None, None, Some(reason))
         }
     };
     // Restricted verifier descendants cannot escape their process group.
@@ -363,6 +418,7 @@ async fn capture_with_shutdown(
     match drained {
         Ok(Ok(((stdout, a, out_scan), (stderr, b, test_fast)))) => Ok(Output {
             code,
+            signal,
             complete: code.is_some() && !a && !b,
             truncated: a || b,
             failure: failure.or((a || b).then_some("command_output_limit")),
@@ -377,6 +433,7 @@ async fn capture_with_shutdown(
             err.abort();
             Ok(Output {
                 code,
+                signal,
                 complete: false,
                 truncated: true,
                 failure: failure.or(Some("command_output_unavailable")),
@@ -463,7 +520,9 @@ pub(super) async fn verify_early(
             Some(logical) => {
                 Sandbox::prepare_worktree_with_environment(&r, &logical, &writes, &[], environment)
             }
-            None => Sandbox::with_environment(&r, Profile::ReadOnly, &writes, &[], false, environment),
+            None => {
+                Sandbox::with_environment(&r, Profile::ReadOnly, &writes, &[], false, environment)
+            }
         }
     })
     .await
@@ -552,7 +611,7 @@ pub(super) async fn verify_cargo(
     .ok()
     .flatten();
     if *cancel.borrow() {
-        return Err(CoreError::Refused("owner_stopped"));
+        return Err(CoreError::Refused("stop_origin_unknown"));
     }
     let remaining = VERIFICATION_DEADLINE
         .checked_sub(started.elapsed())
@@ -688,17 +747,53 @@ async fn verify_with_deadline(
 }
 
 pub(super) async fn run_verifier(
-    mut command: Command,
+    command: Command,
     root: PathBuf,
     argv: &[String],
     cancel: tokio::sync::watch::Receiver<bool>,
     deadline: Duration,
 ) -> CoreResult<Value> {
+    run_verifier_with_placement(command, root, argv, cancel, deadline, VerifierPlacement::Local)
+        .await
+}
+
+/// The child here is the shared-verification Docker client. The daemon starts
+/// the workload in its own memory-limited container, not in the service unit.
+pub(super) async fn run_container_verifier(
+    command: Command,
+    root: PathBuf,
+    argv: &[String],
+    cancel: tokio::sync::watch::Receiver<bool>,
+    deadline: Duration,
+) -> CoreResult<Value> {
+    run_verifier_with_placement(
+        command,
+        root,
+        argv,
+        cancel,
+        deadline,
+        VerifierPlacement::Container,
+    )
+    .await
+}
+
+enum VerifierPlacement {
+    Local,
+    Container,
+}
+
+async fn run_verifier_with_placement(
+    command: Command,
+    root: PathBuf,
+    argv: &[String],
+    cancel: tokio::sync::watch::Receiver<bool>,
+    deadline: Duration,
+    placement: VerifierPlacement,
+) -> CoreResult<Value> {
     use crate::native_driver::verification::{shutdown_fence, SERVICE_STOPPED};
 
-    // The command runs in its own budgeted slice when the host offers one, so a runaway
-    // build is OOM-killed there alone and its receipt says so (see
-    // `native_command_budget`). Without one it runs as before.
+    // A standalone service or separately contained workload can run without a slice.
+    // A heavy local verifier in an installed controller unit cannot.
     // A new slice is not started on a host that already reports memory pressure: wait
     // for headroom, bounded (`native_resources::SLICE_HEADROOM_WAIT`), then start anyway.
     let mut shutdown = shutdown_fence();
@@ -717,6 +812,51 @@ pub(super) async fn run_verifier(
         .await
         .ok()
         .flatten();
+    if budget.is_none()
+        && matches!(placement, VerifierPlacement::Local)
+        && crate::native_command_scope::own_cgroup()
+            .as_deref()
+            .is_some_and(|group| crate::native_command_budget::requires_budget(argv, group))
+    {
+        return Err(CoreError::Refused(
+            crate::native_command_scope::PLACEMENT_UNAVAILABLE,
+        ));
+    }
+    // Publish this exact decision before the budget moves into settlement, so a test can
+    // bind the slice and its finish to the invocation it observed.
+    #[cfg(test)]
+    {
+        let acquired = budget.as_ref().map(|budget| {
+            let (slice, observation) = budget.acquisition();
+            Acquired {
+                slice: slice.to_owned(),
+                observation,
+            }
+        });
+        let _ = ACQUISITION_OBSERVER.try_with(|log| log.record(acquired.as_ref()));
+    }
+    run_verifier_settle(
+        command, root, argv, cancel, deadline, shutdown, headroom, budget,
+    )
+    .await
+}
+
+/// Runs one verifier invocation after its budget decision: the child joins `budget`
+/// when one was supplied, capture records its status, and that same budget settles the
+/// receipt. Production supplies the budget it acquired; the deterministic fixture
+/// regression supplies its fixture through this exact path.
+async fn run_verifier_settle(
+    mut command: Command,
+    root: PathBuf,
+    argv: &[String],
+    cancel: tokio::sync::watch::Receiver<bool>,
+    deadline: Duration,
+    shutdown: Option<tokio::sync::watch::Receiver<bool>>,
+    headroom: Option<(Duration, &'static str)>,
+    budget: Option<crate::native_command_budget::Budget>,
+) -> CoreResult<Value> {
+    use crate::native_driver::verification::SERVICE_STOPPED;
+
     if let Some(budget) = &budget {
         budget.join_on_exec(&mut command);
     }
@@ -730,13 +870,13 @@ pub(super) async fn run_verifier(
         shutdown,
     )
     .await;
-    let oom = match budget {
+    let outcome = match budget {
         Some(budget) => tokio::task::spawn_blocking(move || budget.finish())
             .await
-            .ok()
-            .filter(|outcome| outcome.oom_killed),
+            .ok(),
         None => None,
     };
+    let oom = outcome.as_ref().filter(|outcome| outcome.oom_killed);
     let receipt = match result {
         Ok(o) => {
             let mut stderr = String::from_utf8_lossy(&o.stderr).into_owned();
@@ -752,7 +892,7 @@ pub(super) async fn run_verifier(
                 failure = Some("command_out_of_memory");
             }
             let mut observation = json!({"complete":complete,"exit_code":o.code,"output_truncated":o.truncated,
-                "failure":failure,"stdout":String::from_utf8_lossy(&o.stdout),"stderr":stderr});
+                "failure":failure,"signal":o.signal,"stdout":String::from_utf8_lossy(&o.stdout),"stderr":stderr});
             if let Some((waited, reason)) = headroom {
                 observation["memory_wait"] =
                     json!({"waited_ms":waited.as_millis() as u64,"reason":reason});
@@ -814,10 +954,12 @@ pub(crate) async fn git_with_limit(
 pub(super) async fn plan_preflight(
     root: PathBuf,
     logical: Option<PathBuf>,
-    plan: &Value,
+    canonical: &Value,
 ) -> CoreResult<()> {
-    let canonical = cortex_core::lifecycle::plan::validate(plan)?;
     validate_plan_scope_availability(&root, canonical["tasks"].as_array().unwrap())?;
+    if canonical["deliverable"] == cortex_core::lifecycle::plan::ANSWER {
+        return Ok(());
+    }
     checkout_preflight(root, logical, &canonical["verification"]).await
 }
 
@@ -3743,7 +3885,10 @@ mod tests {
         let Err(error) = result else {
             panic!("a verification process ran after quiesce");
         };
-        assert_eq!(error.code(), crate::native_driver::verification::SERVICE_STOPPED);
+        assert_eq!(
+            error.code(),
+            crate::native_driver::verification::SERVICE_STOPPED
+        );
         assert!(!marker.exists());
     }
 
@@ -3802,8 +3947,218 @@ mod tests {
         let r = capture(c, Duration::from_secs(2), receiver).await.unwrap();
         assert!(!r.complete);
         assert_eq!(r.code, None);
-        assert_eq!(r.failure, Some("owner_stopped"));
+        assert_eq!(r.failure, Some("stop_origin_unknown"));
     }
+
+    /// Runs one verifier invocation with a deterministic test budget through the same
+    /// join, capture, `finish` and receipt path production uses. Acquisition, headroom
+    /// and shutdown entry stay production-only; the fixture supplies the one budget input.
+    async fn run_verifier_with_fixture(
+        command: Command,
+        root: PathBuf,
+        argv: &[String],
+        cancel: tokio::sync::watch::Receiver<bool>,
+        deadline: Duration,
+        budget: crate::native_command_budget::Budget,
+    ) -> CoreResult<Value> {
+        run_verifier_settle(
+            command,
+            root,
+            argv,
+            cancel,
+            deadline,
+            crate::native_driver::verification::shutdown_fence(),
+            None,
+            Some(budget),
+        )
+        .await
+    }
+
+    /// An ordinary `SIGKILL` of the direct child settles at the production boundary as a
+    /// real signal with no killer identity. The single invocation receives a
+    /// deterministic fixture budget through the same join, capture, `finish` and receipt
+    /// path production uses, so an omitted budget, a skipped settlement or another
+    /// settlement source fails here. The fixture never touches a host cgroup.
+    #[tokio::test]
+    async fn an_ordinary_sigkill_settles_as_a_signal_without_an_attribution_query() {
+        use crate::native_command_budget::settlement_fixture;
+        let f = Fixture::new();
+        let (_keep, cancel) = tokio::sync::watch::channel(false);
+        let argv = [
+            "/bin/sh".to_owned(),
+            "-c".to_owned(),
+            // Die by SIGKILL as the direct child.
+            "kill -9 $$".to_owned(),
+        ];
+        let (budget, observation) = settlement_fixture::Fixture::ordinary().into_parts();
+        let receipt = run_verifier_with_fixture(
+            command(&f.0, &argv),
+            f.0.clone(),
+            &argv,
+            cancel,
+            Duration::from_secs(30),
+            budget,
+        )
+        .await
+        .unwrap();
+        let observed = &receipt["observation"];
+        assert_eq!(observed["failure"], "command_signalled", "{receipt}");
+        assert_eq!(observed["signal"], libc::SIGKILL, "{receipt}");
+        assert_eq!(observed["complete"], false, "{receipt}");
+        assert!(
+            observed.get("memory_kill").is_none(),
+            "no killer data: {receipt}"
+        );
+        // `Budget::finish` finalizes this invocation-owned observation. The exact
+        // ordered pair fails an omitted or unfinalized budget, a skipped settlement and
+        // any other settlement source. An ordinary signal's receipt exposes no memory
+        // measurement; the fixture's distinct values are constrained at this boundary.
+        assert_eq!(
+            observation
+                .finish()
+                .expect("the production path must settle the fixture budget"),
+            ["memory.events", "memory.peak"],
+            "{receipt}"
+        );
+    }
+
+    /// The cgroup lines the script prints for the shell itself and for its live sibling.
+    /// `/proc/$$/cgroup` is the shell's own membership; `/proc/self/cgroup` would only
+    /// name the `cat` process.
+    fn member_cgroups(stdout: &str) -> (String, String) {
+        let field = |name: &str| {
+            stdout
+                .lines()
+                .find_map(|line| line.strip_prefix(name))
+                .unwrap_or_else(|| panic!("missing {name:?} cgroup: {stdout}"))
+                .to_owned()
+        };
+        (field("direct="), field("sibling="))
+    }
+
+    /// Require both members' `/proc/<pid>/cgroup` to name exactly `slice`. Equal lines
+    /// alone are not evidence of the slice: both could sit in an inherited cgroup.
+    fn slice_membership(slice: &str, direct: &str, sibling: &str) -> Result<(), String> {
+        for (member, cgroup) in [("direct child", direct), ("sibling", sibling)] {
+            if !cgroup
+                .trim_start_matches("0::")
+                .ends_with(&format!("/{slice}"))
+            {
+                return Err(format!("{member} cgroup {cgroup:?} is not in {slice}"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Both same-slice smoke cases: each member prints the cgroup it occupies while the
+    /// sibling is alive, then both die by `SIGKILL`.
+    fn same_slice_script() -> String {
+        "echo \"direct=$(cat /proc/$$/cgroup)\"; \
+         sleep 60 >/dev/null 2>&1 & p=$!; \
+         echo \"sibling=$(cat /proc/$p/cgroup)\"; \
+         kill -9 \"$p\"; kill -9 $$"
+            .to_owned()
+    }
+
+    /// A real slice, when this host offers one, keeps an ordinary same-slice `SIGKILL` an
+    /// ordinary signal. This smoke exercises ordinary process exits only: it induces no
+    /// memory pressure and observes no killer decision. Without a user manager the same
+    /// command still settles as an ordinary signal, unbudgeted.
+    #[tokio::test]
+    async fn a_same_slice_kill_of_another_member_is_an_ordinary_signal() {
+        let f = Fixture::new();
+        let (_keep, cancel) = tokio::sync::watch::channel(false);
+        // The shell is the direct child; its background sibling shares the same slice.
+        // Both print their cgroup, then both die by SIGKILL.
+        let script = same_slice_script();
+        let argv = ["/bin/sh".to_owned(), "-c".to_owned(), script];
+        let log = AcquisitionLog::default();
+        let receipt = ACQUISITION_OBSERVER
+            .scope(
+                log.clone(),
+                run_verifier(
+                    command(&f.0, &argv),
+                    f.0.clone(),
+                    &argv,
+                    cancel,
+                    Duration::from_secs(30),
+                ),
+            )
+            .await
+            .unwrap();
+        let observed = &receipt["observation"];
+        assert_eq!(observed["failure"], "command_signalled", "{receipt}");
+        assert_eq!(observed["signal"], libc::SIGKILL);
+        assert_eq!(observed["complete"], false);
+        assert!(
+            observed.get("memory_kill").is_none(),
+            "no killer receipt is fabricated: {receipt}"
+        );
+        let stdout = observed["stdout"].as_str().unwrap_or_default();
+        let (direct, sibling) = member_cgroups(stdout);
+        // The branch comes from the exact `Option<Budget>` this invocation made, not from
+        // the cgroup it is meant to check: a failed or omitted join cannot look unbudgeted.
+        match log.decision() {
+            Some(Some(acquired)) => {
+                slice_membership(&acquired.slice, &direct, &sibling).unwrap_or_else(|error| {
+                    panic!("budgeted same-slice smoke: {error}: {receipt}")
+                });
+                assert_eq!(
+                    acquired.observation.finish(),
+                    Ok(vec!["memory.events", "memory.peak"]),
+                    "the same budget settled: {receipt}"
+                );
+                eprintln!(
+                    "budgeted same-slice smoke: both members shared {}",
+                    acquired.slice
+                );
+            }
+            Some(None) => eprintln!(
+                "unbudgeted same-slice smoke: the invocation made no budget decision; \
+                 ordinary signal and sibling cgroup sharing only"
+            ),
+            None => panic!("run_verifier published no acquisition decision: {receipt}"),
+        }
+    }
+
+    /// An acquisition whose child never joined must fail the same membership oracle, even
+    /// though its budget settles normally: a `Some` decision can never report unbudgeted
+    /// coverage. The input is invocation-local and needs no user manager.
+    #[tokio::test]
+    async fn an_acquired_but_unjoined_budget_fails_the_same_membership_oracle() {
+        let f = Fixture::new();
+        let (_keep, cancel) = tokio::sync::watch::channel(false);
+        let script = same_slice_script();
+        let argv = ["/bin/sh".to_owned(), "-c".to_owned(), script];
+        let (budget, observation) = crate::native_command_budget::unjoined_invocation();
+        let (slice, _) = budget.acquisition();
+        let slice = slice.to_owned();
+        let receipt = run_verifier_settle(
+            command(&f.0, &argv),
+            f.0.clone(),
+            &argv,
+            cancel,
+            Duration::from_secs(30),
+            crate::native_driver::verification::shutdown_fence(),
+            None,
+            Some(budget),
+        )
+        .await
+        .unwrap();
+        let observed = &receipt["observation"];
+        assert_eq!(observed["failure"], "command_signalled", "{receipt}");
+        let stdout = observed["stdout"].as_str().unwrap_or_default();
+        let (direct, sibling) = member_cgroups(stdout);
+        let error = slice_membership(&slice, &direct, &sibling)
+            .expect_err("an unjoined budget must not pass the membership oracle");
+        assert!(error.contains(&slice), "{error}");
+        assert_eq!(
+            observation.finish(),
+            Ok(vec!["memory.events", "memory.peak"]),
+            "the failure is membership, not settlement"
+        );
+    }
+
     /// A program the owner installed through a version manager (a `/usr/local/bin`-style
     /// link into a directory under the read-only home) is found by the coordinator's plan
     /// preflight exactly where the final verifier launch finds it, while a missing program

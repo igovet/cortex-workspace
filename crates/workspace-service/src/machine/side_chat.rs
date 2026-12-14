@@ -231,7 +231,7 @@ fn task_row(root: &Path, project: &str, task: &str) -> Result<Option<(String, Va
         .read(|db| {
             Ok(db
                 .query_row(
-                    "SELECT t.description,o.options_json FROM workspace_tasks t
+                    "SELECT t.description,json_remove(o.options_json,'$.attachments') FROM workspace_tasks t
                      LEFT JOIN workspace_task_options o USING(task_id) WHERE t.project_id=? AND t.task_id=?",
                     (project, task),
                     |r| Ok((r.get(0)?, r.get(1)?)),
@@ -547,7 +547,10 @@ pub(super) async fn assemble(
     section(
         &mut out,
         "checkout",
-        &cut(&checkout_facts(root, &checkout, git).await, MAX_CHECKOUT_FACTS),
+        &cut(
+            &checkout_facts(root, &checkout, git).await,
+            MAX_CHECKOUT_FACTS,
+        ),
     );
     section(&mut out, "task_diff", &cut(&diff, 16_000));
     Ok(Assembled {
@@ -626,11 +629,19 @@ pub(super) async fn checkout_facts(root: &Path, checkout: &Path, git: &mut Git) 
     if let Ok(list) = git
         .out(
             root,
-            &["for-each-ref", "--count=20", "--format=%(refname:short)", "refs/heads"],
+            &[
+                "for-each-ref",
+                "--count=20",
+                "--format=%(refname:short)",
+                "refs/heads",
+            ],
         )
         .await
     {
-        let names: Vec<String> = list.lines().filter_map(|l| branch_of(l.to_owned())).collect();
+        let names: Vec<String> = list
+            .lines()
+            .filter_map(|l| branch_of(l.to_owned()))
+            .collect();
         if !names.is_empty() {
             out.push_str(&format!("Local branches: {}\n", names.join(", ")));
         }

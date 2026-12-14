@@ -132,7 +132,13 @@ pub async fn run(
     let slot_home = launch.native_home.clone();
     let _session_slot = tokio::time::timeout(
         budget / 2,
-        crate::native_slots::admit_session(&slot_home, slot_identity.0, slot_identity.1, || None, |_| {}),
+        crate::native_slots::admit_session(
+            &slot_home,
+            slot_identity.0,
+            slot_identity.1,
+            || None,
+            |_| {},
+        ),
     )
     .await
     .map_err(|_| "engine_start_busy")?

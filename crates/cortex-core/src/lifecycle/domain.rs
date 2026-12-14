@@ -2,7 +2,9 @@
 //! Python oracle: orchestration/state.py:327-422,1579-1588,2152-2192;
 //! orchestration/task_pause.py:18-81; orchestration/policy.py:142-163.
 use super::{
-    event_tx, request_tx, waits, MAX_AUTONOMOUS_COORDINATOR_RETURNS, MAX_COORDINATOR_RETURNS,
+    event_tx, request_tx,
+    transition::task::{decide, Command},
+    waits, MAX_AUTONOMOUS_COORDINATOR_RETURNS, MAX_COORDINATOR_RETURNS,
 };
 use crate::{
     error::refuse,
@@ -12,6 +14,22 @@ use crate::{
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap, HashSet};
+
+/// Both native entry points create the task and bind its owner and journal
+/// in the same transaction. Only the transition policy chooses its phase.
+pub fn insert_started_task_tx(
+    db: &Transaction<'_>,
+    task: &str,
+    goal: &str,
+) -> CoreResult<TaskState> {
+    let initial = decide(TaskState::Created, Command::Start)
+        .ok_or(CoreError::Refused("invalid_state_transition"))?;
+    db.execute(
+        "INSERT INTO runtime_tasks(task_id,state,goal,created_at,updated_at) VALUES (?,?,?,?,?)",
+        (task, initial.as_str(), goal, crate::now(), crate::now()),
+    )?;
+    Ok(initial)
+}
 
 pub fn task_tx(db: &Connection, task: &str) -> CoreResult<(TaskState, i64)> {
     let row: Option<(String, i64)> = db
@@ -30,7 +48,36 @@ pub(crate) fn state_tx(
     target: TaskState,
     blocker: Option<&str>,
 ) -> CoreResult<()> {
+    apply_tx(db, task, Command::Advance(target), blocker)
+}
+
+/// Re-read the phase inside the writer transaction. The caller owns all
+/// command-specific evidence and any associated effects in this transaction.
+pub(crate) fn apply_tx(
+    db: &Transaction<'_>,
+    task: &str,
+    command: Command,
+    blocker: Option<&str>,
+) -> CoreResult<()> {
     let (source, revision) = task_tx(db, task)?;
+    let target = decide(source, command).ok_or(CoreError::Refused("invalid_state_transition"))?;
+    // Reopen has its own durable boundary. Preserve the existing journal
+    // contract and clear synthesis in the same write.
+    if matches!(command, Command::Reopen { .. }) {
+        if source != target {
+            db.execute(
+                "UPDATE runtime_tasks SET state=?,synthesis=NULL,blocker=NULL,updated_at=? WHERE task_id=?",
+                (target.as_str(), crate::now(), task),
+            )?;
+            event_tx(
+                db,
+                task,
+                "TASK_REOPENED",
+                json!({"previous":source,"revision":revision}),
+            )?;
+        }
+        return Ok(());
+    }
     // Classified before anything of the transition is written, from the evidence the
     // task holds at this moment.
     let failure_class = (target == TaskState::Failed)
@@ -91,11 +138,6 @@ pub fn native_recovery_required_tx(
     if state.terminal() {
         return Ok(());
     }
-    let target = if matches!(state, TaskState::Paused | TaskState::WaitingUser) {
-        state
-    } else {
-        TaskState::Recovering
-    };
     // An unresolved outcome-unknown barrier is evidence, not a reason that a later
     // refusal may overwrite. Only an explicit owner Retry clears it.
     let current: Option<String> = db.query_row(
@@ -107,7 +149,7 @@ pub fn native_recovery_required_tx(
         Some(existing) if existing.ends_with("outcome_unknown") => existing.to_owned(),
         _ => reason.to_owned(),
     };
-    state_tx(db, task, target, Some(&reason))
+    apply_tx(db, task, Command::Barrier, Some(&reason))
 }
 
 /// Recovery held the task for the outcome-unknown barrier `settled`, and the runtime
@@ -130,12 +172,7 @@ pub fn native_barrier_settled_tx(
     if state.terminal() || current.as_deref() != Some(settled) || reason.trim().is_empty() {
         return Ok(false);
     }
-    let target = if matches!(state, TaskState::Paused | TaskState::WaitingUser) {
-        state
-    } else {
-        TaskState::Recovering
-    };
-    state_tx(db, task, target, Some(reason))?;
+    apply_tx(db, task, Command::Barrier, Some(reason))?;
     Ok(true)
 }
 
@@ -177,24 +214,78 @@ pub(crate) fn graph_attempt_tx(
     }
     Ok(())
 }
-pub fn cancel_nodes_tx(db: &Transaction<'_>, task: &str, reason: &str) -> CoreResult<Vec<String>> {
-    let refs = db.prepare("SELECT assignment_ref FROM runtime_nodes WHERE task_id=? AND status IN ('pending','running')
-        AND assignment_ref IS NOT NULL ORDER BY revision,node_id")?
-        .query_map([task],|r|r.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?;
-    db.execute("UPDATE runtime_nodes SET status='cancelled' WHERE task_id=? AND status IN ('pending','running')",[task])?;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CancellationCause {
+    TaskStoppedForQuestion,
+    TaskCancelled(String),
+    Interrupted,
+    OwnerRework,
+    Replanning,
+    ReturnedToCoordinator,
+    AutomaticStop,
+    OwnerResolvedWithoutCertification,
+}
+
+impl CancellationCause {
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::TaskStoppedForQuestion => "task_stopped_for_question",
+            Self::TaskCancelled(reason) => reason.as_str(),
+            Self::Interrupted => "interrupted",
+            Self::OwnerRework => "owner_rework",
+            Self::Replanning => "replanning",
+            Self::ReturnedToCoordinator => "returned_to_coordinator",
+            Self::AutomaticStop => "automatic_stop",
+            Self::OwnerResolvedWithoutCertification => "owner_resolved_without_certification",
+        }
+    }
+}
+
+/// Record all affected nodes, including unassigned pending work. A coordinator
+/// handoff supersedes only the plan that returned. Task-wide stops reach every revision.
+pub fn cancel_nodes_tx(
+    db: &Transaction<'_>,
+    task: &str,
+    cause: CancellationCause,
+) -> CoreResult<Vec<String>> {
+    let reason = cause.as_str();
+    let revision = if cause == CancellationCause::ReturnedToCoordinator {
+        Some(task_tx(db, task)?.1)
+    } else {
+        None
+    };
+    let impacted = db.prepare(
+        "SELECT revision,node_id,assignment_ref,status FROM runtime_nodes WHERE task_id=?1
+         AND (?2 IS NULL OR revision=?2) AND status IN ('pending','running') ORDER BY revision,node_id",
+    )?.query_map((task, revision), |r| Ok((
+        r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,String>(3)?
+    )))?.collect::<Result<Vec<_>,_>>()?;
+    let refs: Vec<String> = impacted
+        .iter()
+        .filter_map(|(_, _, a, _)| a.clone())
+        .collect();
+    db.execute(
+        "UPDATE runtime_nodes SET status='cancelled' WHERE task_id=?1
+         AND (?2 IS NULL OR revision=?2) AND status IN ('pending','running')",
+        (task, revision),
+    )?;
     for assignment in &refs {
         graph_attempt_tx(db, task, assignment, "failed", Some(reason))?;
     }
-    if !refs.is_empty() {
+    if !impacted.is_empty() {
+        let nodes = impacted.iter().map(|(revision,node,assignment,status)| json!({
+            "revision":revision,"node_id":node,"assignment_ref":assignment,"reason":reason,"previous_status":status
+        })).collect::<Vec<_>>();
         event_tx(
             db,
             task,
             "LIVE_ASSIGNMENTS_CANCELLED",
-            json!({"assignment_refs":refs,"reason":reason}),
+            json!({"assignment_refs":refs,"nodes":nodes,"reason":reason}),
         )?;
     }
     Ok(refs)
 }
+
 /// The language the owner chose for this task's messages: the task settings' `en`/`ru`, and
 /// for `auto` (or no setting) the language of the original owner request.
 pub fn task_language_tx(db: &Connection, task: &str) -> CoreResult<&'static str> {
@@ -422,52 +513,31 @@ pub fn coordinator_stop_commands_settled(
     task: &str,
     channel: &str,
 ) -> CoreResult<bool> {
-    Ok(db.query_row(
-        "SELECT NOT EXISTS(SELECT 1 FROM runtime_requests
-         WHERE task_id=? AND actor=? AND (operation IN ('outside_command','command_run')
-           OR (operation='project_git' AND json_type(result_json,'$.checkout')='object'))
-           AND ((json_extract(result_json,'$.settled') IS NOT 1 AND json_extract(result_json,'$.complete') IS NOT 1)
-             OR json_extract(result_json,'$.outcome')='unknown'))",
-        (task, channel), |r| r.get(0),
-    )?)
+    super::effects::channel_commands_known(db, task, channel)
 }
 
-/// True when the current revision has an owner-stopped (`cancelled`) execution
-/// node, no node is running, and no pending node has all its dependencies
-/// completed. Dependents of a cancelled node are never runnable.
+/// Hand the owner stop to the coordinator only after independent work drains.
+/// A held checkpoint or external watch still belongs to the current revision.
 pub fn owner_stopped_work_is_idle_tx(db: &Transaction<'_>, task: &str) -> CoreResult<bool> {
-    let (_, revision) = task_tx(db, task)?;
-    let rows = db
-        .prepare(
-            "SELECT node_id,stage,status,dependencies_json FROM runtime_nodes WHERE task_id=? AND revision=? ORDER BY rowid",
-        )?
-        .query_map((task, revision), |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-            ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    if !owner_stop_unhandled_tx(db, task)? {
+    let (state, revision) = task_tx(db, task)?;
+    if state != TaskState::Executing || !owner_stop_unhandled_tx(db, task)? {
         return Ok(false);
     }
-    if rows.iter().any(|n| n.2 == "running" || n.2 == "failed") {
+    let graph = crate::scheduler::ready_graph(db, task, revision, "execution")?;
+    if graph.held_ready
+        || graph
+            .nodes
+            .iter()
+            .any(|n| matches!(n.status.as_str(), "running" | "failed"))
+    {
         return Ok(false);
     }
-    let nodes = rows
-        .into_iter()
-        .map(|(id, stage, status, deps)| {
-            Ok(crate::scheduler::Node {
-                id,
-                stage,
-                status,
-                dependencies: serde_json::from_str(&deps)?,
-            })
-        })
-        .collect::<CoreResult<Vec<_>>>()?;
-    Ok(crate::scheduler::dependency_ready(&nodes, "execution")?.is_empty())
+    for node in graph.ready {
+        if !crate::scheduler::retry::exhausted(db, task, revision, &node)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 /// Stop is not successful completion. The automatic policy decides whether to
 /// continue, cool down or record an owner question ([`super::automatic`]). A task
@@ -510,7 +580,7 @@ pub(crate) fn legacy_stop_question_tx(
     let ru = task_language_tx(db, task)? == "ru";
     let notice = super::stop_notice::explain_tx(db, task, blocker, ru)?;
     waits::cancel_tx(db, task, None, "task_stopped_for_question", "cancelled")?;
-    cancel_nodes_tx(db, task, "task_stopped_for_question")?;
+    cancel_nodes_tx(db, task, CancellationCause::TaskStoppedForQuestion)?;
     revoke_tx(db, task, None)?;
     let supersedes = db
         .prepare(
@@ -554,11 +624,11 @@ pub fn cancel_task_tx(db: &Transaction<'_>, task: &str, reason: &str) -> CoreRes
         return Ok(());
     }
     waits::cancel_tx(db, task, None, reason, "cancelled")?;
-    cancel_nodes_tx(db, task, reason)?;
+    cancel_nodes_tx(db, task, CancellationCause::TaskCancelled(reason.to_owned()))?;
     revoke_tx(db, task, None)?;
     db.execute("UPDATE pending_questions SET status='cancelled',answered_at=? WHERE task_id=? AND status='open'",
         (crate::now(),task))?;
-    state_tx(db, task, TaskState::Cancelled, Some(reason))
+    apply_tx(db, task, Command::Cancel, Some(reason))
 }
 /// Turn cancellation does not erase an explicit owner PAUSED hold.
 pub fn interrupt_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
@@ -567,18 +637,18 @@ pub fn interrupt_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
         return Ok(());
     }
     waits::cancel_tx(db, task, None, "interrupted", "cancelled")?;
-    cancel_nodes_tx(db, task, "interrupted")?;
+    cancel_nodes_tx(db, task, CancellationCause::Interrupted)?;
     revoke_tx(db, task, None)?;
     event_tx(db, task, "TURN_INTERRUPTED", json!({}))?;
-    state_tx(db, task, TaskState::Recovering, None)
+    apply_tx(db, task, Command::Interrupt, None)
 }
 /// Python `policy.apply_steering`: an owner message to a COMPLETED or FAILED task
 /// reopens it for a fresh plan. Old nodes and results stay in their revision; the
 /// unsettled result text and blocker are cleared. A task the owner already closed
 /// stays closed. Other states are unchanged.
 pub fn reopen_tx(db: &Transaction<'_>, task: &str) -> CoreResult<bool> {
-    let (state, revision) = task_tx(db, task)?;
-    if !matches!(state, TaskState::Completed | TaskState::Failed) {
+    let (state, _) = task_tx(db, task)?;
+    if decide(state, Command::Reopen { closed: false }) == Some(state) {
         return Ok(false);
     }
     let closed: bool = db.query_row(
@@ -587,22 +657,14 @@ pub fn reopen_tx(db: &Transaction<'_>, task: &str) -> CoreResult<bool> {
         [task],
         |r| r.get(0),
     )?;
-    if closed {
+    let command = Command::Reopen { closed };
+    if decide(state, command).is_none() {
         return refuse("task_not_resumable");
     }
     if state == TaskState::Completed {
         crate::workspace::retain_legacy_result_before_reopen_tx(db, task)?;
     }
-    db.execute(
-        "UPDATE runtime_tasks SET state='RECOVERING',synthesis=NULL,blocker=NULL,updated_at=? WHERE task_id=?",
-        (crate::now(), task),
-    )?;
-    event_tx(
-        db,
-        task,
-        "TASK_REOPENED",
-        json!({"previous":state,"revision":revision}),
-    )?;
+    apply_tx(db, task, command, None)?;
     Ok(true)
 }
 /// Explicit owner rework is the only transition that clears a closed task's hold.
@@ -621,7 +683,7 @@ pub(crate) fn owner_rework_tx(
         |r| r.get(0),
     )?;
     waits::cancel_tx(db, task, None, "owner_rework", "cancelled")?;
-    cancel_nodes_tx(db, task, "owner_rework")?;
+    cancel_nodes_tx(db, task, CancellationCause::OwnerRework)?;
     db.execute("UPDATE pending_questions SET status='superseded',answered_at=? WHERE task_id=? AND status='open'",
         (crate::now(),task))?;
     db.execute(
@@ -638,7 +700,7 @@ pub(crate) fn owner_rework_tx(
         [task],
     )?;
     payload["closed"]["synthesis"] = json!(synthesis);
-    state_tx(db, task, TaskState::Recovering, None)?;
+    apply_tx(db, task, Command::Rework, None)?;
     payload["origin"] = json!("owner_rework");
     payload["previous"] = json!(state);
     payload["revision"] = json!(revision);
@@ -831,7 +893,7 @@ pub fn owner_pause_as_tx(
                     return Ok(json!({"state":before,"outcome":"recorded","stopEvent":event}));
                 }
             }
-            let (target, blocker) = if resume {
+            let (command, blocker) = if resume {
                 let saved =
                     pause_saved_tx(db, task)?.ok_or(CoreError::Refused("task_not_paused"))?;
                 if before != TaskState::Paused {
@@ -860,11 +922,12 @@ pub fn owner_pause_as_tx(
                     (None, true) => Some("native_answer_delivery_outcome_unknown".to_owned()),
                     (None, false) => None,
                 };
-                let target = if barrier.is_some() {
-                    TaskState::Recovering
-                } else {
-                    target
+                let command = Command::Resume {
+                    saved: target,
+                    unknown: barrier.is_some(),
                 };
+                let target =
+                    decide(before, command).ok_or(CoreError::Refused("invalid_pause_record"))?;
                 // Resuming the runtime's own pause starts every loop window afresh
                 // (`loop_guard::window_start`): the owner chose to continue.
                 event_tx(
@@ -875,7 +938,7 @@ pub fn owner_pause_as_tx(
                         "initiator":initiator.as_str(),"runtime_pause":saved["runtimePause"]}),
                 )?;
                 (
-                    target,
+                    command,
                     barrier.or_else(|| saved["blocker"].as_str().map(str::to_owned)),
                 )
             } else {
@@ -883,9 +946,11 @@ pub fn owner_pause_as_tx(
                     return refuse("already_paused");
                 }
                 let blocker = pause_record_tx(db, task, before, initiator, None)?;
-                (TaskState::Paused, blocker)
+                (Command::Pause, blocker)
             };
-            state_tx(db, task, target, blocker.as_deref())?;
+            let target =
+                decide(before, command).ok_or(CoreError::Refused("invalid_pause_record"))?;
+            apply_tx(db, task, command, blocker.as_deref())?;
             // A decision that ended without progress before the pause is asked about
             // now instead of being restarted into the same loop.
             if resume && target == TaskState::Executing {
@@ -927,7 +992,9 @@ pub(crate) fn pause_record_tx(
         .collect::<Result<Vec<_>, _>>()?;
     let mut ids = Vec::new();
     for mut w in waits::projection_tx(db, task)? {
-        if ["open", "ready"].contains(&w["status"].as_str().unwrap_or("")) && waits::valid_tx(db, &w)? {
+        if ["open", "ready"].contains(&w["status"].as_str().unwrap_or(""))
+            && waits::valid_tx(db, &w)?
+        {
             w["owner_paused"] = json!(true);
             w["continuation_required"] = json!(true);
             waits::change_tx(db, &mut w)?;
@@ -1141,6 +1208,7 @@ pub fn propose_replan_tx(
         // unresolved handoff from becoming unbounded revision churn. Only a
         // real result/check for the handoff node, owner input or a new binding
         // can advance this narrow budget.
+        let mut replan_limit = None;
         if operation == "replan_request" {
             if state == TaskState::Planning {
                 let latest_replan: i64 = db.query_row(
@@ -1165,21 +1233,21 @@ pub fn propose_replan_tx(
                 }
             }
             if let Some((_, _, forward_progress)) = replan_forward_progress(db, task)? {
-                let owner_input: i64 = db.query_row(
+                // A channel-verified, different recovery diagnosis is a new
+                // planning input, not completion credit or an owner answer.
+                let planning_input: i64 = db.query_row(
                 "SELECT coalesce(max(e.id),0) FROM runtime_events e WHERE e.task_id=?
              AND (e.type IN ('USER_ANSWER_RECEIVED','WORKER_USER_ANSWER_RECEIVED','USER_STEERING','TASK_REOPENED')
-               OR (e.type='OWNER_TASK_RESUMED' AND json_extract(e.payload_json,'$.runtime_pause') IS NOT NULL))",
+               OR (e.type='OWNER_TASK_RESUMED' AND json_extract(e.payload_json,'$.runtime_pause') IS NOT NULL)
+               OR (e.type='AUTOMATIC_RESUMED'
+                 AND json_type(e.payload_json,'$.evidence.recovery_diagnosis')='object'
+                 AND json_type(e.payload_json,'$.evidence.consultation_guidance')='text'))",
                     [task],
                     |r| r.get(0),
                 )?;
-                let repeats = replan_handoff_count(db, task, owner_input)?;
+                let repeats = replan_handoff_count(db, task, planning_input)?;
                 if !forward_progress && repeats >= 3 {
-                    return super::automatic::replan_limit_question_tx(
-                        db,
-                        task,
-                        revision,
-                        repeats + 1,
-                    );
+                    replan_limit = Some(repeats + 1);
                 }
             }
         }
@@ -1212,12 +1280,47 @@ pub fn propose_replan_tx(
                 return refuse("scope_conflicts_with_user_policy");
             }
         }
-        waits::cancel_tx(db, task, None, "replanning", "cancelled")?;
-        cancel_nodes_tx(db, task, "replanning")?;
-        revoke_tx(db, task, None)?;
-        state_tx(db, task, TaskState::Recovering, None)?;
         let consulted = consultation_identity.is_some();
-        let receipt = json!({"accepted":true,"state":"RECOVERING","decision":if consulted{"senior_consultation"}else{"replan"},"scope_granted":false});
+        let checkpoint = if matches!(state, TaskState::Executing | TaskState::Reviewing) {
+            waits::dependency::parallel_worker_checkpoint(
+                db, task, revision, actor, operation, proposal,
+            )?
+        } else {
+            None
+        };
+        let receipt = if let Some(mut receipt) = checkpoint {
+            if receipt["decision"] == "dependency_handoff" {
+                return Ok(receipt);
+            }
+            if let Some(observed) = replan_limit {
+                // The guard owns this turn, but it must not enter Recovering
+                // while unrelated workers still have live result channels.
+                receipt["accepted"] = json!(false);
+                receipt["decision"] = json!(super::automatic::TECHNICAL_CONSULTATION);
+                receipt["message"] = json!("End this turn. Cortex will review the repeated handoff after independent work settles.");
+                event_tx(
+                    db,
+                    task,
+                    "DEFERRED_REPLAN_LIMIT",
+                    json!({
+                        "revision":revision,"observed":observed,"decision":receipt
+                    }),
+                )?;
+                return Ok(receipt);
+            }
+            receipt
+        } else {
+            if matches!(state, TaskState::Executing | TaskState::Reviewing)
+                && super::stall::obstacle_pending(db, task)?
+            {
+                return refuse("owner_question_required");
+            }
+            if let Some(observed) = replan_limit {
+                return super::automatic::replan_limit_question_tx(db, task, revision, observed);
+            }
+            begin_replan_tx(db, task)?;
+            json!({"accepted":true,"state":"RECOVERING","decision":if consulted{"senior_consultation"}else{"replan"},"scope_granted":false})
+        };
         let mut recorded = json!({"operation":operation,"proposal":proposal,"revision":revision,"decision":receipt});
         if operation == "replan_request" {
             if let Some((handoff_id, node, forward_progress)) = replan_forward_progress(db, task)? {
@@ -1232,6 +1335,59 @@ pub fn propose_replan_tx(
         event_tx(db, task, "REPLAN_REQUEST_ACCEPTED", recorded)?;
         Ok(receipt)
     })
+}
+
+fn begin_replan_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
+    waits::cancel_tx(db, task, None, "replanning", "cancelled")?;
+    cancel_nodes_tx(db, task, CancellationCause::Replanning)?;
+    revoke_tx(db, task, None)?;
+    state_tx(db, task, TaskState::Recovering, None)
+}
+
+/// Finish the accepted handoff once independent work has drained. The original
+/// request event remains the sole source of any validated consultation.
+pub fn resume_deferred_replan_tx(db: &Transaction<'_>, task: &str) -> CoreResult<bool> {
+    let (state, revision) = task_tx(db, task)?;
+    if !matches!(state, TaskState::Executing | TaskState::Reviewing) {
+        return Ok(false);
+    }
+    let parked = waits::dependency::parked_waits(db, task, revision)?;
+    if !parked.iter().any(|w| w["decision"] == "deferred_replan") {
+        return Ok(false);
+    }
+    let Some(dependencies) = waits::dependency::settled_handoff(db, task, revision, &parked)?
+    else {
+        return Ok(false);
+    };
+    let mut sources = Vec::new();
+    let mut limit = None;
+    for wait in &parked {
+        if wait["decision"] != "deferred_replan" {
+            continue;
+        }
+        let (source,observed) = db.query_row(
+            "SELECT id,json_extract(payload_json,'$.observed') FROM runtime_events WHERE task_id=?
+           AND type IN ('REPLAN_REQUEST_ACCEPTED','DEFERRED_REPLAN_LIMIT')
+           AND json_extract(payload_json,'$.revision')=?
+           AND json_extract(payload_json,'$.decision.wait_id')=? ORDER BY id DESC LIMIT 1",
+            (task, revision, waits::field(wait, "wait_id")?),
+            |r| Ok((r.get::<_,i64>(0)?,r.get::<_,Option<i64>>(1)?)),
+        ).optional()?.ok_or(CoreError::Refused("invalid_worker_wait"))?;
+        sources.push(source);
+        limit = limit.max(observed);
+    }
+    if let Some(observed) = limit {
+        super::automatic::replan_limit_question_tx(db, task, revision, observed)?;
+    } else {
+        begin_replan_tx(db, task)?;
+    }
+    event_tx(
+        db,
+        task,
+        "DEFERRED_REPLAN_STARTED",
+        json!({"revision":revision,"request_events":sources,"dependencies":dependencies}),
+    )?;
+    Ok(true)
 }
 
 /// Count unresolved failed-handoff identities in the current owner-input
@@ -1357,6 +1513,64 @@ pub fn return_to_coordinator_for_tx(
     node: Option<&str>,
     extra: Value,
 ) -> CoreResult<bool> {
+    // The node identifies the cause, never a partial recovery scope. A named
+    // worker failure waits for its siblings before spending a return slot.
+    if let Some(id) = node {
+        let (state, revision) = task_tx(db, task)?;
+        if state != TaskState::Executing
+            || !db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM runtime_nodes WHERE task_id=? AND revision=?
+                 AND node_id=? AND stage='execution' AND status='failed')",
+                (task, revision, id),
+                |r| r.get::<_, bool>(0),
+            )?
+            || !super::stall::handoff_ready(db, task, revision, &BTreeSet::from([id.to_owned()]))?
+        {
+            return Ok(false);
+        }
+    }
+    coordinator_return_tx(db, task, reason, node, extra, None)
+}
+
+pub(super) fn return_after_verified_delivery_tx(
+    db: &Transaction<'_>,
+    task: &str,
+    delivery: super::review::VerifiedDelivery,
+) -> CoreResult<bool> {
+    coordinator_return_tx(db, task, "goal_not_met", None, Value::Null, Some(delivery))
+}
+
+/// Only after dependency::settled_handoff has validated every current root
+/// and all independent work in the same writer transaction.
+pub(super) fn return_dependencies_tx(
+    db: &Transaction<'_>,
+    task: &str,
+    dependencies: &[Value],
+) -> CoreResult<bool> {
+    let first = dependencies
+        .first()
+        .ok_or(CoreError::Refused("invalid_worker_wait"))?;
+    let node = first["node"]
+        .as_str()
+        .ok_or(CoreError::Refused("invalid_worker_wait"))?;
+    coordinator_return_tx(
+        db,
+        task,
+        waits::dependency::REPLAN_REASON,
+        Some(node),
+        json!({"dependency":first,"dependencies":dependencies}),
+        None,
+    )
+}
+
+fn coordinator_return_tx(
+    db: &Transaction<'_>,
+    task: &str,
+    reason: &str,
+    node: Option<&str>,
+    extra: Value,
+    delivery: Option<super::review::VerifiedDelivery>,
+) -> CoreResult<bool> {
     let (state, revision) = task_tx(db, task)?;
     if state.terminal() || state == TaskState::Paused {
         return refuse("task_not_resumable");
@@ -1365,18 +1579,21 @@ pub fn return_to_coordinator_for_tx(
         AND id>coalesce((SELECT max(e.id) FROM runtime_events e WHERE e.task_id=? AND (e.type IN ('PLAN_ACCEPTED','USER_ANSWER_RECEIVED','USER_STEERING')
             OR (e.type='OWNER_TASK_RESUMED' AND json_extract(e.payload_json,'$.runtime_pause') IS NOT NULL))),0)",
         (task,task),|r|r.get(0))?;
+    // Review grants at most one separate progress handoff per owner window.
+    // Keep every ordinary slot available and charge both paths to the plan cap.
     let autonomous:i64=db.query_row("SELECT count(*) FROM runtime_events WHERE task_id=? AND type='RETURNED_TO_COORDINATOR'
+        AND json_type(payload_json,'$.verified_delivery') IS NOT 'object'
         AND id>coalesce((SELECT max(e.id) FROM runtime_events e WHERE e.task_id=? AND (e.type IN ('USER_STEERING','USER_ANSWER_RECEIVED','WORKER_USER_ANSWER_RECEIVED')
             OR (e.type='OWNER_TASK_RESUMED' AND json_extract(e.payload_json,'$.runtime_pause') IS NOT NULL))),0)",
         (task,task),|r|r.get(0))?;
     if returned >= MAX_COORDINATOR_RETURNS as i64
-        || autonomous >= MAX_AUTONOMOUS_COORDINATOR_RETURNS as i64
+        || (delivery.is_none() && autonomous >= MAX_AUTONOMOUS_COORDINATOR_RETURNS as i64)
     {
         // A refusal is not an ordinary failure that can take another
         // automatic strategy or model rung when the handoff budget is spent.
         if reason == "worker_refusal" {
             waits::cancel_tx(db, task, None, reason, "cancelled")?;
-            cancel_nodes_tx(db, task, reason)?;
+            cancel_nodes_tx(db, task, CancellationCause::TaskCancelled(reason.to_owned()))?;
             revoke_tx(db, task, None)?;
             state_tx(db, task, TaskState::Failed, Some(reason))?;
             return Ok(true);
@@ -1429,12 +1646,18 @@ pub fn return_to_coordinator_for_tx(
     }
     if let Value::Object(extra) = extra {
         for (key, value) in extra {
+            if key == "verified_delivery" {
+                return refuse("reserved_coordinator_return_field");
+            }
             payload[key] = value;
         }
     }
+    if let Some(delivery) = delivery {
+        payload["verified_delivery"] = delivery.into_value();
+    }
     event_tx(db, task, "RETURNED_TO_COORDINATOR", payload)?;
     waits::cancel_tx(db, task, None, "returned_to_coordinator", "cancelled")?;
-    cancel_nodes_tx(db, task, "returned_to_coordinator")?;
+    cancel_nodes_tx(db, task, CancellationCause::ReturnedToCoordinator)?;
     revoke_tx(db, task, None)?;
     state_tx(db, task, TaskState::Recovering, None)?;
     Ok(true)

@@ -220,6 +220,10 @@ fn run_shell(options: &Options) -> Result<(), slint::PlatformError> {
                     }
                     Event::RequestFailed(_) => eprintln!("Capture service read failed"),
                     Event::SubmitFailed(_) => eprintln!("Capture service read was not admitted"),
+                    Event::Settings(Err(ClientError::Refused { code, .. })) => {
+                        eprintln!("Capture settings read refused: {code}")
+                    }
+                    Event::Settings(Err(_)) => eprintln!("Capture settings read failed"),
                     Event::StoreRejected => {
                         eprintln!("Capture service update was rejected by the store")
                     }
@@ -288,23 +292,12 @@ fn run_shell(options: &Options) -> Result<(), slint::PlatformError> {
         });
     }
     {
-        // The Conversation page follows the history of the task on view and pulls its
-        // frames one at a time.
+        // Both normal navigation and service capture use the same Conversation reads.
         let follow = app.clone();
-        let capture_result = options
-            .service_capture
-            .as_ref()
-            .is_some_and(|(state, _)| *state == CaptureState::Result);
         shell.on_follow_wanted(move |execution| {
             follow.try_borrow().is_ok_and(|slot| {
-                slot.as_ref().is_some_and(|client| {
-                    // History supplies the feed, not the current result. The capture
-                    // reads that result through the existing execution-scoped facts route.
-                    if capture_result && client.read_execution_facts(execution.clone()).is_err() {
-                        return false;
-                    }
-                    client.follow_execution(execution.clone()).is_ok()
-                })
+                slot.as_ref()
+                    .is_some_and(|client| client.follow_execution(execution.clone()).is_ok())
             })
         });
         let pull = app.clone();
@@ -356,20 +349,37 @@ fn run_shell(options: &Options) -> Result<(), slint::PlatformError> {
         let (width, height) = options.size.expect("validated capture size");
         let start = Instant::now();
         let ready_since = std::cell::Cell::new(None::<Instant>);
+        let scrolled = std::cell::Cell::new(false);
         capture_timer.start(slint::TimerMode::Repeated, Duration::from_millis(25), move || {
             // Gate on applied shell models, not on connection, a stream ID, or sleep.
             let result = if start.elapsed() >= Duration::from_secs(30) {
                 let window = shell.window();
                 let conversation = window.get_conversation();
                 Err(format!(
-                    "{state:?} not ready on {href} after 30 seconds (page: {:?}, conversation: {:?}, question: {}, result: {})",
+                    "{state:?} not ready on {href} after 30 seconds (page: {:?}, settings: {:?}, conversation: {:?}, question: {}, result: {})",
                     window.get_page(),
+                    window.get_settings().state,
                     conversation.state,
                     conversation.question.present,
                     conversation.result.present,
                 ))
             } else if !state.ready(&shell, &href) {
                 ready_since.set(None);
+                return;
+            } else if state == CaptureState::Settings && !scrolled.get() {
+                // The webview reference capture (scripts/webview-ref-capture.mjs) centres
+                // the Model pick in a window up to 800 px high; a taller window shows the
+                // page where that 800 px capture left it (its scroll is kept per page).
+                // The same place here, then the ready wait starts again.
+                let window = shell.window();
+                let anchor = window.get_settings_capture_anchor();
+                if ready_since.get().is_some_and(|since| since.elapsed() >= Duration::from_millis(200)) {
+                    window.invoke_restore_page_offset((anchor - height.min(800.) / 2.).max(0.));
+                    scrolled.set(true);
+                    ready_since.set(None);
+                } else if ready_since.get().is_none() {
+                    ready_since.set(Some(Instant::now()));
+                }
                 return;
             } else {
                 // The ready view must remain present through its entrance animation.
@@ -383,10 +393,15 @@ fn run_shell(options: &Options) -> Result<(), slint::PlatformError> {
                         if (image.width() as f32, image.height() as f32) != (width, height) {
                             return Err(format!("unexpected snapshot size {}x{}", image.width(), image.height()));
                         }
-                        let png = spike::encode_png(image.width(), image.height(), image.as_bytes());
-                        use std::io::Write;
-                        std::fs::File::create_new(&path).and_then(|mut file| file.write_all(&png))
-                            .map_err(|error| error.to_string())?;
+                        let file = std::fs::File::create_new(&path).map_err(|error| error.to_string())?;
+                        let mut encoder = png::Encoder::new(
+                            std::io::BufWriter::new(file), image.width(), image.height(),
+                        );
+                        encoder.set_color(png::ColorType::Rgba);
+                        encoder.set_depth(png::BitDepth::Eight);
+                        let mut writer = encoder.write_header().map_err(|error| error.to_string())?;
+                        writer.write_image_data(image.as_bytes()).map_err(|error| error.to_string())?;
+                        writer.finish().map_err(|error| error.to_string())?;
                         println!("NATIVE_SERVICE_READY {state:?} {href}");
                         Ok(())
                     })

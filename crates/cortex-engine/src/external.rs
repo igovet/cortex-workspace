@@ -10,6 +10,12 @@ use sha2::{Digest, Sha256};
 use std::os::unix::process::CommandExt;
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fs::File,
+    io::{self, Read, Seek, SeekFrom},
+    os::{
+        fd::{AsRawFd, FromRawFd},
+        unix::fs::MetadataExt,
+    },
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
@@ -193,6 +199,104 @@ fn known_read(name: &str) -> bool {
     )
 }
 
+fn describe_codebase_patterns(tool: &mut Value) {
+    if tool["name"] != "search_graph" {
+        return;
+    }
+    const NOTE: &str = "Matching is case-insensitive by default. Use an unmodified regular expression; standalone inline flags such as (?i) are unsupported.";
+    // Code mode lists external tools by name and description. Keep the pattern
+    // constraint visible there as well as in the full argument schema.
+    let description = tool["description"].as_str().unwrap_or_default();
+    if !description.contains(NOTE) {
+        tool["description"] = json!(format!(
+            "{description} For name_pattern and qualified_name_pattern: {NOTE}"
+        )
+        .trim());
+    }
+    for field in ["name_pattern", "qualified_name_pattern"] {
+        if let Some(property) = tool["inputSchema"]["properties"].get_mut(field) {
+            let description = property["description"].as_str().unwrap_or_default();
+            if !description.contains(NOTE) {
+                property["description"] = json!(format!("{description} {NOTE}").trim());
+            }
+        }
+    }
+}
+
+// Add guidance only to an actual server refusal; never rewrite a pattern or
+// change a successful result. Avoid echoing caller input in the diagnostic.
+fn explain_codebase_pattern_refusal(arguments: &Value, reply: &mut Value) {
+    if reply["result"]["isError"] != true {
+        return;
+    }
+    let Some(blocks) = reply["result"]["content"].as_array_mut() else {
+        return;
+    };
+    if !blocks.iter().any(|block| {
+        block["text"]
+            .as_str()
+            .is_some_and(|s| s.to_ascii_lowercase().contains("invalid regex"))
+    }) {
+        return;
+    }
+    for field in ["name_pattern", "qualified_name_pattern"] {
+        if arguments[field]
+            .as_str()
+            .is_some_and(|s| s.starts_with("(?i)"))
+        {
+            blocks.push(json!({"type":"text","text":format!("{field}: matching is already case-insensitive; omit the leading (?i) and keep the remaining expression.")}));
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn pattern_refusal_guidance_is_field_specific_and_never_changes_success() {
+    let args = json!({"name_pattern":"(?i)ordinary", "qualified_name_pattern":"valid"});
+    let mut reply = json!({"result":{"isError":true,"content":[{"type":"text","text":"invalid regex"}]}});
+    explain_codebase_pattern_refusal(&args, &mut reply);
+    assert!(reply.to_string().contains("name_pattern: matching"));
+    assert!(!reply.to_string().contains("qualified_name_pattern: matching"));
+    assert!(!reply.to_string().contains("ordinary"));
+    let mut success = json!({"result":{"isError":false,"content":[]}});
+    let original = success.clone();
+    explain_codebase_pattern_refusal(&args, &mut success);
+    assert_eq!(success, original);
+}
+
+#[cfg(test)]
+#[test]
+fn codebase_pattern_guidance_is_visible_in_name_and_description_metadata() {
+    let mut tool = json!({"name":"search_graph","description":"Search graph nodes.",
+        "inputSchema":{"type":"object","required":["project"],"additionalProperties":false,
+            "properties":{"project":{"type":"string"},"name_pattern":{"type":"string","maxLength":128},
+                "qualified_name_pattern":{"type":"string"}}}});
+    let constraints = tool["inputSchema"].clone();
+    describe_codebase_patterns(&mut tool);
+    let metadata = json!({"name":tool["name"],"description":tool["description"]});
+    assert!(metadata["description"]
+        .as_str()
+        .unwrap()
+        .contains("(?i) are unsupported"));
+    let once = tool.clone();
+    describe_codebase_patterns(&mut tool);
+    assert_eq!(tool, once);
+    let properties = tool["inputSchema"]["properties"].as_object_mut().unwrap();
+    for field in ["name_pattern", "qualified_name_pattern"] {
+        assert!(properties[field]["description"]
+            .as_str()
+            .unwrap()
+            .contains("case-insensitive"));
+        properties
+            .get_mut(field)
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove("description");
+    }
+    assert_eq!(tool["inputSchema"], constraints);
+}
+
 fn independent_arguments(name: &str, arguments: &Value) -> bool {
     let named = |field: &str| {
         arguments[field]
@@ -287,11 +391,151 @@ fn aborted_index_project(reply: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// The bundled server logs operation events in the attachment's private cache.
+/// A caller supplies the directory opened before launch, not a path from a tool
+/// result. Never return raw logs, file names or fields from the indexed checkout.
+pub struct CodeIndexLog(File);
+
+pub struct CodeIndexLogCursor(Option<(u64, u64, u64)>);
+
+impl CodeIndexLog {
+    pub fn from_private_directory(directory: File) -> Self {
+        Self(directory)
+    }
+
+    fn open(&self) -> io::Result<File> {
+        let fd = unsafe {
+            libc::openat(
+                self.0.as_raw_fd(),
+                c"cbm-daemon.log".as_ptr(),
+                libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let file = unsafe { File::from_raw_fd(fd) };
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::other("not an operation log"));
+        }
+        Ok(file)
+    }
+
+    pub fn checkpoint(&self) -> Option<CodeIndexLogCursor> {
+        match self.open() {
+            Ok(file) => {
+                let stat = file.metadata().ok()?;
+                Some(CodeIndexLogCursor(Some((
+                    stat.dev(),
+                    stat.ino(),
+                    stat.len(),
+                ))))
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Some(CodeIndexLogCursor(None)),
+            Err(_) => None,
+        }
+    }
+
+    pub fn manifest_failed_since(&self, before: CodeIndexLogCursor, project: &str) -> Option<bool> {
+        const LIMIT: u64 = 32 * 1024;
+        let mut file = self.open().ok()?;
+        let stat = file.metadata().ok()?;
+        let start = match before.0 {
+            Some((dev, ino, start)) if (dev, ino) == (stat.dev(), stat.ino()) => start,
+            None => 0,
+            _ => return None,
+        };
+        if stat.len().checked_sub(start)? > LIMIT {
+            return None;
+        }
+        file.seek(SeekFrom::Start(start)).ok()?;
+        let mut bytes = Vec::new();
+        file.take(LIMIT + 1).read_to_end(&mut bytes).ok()?;
+        (bytes.len() as u64 <= LIMIT).then(|| manifest_failure_record(&bytes, project))
+    }
+}
+
+fn manifest_failure_record(bytes: &[u8], project: &str) -> bool {
+    bytes
+        .split_inclusive(|&byte| byte == b'\n')
+        .filter(|line| line.ends_with(b"\n"))
+        .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
+        // The pinned daemon relays worker errors inside its own JSON envelope.
+        .filter(|line| {
+            line["level"] == "error"
+                && line["event"] == "index.worker"
+                && line["project"] == project
+        })
+        .any(|line| {
+            let Some(record) = line["record"].as_str() else {
+                return false;
+            };
+            if let Ok(row) = serde_json::from_str::<Value>(record) {
+                return row["level"] == "error"
+                    && (row["event"] == "semantic_manifest.err"
+                        || (row["event"] == "pipeline.err"
+                            && row["phase"] == "semantic_manifest"));
+            }
+            // The daemon can also wrap a worker using the pinned text format.
+            let mut fields = record.split_ascii_whitespace();
+            fields.next() == Some("level=error")
+                && match fields.next() {
+                    Some("msg=semantic_manifest.err") => true,
+                    Some("msg=pipeline.err") => fields.next() == Some("phase=semantic_manifest"),
+                    _ => false,
+                }
+        })
+}
+
+/// Diagnostic annotation and the service must parse exactly the same body.
+/// A text fallback is unambiguous only for a single text block.
+pub fn code_index_payload(result: &Value) -> Option<Value> {
+    if result["structuredContent"].is_object() {
+        return Some(result["structuredContent"].clone());
+    }
+    let [block] = result["content"].as_array()?.as_slice() else {
+        return None;
+    };
+    if block["type"] != "text" {
+        return None;
+    }
+    serde_json::from_str(block["text"].as_str()?).ok()
+}
+
+/// Only a matching error in this call's private log interval establishes
+/// the manifest cause. An unverified cause in the tool payload is ignored.
+pub fn annotate_runtime_index(
+    result: &mut Value,
+    start: Option<(&CodeIndexLog, CodeIndexLogCursor)>,
+) {
+    if result["isError"] != true {
+        return;
+    }
+    let Some(mut body) =
+        code_index_payload(result).filter(|value| value["status"] == "aborted_previous_preserved")
+    else {
+        return;
+    };
+    let failed = body["project"]
+        .as_str()
+        .filter(|name| !name.is_empty() && name.len() <= 512 && !name.chars().any(char::is_control))
+        .and_then(|name| {
+            let (log, cursor) = start?;
+            log.manifest_failed_since(cursor, name)
+        });
+    body.as_object_mut().expect("index status").remove("cause");
+    if failed == Some(true) {
+        body["cause"] = json!("semantic_manifest_failed");
+    }
+    result["structuredContent"] = body;
+}
+
 fn explain_index_abort(
     reply: &mut Value,
     project: &str,
     root: &std::path::Path,
     catalogue: Option<&Value>,
+    manifest_failed: bool,
 ) {
     let available = catalogue
         .filter(|reply| reply["result"]["isError"] == false)
@@ -323,12 +567,19 @@ fn explain_index_abort(
         Some(true) => ("index_refresh_aborted", "Indexing stopped before publication. The existing index is still listed with graph nodes. Use direct project reads for changes from this run."),
         None => ("index_aborted", "Indexing stopped before publication. The availability of an existing index could not be verified. Use direct project reads for coverage."),
     };
-    let body = json!({
+    let mut body = json!({
         "project":project,"status":status,"stage":"before_publication",
         "previous_index_available":available,
-        "diagnostic":"The bundled indexer reports a pre-publication abort without a more specific cause.",
+        "diagnostic": if manifest_failed {
+            "The bundled indexer could not build or revalidate its source manifest."
+        } else {
+            "The bundled indexer reports a pre-publication abort without a more specific cause."
+        },
         "hint":hint
     });
+    if manifest_failed {
+        body["cause"] = json!("semantic_manifest_failed");
+    }
     reply["result"]["content"][0]["text"] = json!(body.to_string());
     reply["result"]["structuredContent"] = body;
 }
@@ -365,15 +616,69 @@ fn codebase_abort_requires_observed_catalogue_availability() {
             &project,
             std::path::Path::new("/project with a space"),
             Some(&catalogue),
+            availability == true,
         );
         let body = codebase_text(&reply).unwrap();
         assert_eq!(body["status"], status);
+        if availability == true {
+            assert_eq!(body["cause"], "semantic_manifest_failed");
+        } else {
+            assert!(body.get("cause").is_none());
+        }
         assert_eq!(body["stage"], "before_publication");
         assert_eq!(body["previous_index_available"], availability);
         assert_eq!(reply["result"]["structuredContent"], body);
         assert_eq!(reply["result"]["isError"], true);
         assert!(!reply.to_string().contains("Check the run log"));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn runtime_index_cannot_claim_a_manifest_cause_without_matching_log_evidence() {
+    let body = json!({"project":"p","status":"aborted_previous_preserved",
+        "cause":"semantic_manifest_failed"});
+    for mut result in [
+        json!({"isError":true, "structuredContent":body}),
+        json!({"isError":true, "content":[{"type":"text","text":body.to_string()}]}),
+    ] {
+        annotate_runtime_index(&mut result, None);
+        assert_eq!(
+            result["structuredContent"]["status"],
+            "aborted_previous_preserved"
+        );
+        assert!(result["structuredContent"].get("cause").is_none());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn codebase_manifest_diagnostic_requires_a_complete_error_record() {
+    let line = |record| {
+        json!({"level":"error","event":"index.worker","project":"fixture",
+        "record":record})
+        .to_string()
+    };
+    for record in [
+        r#"{"level":"error","event":"semantic_manifest.err","path":"private fixture"}"#,
+        "level=error msg=semantic_manifest.err path=private",
+    ] {
+        let row = line(record);
+        assert!(manifest_failure_record(
+            format!("{row}\n").as_bytes(),
+            "fixture"
+        ));
+        assert!(!manifest_failure_record(
+            format!("{row}\n").as_bytes(),
+            "other"
+        ));
+        assert!(!manifest_failure_record(row.as_bytes(), "fixture"));
+    }
+    let lookalike = line("level=error msg=file.skipped path=semantic_manifest.err");
+    assert!(!manifest_failure_record(
+        format!("{lookalike}\n").as_bytes(),
+        "fixture"
+    ));
 }
 
 struct SpawnedChild {
@@ -390,94 +695,99 @@ fn spawn_child(
     tail: &Arc<std::sync::Mutex<String>>,
     closed: &Arc<AtomicBool>,
 ) -> Result<SpawnedChild> {
-        // A contained launch must enter the requested sandbox in the payload
-        // child itself. Wrapping `systemd-run` first would run the launcher
-        // inside that sandbox, where its user-manager/D-Bus connection may be
-        // unavailable, and would not constrain the eventual payload. The
-        // uncontained registry route is the one eligible for the host scope.
-        let mut command = if let Some(containment) = containment.clone() {
-            let mut command = std::process::Command::new(&spec.executable);
-            command.env_clear().envs(&spec.environment);
-            unsafe {
-                command.pre_exec(move || containment.enter());
-            }
-            command
-        } else if spec.environment.keys().all(|key| {
-            matches!(
-                key.as_str(),
-                "HOME"
-                    | "PATH"
-                    | "LANG"
-                    | "LC_ALL"
-                    | "LC_CTYPE"
-                    | "TZ"
-                    | "TMPDIR"
-                    | "USER"
-                    | "LOGNAME"
-                    | "DBUS_SESSION_BUS_ADDRESS"
-                    | "XDG_RUNTIME_DIR"
-            ) || (known_server && key == "CBM_ALLOWED_ROOT")
-        }) {
-            crate::process_scope::launcher_for_environment(&spec.executable, &spec.environment)
-        } else {
-            // A registry server can specify an arbitrary environment. Such
-            // values may alter the launcher itself; pass them only to the server.
-            let mut command = std::process::Command::new(&spec.executable);
-            command.env_clear().envs(&spec.environment);
-            command
-        };
-        command.args(&spec.args).current_dir(&spec.cwd);
-        let mut command = Command::from(command);
-        let mut child = command
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .process_group(0)
-            .kill_on_drop(true)
-            .spawn()?;
-        let pid = child.id().ok_or(Error::Io)?;
-        let input = child.stdin.take().ok_or(Error::Io)?;
-        let output = BufReader::new(child.stdout.take().ok_or(Error::Io)?);
-        let mut stderr = child.stderr.take().ok_or(Error::Io)?;
-        let (stop, mut stopping) = watch::channel(false);
-        let closing = closed.clone();
-        let drained = tail.clone();
-        let process = tokio::spawn(async move {
-            let drain = tokio::spawn(async move {
-                let mut b = [0u8; 8192];
-                while let Ok(n) = stderr.read(&mut b).await {
-                    if n == 0 {
-                        break;
-                    }
-                    // Only the newest bytes are kept, for a secret-free exit diagnostic.
-                    if let Ok(mut t) = drained.lock() {
-                        t.push_str(&String::from_utf8_lossy(&b[..n]));
-                        if t.len() > 4096 {
-                            let cut = t.len() - 4096;
-                            let cut = (cut..t.len())
-                                .find(|i| t.is_char_boundary(*i))
-                                .unwrap_or(t.len());
-                            t.drain(..cut);
-                        }
+    // A contained launch must enter the requested sandbox in the payload
+    // child itself. Wrapping `systemd-run` first would run the launcher
+    // inside that sandbox, where its user-manager/D-Bus connection may be
+    // unavailable, and would not constrain the eventual payload. The
+    // uncontained registry route is the one eligible for the host scope.
+    let mut command = if let Some(containment) = containment.clone() {
+        let mut command = std::process::Command::new(&spec.executable);
+        command.env_clear().envs(&spec.environment);
+        unsafe {
+            command.pre_exec(move || containment.enter());
+        }
+        command
+    } else if spec.environment.keys().all(|key| {
+        matches!(
+            key.as_str(),
+            "HOME"
+                | "PATH"
+                | "LANG"
+                | "LC_ALL"
+                | "LC_CTYPE"
+                | "TZ"
+                | "TMPDIR"
+                | "USER"
+                | "LOGNAME"
+                | "DBUS_SESSION_BUS_ADDRESS"
+                | "XDG_RUNTIME_DIR"
+        ) || (known_server && key == "CBM_ALLOWED_ROOT")
+    }) {
+        crate::process_scope::launcher_for_environment(&spec.executable, &spec.environment)
+    } else {
+        // A registry server can specify an arbitrary environment. Such
+        // values may alter the launcher itself; pass them only to the server.
+        let mut command = std::process::Command::new(&spec.executable);
+        command.env_clear().envs(&spec.environment);
+        command
+    };
+    command.args(&spec.args).current_dir(&spec.cwd);
+    let mut command = Command::from(command);
+    let mut child = command
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .process_group(0)
+        .kill_on_drop(true)
+        .spawn()?;
+    let pid = child.id().ok_or(Error::Io)?;
+    let input = child.stdin.take().ok_or(Error::Io)?;
+    let output = BufReader::new(child.stdout.take().ok_or(Error::Io)?);
+    let mut stderr = child.stderr.take().ok_or(Error::Io)?;
+    let (stop, mut stopping) = watch::channel(false);
+    let closing = closed.clone();
+    let drained = tail.clone();
+    let process = tokio::spawn(async move {
+        let drain = tokio::spawn(async move {
+            let mut b = [0u8; 8192];
+            while let Ok(n) = stderr.read(&mut b).await {
+                if n == 0 {
+                    break;
+                }
+                // Only the newest bytes are kept, for a secret-free exit diagnostic.
+                if let Ok(mut t) = drained.lock() {
+                    t.push_str(&String::from_utf8_lossy(&b[..n]));
+                    if t.len() > 4096 {
+                        let cut = t.len() - 4096;
+                        let cut = (cut..t.len())
+                            .find(|i| t.is_char_boundary(*i))
+                            .unwrap_or(t.len());
+                        t.drain(..cut);
                     }
                 }
-            });
-            let status = tokio::select! {
-                status=child.wait()=>status,
-                _=stopping.changed()=>{
-                    unsafe{libc::kill(-(pid as i32),libc::SIGKILL);}
-                    child.wait().await
-                }
-            };
-            closing.store(true, Ordering::SeqCst);
-            unsafe {
-                libc::kill(-(pid as i32), libc::SIGKILL);
             }
-            drain.await.map_err(|_| Error::Io)?;
-            status?;
-            Ok(())
         });
-    Ok(SpawnedChild { input, output, stop, process })
+        let status = tokio::select! {
+            status=child.wait()=>status,
+            _=stopping.changed()=>{
+                unsafe{libc::kill(-(pid as i32),libc::SIGKILL);}
+                child.wait().await
+            }
+        };
+        closing.store(true, Ordering::SeqCst);
+        unsafe {
+            libc::kill(-(pid as i32), libc::SIGKILL);
+        }
+        drain.await.map_err(|_| Error::Io)?;
+        status?;
+        Ok(())
+    });
+    Ok(SpawnedChild {
+        input,
+        output,
+        stop,
+        process,
+    })
 }
 fn start_monitor(
     credentials: &Arc<Credentials>,
@@ -514,6 +824,9 @@ pub struct ExternalProxy {
     admission: RwLock<()>,
     known_server: bool,
     codebase_root: Option<PathBuf>,
+    codebase_index_log: Option<CodeIndexLog>,
+    // A worker-started async index can continue outside its request window.
+    codebase_async_index_seen: AtomicBool,
     codebase_catalogue_json: AtomicBool,
     readiness: AtomicU8,
     /// The upstream completed `initialize` and `notifications/initialized` on this connection.
@@ -608,6 +921,8 @@ impl ExternalProxy {
             admission: RwLock::with_max_readers((), 4),
             known_server,
             codebase_root: known_server.then(|| spec.cwd.clone()),
+            codebase_index_log: None,
+            codebase_async_index_seen: AtomicBool::new(false),
             codebase_catalogue_json: AtomicBool::new(false),
             readiness: AtomicU8::new(STARTING),
             handshaken: AtomicBool::new(false),
@@ -627,6 +942,11 @@ impl ExternalProxy {
             init_params: Default::default(),
         })
     }
+    pub fn with_code_index_log(mut self, log: Option<CodeIndexLog>) -> Self {
+        self.codebase_index_log = log;
+        self
+    }
+
     /// The newest non-empty stderr line of the server, made safe to show: control
     /// characters dropped, long or credential-like words replaced, 160 characters at most.
     pub fn stderr_line(&self) -> Option<String> {
@@ -760,7 +1080,9 @@ impl ExternalProxy {
         if self.fenced.load(Ordering::SeqCst) {
             return Err(Error::Closed);
         }
-        self.core.authorize(&self.credentials, &self.grants.name).await?;
+        self.core
+            .authorize(&self.credentials, &self.grants.name)
+            .await?;
         {
             let mut times = self.respawns.lock().map_err(|_| Error::Io)?;
             let now = std::time::Instant::now();
@@ -777,7 +1099,11 @@ impl ExternalProxy {
                 &self.credentials,
                 &self.grants.name,
                 reason,
-                if outcome.is_ok() { "recovered" } else { "failed" },
+                if outcome.is_ok() {
+                    "recovered"
+                } else {
+                    "failed"
+                },
             )
             .await;
         outcome
@@ -841,8 +1167,10 @@ impl ExternalProxy {
             .lock()
             .map_err(|_| Error::Io)?
             .clone()
-            .unwrap_or_else(|| json!({"protocolVersion":"2025-06-18","capabilities":{},
-                "clientInfo":{"name":"cortex-runtime","version":"1"}}));
+            .unwrap_or_else(|| {
+                json!({"protocolVersion":"2025-06-18","capabilities":{},
+                "clientInfo":{"name":"cortex-runtime","version":"1"}})
+            });
         let handshake = async {
             let init = self
                 .exchange(json!({"jsonrpc":"2.0","id":"cortex-runtime","method":"initialize","params":params}))
@@ -863,9 +1191,11 @@ impl ExternalProxy {
             // The new server starts with an empty cache: index the checkout again, bounded.
             let _ = tokio::time::timeout(
                 Duration::from_secs(10),
-                self.exchange(json!({"jsonrpc":"2.0","id":"cortex-runtime","method":"tools/call",
+                self.exchange(
+                    json!({"jsonrpc":"2.0","id":"cortex-runtime","method":"tools/call",
                     "params":{"name":"index_repository",
-                    "arguments":{"repo_path":root,"mode":"fast","persistence":false}}})),
+                    "arguments":{"repo_path":root,"mode":"fast","persistence":false}}}),
+                ),
             )
             .await;
         }
@@ -875,33 +1205,70 @@ impl ExternalProxy {
     /// and receipts. It takes the same exclusive admission as a worker's mutating call, so it
     /// never overlaps one, and it needs a connection the worker has already initialized.
     /// The reply is the call's `result`; it is never shown to the worker.
-    pub async fn runtime_call(&self, name: &str, arguments: Value, deadline: Duration) -> Result<Value> {
+    pub async fn runtime_call(
+        &self,
+        name: &str,
+        arguments: Value,
+        deadline: Duration,
+    ) -> Result<Value> {
         // The runtime yields to the worker: it never queues for exclusive admission (a
         // queued writer would hold back the worker's own calls behind it), it takes the
         // lane only while no worker call is running or waiting, and gives up at `deadline`.
         let began = tokio::time::Instant::now();
+        let indexing = self.known_server && name == "index_repository";
         let _exclusive = loop {
             if self.closed.load(Ordering::SeqCst) {
                 return Err(Error::Closed);
             }
-            if let Ok(lane) = self.admission.try_write() {
-                break lane;
-            }
             if began.elapsed() >= deadline {
-                return Err(Error::Unknown);
+                return Err(Error::Busy);
+            }
+            if let Ok(lane) = self.admission.try_write() {
+                // A background index can be scheduled before initialization.
+                // Wait for readiness without sending any speculative calls.
+                if !indexing || self.handshaken.load(Ordering::Acquire) {
+                    break lane;
+                }
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         };
         if self.closed.load(Ordering::SeqCst) || !self.handshaken.load(Ordering::Acquire) {
             return Err(Error::Closed);
         }
+        if indexing {
+            tokio::time::timeout(
+                deadline.saturating_sub(began.elapsed()),
+                self.core.authorize(&self.credentials, &self.grants.name),
+            )
+            .await
+            .map_err(|_| Error::Busy)??;
+        }
+        let log_start = self
+            .codebase_index_log
+            .as_ref()
+            .filter(|_| indexing && !self.codebase_async_index_seen.load(Ordering::Acquire))
+            .and_then(|log| log.checkpoint().map(|cursor| (log, cursor)));
         let request = json!({"jsonrpc":"2.0","id":"cortex-runtime","method":"tools/call",
             "params":{"name":name,"arguments":arguments}});
-        let reply = tokio::time::timeout(deadline.saturating_sub(began.elapsed()), self.exchange(request))
-            .await
-            .map_err(|_| Error::Unknown)??
-            .ok_or(Error::Protocol)?;
-        Ok(reply["result"].clone())
+        let mut reply = tokio::time::timeout(
+            deadline.saturating_sub(began.elapsed()),
+            self.exchange(request),
+        )
+        .await
+        .map_err(|_| {
+            if indexing {
+                // A late worker log record could belong to this timed-out call.
+                self.codebase_async_index_seen
+                    .store(true, Ordering::Release);
+            }
+            Error::Unknown
+        })??
+        .ok_or(Error::Protocol)?;
+        let mut result = reply["result"].take();
+        if indexing {
+            annotate_runtime_index(&mut result, log_start);
+        }
+        Ok(result)
     }
     async fn dispatch(&self, request: Value) -> Result<Option<Value>> {
         let mut read_lane = if self.independent_read(&request) {
@@ -1030,6 +1397,24 @@ impl ExternalProxy {
                     .as_str()
                     .map_or_else(|| cwd.clone(), |path| cwd.join(path))
             });
+        let arguments = &request["params"]["arguments"];
+        if observe_index && arguments["async"] == true {
+            self.codebase_async_index_seen
+                .store(true, Ordering::Release);
+        }
+        let log_start = self
+            .codebase_index_log
+            .as_ref()
+            .filter(|_| {
+                observe_index
+                    && arguments["status"] != true
+                    && !self.codebase_async_index_seen.load(Ordering::Acquire)
+            })
+            .and_then(|log| log.checkpoint().map(|cursor| (log, cursor)));
+        let pattern_arguments = (self.known_server
+            && method == "tools/call"
+            && request["params"]["name"] == "search_graph")
+            .then(|| request["params"]["arguments"].clone());
         let generation = self.generation.load(Ordering::SeqCst);
         let retry = (self.known_server && method == "tools/call").then(|| request.clone());
         let mut result = tokio::time::timeout(Self::CALL_DEADLINE, self.exchange(request))
@@ -1063,6 +1448,9 @@ impl ExternalProxy {
                 Ordering::Release,
             );
         }
+        if let (Some(arguments), Some(reply)) = (pattern_arguments.as_ref(), reply.as_mut()) {
+            explain_codebase_pattern_refusal(arguments, reply);
+        }
         if let Some(root) = indexed_root {
             if let Some(reply) = reply.as_mut() {
                 if let Some(project) = aborted_index_project(reply) {
@@ -1086,7 +1474,17 @@ impl ExternalProxy {
                     self.core
                         .authorize(&self.credentials, &self.grants.name)
                         .await?;
-                    explain_index_abort(reply, &project, &root, catalogue.as_ref());
+                    let manifest_failed = self.generation.load(Ordering::SeqCst) == generation
+                        && log_start
+                            .and_then(|(log, cursor)| log.manifest_failed_since(cursor, &project))
+                            == Some(true);
+                    explain_index_abort(
+                        reply,
+                        &project,
+                        &root,
+                        catalogue.as_ref(),
+                        manifest_failed,
+                    );
                 }
             }
         }
@@ -1122,6 +1520,9 @@ impl ExternalProxy {
                 let name = t["name"].as_str().ok_or(Error::Protocol)?.to_owned();
                 if !names.insert(name.clone()) || !t["inputSchema"].is_object() {
                     return Err(Error::Protocol);
+                }
+                if self.known_server {
+                    describe_codebase_patterns(t);
                 }
                 if self.grants.always_load.contains(&name) {
                     if !t["_meta"].is_object() {

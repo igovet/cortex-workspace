@@ -32,6 +32,7 @@ pub const STATUS_TEXT: &[(&str, &str)] = &[
     ("review_coverage_unfinished", "The review left parts unchecked"),
     ("review_block_findings_required", "The review blocked the result without naming findings"),
     ("assignment_blocker_required", "A failed step did not say what stopped it"),
+    ("assignment_worktree_conflict_changed", "The assignment's worktree changed while it was being reconciled"),
     ("missing_access", "Needs access or a permission the agent does not have"),
     ("owner_decision", "Needs your decision"),
     ("other_role_work", "Needs work from another role"),

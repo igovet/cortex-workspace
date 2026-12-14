@@ -14,9 +14,8 @@
 //! `status_stale` and records [`STALE_EVENT`], so a fresh attempt can check the job
 //! directly or restart its producer. Repeated stale wakes of the same node back off (the
 //! limit doubles per consecutive stale wake); after [`STALE_WAKE_LIMIT`] consecutive
-//! stale wakes the runtime pauses the task with a report
-//! ([`crate::lifecycle::runtime_pause`]) instead of waking it again. A Resume of that
-//! pause, or a non-stale wake of the node, starts the count afresh.
+//! stale wakes the runtime keeps polling the parked status source, without a new
+//! worker, until a decisive observation or the original deadline.
 use super::external_job::{record_tx, sanitize_reason};
 use super::{change_tx, domain, event_tx, field, projection_tx};
 use crate::{CoreError, CoreResult, TaskState};
@@ -35,7 +34,7 @@ pub const DEFAULT_STALE_AFTER_SECONDS: u64 = 600;
 pub const MIN_STALE_AFTER_SECONDS: u64 = 120;
 /// The longest staleness limit of one watch (1 day).
 pub const MAX_STALE_AFTER_SECONDS: u64 = 86_400;
-/// Consecutive stale wakes of one node before the runtime pauses the task instead.
+/// Consecutive stale wakes of one node before read-only polling takes over.
 pub const STALE_WAKE_LIMIT: i64 = 3;
 /// The event of one stale wake.
 pub const STALE_EVENT: &str = "EXTERNAL_JOB_WATCH_STALE";
@@ -45,9 +44,7 @@ pub const STALE_REASON: &str = "status_stale";
 fn watches(db: &Connection, task: &str, revision: i64) -> CoreResult<Vec<Value>> {
     Ok(projection_tx(db, task)?
         .into_iter()
-        .filter(|w| {
-            w["kind"] == "external_job" && w["watch"] == true && w["revision"] == revision
-        })
+        .filter(|w| w["kind"] == "external_job" && w["watch"] == true && w["revision"] == revision)
         .collect())
 }
 
@@ -84,10 +81,13 @@ pub fn record_time_ms(value: &Value) -> Option<i64> {
         Value::String(text) => chrono::DateTime::parse_from_rfc3339(text)
             .ok()
             .map(|t| t.timestamp_millis()),
-        Value::Number(n) => n
-            .as_f64()
-            .filter(|n| n.is_finite() && *n > 0.0)
-            .map(|n| if n < 1e10 { (n * 1_000.0) as i64 } else { n as i64 }),
+        Value::Number(n) => n.as_f64().filter(|n| n.is_finite() && *n > 0.0).map(|n| {
+            if n < 1e10 {
+                (n * 1_000.0) as i64
+            } else {
+                n as i64
+            }
+        }),
         _ => None,
     }
 }
@@ -147,16 +147,34 @@ pub(super) fn observe_tx(
     state: &str,
     reason: Option<&str>,
     source_ms: Option<i64>,
+    status_file: Option<(u32, String)>,
     now: i64,
 ) -> CoreResult<Option<Value>> {
+    let matched_run = matches!(state, "running" | "success" | "failure");
     let deadline = wait["deadline_ms"]
         .as_i64()
         .ok_or(CoreError::Refused("invalid_worker_wait"))?;
-    let stale = if now < deadline && matches!(state, "pending" | "running") {
+    let mut stale = if now < deadline
+        && wait["stale_polling"] != true
+        && matches!(state, "pending" | "running")
+    {
         stale_source(db, &wait, source_ms, now)?
     } else {
         None
     };
+    // Keep the existing probe schedule and absolute deadline. An old timestamp
+    // alone must not trigger another worker or freeze unrelated nodes.
+    let mut started_polling = false;
+    if let Some((prior, limit)) = stale {
+        if prior >= STALE_WAKE_LIMIT {
+            stale = None;
+            if !(wait["watch_confirmed"] == true && state == "pending") {
+                polling_notice_tx(db, &wait, prior, limit, now, deadline)?;
+                wait["stale_polling"] = json!(true);
+                started_polling = true;
+            }
+        }
+    }
     let (state, reason) = if now >= deadline {
         ("deadline", Some("external_job_deadline".to_owned()))
     } else if state == "deadline" {
@@ -174,9 +192,6 @@ pub(super) fn observe_tx(
         observation["source_ms"] = json!(source);
     }
     if let Some((prior, limit)) = stale {
-        if prior >= STALE_WAKE_LIMIT {
-            return pause_stale_tx(db, wait, observation, prior, limit, now);
-        }
         observation["stale_wakes"] = json!(prior + 1);
         observation["stale_after_ms"] = json!(limit);
         event_tx(
@@ -205,7 +220,7 @@ pub(super) fn observe_tx(
         }
         wait["last_observation"] = observation;
         wait["next_probe_ms"] = json!(next_probe);
-        if unchanged {
+        if unchanged && !started_polling {
             let (event, generation) = expected_probe;
             let generation = generation
                 .checked_add(1)
@@ -237,6 +252,23 @@ pub(super) fn observe_tx(
     outcome["job"] = wait["job"].clone();
     wait["external_job_outcome"] = outcome;
     let parked = wait["status"] == "watching";
+    // This transition is fenced by the wait id and probe generation. Keep
+    // every other byte, the index and existing mode bound to the parked
+    // checkpoint. Claim, rebind and launch all verify the exact new bytes.
+    if parked && matched_run && wait["checkout_checkpoint"]["version"] == 3 {
+        if let Some((mode, sha256)) = status_file {
+            let checkpoint = &wait["checkout_checkpoint"];
+            let prior = &checkpoint["status_file"];
+            let same_mode = if prior.is_null() {
+                mode & !0o666 == 0
+            } else {
+                prior[0] == mode
+            };
+            if same_mode && checkpoint["status_path"] == wait["job"]["path"] {
+                wait["checkout_checkpoint"]["status_file"] = json!([mode, sha256]);
+            }
+        }
+    }
     wait["status"] = json!(if parked { "woken" } else { "ready" });
     record_tx(db, &mut wait)?;
     if parked {
@@ -251,46 +283,34 @@ pub(super) fn observe_tx(
     Ok(Some(wait))
 }
 
-/// The source stayed stale through [`STALE_WAKE_LIMIT`] consecutive wakes: keep the watch
-/// parked with the observation and pause the task with the runtime's report. Its Resume
-/// starts the count afresh, so the next probe wakes a fresh attempt.
-fn pause_stale_tx(
+/// Recorded once with the watch, even when the observation itself is unchanged.
+fn polling_notice_tx(
     db: &Transaction<'_>,
-    mut wait: Value,
-    observation: Value,
+    wait: &Value,
     prior: i64,
     limit: i64,
     now: i64,
-) -> CoreResult<Option<Value>> {
-    let task = field(&wait, "task_id")?.to_owned();
-    let path = wait["job"]["path"].as_str().unwrap_or_default().to_owned();
-    let source = observation["source_ms"].clone();
-    let mut kept = observation;
-    if let Some(kept) = kept.as_object_mut() {
-        kept.remove("source_ms");
-    }
-    wait["last_observation"] = kept;
-    wait["next_probe_ms"] = json!(now.saturating_add(PROBE_INTERVAL_MS));
-    record_tx(db, &mut wait)?;
-    crate::lifecycle::runtime_pause::pause_tx(
+    deadline: i64,
+) -> CoreResult<()> {
+    let task = field(wait, "task_id")?;
+    let node = field(wait, "node_id")?;
+    let until = chrono::DateTime::from_timestamp_millis(deadline)
+        .ok_or(CoreError::Refused("invalid_worker_wait"))?
+        .format("%Y-%m-%d %H:%M:%S UTC");
+    let text = if domain::task_language_tx(db, task)? == "ru" {
+        format!("Статус внешней работы на шаге «{node}» давно не обновлялся. Cortex продолжит читать статус раз в минуту до изменения или до {until}. Повторный запуск из-за устаревшего статуса отключён.")
+    } else {
+        format!("The external job status for step “{node}” is stale. Cortex will keep checking it once a minute until it changes or {until}. A stale status alone will no longer restart the worker.")
+    };
+    let event = event_tx(
         db,
-        &task,
-        crate::lifecycle::runtime_pause::Report {
-            situation: "external_job_status_stale".into(),
-            reason: STALE_REASON.into(),
-            node: wait["node_id"].as_str().unwrap_or_default().to_owned(),
-            tried: vec![format!(
-                "woke a fresh attempt {prior} times to check the job directly or restart the producer of its status file"
-            )],
-            blocked: format!(
-                "the status file {path} still reads unfinished but has not been updated for longer than {} minutes, so Cortex cannot tell whether the job is still running",
-                limit / 60_000
-            ),
-            evidence: json!({"wait_id":wait["wait_id"],"job":wait["job"],"source_ms":source,
-                "stale_after_ms":limit,"stale_wakes":prior,"observed_at_ms":now}),
-        },
+        task,
+        "EXTERNAL_JOB_WATCH_POLLING",
+        json!({"wait_id":wait["wait_id"],"node":node,"revision":wait["revision"],
+            "stale_after_ms":limit,"stale_wakes":prior,"observed_at_ms":now,
+            "deadline_ms":deadline,"next_probe_ms":deadline.min(now.saturating_add(PROBE_INTERVAL_MS))}),
     )?;
-    Ok(Some(wait))
+    crate::workspace::record_runtime_notice_tx(db, task, event, &text)
 }
 
 /// Parks the node of every open watch whose worker process has settled, so the node holds
@@ -340,6 +360,7 @@ pub fn park_settled(db: &Transaction<'_>, task: &str, channel: Option<&str>) -> 
             attempt,
             channel,
             epoch,
+            Some((field(&wait, "probe_root")?, field(&wait["job"], "path")?)),
         ) {
             Ok(checkout) => {
                 wait["checkout_checkpoint"] = checkout;
@@ -519,9 +540,9 @@ pub fn continuation(
         .into_iter()
         .rev()
         .find(|w| w["status"] == "continued" && w["node_id"] == node && w["resumed_assignment"] == assignment)
-        .map(|w| json!({"wait_id":w["wait_id"],"job":w["job"],
+        .map(|mut w| json!({"wait_id":w["wait_id"],"job":w["job"],
             "outcome":w["external_job_outcome"],"last_observation":w["last_observation"],
-            "command_receipts":w["command_receipts"],
+            "command_receipts":crate::lifecycle::worker_checks::historical_commands(w["command_receipts"].take()),
             "instruction":"Cortex watched this external job while the node had no live session and started this attempt because of the retained outcome. Read it as the producer's stated status, verify with your own evidence, and continue the assignment. An outcome of state stale (reason status_stale) means the status file still read unfinished but stopped being updated, usually because the process writing it ended: check the job directly, and before another watch make sure the status file is written by the job itself or by a producer that outlives your attempt. Request another watch only if the job is still running and you have nothing else to do.",
             "command_receipts_eligibility":crate::lifecycle::worker_checks::EARLIER_ATTEMPT_RECEIPT_RULE,
         })))
@@ -537,6 +558,8 @@ pub fn parked_predecessor(
     Ok(watches(db, task, revision)?
         .iter()
         .rev()
-        .find(|w| matches!(w["status"].as_str(), Some("watching" | "woken")) && w["node_id"] == node)
+        .find(|w| {
+            matches!(w["status"].as_str(), Some("watching" | "woken")) && w["node_id"] == node
+        })
         .and_then(|w| w["assignment_ref"].as_str().map(str::to_owned)))
 }

@@ -31,7 +31,7 @@ const ALL: &[Size] = &[SMALL, MEDIUM, LARGE, PHONE];
 /// requires exactly these clips, each at its size.
 pub const RECORDINGS: &[(&str, Size)] = &[
     ("board-crossing", MEDIUM),
-    ("inspector-sheet", SMALL),
+    ("work-panel-sheet", SMALL),
     ("page-switch", MEDIUM),
     ("feed-insert", LARGE),
     ("phone-stack", PHONE),
@@ -142,12 +142,12 @@ const SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         screen: "conversation",
-        state: "inspector-sheet",
+        state: "work-panel-sheet",
         sizes: &[SMALL],
         setup: open_conversation_sheet,
         check: conversation_sheet,
         idle_at: None,
-        after_capture: Some(conversation_sheet_escape),
+        after_capture: Some(conversation_sheet_close),
     },
     Scenario {
         screen: "board",
@@ -366,10 +366,13 @@ fn page_group(shell: &Shell, label: &str, size: Size) -> ElementHandle {
         .unwrap_or_else(|| panic!("missing the {label} page"))
 }
 
-/// Home (home.tsx): the Needs you heading 24 px under the page top, its lines (44 px,
+/// Home (home.tsx): the Needs you heading 24 px (phone: 16 px) under the page top, its lines (44 px,
 /// or at least 52 px in the phone's touch layout) inside `.home`'s 24 px sides (16 px
-/// on the phone) and at most 1240 px wide, then the project lines (38 px, 52 px on the
-/// phone). Every Home press target is at least 44 px tall.
+/// on the phone) and at most 1240 px wide, then the project lines (38 px; on the phone
+/// the webview's stacked card under `@container ptable (max-width: 560px)`: a 1 px top
+/// line, 8 px padding, the name and counts lines of 20 px each 4 px apart and 8 px
+/// padding, 61 px, as phone_tests.rs asserts). Every Home press target is at least
+/// 44 px tall.
 fn check_home(shell: &Shell, size: Size) {
     let w = shell.window();
     let touch = size == PHONE;
@@ -378,7 +381,7 @@ fn check_home(shell: &Shell, size: Size) {
     let heading = element(shell, "Needs you, 2", AccessibleRole::Text, size);
     assert_eq!(
         heading.absolute_position().y - page.absolute_position().y,
-        24.
+        if touch { 16. } else { 24. }
     );
     assert_eq!(heading.size().height, if touch { 44. } else { 32. });
     let line = element(shell, &first_need(shell), AccessibleRole::Button, size);
@@ -408,11 +411,14 @@ fn check_home(shell: &Shell, size: Size) {
                 && item.size().height > 0.
         })
         .expect("Alpha's project line");
-    assert_eq!(alpha.size().height, if touch { 52. } else { 38. });
+    assert_eq!(alpha.size().height, if touch { 61. } else { 38. });
     assert!(alpha.absolute_position().y > line.absolute_position().y);
+    // On the phone a task's Needs you line ends where its 44 px task menu begins
+    // (`.need-shell > .ib`), so the line and its menu together span the column.
+    let menu = if touch { 44. } else { 0. };
     assert_eq!(
         alpha.size().width,
-        line.size().width,
+        line.size().width + menu,
         "both sections share the column"
     );
 }
@@ -429,6 +435,21 @@ fn button(shell: &Shell, label: &str, top: f32, bottom: f32) -> ElementHandle {
                 && at.y + size.height <= bottom
         })
         .unwrap_or_else(|| panic!("missing visible button {label:?} at y={top}..{bottom}"))
+}
+
+/// A shown Text named `label` lying wholly between `top` and `bottom`.
+fn text_in_band(shell: &Shell, label: &str, top: f32, bottom: f32) -> ElementHandle {
+    ElementHandle::find_by_accessible_label(shell.window(), label)
+        .find(|item| {
+            let at = item.absolute_position();
+            let size = item.size();
+            item.accessible_role() == Some(AccessibleRole::Text)
+                && size.width > 0.
+                && size.height > 0.
+                && at.y >= top
+                && at.y + size.height <= bottom
+        })
+        .unwrap_or_else(|| panic!("missing shown text {label:?} at y={top}..{bottom}"))
 }
 
 fn check_title_band(shell: &Shell, size: Size) {
@@ -549,7 +570,14 @@ fn sidebar(shell: &Shell, size: Size) {
             })
             .unwrap_or_else(|| panic!("missing sidebar row {label:?}"))
     };
-    let alpha = row("Alpha");
+    // A project row's name carries its signal (`.proj .sig`).
+    let spoken = |title: &str| {
+        rows.iter()
+            .find(|row| row.title == title)
+            .map(|row| row.spoken.to_string())
+            .unwrap_or_else(|| panic!("no sidebar row titled {title:?}"))
+    };
+    let alpha = row(&spoken("Alpha"));
     let sprint = rows
         .iter()
         .find(|row| row.title == "Sprint: Native shell")
@@ -570,14 +598,15 @@ fn sidebar(shell: &Shell, size: Size) {
         ys.windows(2).all(|pair| pair[0] < pair[1]),
         "row order {ys:?}"
     );
-    assert_eq!(nested.size().height, if size == PHONE { 52. } else { 30. });
-    // At 540 px the anchored foot (Add project, Settings, Help) leaves Beta below the
-    // list's fold, as in the webview; the list scrolls to it.
+    assert_eq!(nested.size().height, if size == PHONE { 52. } else { 32. });
+    // At 540 px the head and the anchored foot leave Beta below the list's fold, as in
+    // the webview; the list scrolls to it.
     if size != PHONE && size != SMALL {
-        assert!(row("Beta").absolute_position().y > ys[3]);
+        assert!(row(&spoken("Beta")).absolute_position().y > ys[3]);
     }
     if size != PHONE {
-        for label in ["Add project", "Settings", "Help and shortcuts"] {
+        // `.sb-foot` keeps only Help (the engine limits are not read natively).
+        for label in ["Help and shortcuts"] {
             let foot = ElementHandle::find_by_accessible_label(shell.window(), label)
                 .find(|item| {
                     item.accessible_role() == Some(AccessibleRole::Button)
@@ -603,7 +632,14 @@ fn sidebar_after_capture(shell: &Shell, size: Size) {
                 delta_x: 0.,
                 delta_y: -300.,
             });
-        button(shell, "Beta", 44., size.1 as f32);
+        // The project row's name carries its signal (`.proj .sig`).
+        let beta = shell
+            .side_items()
+            .iter()
+            .find(|row| row.title == "Beta")
+            .map(|row| row.spoken.to_string())
+            .expect("Beta's row");
+        button(shell, &beta, 44., size.1 as f32);
     }
 }
 
@@ -657,8 +693,21 @@ fn click_inspector(shell: &Shell, size: Size) {
 }
 
 fn open_all(shell: &Shell, size: Size) {
-    open_inspector(shell, size);
-    click(shell, &button(shell, "Work panel", 0., 44.));
+    seeded(shell, size);
+    // A 1920 px window shows the Inspector until the owner chooses (`inspectorVisible`).
+    if !shell.window().get_inspector_open() {
+        click_inspector(shell, size);
+    }
+    // Home's band offers the Inspector's toggle only; a task's offers the work panel's
+    // (TaskWorkToggle), so the work panel is opened directly.
+    shell.open_pane(KitPane::Detail);
+    // An input event lets the docks see the change now, as a press would.
+    shell
+        .window()
+        .window()
+        .dispatch_event(WindowEvent::PointerMoved {
+            position: LogicalPosition::new(600., 300.),
+        });
 }
 
 fn sheet(shell: &Shell, size: Size) {
@@ -717,19 +766,39 @@ fn inspector_back(shell: &Shell, _: Size) {
 
 /// A laid-out element named `label` with `role`, wholly inside the window.
 fn element(shell: &Shell, label: &str, role: AccessibleRole, size: Size) -> ElementHandle {
-    ElementHandle::find_by_accessible_label(shell.window(), label)
-        .find(|item| {
-            let at = item.absolute_position();
-            let extent = item.size();
-            item.accessible_role() == Some(role)
-                && extent.width > 0.
-                && extent.height > 0.
-                && at.x >= 0.
-                && at.y >= 0.
-                && at.x + extent.width <= size.0 as f32 + 0.5
-                && at.y + extent.height <= size.1 as f32 + 0.5
-        })
-        .unwrap_or_else(|| panic!("missing laid-out {role:?} {label:?}"))
+    shown(shell, label, role, size).unwrap_or_else(|| panic!("missing laid-out {role:?} {label:?}"))
+}
+
+/// The status capsule's words while a question waits (`Coordinator, ` and
+/// `shell::conversation::WAITING`, session.tsx `liveStatus`).
+const CAPSULE_WAITING: &str = "Coordinator, waiting for your answer";
+
+/// The conversation's dock: the composer, or while a question waits the folded
+/// composer (composer.tsx `folded`, `.mc-fold-surface`, "Task composer") with
+/// `Send a separate message to the coordinator`. Returns it and whether it is folded.
+fn dock(shell: &Shell, size: Size) -> (ElementHandle, bool) {
+    match shown(shell, "Task composer", AccessibleRole::Groupbox, size) {
+        Some(fold) => (fold, true),
+        None => (
+            element(shell, "Composer", AccessibleRole::Groupbox, size),
+            false,
+        ),
+    }
+}
+
+/// The laid-out element named `label` with `role` wholly inside the window, if any.
+fn shown(shell: &Shell, label: &str, role: AccessibleRole, size: Size) -> Option<ElementHandle> {
+    ElementHandle::find_by_accessible_label(shell.window(), label).find(|item| {
+        let at = item.absolute_position();
+        let extent = item.size();
+        item.accessible_role() == Some(role)
+            && extent.width > 0.
+            && extent.height > 0.
+            && at.x >= 0.
+            && at.y >= 0.
+            && at.x + extent.width <= size.0 as f32 + 0.5
+            && at.y + extent.height <= size.1 as f32 + 0.5
+    })
 }
 
 /// No-paid recording fixtures; not an unattended acceptance test.
@@ -758,8 +827,12 @@ pub fn record(clip: &str) {
     let stage = shell.clone();
     let clip = clip.to_owned();
     Timer::single_shot(Duration::from_millis(1700), move || match clip.as_str() {
-        "inspector-sheet" | "phone-stack" => {
-            click_inspector(&stage, size);
+        "work-panel-sheet" | "phone-stack" => {
+            if size == PHONE {
+                click_inspector(&stage, size);
+            } else {
+                click(&stage, &button(&stage, "Work panel", 0., 44.));
+            }
             let check = stage.clone();
             Timer::single_shot(Duration::from_millis(500), move || {
                 if size == PHONE {
@@ -816,10 +889,11 @@ fn open_conversation(shell: &Shell, size: Size) {
     shell.open_href("/m/local/t/t3");
 }
 
-/// The Conversation page in its main column: the composer at the bottom of the column
-/// (12 px below it; `.dock` at most 760 px with 24 px sides, centred), the page opened
-/// at its latest entry (the question's Send answer above the composer), and the
-/// webview's 272 px sidebar beside it.
+/// The Conversation page in its main column: the dock at the bottom of the column
+/// (12 px below it; `.dock` as wide as the message column, at most 656 px, centred), the page opened
+/// at its latest entry (the question's Send answer above the dock), and the webview's
+/// 272 px sidebar beside it. The dock is the composer with its round send control, or
+/// while a question waits the folded composer with its open line.
 fn check_conversation_frame(shell: &Shell, size: Size) -> f32 {
     let w = shell.window();
     assert_eq!(w.get_page(), ShellPage::Conversation);
@@ -827,17 +901,29 @@ fn check_conversation_frame(shell: &Shell, size: Size) -> f32 {
     let main_x = w.get_laid_out_sidebar();
     let main_width = w.get_laid_out_conversation();
     assert_eq!(main_x, 272.);
-    let composer = element(shell, "Composer", AccessibleRole::Groupbox, size);
+    let (composer, folded) = dock(shell, size);
     let at = composer.absolute_position();
     let width = composer.size().width;
     assert_eq!(at.y + composer.size().height, size.1 as f32 - 12.);
-    assert_eq!(width, main_width.min(760.) - 48.);
+    // `.dock` keeps the message column's own width (`.tl-in`: 44rem less its 24 px
+    // sides, 656 px), so the dock and the messages share both edges.
+    assert_eq!(width, (main_width - 48.).min(656.));
     let centre = at.x + width / 2.;
     assert!(
         (centre - (main_x + main_width / 2.)).abs() <= 1.,
         "composer centre {centre} is not the main column's"
     );
-    let send = button(shell, "Send message", at.y, at.y + composer.size().height);
+    let bottom = at.y + composer.size().height;
+    if folded {
+        button(
+            shell,
+            "Send a separate message to the coordinator",
+            at.y,
+            bottom,
+        );
+        return at.y;
+    }
+    let send = button(shell, "Send message", at.y, bottom);
     assert_eq!(send.accessible_enabled(), Some(false));
     assert_eq!(
         (send.size().width, send.size().height),
@@ -853,29 +939,41 @@ fn conversation_question(shell: &Shell, size: Size) {
     assert_eq!(w.get_conversation().state, ConvState::Ready);
     assert_eq!(
         shell.conversation_keys(),
-        ["h:m1", "h:m2", "steps:h:m3", "h:m6", "w:w1", "w:w2"]
+        [
+            "h:m1",
+            "h:m2",
+            "steps:h:m3",
+            "h:m6",
+            "a:w1-attempt",
+            "a:w2-attempt"
+        ]
     );
-    // The waiting question is said in the composer's head, not in a block of its own.
-    let waiting = element(shell, "Waiting for your answer", AccessibleRole::Text, size);
+    // The waiting question folds the composer; its status capsule says so.
+    assert!(
+        shown(shell, "Task composer", AccessibleRole::Groupbox, size).is_some(),
+        "the composer is folded while the question waits"
+    );
+    let waiting = element(shell, CAPSULE_WAITING, AccessibleRole::Text, size);
     assert!(
         waiting.absolute_position().y > composer_top,
-        "said in the composer's head"
+        "said in the folded composer's capsule"
     );
     // Opened at the latest entry: the question's answer bar ends the feed, 24 px
     // (`.tl-in` bottom padding) above the dock.
     let answer = button(shell, "Send answer", 44., composer_top);
     assert_eq!(answer.accessible_enabled(), Some(false));
     assert_eq!(answer.size().height, 32.);
-    // The answer bar ends the question (4 px above its end) and the feed (24 px above
-    // the dock) when the feed is taller than its view.
+    // The answer bar ends the question (its card keeps 16 px below the bar, "32 px
+    // above and 16 px below") and the card ends the feed (24 px above the dock): 40 px
+    // from the bar to the dock when the feed is taller than its view.
     let answer_bottom = answer.absolute_position().y + answer.size().height;
     let first_row_shown = ElementHandle::find_by_accessible_label(w, "h:m1").any(|row| {
         row.accessible_role() == Some(AccessibleRole::ListItem)
             && row.absolute_position().y >= 44. + 38.
     });
     assert!(
-        first_row_shown || (composer_top - answer_bottom - 28.).abs() <= 1.,
-        "the feed ends 24 px above the dock (gap {})",
+        first_row_shown || (composer_top - answer_bottom - 40.).abs() <= 1.,
+        "the card ends 16 px under its bar and the feed 24 px above the dock (gap {})",
         composer_top - answer_bottom
     );
     // The result invariant: the result is held while the question waits, folded.
@@ -925,7 +1023,7 @@ fn conversation_result(shell: &Shell, size: Size) {
     element(shell, "Passed checks, 1", AccessibleRole::Button, size);
     element(
         shell,
-        "Implementer, Waiting for you",
+        "Implementer, waiting for you",
         AccessibleRole::Text,
         size,
     );
@@ -953,12 +1051,56 @@ fn conversation_loading(shell: &Shell, size: Size) {
 
 fn open_conversation_sheet(shell: &Shell, size: Size) {
     open_conversation(shell, size);
-    click_inspector(shell, size);
+    // A task's band offers the work panel's toggle (TaskWorkToggle), not the Inspector's.
+    assert!(
+        ElementHandle::find_by_accessible_label(shell.window(), "Inspector")
+            .filter(|item| item.accessible_role() == Some(AccessibleRole::Button))
+            .all(|item| item.size().height == 0. || item.absolute_position().y >= 44.)
+    );
+    click(shell, &button(shell, "Work panel", 0., 44.));
 }
 
+/// The work panel's placeholder until its views arrive with the task screens.
+const WORK_PANEL_EMPTY: &str = "Nothing is open in the work panel.";
+
+/// The work panel opened at 960 x 540 with a pointer: it does not fit beside the
+/// docked sidebar, so it is the 560 px slide-over sheet at the window's end edge over
+/// the body scrim ("Close work panel"); the conversation keeps its 688 px under it.
+/// The title band's Work panel toggle is drawn pressed, as the webview's
+/// `aria-pressed={open()}`. The sheet is a modal popup over the body (deviation 9):
+/// Escape or a press on the scrim closes it. Outside the phone shell the webview's
+/// work panel has no close arrow of its own (work-dock.tsx), and neither does the sheet.
 fn conversation_sheet(shell: &Shell, size: Size) {
-    sheet(shell, size);
-    assert_eq!(shell.window().get_page(), ShellPage::Conversation);
+    let w = shell.window();
+    assert_eq!(w.get_sidebar_presentation(), P::Docked);
+    assert_eq!(w.get_laid_out_conversation(), 688.);
+    assert_eq!(w.get_detail_presentation(), P::Sheet);
+    assert!(w.get_sheet_presented());
+    assert_eq!(w.get_page(), ShellPage::Conversation);
+    assert_eq!(w.get_sheet_width(), 560.);
+    let panel = ElementHandle::find_by_accessible_label(w, "Work panel")
+        .find(|item| {
+            item.accessible_role() == Some(AccessibleRole::Groupbox) && item.size().width == 560.
+        })
+        .expect("laid-out work panel sheet");
+    // Popup content reports positions inside the popup, so only x is checked here.
+    assert_eq!(panel.absolute_position().x, size.0 as f32 - 560.);
+    assert!(
+        ElementHandle::find_by_accessible_label(w, "Close work panel")
+            .any(|item| item.accessible_role() == Some(AccessibleRole::Button)),
+        "the scrim closes the sheet"
+    );
+    assert!(
+        ElementHandle::find_by_accessible_label(w, WORK_PANEL_EMPTY).any(|item| {
+            item.size().height > 0. && item.absolute_position().x >= size.0 as f32 - 560.
+        }),
+        "the sheet says that nothing is open in it"
+    );
+    assert!(button(shell, "Work panel", 0., 44.).size().height > 0.);
+    assert!(
+        w.get_panel_toggle_pressed(),
+        "the open sheet presses its toggle"
+    );
 }
 
 fn conversation_sheet_escape(shell: &Shell, _: Size) {
@@ -969,7 +1111,40 @@ fn conversation_sheet_escape(shell: &Shell, _: Size) {
     window.dispatch_event(WindowEvent::KeyReleased {
         text: Key::Escape.into(),
     });
-    assert_eq!(shell.window().get_page(), ShellPage::Conversation);
+    let w = shell.window();
+    assert_eq!(
+        w.get_sheet_pane(),
+        KitPane::Conversation,
+        "Escape closes the sheet"
+    );
+    assert_eq!(w.get_detail_presentation(), P::Hidden);
+    assert!(!w.get_panel_toggle_pressed());
+    assert_eq!(w.get_page(), ShellPage::Conversation);
+}
+
+/// After the capture: a press on the scrim beside the sheet closes it and the waiting
+/// question stays on view at the same width. (Escape is the recording's close, and
+/// `escape_closes_a_sheet_over_the_conversation` runs it through the full motion.)
+fn conversation_sheet_close(shell: &Shell, _: Size) {
+    let w = shell.window();
+    let position = LogicalPosition::new(100., 300.);
+    let button = PointerEventButton::Left;
+    let window = w.window();
+    window.dispatch_event(WindowEvent::PointerPressed { position, button });
+    window.dispatch_event(WindowEvent::PointerReleased { position, button });
+    assert_eq!(
+        w.get_sheet_pane(),
+        KitPane::Conversation,
+        "the scrim closes the sheet"
+    );
+    assert_eq!(w.get_detail_presentation(), P::Hidden);
+    assert!(!w.get_panel_toggle_pressed());
+    assert_eq!(w.get_page(), ShellPage::Conversation);
+    assert_eq!(w.get_laid_out_conversation(), 688.);
+    assert!(
+        w.get_conversation().question.present,
+        "the question still waits"
+    );
 }
 
 fn open_board(shell: &Shell, size: Size) {
@@ -978,14 +1153,14 @@ fn open_board(shell: &Shell, size: Size) {
 }
 
 /// The webview's `.col` width for the main column: four open columns share what the two
-/// 34 px strips leave, within 216 to 340 px.
+/// 34 px strips leave of lanes 6 px narrower than the page, within 200 to 340 px.
 fn board_column(shell: &Shell) -> f32 {
-    ((shell.window().get_laid_out_conversation() - 2. * 34.) / 4.).clamp(216., 340.)
+    ((shell.window().get_laid_out_conversation() - 6. - 2. * 34.) / 4.).clamp(200., 340.)
 }
 
 /// The demo board: the toolbar (scope, Board/List, filter), four open columns with
 /// their 38 px heads, two strips with their names as one vertical word, and each card
-/// 8 px inside its column, 2 px under the head, 115 px tall with a one-line title (22 px
+/// 8 px inside its column, 2 px under the head, 119 px tall with a one-line title (22 px
 /// more with two) and 8 px apart.
 fn board_columns(shell: &Shell, size: Size) {
     let w = shell.window();
@@ -1011,7 +1186,7 @@ fn board_columns(shell: &Shell, size: Size) {
     assert_eq!(first.absolute_position().y, head.y + 38. + 2.);
     assert_eq!(first.size().width, column - 17.);
     assert!(
-        first.size().height == 115. || first.size().height == 137.,
+        first.size().height == 119. || first.size().height == 141.,
         "one or two title lines"
     );
     assert_eq!(
@@ -1033,15 +1208,33 @@ fn board_columns(shell: &Shell, size: Size) {
         .filter(|c| !c.open)
         .all(|c| !c.strip_path.is_empty()));
     if size == SMALL {
-        // 688 px cannot hold four 216 px columns: the board scrolls sideways.
-        assert_eq!(column, 216.);
+        // 688 px cannot hold four 200 px columns: the board scrolls sideways.
+        assert_eq!(column, 200.);
+        let track = element(
+            shell,
+            "Horizontal board scrollbar",
+            AccessibleRole::Groupbox,
+            size,
+        );
+        assert_eq!(track.size().height, 11.);
+        assert_eq!(
+            track.absolute_position().y + track.size().height,
+            size.1 as f32 - 6.
+        );
     } else {
+        assert!(
+            ElementHandle::find_by_accessible_label(w, "Horizontal board scrollbar")
+                .next()
+                .is_none()
+        );
         for label in ["Review, 1", "Done, 1", "Ready to merge, empty"] {
             element(shell, label, AccessibleRole::Text, size);
         }
     }
+    // At 1920 px the Inspector docks beside the Board (`inspectorVisible`), which
+    // leaves the lanes their width between 200 and 340 px.
     if size == LARGE {
-        assert_eq!(column, 340.);
+        assert!((200. ..=340.).contains(&column), "lane {column}");
     }
 }
 
@@ -1145,12 +1338,20 @@ fn phone_conversation(shell: &Shell, size: Size) {
             .all(|item| item.size().width == 0. || item.size().height == 0.),
         "the phone frame has no tab strip"
     );
-    let composer = element(shell, "Composer", AccessibleRole::Groupbox, size);
+    // While the question waits the dock is the folded composer.
+    let (composer, folded) = dock(shell, size);
+    assert!(folded, "the composer is folded while the question waits");
     let at = composer.absolute_position();
-    assert_eq!((at.x, composer.size().width), (12., 366.));
+    // The phone dock keeps the 16 px conversation gutter at each side.
+    assert_eq!((at.x, composer.size().width), (16., 358.));
     assert_eq!(at.y + composer.size().height, size.1 as f32 - 12.);
-    let send = button(shell, "Send message", at.y, at.y + composer.size().height);
-    assert!(send.size().height >= 44.);
+    let open = button(
+        shell,
+        "Send a separate message to the coordinator",
+        at.y,
+        at.y + composer.size().height,
+    );
+    assert!(open.size().height >= 44., "the touch open line");
     let answer = button(shell, "Send answer", 56., at.y);
     assert_eq!(answer.size().height, 44., "the touch button");
     let options: Vec<_> =
@@ -1178,23 +1379,69 @@ fn phone_conversation(shell: &Shell, size: Size) {
             option.size().height
         );
     }
-    // The waiting question is said in the title band and in the composer's head.
-    let waiting: Vec<_> = ElementHandle::find_by_accessible_label(w, "Waiting for your answer")
-        .filter(|item| item.size().height > 0.)
-        .collect();
-    assert!(
-        waiting
-            .iter()
-            .any(|item| item.absolute_position().y >= at.y),
-        "in the composer's head"
-    );
+    // The waiting question is said in the title band and in the folded composer's
+    // status capsule.
+    text_in_band(shell, "Waiting for your answer", 0., 56.);
+    text_in_band(shell, CAPSULE_WAITING, at.y, size.1 as f32);
 }
 
-/// After the capture: the title band's Back returns to Home.
-fn phone_conversation_back(shell: &Shell, _: Size) {
+/// After the capture: the title band's Back returns to Home. Opened again from Home,
+/// the conversation's Work panel opens the work panel as the stack's top page (the
+/// webview's full-screen phone sheet) with its own Back in a 44 px target at the bar's
+/// start and the placeholder; that Back returns to the same conversation with its
+/// question. (The exiting page holds presses until its fade ends, so the work panel
+/// round trip comes last.)
+fn phone_conversation_back(shell: &Shell, size: Size) {
+    let w = shell.window();
     click(shell, &button(shell, "Back", 0., 56.));
     assert_eq!(shell.href(), "/m/local");
-    assert_eq!(shell.window().get_page(), ShellPage::Home);
+    assert_eq!(w.get_page(), ShellPage::Home);
+    click(
+        shell,
+        &element(shell, &first_need(shell), AccessibleRole::Button, size),
+    );
+    assert_eq!(shell.href(), "/m/local/t/t3");
+    click(shell, &button(shell, "Work panel", 0., 56.));
+    assert_eq!(w.get_top_page(), KitPane::Detail);
+    assert_eq!(w.get_detail_presentation(), P::Page);
+    assert!(!w.get_sheet_presented(), "the phone has no sheet");
+    assert!(
+        ElementHandle::find_by_accessible_label(w, WORK_PANEL_EMPTY)
+            .any(|item| item.size().height > 0.),
+        "the work panel page says that nothing is open in it"
+    );
+    // The page's own Back lies at the bar's start, over the title band's Menu and Back.
+    let back = ElementHandle::find_by_accessible_label(w, "Back")
+        .filter(|item| {
+            item.accessible_role() == Some(AccessibleRole::Button)
+                && item.size().width > 0.
+                && item.size().height > 0.
+                && item.absolute_position().y + item.size().height <= 56.
+        })
+        .min_by(|a, b| a.absolute_position().x.total_cmp(&b.absolute_position().x))
+        .expect("the work panel page's Back");
+    assert!(
+        back.size().height >= 44.,
+        "the page's Back is a touch target"
+    );
+    click(shell, &back);
+    assert_eq!(
+        w.get_top_page(),
+        KitPane::Conversation,
+        "Back pops the work panel"
+    );
+    assert_eq!(w.get_detail_presentation(), P::Hidden);
+    assert_eq!(shell.href(), "/m/local/t/t3");
+    assert!(
+        w.get_conversation().question.present,
+        "the question still waits"
+    );
+    assert_eq!(
+        button(shell, "Send answer", 56., size.1 as f32)
+            .size()
+            .height,
+        44.
+    );
 }
 
 fn phone_stack(shell: &Shell, _: Size) {
@@ -1219,9 +1466,9 @@ fn open_settings(shell: &Shell, size: Size) {
 
 /// The Defaults page in the settings frame (orch-shared.tsx `Shell`). The disabled
 /// controls carry the read-only reason. Desktop: the Settings sidebar
-/// (Back to workspace, Defaults current); the form is at most 860 px wide with 24 px
-/// on each side and centred (`.set-in`); the row controls end 8 px inside it (`.set-in
-/// .srow`) at pointer sizes. Phone: touch sizes, each control on the line below its
+/// (Back to workspace, Defaults current); the form is at most 920 px wide with 24 px
+/// on each side and centred on the page column (forms.css `.set-in`); the row controls
+/// end 8 px inside it (`.set-in .srow`) at pointer sizes. Phone: touch sizes, each control on the line below its
 /// name at the row's start edge.
 fn settings_defaults(shell: &Shell, size: Size) {
     let w = shell.window();
@@ -1274,21 +1521,18 @@ fn settings_defaults(shell: &Shell, size: Size) {
         "the form keeps 24 px from the column end"
     );
     assert!(
-        form <= 860. + 0.5,
-        "the form is at most 860 px wide, not {form}"
+        form <= 920. + 0.5,
+        "the form is at most 920 px wide, not {form}"
     );
     if size == LARGE {
         assert!(
-            (form - 860.).abs() <= 0.5,
-            "a wide column holds the full 860 px form"
+            (form - 920.).abs() <= 0.5,
+            "a wide column holds the full 920 px form"
         );
         let left = form_left - main_x;
         let right = main_x + main - form_right;
-        // The scroll track's end padding may take a few pixels from the right side only.
-        assert!(
-            left <= right + 0.5 && right - left <= 16.,
-            "centred: {left} and {right}"
-        );
+        // Centred on the whole column, the scroll track drawn beside it.
+        assert!((left - right).abs() <= 0.5, "centred: {left} and {right}");
     }
     if size == SMALL {
         return;
@@ -1327,11 +1571,13 @@ fn settings_defaults(shell: &Shell, size: Size) {
             "{group} is read-only"
         );
     }
-    for option in ["Low", "Medium", "High", "Max"] {
+    // The levels of its ranges in Coordinator models; settings-page segments are 28 px
+    // in the 32 px track (forms.css `.set-main .seg`).
+    for option in ["Medium", "High", "Max"] {
         let segment = element(shell, option, AccessibleRole::RadioButton, size);
         assert_eq!(
             segment.size().height,
-            20.,
+            28.,
             "{option} is a pointer settings segment"
         );
     }

@@ -753,7 +753,7 @@ impl Engine {
             }
             None => {
                 let mut command =
-                    crate::process_scope::launcher_for_environment(&spec.executable, &env);
+                    crate::process_scope::launcher_for_engine(&spec.executable, &env)?;
                 command.args(&spec.args);
                 command
             }
@@ -1164,9 +1164,10 @@ impl Engine {
         }
         *self.inner.prompt_caps.lock().unwrap() =
             r["agentCapabilities"]["promptCapabilities"].clone();
-        self.inner
-            .load_session
-            .store(r["agentCapabilities"]["loadSession"] == true, Ordering::SeqCst);
+        self.inner.load_session.store(
+            r["agentCapabilities"]["loadSession"] == true,
+            Ordering::SeqCst,
+        );
         self.inner.initialized.store(2, Ordering::SeqCst);
         Ok(r)
     }
@@ -1244,7 +1245,10 @@ impl Engine {
             session: session_id.to_owned(),
             ..Loading::default()
         });
-        let reply = self.inner.call("session/load", params, Some(deadline)).await;
+        let reply = self
+            .inner
+            .call("session/load", params, Some(deadline))
+            .await;
         let replay = self
             .inner
             .loading

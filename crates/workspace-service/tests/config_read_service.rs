@@ -117,7 +117,9 @@ impl Fixture {
     }
     async fn start(&mut self) {
         self.child = Some(
-            Command::new(env!("CARGO_BIN_EXE_workspace-service"))
+            Command::new(
+                std::env::var_os("CARGO_BIN_EXE_workspace-service").expect("Cargo test binary: workspace-service"),
+            )
                 .args([
                     self.root.join("projects"),
                     Path::new(env!("CARGO_MANIFEST_DIR"))

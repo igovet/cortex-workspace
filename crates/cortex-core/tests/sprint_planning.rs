@@ -581,7 +581,14 @@ fn a_review_cycle_continuation_renews_the_plan_budget() {
         assert_eq!(asked, 0);
         s.write(|db| {
             if resumed {
-                automatic::resume_tx(db, &task, owed.event)?.unwrap();
+                support::coordinator_selects_strategy(
+                    db,
+                    &task,
+                    "repair",
+                    "Specify measurable criteria",
+                )?;
+                let next = automatic::owed(db, &task)?.unwrap();
+                automatic::resume_tx(db, &task, next.event)?.unwrap();
             } else {
                 db.execute(
                     "UPDATE runtime_tasks SET state='PLANNING',blocker=NULL WHERE task_id=?",
@@ -672,9 +679,18 @@ fn plan_re_review_is_a_delta_and_rejecting_verdicts_at_the_limit_continue_withou
                 if round == 3 {
                     let owed = s.read(|db| automatic::owed(db, &task)).unwrap().unwrap();
                     assert_eq!(owed.evidence["reason"], "review_cycle_limit");
-                    s.write(|db| automatic::resume_tx(db, &task, owed.event))
-                        .unwrap()
-                        .unwrap();
+                    s.write(|db| {
+                        support::coordinator_selects_strategy(
+                            db,
+                            &task,
+                            "repair",
+                            "Rework the acceptance criteria",
+                        )?;
+                        let next = automatic::owed(db, &task)?.unwrap();
+                        automatic::resume_tx(db, &task, next.event)
+                    })
+                    .unwrap()
+                    .unwrap();
                 } else {
                     s.write(|db| domain::settle_recovery_tx(db, &task, TaskState::Planning))
                         .unwrap();

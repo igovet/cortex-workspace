@@ -251,7 +251,12 @@ struct Node {
 fn node_json(n: &Node, tier: usize, own: bool) -> Value {
     let (obj, scope_items, scope_chars, dep_items, result_chars) = TIERS[tier];
     let mut v = json!({"node":n.id,"role":n.role,"status":n.status,"stage":n.stage,"assignment":n.assignment});
-    if own {}
+    if own {
+        if let Some(note) = crate::lifecycle::worker_checks::command_citation_guidance(&n.objective)
+        {
+            v["command_citations"] = json!(note);
+        }
+    }
     // The worker's own objective is never reduced to a reference.
     v["objective"] = if own {
         json!(n.objective)
@@ -307,6 +312,11 @@ fn nodes(
         })?
         .map(|r| {
             let (id, role, objective, scope, deps, status, stage, assignment, result) = r?;
+            let objective = if stage == "review" {
+                crate::lifecycle::review::effective_review_objective(db, task, &id, &objective)?
+            } else {
+                objective
+            };
             Ok(Node {
                 id,
                 role,
@@ -593,7 +603,7 @@ fn plan_summary(db: &Connection, task: &str, plan: Option<&str>) -> CoreResult<V
 const CARRY_FORWARD_NOTE: &str = "outcomes the latest independent review of the plan in force approved as delivered, and outcomes the plan in force carried that no review of it reported undelivered, each with its approving review's report_ref. A replacement plan may list them in plan.carried_outcomes ([{\"id\":...,\"report_ref\":...}]) instead of a task's delivers; only new work needs a delivering task. The new plan's review and final verification still judge a carried outcome; the runtime binds each entry by outcome id (correcting a stale report_ref) and refuses an id not on this list (plan_carry_forward_unbound)";
 /// Size above which deferral reasons in `plan_summary.outcomes` are shortened.
 const OUTCOME_BUDGET: usize = 40_000;
-const OUTCOMES_NOTE: &str = "the goal outcomes of the plan in force, verbatim. A new plan (replan, continuation or steering amendment) keeps each with its id: repeat its exact statement or send only {\"id\":...} (plus deferred when no task delivers it). A changed statement is refused (plan_outcome_dropped); add a new outcome instead. deferred_by \"runtime\" marks an outcome the runtime kept after a plan dropped it: it is still owed until a final result reports it done or the owner closes the task as is";
+const OUTCOMES_NOTE: &str = "the goal outcomes of the plan in force, verbatim. A new plan (replan, continuation or steering amendment) keeps each with its id: repeat its exact statement or send only {\"id\":...} (plus deferred when no task delivers it). A changed statement is refused (plan_outcome_dropped). Keep repairs, prerequisites and checks under existing outcomes. Add only owner-requested results. On an ordinary changes replan without new owner input, quote a missed result verbatim from the goal, an owner message, answer or retained text attachment. deferred_by \"runtime\" marks an outcome the runtime kept after a plan dropped it: it is still owed until a final result reports it done or the owner closes the task as is";
 pub const REQUIRED_VERIFICATION_NOTE: &str = "verification commands (argv, verbatim) the next plan owes: unresolved failed checks and the never-run commands of a stage whose review reported the goal unmet. Put them in plan.verification with the same argv; if a plan leaves one out, the runtime appends it (event PLAN_VERIFICATION_KEPT, reply verification_kept_by_runtime)";
 const RETIRED_VERIFICATION_NOTE: &str = "verification commands the owner retired by telling the runtime in chat to remove or stop using the path they run (owner_event is that message). They are no longer owed: do not put them in plan.verification; plan the owner's instruction (remove the path, use only the project's own checks) instead";
 const RULE_FILE_NOTE: &str = "project rule files have no default write protection; the runtime approves edits like any other project file. Only an explicit owner deny-write: <path> protects a path; allow-write: <path> lifts that denial. Respect owner_write_denials and do not ask the owner to permit a rule-file edit";
@@ -663,12 +673,18 @@ pub fn record_owed_plan_inputs(
         )
         .optional()?
         .unwrap_or(0);
-    let value = json!({"paths":paths,"total":total,"refused_at":crate::now(),"refusals":refusals + 1});
+    let value =
+        json!({"paths":paths,"total":total,"refused_at":crate::now(),"refusals":refusals + 1});
     db.execute(
         "INSERT INTO runtime_requests(task_id,request_key,actor,operation,digest,result_json)
          VALUES (?,?,?, 'plan_inputs_owed', 'owed', ?)
          ON CONFLICT(task_id,actor,request_key) DO UPDATE SET result_json=excluded.result_json",
-        (task, OWED_PLAN_INPUTS_KEY, OWED_PLAN_INPUTS_ACTOR, value.to_string()),
+        (
+            task,
+            OWED_PLAN_INPUTS_KEY,
+            OWED_PLAN_INPUTS_ACTOR,
+            value.to_string(),
+        ),
     )?;
     Ok(())
 }
@@ -728,19 +744,31 @@ fn owed_plan_inputs(db: &Connection, task: &str) -> CoreResult<Option<Value>> {
     let owed: Value = serde_json::from_str(&raw)?;
     let refused_at = owed["refused_at"].as_str().unwrap_or_default();
     let (mut outstanding, mut refreshed) = (Vec::new(), Vec::new());
-    for path in owed["paths"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+    for path in owed["paths"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
         let read: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM runtime_requests WHERE task_id=? AND operation='native_file_read'
              AND json_extract(result_json,'$.path')=? AND json_extract(result_json,'$.observed_at')>?)",
             (task, path, refused_at),
             |r| r.get(0),
         )?;
-        if read { refreshed.push(path.to_owned()) } else { outstanding.push(path.to_owned()) }
+        if read {
+            refreshed.push(path.to_owned())
+        } else {
+            outstanding.push(path.to_owned())
+        }
     }
     if outstanding.is_empty() {
         return Ok(None);
     }
-    let extra = owed["total"].as_u64().unwrap_or(0).saturating_sub(owed["paths"].as_array().map_or(0, |p| p.len() as u64));
+    let extra = owed["total"]
+        .as_u64()
+        .unwrap_or(0)
+        .saturating_sub(owed["paths"].as_array().map_or(0, |p| p.len() as u64));
     Ok(Some(json!({
         "outstanding":outstanding,"read_batches":plan_input_read_batches(&outstanding),
         "refreshed_since_refusal":refreshed,"more_paths_not_listed":extra,
@@ -942,6 +970,9 @@ pub fn trim_for_worker(context: &mut Value, own_assignment: &str) {
     if let Some(nodes) = context["current_nodes"].as_array_mut() {
         for node in nodes.iter_mut() {
             if node["assignment"] == own_assignment || own_deps.contains(&node["node"]) {
+                if let Some(checks) = node.get_mut("result").and_then(|r| r.get_mut("checks")) {
+                    *checks = crate::lifecycle::worker_checks::historical_commands(checks.take());
+                }
                 continue;
             }
             let mut slim = json!({"node":node["node"],"role":node["role"],"status":node["status"],
@@ -982,7 +1013,13 @@ pub fn trim_for_worker(context: &mut Value, own_assignment: &str) {
         notices.retain(|n| {
             !matches!(
                 n["section"].as_str(),
-                Some("constraints" | "retained_user_messages" | "retained_decisions" | "questions" | "attempts")
+                Some(
+                    "constraints"
+                        | "retained_user_messages"
+                        | "retained_decisions"
+                        | "questions"
+                        | "attempts"
+                )
             )
         });
     }
@@ -1094,11 +1131,12 @@ pub fn snapshot_untrimmed_for(
         (uf, "s.id")
     };
     let mut unresolved = fetch(db,
-        &format!("SELECT json_object('id',s.id,'ref',json_extract(s.payload_json,'$.ref'),'argv',json(json_extract(s.payload_json,'$.argv'))) {unresolved_from}
+        &format!("SELECT json_object('id',s.id,'recorded_command_ref',json_extract(s.payload_json,'$.ref'),'argv',json(json_extract(s.payload_json,'$.argv'))) {unresolved_from}
         ORDER BY {order_by} DESC"), task, rows_for(COMMAND_BUDGET))?;
     for row in &mut unresolved.newest_first {
         row["argv"] = clipped_value(&row["argv"].clone(), 300);
-        row["outcome"] = json!("unresolved; do not replay");
+        row["command_reference_available"] = json!(false);
+        row["outcome"] = json!("Unresolved at capture. Do not replay. Only a reference issued on this channel supports command_status or command_wait.");
     }
     let unresolved = clip(
         "unresolved_commands",
@@ -1209,8 +1247,9 @@ pub fn snapshot_untrimmed_for(
         None => Vec::new(),
     };
     if !command_waits.is_empty() {
-        context["command_wait_history"] = json!({"recent":command_waits,
-            "note":"Retained outcomes of selected waits. Do not replay a command or cite another attempt's receipt as your own evidence."});
+        context["command_wait_history"] = json!({
+            "recent":crate::lifecycle::worker_checks::historical_commands(json!(command_waits)),
+            "note":crate::lifecycle::worker_checks::EARLIER_ATTEMPT_RECEIPT_RULE});
     }
     if let Some(advice) = crate::lifecycle::plan::previous_consultation(db, task, revision)? {
         context["previous_consultation"] = advice;
@@ -1340,6 +1379,8 @@ pub fn reviewer_snapshot(
         )
         .optional()?
         .ok_or(CoreError::Refused("channel_authority_refused"))?;
+    let objective =
+        crate::lifecycle::review::effective_review_objective(db, &i.task, &node, &objective)?;
     let latest = |kind: &str| -> CoreResult<Option<(i64, Value)>> {
         let row: Option<(i64, String)> = db
             .query_row(
@@ -1509,7 +1550,9 @@ pub fn delivery_tx(db: &Transaction<'_>, c: &Credential) -> CoreResult<(String, 
     // handoff the host seeded (`NATIVE_SESSION_PATH` `seed`), until the engine compacts.
     let handoff = match (&i.assignment, i.session.as_deref()) {
         (Some(own), Some(engine_session))
-            if i.role == "worker" && i.stage.as_deref() == Some("execution") && cause == "session_open" =>
+            if i.role == "worker"
+                && i.stage.as_deref() == Some("execution")
+                && cause == "session_open" =>
         {
             seeded_handoff(db, &i.task, own, engine_session)?.map(|from| (own.clone(), from))
         }
@@ -1663,7 +1706,10 @@ pub fn compact_handoff(
 ) -> CoreResult<Value> {
     let full = snapshot_for(db, task, Some(own_assignment))?;
     let full_body = full.to_string();
-    let nodes = full["current_nodes"].as_array().cloned().unwrap_or_default();
+    let nodes = full["current_nodes"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
     let own = nodes
         .iter()
         .find(|n| n["assignment"] == own_assignment)
@@ -1712,7 +1758,13 @@ pub fn compact_handoff(
     let rows = events
         .query_map(
             (task, json!(sources).to_string(), HANDOFF_SCAN as i64),
-            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            },
         )?
         .collect::<Result<Vec<_>, _>>()?;
     let scanned_all = rows.len() < HANDOFF_SCAN;
@@ -1755,7 +1807,8 @@ pub fn compact_handoff(
                     }
                 }
             };
-            receipts.push(json!({"kind":"command","ref":reference,
+            receipts.push(json!({"kind":"command","historical_command_ref":reference,
+                "command_reference_available":false,
                 "argv":one_line(&payload["argv"], 120),"outcome":outcome}));
         }
     }
@@ -1786,6 +1839,7 @@ pub fn compact_handoff(
         "files_changed":{"paths":files,"total":files_total,"total_is_lower_bound":!scanned_all,
             "source":"project write receipts of this node's earlier assignments and of the session handed off from"},
         "last_receipts":receipts,
+        "command_history":crate::lifecycle::worker_checks::EARLIER_ATTEMPT_RECEIPT_RULE,
         "open_findings":findings,
         "open_questions":open_questions,
         "unresolved_commands":full["unresolved_commands"],

@@ -71,20 +71,51 @@ pub fn covered_by_reviewed_verification(
     revision: i64,
     check: &Value,
 ) -> bool {
+    let Some(project) = project_digest else {
+        return false;
+    };
     check["outcome"] == "not_run"
         && check["source"] != "runtime"
         && check["tool_call_ref"].is_null()
         && check["evidence_gap"].is_null()
         && pass["revision"] == revision
-        && project_digest.is_some()
-        && project_digest == pass["revision_digest"].as_str()
         && check["command"]
             .as_array()
             .is_some_and(|argv| !argv.is_empty())
         && pass["checks"].as_array().is_some_and(|checks| {
-            checks
-                .iter()
-                .any(|receipt| receipt["argv"] == check["command"])
+            checks.iter().any(|receipt| {
+                if receipt["argv"] != check["command"] {
+                    return false;
+                }
+                // retained_verification_pass already binds every receipt to the
+                // current review. A scoped review digest is not a checkout hash.
+                // In that case the same full checkout must be evidenced both
+                // for this particular command and at final verification.
+                let observed = pass["observed_checkout_digest"].as_str();
+                if pass["revision_digest"] == project {
+                    return pass["observed_checkout_digest"].is_null() || observed == Some(project);
+                }
+                if observed != Some(project) || !pass["reviewed_task_files"].is_object() {
+                    return false;
+                }
+                let source = &receipt["source_evidence"];
+                match source["kind"].as_str() {
+                    Some("live_checkout") => {
+                        source["before_checkout_digest"] == project
+                            && source["after_checkout_digest"] == project
+                            && source["preflight_checkout_digest"] == project
+                    }
+                    Some("immutable_snapshot") => source["source_digest"] == project,
+                    Some("npm_source_snapshot") => {
+                        source["source_digest"] == project
+                            && source["preflight_checkout_digest"] == project
+                            && source["after_checkout_digest"] == project
+                            && source["cleanup_confirmed"] == true
+                            && source["dependency_directories_stable"] == true
+                    }
+                    _ => false,
+                }
+            })
         })
 }
 
@@ -495,18 +526,18 @@ fn disclosed_with_reviewed_pass(
     entries: &Value,
     use_pass: bool,
 ) -> CoreResult<String> {
-    disclosed_with_gaps(db, task, text, entries, use_pass, BTreeMap::new())
+    disclosed_with_gaps(db, task, text, entries, use_pass, BTreeSet::new())
 }
 
-/// [`disclosed_with_reviewed_pass`] with `extra` gaps the result must also list (the
-/// failed nodes of the last answer plan): each is required and accepted as a name.
+/// Each failed or unstarted node needs its own exact, case-sensitive ID.
+/// Only check names use normalized matching.
 fn disclosed_with_gaps(
     db: &Connection,
     task: &str,
     text: &str,
     entries: &Value,
     use_pass: bool,
-    extra: BTreeMap<String, String>,
+    mut missing_nodes: BTreeSet<String>,
 ) -> CoreResult<String> {
     if text.trim().is_empty() {
         return refuse("synthesis_text_required");
@@ -520,7 +551,9 @@ fn disclosed_with_gaps(
             .ok_or(CoreError::Refused("invalid_not_verified"))?
     };
     let mut listed = BTreeMap::new();
-    let mut groups: Vec<(String, String, Vec<String>)> = Vec::new();
+    // Keep the first blocker spelling and order without rescanning a large list.
+    let mut group_by_blocker = BTreeMap::new();
+    let mut groups: Vec<(&str, Vec<&str>)> = Vec::new();
     for item in entries {
         let blocker = item["blocker"]
             .as_str()
@@ -530,30 +563,32 @@ fn disclosed_with_gaps(
             .as_str()
             .filter(|s| !s.trim().is_empty())
             .ok_or(CoreError::Refused("invalid_not_verified"))?;
-        listed.insert(normalized(name), name);
+        if !missing_nodes.remove(name) {
+            listed.insert(normalized(name), name);
+        }
         let label = item["description"]
             .as_str()
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or(name)
-            .to_owned();
-        let key = normalized(blocker);
-        if let Some(g) = groups.iter_mut().find(|g| g.0 == key) {
-            g.2.push(label);
-        } else {
-            groups.push((key, blocker.into(), vec![label]));
-        }
+            .unwrap_or(name);
+        let group = group_by_blocker
+            .entry(normalized(blocker))
+            .or_insert_with(|| {
+                groups.push((blocker, Vec::new()));
+                groups.len() - 1
+            });
+        groups[*group].1.push(label);
     }
     let verified = if use_pass {
         current_reviewed_verification(db, task)?
     } else {
         None
     };
-    let mut required = gaps_with_verification(db, task, verified.as_ref())?;
-    required.extend(extra);
+    let required = gaps_with_verification(db, task, verified.as_ref())?;
     let missing: Vec<_> = required
         .iter()
         .filter(|(key, _)| !listed.contains_key(*key))
         .map(|(_, name)| name.clone())
+        .chain(missing_nodes)
         .collect();
     let mut unknown = Vec::new();
     if !listed.is_empty() {
@@ -592,7 +627,7 @@ fn disclosed_with_gaps(
         text.trim_end(),
         groups
             .into_iter()
-            .map(|(_, blocker, names)| format!("- {} — {label}: {blocker}", names.join("; ")))
+            .map(|(blocker, names)| format!("- {} — {label}: {blocker}", names.join("; ")))
             .collect::<Vec<_>>()
             .join("\n")
     ))
@@ -614,7 +649,7 @@ pub fn submit_synthesis_tx(db: &Transaction<'_>, task: &str, args: &Value) -> Co
     if !super::sprint_planning::completion_ready(db, task)? {
         return refuse("sprint_plan_completion_required");
     }
-    super::outcome_readiness::require_provider_confirmation(db, task)?;
+    super::outcome_readiness::require_provider_confirmation(db, task, &[])?;
     let text = disclosed(
         db,
         task,
@@ -878,6 +913,192 @@ pub const REVIEW_PACKET_FILES: usize = 200;
 /// A review binds at most this many task files by their bytes; a larger change set
 /// binds the whole checkout instead (the same bound as a check's work set).
 pub const REVIEW_BINDING_FILES: usize = 20_000;
+
+#[derive(Clone, Default)]
+struct ChangeOrigin {
+    node: Option<String>,
+    assignment: Option<String>,
+    scope: Option<String>,
+    private: bool,
+}
+
+type HistoricalScopes = BTreeMap<String, (i64, String, String)>;
+
+// A retry replaces runtime_nodes.assignment_ref, but the original channel and
+// grants still belong to the old assignment. Index its creation once per review,
+// never joining the full event stream to every command. Only additive amendments
+// are safe here. A handoff or replacement can change the scope in place.
+fn historical_execution_scopes(db: &Connection, task: &str) -> CoreResult<HistoricalScopes> {
+    let mut statement = db.prepare(
+        "WITH created AS (
+           SELECT json_extract(payload_json,'$.assignment_ref') AS assignment, min(id) AS birth,
+                  json_extract(payload_json,'$.revision') AS revision,
+                  json_extract(payload_json,'$.node') AS node
+           FROM runtime_events WHERE task_id=?1 AND actor='runtime' AND type='ASSIGNMENT_CREATED'
+           GROUP BY assignment HAVING count(*)=1 AND typeof(assignment)='text'
+         ), amended AS (
+           SELECT json_extract(payload_json,'$.revision') AS revision, max(id) AS latest
+           FROM runtime_events WHERE task_id=?1 AND actor='runtime' AND
+             ((type='PLAN_AMENDED' AND
+               (json_extract(payload_json,'$.nodes.changed') IS NOT '[]'
+                OR json_extract(payload_json,'$.nodes.cancelled') IS NOT '[]'))
+              OR (type='ASSIGNMENT_RETRIED' AND json_extract(payload_json,'$.handoff')=1))
+           GROUP BY revision
+         )
+         SELECT c.assignment,c.birth,n.node_id,n.scope_json FROM created c
+         JOIN runtime_nodes n ON n.task_id=?1 AND n.revision=c.revision AND n.node_id=c.node
+         LEFT JOIN amended a ON a.revision=c.revision
+         WHERE n.stage='execution' AND typeof(c.revision)='integer' AND typeof(c.node)='text'
+           AND c.birth>coalesce(a.latest,0)",
+    )?;
+    let rows = statement.query_map([task], |row| {
+        Ok((row.get(0)?, (row.get(1)?, row.get(2)?, row.get(3)?)))
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+// A checkout listing observes every concurrent writer. Restrict its evidence to
+// the originating assignment, including any grants. Private checkouts and direct
+// write receipts do not need this inference.
+fn observation_scope(
+    db: &Connection,
+    task: &str,
+    origin: &ChangeOrigin,
+) -> CoreResult<Option<Vec<String>>> {
+    if origin.private {
+        return Ok(None);
+    }
+    let Some(scope) = &origin.scope else {
+        return Ok(None);
+    };
+    let scopes = crate::scheduler::policy::effective_scope_tx(
+        db,
+        task,
+        origin.assignment.as_deref(),
+        scope,
+    )?;
+    Ok((!scopes.is_empty()
+        && !scopes
+            .iter()
+            .any(|s| matches!(s.as_str(), "." | "**" | "**/*")))
+    .then_some(scopes))
+}
+
+// A broad write allowance cannot identify the author of a shared checkout
+// delta. Exclude concrete concurrent writes on this checkout only. A receipt
+// from this task, an integration or another independent observation still
+// contributes the same path through its own record.
+fn concurrent_writes(
+    db: &Connection,
+    task: &str,
+    start: i64,
+    finish: i64,
+    hashes: &BTreeMap<String, String>,
+) -> CoreResult<BTreeSet<String>> {
+    let mut statement = db.prepare(
+        "SELECT e.type,e.payload_json
+         FROM runtime_events e
+         JOIN tasks t ON t.id=e.task_id LEFT JOIN task_workspaces w ON w.task_id=t.id
+         WHERE e.id>?1 AND e.id<?2 AND e.task_id!=?3 AND e.actor='runtime'
+           AND ((e.type IN ('NATIVE_PROJECT_WRITTEN','NATIVE_PROJECT_CHANGED')
+             AND json_type(e.payload_json,'$.checkout') IS NULL
+             AND coalesce(w.workspace_root,t.project_root)=?4)
+           OR (e.type IN ('ASSIGNMENT_WORKTREE_INTEGRATED','ASSIGNMENT_WORKTREE_PARTIALLY_INTEGRATED')
+             AND json_extract(e.payload_json,'$.ordinary_target')=?5))
+         ORDER BY e.id",
+    )?;
+    let root = crate::scheduler::policy::root_tx(db, task)?;
+    let mut rows = statement.query((start, finish, task, &root, crate::digest(root.as_bytes())))?;
+    let mut foreign = BTreeSet::new();
+    let mut record = |path: &str, hash: Option<&str>| {
+        if hash.is_some_and(|h| {
+            h.len() == 64
+                && h.bytes().all(|b| b.is_ascii_hexdigit())
+                && hashes.get(path).is_some_and(|current| current == h)
+        }) {
+            foreign.insert(path.to_owned());
+        } else {
+            foreign.remove(path);
+        }
+    };
+    while let Some(row) = rows.next()? {
+        let kind: String = row.get(0)?;
+        let event: Value = serde_json::from_str(&row.get::<_, String>(1)?)?;
+        if matches!(
+            kind.as_str(),
+            "NATIVE_PROJECT_WRITTEN" | "NATIVE_PROJECT_CHANGED"
+        ) {
+            if let Some(path) = event["path"].as_str() {
+                record(path, event["sha256"].as_str());
+            }
+            continue;
+        }
+        // A private copy's receipt alone proves nothing about this checkout.
+        // Only a completed transfer to this root can identify the writer.
+        // A merge can include our own edits, and already-present paths were
+        // never transferred. Ambiguous later records invalidate older proof.
+        let direct = kind == "ASSIGNMENT_WORKTREE_INTEGRATED"
+            && event["three_way"] == false
+            && event["conflict_id"].is_null()
+            && event.get("reconciled_intent").is_none();
+        let present = event["already_present"].as_array().and_then(|paths| {
+            paths
+                .iter()
+                .map(Value::as_str)
+                .collect::<Option<BTreeSet<_>>>()
+        });
+        for path in event["paths"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            let transferred = direct && present.as_ref().is_some_and(|set| !set.contains(path));
+            record(
+                path,
+                event["path_hashes"][path].as_str().filter(|_| transferred),
+            );
+        }
+    }
+    Ok(foreign)
+}
+
+#[derive(Default)]
+struct ReviewObservations<'a> {
+    hashes: Option<&'a BTreeMap<String, String>>,
+    unresolved: BTreeSet<String>,
+}
+
+// A shared checkout listing can include a sibling's changes. A node reviewer
+// has no manifest yet, so only discount out-of-scope paths with a direct write
+// inside this observation. Use immutable channel bindings: a sibling can retry
+// and lose its current runtime_nodes.assignment_ref before the next queue pass.
+fn sibling_writes(
+    db: &Connection,
+    task: &str,
+    producer: &str,
+    start: i64,
+    finish: i64,
+) -> CoreResult<BTreeSet<String>> {
+    let mut statement = db.prepare(
+        "SELECT json_extract(e.payload_json,'$.path') AS path
+         FROM runtime_events e LEFT JOIN trusted_channels c
+           ON c.task_id=e.task_id AND c.channel_id=json_extract(e.payload_json,'$.channel_id')
+         WHERE e.task_id=?1 AND e.id>?2 AND e.id<?3 AND e.actor='runtime'
+           AND e.type IN ('NATIVE_PROJECT_WRITTEN','NATIVE_PROJECT_CHANGED')
+           AND json_type(e.payload_json,'$.checkout') IS NULL
+           AND json_type(e.payload_json,'$.path')='text'
+         GROUP BY path
+         HAVING count(DISTINCT c.assignment_id)=1 AND count(*)=sum(CASE WHEN
+           c.role='worker' AND c.assignment_id!=?4 AND length(c.assignment_id)>0
+           AND length(json_extract(e.payload_json,'$.sha256'))=64
+           AND json_extract(e.payload_json,'$.sha256') NOT GLOB '*[^a-fA-F0-9]*'
+           THEN 1 ELSE 0 END)",
+    )?;
+    let rows = statement.query_map((task, start, finish, producer), |row| row.get(0))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
 /// Whether the task recorded every path its own commands and writing turns changed,
 /// and those paths with the plan node that changed them. A file a gateway tool
 /// wrote has a write receipt; the host also lists the checkout's dirty paths around
@@ -895,22 +1116,46 @@ fn recorded_changes(
     task: &str,
     since: Option<i64>,
     assignment: Option<&str>,
+    mut review: Option<&mut ReviewObservations<'_>>,
+    node_scope: Option<&[String]>,
 ) -> CoreResult<(BTreeMap<String, BTreeSet<String>>, Result<(), String>)> {
     let mut statement = db.prepare(
         "SELECT e.id,e.type,e.payload_json,coalesce(n.node_id,json_extract(returned.payload_json,'$.node')),
-                coalesce(n.stage,CASE WHEN returned.id IS NOT NULL THEN 'execution' END)
+                coalesce(n.stage,CASE WHEN returned.id IS NOT NULL THEN 'execution' END),
+                c.assignment_id,coalesce(n.scope_json,prior.scope_json)
          FROM runtime_events e
          LEFT JOIN trusted_channels c ON c.task_id=e.task_id AND c.channel_id=json_extract(e.payload_json,'$.channel_id')
          LEFT JOIN runtime_nodes n ON n.task_id=c.task_id AND n.assignment_ref=c.assignment_id
          LEFT JOIN runtime_events returned ON returned.task_id=e.task_id AND returned.type='REVIEW_EVIDENCE_RETURNED'
            AND returned.actor='runtime' AND json_extract(returned.payload_json,'$.previous_assignment')=c.assignment_id
-         WHERE e.task_id=?1 AND (?2 IS NULL OR c.assignment_id=?2) AND e.type IN ('NATIVE_COMMAND_STARTED','NATIVE_COMMAND_FINISHED',
+         LEFT JOIN runtime_nodes prior ON prior.task_id=e.task_id
+           AND prior.revision=json_extract(returned.payload_json,'$.revision')
+           AND prior.node_id=json_extract(returned.payload_json,'$.node')
+         WHERE e.task_id=?1 AND (?2 IS NULL OR c.assignment_id=?2 OR e.type='NATIVE_COMMAND_FINISHED') AND e.type IN ('NATIVE_COMMAND_STARTED','NATIVE_COMMAND_FINISHED',
            'NATIVE_WRITER_TURN_STARTED','NATIVE_WRITER_TURN_CHANGES','NATIVE_TURN_SETTLED') ORDER BY e.id",
     )?;
     let mut rows = statement.query((task, assignment))?;
     let since = since.unwrap_or(0);
     // A record's plan node comes from its start event, which names the channel.
-    let mut started: BTreeMap<(bool, String), (i64, Option<String>)> = BTreeMap::new();
+    let mut started: BTreeMap<(bool, String), (i64, ChangeOrigin)> = BTreeMap::new();
+    let mut historical = None;
+    let mut restore_scope = |origin: &mut ChangeOrigin, start: i64| -> CoreResult<()> {
+        let Some(assignment) = &origin.assignment else {
+            return Ok(());
+        };
+        if historical.is_none() {
+            historical = Some(historical_execution_scopes(db, task)?);
+        }
+        if let Some((_, node, scope)) = historical
+            .as_ref()
+            .and_then(|map| map.get(assignment))
+            .filter(|(birth, _, _)| *birth < start)
+        {
+            origin.node = Some(node.clone());
+            origin.scope = Some(scope.clone());
+        }
+        Ok(())
+    };
     let mut finished: BTreeSet<(bool, String)> = BTreeSet::new();
     let mut paths: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut complete = Ok(());
@@ -923,7 +1168,12 @@ fn recorded_changes(
         let id: i64 = row.get(0)?;
         let kind: String = row.get(1)?;
         let payload: Value = serde_json::from_str(&row.get::<_, String>(2)?)?;
-        let node: Option<String> = row.get(3)?;
+        let mut origin = ChangeOrigin {
+            node: row.get(3)?,
+            assignment: row.get(5)?,
+            scope: row.get(6)?,
+            private: payload["checkout"]["id"].is_string(),
+        };
         let stage: Option<String> = row.get(4)?;
         let (turn, reference, observation) = match kind.as_str() {
             "NATIVE_COMMAND_STARTED" | "NATIVE_WRITER_TURN_STARTED" => {
@@ -934,7 +1184,10 @@ fn recorded_changes(
                     &payload["ref"]
                 };
                 if let Some(reference) = key.as_str() {
-                    started.insert((turn, reference.to_owned()), (id, node));
+                    if review.is_some() && !origin.private && origin.node.is_none() {
+                        restore_scope(&mut origin, id)?;
+                    }
+                    started.insert((turn, reference.to_owned()), (id, origin));
                 }
                 continue;
             }
@@ -954,12 +1207,14 @@ fn recorded_changes(
             ),
         };
         let reference = reference.map(|r| (turn, r.to_owned()));
-        let (start, started_by) = reference
+        let (start, origin) = reference
             .as_ref()
             .and_then(|r| started.get(r))
             .cloned()
-            .unwrap_or((id, None));
-        let node = node.or(started_by);
+            .unwrap_or((id, origin));
+        if assignment.is_some() && origin.assignment.as_deref() != assignment {
+            continue;
+        }
         if let Some(reference) = reference {
             finished.insert(reference);
         }
@@ -979,9 +1234,71 @@ fn recorded_changes(
             fail(id.max(start), reason);
             continue;
         }
-        for path in changed.into_iter().flatten().filter_map(Value::as_str) {
+        let Some(changed) = changed.filter(|paths| !paths.is_empty()) else {
+            continue;
+        };
+        // Handoff and outcome evidence retain the full observation. A node
+        // review must not claim a sibling's own writes as the producer's.
+        let mut sibling = None;
+        let scopes = if review.is_some() {
+            observation_scope(db, task, &origin)?
+        } else {
+            None
+        };
+        let foreign = if let Some(hashes) = review
+            .as_ref()
+            .and_then(|r| r.hashes)
+            .filter(|_| !origin.private && start < id)
+        {
+            concurrent_writes(db, task, start, id, hashes)?
+        } else {
+            BTreeSet::new()
+        };
+        for value in changed {
+            let Some(path) = value.as_str() else {
+                fail(id, "invalid_task_path");
+                continue;
+            };
+            if crate::store::owner_file_leases::RelativePath::new(path).is_err() {
+                fail(id, "invalid_task_path");
+                continue;
+            }
+            if let (Some(producer), Some(scope)) = (assignment, node_scope) {
+                if !origin.private
+                    && start < id
+                    && matches!(
+                        observation["changed_paths_source"].as_str(),
+                        Some("listing" | "listing_after_engine_exit" | "listing_recovered")
+                    )
+                    && !scope
+                        .iter()
+                        .any(|s| crate::scheduler::policy::scope_covers(s, path))
+                {
+                    if sibling.is_none() {
+                        sibling = Some(sibling_writes(db, task, producer, start, id)?);
+                    }
+                    if sibling.as_ref().is_some_and(|paths| paths.contains(path)) {
+                        continue;
+                    }
+                }
+            }
+            if scopes.as_ref().is_some_and(|scopes| {
+                !scopes
+                    .iter()
+                    .any(|scope| crate::scheduler::policy::scope_covers(scope, path))
+            }) {
+                if !foreign.contains(path) {
+                    if let Some(review) = review.as_mut() {
+                        review.unresolved.insert(path.to_owned());
+                    }
+                }
+                continue;
+            }
+            if scopes.is_none() && foreign.contains(path) {
+                continue;
+            }
             let entry = paths.entry(path.to_owned()).or_default();
-            entry.extend(node.clone());
+            entry.extend(origin.node.clone());
         }
     }
     for ((turn, reference), (id, _)) in &started {
@@ -1022,7 +1339,7 @@ pub(super) fn handoff_changes(
     let Some(changes) = changed_files(db, task, Some(manifest), None)? else {
         return Ok(None);
     };
-    let (observed, complete) = recorded_changes(db, task, Some(baseline), None)?;
+    let (observed, complete) = recorded_changes(db, task, Some(baseline), None, None, None)?;
     if complete.is_err() {
         return Ok(None);
     }
@@ -1071,7 +1388,33 @@ pub(crate) fn outcome_changes(
     task: &str,
     assignment: &str,
 ) -> CoreResult<Option<Vec<String>>> {
-    let (observed, complete) = recorded_changes(db, task, None, Some(assignment))?;
+    assignment_changes(db, task, assignment, None)
+}
+
+pub(super) fn node_review_changes(
+    db: &Connection,
+    task: &str,
+    assignment: &str,
+    scope: &str,
+) -> CoreResult<Option<Vec<String>>> {
+    let scopes = crate::scheduler::policy::effective_scope_tx(db, task, Some(assignment), scope)?;
+    let bounded = !scopes.is_empty()
+        && !scopes.iter().any(|s| {
+            matches!(s.as_str(), "." | "**" | "**/*")
+                || s.starts_with('/')
+                || s.split('/').any(|p| p == "..")
+        });
+    assignment_changes(db, task, assignment, bounded.then_some(scopes.as_slice()))
+}
+
+fn assignment_changes(
+    db: &Connection,
+    task: &str,
+    assignment: &str,
+    node_scope: Option<&[String]>,
+) -> CoreResult<Option<Vec<String>>> {
+    let (observed, complete) =
+        recorded_changes(db, task, None, Some(assignment), None, node_scope)?;
     if complete.is_err() {
         return Ok(None);
     }
@@ -1104,8 +1447,10 @@ fn review_attribution(
     db: &Connection,
     task: &str,
     baseline: Option<i64>,
+    observations: &mut ReviewObservations<'_>,
 ) -> CoreResult<(BTreeMap<String, BTreeSet<String>>, Result<(), String>)> {
-    let (paths, mut attribution) = recorded_changes(db, task, baseline, None)?;
+    let (paths, mut attribution) =
+        recorded_changes(db, task, baseline, None, Some(observations), None)?;
     if attribution.is_ok()
         && db.query_row(
             "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=? AND id>?
@@ -1119,11 +1464,7 @@ fn review_attribution(
     Ok((paths, attribution))
 }
 
-fn review_binding(
-    paths: impl IntoIterator<Item = String>,
-    attribution: &Result<(), String>,
-) -> Result<BTreeSet<String>, String> {
-    attribution.as_ref().map_err(Clone::clone)?;
+fn review_binding(paths: impl IntoIterator<Item = String>) -> Result<BTreeSet<String>, String> {
     let mut bound = BTreeSet::new();
     for path in paths {
         if crate::store::owner_file_leases::RelativePath::new(&path).is_err() {
@@ -1143,20 +1484,51 @@ pub(crate) fn review_lease_files(
     db: &Connection,
     task: &str,
 ) -> CoreResult<Option<BTreeSet<String>>> {
-    if plan::plan_in_force(db, task)?
-        .is_some_and(|plan| plan.get("private_handoff_review").is_some())
+    if investigation_only(db, task)?
+        || plan::plan_in_force(db, task)?
+            .is_some_and(|plan| plan.get("private_handoff_review").is_some())
     {
         return Ok(None);
     }
-    let (commanded, attribution) = review_attribution(db, task, review_baseline_event(db, task)?)?;
+    let (commanded, attribution) = review_attribution(
+        db,
+        task,
+        review_baseline_event(db, task)?,
+        &mut ReviewObservations::default(),
+    )?;
     if attribution.is_err() {
         return Ok(None);
     }
+    recorded_review_paths(db, task, commanded.into_keys())
+}
+
+/// Even when attribution is incomplete and no exact lease is possible, the
+/// packet still includes concrete writes from earlier revisions. This subset
+/// can rule out a snapshot, never authorize one or grant a lease.
+pub(crate) fn review_snapshot_candidates(
+    db: &Connection,
+    task: &str,
+) -> CoreResult<Option<BTreeSet<String>>> {
+    let (commanded, _) = review_attribution(
+        db,
+        task,
+        review_baseline_event(db, task)?,
+        &mut ReviewObservations::default(),
+    )?;
+    recorded_review_paths(db, task, commanded.into_keys())
+}
+
+fn recorded_review_paths(
+    db: &Connection,
+    task: &str,
+    commanded: impl Iterator<Item = String>,
+) -> CoreResult<Option<BTreeSet<String>>> {
     let paths = db
         .prepare(REVIEW_WRITES)?
         .query_map([task], |row| row.get::<_, String>(1))?
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(review_binding(paths.into_iter().chain(commanded.into_keys()), &attribution).ok())
+    let dependencies = super::completion::review_dependencies(db, task)?;
+    Ok(review_binding(paths.into_iter().chain(commanded).chain(dependencies)).ok())
 }
 
 /// The stored per-file manifest of the task's execution baseline, empty when none.
@@ -1190,17 +1562,21 @@ pub(crate) fn declared_execution_scopes(
 ) -> CoreResult<Option<BTreeSet<String>>> {
     let mut scopes = BTreeSet::new();
     let rows = db
-        .prepare("SELECT scope_json FROM runtime_nodes WHERE task_id=? AND stage='execution'")?
-        .query_map([task], |row| row.get::<_, String>(0))?
+        .prepare("SELECT scope_json,assignment_ref FROM runtime_nodes WHERE task_id=? AND stage='execution'")?
+        .query_map([task], |row| Ok((row.get::<_, String>(0)?,row.get::<_, Option<String>>(1)?)))?
         .collect::<Result<Vec<_>, _>>()?;
-    for raw in rows {
-        let declared: Vec<String> = serde_json::from_str(&raw)?;
+    for (raw, assignment) in rows {
+        let declared =
+            crate::scheduler::policy::effective_scope_tx(db, task, assignment.as_deref(), &raw)?;
         if declared.is_empty() {
             return Ok(None);
         }
         for scope in declared {
             let scope = crate::scheduler::policy::canonical(&scope);
-            if scope == "." || scope.starts_with('/') || scope.split('/').any(|part| part == "..") {
+            if matches!(scope.as_str(), "." | "**" | "**/*")
+                || scope.starts_with('/')
+                || scope.split('/').any(|part| part == "..")
+            {
                 return Ok(None);
             }
             scopes.insert(scope);
@@ -1222,6 +1598,7 @@ fn declared_scope_binding<'a>(
     task: &str,
     attributed: impl Iterator<Item = &'a String>,
     current: Option<&BTreeMap<String, String>>,
+    audit: bool,
 ) -> CoreResult<Option<(BTreeSet<String>, Vec<String>)>> {
     let Some(current) = current else {
         return Ok(None);
@@ -1229,6 +1606,16 @@ fn declared_scope_binding<'a>(
     let Some(scopes) = declared_execution_scopes(db, task)? else {
         return Ok(None);
     };
+    // Verdict submission and completion re-observe only the frozen path list.
+    // An audit of a directory or pattern also covers newly added files, so
+    // only existing literal files can safely use that list.
+    if audit
+        && scopes
+            .iter()
+            .any(|scope| scope.contains(['*', '?', '[']) || !current.contains_key(scope))
+    {
+        return Ok(None);
+    }
     let before = baseline_manifest(db, task)?;
     let mut bound = BTreeSet::new();
     for path in attributed.cloned().chain(
@@ -1254,6 +1641,34 @@ fn declared_scope_binding<'a>(
         return Ok(None);
     }
     Ok(Some((bound, scopes.into_iter().collect())))
+}
+
+#[test]
+fn directory_audit_cannot_freeze_its_dispatch_inventory() -> CoreResult<()> {
+    let db = Connection::open_in_memory()?;
+    db.execute_batch(crate::store::schema::SQL)?;
+    db.execute_batch(
+        "INSERT INTO tasks VALUES ('t','/project','0');
+         INSERT INTO runtime_tasks(task_id,state,revision,goal,created_at,updated_at)
+           VALUES ('t','REVIEWING',1,'goal','0','0');
+         INSERT INTO runtime_nodes VALUES
+           ('t',1,'audit','worker-explorer','inspect','[]','[]','execution','completed','a','{}');",
+    )?;
+    let files = BTreeMap::from([("src/a.rs".to_owned(), crate::digest(b"original"))]);
+    for (scope, kind) in [
+        ("src", "checkout"),
+        ("src/**", "checkout"),
+        ("src/missing.rs", "checkout"),
+        ("src/a.rs", "task_files"),
+    ] {
+        db.execute(
+            "UPDATE runtime_nodes SET scope_json=? WHERE assignment_ref='a'",
+            [json!([scope]).to_string()],
+        )?;
+        let packet = review_packet_tx(&db, "t", "_review_1", Some(&files), None, &files)?;
+        assert_eq!(packet["review_binding"]["kind"], kind, "{scope}");
+    }
+    Ok(())
 }
 
 /// `read_report` characters per page.
@@ -1352,7 +1767,11 @@ pub fn review_packet_tx(
     // baseline comparison they only name the writer of a listed change (a path a
     // command touched and that now equals the baseline has nothing to review);
     // without one they are listed like recorded writes.
-    let (commanded, attribution) = review_attribution(db, task, baseline_event)?;
+    let mut observations = ReviewObservations {
+        hashes: Some(content_hashes),
+        ..Default::default()
+    };
+    let (commanded, attribution) = review_attribution(db, task, baseline_event, &mut observations)?;
     for (path, nodes) in &commanded {
         let entry = match files.get_mut(path) {
             Some(entry) => entry,
@@ -1364,12 +1783,52 @@ pub fn review_packet_tx(
         entry.1.extend(nodes.iter().cloned());
     }
     let attributed = |path: &str| last_writes.contains_key(path) || commanded.contains_key(path);
-    let attribution_complete = attribution.is_ok();
+    observations
+        .unresolved
+        .retain(|p| !attributed(p) && (manifest.is_none() || files.contains_key(p)));
+    let attribution_complete = attribution.is_ok() && observations.unresolved.is_empty();
     // Only the task's own changes are required, whatever else is uncommitted in the
     // checkout. An incomplete record (a command or turn whose changes could not be
     // listed) never turns other actors' files into this task's review obligation:
     // they stay context, and the gap is disclosed as an unverified limit.
     let required = |path: &str| attributed(path);
+    let dependencies = super::completion::review_dependencies(db, task)?;
+    let audit = investigation_only(db, task)?;
+    let binding_paths = || {
+        last_writes
+            .keys()
+            .chain(commanded.keys())
+            .chain(dependencies.iter())
+    };
+    let binding = if audit || attribution.is_err() {
+        let reason = attribution
+            .as_ref()
+            .err()
+            .map(String::as_str)
+            .unwrap_or("read_only_investigation");
+        match declared_scope_binding(db, task, binding_paths(), current, audit)? {
+            Some((paths, scopes)) => json!({"kind":"task_files","paths":paths,
+                "scope":DECLARED_SCOPES,"scopes":scopes,"reason":reason}),
+            None => json!({"kind":"checkout","reason":reason}),
+        }
+    } else {
+        match review_binding(binding_paths().cloned()) {
+            Ok(paths) => json!({"kind":"task_files","paths":paths}),
+            Err(reason) => json!({"kind":"checkout","reason":reason}),
+        }
+    };
+    // Drop unrelated manifest deltas before counting, slicing or asking the
+    // host to reopen files. Even optional packet entries participate in its
+    // metadata freshness check. Keep audit and incomplete-attribution context.
+    if binding["kind"] == "task_files" {
+        let bound: BTreeSet<_> = binding["paths"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        files.retain(|path, _| bound.contains(path.as_str()));
+    }
     let total = files.len();
     let mut ordered: Vec<_> = files.iter().collect();
     // Files an earlier completed review of this task already read at these exact
@@ -1412,6 +1871,15 @@ pub fn review_packet_tx(
         .take(REVIEW_PACKET_FILES)
         .map(|(path, (change, by))| {
             let mut file = json!({"path":path,"change":change,"by":by,"required":required(path)});
+            file["provenance"] = json!(if last_writes.contains_key(path) {
+                "write_receipt"
+            } else if commanded.contains_key(path) {
+                "observed_during_execution"
+            } else if dependencies.contains(path) {
+                "execution_input"
+            } else {
+                "scope_context"
+            });
             // Bind the review obligation to the host's current manifest.  The
             // reviewer still has to read the bytes through the channel; this
             // value is only used by the runtime to reject stale/partial reads.
@@ -1440,6 +1908,11 @@ pub fn review_packet_tx(
         } else {
             "The folder could not be compared with the execution baseline, so files changed by commands are not listed; inspect the predecessor reports and the folder for them."
         });
+    }
+    if !observations.unresolved.is_empty() {
+        changed["unresolved_observations"] = json!(observations.unresolved.len());
+        changed["attribution"] = json!({"reason":"outside_assignment_scope",
+            "note":"Shared checkout changes outside the originating assignment scopes have no confirmed author. Check predecessor reports for unexpected outputs. Their review remains unverified."});
     }
     if let Err(reason) = &attribution {
         changed["attribution"] = json!({"reason":reason,
@@ -1471,31 +1944,7 @@ pub fn review_packet_tx(
     let boundary = json!({"baseline_event":baseline_event,
         "recorded_task_paths":last_writes.len(),
         "command_changed_paths":commanded.len(),
-        "guidance":"Use the objective and task write receipts across plans to focus your review. Files with required true are this task's own changes (a write receipt, or a path changed while one of its commands ran): read each of them. Files with required false changed in the checkout without a writer from this task; they are context only and never required. A matching hash binds the observed file bytes to the latest recorded write. For changed or unobserved bytes, inspect the relevant file and predecessor reports. Manifest-only paths have no confirmed writer. A whole-checkout diff may include unrelated work."});
-    let binding = match review_binding(
-        last_writes.keys().chain(commanded.keys()).cloned(),
-        &attribution,
-    ) {
-        Ok(paths) => json!({"kind":"task_files","paths":paths}),
-        Err(reason) => match attribution
-            .as_ref()
-            .err()
-            .map(|_| {
-                declared_scope_binding(
-                    db,
-                    task,
-                    last_writes.keys().chain(commanded.keys()),
-                    current,
-                )
-            })
-            .transpose()?
-            .flatten()
-        {
-            Some((paths, scopes)) => json!({"kind":"task_files","paths":paths,
-                "scope":DECLARED_SCOPES,"scopes":scopes,"reason":reason}),
-            None => json!({"kind":"checkout","reason":reason}),
-        },
-    };
+        "guidance":"Check required changes against the objective and predecessor reports. Read outstanding portions only. Skip files marked reviewed_before or current_read at the same bytes. A write_receipt records this task's write or integration. An observed_during_execution path is a candidate from a command or writing turn. Timing alone cannot establish authorship in a shared checkout. Distinguish unrelated edits from this task's effects, including edits to the same file. Other entries provide context only. A matching hash confirms the latest recorded bytes."});
     let reports = db
         .prepare(
             "SELECT n.node_id,n.role,json_extract(n.result_json,'$.report_ref'),
@@ -2006,17 +2455,16 @@ fn holds_open(grounds: Option<&str>) -> bool {
     )
 }
 
-/// The read-only nodes of the answer plan in force that failed, keyed like `not_verified`
-/// items (the node id) with the objective as their description.
-fn answer_plan_failed_nodes(db: &Connection, task: &str) -> CoreResult<BTreeMap<String, String>> {
+/// Include the unstarted work cancelled when a prerequisite failed.
+fn answer_plan_missing_nodes(db: &Connection, task: &str) -> CoreResult<BTreeSet<String>> {
     let rows = db
         .prepare(
-            "SELECT node_id,objective FROM runtime_nodes WHERE task_id=?1 AND status='failed'
+            "SELECT node_id FROM runtime_nodes WHERE task_id=?1 AND status IN ('failed','cancelled')
              AND stage='execution' AND revision=(SELECT revision FROM runtime_tasks WHERE task_id=?1)",
         )?
-        .query_map([task], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows.into_iter().map(|(id, _)| (normalized(&id), id)).collect())
+        .query_map([task], |r| r.get::<_, String>(0))?
+        .collect::<Result<BTreeSet<_>, _>>()?;
+    Ok(rows)
 }
 
 /// The coordinator may answer after an answer plan: every worker finished, nothing runs,
@@ -2033,36 +2481,18 @@ fn answer_plan_grounds(db: &Connection, task: &str) -> CoreResult<Option<&'stati
     if state != "PLANNING" || revision == 0 || !plan::answer_plan(db, task)? {
         return Ok(None);
     }
-    let unfinished: bool = db.query_row(
-        "SELECT NOT EXISTS(SELECT 1 FROM runtime_nodes WHERE task_id=?1 AND revision=?2 AND stage='execution')
-         OR EXISTS(SELECT 1 FROM runtime_nodes WHERE task_id=?1 AND revision=?2 AND status!='completed')",
+    let settled: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runtime_nodes WHERE task_id=?1 AND revision=?2 AND stage='execution')
+         AND NOT EXISTS(SELECT 1 FROM runtime_nodes WHERE task_id=?1 AND revision=?2
+           AND status!='completed' AND NOT (stage='execution' AND
+             (status='failed' OR (status='cancelled' AND assignment_ref IS NULL))))
+         AND NOT EXISTS(SELECT 1 FROM capacity_reservations
+           WHERE task_id=?1 AND kind='worker' AND state!='released')",
         (task, revision),
         |r| r.get(0),
     )?;
-    if unfinished {
-        // Dead end of the last allowed answer plan: every read-only node ended and at
-        // least one failed, while no further answer plan may start. The coordinator
-        // may then answer from the finished reports, listing the failed parts as not
-        // verified (`answer_plan_failed_nodes`).
-        let settled_with_failure: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM runtime_nodes WHERE task_id=?1 AND revision=?2 AND stage='execution' AND status='failed')
-             AND NOT EXISTS(SELECT 1 FROM runtime_nodes WHERE task_id=?1 AND revision=?2
-                 AND status NOT IN ('completed','failed'))",
-            (task, revision),
-            |r| r.get(0),
-        )?;
-        if !settled_with_failure
-            || plan::answer_plans_since_owner_input(db, task)? < plan::MAX_ANSWER_PLANS
-        {
-            return Ok(None);
-        }
-        let answered: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=?1 AND type=?2
-             AND id>(SELECT coalesce(max(id),0) FROM runtime_events WHERE task_id=?1 AND type='PLAN_ACCEPTED'))",
-            (task, TASK_ANSWERED),
-            |r| r.get(0),
-        )?;
-        return Ok((!answered).then_some("answer_plan_partial"));
+    if !settled {
+        return Ok(None);
     }
     let boundary: i64 = db.query_row(
         "SELECT coalesce(max(id),0) FROM runtime_events WHERE task_id=? AND type='PLAN_ACCEPTED'",
@@ -2074,6 +2504,8 @@ fn answer_plan_grounds(db: &Connection, task: &str) -> CoreResult<Option<&'stati
         (task, TASK_ANSWERED, boundary),
         |r| r.get(0),
     )?;
+    // A follow-up resets the investigation budget but can be answered from
+    // the same reports, including the limits of an earlier partial answer.
     Ok(match answered {
         Some(answered) => db
             .query_row(
@@ -2082,6 +2514,16 @@ fn answer_plan_grounds(db: &Connection, task: &str) -> CoreResult<Option<&'stati
                 |r| r.get::<_, bool>(0),
             )?
             .then_some("answered_followup"),
+        None if !answer_plan_missing_nodes(db, task)?.is_empty() => {
+            let failed: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM runtime_nodes WHERE task_id=? AND revision=?
+                 AND stage='execution' AND status='failed')",
+                (task, revision),
+                |r| r.get(0),
+            )?;
+            (failed && plan::answer_plans_since_owner_input(db, task)? >= plan::MAX_ANSWER_PLANS)
+                .then_some("answer_plan_partial")
+        }
         None => db
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=? AND type=? AND id>?)",
@@ -2330,11 +2772,17 @@ pub(super) fn owner_close_as_is(db: &Connection, task: &str, answer: i64) -> Cor
 }
 
 fn exact_reviewed_pass(db: &Connection, task: &str) -> CoreResult<Option<i64>> {
-    let prior: Option<(i64, String, String, String)> = db.query_row(
-        "SELECT id,type,actor,payload_json FROM runtime_events WHERE task_id=? AND type IN
-         ('VERIFICATION_PASSED','VERIFICATION_FAILED','VERIFICATION_REVISED') ORDER BY id DESC LIMIT 1",
-        [task], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-    ).optional()?;
+    let prior: Option<(i64, String, String, String)> = db
+        .query_row(
+            "SELECT id,type,actor,payload_json FROM runtime_events WHERE task_id=? AND type IN
+         ('VERIFICATION_PASSED','VERIFICATION_FAILED','VERIFICATION_REVISED')
+         AND id>coalesce((SELECT max(id) FROM runtime_events WHERE task_id=?
+             AND type IN ('TASK_REOPENED','PLAN_ACCEPTED','PLAN_AMENDED')),0)
+         ORDER BY id DESC LIMIT 1",
+            (task, task),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
     let Some((pass, kind, actor, raw)) = prior else {
         return Ok(None);
     };
@@ -2490,13 +2938,22 @@ pub fn submit_answer_tx(
             grounds,
             Some("informational" | "informational_followup" | "answered_followup")
         ) && !(args["informational"] == json!(true)
-                && args["informational_reason"]
-                    .as_str()
-                    .is_some_and(|reason| !reason.trim().is_empty()))
+            && args["informational_reason"]
+                .as_str()
+                .is_some_and(|reason| !reason.trim().is_empty()))
         {
             return refuse("direct_answer_informational_signal_required");
         }
         if holds_open(grounds) {
+            // This turn cannot answer an owner message still awaiting its boundary.
+            // Leave it pending for the next prompt. An input already handed to this
+            // turn is confirmed separately when the engine settles.
+            if !super::steering::pending(db, task)?.is_empty() {
+                return Ok(json!({
+                    "recorded":false,"state":state,"code":"completion_pending_input",
+                    "message":"New owner input is pending. End this turn so the next prompt can carry it."
+                }));
+            }
             return hold_answer_tx(db, task, actor, args, grounds.unwrap(), revision);
         }
         let owner_closed = grounds == Some("owner_closed");
@@ -2538,6 +2995,11 @@ pub fn submit_answer_tx(
         // decision about how the task ends lets an outcome stay not done, and the
         // runtime then discloses it below.
         let outcomes = final_outcomes(db, task, &args["outcomes"], owner_closed)?;
+        super::outcome_readiness::require_provider_confirmation(
+            db,
+            task,
+            if owner_closed { &outcomes } else { &[] },
+        )?;
         let mut text = disclosed_with_reviewed_pass(
             db,
             task,
@@ -2660,10 +3122,10 @@ fn hold_answer_tx(
     grounds: &str,
     revision: i64,
 ) -> CoreResult<Value> {
-    let failed = if grounds == "answer_plan_partial" {
-        answer_plan_failed_nodes(db, task)?
+    let missing = if matches!(grounds, "answer_plan_partial" | "answered_followup") {
+        answer_plan_missing_nodes(db, task)?
     } else {
-        BTreeMap::new()
+        BTreeSet::new()
     };
     let text = disclosed_with_gaps(
         db,
@@ -2673,7 +3135,7 @@ fn hold_answer_tx(
             .ok_or(CoreError::Refused("synthesis_text_required"))?,
         &args["not_verified"],
         true,
-        failed,
+        missing,
     )?;
     db.execute(
         "UPDATE runtime_tasks SET synthesis=? WHERE task_id=?",
@@ -2959,7 +3421,9 @@ pub fn close_answer_tx(
     };
     match outcome {
         Ok(()) => Ok(()),
-        Err(CoreError::Refused(gap @ "sprint_plan_completion_required")) => {
+        Err(CoreError::Refused(
+            gap @ ("sprint_plan_completion_required" | "outcome_provider_unconfirmed"),
+        )) => {
             event_tx(
                 db,
                 task,
@@ -3145,6 +3609,7 @@ mod tests {
             .write(|db| {
                 db.execute("UPDATE runtime_tasks SET state='REVIEWING',revision=1 WHERE task_id='t'", [])?;
                 lifecycle::event_tx(db, "t", "EXECUTION_BASELINE", baseline)?;
+                db.execute("INSERT INTO runtime_nodes VALUES ('t',1,'audit','worker-explorer','Inspect','[]','[\"**\"]','execution','completed','a',NULL)", [])?;
                 record_baseline_manifest_tx(db, "t", "d0", &manifest(&[("a.txt", "1"), ("b.txt", "2")]))?;
                 db.execute("INSERT INTO runtime_nodes VALUES ('t',1,'_review_1','worker-code-reviewer','Review','[]','[\"**\"]','review','running','rv',NULL)", [])?;
                 Ok(())

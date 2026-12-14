@@ -64,7 +64,7 @@ pub(crate) fn available(db: &Connection, task: &str) -> CoreResult<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::{json, Value};
+    use serde_json::{Value, json};
 
     fn insert(db: &Connection, id: i64, task: &str, kind: &str, payload: &Value) {
         db.execute(

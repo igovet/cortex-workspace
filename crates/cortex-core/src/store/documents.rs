@@ -2,11 +2,11 @@
 //! identity; this in-process API is not an authentication or containment boundary.
 //! Mirrors store.py:227-280,946-989,1116-1123,1202-1242,1250-1321,1512-1598.
 use super::{
-    locks::{self, AccessLock},
-    publication::{self, file_digest, Identity, PublicationIntent},
     OpenMode, Store,
+    locks::{self, AccessLock},
+    publication::{self, Identity, PublicationIntent, file_digest},
 };
-use crate::{error::refuse, CoreError, CoreResult};
+use crate::{CoreError, CoreResult, error::refuse};
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::{

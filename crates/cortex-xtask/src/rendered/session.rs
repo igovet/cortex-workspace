@@ -186,12 +186,7 @@ pub fn judge(report: &Value) -> Vec<String> {
     if !flag(report, "fonts.metrics.bundledValid") {
         wrong.push("bundled_font_fallback_not_rendering".into());
     }
-    for key in [
-        "sansLatin",
-        "sansCyrillic",
-        "monoLatin",
-        "monoCyrillic",
-    ] {
+    for key in ["sansLatin", "sansCyrillic", "monoLatin", "monoCyrillic"] {
         if !flag(report, &format!("fonts.metrics.{key}.valid")) {
             wrong.push(format!("design_font_not_rendering:{key}"));
         }

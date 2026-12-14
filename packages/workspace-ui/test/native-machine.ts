@@ -1,13 +1,46 @@
 // The shipped native service, started in its native form (`workspace-service <allowed-root> <runtime-root>`) with a
 // disposable HOME and XDG tree, and a client for its length-prefixed JSON-RPC socket. No engine or account exists in it.
 import { spawn, type ChildProcess } from "node:child_process";
+import { createHash } from "node:crypto";
 import { createConnection, type Socket } from "node:net";
-import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, statSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, resolve } from "node:path";
 
 const ROOT = resolve(import.meta.dirname, "../../..");
 const BINARY = process.env.WORKSPACE_TEST_SERVICE_BINARY ?? resolve(ROOT, "target/debug/workspace-service");
+/** Set by the runner after `test-fast --only build`: the SHA-256 of the exact built service. */
+const EXPECTED_SHA256 = process.env.WORKSPACE_TEST_SERVICE_SHA256;
+const DIGESTS = new Map<string, string>();
+let reportedIdentity = false;
+
+function serviceSha256(path: string): string {
+  let digest = DIGESTS.get(path);
+  if (digest === undefined) {
+    digest = createHash("sha256").update(readFileSync(path)).digest("hex");
+    DIGESTS.set(path, digest);
+  }
+  return digest;
+}
+
+/** Fail closed when the live service is not the exact binary the build step recorded. */
+function assertRecordedIdentity(child: ChildProcess): void {
+  if (EXPECTED_SHA256 === undefined) return;
+  const actual = serviceSha256(BINARY);
+  if (actual !== EXPECTED_SHA256) {
+    child.kill("SIGKILL");
+    throw new Error(`workspace-service identity mismatch: the build recorded ${EXPECTED_SHA256}, but ${BINARY} is ${actual}`);
+  }
+  const live = child.pid === undefined ? undefined : realpathSync(`/proc/${child.pid}/exe`);
+  if (live !== realpathSync(BINARY)) {
+    child.kill("SIGKILL");
+    throw new Error(`workspace-service started ${live}, not the recorded build ${BINARY}`);
+  }
+  if (!reportedIdentity) {
+    reportedIdentity = true;
+    console.log(`native-machine: service exe=${basename(BINARY)} sha256=${EXPECTED_SHA256}`);
+  }
+}
 
 const SOCKET = "cortex-workspace-dev/service.sock";
 
@@ -141,6 +174,7 @@ export class NativeService {
       // Both paths wait for the connect: a socket that cannot be reached must fail this test by name
       // instead of holding the worker until the stage deadline.
       await client.ready;
+      assertRecordedIdentity(child);
       return new NativeService(child, client, exited);
     } catch (error) {
       child.kill("SIGKILL");

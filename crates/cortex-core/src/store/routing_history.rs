@@ -22,7 +22,7 @@
 //! absence (`cells` returns nothing). Recording never blocks settlement: a failure
 //! rolls back only this module's own savepoint.
 use crate::CoreResult;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
 
 pub(crate) const SCHEMA: &str = include_str!("routing_history.sql");
@@ -826,7 +826,7 @@ pub(crate) fn record_best_effort(db: &Connection, task: &str, state: &str, event
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{lifecycle, OpenMode, ProjectKey, Store, StoreChannel};
+    use crate::{OpenMode, ProjectKey, Store, StoreChannel, lifecycle};
     use serde_json::json;
 
     fn store() -> (Store, std::path::PathBuf) {

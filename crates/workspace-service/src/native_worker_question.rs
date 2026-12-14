@@ -764,10 +764,22 @@ impl CorePolicy {
                         {
                             return Ok((Some(decision), false));
                         }
-                        waits::question_consultation::pending(db, &read_task, Some(&read_proposal))?.ok_or(
-                            CoreError::Refused("worker_question_consultation_not_current"),
-                        )?;
-                        Ok((None, waits::question_consultation::delivered(db, &read_task, &read_proposal)?))
+                        waits::question_consultation::pending(
+                            db,
+                            &read_task,
+                            Some(&read_proposal),
+                        )?
+                        .ok_or(CoreError::Refused(
+                            "worker_question_consultation_not_current",
+                        ))?;
+                        Ok((
+                            None,
+                            waits::question_consultation::delivered(
+                                db,
+                                &read_task,
+                                &read_proposal,
+                            )?,
+                        ))
                     })
                     .map_err(tool_error)?,
             )
@@ -807,7 +819,9 @@ impl CorePolicy {
                             waits::question_consultation::unresolved(db, &task, &proposal, reason)?;
                             waits::question_consultation::outcome(db, &task, &proposal)?
                                 .map(Some)
-                                .ok_or(CoreError::Refused("worker_question_consultation_not_current"))
+                                .ok_or(CoreError::Refused(
+                                    "worker_question_consultation_not_current",
+                                ))
                         })
                         .map_err(tool_error)?,
                 )

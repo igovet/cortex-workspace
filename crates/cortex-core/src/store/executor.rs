@@ -90,7 +90,7 @@ struct Lane {
 /// What a lane receives: an ordinary job with its submission ticket, or a nudge to
 /// re-examine the deferred writes (a first deferral, or a full deferral batch).
 enum Item {
-    Job(u64, Work, tokio::sync::OwnedSemaphorePermit),
+    Job(u64, Instant, Work, tokio::sync::OwnedSemaphorePermit),
     Wake,
 }
 /// A display-only write committed later, together with others (see
@@ -249,8 +249,9 @@ fn group(
                         break;
                     }
                     match recv.try_recv() {
-                        Ok(Item::Job(ticket, Work::Tx(job), slot)) => {
+                        Ok(Item::Job(ticket, submitted, Work::Tx(job), slot)) => {
                             drop(slot);
+                            super::telemetry::queue_wait(false, submitted.elapsed());
                             (ticket, job)
                         }
                         Ok(other) => {
@@ -401,8 +402,9 @@ impl Lane {
                                 }
                             };
                             let (ticket, work) = match received {
-                                Ok(Item::Job(ticket, work, slot)) => {
+                                Ok(Item::Job(ticket, submitted, work, slot)) => {
                                     drop(slot);
+                                    super::telemetry::queue_wait(!owner, submitted.elapsed());
                                     (ticket, work)
                                 }
                                 Ok(Item::Wake) => {
@@ -498,7 +500,7 @@ impl Lane {
         let mut state = self.deferred.as_ref().map(|d| d.lock());
         let ticket = state.as_ref().map_or(0, |s| s.ticket + 1);
         sender
-            .try_send(Item::Job(ticket, job, slot))
+            .try_send(Item::Job(ticket, Instant::now(), job, slot))
             .map_err(|e| match e {
                 std::sync::mpsc::TrySendError::Full(_) => CoreError::Refused("busy"),
                 std::sync::mpsc::TrySendError::Disconnected(_) => {
@@ -557,6 +559,22 @@ pub struct StoreExecutor {
 impl StoreExecutor {
     pub fn open(key: ProjectKey) -> CoreResult<Self> {
         Self::open_with(key, false)
+    }
+    /// Desktop activation can overlap a short read holding the shared access
+    /// lock. Retry only the unopened executor, before recovery or task dispatch.
+    /// A competing scheduler has a distinct error and must fail immediately.
+    pub fn open_workspace(key: ProjectKey) -> CoreResult<Self> {
+        let start = Instant::now();
+        let mut pause = Duration::from_millis(10);
+        loop {
+            match Self::open(key.clone()) {
+                Err(e) if e.code() == "busy" && start.elapsed() < QUEUE_WAIT => {
+                    std::thread::sleep(pause.min(QUEUE_WAIT.saturating_sub(start.elapsed())));
+                    pause = (pause * 2).min(Duration::from_millis(100));
+                }
+                result => return result,
+            }
+        }
     }
     /// Like `open`, but for one of several same-project processes (ACP agents):
     /// opening waits briefly for another process's idle release, and this

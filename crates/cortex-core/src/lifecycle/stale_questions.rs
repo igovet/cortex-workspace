@@ -22,8 +22,10 @@ pub fn withdraw_stale_tx(db: &Connection, task: &str) -> CoreResult<usize> {
              AND substr(dedup_key,1,length(?1))=?1 ORDER BY rowid",
         )
         .and_then(|mut s| {
-            s.query_map((INFRASTRUCTURE_QUESTION_PREFIX, task), |r| r.get::<_, String>(0))?
-                .collect::<Result<Vec<_>, _>>()
+            s.query_map((INFRASTRUCTURE_QUESTION_PREFIX, task), |r| {
+                r.get::<_, String>(0)
+            })?
+            .collect::<Result<Vec<_>, _>>()
         })?;
     if open.is_empty() {
         return Ok(0);
@@ -42,7 +44,9 @@ pub fn withdraw_stale_tx(db: &Connection, task: &str) -> CoreResult<usize> {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        let Some((event, raw)) = opening else { continue };
+        let Some((event, raw)) = opening else {
+            continue;
+        };
         let payload: Value = serde_json::from_str(&raw)?;
         let Some(reason) = stale_reason(db, task, current, event, &payload)? else {
             continue;

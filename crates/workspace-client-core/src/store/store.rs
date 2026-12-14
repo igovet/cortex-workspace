@@ -56,10 +56,13 @@ pub struct StoreChanges {
     pub machines: ChangeSet<MachineId, Machine>,
     pub board: Option<BoardChanges>,
     pub history: Option<(ExecutionKey, HistoryChanges<ConversationRow>)>,
+    /// The service replaced this project's histories and sessions, even if the
+    /// new board uses the same execution keys.
+    pub reset_conversations: Option<ProjectKey>,
     /// A conversation's decision snapshot or its confirmed coverage changed.
     pub decisions_changed: Option<ExecutionKey>,
-    /// The session of `decisions_changed` as installed (its decisions and workers), so a
-    /// mirror on another thread can show it without reading the store.
+    /// The installed session when its decisions, workers or decision coverage change,
+    /// so a mirror on another thread can show it without reading the store.
     pub session: Option<Arc<TaskSession>>,
     pub effects: Vec<StoreEffect>,
 }
@@ -67,7 +70,9 @@ pub struct StoreChanges {
 impl StoreChanges {
     pub fn rows_changed(&self) -> bool {
         !self.machines.is_empty()
+            || self.reset_conversations.is_some()
             || self.decisions_changed.is_some()
+            || self.session.is_some()
             || self.board.as_ref().is_some_and(|board| !board.is_empty())
             || self
                 .history
@@ -151,6 +156,19 @@ pub struct ProjectSnapshot {
 }
 
 impl ProjectSnapshot {
+    /// Apply the store's execution fence after a mirror reconciles its task rows.
+    pub fn prune_obsolete_sessions(&mut self) {
+        prune_sessions(self);
+    }
+
+    /// Mirror the exact session accepted by the store, including removed decisions.
+    pub fn mirror_session(&mut self, session: &Arc<TaskSession>) {
+        if self.belongs_to_current_execution(&session.execution) {
+            self.sessions
+                .insert(session.execution.clone(), session.clone());
+        }
+    }
+
     pub fn project_status(&self) -> Option<&Arc<ProjectStatus>> {
         self.project_status.as_ref().map(|(_, facts)| facts)
     }
@@ -240,7 +258,7 @@ impl ProjectSnapshot {
         })
     }
 
-    fn belongs_to_current_execution(&self, key: &ExecutionKey) -> bool {
+    pub fn belongs_to_current_execution(&self, key: &ExecutionKey) -> bool {
         self.tasks
             .get(&key.task.task_id)
             .is_some_and(|t| t.execution_id.as_ref() == Some(&key.execution_id))
@@ -504,6 +522,12 @@ impl WorkspaceStore {
                 project.board_order = None;
                 project.scope_order.clear();
                 project.session_orders.clear();
+                project.sessions.clear();
+                // Retain display rows, but require a fresh decision page before
+                // claiming coverage for a session on the new connection.
+                for history in project.histories.values_mut() {
+                    history.confirmed_decision_revision = None;
+                }
                 project.retired_generations.clear();
                 project.full_facts_order = None;
                 project.scoped_facts_orders.clear();
@@ -706,6 +730,26 @@ impl WorkspaceStore {
         Ok(replace_shared(&mut project.repository, repository))
     }
 
+    /// A machine subscription covers all registered boards. Its consumer coalesces
+    /// refreshes itself, so no additional per-project demand or stream is needed.
+    pub fn apply_board_push(&mut self, input: StoreInput) -> Result<StoreChanges, StoreError> {
+        if let StoreInput::Invalidate {
+            scope,
+            connection_generation,
+            reason,
+        } = input
+        {
+            let mut changes = StoreChanges::default();
+            if self.accept_connection(&scope, connection_generation)
+                && reason != RefreshReason::Reconnected
+            {
+                changes.effects.push(StoreEffect::Refresh { scope, reason });
+            }
+            return Ok(changes);
+        }
+        self.apply(input)
+    }
+
     pub fn apply(&mut self, input: StoreInput) -> Result<StoreChanges, StoreError> {
         let mut changes = StoreChanges::default();
         match input {
@@ -761,10 +805,14 @@ impl WorkspaceStore {
                 if !current_generation(project, &read) {
                     return Ok(changes);
                 }
-                if let ReadScope::Execution(execution) = &read.scope {
-                    if !project.belongs_to_current_execution(execution) {
-                        return Ok(changes);
+                match &read.scope {
+                    ReadScope::Execution(execution) => {
+                        if !project.belongs_to_current_execution(execution) {
+                            return Ok(changes);
+                        }
                     }
+                    _ if update.workers.is_some() => return Err(StoreError::InvalidScope),
+                    _ => {}
                 }
                 if let Some(installed) =
                     self.facts_order
@@ -799,6 +847,18 @@ impl WorkspaceStore {
                     }
                     board.overlays = reconcile_overlays(project);
                     changes.board = Some(board);
+                    if let (ReadScope::Execution(execution), Some(workers)) =
+                        (&read.scope, update.workers)
+                    {
+                        let session = session_for_update(project, execution);
+                        if session.workers != workers {
+                            let mut session = session;
+                            session.workers = workers;
+                            let session = Arc::new(session);
+                            project.sessions.insert(execution.clone(), session.clone());
+                            changes.session = Some(session);
+                        }
+                    }
                 }
             }
             StoreInput::Conversation(update) => {
@@ -1137,6 +1197,7 @@ impl WorkspaceStore {
         }
         if previous_generation.is_some() && previous_generation != project.generation {
             self.facts_order.forget(key);
+            changes.reset_conversations = Some(key.clone());
         }
         changes.board = Some(board);
         Ok(changes)
@@ -1676,7 +1737,14 @@ fn install_decisions(
     {
         return coverage_changed;
     }
-    let mut session = project.sessions.get(key).map_or_else(
+    let mut session = session_for_update(project, key);
+    session.decisions = decisions;
+    project.sessions.insert(key.clone(), Arc::new(session));
+    true
+}
+
+fn session_for_update(project: &ProjectSnapshot, key: &ExecutionKey) -> TaskSession {
+    project.sessions.get(key).map_or_else(
         || TaskSession {
             execution: key.clone(),
             rows: Vec::new(),
@@ -1684,10 +1752,7 @@ fn install_decisions(
             decisions: Vec::new(),
         },
         |held| held.as_ref().clone(),
-    );
-    session.decisions = decisions;
-    project.sessions.insert(key.clone(), Arc::new(session));
-    true
+    )
 }
 
 fn install_history(
@@ -1745,6 +1810,13 @@ fn install_history(
                 kind: row.kind,
                 text: row.text,
                 recorded_at: Some(row.recorded_at),
+                attempt: row.worker_dispatch.map(|dispatch| WorkerAttempt {
+                    worker_id: dispatch.worker_id.into(),
+                    attempt_id: dispatch.attempt_id,
+                    role_label: dispatch.role_label,
+                    terminal_status: dispatch.terminal_status,
+                    update_only: dispatch.update_only,
+                }),
             }),
         );
     }

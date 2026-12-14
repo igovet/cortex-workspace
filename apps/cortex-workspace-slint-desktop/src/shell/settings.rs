@@ -5,13 +5,21 @@
 //! [`READ_ONLY`] as its reason. Like the webview, that reason adds no status lane: the
 //! lane appears only while the machine is offline ([`offline_reason`]).
 
+mod coordinator;
+
 use super::client::{ClientIndex, SettingsRead};
+use coordinator::Rules;
+use serde_json::Value;
 use slint::{ModelRc, SharedString, VecModel};
 use workspace_client_core::views::settings::{
     coordinator_models_words, defaults_settings, effort_label, DefaultsSettings, SettingChoice,
     ACCESS_MODES, AUTO_ROUTING, CHECKOUTS, LANGUAGES, NO_COORDINATOR,
 };
 use workspace_slint_ui::{KitOption, SettingsState, SettingsView};
+
+pub use coordinator::{
+    FALLBACK_EFFORTS, FIX_IN_LIST, FIX_IN_MODELS, LIST_EFFORTS, NOT_IN_LIST, REPORTED_EFFORTS,
+};
 
 /// orch-defaults.tsx: the page's title and lead.
 pub const TITLE: &str = "Defaults";
@@ -24,9 +32,6 @@ pub const READ_ONLY: &str =
 pub const FAILED: &str = "The machine's settings could not be read.";
 /// The read failed because the service is out of reach.
 pub const OFFLINE: &str = "Not connected to the service, so the settings cannot be read.";
-/// orch-defaults.tsx `FALLBACK_EFFORTS`.
-pub const FALLBACK_EFFORTS: &str = "Not observed: this is a general list.";
-const REPORTED_EFFORTS: &str = "The levels this model reports.";
 
 fn options(choices: &[SettingChoice]) -> ModelRc<KitOption> {
     ModelRc::new(VecModel::from(
@@ -99,25 +104,45 @@ pub fn offline_status(machine: &str) -> String {
     format!("{}. Nothing is queued.", offline_reason(machine))
 }
 
-/// The page for read values.
-pub fn ready(settings: &DefaultsSettings) -> SettingsView {
+/// The page for read values: the plain values from the shared reader, and what depends
+/// on the engine catalogue and the routing rules from the read itself ([`Rules`]).
+pub fn ready(settings: &DefaultsSettings, read: &Value) -> SettingsView {
     let mut view = base(SettingsState::Ready);
+    let rules = Rules::new(read);
+    let defaults = &read["config"]["surfaces"]["user_defaults"];
     view.profile_name = settings.active_profile.clone().unwrap_or_default().into();
     view.unbound = settings.unbound();
     view.unbound_text = NO_COORDINATOR.into();
     view.preset_note = preset_note(&settings.missing_files).into();
     if let Some(c) = &settings.coordinator {
+        let saved = &defaults["coordinator"];
+        let (efforts, current, note) = rules.effort(saved);
         view.has_coordinator = true;
-        view.model_label = c.model_label.as_str().into();
-        view.effort_id = c.effort.as_str().into();
-        view.efforts = levels(&c.efforts);
-        view.effort_note = if c.efforts_observed {
-            REPORTED_EFFORTS
-        } else {
-            FALLBACK_EFFORTS
-        }
-        .into();
+        view.model_label = rules.pick_label(&c.engine, &c.model).into();
+        view.effort_id = current.into();
+        view.efforts = levels(&efforts);
+        view.effort_note = note.into();
+        view.parameters = ModelRc::new(VecModel::from(
+            coordinator::parameters(saved)
+                .into_iter()
+                .map(|(name, value)| KitOption {
+                    id: name.into(),
+                    label: value.into(),
+                    icon: SharedString::new(),
+                    off: SharedString::new(),
+                })
+                .collect::<Vec<_>>(),
+        ));
     }
+    let (bound, words, fix) = rules.status(defaults);
+    view.status_ok = bound;
+    view.status_text = words.into();
+    view.status_fix = fix.into();
+    view.timeout = defaults["technicalQuestionTimeoutMinutes"]
+        .as_u64()
+        .map(|minutes| minutes.to_string())
+        .unwrap_or_default()
+        .into();
     match &settings.auto_routing {
         Some(auto) => {
             view.has_auto = true;
@@ -153,10 +178,10 @@ pub fn settings(client: &ClientIndex) -> SettingsView {
                 SettingsView {
                     read_only_reason: offline_reason(machine).into(),
                     status: offline_status(machine).into(),
-                    ..ready(&settings)
+                    ..ready(&settings, value)
                 }
             }
-            Ok(settings) => ready(&settings),
+            Ok(settings) => ready(&settings, value),
             Err(_) => failed(format!("{FAILED} Its reply had no defaults.")),
         },
         SettingsRead::Failed(words) if words.is_empty() => failed(FAILED.into()),
@@ -203,8 +228,15 @@ mod tests {
         assert!(view.has_coordinator);
         assert_eq!(view.model_label, "Claude Opus 4.1");
         assert_eq!(view.effort_id, "high");
-        assert_eq!(labels(&view.efforts), ["Low", "Medium", "High", "Max"]);
-        assert_eq!(view.effort_note, REPORTED_EFFORTS);
+        // The levels of its ranges in Coordinator models (Frontier high to max, Deep
+        // medium to high), not every level the engine reports.
+        assert_eq!(labels(&view.efforts), ["Medium", "High", "Max"]);
+        assert_eq!(view.effort_note, LIST_EFFORTS);
+        assert!(view.status_ok);
+        assert_eq!(view.status_text, "Bound to Claude · Claude Opus 4.1");
+        assert_eq!(view.status_fix, "");
+        assert_eq!(view.parameters.row_count(), 0);
+        assert_eq!(view.timeout, "");
         assert_eq!(view.auto_id, "balanced");
         assert!(view.has_auto && view.adaptive);
         assert_eq!(
@@ -267,13 +299,26 @@ mod tests {
     fn an_unobserved_model_offers_the_general_levels_and_says_so() {
         let mut reply = seed::settings_reply();
         reply["config"]["surfaces"]["user_defaults"]["coordinator"]["model"] = "unlisted".into();
-        let view = settings(&client_with(&[Event::Settings(Ok(reply))]));
-        assert_eq!(view.model_label, "unlisted");
+        let view = settings(&client_with(&[Event::Settings(Ok(reply.clone()))]));
+        // Not offered now: the pick shows the saved value, outside Coordinator models.
+        assert_eq!(view.model_label, "claude-agent-acp|unlisted");
+        assert_eq!(ids(&view.efforts), ["low", "medium", "high"]);
+        assert_eq!(view.effort_note, NOT_IN_LIST);
+        assert!(!view.status_ok);
         assert_eq!(
-            ids(&view.efforts),
-            ["low", "medium", "high", "xhigh", "max"]
+            view.status_text,
+            "The engine does not offer this model now."
         );
+        assert_eq!(view.status_fix, FIX_IN_LIST);
+        // Without a coordinator list nothing narrows it: the general levels, said so.
+        reply["config"]["surfaces"]["routing"]
+            .as_object_mut()
+            .unwrap()
+            .remove("coordinatorModels");
+        let view = settings(&client_with(&[Event::Settings(Ok(reply))]));
+        assert_eq!(ids(&view.efforts), ["low", "medium", "high"]);
         assert_eq!(view.effort_note, FALLBACK_EFFORTS);
+        assert_eq!(view.status_fix, FIX_IN_MODELS);
     }
 
     #[test]

@@ -176,7 +176,9 @@ impl Fixture {
     }
     async fn spawn_at(&mut self, checkout: &Path) {
         self.child = Some(
-            Command::new(env!("CARGO_BIN_EXE_workspace-service"))
+            Command::new(
+                std::env::var_os("CARGO_BIN_EXE_workspace-service").expect("Cargo test binary: workspace-service"),
+            )
                 .arg(self.root.join("projects"))
                 .arg(checkout)
                 .env_clear()

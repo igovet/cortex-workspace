@@ -155,7 +155,9 @@ async fn the_service_starts_its_catalogue_helper_with_the_owners_native_account(
         );
     f.write(&f.root.join("bin/peer"), peer.as_bytes(), 0o700);
     f.child = Some(
-        Command::new(env!("CARGO_BIN_EXE_workspace-service"))
+        Command::new(
+            std::env::var_os("CARGO_BIN_EXE_workspace-service").expect("Cargo test binary: workspace-service"),
+        )
             .arg(f.root.join("projects"))
             .arg(f.root.join("assets"))
             .env_clear()

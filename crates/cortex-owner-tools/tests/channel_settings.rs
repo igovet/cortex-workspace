@@ -9,7 +9,11 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
 };
-const TOOL: &str = env!("CARGO_BIN_EXE_cortex-owner-tools");
+fn tool() -> PathBuf {
+    std::env::var_os("CARGO_BIN_EXE_cortex-owner-tools")
+        .expect("Cargo test binary: cortex-owner-tools")
+        .into()
+}
 
 struct Fixture(PathBuf);
 impl Fixture {
@@ -70,7 +74,7 @@ impl Fixture {
     }
     fn config(&self, request: Value, xdg: bool, channel: &str) -> Value {
         let output = self.run(
-            Path::new(TOOL),
+            &tool(),
             &["config"],
             &request.to_string(),
             xdg,
@@ -127,7 +131,7 @@ fn setup_and_settings_share_compiled_channel_without_touching_other_channel() {
     // runtime channel values cannot redirect the entrypoint.
     for (xdg, runtime_channel) in [(true, "release"), (false, "dev"), (true, "invalid")] {
         let output = f.run(
-            Path::new(TOOL),
+            &tool(),
             &["config", "--host"],
             "",
             xdg,
@@ -144,7 +148,7 @@ fn setup_and_settings_share_compiled_channel_without_touching_other_channel() {
         assert_eq!(host["state_home"], f.0.join(state).display().to_string());
         assert!(!f.0.join(own).exists() || f.0.join(own).join("routing.json").is_file());
 
-        f.run(Path::new(TOOL), &["setup"], "", xdg, runtime_channel);
+        f.run(&tool(), &["setup"], "", xdg, runtime_channel);
         let view = f.config(
             json!({"action":"read","surface":"routing"}),
             xdg,
@@ -166,7 +170,7 @@ fn setup_and_settings_share_compiled_channel_without_touching_other_channel() {
         let saved = fs::read(f.0.join(own).join("defaults.json")).unwrap();
 
         // Setup's seed is absent-only: Settings' save must remain byte-for-byte intact.
-        f.run(Path::new(TOOL), &["setup"], "", xdg, runtime_channel);
+        f.run(&tool(), &["setup"], "", xdg, runtime_channel);
         assert_eq!(
             fs::read(f.0.join(own).join("defaults.json")).unwrap(),
             saved

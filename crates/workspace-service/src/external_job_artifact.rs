@@ -4,11 +4,13 @@ use cortex_core::lifecycle::waits::external_job_watch;
 use cortex_core::CoreError;
 use cortex_engine::permission::PathClass;
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::{
     fs::{File, Metadata},
     io::{self, Read, Seek, SeekFrom},
     os::{fd::AsRawFd, unix::fs::MetadataExt},
     path::Path,
+    time::Instant,
 };
 
 const BYTES: u64 = 64 * 1024;
@@ -74,12 +76,46 @@ fn modified_ms(metadata: &Metadata) -> i64 {
         .saturating_add(metadata.mtime_nsec() / 1_000_000)
 }
 
-/// The bytes, whether the tail was clipped, and the file's modification time (ms).
+/// Hash the exact prefix preceding the already-read tail. Neither an append
+/// nor a replacement can extend this read beyond the pinned snapshot.
+fn fingerprint(
+    file: &mut File,
+    mut prefix: u64,
+    tail: &[u8],
+    until: Instant,
+) -> Result<String, Observation> {
+    let mut hash = Sha256::new();
+    if prefix > 0 {
+        file.rewind().map_err(|e| entry_error(e.into()))?;
+        let mut buffer = [0; 32 * 1024];
+        while prefix > 0 {
+            if Instant::now() >= until {
+                return Err(Error("external_job_probe_unavailable"));
+            }
+            let size = prefix.min(buffer.len() as u64) as usize;
+            let n = file
+                .read(&mut buffer[..size])
+                .map_err(|e| entry_error(e.into()))?;
+            if n == 0 {
+                return Err(Pending("external_job_artifact_changed"));
+            }
+            hash.update(&buffer[..n]);
+            prefix -= n as u64;
+        }
+    }
+    hash.update(tail);
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+/// Interpret only the bounded tail. A private checkout also needs the
+/// fingerprint of the entire file from the same pinned descriptor.
 fn snapshot(
     root: &Path,
     path: &str,
-    jsonl: bool,
-) -> Result<(Vec<u8>, bool, i64), Observation> {
+    run_id: &str,
+    bind_until: Option<Instant>,
+) -> Result<(Observation, i64, Option<(u32, String)>), Observation> {
+    let jsonl = path.ends_with(".jsonl");
     let folder = native_project::open_project_root(root).map_err(entry_error)?;
     let folder_stat = folder.metadata().map_err(|e| entry_error(e.into()))?;
     // Inspect the inode before acquiring a readable descriptor. Never open an
@@ -121,13 +157,25 @@ fn snapshot(
         .take(length - start)
         .read_to_end(&mut bytes)
         .map_err(|e| entry_error(e.into()))?;
-    if bytes.len() as u64 != length - start
-        || !file.metadata().is_ok_and(|now| same_file(&before, &now))
-        || !unchanged()
-    {
+    if bytes.len() as u64 != length - start {
         return Err(Pending("external_job_artifact_changed"));
     }
-    Ok((bytes, clipped, modified_ms(&before)))
+    let (outcome, recorded) = interpret_timed(&bytes, jsonl, clipped, run_id);
+    let version = match bind_until {
+        Some(until) if matches!(outcome, Running | Success | Failure) => Some((
+            before.mode() & 0o7777,
+            fingerprint(&mut file, start, &bytes, until)?,
+        )),
+        _ => None,
+    };
+    if !file.metadata().is_ok_and(|now| same_file(&before, &now)) || !unchanged() {
+        return Err(Pending("external_job_artifact_changed"));
+    }
+    Ok((
+        outcome,
+        recorded.unwrap_or_else(|| modified_ms(&before)),
+        version,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -141,10 +189,18 @@ struct Event {
 /// The record's own time in epoch milliseconds, if it carries one: an RFC 3339 string
 /// or epoch seconds/milliseconds under a common timestamp field.
 fn record_ms(event: &Event) -> Option<i64> {
-    ["ts", "timestamp", "time", "updated_at", "observed_at", "observed_utc", "at"]
-        .iter()
-        .filter_map(|name| event.rest.get(*name))
-        .find_map(external_job_watch::record_time_ms)
+    [
+        "ts",
+        "timestamp",
+        "time",
+        "updated_at",
+        "observed_at",
+        "observed_utc",
+        "at",
+    ]
+    .iter()
+    .filter_map(|name| event.rest.get(*name))
+    .find_map(external_job_watch::record_time_ms)
 }
 
 fn matched(event: &Event, run_id: &str) -> Option<Observation> {
@@ -166,11 +222,6 @@ fn first_token(bytes: &[u8]) -> Option<u8> {
         .iter()
         .copied()
         .find(|byte| !matches!(byte, b' ' | b'\t' | b'\r' | b'\n'))
-}
-
-#[cfg(test)]
-fn interpret(bytes: &[u8], jsonl: bool, clipped: bool, run_id: &str) -> Observation {
-    interpret_timed(bytes, jsonl, clipped, run_id).0
 }
 
 /// The observation and the matched record's own time, if any.
@@ -232,25 +283,27 @@ fn interpret_timed(
 }
 
 pub(super) fn observe(root: &Path, path: &str, run_id: &str) -> Observation {
-    observe_timed(root, path, run_id).0
+    observe_timed(root, path, run_id, None).0
 }
 
 /// [`observe`] with the time of the status source's newest record in epoch
 /// milliseconds: the matched record's own timestamp when it carries one, otherwise
 /// the file's modification time. `None` when no file was read.
-pub(super) fn observe_timed(root: &Path, path: &str, run_id: &str) -> (Observation, Option<i64>) {
+/// Only a complete, matching status snapshot can advance checkout custody.
+pub(super) fn observe_timed(
+    root: &Path,
+    path: &str,
+    run_id: &str,
+    bind_until: Option<Instant>,
+) -> (Observation, Option<i64>, Option<(u32, String)>) {
     if !valid_path(path)
         || native_engine_policy::path_class(root, &root.join(path)) != PathClass::Ordinary
     {
-        return (Error("external_job_artifact_unsafe"), None);
+        return (Error("external_job_artifact_unsafe"), None, None);
     }
-    let jsonl = path.ends_with(".jsonl");
-    match snapshot(root, path, jsonl) {
-        Ok((bytes, clipped, modified)) => {
-            let (outcome, recorded) = interpret_timed(&bytes, jsonl, clipped, run_id);
-            (outcome, Some(recorded.unwrap_or(modified)))
-        }
-        Err(outcome) => (outcome, None),
+    match snapshot(root, path, run_id, bind_until) {
+        Ok((outcome, source, file)) => (outcome, Some(source), file),
+        Err(outcome) => (outcome, None, None),
     }
 }
 
@@ -280,6 +333,57 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn isolated_watch_fingerprint_requires_a_complete_matching_snapshot() {
+        let fixture = Fixture::new();
+        let path = "status.jsonl";
+        let body = concat!(r#"{"run_id":"run-1","status":"success"}"#, "\n");
+        fixture.write(path, body);
+        let until = Some(Instant::now() + std::time::Duration::from_secs(3));
+        let (state, _, file) = observe_timed(&fixture.0, path, "run-1", until);
+        assert_eq!(state, Success);
+        let mode = fs::metadata(fixture.0.join(path)).unwrap().mode() & 0o7777;
+        assert_eq!(
+            file,
+            Some((mode, format!("{:x}", Sha256::digest(body.as_bytes()))))
+        );
+        assert!(observe_timed(&fixture.0, path, "run-2", until).2.is_none());
+    }
+
+    #[test]
+    fn isolated_watch_hashes_the_entire_growing_jsonl_for_a_matching_tail() {
+        use std::io::Write;
+        let fixture = Fixture::new();
+        let path = "status.jsonl";
+        let running = concat!(r#"{"run_id":"run-1","status":"running"}"#, "\n");
+        let done = concat!(r#"{"run_id":"run-1","status":"success"}"#, "\n");
+        let prefix = running.repeat(3 * BYTES as usize / running.len() + 1);
+        fixture.write(path, &prefix);
+        let until = Some(Instant::now() + std::time::Duration::from_secs(3));
+        let mode = fs::metadata(fixture.0.join(path)).unwrap().mode() & 0o7777;
+        let (state, _, file) = observe_timed(&fixture.0, path, "run-1", until);
+        assert_eq!(state, Running);
+        assert_eq!(
+            file,
+            Some((mode, format!("{:x}", Sha256::digest(prefix.as_bytes()))))
+        );
+        fs::OpenOptions::new()
+            .append(true)
+            .open(fixture.0.join(path))
+            .unwrap()
+            .write_all(done.as_bytes())
+            .unwrap();
+        let (state, _, file) = observe_timed(&fixture.0, path, "run-1", until);
+        assert_eq!(state, Success);
+        let expected = Sha256::digest(format!("{prefix}{done}").as_bytes());
+        assert_eq!(file, Some((mode, format!("{expected:x}"))));
+        assert!(observe_timed(&fixture.0, path, "run-2", until).2.is_none());
+        assert_eq!(
+            observe_timed(&fixture.0, path, "run-1", Some(Instant::now())),
+            (Error("external_job_probe_unavailable"), None, None)
+        );
     }
 
     #[test]

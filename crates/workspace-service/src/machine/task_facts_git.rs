@@ -1490,7 +1490,11 @@ impl LocalFiles {
             (!items.is_empty()).then(|| {
                 let shown: Vec<&str> = items.iter().take(3).map(String::as_str).collect();
                 let more = items.len().saturating_sub(3);
-                let tail = if more > 0 { format!(", and {more} more") } else { String::new() };
+                let tail = if more > 0 {
+                    format!(", and {more} more")
+                } else {
+                    String::new()
+                };
                 format!(
                     "Has {} {label} file{}: {}{tail}",
                     items.len(),
@@ -1499,11 +1503,14 @@ impl LocalFiles {
                 )
             })
         };
-        [part("changed", &self.tracked), part("untracked", &self.untracked)]
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>()
-            .join("; ")
+        [
+            part("changed", &self.tracked),
+            part("untracked", &self.untracked),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("; ")
     }
 }
 
@@ -1511,11 +1518,23 @@ impl LocalFiles {
 /// gitignored paths (the runtime's empty `.tmp` scratch root is not local content).
 pub(super) async fn local_files(record: &Value, git: &mut Git) -> LocalFiles {
     let mut found = LocalFiles::default();
-    let Some(path) = record["checkout"]["path"].as_str().map(std::path::PathBuf::from) else {
+    let Some(path) = record["checkout"]["path"]
+        .as_str()
+        .map(std::path::PathBuf::from)
+    else {
         return found;
     };
     let Ok(out) = git
-        .out(&path, &["status", "--porcelain=v1", "-z", "--ignored=matching", "--untracked-files=normal"])
+        .out(
+            &path,
+            &[
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--ignored=matching",
+                "--untracked-files=normal",
+            ],
+        )
         .await
     else {
         return found;
@@ -1537,7 +1556,12 @@ pub(super) async fn local_files(record: &Value, git: &mut Git) -> LocalFiles {
             found.tracked.push(name);
         }
     }
-    found.blocking = found.tracked.iter().chain(&found.untracked).cloned().collect();
+    found.blocking = found
+        .tracked
+        .iter()
+        .chain(&found.untracked)
+        .cloned()
+        .collect();
     found
 }
 
@@ -1545,6 +1569,10 @@ fn add_ignored(fact: &mut Value, local: &LocalFiles) {
     if local.ignored.is_empty() {
         return;
     }
-    fact["ignored"] = json!(local.ignored.iter().take(LISTED_LOCAL_FILES).collect::<Vec<_>>());
+    fact["ignored"] = json!(local
+        .ignored
+        .iter()
+        .take(LISTED_LOCAL_FILES)
+        .collect::<Vec<_>>());
     fact["ignoredCount"] = json!(local.ignored.len());
 }

@@ -4,10 +4,10 @@
 // layout uses the kit's enlarged phone sizes (deviation 10).
 import { Theme, Metrics, Typography } from "../tokens.slint";
 import { InputModality, FocusLine } from "../focus.slint";
-import { KitButton, ControlSize, ButtonVariant, KitEmpty } from "../kit/controls/index.slint";
+import { KitButton, ControlSize, ButtonVariant, KitEmpty, KitSizing } from "../kit/controls/index.slint";
 import { KitScroller } from "../kit/overlays/index.slint";
 import { ShellIcons, ShellGlyph } from "icons.slint";
-import { ShellSideRow, ShellSideList, ShellBareIcon } from "sidebar.slint";
+import { ShellSideRow, ShellSideList, ShellBareIcon, ShellViewHead } from "sidebar.slint";
 import { MotionKind, MotionTransition } from "../motion.slint";
 import { ConversationScreen, ConvView, ConvItem, BoardScreen, BoardView, BoardColumn,
          BoardCard, HomeScreen, HomeView, HomeNeed, HomeProject, SettingsScreen,
@@ -128,71 +128,189 @@ export component ShellNavRow inherits Rectangle {
     }
 }
 
-// `.sidebar-e .sb-foot`: Add project, then Settings and Help at the end (4 px 8 px 8 px,
-// at least 42 px; 44 px controls on a touch layout). The native app has no project
-// picker and no help page yet, so those two are off with their reason; Settings opens
-// the settings.
-export component ShellSideFoot inherits Rectangle {
+// `.sidebar-e .sb-newtask`: the quiet New task control of the head: 32 px (44 px on a
+// touch layout), 10 px in, 8 px gap, the strong line, the raised surface (hover and
+// current surfaces), the plus in the secondary ink and 13.5 px words at 500.
+component ShellNewTask inherits Rectangle {
+    in property <ShellNavItem> item;
     in property <bool> touch-layout;
-    in property <bool> settings-current;
-    callback settings-requested();
+    out property <bool> has-focus: key.has-focus;
+    callback activated();
 
-    private property <length> control: root.touch-layout ? Metrics.touch-target : 30px;
-    min-height: row.preferred-height;
-    accessible-role: groupbox;
-    accessible-label: "Sidebar actions";
+    height: root.touch-layout ? Metrics.touch-target : 32px;
+    min-width: 0px;
+    horizontal-stretch: 1;
+    border-radius: 7px;
+    border-width: 1px;
+    border-color: Theme.strong-line;
+    background: root.item.current ? Theme.selected-surface
+        : hit.has-hover && !root.touch-layout ? Theme.hover-surface : Theme.raised;
+    accessible-role: button;
+    accessible-label: root.item.label;
+    accessible-description: root.item.current ? "Current page" : "";
+    accessible-action-default => { root.activated(); }
 
-    row := HorizontalLayout {
-        padding-top: 4px;
-        padding-bottom: 8px;
-        padding-left: 8px;
-        padding-right: 8px;
-        spacing: 0px;
-        min-height: 42px;
-        // `.sb-foot .btn`: 30 px, 8 px padding and gap, 13 px words in the secondary ink.
-        add := Rectangle {
-            height: root.control;
-            width: add-row.preferred-width;
-            border-radius: 7px;
-            accessible-role: button;
-            accessible-label: "Add project";
-            accessible-enabled: false;
-            accessible-description: "Adding a project needs the project picker, which the native app does not have yet.";
-            add-row := HorizontalLayout {
-                padding-left: 8px;
-                padding-right: 8px;
-                spacing: 8px;
-                VerticalLayout {
-                    alignment: center;
-                    ShellGlyph { icon: ShellIcons.plus; size: 16px; ink: Theme.muted; opacity: 0.6; }
-                }
-                Text {
-                    text: "Add project";
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 8px;
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            ShellGlyph { icon: ShellIcons.plus; size: 16px; ink: Theme.secondary; }
+        }
+        Text {
+            text: root.item.label;
+            font-family: Typography.ui-family;
+            font-size: root.touch-layout ? Typography.content-size : 13.5px;
+            font-weight: Typography.control-weight;
+            color: Theme.text;
+            vertical-alignment: center;
+            overflow: elide;
+            horizontal-stretch: 1;
+            accessible-role: none;
+        }
+    }
+    key := FocusScope {
+        focus-on-click: false;
+        key-pressed(event) => {
+            InputModality.observe-key(event.text);
+            if (event.text == Key.Return || event.text == " ") {
+                root.activated();
+                return accept;
+            }
+            return reject;
+        }
+    }
+    FocusLine { focused: key.has-focus; border-radius: 7px; }
+    hit := TouchArea {
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.down) { InputModality.pointer-pressed(); }
+        }
+        clicked => { root.activated(); }
+    }
+}
+
+// `.sidebar-e .nav.sb-tab`: one of the four places in a row: 42 px (48 px on a touch
+// layout), the 16 px icon over 11 px / 14 px words (12 px on a touch layout), 1 px
+// apart, in the secondary ink; the current place on the selected surface. A count
+// (`.sb-tab .count`) sits 3 px above the icon's top, 2 px after its end: 14 px tall,
+// at least 14 px wide, 4 px in, 10 px at 600, on the tab strip colour (raised on the
+// current place). The Archive keeps no badge (`.nav.sb-tab[data-tooltip="Archive"]
+// .count { display: none }`): its size is on its page, and a long count covered the label.
+component ShellNavTab inherits Rectangle {
+    in property <ShellNavItem> item;
+    in property <bool> touch-layout;
+    out property <bool> has-focus: key.has-focus;
+    callback activated();
+
+    private property <bool> on: root.item.off-reason == "";
+
+    height: root.touch-layout ? 48px : 42px;
+    // `repeat(4, minmax(0, 1fr))`: four equal columns whatever the words.
+    min-width: 0px;
+    preferred-width: 0px;
+    horizontal-stretch: 1;
+    border-radius: 7px;
+    background: root.item.current ? Theme.selected-surface
+        : hit.has-hover && root.on && !root.touch-layout ? Theme.hover-surface : transparent;
+    accessible-role: button;
+    accessible-label: root.item.label;
+    accessible-enabled: root.on;
+    accessible-description: !root.on ? root.item.off-reason
+        : root.item.current ? "Current page" : "";
+    accessible-action-default => { if (root.on) { root.activated(); } }
+
+    VerticalLayout {
+        alignment: center;
+        spacing: 1px;
+        Rectangle {
+            height: 16px;
+            glyph := ShellGlyph {
+                x: (parent.width - self.width) / 2;
+                icon: ShellIcons.for-destination(root.item.id);
+                size: 16px;
+                ink: Theme.muted;
+                opacity: root.on ? 1 : 0.6;
+            }
+            if root.item.count != "" && root.item.id != "archive": Rectangle {
+                x: glyph.x + glyph.width + 2px;
+                y: -3px;
+                height: 14px;
+                width: max(14px, count.preferred-width + 8px);
+                border-radius: 7px;
+                background: root.item.current ? Theme.raised : Theme.tab-strip;
+                count := Text {
+                    text: root.item.count;
                     font-family: Typography.ui-family;
-                    font-size: root.touch-layout ? Typography.content-size : Typography.section-size;
-                    color: Theme.muted;
+                    font-size: 10px;
+                    font-weight: Typography.group-weight;
+                    color: root.item.current ? Theme.text : Theme.secondary;
+                    horizontal-alignment: center;
                     vertical-alignment: center;
                     accessible-role: none;
                 }
             }
-            add-key := FocusScope { focus-on-click: false; }
-            FocusLine { focused: add-key.has-focus; border-radius: 7px; }
         }
-        Rectangle { horizontal-stretch: 1; }
-        VerticalLayout {
-            alignment: center;
-            ShellBareIcon {
-                label: "Settings";
-                icon: ShellIcons.settings;
-                box: 24;
-                line: 2;
-                size: root.touch-layout ? Metrics.touch-target : 28px;
-                accessible-description: root.settings-current ? "Current page" : "";
-                activated => { root.settings-requested(); }
+        Text {
+            height: 14px;
+            text: root.item.label;
+            font-family: Typography.ui-family;
+            font-size: root.touch-layout ? 12px : 11px;
+            color: !root.on ? Theme.muted : root.item.current ? Theme.text : Theme.secondary;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            overflow: elide;
+            accessible-role: none;
+        }
+    }
+    key := FocusScope {
+        focus-on-click: false;
+        key-pressed(event) => {
+            InputModality.observe-key(event.text);
+            if (root.on && (event.text == Key.Return || event.text == " ")) {
+                root.activated();
+                return accept;
             }
+            return reject;
         }
+    }
+    FocusLine { focused: key.has-focus; border-radius: 7px; }
+    hit := TouchArea {
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.down) { InputModality.pointer-pressed(); }
+        }
+        clicked => { if (root.on) { root.activated(); } }
+    }
+}
+
+// `.sidebar-e .sb-foot`: one slim line under the list with its top rule, at least
+// 36 px (48 px on a touch layout): the engine limits (which the native client does not
+// read yet, so they are absent) and Help and shortcuts, a 28 px `.ib` (44 px on a touch
+// layout) 4 px above the bottom. The native app has no help page yet, so Help is off
+// with its reason.
+export component ShellSideFoot inherits Rectangle {
+    in property <bool> touch-layout;
+
+    min-height: row.min-height + 1px;
+    preferred-height: self.min-height;
+    accessible-role: groupbox;
+    accessible-label: "Sidebar actions";
+
+    Rectangle {
+        y: 0px;
+        height: 1px;
+        background: Theme.line;
+    }
+    row := HorizontalLayout {
+        y: 1px;
+        height: parent.height - 1px;
+        padding-right: 4px;
+        min-height: root.touch-layout ? 47px : 35px;
         VerticalLayout {
-            alignment: center;
+            alignment: end;
+            padding-bottom: root.touch-layout ? 2px : 4px;
+            horizontal-stretch: 0;
             ShellBareIcon {
                 label: "Help and shortcuts";
                 icon: ShellIcons.help;
@@ -201,6 +319,7 @@ export component ShellSideFoot inherits Rectangle {
                 disabled-reason: "Help and shortcuts are not in the native app yet.";
             }
         }
+        Rectangle { horizontal-stretch: 1; }
     }
 }
 
@@ -227,9 +346,84 @@ export component ShellSidebar inherits Rectangle {
     accessible-role: groupbox;
     accessible-label: "Workspace";
 
+    // The workspace's places in `view::destinations` order: New task, Inbox, Search,
+    // Home, Board, Archive. Settings has its own list (`SettingsNav`).
+    private property <bool> places: !root.settings-current && root.items.length >= 6;
+
     VerticalLayout {
         // `.sb-top`: 8 px 8 px 0, no border.
-        VerticalLayout {
+        if root.places: VerticalLayout {
+            padding-top: 8px;
+            padding-left: 8px;
+            padding-right: 8px;
+            vertical-stretch: 0;
+            // `.sb-head`: New task with Search and Settings (32 px `.ib`, 44 px on a
+            // touch layout) on one line, 2 px apart.
+            HorizontalLayout {
+                spacing: 2px;
+                ShellNewTask {
+                    item: root.items[0];
+                    touch-layout: root.touch-layout;
+                    activated => { root.nav-requested(root.items[0].id); }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    ShellBareIcon {
+                        label: root.items[2].label;
+                        icon: ShellIcons.search;
+                        size: root.touch-layout ? Metrics.touch-target : 32px;
+                        enabled: root.items[2].off-reason == "";
+                        disabled-reason: root.items[2].off-reason;
+                        activated => { root.nav-requested(root.items[2].id); }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    ShellBareIcon {
+                        label: "Settings";
+                        icon: ShellIcons.settings;
+                        box: 24;
+                        line: 2;
+                        size: root.touch-layout ? Metrics.touch-target : 32px;
+                        activated => { root.settings-requested(); }
+                    }
+                }
+            }
+            // `.sb-nav`: the four places in four equal columns, 2 px apart, 6 px below.
+            HorizontalLayout {
+                padding-top: 6px;
+                spacing: 2px;
+                ShellNavTab {
+                    item: root.items[1];
+                    touch-layout: root.touch-layout;
+                    activated => { root.nav-requested(root.items[1].id); }
+                }
+                ShellNavTab {
+                    item: root.items[3];
+                    touch-layout: root.touch-layout;
+                    activated => { root.nav-requested(root.items[3].id); }
+                }
+                ShellNavTab {
+                    item: root.items[4];
+                    touch-layout: root.touch-layout;
+                    activated => { root.nav-requested(root.items[4].id); }
+                }
+                ShellNavTab {
+                    item: root.items[5];
+                    touch-layout: root.touch-layout;
+                    activated => { root.nav-requested(root.items[5].id); }
+                }
+            }
+        }
+        if root.places: ShellViewHead {
+            vertical-stretch: 0;
+            view-id: root.view-id;
+            touch-layout: root.touch-layout;
+            view-selected(id) => { root.view-selected(id); }
+        }
+        if !root.places: VerticalLayout {
             padding-top: 8px;
             padding-left: 8px;
             padding-right: 8px;
@@ -255,8 +449,6 @@ export component ShellSidebar inherits Rectangle {
         ShellSideFoot {
             vertical-stretch: 0;
             touch-layout: root.touch-layout;
-            settings-current: root.settings-current;
-            settings-requested => { root.settings-requested(); }
         }
     }
     if root.edge-line: Rectangle {
@@ -266,10 +458,15 @@ export component ShellSidebar inherits Rectangle {
     }
 }
 
-// The Inspector column (`.inspector`) with its machine section (`MachinePanel`).
+// The Inspector column (`.inspector`) with its machine section (`MachinePanel`):
+// `.ins-sec` 12 px 14 px around; `.ins-h` the 12 px faint name on the body's 20 px line,
+// 8 px above the rows; `.kv` 92 px names and the values on 18 px lines, 4 px apart.
 export component ShellInspector inherits Rectangle {
     in property <[ShellKv]> facts;
     in property <bool> edge-line: true;
+
+    // `.kv { line-height: 18px }`.
+    private property <length> kv-line: Typography.fit(18px);
 
     background: Theme.canvas;
     accessible-role: groupbox;
@@ -284,27 +481,37 @@ export component ShellInspector inherits Rectangle {
         spacing: 8px;
         Text {
             text: "Machine";
+            height: Typography.body-line-height;
             font-family: Typography.ui-family;
             font-size: Typography.cap-size;
             color: Theme.muted;
+            vertical-alignment: center;
         }
         VerticalLayout {
             spacing: 4px;
             for row in root.facts: HorizontalLayout {
                 spacing: 8px;
+                // A one-line name or value is exactly the 18 px line; the face's own
+                // line gap would make it 19 px and the rows drift apart.
                 Text {
                     width: 92px;
+                    height: root.kv-line;
                     text: row.name;
                     font-family: Typography.ui-family;
                     font-size: Typography.cap-size;
                     color: Theme.muted;
+                    vertical-alignment: center;
+                    overflow: elide;
                 }
                 Text {
+                    height: self.preferred-height < root.kv-line * 1.5 ? root.kv-line : self.preferred-height;
                     text: row.value;
                     font-family: Typography.ui-family;
                     font-size: Typography.cap-size;
                     color: Theme.text;
+                    line-height-factor: KitSizing.line-factor(root.kv-line, self.font-metrics.ascent, self.font-metrics.descent);
                     wrap: word-wrap;
+                    vertical-alignment: center;
                     horizontal-stretch: 1;
                 }
             }
@@ -436,6 +643,8 @@ export component ShellPageArea inherits Rectangle {
         : root.page == ShellPage.board ? board-screen.offset
         : root.page == ShellPage.home ? home-screen.offset
         : root.page == ShellPage.settings ? settings-screen.offset : scroller.offset;
+    // The Settings page's Model pick, for a capture that centres it (SettingsScreen).
+    out property <length> settings-capture-anchor: settings-screen.capture-anchor;
     // The page switch: another kind of page fades in over the page-switch motion (a
     // 120 ms fade under reduced motion); nothing animates unless the page changed.
     out property <bool> switching: page-fade.running;

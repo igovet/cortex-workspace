@@ -176,7 +176,15 @@ pub fn check(form: &Value) -> CoreResult<()> {
     }) {
         return refuse(KIND_REQUIRED);
     }
-    if process_subject(&form_text(form)).is_some() {
+    // The coordinator's internal recovery ladder is identified by its paired
+    // choices, not generic words such as “retry” that also occur in product decisions.
+    let options = form["options"].as_array().into_iter().flatten()
+        .filter_map(super::waits::option_label)
+        .map(|label| label.trim().to_lowercase())
+        .collect::<Vec<_>>();
+    let recovery_ladder = options.iter().any(|label| label == "retry now")
+        && options.iter().any(|label| label == "make a different plan");
+    if recovery_ladder || process_subject(&form_text(form)).is_some() {
         return refuse(PROCESS_MATTER);
     }
     Ok(())
@@ -231,9 +239,14 @@ pub fn check_request(args: &Value) -> CoreResult<()> {
 /// Skill proposals, scope reductions, the typed close decision and a forwarded worker
 /// proposal carry their own runtime-owned contracts and are not gated.
 pub fn require_request(args: &Value) -> CoreResult<()> {
-    if ["skill_proposal", "scope_reduction", "owner_action", "worker_question_ref"]
-        .iter()
-        .any(|key| args.get(*key).is_some())
+    if [
+        "skill_proposal",
+        "scope_reduction",
+        "owner_action",
+        "worker_question_ref",
+    ]
+    .iter()
+    .any(|key| args.get(*key).is_some())
     {
         return Ok(());
     }
@@ -264,7 +277,11 @@ mod tests {
         ] {
             let form = json!({"question":question,"options":["Yes","No"],
                 "owner_decision_kind":"product_choice","why_only_owner":"Owner preference."});
-            assert_eq!(check(&form).unwrap_err().code(), PROCESS_MATTER, "{question}");
+            assert_eq!(
+                check(&form).unwrap_err().code(),
+                PROCESS_MATTER,
+                "{question}"
+            );
         }
     }
 
@@ -286,7 +303,11 @@ mod tests {
         ] {
             let form = json!({"question":question,"options":["Yes","No"],
                 "owner_decision_kind":"product_choice","why_only_owner":"Owner preference."});
-            assert_eq!(check(&form).unwrap_err().code(), PROCESS_MATTER, "{question}");
+            assert_eq!(
+                check(&form).unwrap_err().code(),
+                PROCESS_MATTER,
+                "{question}"
+            );
         }
         // A product question about copying is not a process matter.
         let form = json!({"question":"Should the editor copy selected text with formatting?",
@@ -296,8 +317,36 @@ mod tests {
     }
 
     #[test]
+    fn recovery_ladder_is_a_process_matter_but_owner_recovery_is_not() {
+        let retained = json!({"question":"Как продолжить работу после остановки?",
+            "description":"Предыдущая попытка завершилась после консультации: новый план не был принят, поэтому оставшиеся исправления не запустились. Уже принятые исправления и подтверждённые результаты проверок сохранятся. Ваши уточнения про режим Auto и курсор в приложении уже учтены.",
+            "options":["Retry now", "Make a different plan", "Retry in 30 minutes"],
+            "owner_decision_kind":"ambiguous_goal", "why_only_owner":"The task stopped."});
+        assert_eq!(require_request(&retained).unwrap_err().code(), PROCESS_MATTER);
+        let retained_object_options = json!({"question":"Продолжить сейчас уже выбранным вами способом?",
+            "description":"Нет, задача не выполнена. Работа остановилась с моей стороны: после консультации я не представил план, по которому можно было запустить оставшиеся исправления. Это не связано с недостающими пояснениями от вас. Рекомендую уже выбранный вами вариант: продолжить исправления, для которых достаточно данных, а остальные проблемы разбирать отдельно. Готовые исправления и подтверждённые результаты сохранятся; задачи на GitHub будут закрываться только после проверки.",
+            "options":[{"label":"Retry now","detail":"Сразу возобновить работу с сохранённого состояния без смены подхода."}, {"label":"Make a different plan","detail":"Продолжить независимые исправления сейчас, не задерживая их разбором остальных проблем. Команды с неподтверждённым результатом не повторять."}, {"label":"Retry later","detail":"Отложить возобновление работы; до следующей попытки исправления не продвинутся."}],
+            "owner_decision_kind":"ambiguous_goal", "why_only_owner":"The task stopped."});
+        assert_eq!(require_request(&retained_object_options).unwrap_err().code(), PROCESS_MATTER);
+        for question in ["Как продолжить после повторной остановки задачи?", "How should the task continue after the stop?"] {
+            let form = json!({"question":question,
+                "options":["Retry now", "Make a different plan", "Retry in 30 minutes"],
+                "owner_decision_kind":"ambiguous_goal", "why_only_owner":"The task stopped."});
+            assert_eq!(require_request(&form).unwrap_err().code(), PROCESS_MATTER);
+        }
+        for (question, kind) in [("Should the product retry recovery after a network failure?", "product_choice"),
+            ("May I access the recovery account?", "access"),
+            ("Is it safe to restart the recovery system?", "legal_safety")] {
+            let form = json!({"question":question,"options":["Retry now", "Do not retry"],
+                "owner_decision_kind":kind,"why_only_owner":"Only the owner can decide."});
+            require_request(&form).unwrap();
+        }
+    }
+
+    #[test]
     fn an_undeclared_question_is_refused() {
-        let form = json!({"question":"Which colour should the logo use?","options":["Blue","Green"]});
+        let form =
+            json!({"question":"Which colour should the logo use?","options":["Blue","Green"]});
         assert_eq!(require_request(&form).unwrap_err().code(), KIND_REQUIRED);
         check(&form).unwrap();
         let form = json!({"question":"Which colour should the logo use?","options":["Blue","Green"],
@@ -320,6 +369,7 @@ mod tests {
         require_request(&json!({"question":"Run the full suite?","options":["Yes","No"],"decision_kind":"technical"})).unwrap();
         require_request(&json!({"skill_proposal":{},"question":"Create it?","options":["Create the skill","Not now"]})).unwrap();
         // Closing the task is the owner's decision without a declared category.
-        require_request(&json!({"question":"Close the task?","options":["Close task","Continue"]})).unwrap();
+        require_request(&json!({"question":"Close the task?","options":["Close task","Continue"]}))
+            .unwrap();
     }
 }

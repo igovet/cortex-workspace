@@ -311,9 +311,25 @@ For the Nexum Router (`https://dialagram.me/router/v1`, one flat plan, no Cortex
 
 ## How a Code Mode step reads in the Workspace feed
 
-The native OpenCode 2.x worker sends one `execute` step (kind `other`, titled with the worker's role) per script, so the feed would show only a generic wrapper. The history projection (`crates/cortex-core/src/projections/code_mode.rs`, used by every client through the service) therefore marks such a step as a script and lists the calls it made:
+OpenCode sends a single `execute` step for a script. In the webview,
+the conversation and worker activity show each available call and target
+before you open the shared script details. The outcome belongs to the
+script. A successful script can skip a conditional call.
 
-- **Linked calls.** The commands, report reads, project writes and edits the runtime recorded on the worker's channel between the step's first and last update (open-ended while it runs), in the order they happened.
-- **Script calls.** Calls named with literal arguments in the script (`tools.<server>.<tool>({ path: "..." })`, the `search({ query })` discovery helper) for the tools the runtime does not record per call (reads, searches, listings), or for everything when nothing could be linked. They are labels read from the code, never receipts; a call behind a condition may not have run.
+- **Project reads.** The gateway records successful `project_read` targets
+  separately, including paths the script computed at runtime. Successful
+  inline reads in a batch appear once per distinct safe path, even if a
+  different member failed. Failed, deferred, missing or unsafe targets yield
+  no read row. OpenCode supplies no shared identifier linking a read to a
+  script, so Cortex keeps these rows separate and omits duplicate
+  `project_read` hints from new scripts.
+- **Other calls.** The [history projection](../../../crates/cortex-core/src/projections/code_mode.rs)
+  links commands, report reads, writes and edits recorded on the worker’s
+  channel during the step. The webview marks hints from script text alone
+  **Unconfirmed**. Older scripts can still contain read hints. A read with
+  no identified path shows **Path unavailable**. Only an explicit `.` or
+  `./` identifies the project root.
 
-The row shows the one call exactly as the same call made directly would read (Read a file, Edit it, Shell a command); several calls collapse into "Ran a script" with the overview line, and opening the step lists each call and shows the code. A script that made no Cortex call is "Ran a script" with its code. A native shell call (kind `execute`) is unchanged.
+Activity totals count linked operations and separately recorded reads.
+A script with no listed calls stays visible as **Ran a script**. The script
+itself adds no extra shell command or nested operation.

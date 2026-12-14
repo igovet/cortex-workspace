@@ -527,9 +527,16 @@ fn assert_fable_gone_everywhere(rig: &Rig) {
 fn assert_first_start_notice(notice: &Value) {
     let row = &notice["models"][0];
     assert_eq!(notice["models"].as_array().unwrap().len(), 1);
-    assert_eq!((row["engine"].as_str(), row["model"].as_str()), (Some(C), Some("fable")));
+    assert_eq!(
+        (row["engine"].as_str(), row["model"].as_str()),
+        (Some(C), Some("fable"))
+    );
     assert_eq!(row["profiles"], json!(["infinity", "separate"]));
-    assert_eq!(row["active"], json!(true), "active auto, tiers, pins ... held it");
+    assert_eq!(
+        row["active"],
+        json!(true),
+        "active auto, tiers, pins ... held it"
+    );
     assert!(row["count"].as_u64().unwrap() >= 16);
 }
 
@@ -549,7 +556,10 @@ fn routing_cleanup_first_start_honors_an_old_explicit_disable_without_inventory(
     let notices = notices(&rig.folder).unwrap();
     assert_eq!(notices.len(), 1);
     assert_eq!(notices[0]["models"][0]["model"], "fable");
-    assert_eq!(notices[0]["models"][0]["profiles"], json!(["infinity", "separate"]));
+    assert_eq!(
+        notices[0]["models"][0]["profiles"],
+        json!(["infinity", "separate"])
+    );
     assert_eq!(notices[0]["models"][0]["active"], json!(true));
     // The applied profile followed the same cleanup: it is not modified.
     assert_eq!(profile_view(&rig)["state"], "in_sync");
@@ -600,7 +610,10 @@ fn routing_cleanup_first_start_complete_catalog_still_advertising_the_model() {
     let rig = Rig::new();
     pre_upgrade(&rig);
     let _lock = write::owner_lock(&rig.folder).unwrap();
-    let inventory = BTreeMap::from([(C.to_owned(), BTreeSet::from(["fable".into(), "opus".into()]))]);
+    let inventory = BTreeMap::from([(
+        C.to_owned(),
+        BTreeSet::from(["fable".into(), "opus".into()]),
+    )]);
     let mut reply = json!({});
     finish_refresh(&rig.folder, inventory.clone(), Exposure::new(), &mut reply).unwrap();
     assert_fable_gone_everywhere(&rig);
@@ -644,7 +657,10 @@ fn routing_cleanup_first_start_keeps_a_profile_local_subset_and_manual_model() {
     let (routing, profiles) = (rig.bytes(ROUTING), rig.bytes(PROFILES));
 
     startup(&rig.config).unwrap();
-    assert_eq!((rig.bytes(ROUTING), rig.bytes(PROFILES)), (routing, profiles));
+    assert_eq!(
+        (rig.bytes(ROUTING), rig.bytes(PROFILES)),
+        (routing, profiles)
+    );
     assert!(rig.bytes(STATE).is_none());
     assert!(rig.get(ROUTING)["models"][C]["auto"]
         .as_array()
@@ -657,11 +673,20 @@ fn routing_cleanup_first_start_keeps_a_profile_local_subset_and_manual_model() {
     assert_eq!(rig.get(ROUTING)["enabled"][C], json!(["opus"]));
     let (routing, profiles) = (rig.bytes(ROUTING), rig.bytes(PROFILES));
     startup(&rig.config).unwrap();
-    assert_eq!((rig.bytes(ROUTING), rig.bytes(PROFILES)), (routing, profiles));
+    assert_eq!(
+        (rig.bytes(ROUTING), rig.bytes(PROFILES)),
+        (routing, profiles)
+    );
     assert!(rig.bytes(STATE).is_none());
     let infinity = &rig.get(PROFILES)["profiles"]["infinity"]["settings"]["routing"];
-    assert!(infinity["enabled"][C].as_array().unwrap().contains(&json!("fable")));
-    assert!(infinity["models"][C]["auto"].as_array().unwrap().contains(&json!("manual")));
+    assert!(infinity["enabled"][C]
+        .as_array()
+        .unwrap()
+        .contains(&json!("fable")));
+    assert!(infinity["models"][C]["auto"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("manual")));
 }
 
 #[test]
@@ -671,7 +696,10 @@ fn routing_cleanup_first_start_preserves_old_state_without_an_authoritative_dist
     fn preserved(rig: &Rig) {
         let (routing, profiles) = (rig.bytes(ROUTING), rig.bytes(PROFILES));
         startup(&rig.config).unwrap();
-        assert_eq!((rig.bytes(ROUTING), rig.bytes(PROFILES)), (routing, profiles));
+        assert_eq!(
+            (rig.bytes(ROUTING), rig.bytes(PROFILES)),
+            (routing, profiles)
+        );
         assert!(rig.bytes(STATE).is_none());
         assert!(rig.get(PROFILES).to_string().contains("fable"));
     }
@@ -690,7 +718,8 @@ fn routing_cleanup_first_start_preserves_old_state_without_an_authoritative_dist
     let rig = Rig::new();
     pre_upgrade(&rig);
     let mut doc = rig.get(PROFILES);
-    doc["pending"] = json!({"operation":"activate","profile":"separate","at":"2026-01-01T00:00:00Z"});
+    doc["pending"] =
+        json!({"operation":"activate","profile":"separate","at":"2026-01-01T00:00:00Z"});
     rig.put(PROFILES, &doc);
     preserved(&rig);
 
@@ -735,7 +764,10 @@ fn routing_cleanup_first_start_preserves_old_state_without_an_authoritative_dist
     rig.put(ROUTING, &routing);
     let (routing, profiles) = (rig.bytes(ROUTING), rig.bytes(PROFILES));
     startup(&rig.config).unwrap();
-    assert_eq!((rig.bytes(ROUTING), rig.bytes(PROFILES)), (routing, profiles));
+    assert_eq!(
+        (rig.bytes(ROUTING), rig.bytes(PROFILES)),
+        (routing, profiles)
+    );
     assert!(rig.get(PROFILES).to_string().contains("live/*"));
 }
 

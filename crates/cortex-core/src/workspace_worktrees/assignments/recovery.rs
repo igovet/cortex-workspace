@@ -19,7 +19,7 @@ pub(super) const MATCH_NODE: &str = "(n.assignment_ref=w.assignment_ref OR (
     n.assignment_ref IS NULL AND n.status='cancelled' AND n.result_json IS NULL
     AND EXISTS(SELECT 1 FROM runtime_events retry
       JOIN runtime_events bound ON bound.task_id=retry.task_id AND bound.id<retry.id
-        AND bound.actor='runtime' AND bound.type='ASSIGNMENT_WORKTREE_BOUND'
+        AND bound.actor='runtime' AND bound.type IN ('ASSIGNMENT_WORKTREE_BOUND','ASSIGNMENT_WORKTREE_REBOUND')
         AND json_extract(bound.payload_json,'$.revision')=w.revision
         AND json_extract(bound.payload_json,'$.assignment_ref')=w.assignment_ref
         AND json_extract(bound.payload_json,'$.checkout_id')=json_extract(w.plan_json,'$.id')
@@ -29,7 +29,10 @@ pub(super) const MATCH_NODE: &str = "(n.assignment_ref=w.assignment_ref OR (
         AND json_extract(created.payload_json,'$.revision')=w.revision
         AND json_extract(created.payload_json,'$.node')=w.node_id
       WHERE retry.task_id=w.task_id AND retry.actor='runtime' AND retry.type='ASSIGNMENT_RETRIED'
-        AND json_extract(retry.payload_json,'$.previous_assignment')=w.assignment_ref
+        AND (json_extract(retry.payload_json,'$.previous_assignment')=w.assignment_ref
+          OR (json_type(retry.payload_json,'$.previous_assignment') IS NULL
+            AND json_extract(retry.payload_json,'$.reason') IN ('dependency_checkpoint','external_job_watch')
+            AND json_extract(retry.payload_json,'$.assignment_ref')=w.assignment_ref))
         AND json_extract(retry.payload_json,'$.revision')=w.revision
         AND json_extract(retry.payload_json,'$.node')=w.node_id)))";
 

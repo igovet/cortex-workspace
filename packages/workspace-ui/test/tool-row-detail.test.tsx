@@ -14,8 +14,11 @@ const step = (d: Record<string, string>) => STEP_PREFIX + JSON.stringify(d);
 // The steps of a native coordinator turn as the history projection returns them: native activity names the role before
 // the engine's title. These are the seven calls of a retained turn (four project_read, two read_skill, one plan_submit)
 // that recorded no input, so only their names are known.
-const retained = ["project_read", "project_read", "read_skill", "read_skill", "project_read", "project_read", "plan_submit"]
-  .map((name, i) => step({ title: `orchestrator: mcp__cortex__${name}`, callId: `xa_1:toolu_${i}`, kind: "other", status: "completed" }));
+const retained = (withPaths: boolean) => ["project_read", "project_read", "read_skill", "read_skill", "project_read", "project_read", "plan_submit"]
+  .map((name, i) => step({
+    title: `orchestrator: mcp__cortex__${name}`, callId: `xa_1:toolu_${i}`, kind: "other", status: "completed",
+    ...(withPaths && name === "project_read" ? { path: `src/file-${i}.ts` } : {}),
+  }));
 
 // The same kinds of call once the input selection is retained (crates/workspace-service/src/native_activity.rs).
 const detailed = {
@@ -32,14 +35,17 @@ const detailed = {
   report: step({ title: "orchestrator: mcp__cortex__read_report", callId: "xa_1:report", kind: "other", status: "completed", ref: "r_0123456789ab" }),
 };
 
-it("names a native coordinator's Cortex calls by what they are, not by the role in front of them", () => {
-  const rows = conversationOf(retained.map((text, i) => ({ historyId: String(i), revision: "1", kind: "tool", text, toolStatus: "completed" })), { description: "", answers: [] });
+it.each([
+  { withPaths: false, summary: "Performed 4 reads" },
+  { withPaths: true, summary: "Read 4 files" },
+])("summarizes the coordinator's project reads as '$summary'", ({ withPaths, summary }) => {
+  const rows = conversationOf(retained(withPaths).map((text, i) => ({ historyId: String(i), revision: "1", kind: "tool", text, toolStatus: "completed" })), { description: "", answers: [] });
   expect(rows).toHaveLength(1);
   const fold = rows[0].entry;
   if (fold.kind !== "fold") throw new Error("not a fold");
   expect(fold.steps.map(s => viewOfText(s).label)).toEqual(["Read", "Read", "Read", "Read"]);
   // Loading a skill and submitting a plan are the runtime's own steps: they are not shown or counted.
-  expect(fold.text).toBe("Read 4 files");
+  expect(fold.text).toBe(summary);
   expect(fold.text).not.toMatch(/edited/i);
 });
 
@@ -80,6 +86,21 @@ async function mountFold(steps: string[]) {
   document.querySelector<HTMLButtonElement>(".timeline button.fold")!.click(); await settle();
   return [...document.querySelectorAll<HTMLElement>(".timeline .step-row")];
 }
+
+it("masks structured script targets before adding the action to the tooltip", async () => {
+  const command = JSON.stringify({ password: { value: "private-fixture" }, mode: "check" });
+  const [row] = await mountFold([STEP_PREFIX + JSON.stringify({
+    title: "worker-code-reviewer: execute", kind: "other", script: true, callId: "xa_2:script", status: "completed",
+    calls: [{ tool: "command_run", command, source: "script" }],
+  })]);
+  const target = row.querySelector<HTMLElement>(".ws-script-target")!;
+  expect(target.dataset.tooltip).toContain("Shell · ");
+  for (const text of [target.dataset.tooltip, target.textContent]) {
+    expect(text).toContain("[REDACTED]");
+    expect(text).toContain("check");
+    expect(text).not.toContain("private-fixture");
+  }
+});
 
 it("shows a read's file on its row and opens it in Code from there", async () => {
   const [read, skill] = await mountFold([detailed.read, detailed.report]);

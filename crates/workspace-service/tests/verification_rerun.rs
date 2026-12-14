@@ -380,7 +380,9 @@ async fn after_the_ten_minute_recheck_the_runtime_pauses_with_a_report() {
         assert_eq!(count(&s, "VERIFICATION_FAILED"), 0);
         assert_eq!(count(&s, "VERIFICATION_PASSED"), 0);
         let report = latest(&s, "TASK_PAUSED_BY_RUNTIME");
-        let text = report["evidence"]["consultation"]["assessment"].as_str().unwrap();
+        let text = report["evidence"]["consultation"]["assessment"]
+            .as_str()
+            .unwrap();
         assert!(text.contains("`/bin/sh check.sh missing`"), "{text}");
         assert!(text.contains("the program is not found there"), "{text}");
         // A paused task runs nothing more.
@@ -481,6 +483,7 @@ async fn a_timing_deadline_failure_is_rerun_once_and_passes_without_a_replan() {
     }
     close(h).await;
 }
+
 /// A test that fails once and passes on the runtime's rerun is a flaky test: the rerun
 /// runs alone, the flake is recorded with both receipts and its scenarios, and the
 /// verification passes without a repair cycle or a replan.
@@ -511,7 +514,6 @@ async fn a_failing_test_that_passes_on_the_rerun_is_recorded_as_flaky_and_opens_
     }
     close(h).await;
 }
-
 
 /// A second branch `docs` beside the fixture's `work` (scope `src`), both completed
 /// in the accepted plan.

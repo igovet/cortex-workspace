@@ -236,7 +236,7 @@ it("keeps nonblocking checks informational beside a real failure", async () => {
   informational.querySelector("summary")!.click();
   await vi.waitFor(() => expect(informational.textContent).toContain("Optional"));
   expect(informational.querySelector("button")).toBeNull();
-  const failures = [...document.querySelectorAll('[aria-label="Not passed"]')];
+  const failures = [...document.querySelectorAll('[aria-label="Failed"]')];
   expect(failures.length).toBeGreaterThan(0);
   expect(failures.every(section => section.textContent?.includes("Required") && !section.textContent?.includes("Optional"))).toBe(true);
   expect(failures.some(section => section.textContent?.includes("Ask to fix"))).toBe(true);

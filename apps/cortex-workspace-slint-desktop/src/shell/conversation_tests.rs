@@ -81,7 +81,15 @@ fn key(shell: &Shell, text: impl Into<SharedString>) {
 const TALL: f32 = 1600.;
 
 fn feed_keys() -> Vec<&'static str> {
-    vec!["h:m1", "h:m2", "steps:h:m3", "h:m6", "w:w1", "w:w2"]
+    // The workers show at their recorded dispatches (`a:<attempt>`), not from the roster.
+    vec![
+        "h:m1",
+        "h:m2",
+        "steps:h:m3",
+        "h:m6",
+        "a:w1-attempt",
+        "a:w2-attempt",
+    ]
 }
 
 #[test]
@@ -102,8 +110,9 @@ fn opening_a_task_from_the_sidebar_shows_its_conversation() {
     assert_eq!(w.get_conversation().state, ConvState::Ready);
     assert_eq!(shell.conversation_keys(), feed_keys());
 
-    // The page fills the main column: the feed column is centred and at most 760 px
-    // (`.tl-in`: 808 px with 24 px padding), the composer sits at the bottom.
+    // The page fills the main column: the feed column is centred and at most 656 px
+    // (`.tl-in`: 44rem with 24 px sides); the dock (the composer, folded while the
+    // question waits) sits at the bottom.
     let main_x = w.get_laid_out_sidebar();
     let main_width = w.get_laid_out_conversation();
     let owner = one(
@@ -112,7 +121,7 @@ fn opening_a_task_from_the_sidebar_shows_its_conversation() {
         AccessibleRole::Text,
     );
     let reply = one(&shell, "Coordinator: The tasks table has two readers. Before the migration is written I need one decision from you.", AccessibleRole::Text);
-    let composer = one(&shell, "Composer", AccessibleRole::Groupbox);
+    let composer = one(&shell, "Task composer", AccessibleRole::Groupbox);
     let at = composer.absolute_position();
     assert!(at.x >= main_x && at.x + composer.size().width <= main_x + main_width);
     assert_eq!(
@@ -120,7 +129,7 @@ fn opening_a_task_from_the_sidebar_shows_its_conversation() {
         TALL - 12.,
         "the dock keeps 12 px below the composer"
     );
-    assert!(composer.size().width <= 760.);
+    assert!(composer.size().width <= 656.);
     // The owner's message ends at the column's end edge; the reply starts at its start.
     assert!(owner.absolute_position().x > reply.absolute_position().x);
     let card = one(&shell, "Question", AccessibleRole::Groupbox);
@@ -189,6 +198,15 @@ fn an_option_is_chosen_by_pointer_and_the_question_takes_keyboard_focus() {
         send.accessible_description().unwrap(),
         conversation::ANSWER_REASON
     );
+    // The separate-message composer is folded while the question waits; opened, its
+    // Send stays off and says why.
+    assert!(shown(&shell, "Send message", AccessibleRole::Button).is_empty());
+    click(&one(
+        &shell,
+        "Send a separate message to the coordinator",
+        AccessibleRole::Button,
+    ));
+    advance(300);
     let send = one(&shell, "Send message", AccessibleRole::Button);
     assert_eq!(send.accessible_enabled(), Some(false));
     assert_eq!(
@@ -299,25 +317,42 @@ fn the_question_result_composer_and_workers_follow_the_webview_structure() {
         "Map every reader of the tasks table",
         AccessibleRole::Text,
     );
-    // The composer: its head says the question waits (no separate status line), then
-    // the field and the 32 px bar with Attach, Voice, the route and the round send
-    // control, all off with why.
+    // While the question waits the composer is folded (`.mc-fold-surface`): the status
+    // capsule says the coordinator waits for the answer, and `Send a separate message
+    // to the coordinator` opens the composer.
+    let fold = one(&shell, "Task composer", AccessibleRole::Groupbox);
+    let f = fold.absolute_position();
+    let in_fold = |element: &ElementHandle| {
+        let at = element.absolute_position();
+        at.y >= f.y && at.y + element.size().height <= f.y + fold.size().height
+    };
+    let waiting_words = format!("Coordinator, {}", conversation::WAITING);
+    let capsule = one(&shell, "Workers now", AccessibleRole::Groupbox);
+    assert!(in_fold(&capsule));
+    assert!(in_fold(&one(&shell, &waiting_words, AccessibleRole::Text)));
+    assert_eq!(shown(&shell, &waiting_words, AccessibleRole::Text).len(), 1);
+    assert!(shown(&shell, "Composer", AccessibleRole::Groupbox).is_empty());
+    let open_fold = one(
+        &shell,
+        "Send a separate message to the coordinator",
+        AccessibleRole::Button,
+    );
+    assert_eq!(open_fold.size().height, 30.);
+    click(&open_fold);
+    advance(300);
+    // The opened composer: the capsule above it, the field and the bar with Attach,
+    // Voice, the route chip and the round send control, all off with why.
     let composer = one(&shell, "Composer", AccessibleRole::Groupbox);
     let c = composer.absolute_position();
     let within = |element: &ElementHandle| {
         let at = element.absolute_position();
         at.y >= c.y && at.y + element.size().height <= c.y + composer.size().height
     };
-    let head = one(&shell, "Workers now", AccessibleRole::Groupbox);
-    assert!(within(&head));
-    let waiting = one(&shell, conversation::WAITING, AccessibleRole::Text);
-    assert!(
-        within(&waiting),
-        "the waiting question is said in the composer's head"
-    );
+    let capsule = one(&shell, "Workers now", AccessibleRole::Groupbox);
     assert_eq!(
-        shown(&shell, conversation::WAITING, AccessibleRole::Text).len(),
-        1
+        capsule.absolute_position().y + capsule.size().height + 8.,
+        c.y,
+        "the capsule stands 8 px above the composer"
     );
     let bar: Vec<_> = [
         "Attach files",
@@ -338,8 +373,11 @@ fn the_question_result_composer_and_workers_follow_the_webview_structure() {
     for control in &bar {
         assert_eq!(control.accessible_enabled(), Some(false));
         assert!(!control.accessible_description().unwrap().is_empty());
-        assert_eq!(control.size().height, 32.);
     }
+    for round in [&bar[0], &bar[1], &bar[3]] {
+        assert_eq!((round.size().width, round.size().height), (32., 32.));
+    }
+    assert_eq!(bar[2].size().height, 24., "the route is a 24 px chip");
     assert!(bar
         .windows(2)
         .all(|pair| pair[0].absolute_position().x < pair[1].absolute_position().x));
@@ -351,9 +389,9 @@ fn the_question_result_composer_and_workers_follow_the_webview_structure() {
     assert_eq!((circle.size().width, circle.size().height), (32., 32.));
     assert_eq!(circle.absolute_position(), bar[3].absolute_position());
     assert_eq!(c.y + composer.size().height, TALL - 12.);
-    // `.dock`: 44rem + 8 px + both 24 px sides at most, 24 px in from the main column.
-    let main_width = w.get_laid_out_conversation();
-    assert_eq!(composer.size().width, main_width.min(760.) - 48.);
+    // `.dock`: the message column's own width (44rem less both 24 px sides).
+    let _ = w;
+    assert_eq!(composer.size().width, 656.);
 }
 
 #[test]
@@ -409,9 +447,22 @@ fn without_a_waiting_question_the_result_is_a_borderless_card_with_its_checks() 
         AccessibleRole::Text,
     );
     assert!(row.absolute_position().y > unrun.absolute_position().y);
-    // With no question the composer's head names the lead worker instead.
-    assert!(shown(&shell, conversation::WAITING, AccessibleRole::Text).is_empty());
-    one(&shell, "Implementer, Waiting for you", AccessibleRole::Text);
+    // With no question the composer is open, says that sending reopens the task, and
+    // the capsule names the lead worker instead.
+    assert!(shown(
+        &shell,
+        &format!("Coordinator, {}", conversation::WAITING),
+        AccessibleRole::Text
+    )
+    .is_empty());
+    one(&shell, "Implementer, waiting for you", AccessibleRole::Text);
+    one(&shell, "Composer", AccessibleRole::Groupbox);
+    one(&shell, conversation::REWORK_EFFECT, AccessibleRole::Text);
+    // The result's actions show, off with why.
+    for label in ["Review changes", "Ask about result…", "Return for rework"] {
+        let action = one(&shell, label, AccessibleRole::Button);
+        assert_eq!(action.accessible_enabled(), Some(false), "{label}");
+    }
 }
 
 #[test]
@@ -458,8 +509,9 @@ fn rows_present_on_open_stand_still_and_a_later_row_reveals() {
         one(&shell, "h:m1", AccessibleRole::ListItem).size().height,
         height
     );
+    // The new row is recorded after the dispatches, so it ends the feed.
     let mut expected = feed_keys();
-    expected.insert(4, "h:m7");
+    expected.push("h:m7");
     assert_eq!(shell.conversation_keys(), expected);
 }
 
@@ -485,6 +537,252 @@ fn a_conversation_not_read_yet_shows_the_loading_skeleton() {
     );
     // The composer is there while the history loads.
     one(&shell, "Composer", AccessibleRole::Groupbox);
+
+    // Once its history and the task's facts are both read, the page is shown as a fresh
+    // opening (its current result, else its latest entry), as the webview reveals once
+    // the facts are read; the history alone keeps the place it opened at.
+    let serial = w.get_conversation().open_serial;
+    let mut held = KeyedRows::default();
+    let changes = held
+        .reconcile(
+            [seed::row("n1", "user", "Start with the login form.")]
+                .into_iter()
+                .map(|row| (row.key.clone(), row)),
+        )
+        .unwrap();
+    shell.accept(&Event::Store(Box::new(StoreChanges {
+        history: Some((seed::execution("alpha", "t1"), changes)),
+        ..StoreChanges::default()
+    })));
+    advance(0);
+    assert_eq!(w.get_conversation().state, ConvState::Ready);
+    assert_eq!(w.get_conversation().open_serial, serial);
+    // The task's facts arrive with its result.
+    let held: Vec<_> = seed::demo()
+        .overlays
+        .into_iter()
+        .filter(|(project, _)| project == "alpha")
+        .map(|(_, overlay)| (overlay.task_id.clone(), overlay))
+        .collect();
+    let mut overlays = KeyedRows::default();
+    overlays.reconcile(held.clone()).unwrap();
+    let mut later = held;
+    let mut fact = seed::result_overlay("t1", "review", 1, "Fixed the login form.", &[]);
+    fact.execution_id = Some(seed::execution("alpha", "t1").execution_id);
+    later.push((fact.task_id.clone(), fact));
+    shell.accept(&Event::Store(Box::new(StoreChanges {
+        board: Some(workspace_client_core::store::BoardChanges {
+            project: seed::execution("alpha", "t1").task.project,
+            tasks: KeyedRows::default().reconcile(std::iter::empty()).unwrap(),
+            sprints: KeyedRows::default().reconcile(std::iter::empty()).unwrap(),
+            overlays: overlays.reconcile(later).unwrap(),
+            metadata_changed: false,
+        }),
+        ..StoreChanges::default()
+    })));
+    advance(0);
+    assert!(w.get_conversation().result.present);
+    assert_eq!(w.get_conversation().open_serial, serial + 1);
+    // Later reads of the same conversation keep its place.
+    shell.refresh();
+    advance(0);
+    assert_eq!(w.get_conversation().open_serial, serial + 1);
+}
+
+#[test]
+fn result_scroll_alignment_when_the_overlay_follows_history() {
+    opens_at_the_result(false);
+}
+
+#[test]
+fn result_scroll_alignment_when_the_overlay_precedes_history() {
+    opens_at_the_result(true);
+}
+
+#[test]
+fn a_late_result_overlay_reveals_the_card_once() {
+    let shell = open(960., 540.);
+    shell.open_href("/m/local/t/t1");
+    advance(0);
+    let w = shell.window();
+    let execution = seed::execution("alpha", "t1");
+    let held: Vec<_> = seed::demo()
+        .overlays
+        .into_iter()
+        .filter(|(project, _)| project == "alpha")
+        .map(|(_, overlay)| (overlay.task_id.clone(), overlay))
+        .collect();
+    let mut overlays = KeyedRows::default();
+    overlays.reconcile(held.clone()).unwrap();
+    let board = |overlays: workspace_client_core::diff::ChangeSet<_, _>| {
+        Event::Store(Box::new(StoreChanges {
+            board: Some(workspace_client_core::store::BoardChanges {
+                project: execution.task.project.clone(),
+                tasks: KeyedRows::default().reconcile(std::iter::empty()).unwrap(),
+                sprints: KeyedRows::default().reconcile(std::iter::empty()).unwrap(),
+                overlays,
+                metadata_changed: false,
+            }),
+            ..StoreChanges::default()
+        }))
+    };
+    // The task's facts without a result yet, then a long history.
+    let bare: workspace_client_core::model::TaskOverlay =
+        serde_json::from_value(serde_json::json!({
+            "taskId": "t1", "executionId": execution.execution_id, "status": "working"
+        }))
+        .unwrap();
+    let mut later = held.clone();
+    later.push((bare.task_id.clone(), bare));
+    shell.accept(&board(overlays.reconcile(later).unwrap()));
+    advance(0);
+    let mut rows = KeyedRows::default();
+    let changes = rows
+        .reconcile((0..200).map(|n| {
+            let row = seed::row(&format!("n{n}"), "assistant", &format!("Step {n}."));
+            (row.key.clone(), row)
+        }))
+        .unwrap();
+    shell.accept(&Event::Store(Box::new(StoreChanges {
+        history: Some((execution.clone(), changes)),
+        ..StoreChanges::default()
+    })));
+    advance(0);
+    advance(300);
+    assert!(!w.get_conversation().result.present);
+    // Then the result: the page still stands where it opened, so it goes to the result.
+    let checks: Vec<(String, &str)> = (0..12)
+        .map(|n| (format!("Device check {n}"), "not_run"))
+        .collect();
+    let checks: Vec<(&str, &str)> = checks.iter().map(|(name, o)| (name.as_str(), *o)).collect();
+    let mut fact = seed::result_overlay("t1", "review", 1, "Fixed the login form.", &checks);
+    fact.execution_id = Some(execution.execution_id.clone());
+    let mut later = held;
+    later.push((fact.task_id.clone(), fact));
+    shell.accept(&board(overlays.reconcile(later).unwrap()));
+    advance(0);
+    advance(300);
+    let card = ElementHandle::find_by_accessible_label(w, "Result v1")
+        .find(|e| e.accessible_role() == Some(AccessibleRole::Groupbox))
+        .expect("the result card");
+    let meta = one(
+        &shell,
+        w.get_conversation().result.meta.as_str(),
+        AccessibleRole::Text,
+    );
+    let top = meta.absolute_position().y;
+    assert_eq!(
+        top - card.absolute_position().y,
+        32.,
+        "timeline result margin"
+    );
+    assert_eq!(top, 90., "visible result starts 8 px below the tab strip");
+    // Away from the end, `Latest` (`.new-pill`, 26 px) waits above the dock; a press
+    // goes to the end and it leaves.
+    let latest = one(&shell, "Latest", AccessibleRole::Button);
+    assert_eq!(latest.size().height, 26.);
+    let composer = one(&shell, "Composer", AccessibleRole::Groupbox);
+    assert_eq!(
+        latest.absolute_position().y + 26. + 8.,
+        composer.absolute_position().y,
+        "8 px above the dock"
+    );
+    click(&latest);
+    advance(0);
+    assert!(shown(&shell, "Latest", AccessibleRole::Button).is_empty());
+    assert!(card.absolute_position().y < 0.);
+}
+
+#[test]
+fn latest_shows_only_while_the_feed_is_away_from_its_end() {
+    // The seeded t3 fits a tall window: its page stands at its end, so no `Latest`.
+    let shell = open(1280., TALL);
+    shell.open_href("/m/local/t/t3");
+    advance(300);
+    assert!(shown(&shell, "Latest", AccessibleRole::Button).is_empty());
+}
+
+/// Opens t1 before anything of it is read, then reads a long history and the task's
+/// facts with a tall result, in either order.
+fn opens_at_the_result(facts_first: bool) {
+    let shell = open(960., 540.);
+    shell.open_href("/m/local/t/t1");
+    advance(0);
+    let w = shell.window();
+    let rows: Vec<_> = (0..1200)
+        .map(|n| {
+            seed::row(
+                &format!("n{n}"),
+                if n % 2 == 0 { "user" } else { "assistant" },
+                &format!("Message {n} about the login form."),
+            )
+        })
+        .collect();
+    let mut held = KeyedRows::default();
+    let changes = held
+        .reconcile(rows.into_iter().map(|row| (row.key.clone(), row)))
+        .unwrap();
+    let history = Event::Store(Box::new(StoreChanges {
+        history: Some((seed::execution("alpha", "t1"), changes)),
+        ..StoreChanges::default()
+    }));
+    // The task's facts arrive with its result: once both are read the page goes to the
+    // result's head (session.tsx reveals the current result once the facts are read).
+    let held_overlays: Vec<_> = seed::demo()
+        .overlays
+        .into_iter()
+        .filter(|(project, _)| project == "alpha")
+        .map(|(_, overlay)| (overlay.task_id.clone(), overlay))
+        .collect();
+    let mut overlays = KeyedRows::default();
+    overlays.reconcile(held_overlays.clone()).unwrap();
+    let mut later = held_overlays;
+    // A result taller than the page, so its head can be brought under the tab strip.
+    let checks: Vec<(String, &str)> = (0..12)
+        .map(|n| (format!("Device check {n}"), "not_run"))
+        .collect();
+    let checks: Vec<(&str, &str)> = checks.iter().map(|(name, o)| (name.as_str(), *o)).collect();
+    let mut fact = seed::result_overlay("t1", "review", 1, "Fixed the login form.", &checks);
+    fact.execution_id = Some(seed::execution("alpha", "t1").execution_id);
+    later.push((fact.task_id.clone(), fact));
+    let facts = Event::Store(Box::new(StoreChanges {
+        board: Some(workspace_client_core::store::BoardChanges {
+            project: seed::execution("alpha", "t1").task.project,
+            tasks: KeyedRows::default().reconcile(std::iter::empty()).unwrap(),
+            sprints: KeyedRows::default().reconcile(std::iter::empty()).unwrap(),
+            overlays: overlays.reconcile(later).unwrap(),
+            metadata_changed: false,
+        }),
+        ..StoreChanges::default()
+    }));
+    let (first, second) = if facts_first {
+        (facts, history)
+    } else {
+        (history, facts)
+    };
+    shell.accept(&first);
+    advance(0);
+    advance(300);
+    shell.accept(&second);
+    advance(0);
+    advance(300);
+    assert!(w.get_conversation().result.present);
+    // The card is taller than the page, so it is found whether or not it fits.
+    let card = ElementHandle::find_by_accessible_label(w, "Result v1")
+        .find(|e| e.accessible_role() == Some(AccessibleRole::Groupbox))
+        .expect("the result card");
+    let meta = one(
+        &shell,
+        w.get_conversation().result.meta.as_str(),
+        AccessibleRole::Text,
+    );
+    let top = meta.absolute_position().y;
+    assert_eq!(
+        top - card.absolute_position().y,
+        32.,
+        "timeline result margin"
+    );
+    assert_eq!(top, 90., "visible result starts 8 px below the tab strip");
 }
 
 #[test]
@@ -494,9 +792,11 @@ fn escape_closes_a_sheet_over_the_conversation() {
     advance(300);
     let w = shell.window();
     let width = w.get_laid_out_conversation();
-    click(&one(&shell, "Inspector", AccessibleRole::Button));
+    // A task's band offers the work panel's toggle (TaskWorkToggle), not the Inspector's.
+    assert!(shown(&shell, "Inspector", AccessibleRole::Button).is_empty());
+    click(&one(&shell, "Work panel", AccessibleRole::Button));
     advance(400);
-    assert_eq!(w.get_inspector_presentation(), P::Sheet);
+    assert_eq!(w.get_detail_presentation(), P::Sheet);
     assert!(w.get_sheet_presented());
     // The conversation keeps its width under the sheet.
     assert_eq!(w.get_laid_out_conversation(), width);
@@ -504,5 +804,48 @@ fn escape_closes_a_sheet_over_the_conversation() {
     advance(400);
     assert!(!w.get_sheet_presented());
     assert_eq!(w.get_page(), ShellPage::Conversation);
-    one(&shell, "Composer", AccessibleRole::Groupbox);
+    // The question waits, so the dock shows the folded composer.
+    one(&shell, "Task composer", AccessibleRole::Groupbox);
+}
+
+/// A task's title band (`TaskActions` and `BandActions` in the webview): Answer while
+/// its question waits, a plain primary button without the New task chevron, then the
+/// task's Git action, Commit, off with its reason, and the task menu.
+#[test]
+fn a_waiting_task_band_offers_answer_then_commit() {
+    let shell = open(1280., 800.);
+    shell.open_href("/m/local/t/t3");
+    advance(300);
+    let w = shell.window();
+    assert_eq!(w.get_next_action_label(), view::ANSWER);
+    let answer = one(&shell, "Answer", AccessibleRole::Button);
+    assert!(answer.absolute_position().y < 44.);
+    assert!(shown(&shell, "New task or sprint", AccessibleRole::Button)
+        .into_iter()
+        .all(|b| b.absolute_position().y >= 44.));
+    let commit = one(&shell, "Commit…", AccessibleRole::Button);
+    assert_eq!(commit.accessible_enabled(), Some(false));
+    assert!(commit
+        .accessible_description()
+        .is_some_and(|d| d.contains("not in the native app")));
+    let menu = one(&shell, "Task actions", AccessibleRole::Button);
+    // `.task-changes-toggle` leads `.tb-actions`: 28 px, off with why (the Changes
+    // view is not native yet); no count while the native app does not know it.
+    let changes = one(&shell, "Changes", AccessibleRole::Button);
+    assert_eq!(changes.size().height, 28.);
+    assert_eq!(changes.accessible_enabled(), Some(false));
+    assert!(changes
+        .accessible_description()
+        .is_some_and(|d| d.contains("not in the native app")));
+    // `.tb-actions`: 6 px apart, in this order.
+    let end = |e: &ElementHandle| e.absolute_position().x + e.size().width;
+    assert_eq!(answer.absolute_position().x, end(&changes) + 6.);
+    assert_eq!(commit.absolute_position().x, end(&answer) + 6.);
+    assert!(menu.absolute_position().x >= end(&commit) + 6.);
+    click(&answer);
+    assert_eq!(shell.href(), "/m/local/t/t3", "Answer stays on the task");
+    // A task without a waiting question keeps no next action.
+    shell.open_href("/m/local/t/t1");
+    advance(300);
+    assert_eq!(w.get_next_action_label(), "");
 }

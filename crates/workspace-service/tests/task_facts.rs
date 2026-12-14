@@ -721,9 +721,11 @@ async fn local_containment_checks_content_without_altering_real_git_state() {
     f.git(&["commit", "-m", "owner squash"]);
     let facts = read().await.unwrap();
     assert_eq!(facts["ok"], true, "{facts}");
+    // main gained "owner squash" after cw/task was created, so the target is one
+    // commit ahead (integrationFacts.behindTarget, counted when facts are read).
     assert_eq!(
         facts["result"]["tasks"]["t1"]["integrationFacts"],
-        json!({"targetBranch":"main","alreadyInTarget":true,"pushStatus":null})
+        json!({"targetBranch":"main","alreadyInTarget":true,"behindTarget":1,"pushStatus":null})
     );
     assert_eq!(
         fs::read(f.root.join(".git/worktrees/tree/index")).unwrap(),

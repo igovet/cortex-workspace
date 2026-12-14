@@ -230,6 +230,7 @@ pub(crate) fn settle(
             let mut product = settings::read_json(&path, json!({"tasks":{}, "sprints":[]}))?;
             super::sprint_materialize::resolve_publication(&project, &mut product)?;
             let sprint = r["sprintId"].as_str().unwrap_or_default();
+            settings::idle(state, &project, sprint, &_lock)?;
             let index = sprint_live::sprint_index(&product, &project, sprint)?;
             let snapshot = sprint_live::load(store, &product, &project, index, true)?;
             if snapshot.sprint["runMode"] != "automatic"
@@ -849,21 +850,32 @@ pub(crate) fn submit(
     if let Err(CoreError::Refused(code)) =
         store.write(|db| sprint_impact::check_submission(db, runtime, trigger))
     {
-        return Ok(refused(refuse(code, match code {
-            "sprint_impact_not_expected" => "No sprint impact check is open for this task.".to_owned(),
-            "sprint_impact_trigger_stale" => {
-                // Name the open check's trigger: the owner event number (not the event that recorded the check).
-                let current = store.read(|db| sprint_impact::pending(db, runtime)).ok().flatten();
-                match current {
+        return Ok(refused(refuse(
+            code,
+            match code {
+                "sprint_impact_not_expected" => {
+                    "No sprint impact check is open for this task.".to_owned()
+                }
+                "sprint_impact_trigger_stale" => {
+                    // Name the open check's trigger: the owner event number (not the event that recorded the check).
+                    let current = store
+                        .read(|db| sprint_impact::pending(db, runtime))
+                        .ok()
+                        .flatten();
+                    match current {
                     Some(current) => format!(
                         "The open sprint impact check is for owner event {current}{}; pass trigger {current} (the owner event number, not the number of the check-required event). Reread the current sprint context before resubmitting.",
                         if trigger.is_none() { " and trigger was omitted" } else { "" }
                     ),
                     None => "A newer owner change requires the check; use the trigger named in the newest prompt.".to_owned(),
                 }
-            }
-            _ => "Submit the verdict from a planning or reconciling turn with no worker running.".to_owned(),
-        })));
+                }
+                _ => {
+                    "Submit the verdict from a planning or reconciling turn with no worker running."
+                        .to_owned()
+                }
+            },
+        )));
     }
     let changes = args["changes"].as_array().cloned().unwrap_or_default();
     if args["verdict"] == "unchanged" {
@@ -1173,6 +1185,9 @@ fn apply(
             Change::Cancel { .. } => {}
         }
     }
+    if !added.is_empty() {
+        sprint_materialize::before_adding_members(&mut product["sprints"][index]);
+    }
     if let Some(roster) = product["sprints"][index]["taskIds"].as_array_mut() {
         roster.extend(added.iter().map(|id| json!(id)));
     }
@@ -1219,7 +1234,7 @@ fn apply(
         &store_root,
         &sprint_id,
         &token,
-        &prior["sprints"][index]["taskIds"],
+        &prior["sprints"][index],
         &added,
         previous_tasks,
         draft_versions,

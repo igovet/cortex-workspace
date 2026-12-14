@@ -80,8 +80,12 @@ pub(super) async fn run_archive(
         None => None,
     };
     let _lock = Lock::new(state, "machine.lock")?;
+    settings::idle(state, project, task, &_lock)?;
     let mut product = super::native::product(state, project)?;
     let saved = &product["tasks"][task];
+    if let Some(id) = saved["sprintId"].as_str() {
+        settings::idle(state, project, id, &_lock)?;
+    }
     if truth(&saved["purged"]) {
         return Err(refuse("invalid_task", "Unknown task."));
     }
@@ -822,12 +826,14 @@ pub async fn run(
             record["purgeBlocker"] = Value::Null;
         }
         "sprint" => {
+            let sprint_id = string(p, "sprintId")?;
+            settings::idle(state, project, sprint_id, &_lock)?;
             let index = product["sprints"]
                 .as_array()
                 .and_then(|s| s.iter().position(|s| s["id"] == p["sprintId"]))
                 .ok_or_else(|| refuse("unknown_sprint", "Unknown sprint."))?;
             let mut sprint = product["sprints"][index].clone();
-            if truth(&sprint["archivedAt"]) {
+            if !super::sprint_live::open_sprint(&sprint) {
                 return Err(refuse(
                     "sprint_closed",
                     "This sprint is closed. Create the task outside it.",
@@ -881,6 +887,9 @@ pub async fn run(
                 Some(_) => return Err(refuse("invalid_request", "A task title must be text.")),
             };
             let planning = truth(&p["planning"]);
+            let shared_link = super::sprint_materialize::shared_worktree(&sprint)
+                .filter(|_| !planning && !members.contains(&json!(task)))
+                .map(|options| (options, sprint.clone(), saved_task.then(|| record.clone())));
             let existing = record["sprintId"] == sprint["id"]
                 && record.get("dependencies").unwrap_or(&empty) == &json!(deps)
                 && truth(&record["planning"]) == planning
@@ -897,12 +906,8 @@ pub async fn run(
                     record["titleState"] = json!("generated");
                 }
                 if !members.contains(&json!(task)) && !truth(&p["planning"]) {
+                    super::sprint_materialize::before_adding_members(&mut sprint);
                     sprint["taskIds"].as_array_mut().unwrap().push(json!(task));
-                    if sprint["queueState"] == "complete" {
-                        sprint["queueState"] = json!("paused");
-                        sprint["pauseReason"] =
-                            json!("New task added. Continue the queue when ready.");
-                    }
                 }
                 if record.get("targetBranch").is_none() || truth(&record["targetInherited"]) {
                     record["targetBranch"] = sprint["targetBranch"].clone();
@@ -912,7 +917,9 @@ pub async fn run(
             product["sprints"][index] = sprint;
             product["tasks"][task] = record;
             if let Some(store) = context::open(root, OpenMode::RuntimeValidate)? {
-                store
+                let path = product_path(state, project)?;
+                let mut staged = false;
+                let result = store
                     .write(|db| {
                         let (execution, user_title, selected_branch): (Option<String>, Option<String>, bool) = db.query_row(
                             "SELECT t.execution_id, json_extract(o.options_json, '$.draftTitle'),
@@ -937,11 +944,22 @@ pub async fn run(
                             product["tasks"][task]["title"] = json!(title);
                             product["tasks"][task]["titleState"] = json!("user");
                         }
-                        settings::write_json(
-                            &product_path(state, project)
-                                .map_err(|e| cortex_core::CoreError::Refused(e.code))?,
-                            &product,
-                        )
+                        if let Some((options, prior, previous)) = &shared_link {
+                            let token = format!("sprint-link-{}",settings::unique());
+                            let fingerprint = super::sprint_materialize::stage_draft_link(
+                                &mut product, &root.to_string_lossy(), prior, &token, task, previous.as_ref(),
+                            );
+                            db.execute(
+                                "INSERT INTO workspace_task_options(task_id,options_json)
+                                 VALUES (?1,json_object('checkout',json_object('kind','worktree'),'sprintWorktree',json(?2)))
+                                 ON CONFLICT(task_id) DO UPDATE SET options_json=json_set(options_json,
+                                 '$.checkout',json_object('kind','worktree'),'$.sprintWorktree',json(?2))",
+                                (task, options.to_string()),
+                            )?;
+                            super::sprint_materialize::record_revision_receipt(db,project,&crate::actor(),&token,&fingerprint)?;
+                            staged = true;
+                        }
+                        settings::write_json(&path, &product)
                         .map_err(|e| cortex_core::CoreError::Refused(e.code))?;
                         Ok(())
                     })
@@ -957,7 +975,17 @@ pub async fn run(
                         } else {
                             context::core(e)
                         }
-                    })?;
+                    });
+                if staged {
+                    super::sprint_materialize::finish_revision(
+                        &store,
+                        &path,
+                        project,
+                        &mut product,
+                        result.is_ok(),
+                    )?;
+                }
+                result?;
             } else {
                 if !saved_task {
                     return Err(refuse("invalid_task", "Unknown task."));

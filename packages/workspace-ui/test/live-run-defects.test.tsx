@@ -3,7 +3,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { emptySession, emptyWorkspace, LOCAL_MACHINE_ID, type ResultQaPort, type SideChatEntry, type Decision, type Task, type TimelineEntry, type Worker, type WorkspaceState } from "@cortex/workspace-domain";
 import { Workspace } from "../src";
 import { conversationOf } from "../src/port/history";
-import { editDiff, STEP_PREFIX, viewOfText } from "../src/tool-names";
+import { editDiff, isProjectRoot, STEP_PREFIX, viewOfText } from "../src/tool-names";
 import { flush, projection, scriptedPort, withTask } from "./support";
 
 // Defects seen in a paid live run of the dev build in a real window: edit rows without a diff, two messages run together,
@@ -37,6 +37,30 @@ async function mount(state: WorkspaceState, path = `/m/${LOCAL_MACHINE_ID}/t/t`,
 }
 const openFold = async () => { document.querySelector<HTMLButtonElement>(".timeline button.fold")!.click(); await settle(); };
 const stepRow = (label: string, scope = ".timeline") => [...document.querySelectorAll<HTMLElement>(`${scope} .step-row`)].find(r => r.querySelector(".step-l")?.textContent === label)!;
+
+it("shows nested paths before opening the shared script detail and never repeats the calls", async () => {
+  const script = STEP_PREFIX + JSON.stringify({
+    title: "worker-code-reviewer: execute", kind: "other", script: true, callId: "script-1", status: "completed",
+    input: JSON.stringify({ code: "return 1;" }),
+    calls: [
+      { tool: "project_read", path: "src/a.rs", source: "linked" },
+      { tool: "project_read", path: "src/b.rs", source: "linked" },
+      { tool: "project_read", source: "script" },
+      { tool: "command_run", command: "TOKEN=private-value check", source: "script" },
+    ],
+  });
+  await mount(world([{ id: "history:f:1", kind: "fold", text: "Read 2 files", steps: [script] }]));
+  await openFold();
+  const toggle = stepRow("Read");
+  expect([...toggle.querySelectorAll(".step-t")].map(el => el.textContent)).toEqual([
+    "src/a.rs", "src/b.rs", "Path unavailable", "TOKEN=[REDACTED] check",
+  ]);
+  expect(toggle.querySelectorAll(".step-r")).toHaveLength(2);
+  expect(toggle.textContent).not.toContain("Ran a script");
+  toggle.click(); await settle();
+  expect(document.querySelectorAll(".timeline .ws-script-calls > span")).toHaveLength(4);
+  expect(document.querySelector(".timeline .step-sub")?.textContent).toContain("return 1;");
+});
 
 // claude-agent-acp names a write's call first and sends its input in later untitled updates; the history merges them by call id.
 const claudeWrite = [
@@ -142,6 +166,12 @@ it("names a read of the project root in words and opens Code on it", async () =>
   link.click(); await settle();
   expect(location.pathname).toBe(`/m/${LOCAL_MACHINE_ID}/t/t/code`);
   expect(document.querySelector(".step-sub [role=alert]")).toBeNull();
+});
+
+it("does not relabel the host filesystem root as the project root", () => {
+  expect(isProjectRoot(".")).toBe(true);
+  expect(isProjectRoot("./")).toBe(true);
+  expect(isProjectRoot("/")).toBe(false);
 });
 
 it("says why the runtime refused a change, in words, on the failed row", async () => {

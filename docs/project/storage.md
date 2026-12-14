@@ -21,6 +21,20 @@ canonical project basename and the first 32 hexadecimal characters of the
 SHA-256 of the canonical project path. There is a separate directory for each
 project, and Dev opens only its own channel.
 
+The service tracks scheduler ownership by logical project, channel and store
+location. A linked registration cannot use another checkout's live runtime.
+It reports `scheduler_owner_busy` while the local owner is opening or active.
+The supervisor queues at most one retry per registration and skips known
+local conflicts until the owner is gone. Removing a registration detaches
+it without stopping live work. Adding that checkout again restores its
+identity and requires explicit activation before automatic recovery resumes.
+
+Registry writers serialize marker checks and publication separately from
+runtime status reads. A writer compares the registry under its file lock
+with the snapshot it edited. A changed snapshot fails with `registry_changed`.
+After atomic replacement the service updates its in-memory view even if
+syncing the parent directory fails, and reports the durability error.
+
 For a home store, the project keeps a private `<project>/.cortex/cortex.sqlite3` location marker
 (or the same name under `.cortex-dev`). It is a small SQLite file that binds
 the project, channel and store identity to the home database. It carries no
@@ -422,12 +436,25 @@ runs below.
 
 ## Runtime indexes and offloaded worker activity
 
+During ordinary desktop activation the fenced executor initializes the store
+once. An existing project-local database can require a preliminary relocation
+and cleanup pass. A transient access conflict during executor startup has a
+two-second retry budget with backoff. The scheduler ownership check remains
+exclusive. No command, task recovery or worker launch is retried by this path.
+
 Conversation worker dispatches use the additive `trusted_channels_by_worker_attempt` and `runtime_events_configured_channel` indexes to find the configured route of the exact attempt. Initializing opens install them in the existing format; inspection and read-only opens leave the store untouched. When either index is absent, that historical route is unconfirmed until an initializing open installs them. The lookup excludes malformed event JSON. Historical worker roles use the native delivery index and the exact assignment and attempt. The additive `runtime_events_worker_outcome` index covers runtime-authored completion and failure events for that same identity. A native terminal update advances the conversation cursor so an open view updates the original row in place.
 
 The history projection also reads `ATTEMPT_ENDED` through the event type
 index and requires both the original attempt and assignment. Older dispatches
 can show their recorded interruption or failure even if they precede the
 terminal update marker.
+
+OpenCode script rows use the additive `runtime_events_code_mode` index to find
+commands, report reads and writes by task, channel and time range. The reader
+requires one configured channel for the exact attempt. When the indexes are
+absent on an older read-only store, the script retains its unconfirmed literal
+hints. A worker page suppresses a repeated command only when the step identifies
+a broker receipt on the same attempt. Failed steps remain visible.
 
 The `runtime_events_settled_channel_time` partial index covers settled native
 turns by task, channel and timestamp. The transcript writer compares the latest
@@ -452,7 +479,50 @@ source reader use the same lookup. A writable initializing open installs the
 index on format 12, and older stores without the index still return the stored
 questions.
 
+Command recovery looks up `NATIVE_COMMAND_FINISHED` by task and command
+reference using `runtime_events_finished_ref`. It reads up to two matches
+to detect duplicates. When a finish exists, recovery checks that the reference
+belongs to exactly one command in `runtime_requests` and that the channel and
+request key match. The write transaction rechecks the observed receipt before
+settling a lost launch. A newly bound supervisor keeps its receipt. A prior
+finish supplies any recorded exit code without appending another finish event.
+
 The runtime adds `runtime_events_type` on `runtime_events(type, task_id, id)` and `capacity_by_attempt` on `capacity_reservations(attempt_id)`. It also adds `runtime_events_by_tool_call_ref` on `runtime_events(task_id, json_extract(payload_json,'$.tool_call_ref'), type, id)` and the partial `runtime_events_finished_ref` on `runtime_events(task_id, json_extract(payload_json,'$.receipt.tool_call_ref'), id) WHERE type='NATIVE_COMMAND_FINISHED'`, so a tool-call or command-receipt lookup in one task no longer parses every `TOOL_COMPLETED`, `TOOL_AUTHORIZED`, `COMMAND_*` or `NATIVE_COMMAND_*` payload of that task (the first writable open builds them under the exclusive access lock; a lookup that can end on a missing reference took seconds on a large store before). The saved-engine-retry notice read in the board projection names `assignment_ref IS NULL`, so it uses `task_events_by_assignment` instead of parsing every worker-activity `progress` payload. The initializing schema also adds `task_events_by_activity_ref` on `task_events(task_id, json_extract(payload_json,'$.activity_ref'), id)` and `runtime_requests_by_operation` on `runtime_requests(task_id, actor, operation)`, and `host_updates_by_call` on `host_updates(session_id, json_extract(update_json,'$.toolCallId'), seq)` for updates whose `update_json` is valid JSON. The conversation history and coordinator pages find a tool call's earlier updates through `host_updates_by_call`; their lookups name the same `json_valid(update_json)` condition so SQLite can use the partial index. A malformed update is still stored and is never evaluated by it. Worker split-tool lookups use unary `+` on assignment and ordering expressions so SQLite chooses the activity index without `ANALYZE`. These are `CREATE INDEX IF NOT EXISTS` statements in the initializing schema. A writable `OpenMode::Initialize` open therefore installs them on an existing format-12 database, without a format change. Inspection and non-initializing opens never install them. The install runs inside that open's exclusive `.access.lock` and its `BEGIN IMMEDIATE` schema transaction, so a missing index is built once, the first time the runtime writer opens the project. Store validation checks the header, table groups and columns, never indexes. A store without one of these indexes is therefore still accepted, and its lookups are only slower. A store that has them is accepted by a binary whose schema predates them. The same install adds `host_transcript_by_message` on `host_transcript(session_id, kind, message_id)` once the `message_id` column exists, so it is also built when a format-11 store is upgraded. A worker page reads that worker's narration (agent messages whose identity starts with `{attempt}:`) as the range [`{attempt}:`, `{attempt};`) through it, instead of walking every message of the session once per worker. After the install, every initializing open runs SQLite's `PRAGMA optimize=0x10002` with `analysis_limit=1000`: it writes planner statistics (`sqlite_stat1`) for a table never analyzed or grown many times over since, sampling a bounded number of rows, so its cost does not grow with the store. It runs under the same exclusive `.access.lock` in SQLite's own transaction. Read-only and inspection opens neither build the indexes nor write statistics; they accept a store with or without them. On a private copy of a 191 MB release store, the first initializing open built the index and the statistics in 116 ms and 41 ms. No `VACUUM` runs on open: it would rewrite the whole file under the exclusive lock while every read waits, and that store had no free pages to reclaim. Task retention keeps its own `VACUUM`.
+
+Task options keep one canonical full-options contract. Board, catalogue and
+roster reads use a hot metadata projection that removes the attachment list
+before parsing or serializing the frequently read fields. A complete options
+read still returns the same full object as before, including attachments. This
+is a read-path optimization rather than a second public options shape or a
+storage migration; read-only and inspection opens remain non-mutating.
+
+The event log is authoritative. The [runtime read projection](../../crates/cortex-core/src/read_model.rs)
+caches the last event ID, a continuation summary and the completed-result
+count for each task. The insert trigger advances an existing row only from
+the immediately preceding event for that task. A later event cannot conceal
+a gap. Writable initialization removes orphan rows and rebuilds missing or
+inconsistent entries selectively. Deleting a task removes its row. Read-only
+and legacy opens leave the cache untouched.
+
+Recovery checks the event watermark and matches a cached continuation to
+the original task, event ID, event type and payload bytes. A bounded result
+count can use the cache only at its recorded completion event. An unbounded
+count requires the current event tail. When these checks fail or the cache
+is unavailable, readers query the event log.
+
+The worker roster query materializes the task's relevant runtime events once and pre-extracts identity fields before joining current provisioning rows. It retains the current-node and historical-attempt branches, exact attempt and assignment binding, bounded ordering and the existing 1001-row cap. Command details likewise materialize unique broker and command-reference sets before joining event rows. These changes reduce repeated JSON extraction without removing audit events or changing the order exposed to the client. A stale or incomplete read remains subject to the normal bounded cursor and evidence rules.
+
+For a nonempty worker roster, the service looks up routes and refusals in
+two queries scoped to that task. Configured routes match both assignment
+and attempt. Refusals are grouped by attempt, with missing items taken
+from its last refusal.
+
+Storage timing counters are opt-in. Setting `CORTEX_SQL_TELEMETRY=1` before the
+process first touches a store records aggregate queue-wait, SQLite and commit
+durations for read and write lanes, plus counts over a fixed 25 ms slow threshold.
+`cortex_core::store::telemetry::snapshot()` reads the bounded process-local
+aggregate. It retains no SQL text, task IDs, paths or request data. Calling
+`snapshot()` does not enable telemetry, and the normal process leaves it off.
 
 A read that an owner is waiting on never fails because Cortex itself holds the exclusive access lock. A project's migration or initialization (index install, `PRAGMA optimize`, format upgrade) can hold `.access.lock` for tens of seconds on a slow disk. Owner reads therefore open the store with `Store::open_waiting` (the Workspace service's `LiveReadOnly` opens in `machine/context.rs`, the native projection reader in `core_host.rs`, and the executor's read lanes), and a store opened that way keeps the same wait on every later `read`. The wait polls the shared lock with a growing back-off (10 ms up to 250 ms) in the calling thread, so it adds no threads beyond the existing read lanes, and it ends after `READ_ACCESS_WAIT` (10 minutes). Only a holder that outlasts that still yields `busy`; Workspace clients treat `busy` (and the "project store is busy" diagnostic) on a read as a waiting state, keeping the skeleton or last confirmed view and reading again, never as an error. Ordinary `Store::open` keeps the two-second wait, and mutations, retention and every writable open still refuse `busy` at once rather than queue.
 

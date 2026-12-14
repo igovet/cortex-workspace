@@ -56,14 +56,34 @@ fn an_evidence_free_capability_blocker_is_refused_twice_then_accepted() {
     let (_p, s) = fixture();
     let result = claim();
     // Completed reads and a refused result_submit of its own are no evidence.
-    update(&s, 1, json!({"sessionUpdate":"tool_call_update","toolCallId":format!("{ATTEMPT}:r1"),"status":"completed",
-        "rawInput":{"server":"cortex","tool":"project_read"}}));
-    update(&s, 2, json!({"sessionUpdate":"tool_call","toolCallId":format!("{ATTEMPT}:sub"),"title":"worker-general: mcp__cortex__result_submit"}));
-    update(&s, 3, json!({"sessionUpdate":"tool_call_update","toolCallId":format!("{ATTEMPT}:sub"),"status":"failed"}));
-    update(&s, 4, json!({"sessionUpdate":"tool_call_update","toolCallId":format!("{ATTEMPT}:sub2"),"status":"failed",
-        "rawInput":{"server":"cortex","tool":"result_submit"}}));
+    update(
+        &s,
+        1,
+        json!({"sessionUpdate":"tool_call_update","toolCallId":format!("{ATTEMPT}:r1"),"status":"completed",
+        "rawInput":{"server":"cortex","tool":"project_read"}}),
+    );
+    update(
+        &s,
+        2,
+        json!({"sessionUpdate":"tool_call","toolCallId":format!("{ATTEMPT}:sub"),"title":"worker-general: mcp__cortex__result_submit"}),
+    );
+    update(
+        &s,
+        3,
+        json!({"sessionUpdate":"tool_call_update","toolCallId":format!("{ATTEMPT}:sub"),"status":"failed"}),
+    );
+    update(
+        &s,
+        4,
+        json!({"sessionUpdate":"tool_call_update","toolCallId":format!("{ATTEMPT}:sub2"),"status":"failed",
+        "rawInput":{"server":"cortex","tool":"result_submit"}}),
+    );
     // Another attempt's failure is not this attempt's.
-    update(&s, 5, json!({"sessionUpdate":"tool_call_update","toolCallId":"xa_other:x","status":"failed"}));
+    update(
+        &s,
+        5,
+        json!({"sessionUpdate":"tool_call_update","toolCallId":"xa_other:x","status":"failed"}),
+    );
     assert!(refuse(&s, &result));
     // A blocker the runtime derived, another blocker kind, a cited failed check, a
     // refusal the service saw on the channel: never refused.
@@ -95,22 +115,77 @@ fn an_evidence_free_capability_blocker_is_refused_twice_then_accepted() {
 #[test]
 fn an_observed_failure_of_the_attempt_keeps_the_claim() {
     let observed: Vec<Box<dyn Fn(&cortex_core::Store)>> = vec![
-        Box::new(|s| update(s, 9, json!({"sessionUpdate":"tool_call_update","toolCallId":format!("{ATTEMPT}:exec"),
-            "status":"failed","_meta":{"cortexToolFailure":{"code":"broker_command_failed"}}}))),
-        Box::new(|s| s.write(|db| { lifecycle::event_tx(db, "t", "NATIVE_PERMISSION_DECIDED",
-            json!({"channel_id":"ch_w","decider":"runtime","outcome":{"optionId":"reject","outcome":"selected"}}))?; Ok(()) }).unwrap()),
-        Box::new(|s| s.write(|db| { lifecycle::event_tx(db, "t", "NATIVE_PERMISSION_CANCELLED",
-            json!({"channel_id":"ch_w","outcome":{"outcome":"cancelled"}}))?; Ok(()) }).unwrap()),
-        Box::new(|s| s.write(|db| { lifecycle::event_tx(db, "t", "NATIVE_COMMAND_DIAGNOSTIC",
-            json!({"channel_id":"ch_w","class":"invalid_cwd"}))?; Ok(()) }).unwrap()),
-        Box::new(|s| s.write(|db| {
-            lifecycle::event_tx(db, "t", "NATIVE_COMMAND_STARTED", json!({"channel_id":"ch_w","ref":"native-command:1"}))?;
-            lifecycle::event_tx(db, "t", "NATIVE_COMMAND_FINISHED", json!({"receipt":{"tool_call_ref":"native-command:1",
-                "observation":{"exit_code":127,"failure":null}}}))?; Ok(()) }).unwrap()),
-        Box::new(|s| s.write(|db| { db.execute("INSERT INTO runtime_requests VALUES ('t','k','ch_w','command_run','d',?)",
-            [json!({"complete":true,"receipt":{"exit_code":0,"failure":"sandbox_unavailable:bwrap"}}).to_string()])?; Ok(()) }).unwrap()),
-        Box::new(|s| s.write(|db| { lifecycle::event_tx(db, "t", "NATIVE_RESOURCE_WAITING",
-            json!({"assignment_ref":"a","reason":"memory_critical","wait_id":"w"}))?; Ok(()) }).unwrap()),
+        Box::new(|s| {
+            update(
+                s,
+                9,
+                json!({"sessionUpdate":"tool_call_update","toolCallId":format!("{ATTEMPT}:exec"),
+            "status":"failed","_meta":{"cortexToolFailure":{"code":"broker_command_failed"}}}),
+            )
+        }),
+        Box::new(|s| {
+            s.write(|db| { lifecycle::event_tx(db, "t", "NATIVE_PERMISSION_DECIDED",
+            json!({"channel_id":"ch_w","decider":"runtime","outcome":{"optionId":"reject","outcome":"selected"}}))?; Ok(()) }).unwrap()
+        }),
+        Box::new(|s| {
+            s.write(|db| {
+                lifecycle::event_tx(
+                    db,
+                    "t",
+                    "NATIVE_PERMISSION_CANCELLED",
+                    json!({"channel_id":"ch_w","outcome":{"outcome":"cancelled"}}),
+                )?;
+                Ok(())
+            })
+            .unwrap()
+        }),
+        Box::new(|s| {
+            s.write(|db| {
+                lifecycle::event_tx(
+                    db,
+                    "t",
+                    "NATIVE_COMMAND_DIAGNOSTIC",
+                    json!({"channel_id":"ch_w","class":"invalid_cwd"}),
+                )?;
+                Ok(())
+            })
+            .unwrap()
+        }),
+        Box::new(|s| {
+            s.write(|db| {
+                lifecycle::event_tx(
+                    db,
+                    "t",
+                    "NATIVE_COMMAND_STARTED",
+                    json!({"channel_id":"ch_w","ref":"native-command:1"}),
+                )?;
+                lifecycle::event_tx(
+                    db,
+                    "t",
+                    "NATIVE_COMMAND_FINISHED",
+                    json!({"receipt":{"tool_call_ref":"native-command:1",
+                "observation":{"exit_code":127,"failure":null}}}),
+                )?;
+                Ok(())
+            })
+            .unwrap()
+        }),
+        Box::new(|s| {
+            s.write(|db| { db.execute("INSERT INTO runtime_requests VALUES ('t','k','ch_w','command_run','d',?)",
+            [json!({"complete":true,"receipt":{"exit_code":0,"failure":"sandbox_unavailable:bwrap"}}).to_string()])?; Ok(()) }).unwrap()
+        }),
+        Box::new(|s| {
+            s.write(|db| {
+                lifecycle::event_tx(
+                    db,
+                    "t",
+                    "NATIVE_RESOURCE_WAITING",
+                    json!({"assignment_ref":"a","reason":"memory_critical","wait_id":"w"}),
+                )?;
+                Ok(())
+            })
+            .unwrap()
+        }),
     ];
     for (n, observe) in observed.iter().enumerate() {
         let (_p, s) = fixture();
@@ -121,11 +196,25 @@ fn an_observed_failure_of_the_attempt_keeps_the_claim() {
     // A command that succeeded and an allowed permission are no failures.
     let (_p, s) = fixture();
     s.write(|db| {
-        lifecycle::event_tx(db, "t", "NATIVE_PERMISSION_DECIDED",
-            json!({"channel_id":"ch_w","outcome":{"optionId":"allow-once","outcome":"selected"}}))?;
-        lifecycle::event_tx(db, "t", "NATIVE_COMMAND_STARTED", json!({"channel_id":"ch_w","ref":"native-command:2"}))?;
-        lifecycle::event_tx(db, "t", "NATIVE_COMMAND_FINISHED", json!({"receipt":{"tool_call_ref":"native-command:2",
-            "observation":{"exit_code":0,"failure":null}}}))?;
+        lifecycle::event_tx(
+            db,
+            "t",
+            "NATIVE_PERMISSION_DECIDED",
+            json!({"channel_id":"ch_w","outcome":{"optionId":"allow-once","outcome":"selected"}}),
+        )?;
+        lifecycle::event_tx(
+            db,
+            "t",
+            "NATIVE_COMMAND_STARTED",
+            json!({"channel_id":"ch_w","ref":"native-command:2"}),
+        )?;
+        lifecycle::event_tx(
+            db,
+            "t",
+            "NATIVE_COMMAND_FINISHED",
+            json!({"receipt":{"tool_call_ref":"native-command:2",
+            "observation":{"exit_code":0,"failure":null}}}),
+        )?;
         Ok(())
     })
     .unwrap();
@@ -138,10 +227,18 @@ fn an_observed_failure_of_the_attempt_keeps_the_claim() {
 fn an_evidence_free_failure_names_its_route_for_the_retry() {
     let (_p, s) = fixture();
     s.write(|db| {
-        lifecycle::event_tx(db, "t", "NATIVE_ROUTE_SELECTED",
-            json!({"assignment_ref":"a","node":"work","route_engine":"codex-acp","model":"gpt-x"}))?;
-        lifecycle::event_tx(db, "t", "WORKER_FAILED",
-            json!({"assignment_ref":"a","attempt_id":ATTEMPT,"result":claim()}))?;
+        lifecycle::event_tx(
+            db,
+            "t",
+            "NATIVE_ROUTE_SELECTED",
+            json!({"assignment_ref":"a","node":"work","route_engine":"codex-acp","model":"gpt-x"}),
+        )?;
+        lifecycle::event_tx(
+            db,
+            "t",
+            "WORKER_FAILED",
+            json!({"assignment_ref":"a","attempt_id":ATTEMPT,"result":claim()}),
+        )?;
         Ok(())
     })
     .unwrap();
@@ -153,7 +250,12 @@ fn an_evidence_free_failure_names_its_route_for_the_retry() {
     assert_eq!(routes[0]["model"], "gpt-x");
     // Once a failure of that attempt is observed the failure is genuine.
     s.write(|db| {
-        lifecycle::event_tx(db, "t", "NATIVE_COMMAND_DIAGNOSTIC", json!({"channel_id":"ch_w"}))?;
+        lifecycle::event_tx(
+            db,
+            "t",
+            "NATIVE_COMMAND_DIAGNOSTIC",
+            json!({"channel_id":"ch_w"}),
+        )?;
         Ok(())
     })
     .unwrap();

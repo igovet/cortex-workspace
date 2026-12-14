@@ -1,6 +1,6 @@
 use super::*;
 use crate::shell::seed::{self, demo, task};
-use workspace_client_core::client::SubmitError;
+use workspace_client_core::{client::SubmitError, model::WorkerStatus};
 
 fn seeded(seed: &Seed) -> ClientIndex {
     let mut client = ClientIndex::new("local", None);
@@ -69,6 +69,92 @@ fn seeded_boards_build_the_shared_index() {
         "Answer the schema question"
     );
     assert_eq!(client.machine().unwrap().name, "This computer");
+}
+
+#[test]
+fn a_live_worker_session_reaches_task_selectors_without_a_board_refresh() {
+    let mut seed = demo();
+    seed.conversations[0]
+        .2
+        .as_mut()
+        .expect("demo conversation session")
+        .workers[1]
+        .status = WorkerStatus::Working;
+
+    let mut client = seeded(&seed);
+    let view = client.task("t3").expect("schema task");
+    assert_eq!(view.running, 1);
+    assert!(!client.unseen(&seed.key("alpha"), "t:t3"));
+
+    // A session-only update must invalidate the selector mirror as soon as the
+    // reviewer disappears; the next board reply is not required to clear it.
+    let execution = seed::execution("alpha", "t3");
+    let mut settled = client
+        .conversation(&execution)
+        .and_then(|conversation| conversation.session.as_deref())
+        .expect("installed session")
+        .clone();
+    settled.workers.clear();
+    client.accept(&Event::Store(Box::new(StoreChanges {
+        session: Some(std::sync::Arc::new(settled)),
+        ..StoreChanges::default()
+    })));
+    assert_eq!(client.task("t3").expect("schema task").running, 0);
+    assert!(!client.unseen(&seed.key("alpha"), "t:t3"));
+}
+
+#[test]
+fn a_session_answer_retires_the_board_question_without_another_snapshot() {
+    let mut client = seeded(&demo());
+    let execution = seed::execution("alpha", "t3");
+    assert!(client.task("t3").unwrap().owner_decision.is_some());
+    let mut session = client
+        .conversation(&execution)
+        .unwrap()
+        .session
+        .as_deref()
+        .unwrap()
+        .clone();
+    session.decisions.clear();
+    client.accept(&Event::Store(Box::new(StoreChanges {
+        decisions_changed: Some(execution),
+        session: Some(Arc::new(session)),
+        ..StoreChanges::default()
+    })));
+    assert!(client.task("t3").unwrap().owner_decision.is_none());
+}
+
+#[test]
+fn reconnect_and_execution_replacement_discard_the_worker_mirror() {
+    let mut seed = demo();
+    seed.conversations[0].2.as_mut().unwrap().workers[1].status = WorkerStatus::Working;
+    let mut client = seeded(&seed);
+    let execution = seed::execution("alpha", "t3");
+    let project = &execution.task.project;
+    let tasks = &seed.boards[0].1;
+    client.accept(&Event::MachineReadsStarted {
+        new_connection: true,
+    });
+    client.accept(&seed.board_update("alpha", tasks));
+    assert_eq!(client.task("t3").unwrap().running, 0);
+    assert!(client.conversation(&execution).unwrap().session.is_none());
+    assert!(!client.unseen(project, "t:t3"));
+
+    client.accept(&Event::Store(Box::new(StoreChanges {
+        session: seed.conversations[0].2.clone().map(Arc::new),
+        ..StoreChanges::default()
+    })));
+    assert_eq!(client.task("t3").unwrap().running, 1);
+    let mut replaced = tasks.clone();
+    replaced[2].execution_id = Some("new-run".into());
+    client.accept(&seed.board_update("alpha", &replaced));
+    client.accept(&Event::Store(Box::new(StoreChanges {
+        session: seed.conversations[0].2.clone().map(Arc::new),
+        ..StoreChanges::default()
+    })));
+    assert_eq!(client.task("t3").unwrap().running, 0);
+    assert!(client.snapshot().projects[project].session(&execution).is_none());
+    assert!(client.conversation(&execution).is_none());
 }
 
 #[test]
@@ -228,6 +314,53 @@ fn a_new_change_is_unseen_until_its_row_is_opened_and_the_marks_are_kept() {
     // Without the stored marks the same state is the new baseline, also seen.
     let fresh = seeded(&later);
     assert!(!fresh.unseen(&alpha, "t:t1"));
+}
+
+#[test]
+fn a_lost_follow_retries_once_until_a_page_arrives() {
+    let mut client = seeded(&demo());
+    let execution = seed::execution("alpha", "t1");
+    for id in [1, 2, 3] {
+        assert!(client.want_follow(&execution));
+        client.accept(&Event::HistoryReady(SubscriptionId(id), execution.clone()));
+        if id == 2 {
+            let mut page = Seed::new("local");
+            page.conversations.push((
+                execution.clone(),
+                vec![seed::row("m1", "user", "First words")],
+                None,
+            ));
+            for event in page.conversation_events() {
+                client.accept(&event);
+            }
+        }
+        client.accept(&Event::HistoryEnded(
+            SubscriptionId(id),
+            Some(ClientError::Disconnected),
+        ));
+    }
+    assert!(!client.want_follow(&execution));
+}
+
+#[test]
+fn resync_reopens_only_the_follow_that_ended() {
+    let mut client = seeded(&demo());
+    let execution = seed::execution("alpha", "t1");
+    assert!(client.want_follow(&execution));
+    client.accept(&Event::HistoryReady(SubscriptionId(1), execution.clone()));
+    client.accept(&Event::Store(Box::new(StoreChanges {
+        effects: vec![StoreEffect::Refresh {
+            scope: ReadScope::Project(execution.task.project.clone()),
+            reason: RefreshReason::ResyncRequired,
+        }],
+        ..StoreChanges::default()
+    })));
+    assert!(!client.want_follow(&execution));
+    client.accept(&Event::HistoryEnded(SubscriptionId(1), None));
+    assert!(client.want_follow(&execution));
+    client.accept(&Event::HistoryReady(SubscriptionId(2), execution.clone()));
+    client.accept(&Event::HistoryEnded(SubscriptionId(1), None));
+    assert_eq!(client.following(), Some(&execution));
 }
 
 /// A quick A then B switch: the transport answers A's follow, ends A's stream when B's

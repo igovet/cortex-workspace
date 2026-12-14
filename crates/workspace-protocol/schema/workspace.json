@@ -1,10 +1,10 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://cortex.local/workspace/wire-1.31.schema.json",
+  "$id": "https://cortex.local/workspace/wire-1.32.schema.json",
   "title": "Cortex Workspace wire subset",
   "x-wire-version": {
     "major": 1,
-    "minor": 31
+    "minor": 32
   },
   "x-mapping-version": "1",
   "x-limits": {
@@ -1113,7 +1113,7 @@
         "settings": {
           "type": "object",
           "properties": {
-            "model": {"type": "string", "minLength": 1, "maxLength": 256},
+            "model": {"type": "string", "maxLength": 256},
             "effort": {"type": "string", "maxLength": 80},
             "mode": {"enum": ["development", "guarded", "auto"]},
             "language": {"enum": ["auto", "en", "ru"]},

@@ -86,6 +86,188 @@ fn digest(snapshot: &EvidenceSnapshot) -> CoreResult<&str> {
         .filter(|s| s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit()))
         .ok_or(CoreError::Refused("project_revision_unavailable"))
 }
+/// Include literal inputs observed by a completed execution assignment in its
+/// own scope or a retained check work set. A broad scope, a directory listing
+/// or incidental exploration alone cannot establish a file dependency. These
+/// paths participate in drift detection without granting write attribution.
+pub(super) fn review_dependencies(db: &Connection, task: &str) -> CoreResult<BTreeSet<String>> {
+    let mut nodes = db.prepare(
+        "SELECT n.assignment_ref,n.scope_json,n.result_json FROM runtime_nodes n
+         JOIN runtime_tasks t USING(task_id)
+         WHERE n.task_id=? AND n.revision=t.revision AND n.stage='execution'
+           AND n.status='completed' AND n.assignment_ref IS NOT NULL AND n.result_json IS NOT NULL",
+    )?;
+    let mut read = db.prepare(
+        "SELECT EXISTS(SELECT 1 FROM trusted_channels c JOIN runtime_requests r
+            ON r.task_id=c.task_id AND r.actor=c.channel_id
+         WHERE c.task_id=? AND c.assignment_id=? AND c.role='worker'
+           AND r.request_key=? AND r.operation='native_file_read'
+           AND json_extract(r.result_json,'$.observed')=1
+           AND json_extract(r.result_json,'$.complete')=1
+           AND length(r.digest)=64 AND r.digest=json_extract(r.result_json,'$.sha256'))",
+    )?;
+    let mut dependencies = BTreeSet::new();
+    let mut rows = nodes.query([task])?;
+    while let Some(row) = rows.next()? {
+        let assignment: String = row.get(0)?;
+        let scope: Vec<String> = serde_json::from_str(&row.get::<_, String>(1)?)?;
+        let result: Value = serde_json::from_str(&row.get::<_, String>(2)?)?;
+        // A command need not use the project_read tool. Its cited, stable
+        // runtime work set is independent evidence of the inputs it binds.
+        for check in result["checks"].as_array().into_iter().flatten() {
+            let (reference, binding) = match check["outcome"].as_str() {
+                Some("passed") if check["evidence_strength"] == "verified" => (
+                    &check["tool_call_ref"],
+                    if check["verified_work_set"]["kind"] == "work_set" {
+                        &check["verified_work_set"]
+                    } else {
+                        &check["revision_binding"]
+                    },
+                ),
+                Some("failed") if check["closed_as"] == "runtime_observed_inline_rerun" => {
+                    (&check["closed_by"], &check["rerun_binding"])
+                }
+                _ => continue,
+            };
+            let Some(reference) = reference.as_str().filter(|_| binding["kind"] == "work_set") else {
+                continue;
+            };
+            let Some(record) = super::worker_checks::work_set_record(db, task, reference)? else {
+                continue;
+            };
+            if record["assignment_ref"] == assignment
+                && super::worker_checks::work_set_binding(&record) == *binding
+            {
+                dependencies.extend(
+                    record["work_set"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .filter(|entry| !entry.contains(['*', '?', '[']) && *entry != ".")
+                        .map(crate::scheduler::policy::canonical),
+                );
+            }
+        }
+        let candidates = scope
+            .iter()
+            .filter(|entry| !entry.contains(['*', '?', '[']))
+            .map(|entry| crate::scheduler::policy::canonical(entry))
+            .collect::<BTreeSet<_>>();
+        for path in candidates {
+            if path == "." || dependencies.contains(&path) {
+                continue;
+            }
+            let key = format!("file-read:{}", crate::digest(path.as_bytes()));
+            if read.query_row((task, &assignment, key), |r| r.get::<_, bool>(0))? {
+                dependencies.insert(path);
+            }
+        }
+    }
+    Ok(dependencies)
+}
+
+#[test]
+fn scoped_review_rebinds_only_writes_and_confirmed_inputs() -> CoreResult<()> {
+    use super::{reconciliation, review};
+
+    let mut store = Connection::open_in_memory()?;
+    store.execute_batch(crate::store::schema::SQL)?;
+    let db = store.transaction()?;
+    db.execute_batch(
+        r#"INSERT INTO tasks VALUES ('t','/project','0');
+           INSERT INTO runtime_tasks(task_id,state,revision,goal,created_at,updated_at)
+             VALUES ('t','REVIEWING',1,'goal','0','0');
+           INSERT INTO runtime_nodes VALUES
+             ('t',1,'edit','worker-developer','edit','[]','["output","./input","unread","docs/**"]',
+               'execution','completed','writer','{"checks":[]}'),
+             ('t',1,'_review_1','worker-code-reviewer','review','["edit"]','["**"]',
+               'review','running','reviewer',NULL);
+           INSERT INTO trusted_channels(channel_id,secret_hash,task_id,principal_thread_id,role,assignment_id,attempt_id,owner_epoch,issued_at)
+             VALUES ('ch','hash','t','principal','worker','writer','attempt',1,'0');"#,
+    )?;
+    let hash = crate::digest(b"original");
+    for path in ["input", "docs/incidental", "other"] {
+        let key = format!("file-read:{}", crate::digest(path.as_bytes()));
+        db.execute(
+            "INSERT INTO runtime_requests VALUES ('t',?,'ch','native_file_read',?,?)",
+            (
+                key,
+                &hash,
+                json!({"observed":true,"complete":true,"sha256":hash}).to_string(),
+            ),
+        )?;
+    }
+    event_tx(
+        &db,
+        "t",
+        "NATIVE_PROJECT_WRITTEN",
+        json!({"path":"output","channel_id":"ch","sha256":hash}),
+    )?;
+    event_tx(
+        &db,
+        "t",
+        "NATIVE_COMMAND_STARTED",
+        json!({"ref":"check","channel_id":"ch"}),
+    )?;
+    event_tx(
+        &db,
+        "t",
+        "NATIVE_COMMAND_FINISHED",
+        json!({"receipt":{"tool_call_ref":"check","observation":{
+            "changed_paths":[],"changed_paths_complete":true}}}),
+    )?;
+    let set = vec!["command-input".to_owned(), "docs/**".to_owned()];
+    super::worker_checks::record_work_set_tx(&db, "t", "check", "writer", &set, &hash, &hash)?;
+    let result = json!({"checks":[{"outcome":"passed","evidence_strength":"verified",
+        "tool_call_ref":"check","verified_work_set":{"kind":"work_set","work_set":set,"digest":hash}}]});
+    db.execute(
+        "UPDATE runtime_nodes SET result_json=? WHERE assignment_ref='writer'",
+        [result.to_string()],
+    )?;
+    let expected = BTreeSet::from([
+        "input".to_owned(),
+        "output".to_owned(),
+        "command-input".to_owned(),
+    ]);
+    assert_eq!(
+        reconciliation::review_lease_files(&db, "t")?,
+        Some(expected.clone())
+    );
+    let packet =
+        reconciliation::review_packet_tx(&db, "t", "_review_1", None, None, &BTreeMap::new())?;
+    assert_eq!(packet["review_binding"]["paths"], json!(expected));
+    assert_eq!(packet["changed_files"]["required"], 1);
+    event_tx(
+        &db,
+        "t",
+        "REVIEW_PACKET",
+        json!({"assignment_ref":"reviewer","binding":packet["review_binding"],"packet":packet}),
+    )?;
+    let mut snapshot = EvidenceSnapshot {
+        project_digest: Some(hash.clone()),
+        task_files: expected
+            .into_iter()
+            .map(|p| (p, format!("file:644:{hash}")))
+            .collect(),
+        ..Default::default()
+    };
+    start_review_tx(&db, "t", "reviewer", &snapshot)?;
+    snapshot.project_digest = Some(crate::digest(b"changed elsewhere"));
+    let submit = |key: &str, evidence: &EvidenceSnapshot| {
+        review::preflight_result_tx(&db, "t", "reviewer", key, evidence)
+    };
+    assert!(submit("unrelated", &snapshot)?.is_none());
+    for path in ["input", "output", "command-input"] {
+        snapshot.task_files.insert(path.to_owned(), "absent".into());
+        assert_eq!(
+            submit(path, &snapshot)?.unwrap()["error"],
+            "review_project_revision_changed"
+        );
+    }
+    Ok(())
+}
+
 /// The task files one review binds, from the binding the host recorded with its
 /// packet (`reconciliation::review_packet_tx`), or `None` when it binds the whole
 /// checkout: attribution was incomplete, the set was too large, or the packet
@@ -1750,12 +1932,26 @@ fn schedule_review_tx(
     // The limit counts reviews since the cycle counter last restarted: a review that
     // raised a different problem than every earlier one restarts it
     // (`REVIEW_CYCLE_RESET`), so only the same problem coming back reaches the limit.
-    if cycle - super::review::review_cycle_base(db, task, revision)? > MAX_REVIEW_CYCLES as i64 {
+    // A coordinator-authorized repair owes one delta review. Keep both
+    // counters intact. The preceding cycle can authorize only this successor.
+    if cycle - super::review::review_cycle_base(db, task, revision)? > MAX_REVIEW_CYCLES as i64
+        && (after_drift || !db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM runtime_events e
+             WHERE e.task_id=?1 AND e.type='TARGETED_REVIEW_REPAIR_ASSIGNED'
+               AND json_extract(e.payload_json,'$.revision')=?2
+               AND json_extract(e.payload_json,'$.cycle')=?3
+               AND json_extract(e.payload_json,'$.review')=?4
+               AND json_array_length(e.payload_json,'$.fixes')>0
+               AND NOT EXISTS(SELECT 1 FROM json_each(e.payload_json,'$.fixes') f
+                 WHERE NOT EXISTS(SELECT 1 FROM runtime_nodes n WHERE n.task_id=e.task_id
+                   AND n.revision=?2 AND n.node_id=f.value AND n.status='completed' AND n.stage='execution')))",
+            (task,revision,cycle-1,format!("_review_{}",cycle-1)), |row| row.get::<_,bool>(0))?)
+    {
         domain::stop_tx(db, task, "review_cycle_limit")?;
         return Ok(());
     }
     db.execute("INSERT INTO runtime_nodes(task_id,revision,node_id,role,objective,dependencies_json,scope_json,stage,status)
-        VALUES (?,?,?,'worker-code-reviewer','Independently review the objective, implementation and retained reports against the original goal: the review packet goal lists it verbatim with the owner messages and the plan outcomes, and an approved stage that leaves an outcome undelivered is not the goal. On a re-review the packet rereview section scopes the work: confirm each prior finding and review the repair delta and what it affects, not files an earlier review covered at the same bytes. Use the review packet change_boundary: inspect task-written paths across plans and relevant baseline changes. Check the current bytes when a write hash differs or is unavailable. Check claims that tests are excluded against the applicable build target, configuration or test listing. Disclose unverified coverage. The packet lists outstanding_verification_commands when earlier checks remain owed to runtime verification.',?,'[\"**\"]','review','pending')",
+        VALUES (?,?,?,'worker-code-reviewer','Independently review the objective, implementation and retained reports against the original goal: the review packet goal lists it verbatim with the owner messages and the plan outcomes, and an approved stage that leaves an outcome undelivered is not the goal. On a re-review the packet rereview section scopes the work: confirm each prior finding and review the repair delta and what it affects, not files an earlier review covered at the same bytes. Use the review packet change_boundary to assess task-written paths across plans and relevant baseline changes. Follow live read_capsule coverage for outstanding reads. Skip reviewed_before at the same bytes and current_read=true. Check claims that tests are excluded against the applicable build target, configuration or test listing. Disclose unverified coverage. The packet lists outstanding_verification_commands when earlier checks remain owed to runtime verification.',?,'[\"**\"]','review','pending')",
         (task,revision,format!("_review_{cycle}"),json!(nodes.iter().map(|n|&n.0).collect::<Vec<_>>()).to_string()))?;
     // The reviewer routes as review work at the highest complexity of the work it
     // reviews; it names no provider or model (independence is chosen by routing).
@@ -1895,13 +2091,26 @@ pub fn review_coverage_missing_tx(
     assignment: &str,
     result: &Value,
 ) -> CoreResult<Vec<Value>> {
+    Ok(pending_coverage_gaps(db, task, assignment, result)?
+        .into_iter()
+        .map(|(missing, _)| missing)
+        .collect())
+}
+
+type CoverageGap = (Value, Option<(String, String)>);
+
+fn pending_coverage_gaps(
+    db: &rusqlite::Connection,
+    task: &str,
+    assignment: &str,
+    result: &Value,
+) -> CoreResult<Vec<CoverageGap>> {
     // A follow-up review slice exists to cover what the review before it left unread,
     // so the files settled as unread by that lineage are required of it again.
     let settled = settled_unread_for_review(db, task, assignment)?;
     Ok(coverage_gaps(db, task, assignment, result)?
         .into_iter()
         .filter(|(_, sha)| !sha.as_ref().is_some_and(|key| settled.contains(key)))
-        .map(|(missing, _)| missing)
         .collect())
 }
 
@@ -1947,8 +2156,10 @@ pub fn review_coverage_progress_tx(
             ),
         })
         .collect();
-    Ok(Some(json!({"required_files":required,"read":required - unread,"unread":unread,
-        "next":next,"more_unread":unread.saturating_sub(NEXT)})))
+    Ok(Some(
+        json!({"required_files":required,"read":required - unread,"unread":unread,
+        "next":next,"more_unread":unread.saturating_sub(NEXT)}),
+    ))
 }
 
 fn settled_unread_for_review(
@@ -1962,6 +2173,18 @@ fn settled_unread_for_review(
         settled_unread_tx(db, task)
     }
 }
+
+const REVIEW_READ_GUIDANCE: &str = concat!(
+    "Use read_capsule with review_coverage=true. Pass next_cursor as coverage_cursor until null, ",
+    "even on empty pages. Restart without a cursor after checkout or packet changes. ",
+    "Skip current_read=true and reviewed_before at the same bytes. Follow next_step for changed ",
+    "or unbound versions and disclose unresolved limits. For read_required use bounded project_read ",
+    "pages on the exact path. Resume at resume_project_read when supplied. Cover all inclusive ",
+    "review_lines (read_windows can combine nearby ranges), otherwise cover the whole text. ",
+    "Use only property checks for sensitive_properties. If advertised, prefer read_batch for up to ",
+    "8 independent project_read calls. Only inline batch items add coverage. Retry deferred items ",
+    "with smaller pages or direct project_read. The runtime checks coverage and binding on submission."
+);
 
 /// Advisory coverage of the latest packet. The host supplies a bounded walk of
 /// the exact checkout. This performs no review transition or receipt mutation.
@@ -2139,6 +2362,8 @@ pub fn review_coverage_status_tx(
             "current_read":current_read,
             "next_step":match status {
                 "changed_since_packet" | "unbound_current_version" if current_read || row_is_absent => "submit_for_rebind",
+                "changed_since_packet" | "unbound_current_version" | "read_required"
+                    if file["review_content"] == SENSITIVE_PROPERTIES => "check_properties_only",
                 "changed_since_packet" | "unbound_current_version" => "read_current_version",
                 "read_required" if file["review_lines"].is_array() => "read_packet_line_ranges",
                 "read_required" => "read_current_version",
@@ -2171,7 +2396,17 @@ pub fn review_coverage_status_tx(
             "covered" => covered += 1,
             "deleted" => deleted += 1,
             _ => {
-                let size = row.to_string().len() + 1;
+                let mut size = row.to_string().len() + 1;
+                if row["next_step"] == "read_packet_line_ranges" && file["read_windows"].is_array()
+                {
+                    // Optional hints must never displace the required ranges.
+                    let extra =
+                        r#","read_windows":"#.len() + file["read_windows"].to_string().len();
+                    if size + extra <= budget {
+                        row["read_windows"] = file["read_windows"].clone();
+                        size += extra;
+                    }
+                }
                 let Some(left) = budget.checked_sub(size) else {
                     if next == start {
                         return refuse("review_coverage_entry_too_large");
@@ -2205,7 +2440,7 @@ pub fn review_coverage_status_tx(
                 && packet["read_scope_covers_change"] == true && before.is_some(),
             "files":remaining,"covered_count":covered,"deleted_count":deleted,
             "next_cursor":next_cursor,"all_page_versions_read":page_read && before.is_some(),
-            "message":"This page lists outstanding file reads and limits. Read exact paths through bounded project_read pages. Follow next_cursor until null. After a checkout change, start a fresh read_capsule coverage walk without a cursor. The runtime checks coverage and binding on submission."
+            "message":REVIEW_READ_GUIDANCE
         }),
     )
 }
@@ -2261,12 +2496,65 @@ mod review_coverage_status_tests {
     }
 
     #[test]
+    fn review_coverage_reuses_exact_reads_and_keeps_property_checks_local() {
+        let db = coverage_db();
+        let sha = "a".repeat(64);
+        db.execute_batch(
+            "INSERT INTO runtime_nodes VALUES('t',1,'_review_0','prior','review','completed','{}');
+             INSERT INTO trusted_channels VALUES('t','prior','old','revoked');",
+        )
+        .unwrap();
+        for path in ["stable.rs", "settings"] {
+            db.execute(
+                "INSERT INTO runtime_requests VALUES('t','native_file_read','old',?,?)",
+                (
+                    format!("file-read:{}", crate::digest(path.as_bytes())),
+                    json!({"sha256":sha,"complete":true}).to_string(),
+                ),
+            )
+            .unwrap();
+        }
+        let mut packet = json!({"read_scope_covers_change":true,"changed_files":{
+        "complete":true,"attribution_complete":true,"files":[
+            {"path":"stable.rs","current_sha256":sha,"required":true},
+            {"path":"settings","current_sha256":sha,"required":true,
+                "review_content":"sensitive_properties"},
+            {"path":"change.rs","current_sha256":sha,"required":true,
+                "review_lines":[[2,4],[7,9]],"read_windows":[[2,9]]}
+        ]}});
+        mark_reviewed_before(&db, "t", "a", &mut packet).unwrap();
+        let changed = &packet["changed_files"];
+        assert_eq!(changed["files"][0]["reviewed_before"], true);
+        assert!(changed["files"][1]["reviewed_before"].is_null());
+        assert_eq!(changed["coverage_at_brief"]["listed_reads_remaining"], 2);
+        assert_eq!(packet["rereview"]["delta"]["reviewed_unchanged_files"], 1);
+        db.execute(
+            "INSERT INTO runtime_events(task_id,type,payload_json) VALUES('t','REVIEW_PACKET',?)",
+            [json!({"assignment_ref":"a","packet":packet}).to_string()],
+        )
+        .unwrap();
+        let status =
+            review_coverage_status_tx(&db, "t", "a", None, |_| true, |_| Some(sha.clone()))
+                .unwrap();
+        assert_eq!(status["message"], changed["coverage_at_brief"]["guidance"]);
+        assert_eq!(status["covered_count"], 1);
+        assert_eq!(status["files"].as_array().unwrap().len(), 2);
+        assert_eq!(status["files"][0]["path"], "change.rs");
+        assert_eq!(status["files"][0]["review_lines"], json!([[2, 4], [7, 9]]));
+        assert_eq!(status["files"][0]["read_windows"], json!([[2, 9]]));
+        assert_eq!(status["files"][1]["path"], "settings");
+        assert_eq!(status["files"][1]["status"], "read_required");
+        assert_eq!(status["files"][1]["next_step"], "check_properties_only");
+    }
+
+    #[test]
     fn review_coverage_status_distinguishes_stale_and_bounded_requirements() {
         let db = coverage_db();
         let original = "a".repeat(64);
         let newer = "b".repeat(64);
         let mut packet = json!({"read_scope_covers_change":true,"changed_files":{
-            "complete":true,"attribution_complete":true,"files":[{"path":"source.rs","current_sha256":original,"required":true},
+            "complete":true,"attribution_complete":true,"files":[{"path":"source.rs","current_sha256":original,"required":true,
+                "review_lines":[[15,16],[19,20]],"read_windows":[[15,20]]},
                 {"path":"stable.rs","current_sha256":original,"required":true},
                 {"path":"gone.rs","change":"deleted","required":true}]}});
         let save = |packet: &Value| {
@@ -2333,6 +2621,7 @@ mod review_coverage_status_tests {
         let changed = status(&newer);
         assert_eq!(changed["files"].as_array().unwrap().len(), 1);
         assert_eq!(changed["files"][0]["status"], "changed_since_packet");
+        assert!(changed["files"][0].get("read_windows").is_none());
         assert_eq!(changed["covered_count"], 1);
         db.execute(
             "UPDATE runtime_requests SET result_json=? WHERE request_key=?",
@@ -2553,10 +2842,15 @@ mod review_coverage_status_tests {
             .unwrap();
         }
         let later = progress();
-        assert_eq!((later["read"].as_u64(), later["unread"].as_u64()), (Some(3), Some(4)));
+        assert_eq!(
+            (later["read"].as_u64(), later["unread"].as_u64()),
+            (Some(3), Some(4))
+        );
         assert!(later["next"][0].as_str().unwrap().starts_with("f3.rs"));
         assert_eq!(later["more_unread"], 0);
-        assert!(review_coverage_progress_tx(&db, "t", "no-such-assignment").unwrap().is_none());
+        assert!(review_coverage_progress_tx(&db, "t", "no-such-assignment")
+            .unwrap()
+            .is_none());
     }
 
     #[test]
@@ -2684,7 +2978,7 @@ fn coverage_gaps(
     task: &str,
     assignment: &str,
     result: &Value,
-) -> CoreResult<Vec<(Value, Option<(String, String)>)>> {
+) -> CoreResult<Vec<CoverageGap>> {
     let Some(packet) = review_packet_of(db, task, assignment)? else {
         return Ok(Vec::new());
     };
@@ -3011,7 +3305,9 @@ pub fn mark_reviewed_before(
             // The previous review's findings name problems: those files are read
             // again after the repair even at unchanged bytes.
             let flagged_by_previous = flagged.contains(path);
+            // Property checks require this channel's receipt even at unchanged bytes.
             let seen = !flagged_by_previous
+                && file["review_content"] != SENSITIVE_PROPERTIES
                 && reviewed_before(db, task, assignment, path, sha, None)?;
             let prior_sha = previous_files
                 .get(path)
@@ -3066,7 +3362,7 @@ pub fn mark_reviewed_before(
     }
     if marked > 0 {
         packet["changed_files"]["reviewed_before_guidance"] = json!(
-            "A file with reviewed_before: true was already read at these exact bytes by an earlier completed review of this task, so you need not read it again; read it only for context. Read the other files (or their review_lines)."
+            "Skip reviewed_before files at the same bytes. Earlier review coverage still applies. Use live coverage for outstanding reads."
         );
     } else if let Some(changed) = packet["changed_files"].as_object_mut() {
         changed.remove("reviewed_before_guidance");
@@ -3075,7 +3371,7 @@ pub fn mark_reviewed_before(
         packet["changed_files"]["coverage_at_brief"] = json!({
             "listed_reads_remaining":needs_read,
             "listed_required_without_current_version":unbound_required,
-            "guidance":"Start with required files bound to current bytes and without reviewed_before. Use read_capsule coverage pages for exact paths and status, then project_read in bounded pages. A historical path without a packet hash has no verified current file coverage."
+            "guidance":REVIEW_READ_GUIDANCE
         });
     }
     super::review::rereview::annotate(db, task, assignment, packet)
@@ -3104,11 +3400,20 @@ pub(super) fn review_packet_of(
     task: &str,
     assignment: &str,
 ) -> CoreResult<Option<Value>> {
+    review_packet_at(db, task, assignment, i64::MAX)
+}
+
+fn review_packet_at(
+    db: &rusqlite::Connection,
+    task: &str,
+    assignment: &str,
+    event: i64,
+) -> CoreResult<Option<Value>> {
     let raw: Option<String> = db
         .query_row(
             "SELECT payload_json FROM runtime_events WHERE task_id=? AND type='REVIEW_PACKET'
-             AND json_extract(payload_json,'$.assignment_ref')=? ORDER BY id DESC LIMIT 1",
-            (task, assignment),
+             AND json_extract(payload_json,'$.assignment_ref')=? AND id<=? ORDER BY id DESC LIMIT 1",
+            (task, assignment, event),
             |r| r.get(0),
         )
         .optional()?;
@@ -3155,7 +3460,18 @@ pub fn review_change_set_limits_tx(
     // without a baseline comparison, and an unlisted file outside them is another
     // actor's change: neither is a limit of this review.
     let attributed = changed["attribution_complete"] == true;
-    if changed["complete"] != true && !attributed {
+    if let Some(count) = changed["unresolved_observations"]
+        .as_u64()
+        .filter(|n| *n > 0)
+    {
+        limits.push(json!({"name":"Unattributed shared checkout changes","outcome":"unverified",
+            "blocker":format!("{count} shared checkout paths observed outside this task's assignment scopes could not be attributed and were excluded from review of its own writes."),
+            "source":"runtime"}));
+    }
+    if changed["complete"] != true
+        && !attributed
+        && changed["attribution"]["reason"] != "outside_assignment_scope"
+    {
         limits.push(json!({"name":"Changes outside the recorded writes","outcome":"unverified",
             "blocker":"Changes made by commands outside the recorded writes could not be listed; inspect the folder.",
             "source":"runtime"}));
@@ -3183,9 +3499,10 @@ pub fn review_change_set_limits_tx(
     {
         // Unread after this assignment's own refusals, or settled for these exact
         // bytes by the review lineage (earlier assignments and revisions included).
-        let own = coverage_settled(db, task, assignment)?;
         let settled = settled_unread_tx(db, task)?;
-        let unread: Vec<String> = coverage_gaps(db, task, assignment, &json!({}))?
+        let gaps = coverage_gaps(db, task, assignment, &json!({}))?;
+        let own = coverage_settled(db, task, assignment, &gaps)?;
+        let unread: Vec<String> = gaps
             .into_iter()
             .filter(|(_, sha)| own || sha.as_ref().is_some_and(|key| settled.contains(key)))
             .filter_map(|(m, _)| m["path"].as_str().map(str::to_owned))
@@ -3319,15 +3636,71 @@ fn followup_slice(db: &rusqlite::Connection, task: &str, assignment: &str) -> Co
         |r| r.get(0),
     )?)
 }
-fn coverage_settled(db: &rusqlite::Connection, task: &str, assignment: &str) -> CoreResult<bool> {
-    let refused: i64 = db.query_row(
-        "SELECT count(*) FROM runtime_events WHERE task_id=? AND type='WORKER_RESULT_REFUSED'
+// A rebound packet can replace bytes after both refusal opportunities were spent.
+// Let this same reviewer finish the changed files before opening another slice.
+// Unchanged gaps retain their budget, and repeated churn gets at most one extra pair.
+fn coverage_settled(
+    db: &rusqlite::Connection,
+    task: &str,
+    assignment: &str,
+    gaps: &[CoverageGap],
+) -> CoreResult<bool> {
+    if gaps.is_empty() {
+        return Ok(false);
+    }
+    let cap = COVERAGE_REFUSALS * 2;
+    let refused = db
+        .prepare(
+            "SELECT id FROM runtime_events WHERE task_id=? AND type='WORKER_RESULT_REFUSED'
            AND json_extract(payload_json,'$.assignment_ref')=?
-           AND json_extract(payload_json,'$.code')='review_file_coverage_required'",
-        (task, assignment),
-        |r| r.get(0),
-    )?;
-    Ok(refused >= COVERAGE_REFUSALS)
+           AND json_extract(payload_json,'$.code')='review_file_coverage_required'
+           ORDER BY id DESC LIMIT ?",
+        )?
+        .query_map((task, assignment, cap), |r| r.get::<_, i64>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    if refused.len() as i64 >= cap {
+        return Ok(true);
+    }
+    if (refused.len() as i64) < COVERAGE_REFUSALS {
+        return Ok(false);
+    }
+    let mut remaining: BTreeMap<_, _> = gaps
+        .iter()
+        .filter_map(|(_, key)| key.as_ref().map(|key| (key, COVERAGE_REFUSALS)))
+        .collect();
+    for event in refused {
+        let files = packet_hashes_at(db, task, assignment, event)?;
+        remaining.retain(|(path, sha), count| {
+            if files.get(path) == Some(sha) {
+                *count -= 1;
+            }
+            *count > 0
+        });
+        if remaining.is_empty() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn packet_hashes_at(
+    db: &rusqlite::Connection,
+    task: &str,
+    assignment: &str,
+    event: i64,
+) -> CoreResult<BTreeMap<String, String>> {
+    let packet = review_packet_at(db, task, assignment, event)?.unwrap_or_default();
+    Ok(packet["changed_files"]["files"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|f| {
+            Some((
+                f["path"].as_str()?.to_owned(),
+                f["current_sha256"].as_str()?.to_owned(),
+            ))
+        })
+        .collect())
 }
 /// The changed files, by `(path, sha256)` of their exact bytes, that the task's
 /// review lineage already settled as unread since the task was last reopened: a
@@ -3344,41 +3717,29 @@ pub fn settled_unread_tx(
 ) -> CoreResult<BTreeSet<(String, String)>> {
     let rows = db
         .prepare(
-            "SELECT type,payload_json FROM runtime_events WHERE task_id=?1
+            "SELECT type,payload_json,id FROM runtime_events WHERE task_id=?1
              AND id>coalesce((SELECT max(id) FROM runtime_events WHERE task_id=?1 AND type='TASK_REOPENED'),0)
              AND (type='WORKER_RESULT_REFUSED' AND json_extract(payload_json,'$.code')='review_file_coverage_required'
                   OR type='REVIEW_CHANGE_SET_LIMITED')
              ORDER BY id",
         )?
-        .query_map([task], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .query_map([task], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })?
         .collect::<Result<Vec<_>, _>>()?;
-    let mut packets: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     let mut counts: BTreeMap<(String, String), i64> = BTreeMap::new();
     let mut settled = BTreeSet::new();
-    for (kind, raw) in rows {
+    for (kind, raw, event) in rows {
         let v: Value = serde_json::from_str(&raw)?;
         let Some(assignment) = v["assignment_ref"].as_str() else {
             continue;
         };
-        if !packets.contains_key(assignment) {
-            let files = review_packet_of(db, task, assignment)?
-                .map(|p| {
-                    p["changed_files"]["files"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|f| {
-                            Some((
-                                f["path"].as_str()?.to_owned(),
-                                f["current_sha256"].as_str()?.to_owned(),
-                            ))
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            packets.insert(assignment.to_owned(), files);
-        }
-        let files = &packets[assignment];
+        // A later packet of this assignment may already name different bytes.
+        let files = packet_hashes_at(db, task, assignment, event)?;
         let paths: Vec<&str> = if kind == "WORKER_RESULT_REFUSED" {
             // Each item is `<path> (<reason>)` (see `outstanding_tx`).
             v["missing"]
@@ -3554,11 +3915,11 @@ pub fn outstanding_tx(
             return Ok(Some(("review_private_handoff_check_invalid", Vec::new())));
         }
     }
-    let missing = review_coverage_missing_tx(db, task, assignment, result)?;
-    if !missing.is_empty() && !coverage_settled(db, task, assignment)? {
+    let missing = pending_coverage_gaps(db, task, assignment, result)?;
+    if !missing.is_empty() && !coverage_settled(db, task, assignment, &missing)? {
         let items = missing
             .iter()
-            .map(|m| match m["path"].as_str() {
+            .map(|(m, _)| match m["path"].as_str() {
                 Some(path) => format!("{path} ({})", m["reason"].as_str().unwrap_or("")),
                 None => format!(
                     "{} ({})",
@@ -5107,24 +5468,36 @@ fn verification_environment_question_tx(
     )?;
     Ok(())
 }
-/// Settles every verification run of the current revision that started and never
-/// finished (a restart or crash mid-run): its outcome is recorded as unknown
-/// (`settled_by: runtime_reverify`), never as passed or failed, and the runtime
-/// reruns the verification itself (`VERIFICATION_RERUN`, reason `outcome_unknown`)
-/// instead of refusing every later verification of the revision. Returns how many
-/// runs it settled. Only the serialized driver calls this, so no run can still be
-/// in progress.
+/// The verifier's exact unfinished intents on the current revision. Inspect and
+/// settle these under the serialized driver's replacement transaction.
+pub fn interrupted_verification_runs(
+    db: &Connection,
+    task: &str,
+) -> CoreResult<Vec<(String, Value)>> {
+    let (_, revision) = domain::task_tx(db, task)?;
+    let mut statement = db.prepare(
+        "SELECT request_key,result_json FROM runtime_requests i
+         WHERE task_id=?1 AND actor='native-verifier' AND operation='native_verification_intent'
+         AND json_extract(result_json,'$.revision')=?2 AND NOT EXISTS(SELECT 1 FROM runtime_requests f
+            WHERE f.task_id=i.task_id AND f.actor='native-verifier-finish' AND f.request_key=i.request_key
+            AND f.operation='native_verification_finished')
+         ORDER BY i.rowid",
+    )?;
+    let runs = statement.query_map((task, revision), |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    runs.map(|row| {
+        let (key, raw) = row?;
+        Ok((key, serde_json::from_str(&raw)?))
+    })
+    .collect()
+}
+
+/// Retire the unfinished runs as unknown, never passed or failed. The serialized
+/// driver first checks whether it can run a replacement without replaying effects.
 pub fn settle_interrupted_verification_tx(db: &Transaction<'_>, task: &str) -> CoreResult<usize> {
     let (_, revision) = domain::task_tx(db, task)?;
-    let runs = db
-        .prepare(
-            "SELECT request_key FROM runtime_requests i WHERE task_id=?1 AND operation='native_verification_intent'
-             AND json_extract(result_json,'$.revision')=?2 AND NOT EXISTS(SELECT 1 FROM runtime_requests f
-                WHERE f.task_id=i.task_id AND f.actor='native-verifier-finish' AND f.request_key=i.request_key)
-             ORDER BY rowid",
-        )?
-        .query_map((task, revision), |r| r.get::<_, String>(0))?
-        .collect::<Result<Vec<_>, _>>()?;
+    let runs = interrupted_verification_runs(db, task)?;
     if runs.is_empty() {
         return Ok(0);
     }
@@ -5137,7 +5510,7 @@ pub fn settle_interrupted_verification_tx(db: &Transaction<'_>, task: &str) -> C
         .and_then(|p| serde_json::from_str::<Value>(&p).ok())
         .map(|p| p["verification"].clone())
         .unwrap_or(Value::Null);
-    for run in &runs {
+    for (run, _) in &runs {
         let settled = json!({"settled":true,"outcome":"unknown","settled_by":"runtime_reverify","revision":revision});
         request_tx(
             db,
@@ -5251,7 +5624,7 @@ fn stderr_tail_excerpt(stderr: &str) -> String {
 
 /// Masks what must never reach a diagnostic: absolute paths, the value of a
 /// `NAME=value` assignment whose name looks secret, and long token-like words.
-fn redact_diagnostic_line(line: &str) -> String {
+pub(super) fn redact_diagnostic_line(line: &str) -> String {
     let clean: String = line
         .chars()
         .filter(|c| !c.is_control() || *c == '\t')
@@ -6784,6 +7157,25 @@ fn record_verification(
         // What kind of failure each command showed (timeout, memory_pressure,
         // test_failure, product), kept with its diagnostics.
         let classes = super::verification_repair::failure_classes(db, task, &checks)?;
+        let mut pressure = Vec::new();
+        for (check, class) in checks
+            .iter()
+            .filter(|c| !(c["complete"] == true && c["exit_code"] == 0))
+            .zip(&classes)
+        {
+            if class["class"] == "memory_pressure" {
+                if let Some(pair) =
+                    super::verification_repair::memory_rerun_evidence(db, task, check)?
+                {
+                    pressure.push(pair);
+                }
+            }
+        }
+        if !pressure.is_empty() {
+            // A different snapshot after diagnosis still owes the whole suite.
+            verification["memory_pressure_reruns"] = json!(pressure);
+            verification["commands"] = json!(commands);
+        }
         let mut diagnostics = verification_diagnostics(db, task, &checks)?;
         for diagnostic in &mut diagnostics {
             if let Some(class) = classes.iter().find(|c| c["argv"] == diagnostic["argv"]) {
@@ -6849,6 +7241,7 @@ fn record_verification(
             (task, review_event, revision), |r| r.get(0),
         )?;
         if complete_receipts
+            && verification["memory_pressure_reruns"].is_null()
             && !ordered_verification
             && plan::after_verification(&plan).is_empty()
             && !plan::verified_outcomes_pending(db, task)?
@@ -6916,8 +7309,8 @@ fn record_verification(
         // targeted repair of this revision (`verification_repair`), not a new plan.
         // Failures no node owns, and a command past its repair limit, take the
         // coordinator route below with the failure history.
-        if binding.owner_close.is_none()
-            && !ordered_verification
+        if ((binding.owner_close.is_none() && !ordered_verification)
+            || verification["memory_pressure_reruns"].is_array())
             && super::verification_repair::route_tx(
                 db,
                 task,
@@ -6960,7 +7353,16 @@ fn record_verification(
         // Every failure carries its normalized identity (`failure_key`): the strategy
         // ladder's per-fingerprint rung choice and backoff (`automatic::stop_tx`) see
         // the same failure repeated across rungs; a rung's own direct repairs stay.
-        if failures <= MAX_VERIFICATION_REPAIRS as i64 {
+        // The exclusive rerun already tested the isolated command. A second
+        // failure on another snapshot needs a decision before editing again.
+        let recurring_pressure = verification["memory_pressure_reruns"]
+            .as_array()
+            .is_some_and(|pairs| {
+                pairs
+                    .iter()
+                    .any(|pair| pair["previous_failure_event"].is_i64())
+            });
+        if failures <= MAX_VERIFICATION_REPAIRS as i64 && !recurring_pressure {
             domain::state_tx(db, task, TaskState::Planning, None)?;
         } else {
             domain::stop_tx(db, task, "verification_failed")?;
@@ -7063,7 +7465,11 @@ fn outstanding_commands(
                 } else {
                     Value::Null
                 };
-                for argv in unresolved_commands(&v, &planned) {
+                let mut owed = unresolved_commands(&v, &planned);
+                if v["memory_pressure_reruns"].is_array() {
+                    owed.extend(v["commands"].as_array().into_iter().flatten().cloned());
+                }
+                for argv in owed {
                     outstanding.insert(argv.to_string(), (argv, None));
                 }
             }
@@ -7401,6 +7807,59 @@ fn replacement_accepted(
         == 1)
 }
 
+/// Only independently established current checkout evidence can supersede
+/// previously recorded command uncertainty for completion. Never convert
+/// an old command into a pass or treat an owner waiver as a fresh review.
+fn verified_after_uncertainty(
+    db: &Connection,
+    task: &str,
+    snapshot: &EvidenceSnapshot,
+    count: usize,
+    before: i64,
+) -> CoreResult<Option<Value>> {
+    if snapshot.incomplete || snapshot.cap_reached || snapshot.metadata_only {
+        return Ok(None);
+    }
+    let Some((id, pass)) = latest(db, task, "VERIFICATION_PASSED")? else {
+        return Ok(None);
+    };
+    if !retained_verification_pass(db, task, id, &pass)? {
+        return Ok(None);
+    }
+    let Some(review) = pass["review_event"].as_i64() else {
+        return Ok(None);
+    };
+    let Some(observed) = digest(snapshot)
+        .ok()
+        .filter(|d| pass["revision_digest"] == *d)
+    else {
+        return Ok(None);
+    };
+    let started: Option<i64> = db.query_row(
+        "SELECT s.id FROM runtime_events v JOIN runtime_events r ON r.task_id=v.task_id
+           JOIN runtime_nodes n ON n.task_id=r.task_id AND n.assignment_ref=json_extract(r.payload_json,'$.assignment_ref')
+           JOIN runtime_events s ON s.task_id=n.task_id AND s.type='REVIEW_STARTED' AND s.actor='runtime'
+             AND json_extract(s.payload_json,'$.assignment_ref')=n.assignment_ref
+         WHERE v.task_id=?1 AND v.id=?2 AND v.actor='runtime' AND v.type='VERIFICATION_PASSED'
+           AND r.id=?3 AND r.type='WORKER_COMPLETED' AND r.actor='runtime' AND s.id<r.id
+           AND n.revision=json_extract(v.payload_json,'$.revision') AND n.stage='review'
+           AND n.role='worker-code-reviewer' AND n.status='completed'
+           AND json_extract(n.result_json,'$.verdict')='APPROVE'
+           AND json_extract(r.payload_json,'$.result.verdict')='APPROVE'
+           AND json_extract(s.payload_json,'$.binding')='checkout'
+           AND json_extract(s.payload_json,'$.revision_digest')=?4
+           AND NOT EXISTS(SELECT 1 FROM runtime_events later WHERE later.task_id=v.task_id
+             AND later.id>v.id AND later.type IN ('VERIFICATION_FAILED','VERIFICATION_REVISED','VERIFICATION_PASSED'))
+         ORDER BY s.id DESC LIMIT 1",
+        (task,id,review,observed),|r|r.get(0),
+    ).optional()?;
+    if started != Some(before) {
+        return Ok(None);
+    }
+    Ok(Some(json!({"review_event":review,"verification_event":id,
+        "revision":pass["revision"],"historical_commands":count,"outcomes_known":false,"replayed":false})))
+}
+
 pub fn complete_tx(
     db: &Transaction<'_>,
     task: &str,
@@ -7411,9 +7870,19 @@ pub fn complete_tx(
     if !matches!(state, TaskState::Reconciling | TaskState::AnswerReady) {
         return refuse("completion_not_expected");
     }
-    if !super::automatic::unknown_effects(db, task)?.is_empty() {
-        return refuse("completion_effect_unsettled");
-    }
+    use super::effects::{self, Purpose, Verdict};
+    let before = db.query_row(
+        "SELECT coalesce(max(id),0) FROM runtime_events WHERE task_id=? AND actor='runtime' AND type='REVIEW_STARTED'",
+        [task], |row| row.get::<_,i64>(0),
+    )?;
+    let history = match effects::assess(db, task, Purpose::Completion { before })? {
+        Verdict::Clear => None,
+        Verdict::Historical { count } if state == TaskState::Reconciling => Some(
+            verified_after_uncertainty(db, task, snapshot, count, before)?
+                .ok_or(CoreError::Refused("completion_effect_unsettled"))?,
+        ),
+        _ => return refuse("completion_effect_unsettled"),
+    };
     if !super::peer_verification::outstanding(db, task)?.is_empty() {
         return refuse("completion_dropped_failed_check");
     }
@@ -7424,7 +7893,7 @@ pub fn complete_tx(
         return refuse("completion_goal_not_met");
     }
     if state == TaskState::Reconciling {
-        super::outcome_readiness::require_provider_confirmation(db, task)?;
+        super::outcome_readiness::require_provider_confirmation(db, task, &[])?;
     }
     if !super::sprint_planning::completion_ready(db, task)? {
         return refuse("sprint_plan_completion_required");
@@ -7464,6 +7933,14 @@ pub fn complete_tx(
             || !super::reconciliation::goal_met(db, task, &payload)?
         {
             return refuse("completion_goal_not_met");
+        }
+        if state == TaskState::AnswerReady {
+            let unfinished = payload["outcomes"]
+                .as_array()
+                .filter(|_| payload["owner_closed_as_is"] == true)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            super::outcome_readiness::require_provider_confirmation(db, task, unfinished)?;
         }
     } else if super::plan::task_outcomes(db, task)?.is_some() {
         return refuse("completion_goal_not_met");
@@ -7780,7 +8257,7 @@ pub fn complete_tx(
             }
             require_observed_binding_tx(db, task, snapshot, expected_digest, basis, id, &v)?;
             super::repair_checks::require_prior_worker_repairs(db, task, revision, &v)?;
-            return domain::state_tx(db, task, TaskState::Completed, None);
+            return domain::apply_tx(db, task, super::transition::task::Command::Certify, None);
         }
         if (kind != "VERIFICATION_PASSED" && disposition.is_none())
             || id <= basis
@@ -7847,7 +8324,10 @@ pub fn complete_tx(
             super::reconciliation::record_verification_disclosure(db, task, &v, &disposition)?;
         }
     }
-    domain::state_tx(db, task, TaskState::Completed, None)
+    if let Some(record) = history {
+        event_tx(db, task, "HISTORICAL_COMMANDS_REVIEWED", record)?;
+    }
+    domain::apply_tx(db, task, super::transition::task::Command::Certify, None)
 }
 
 #[cfg(test)]
@@ -7871,7 +8351,10 @@ mod verifier_setup_permission_tests {
             verifier_environment(&observation, false),
             Some("verification_setup_permission_denied")
         );
-        assert_eq!(verifier_setup_permission_diagnostic(&observation), Some(line));
+        assert_eq!(
+            verifier_setup_permission_diagnostic(&observation),
+            Some(line)
+        );
     }
 
     #[test]

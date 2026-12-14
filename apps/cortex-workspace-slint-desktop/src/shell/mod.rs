@@ -125,6 +125,8 @@ fn sync_keyed_rows<T: Clone + PartialEq + 'static>(
 
 /// The preference that remembers the sidebar width (prefs.ts, 220 to 360 px, 272 default).
 pub const SIDEBAR_WIDTH_KEY: &str = "cw.ws.sidebarWidth";
+/// The owner's Inspector choice (prefs.ts `inspectorHidden`; absent until the first press).
+pub const INSPECTOR_HIDDEN_KEY: &str = "cw.ws.inspectorHidden";
 
 /// A storage behind a box, so one `Preferences` type serves files and memory.
 pub struct DynStorage(pub Box<dyn Storage>);
@@ -290,6 +292,9 @@ type SettingsRequest = Rc<dyn Fn() -> bool>;
 struct OpenConversation {
     task: String,
     read: bool,
+    /// Its history and the task's facts (its result) were both read and the page was
+    /// placed for them.
+    settled: bool,
 }
 
 struct State {
@@ -371,6 +376,16 @@ impl Shell {
             .unwrap_or(SIDEBAR_DEFAULT as f64)
             .clamp(SIDEBAR_MIN as f64, SIDEBAR_MAX as f64);
         window.set_sidebar_width(width as f32);
+        // `cw.ws.inspectorHidden` (prefs.ts): the owner's Inspector choice; until there is
+        // one the window shows the Inspector by its width.
+        if let Some(hidden) = prefs.get(INSPECTOR_HIDDEN_KEY).as_bool() {
+            window.set_inspector_chosen(true);
+            window.set_inspector_open(!hidden);
+        } else if options.size.is_some_and(|(width, _)| width >= 1440.) && !options.touch {
+            // The first size is no resize: the Inspector is there from the first frame;
+            // the window follows later widths itself.
+            window.set_inspector_open(true);
+        }
         let store = SharedStorage(Rc::new(RefCell::new(storage.state)));
         let marks = store.get(&unseen_key(&options.machine)).ok().flatten();
         let client = ClientIndex::new(&options.machine, marks.as_deref());
@@ -968,6 +983,11 @@ impl Shell {
         let on = with.clone();
         w.on_next_action_requested(move || {
             on(&|shell| {
+                // A task's Answer reveals its question (`reveal(".dc:not(.dc-done)")`).
+                if shell.window.get_next_action_label() == view::ANSWER {
+                    shell.window.invoke_focus_question();
+                    return;
+                }
                 let machine = shell.state.borrow().nav.machine().to_owned();
                 shell.open(&view::next_action_route(&machine));
             })
@@ -1062,6 +1082,17 @@ impl Shell {
             on(&|shell| {
                 let items = shell.state.borrow().conv_items.clone();
                 items.finish_exit(key.as_str());
+            })
+        });
+        let on = with.clone();
+        w.on_inspector_chosen_changed(move |open| {
+            on(&|shell| {
+                // A failed write keeps the choice for this session.
+                let _ = shell
+                    .state
+                    .borrow_mut()
+                    .prefs
+                    .set(INSPECTOR_HIDDEN_KEY, &json!(!open));
             })
         });
         let on = with;
@@ -1271,6 +1302,10 @@ impl Shell {
                 tile_index: item.tile_index as i32,
                 icon: item.icon.into(),
                 tone: item.tone.into(),
+                caption: item.caption.as_str().into(),
+                badge: item.badge.as_str().into(),
+                badge_icon: item.badge_icon.into(),
+                badge_tone: item.badge_tone.into(),
             })
             .collect()
     }
@@ -1298,9 +1333,22 @@ impl Shell {
         if opened {
             state.open_serial += 1;
         }
-        let model = conversation::conversation(&state.client, task, state.open_serial);
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |since| since.as_millis() as i64);
+        let mut model = conversation::conversation(&state.client, task, state.open_serial, now);
         let read = model.view.state != ConvState::Loading;
-        if opened || !state.conv_open.as_ref().is_some_and(|open| open.read) {
+        let was_read = !opened && state.conv_open.as_ref().is_some_and(|open| open.read);
+        let settled = read && model.facts_ready;
+        let was_settled = !opened && state.conv_open.as_ref().is_some_and(|open| open.settled);
+        // A conversation whose history and facts are first both read after it opened is
+        // shown as a fresh opening: the page goes to its current result, or else to its
+        // latest entry (session.tsx reveals once the facts are read).
+        if settled && !was_settled && !opened {
+            state.open_serial += 1;
+            model.view.open_serial = state.open_serial;
+        }
+        if opened || !was_read {
             state.conv_items.reset_items(model.items);
         } else {
             state.conv_items.set_items(model.items);
@@ -1309,6 +1357,7 @@ impl Shell {
         state.conv_open = Some(OpenConversation {
             task: task.clone(),
             read,
+            settled: settled || was_settled,
         });
     }
 
@@ -1455,7 +1504,16 @@ impl Shell {
         w.set_phone_back(view::phone_back(&route, state.nav.can_back()));
         w.set_can_go_back(state.nav.can_back());
         w.set_can_go_forward(state.nav.can_forward());
-        w.set_next_action_label(view::next_action(&route).unwrap_or_default().into());
+        let answering = matches!(&route, Route::Task { task, .. } if client.task(task).is_some_and(|view| view::answering(view)));
+        w.set_next_action_label(
+            if answering {
+                Some(view::ANSWER)
+            } else {
+                view::next_action(&route)
+            }
+            .unwrap_or_default()
+            .into(),
+        );
 
         // Tabs.
         w.set_tabs(ModelRc::new(VecModel::from(Self::tab_titles(state))));

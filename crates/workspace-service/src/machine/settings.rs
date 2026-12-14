@@ -566,6 +566,32 @@ pub fn service_log(state: &Path, event: &str) -> Result<()> {
     {
         return Err(refuse("unknown_log_event", "Unknown log event."));
     }
+    append_log(state, json!({"at":now_ms(),"event":event}))
+}
+
+/// Only dispatch names and static internal codes are diagnostic data. In
+/// particular, the refusal message may contain paths or user input.
+pub(super) fn helper_refusal(
+    state: &Path,
+    operation: &str,
+    code: &'static str,
+    scheduler: bool,
+) -> Result<()> {
+    if !(supported(operation)
+        || super::editor::handles(operation)
+        || super::PROJECT_OPERATIONS.contains(&operation)
+        || matches!(operation, "config.action" | "engine.connection"))
+    {
+        return Err(refuse("unsupported_operation", "Unknown log operation."));
+    }
+    append_log(
+        state,
+        json!({"at":now_ms(),"event":"helper_refused","operation":operation,
+            "code":code,"scheduler":scheduler}),
+    )
+}
+
+fn append_log(state: &Path, record: Value) -> Result<()> {
     let _lock = Lock::new(state, "service-log.lock")?;
     let folder = log_folder(state)?;
     let current = folder.join("service.log");
@@ -586,7 +612,7 @@ pub fn service_log(state: &Path, event: &str) -> Result<()> {
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(current)?;
     file.set_permissions(fs::Permissions::from_mode(0o600))?;
-    writeln!(file, "{}", json!({"at":now_ms(),"event":event}))?;
+    writeln!(file, "{record}")?;
     Ok(())
 }
 fn tree_bytes(path: &Path) -> u64 {

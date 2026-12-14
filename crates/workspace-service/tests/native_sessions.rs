@@ -158,9 +158,14 @@ fn declare_owner_decision(args: &mut Value) {
             form["why_only_owner"] = json!("Fixture owner choice.");
         }
     }
-    if ["skill_proposal", "scope_reduction", "worker_question_ref", "owner_action"]
-        .iter()
-        .any(|key| args.get(*key).is_some())
+    if [
+        "skill_proposal",
+        "scope_reduction",
+        "worker_question_ref",
+        "owner_action",
+    ]
+    .iter()
+    .any(|key| args.get(*key).is_some())
     {
         return;
     }
@@ -460,7 +465,10 @@ async fn approved_workspace_drafts_through_engine_and_relay() {
     let applied = |key: &str| -> Option<Value> {
         use rusqlite::OptionalExtension;
         use sha2::Digest;
-        let token = format!("task-proposal-{:x}", sha2::Sha256::digest(json!(["t", key]).to_string().as_bytes()));
+        let token = format!(
+            "task-proposal-{:x}",
+            sha2::Sha256::digest(json!(["t", key]).to_string().as_bytes())
+        );
         s.read(|db| {
             Ok(db.query_row("SELECT payload_json FROM runtime_events WHERE task_id='t'
                 AND type='TASK_PROPOSAL_APPLIED_BY_RUNTIME' AND json_extract(payload_json,'$.request_id')=?",
@@ -468,7 +476,14 @@ async fn approved_workspace_drafts_through_engine_and_relay() {
         }).unwrap().map(|raw| serde_json::from_str(&raw).unwrap())
     };
     let questions = || -> i64 {
-        s.read(|db| Ok(db.query_row("SELECT count(*) FROM pending_questions WHERE dedup_key LIKE 'native_permission:%'", [], |r| r.get(0))?)).unwrap()
+        s.read(|db| {
+            Ok(db.query_row(
+                "SELECT count(*) FROM pending_questions WHERE dedup_key LIKE 'native_permission:%'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap()
     };
     let notices = || -> Vec<String> {
         s.read(|db| {
@@ -529,11 +544,27 @@ async fn approved_workspace_drafts_through_engine_and_relay() {
     assert_eq!(questions(), 0);
     let event = applied("standalone").expect("runtime decision event");
     assert_eq!(
-        (event["decided_by"].as_str(), event["task_id"].as_str(), event["operation"].as_str(), event["rule"].as_str()),
-        (Some("runtime"), Some(local.as_str()), Some(create), Some("no_work_started"))
+        (
+            event["decided_by"].as_str(),
+            event["task_id"].as_str(),
+            event["operation"].as_str(),
+            event["rule"].as_str()
+        ),
+        (
+            Some("runtime"),
+            Some(local.as_str()),
+            Some(create),
+            Some("no_work_started")
+        )
     );
-    assert_eq!(event["message"], "Saved draft «Local draft» in Proposal fixture.");
-    assert_eq!(notices(), ["Saved draft «Local draft» in Proposal fixture."]);
+    assert_eq!(
+        event["message"],
+        "Saved draft «Local draft» in Proposal fixture."
+    );
+    assert_eq!(
+        notices(),
+        ["Saved draft «Local draft» in Proposal fixture."]
+    );
     check(&d, create, initial.clone(), used()).await;
     assert_eq!(drafts().len(), 1);
     assert_eq!(notices().len(), 1);
@@ -549,7 +580,10 @@ async fn approved_workspace_drafts_through_engine_and_relay() {
             2
         )
     );
-    assert_eq!(applied("rename").unwrap()["message"], "Updated saved draft «Renamed draft» in Proposal fixture.");
+    assert_eq!(
+        applied("rename").unwrap()["message"],
+        "Updated saved draft «Renamed draft» in Proposal fixture."
+    );
 
     // A stale version is still refused and changes nothing.
     let conflict = json!({"request_key":"race","task_id":local,"expected_version":"1","description":"Proposed against an old version"});
@@ -600,9 +634,16 @@ async fn approved_workspace_drafts_through_engine_and_relay() {
         let card = pending().await;
         assert_eq!(card["permission"]["operation"], create);
         let why = card["permission"]["why"].as_str().unwrap();
-        assert!(why.starts_with("Create saved draft in Proposal fixture. Sprint: Sprint.") && why.contains("may start it"), "{why}");
+        assert!(
+            why.starts_with("Create saved draft in Proposal fixture. Sprint: Sprint.")
+                && why.contains("may start it"),
+            "{why}"
+        );
         assert!(!why.contains('{'), "{why}");
-        assert_eq!(answer(&card, "Deny", "answer-sprint-deny")["outcome"], "recorded");
+        assert_eq!(
+            answer(&card, "Deny", "answer-sprint-deny")["outcome"],
+            "recorded"
+        );
     });
     assert_eq!(drafts().len(), 1);
     assert_eq!(product()["sprints"][0]["taskIds"], json!([]));
@@ -611,7 +652,10 @@ async fn approved_workspace_drafts_through_engine_and_relay() {
     tokio::join!(check(&w, create, sprint_create, recorded.clone()), async {
         let card = pending().await;
         let why = card["permission"]["why"].as_str().unwrap();
-        assert!(why.contains("Sprint: Sprint.") && why.contains("Works in: the project folder"), "{why}");
+        assert!(
+            why.contains("Sprint: Sprint.") && why.contains("Works in: the project folder"),
+            "{why}"
+        );
         assert_eq!(drafts().len(), 1);
         assert_eq!(
             answer(&card, "Allow once", "answer-sprint")["outcome"],
@@ -810,7 +854,10 @@ async fn approved_task_proposal_attachments() {
         json!({"name":"workspace_task_edit_propose","arguments":{"request_key":"rename-live","task_id":"wt_source","expected_version":version.to_string(),"title":"Owner-approved title"},"__fixture_expect":{"/result/isError":false,"/result/structuredContent/outcome":"recorded"}})
     );
     // A title rename of a kept started task starts no work: the runtime applies it.
-    assert_eq!(driver.prompt(&rename).await.unwrap().stop_reason, "end_turn");
+    assert_eq!(
+        driver.prompt(&rename).await.unwrap().stop_reason,
+        "end_turn"
+    );
     let renamed: String = store
         .read(|db| {
             Ok(db.query_row(
@@ -821,7 +868,10 @@ async fn approved_task_proposal_attachments() {
             )?)
         })
         .unwrap();
-    assert_eq!(renamed, "Renamed task «Source» to «Owner-approved title» in Attachment fixture.");
+    assert_eq!(
+        renamed,
+        "Renamed task «Source» to «Owner-approved title» in Attachment fixture."
+    );
     let readback: Value = serde_json::from_slice(&std::fs::read(&product_path).unwrap()).unwrap();
     assert_eq!(
         readback["tasks"]["wt_source"]["title"],
@@ -844,7 +894,10 @@ async fn approved_task_proposal_attachments() {
         )[..32]
     );
     assert!(draft(&task).is_none());
-    assert_eq!(driver.prompt(&create).await.unwrap().stop_reason, "end_turn");
+    assert_eq!(
+        driver.prompt(&create).await.unwrap().stop_reason,
+        "end_turn"
+    );
     let (_, version) = draft(&task).expect("runtime-saved draft missing");
     assert_eq!(version, 1);
     assert_eq!(saved_attachments(&task), json!([file.clone()]));
@@ -859,7 +912,10 @@ async fn approved_task_proposal_attachments() {
         "workspace_task_edit_propose",
         json!({"request_key":"omit","task_id":task,"expected_version":"1","description":"Updated"}),
     );
-    assert_eq!(driver.prompt(&omitted).await.unwrap().stop_reason, "end_turn");
+    assert_eq!(
+        driver.prompt(&omitted).await.unwrap().stop_reason,
+        "end_turn"
+    );
     assert_eq!(saved_attachments(&task), json!([file.clone()]));
     let clear = edit("clear", "2", json!([]));
     assert_eq!(driver.prompt(&clear).await.unwrap().stop_reason, "end_turn");
@@ -872,7 +928,10 @@ async fn approved_task_proposal_attachments() {
     );
     assert_eq!(driver.prompt(&stale).await.unwrap().stop_reason, "end_turn");
     assert_eq!(saved_attachments(&task), json!([]));
-    assert!(pending_none(), "no owner card for a proposal that starts no work");
+    assert!(
+        pending_none(),
+        "no owner card for a proposal that starts no work"
+    );
     driver.shutdown().await.unwrap();
     close(host).await;
     service.stop().await.unwrap();
@@ -1327,7 +1386,8 @@ async fn document_tools_through_engine_and_relay() {
         let events:i64=db.query_row("SELECT count(*) FROM runtime_events WHERE type='DRAFT_WRITE_REFUSED'",[],|r|r.get(0))?;
         assert_eq!(events,3);
         let pending=cortex_core::lifecycle::automatic::unknown_effects(db,"t")?;
-        assert_eq!(pending,vec![json!({"request":"legacy-ambiguous","operation":"draft_write"})]);
+        let channel:String=db.query_row("SELECT actor FROM runtime_requests WHERE request_key='draft' AND operation='create_draft'",[],|r|r.get(0))?;
+        assert_eq!(pending,vec![json!({"actor":channel,"request":"legacy-ambiguous","operation":"draft_write"})]);
         Ok(())
     }).unwrap();
     let write = json!({"draft_id":draft,"content":body,"request_key":"write"});
@@ -2308,7 +2368,16 @@ async fn channel_source_project_and_commands() {
         ));
         let before = git(&p.0, &["rev-parse", "--abbrev-ref", "HEAD"]);
         git(&p.0, &["branch", "relstage"]);
-        git(&p.0, &["worktree", "add", "-q", holder.to_str().unwrap(), "relstage"]);
+        git(
+            &p.0,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                holder.to_str().unwrap(),
+                "relstage",
+            ],
+        );
         std::fs::write(holder.join("work.txt"), "unsaved").unwrap();
         check(
             &w,
@@ -2317,11 +2386,27 @@ async fn channel_source_project_and_commands() {
             json!({"/result/structuredContent/status":"foreign_worktree"}),
         )
         .await;
-        assert_eq!(git(&holder, &["rev-parse", "--abbrev-ref", "HEAD"]), "relstage");
-        let saved: Option<String> = s.read(|db| Ok(db.query_row("SELECT workspace_root FROM task_workspaces WHERE task_id='t'",[],|r|r.get(0)).optional()?)).unwrap();
+        assert_eq!(
+            git(&holder, &["rev-parse", "--abbrev-ref", "HEAD"]),
+            "relstage"
+        );
+        let saved: Option<String> = s
+            .read(|db| {
+                Ok(db
+                    .query_row(
+                        "SELECT workspace_root FROM task_workspaces WHERE task_id='t'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .optional()?)
+            })
+            .unwrap();
         let holder_text = holder.to_string_lossy().into_owned();
         s.write(|db| {
-            db.execute("INSERT OR REPLACE INTO task_workspaces VALUES ('t',?,'2026-01-01T00:00:00Z')", [&holder_text])?;
+            db.execute(
+                "INSERT OR REPLACE INTO task_workspaces VALUES ('t',?,'2026-01-01T00:00:00Z')",
+                [&holder_text],
+            )?;
             Ok(())
         })
         .unwrap();
@@ -2333,13 +2418,19 @@ async fn channel_source_project_and_commands() {
         )
         .await;
         assert_eq!(git(&holder, &["rev-parse", "--abbrev-ref", "HEAD"]), "HEAD");
-        assert_eq!(std::fs::read_to_string(holder.join("work.txt")).unwrap(), "unsaved");
+        assert_eq!(
+            std::fs::read_to_string(holder.join("work.txt")).unwrap(),
+            "unsaved"
+        );
         let events: i64 = s.read(|db| Ok(db.query_row("SELECT count(*) FROM runtime_events WHERE task_id='t' AND type='NATIVE_BRANCH_RELEASED' AND json_extract(payload_json,'$.branch')='relstage' AND json_extract(payload_json,'$.worktree')=?",[&holder_text],|r|r.get(0))?)).unwrap();
         assert_eq!(events, 1);
         // The project folder now switches, keeping an untracked file.
         std::fs::write(p.0.join("mount-data.zip"), "zip").unwrap();
         git(&p.0, &["switch", "-q", "relstage"]);
-        assert_eq!(std::fs::read_to_string(p.0.join("mount-data.zip")).unwrap(), "zip");
+        assert_eq!(
+            std::fs::read_to_string(p.0.join("mount-data.zip")).unwrap(),
+            "zip"
+        );
         git(&p.0, &["switch", "-q", &before]);
         std::fs::remove_file(p.0.join("mount-data.zip")).unwrap();
         // Replaying the request returns the recorded answer, not a second release.
@@ -2352,7 +2443,10 @@ async fn channel_source_project_and_commands() {
         .await;
         s.write(move |db| {
             match saved {
-                Some(root) => db.execute("UPDATE task_workspaces SET workspace_root=? WHERE task_id='t'", [&root])?,
+                Some(root) => db.execute(
+                    "UPDATE task_workspaces SET workspace_root=? WHERE task_id='t'",
+                    [&root],
+                )?,
                 None => db.execute("DELETE FROM task_workspaces WHERE task_id='t'", [])?,
             };
             Ok(())
@@ -3100,6 +3194,99 @@ async fn channel_source_project_and_commands() {
     drop(s);
     close(h).await;
 }
+async fn plan_missing_piece_returns_located_refusal_through_gateway() {
+    for (key, deliverable) in [
+        ("default", None),
+        ("changes", Some("changes")),
+        ("first-answer", Some("answer")),
+    ] {
+        let p = Project::new();
+        let h = p.host().await;
+        let o = h
+            .create("t".into(), "Fix the code".into(), "owner".into())
+            .await
+            .unwrap();
+        let d = h
+            .dispatch("t".into(), o, SessionRole::Coordinator, p.route())
+            .await
+            .unwrap();
+        let mut plan = json!({"tasks":[{"id":"w","role":"general","objective":"Inspect or change the code","dependencies":[],"scope":["src"],"model":"auto"}],
+            "verification":[["cargo","test"]],"missing_piece":"gap"});
+        if let Some(value) = deliverable {
+            plan["deliverable"] = json!(value);
+        }
+        if deliverable == Some("answer") {
+            plan["verification"] = json!([]);
+            plan["tasks"][0]["role"] = json!("explorer");
+            plan["tasks"][0]["scope"] = json!(["."]);
+        }
+        fixture_choices::fill_plan_choices(&mut plan);
+        let request = json!({"name":"plan_submit","arguments":{"request_key":key,"plan":plan.clone()},
+            "__fixture_capture_reply":true,
+            "__fixture_expect":{"/result/isError":true,"/result/structuredContent/code":"plan_missing_piece_unexpected",
+                "/result/structuredContent/field":"plan.missing_piece"}});
+        let response =
+            tokio::time::timeout(Duration::from_secs(8), d.prompt(&format!("call:{request}")))
+                .await
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "fixture {key}: {}",
+                        std::fs::read_to_string(p.0.join(".cortex-dev/fixture-tool-reply.json"))
+                            .unwrap_or_default()
+                    )
+                });
+        assert_eq!(response.unwrap().stop_reason, "end_turn");
+        assert_eq!(h.state("t".into()).await.unwrap(), TaskState::Planning);
+        if deliverable == Some("answer") {
+            plan["missing_piece"] = json!(" \n\t");
+            let blank = json!({"name":"plan_submit","arguments":{"request_key":"blank-gap","plan":plan},
+                "__fixture_expect":{"/result/isError":true,
+                    "/result/structuredContent/code":"invalid_plan_missing_piece",
+                    "/result/structuredContent/field":"plan.missing_piece"}});
+            assert_eq!(
+                d.prompt(&format!("call:{blank}"))
+                    .await
+                    .unwrap()
+                    .stop_reason,
+                "end_turn"
+            );
+            assert_eq!(h.state("t".into()).await.unwrap(), TaskState::Planning);
+            plan.as_object_mut().unwrap().remove("missing_piece");
+            let retry = json!({"name":"plan_submit","arguments":{"request_key":"valid-answer","plan":plan},
+                "__fixture_expect":{"/result/isError":false}});
+            assert_eq!(
+                d.prompt(&format!("call:{retry}"))
+                    .await
+                    .unwrap()
+                    .stop_reason,
+                "end_turn"
+            );
+            assert_eq!(h.state("t".into()).await.unwrap(), TaskState::PlanReady);
+            // Settle the first answer plan as in the core lifecycle fixture, then
+            // submit the eligible second answer through the same gateway.
+            let store = p.store();
+            store.write(|db| {
+                use cortex_core::lifecycle::{completion::{self, EvidenceSnapshot}, domain};
+                let revision = domain::task_tx(db, "t")?.1;
+                db.execute("UPDATE runtime_tasks SET state='EXECUTING' WHERE task_id='t'", [])?;
+                db.execute("INSERT OR IGNORE INTO reports VALUES (?,'t','report','r.md','now')",
+                    [format!("r{revision}")])?;
+                db.execute("UPDATE runtime_nodes SET status='completed',assignment_ref='a'||revision,result_json=? WHERE task_id='t' AND revision=?",
+                    (json!({"report_ref":format!("r{revision}"),"report_digest":"f".repeat(64),"summary":"Found it","checks":[]}).to_string(), revision))?;
+                completion::add_review_tx(db, "t", &EvidenceSnapshot::default())?;
+                domain::settle_recovery_tx(db, "t", TaskState::Planning)
+            }).unwrap();
+            plan["missing_piece"] = json!("The remaining evidence");
+            let second = json!({"name":"plan_submit","arguments":{"request_key":"second-answer","plan":plan},
+                "__fixture_expect":{"/result/isError":false}});
+            assert_eq!(d.prompt(&format!("call:{second}")).await.unwrap().stop_reason, "end_turn");
+            assert_eq!(h.state("t".into()).await.unwrap(), TaskState::PlanReady);
+        }
+        d.shutdown().await.unwrap();
+        close(h).await;
+    }
+}
+
 async fn coordinator_tools_not_chat_and_lease() {
     let p = Project::new();
     let h = p.host().await;
@@ -3473,7 +3660,9 @@ async fn sudo_prompts_and_host_reroute() {
         request_timeout: Duration::from_secs(3),
         shutdown_timeout: Duration::from_secs(2),
         event_capacity: 32,
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     let project = service.register(&p.0, "Sudo fixture").await.unwrap();
     let h = p.host().await;
     let o = h
@@ -3621,16 +3810,27 @@ async fn sudo_prompts_and_host_reroute() {
 
     async fn owner(service: &workspace_service::Service, method: &str, params: Value) -> Value {
         use tokio::io::AsyncWriteExt;
-        let mut socket = workspace_service::connect(service.socket_path()).await.unwrap();
-        socket.write_all(&workspace_protocol::encode_frame(
-            &json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}),
-        ).unwrap()).await.unwrap();
+        let mut socket = workspace_service::connect(service.socket_path())
+            .await
+            .unwrap();
+        socket
+            .write_all(
+                &workspace_protocol::encode_frame(
+                    &json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}),
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
         workspace_service::read_frame(&mut socket).await.unwrap()
     }
     async fn next(service: &workspace_service::Service, previous: Option<&Value>) -> Value {
         for _ in 0..500 {
             let response = owner(service, "askpass.list", json!({})).await;
-            if let Some(prompt) = response["result"]["prompts"].as_array().unwrap().iter()
+            if let Some(prompt) = response["result"]["prompts"]
+                .as_array()
+                .unwrap()
+                .iter()
                 .find(|p| p["taskId"] == "t" && previous != Some(&p["promptId"]))
             {
                 return prompt.clone();
@@ -3646,16 +3846,41 @@ async fn sudo_prompts_and_host_reroute() {
         assert_eq!(prompt["projectId"], project["projectId"]);
         assert_eq!(prompt["savedAvailable"], false);
         assert!(prompt.get("savedExpiresAt").is_none());
-        assert_eq!(owner(&service, "askpass.remember", json!({"promptId":id,"password":SECRET})).await["error"]["message"], "invalid_params");
-        assert_eq!(owner(&service, "askpass.remember", json!({"promptId":id,"password":SECRET,"hours":3})).await["result"], json!({"outcome":"answered"}));
-        assert_eq!(owner(&service, "askpass.useSaved", json!({"promptId":id})).await["error"]["message"], "unknown_sudo_prompt");
+        assert_eq!(
+            owner(
+                &service,
+                "askpass.remember",
+                json!({"promptId":id,"password":SECRET})
+            )
+            .await["error"]["message"],
+            "invalid_params"
+        );
+        assert_eq!(
+            owner(
+                &service,
+                "askpass.remember",
+                json!({"promptId":id,"password":SECRET,"hours":3})
+            )
+            .await["result"],
+            json!({"outcome":"answered"})
+        );
+        assert_eq!(
+            owner(&service, "askpass.useSaved", json!({"promptId":id})).await["error"]["message"],
+            "unknown_sudo_prompt"
+        );
     };
     let expected_hash = format!("hash={}\n", digest(SECRET));
-    tokio::join!(remember, checked(&d, "outside_command",
-        json!({"argv":[fake,"remember-fixture"],"request_key":"sudo-remember"}),
-        json!({"/result/structuredContent/exit_code":0,
+    tokio::join!(
+        remember,
+        checked(
+            &d,
+            "outside_command",
+            json!({"argv":[fake,"remember-fixture"],"request_key":"sudo-remember"}),
+            json!({"/result/structuredContent/exit_code":0,
             "/result/structuredContent/output":expected_hash,
-            "/result/structuredContent/sudo_prompts":["answered"]})));
+            "/result/structuredContent/sudo_prompts":["answered"]})
+        )
+    );
 
     let use_saved = async {
         let prompt = next(&service, None).await;
@@ -3664,42 +3889,104 @@ async fn sudo_prompts_and_host_reroute() {
         assert_eq!(&next(&service, None).await["promptId"], id);
         assert!(prompt["savedExpiresAt"].as_u64().unwrap() > prompt["openedAt"].as_u64().unwrap());
         assert!(!prompt.to_string().contains(SECRET));
-        assert_eq!(owner(&service, "askpass.useSaved", json!({"promptId":"abcd"})).await["error"]["message"], "unknown_sudo_prompt");
-        assert_eq!(owner(&service, "askpass.useSaved", json!({"promptId":id,"hours":3})).await["error"]["message"], "invalid_params");
+        assert_eq!(
+            owner(&service, "askpass.useSaved", json!({"promptId":"abcd"})).await["error"]
+                ["message"],
+            "unknown_sudo_prompt"
+        );
+        assert_eq!(
+            owner(
+                &service,
+                "askpass.useSaved",
+                json!({"promptId":id,"hours":3})
+            )
+            .await["error"]["message"],
+            "invalid_params"
+        );
         let (a, b) = tokio::join!(
             owner(&service, "askpass.useSaved", json!({"promptId":id})),
             owner(&service, "askpass.useSaved", json!({"promptId":id})),
         );
         let both = [a, b];
-        assert_eq!(both.iter().filter(|r| r["result"] == json!({"outcome":"answered"})).count(), 1);
-        assert_eq!(both.iter().filter(|r| r["error"]["message"] == "unknown_sudo_prompt").count(), 1);
+        assert_eq!(
+            both.iter()
+                .filter(|r| r["result"] == json!({"outcome":"answered"}))
+                .count(),
+            1
+        );
+        assert_eq!(
+            both.iter()
+                .filter(|r| r["error"]["message"] == "unknown_sudo_prompt")
+                .count(),
+            1
+        );
         let repeat = next(&service, Some(id)).await;
         assert_eq!(repeat["prompt"], "Another factor:");
         assert_eq!(repeat["savedAvailable"], false);
         let id = &repeat["promptId"];
-        assert_eq!(owner(&service, "askpass.useSaved", json!({"promptId":id})).await["error"]["message"], "saved_unavailable");
-        assert_eq!(owner(&service, "askpass.answer", json!({"promptId":id,"cancel":true})).await["result"], json!({"outcome":"cancelled"}));
+        assert_eq!(
+            owner(&service, "askpass.useSaved", json!({"promptId":id})).await["error"]["message"],
+            "saved_unavailable"
+        );
+        assert_eq!(
+            owner(
+                &service,
+                "askpass.answer",
+                json!({"promptId":id,"cancel":true})
+            )
+            .await["result"],
+            json!({"outcome":"cancelled"})
+        );
     };
     let repeat = json!({"argv":[fake,"repeat-fixture"],"request_key":"sudo-use-saved"});
-    tokio::join!(use_saved, checked(&d, "outside_command", repeat.clone(),
-        json!({"/result/structuredContent/exit_code":2,
+    tokio::join!(
+        use_saved,
+        checked(
+            &d,
+            "outside_command",
+            repeat.clone(),
+            json!({"/result/structuredContent/exit_code":2,
             "/result/structuredContent/output":format!("{expected_hash}sudo password prompt: cancelled\n"),
-            "/result/structuredContent/sudo_prompts":["answered","cancelled"]})));
-    checked(&d, "outside_command", repeat,
+            "/result/structuredContent/sudo_prompts":["answered","cancelled"]})
+        )
+    );
+    checked(
+        &d,
+        "outside_command",
+        repeat,
         json!({"/result/structuredContent/exit_code":2,
-            "/result/structuredContent/sudo_prompts":["answered","cancelled"]})).await;
+            "/result/structuredContent/sudo_prompts":["answered","cancelled"]}),
+    )
+    .await;
 
     let after_repeat = async {
         let prompt = next(&service, None).await;
         let id = &prompt["promptId"];
         assert_eq!(prompt["savedAvailable"], false);
-        assert_eq!(owner(&service, "askpass.forget", json!({})).await["result"], json!({"forgotten":false}));
-        assert_eq!(owner(&service, "askpass.answer", json!({"promptId":id,"cancel":true})).await["result"], json!({"outcome":"cancelled"}));
+        assert_eq!(
+            owner(&service, "askpass.forget", json!({})).await["result"],
+            json!({"forgotten":false})
+        );
+        assert_eq!(
+            owner(
+                &service,
+                "askpass.answer",
+                json!({"promptId":id,"cancel":true})
+            )
+            .await["result"],
+            json!({"outcome":"cancelled"})
+        );
     };
-    tokio::join!(after_repeat, checked(&d, "outside_command",
-        json!({"argv":[fake,"after-repeat"],"request_key":"sudo-after-repeat"}),
-        json!({"/result/structuredContent/exit_code":1,
-            "/result/structuredContent/sudo_prompts":["cancelled"]})));
+    tokio::join!(
+        after_repeat,
+        checked(
+            &d,
+            "outside_command",
+            json!({"argv":[fake,"after-repeat"],"request_key":"sudo-after-repeat"}),
+            json!({"/result/structuredContent/exit_code":1,
+            "/result/structuredContent/sudo_prompts":["cancelled"]})
+        )
+    );
 
     service.stop().await.unwrap();
     runner.await.unwrap().unwrap();
@@ -3901,11 +4188,18 @@ async fn real_sudo_prompt_cancel() {
 // A running supervised host command ends within a second of its channel losing
 // authority, whichever way the authority is lost, and its receipt says so.
 async fn outside_command_stops_when_authority_is_lost() {
-    for (index, loss) in ["channel_revoked", "node_completed"].into_iter().enumerate() {
+    for (index, loss) in ["channel_revoked", "node_completed", "policy_changed"]
+        .into_iter()
+        .enumerate()
+    {
         let p = Project::new();
         let h = p.host().await;
         let o = h
-            .create("t".into(), "Stop a revoked host command".into(), "owner".into())
+            .create(
+                "t".into(),
+                "Stop a revoked host command".into(),
+                "owner".into(),
+            )
             .await
             .unwrap();
         let s = p.store();
@@ -3916,7 +4210,14 @@ async fn outside_command_stops_when_authority_is_lost() {
         })
         .unwrap();
         let d = h
-            .dispatch("t".into(), o, SessionRole::Worker { assignment: "a".into() }, p.legacy_route())
+            .dispatch(
+                "t".into(),
+                o,
+                SessionRole::Worker {
+                    assignment: "a".into(),
+                },
+                p.legacy_route(),
+            )
             .await
             .unwrap();
         let key = format!("revoked-{index}");
@@ -3942,6 +4243,8 @@ async fn outside_command_stops_when_authority_is_lost() {
         s.write(|db| {
             if loss == "channel_revoked" {
                 db.execute("UPDATE trusted_channels SET revoked_at=? WHERE task_id='t' AND role='worker'", [cortex_core::now()])?;
+            } else if loss == "policy_changed" {
+                cortex_core::access::switch_tx(db, "t", "development", "fixture-change", "acp_set_mode")?;
             } else {
                 db.execute("UPDATE runtime_nodes SET status='completed',result_json='{}' WHERE task_id='t' AND assignment_ref='a'", [])?;
             }
@@ -3958,9 +4261,24 @@ async fn outside_command_stops_when_authority_is_lost() {
             }
         })
         .await
-        .unwrap_or_else(|_| panic!("{loss}: the command outlived its authority: {}", receipt(&s)));
-        assert!(started.elapsed() < Duration::from_secs(3), "{loss}: {:?}", started.elapsed());
-        assert_eq!(settled["failure"], "authority_changed", "{loss}: {settled}");
+        .unwrap_or_else(|_| {
+            panic!(
+                "{loss}: the command outlived its authority: {}",
+                receipt(&s)
+            )
+        });
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "{loss}: {:?}",
+            started.elapsed()
+        );
+        let expected = if loss == "policy_changed" {
+            "execution_policy_changed"
+        } else {
+            "authority_changed"
+        };
+        assert_eq!(settled["failure"], expected, "{loss}: {settled}");
+        assert_eq!(settled["complete"], false, "{loss}: {settled}");
         drop(s);
         let _ = d.shutdown().await;
         close(h).await;
@@ -4018,9 +4336,14 @@ async fn access_modes_and_outside_routes() {
                 );
                 assert_eq!(d.prompt(&prompt).await.unwrap().stop_reason, stop);
             }
-            d.prompt(&format!("permission-request:{}", json!({"toolCall":{"toolCallId":"fixture-fetch","title":"Fixture",
+            d.prompt(&format!(
+                "permission-request:{}",
+                json!({"toolCall":{"toolCallId":"fixture-fetch","title":"Fixture",
                 "kind":"fetch","rawInput":{"url":"https://example.invalid"}},
-                "options":[{"optionId":"yes","name":"Allow","kind":"allow_once"}]}))).await.unwrap();
+                "options":[{"optionId":"yes","name":"Allow","kind":"allow_once"}]})
+            ))
+            .await
+            .unwrap();
             // The fixture's page fetch: the engine's own fetch is allowed without an
             // owner card in every access mode (permission.rs `native_fetch`).
             let expected = "NATIVE_PERMISSION_DECIDED";
@@ -5456,9 +5779,11 @@ async fn owner_cards_stay_pending_and_record_the_owner() {
         .await
         .unwrap();
     // A denied request is final, so each answer concerns its own file.
-    let request_for = |host: &PathBuf| json!({"toolCall":{"toolCallId":"toolu_read","title":"Read","kind":"read","rawInput":{"file_path":host},
+    let request_for = |host: &PathBuf| {
+        json!({"toolCall":{"toolCallId":"toolu_read","title":"Read","kind":"read","rawInput":{"file_path":host},
         "locations":[{"path":host}]},"options":[{"optionId":"allow-once","name":"Yes","kind":"allow_once"},
-        {"optionId":"allow-always","name":"Always","kind":"allow_always"},{"optionId":"reject","name":"No","kind":"reject_once"}]});
+        {"optionId":"allow-always","name":"Always","kind":"allow_always"},{"optionId":"reject","name":"No","kind":"reject_once"}]})
+    };
     let decided = |s: &Store| {
         s.read(|db| Ok(db.query_row(
         "SELECT count(*) FROM runtime_events WHERE type IN ('NATIVE_PERMISSION_DECIDED','NATIVE_PERMISSION_CANCELLED')",
@@ -5521,9 +5846,16 @@ async fn owner_cards_stay_pending_and_record_the_owner() {
     // new card and recorded; a different request still raises its own card.
     let cards = owner.cards.lock().unwrap().len();
     let denied_again = request_for(&outside.0.join("notes1.txt"));
-    let turn = d.prompt(&format!("permission-request:{denied_again}")).await.unwrap();
+    let turn = d
+        .prompt(&format!("permission-request:{denied_again}"))
+        .await
+        .unwrap();
     assert_eq!(turn.stop_reason, "end_turn");
-    assert_eq!(owner.cards.lock().unwrap().len(), cards, "a denied request raised a new card");
+    assert_eq!(
+        owner.cards.lock().unwrap().len(),
+        cards,
+        "a denied request raised a new card"
+    );
     let auto: Value = serde_json::from_str(&s.read(|db| Ok(db.query_row(
         "SELECT payload_json FROM runtime_events WHERE type='NATIVE_PERMISSION_AUTO_DENIED' ORDER BY id DESC LIMIT 1",
         [], |r| r.get::<_, String>(0))?)).unwrap()).unwrap();
@@ -5532,7 +5864,10 @@ async fn owner_cards_stay_pending_and_record_the_owner() {
         "SELECT payload_json FROM runtime_events WHERE type='NATIVE_PERMISSION_DECIDED' ORDER BY id DESC LIMIT 1",
         [], |r| r.get::<_, String>(0))?)).unwrap()).unwrap();
     assert_eq!(
-        (last["outcome"]["optionId"].as_str(), last["decider"].as_str()),
+        (
+            last["outcome"]["optionId"].as_str(),
+            last["decider"].as_str()
+        ),
         (Some("reject"), Some("runtime"))
     );
     let other = request_for(&outside.0.join("other.txt"));
@@ -6104,25 +6439,67 @@ async fn read_only_channels_start_restricted_in_every_access_mode() {
         // and Auto allow, recorded.
         let inside_abs = p.0.join("inside-abs.txt");
         std::fs::write(&inside_abs, "inside\n").unwrap();
-        call(&d, "project_read", json!({"path":inside_abs}), json!({"/result/isError":false})).await;
-        let outside_dir = std::env::temp_dir().join(format!("cortex-host-read-{access}-{}", std::process::id()));
+        call(
+            &d,
+            "project_read",
+            json!({"path":inside_abs}),
+            json!({"/result/isError":false}),
+        )
+        .await;
+        // Outside the project and outside every Git work tree: a Git-ignored directory
+        // (for example a TMPDIR below the checkout's `.tmp`) lists no files, so the
+        // outside search below would find nothing.
+        let outside_dir = scratch::scratch_parent()
+            .join(format!("cortex-host-read-{access}-{}", std::process::id()));
         std::fs::create_dir_all(&outside_dir).unwrap();
         let outside_file = outside_dir.join("outside.txt");
         std::fs::write(&outside_file, "outside\n").unwrap();
-        call(&d, "project_read", json!({"path":outside_file}),
-            if access == "guarded" { refused.clone() } else { json!({"/result/isError":false}) }).await;
+        call(
+            &d,
+            "project_read",
+            json!({"path":outside_file}),
+            if access == "guarded" {
+                refused.clone()
+            } else {
+                json!({"/result/isError":false})
+            },
+        )
+        .await;
         // Search follows the same table: the project is searched without a decision,
         // a path outside asks in Guarded.
         std::fs::write(p.0.join("found-here.txt"), "needle-in-project\n").unwrap();
-        call(&d, "project_search", json!({"pattern":"needle-in-project","literal":true}),
-            json!({"/result/isError":false,"/result/structuredContent/count":1})).await;
-        call(&d, "project_glob", json!({"pattern":"found-*.txt"}),
-            json!({"/result/isError":false,"/result/structuredContent/count":1})).await;
-        call(&d, "project_search", json!({"pattern":"outside","path":outside_dir}),
-            if access == "guarded" { refused.clone() } else { json!({"/result/isError":false,"/result/structuredContent/count":1}) }).await;
+        call(
+            &d,
+            "project_search",
+            json!({"pattern":"needle-in-project","literal":true}),
+            json!({"/result/isError":false,"/result/structuredContent/count":1}),
+        )
+        .await;
+        call(
+            &d,
+            "project_glob",
+            json!({"pattern":"found-*.txt"}),
+            json!({"/result/isError":false,"/result/structuredContent/count":1}),
+        )
+        .await;
+        call(
+            &d,
+            "project_search",
+            json!({"pattern":"outside","path":outside_dir}),
+            if access == "guarded" {
+                refused.clone()
+            } else {
+                json!({"/result/isError":false,"/result/structuredContent/count":1})
+            },
+        )
+        .await;
         // An image at an absolute path inside the project comes back as an image block.
         let shot = p.0.join("inside-abs.png");
-        std::fs::write(&shot, [b"\x89PNG\r\n\x1a\n".as_slice(), &[0u8; 16]].concat()).unwrap();
+        std::fs::write(
+            &shot,
+            [b"\x89PNG\r\n\x1a\n".as_slice(), &[0u8; 16]].concat(),
+        )
+        .unwrap();
         call(&d, "project_read", json!({"path":shot}),
             json!({"/result/isError":false,"/result/content/1/type":"image","/result/content/1/mimeType":"image/png"})).await;
         std::fs::remove_dir_all(&outside_dir).unwrap();
@@ -6136,8 +6513,16 @@ async fn read_only_channels_start_restricted_in_every_access_mode() {
             host_reads,
             vec![
                 match access {
-                    "guarded" => ("outside_read".to_owned(), false, "no_owner_client".to_owned()),
-                    "development" => ("outside_read".to_owned(), true, "mode:development".to_owned()),
+                    "guarded" => (
+                        "outside_read".to_owned(),
+                        false,
+                        "no_owner_client".to_owned()
+                    ),
+                    "development" => (
+                        "outside_read".to_owned(),
+                        true,
+                        "mode:development".to_owned()
+                    ),
                     _ => ("auto_outside_read".to_owned(), true, "mode:auto".to_owned()),
                 };
                 2
@@ -6318,7 +6703,14 @@ async fn resumable_first_worker(load: Option<&str>) -> Resumable {
     })
     .unwrap();
     let d = h
-        .dispatch("t".into(), o.clone(), SessionRole::Worker { assignment: "a".into() }, p.route())
+        .dispatch(
+            "t".into(),
+            o.clone(),
+            SessionRole::Worker {
+                assignment: "a".into(),
+            },
+            p.route(),
+        )
         .await
         .unwrap();
     d.shutdown().await.unwrap();
@@ -6346,7 +6738,14 @@ impl Resumable {
             .unwrap();
         let d = self
             .h
-            .dispatch("t".into(), self.o.clone(), SessionRole::Worker { assignment: "b".into() }, route)
+            .dispatch(
+                "t".into(),
+                self.o.clone(),
+                SessionRole::Worker {
+                    assignment: "b".into(),
+                },
+                route,
+            )
             .await
             .unwrap();
         d.shutdown().await.unwrap();
@@ -6394,44 +6793,88 @@ async fn worker_attempts_continue_the_saved_engine_session_when_it_is_safe() {
     let path = t.second(Some(infra()), t.p.route()).await;
     assert_eq!(path["path"], "resumed", "{path}");
     assert_eq!(
-        (path["kind"].as_str(), path["reason"].as_str(), path["from_assignment"].as_str()),
+        (
+            path["kind"].as_str(),
+            path["reason"].as_str(),
+            path["from_assignment"].as_str()
+        ),
         (Some("retry_checkpoint"), Some("resumed"), Some("a"))
     );
-    assert_eq!((path["replayed_updates"].as_u64(), path["replayed_requests"].as_u64()), (Some(3), Some(0)));
+    assert_eq!(
+        (
+            path["replayed_updates"].as_u64(),
+            path["replayed_requests"].as_u64()
+        ),
+        (Some(3), Some(0))
+    );
     assert_eq!(path["replay_executed"], 0);
     assert_eq!(path["load_supported"], true);
     let loads = t.loads();
     assert_eq!(loads.len(), 1);
     assert_eq!(loads[0]["session"], "fixture-1");
-    assert_eq!(loads[0]["servers"], 1, "relays are supplied fresh to the load");
+    assert_eq!(
+        loads[0]["servers"], 1,
+        "relays are supplied fresh to the load"
+    );
     let sessions = t.sessions();
     assert_eq!(sessions.len(), 2);
     assert_eq!(sessions[1]["session"], sessions[0]["session"]);
     assert_ne!(sessions[1]["channel_id"], sessions[0]["channel_id"]);
     // The earlier attempt's channel is revoked; replay ran no command and made no request.
-    let (revoked, commands): (bool, i64) = t.s.read(|db| Ok((
-        db.query_row("SELECT revoked_at IS NOT NULL FROM trusted_channels WHERE channel_id=?", [sessions[0]["channel_id"].as_str().unwrap()], |r| r.get(0))?,
-        db.query_row("SELECT count(*) FROM runtime_events WHERE type LIKE 'NATIVE_COMMAND%'", [], |r| r.get(0))?,
-    ))).unwrap();
+    let (revoked, commands): (bool, i64) =
+        t.s.read(|db| {
+            Ok((
+                db.query_row(
+                    "SELECT revoked_at IS NOT NULL FROM trusted_channels WHERE channel_id=?",
+                    [sessions[0]["channel_id"].as_str().unwrap()],
+                    |r| r.get(0),
+                )?,
+                db.query_row(
+                    "SELECT count(*) FROM runtime_events WHERE type LIKE 'NATIVE_COMMAND%'",
+                    [],
+                    |r| r.get(0),
+                )?,
+            ))
+        })
+        .unwrap();
     assert!(revoked);
     assert_eq!(commands, 0);
     assert!(!t.p.0.join("replay-effect").exists());
     // The claim is recorded once and the saved session is not continued again.
-    let claims: i64 = t.s.read(|db| Ok(db.query_row("SELECT count(*) FROM runtime_events WHERE type='NATIVE_SESSION_RESUME_CLAIMED'", [], |r| r.get(0))?)).unwrap();
+    let claims: i64 =
+        t.s.read(|db| {
+            Ok(db.query_row(
+                "SELECT count(*) FROM runtime_events WHERE type='NATIVE_SESSION_RESUME_CLAIMED'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
     assert_eq!(claims, 1);
     t.close().await;
 
     // An engine that does not advertise loadSession starts fresh.
     let t = resumable_first_worker(None).await;
     let path = t.second(Some(infra()), t.p.route()).await;
-    assert_eq!((path["path"].as_str(), path["reason"].as_str(), path["load_supported"].clone()), (Some("fresh"), Some("load_unsupported"), json!(false)));
+    assert_eq!(
+        (
+            path["path"].as_str(),
+            path["reason"].as_str(),
+            path["load_supported"].clone()
+        ),
+        (Some("fresh"), Some("load_unsupported"), json!(false))
+    );
     assert!(t.loads().is_empty());
     t.close().await;
 
     // A load the engine refuses falls back to a fresh session in the same process.
     let t = resumable_first_worker(Some("fail")).await;
     let path = t.second(Some(infra()), t.p.route()).await;
-    assert_eq!((path["path"].as_str(), path["reason"].as_str()), (Some("fresh"), Some("load_refused")), "{path}");
+    assert_eq!(
+        (path["path"].as_str(), path["reason"].as_str()),
+        (Some("fresh"), Some("load_refused")),
+        "{path}"
+    );
     assert_eq!(t.loads().len(), 1);
     assert_eq!(t.sessions().len(), 2);
     t.close().await;
@@ -6439,7 +6882,10 @@ async fn worker_attempts_continue_the_saved_engine_session_when_it_is_safe() {
     // A quality failure starts fresh with no load at all.
     let t = resumable_first_worker(Some("ok")).await;
     let path = t.second(Some(json!({"node":"n","revision":1,"previous_assignment":"a","failure_class":"result_refused"})), t.p.route()).await;
-    assert_eq!((path["path"].as_str(), path["reason"].as_str()), (Some("fresh"), Some("quality_failure")));
+    assert_eq!(
+        (path["path"].as_str(), path["reason"].as_str()),
+        (Some("fresh"), Some("quality_failure"))
+    );
     assert!(t.loads().is_empty());
     t.close().await;
 
@@ -6448,20 +6894,34 @@ async fn worker_attempts_continue_the_saved_engine_session_when_it_is_safe() {
     let mut route = t.p.route();
     route.model = "fixture-other".into();
     let path = t.second(Some(infra()), route).await;
-    assert_eq!((path["path"].as_str(), path["reason"].as_str()), (Some("fresh"), Some("route_changed")));
+    assert_eq!(
+        (path["path"].as_str(), path["reason"].as_str()),
+        (Some("fresh"), Some("route_changed"))
+    );
     // The fresh session starts from a compact handoff of the session it could not continue.
-    assert_eq!((path["seed"].as_str(), path["handoff_from"].as_str()), (Some("compact_handoff"), Some("a")), "{path}");
+    assert_eq!(
+        (path["seed"].as_str(), path["handoff_from"].as_str()),
+        (Some("compact_handoff"), Some("a")),
+        "{path}"
+    );
     assert!(t.loads().is_empty());
     t.close().await;
 
     // A node repaired after its own review continues the producer's session.
     let t = resumable_first_worker(Some("ok")).await;
     let path = t.second(Some(json!({"node":"n","revision":1,"previous_assignment":"a","reason":"node_review_changes_requested"})), t.p.route()).await;
-    assert_eq!((path["path"].as_str(), path["kind"].as_str()), (Some("resumed"), Some("review_repair")), "{path}");
+    assert_eq!(
+        (path["path"].as_str(), path["kind"].as_str()),
+        (Some("resumed"), Some("review_repair")),
+        "{path}"
+    );
     t.close().await;
 
     // The next node with overlapping paths continues a small session, never a large one.
-    for (tokens, expected, reason) in [(30_000, "resumed", "resumed"), (900_000, "fresh", "context_too_large")] {
+    for (tokens, expected, reason) in [
+        (30_000, "resumed", "resumed"),
+        (900_000, "fresh", "context_too_large"),
+    ] {
         let t = resumable_first_worker(Some("ok")).await;
         t.s.write(|db| {
             db.execute("INSERT INTO usage_records(id,task_id,attempt_id,engine_session_ref,call_sequence,basis,tokens_json,created_at)
@@ -6470,13 +6930,21 @@ async fn worker_attempts_continue_the_saved_engine_session_when_it_is_safe() {
             Ok(())
         }).unwrap();
         let path = t.second(None, t.p.route()).await;
-        assert_eq!((path["path"].as_str(), path["reason"].as_str()), (Some(expected), Some(reason)), "{path}");
+        assert_eq!(
+            (path["path"].as_str(), path["reason"].as_str()),
+            (Some(expected), Some(reason)),
+            "{path}"
+        );
         if expected == "resumed" {
             assert_eq!(path["kind"], "same_role_node");
             assert!(path.get("seed").is_none(), "{path}");
         } else {
             // Too large to load: a fresh session seeded with the compact handoff.
-            assert_eq!((path["seed"].as_str(), path["handoff_from"].as_str()), (Some("compact_handoff"), Some("a")), "{path}");
+            assert_eq!(
+                (path["seed"].as_str(), path["handoff_from"].as_str()),
+                (Some("compact_handoff"), Some("a")),
+                "{path}"
+            );
         }
         t.close().await;
     }
@@ -6494,10 +6962,23 @@ async fn worker_attempts_continue_the_saved_engine_session_when_it_is_safe() {
         Ok(())
     }).unwrap();
     let path = t.second(None, t.p.route()).await;
-    assert_eq!((path["path"].as_str(), path["competencies_changed"].as_bool()), (Some("resumed"), Some(true)), "{path}");
+    assert_eq!(
+        (
+            path["path"].as_str(),
+            path["competencies_changed"].as_bool()
+        ),
+        (Some("resumed"), Some(true)),
+        "{path}"
+    );
     let sessions = t.sessions();
-    assert_ne!(sessions[0]["instructions_sha256"], sessions[1]["instructions_sha256"]);
-    assert_eq!(sessions[0]["stable_instructions_sha256"], sessions[1]["stable_instructions_sha256"]);
+    assert_ne!(
+        sessions[0]["instructions_sha256"],
+        sessions[1]["instructions_sha256"]
+    );
+    assert_eq!(
+        sessions[0]["stable_instructions_sha256"],
+        sessions[1]["stable_instructions_sha256"]
+    );
     t.close().await;
 
     // The engine's own `usage_update` (the last request's tokens against its window) is
@@ -6505,7 +6986,10 @@ async fn worker_attempts_continue_the_saved_engine_session_when_it_is_safe() {
     let p = Project::new();
     std::fs::write(p.0.join("usage-update"), "48000 258000").unwrap();
     let h = p.host().await;
-    let o = h.create("t".into(), "Work".into(), "owner".into()).await.unwrap();
+    let o = h
+        .create("t".into(), "Work".into(), "owner".into())
+        .await
+        .unwrap();
     let s = p.store();
     s.write(|db| {
         db.execute("UPDATE runtime_tasks SET state='EXECUTING',revision=1 WHERE task_id='t'", [])?;
@@ -6514,10 +6998,18 @@ async fn worker_attempts_continue_the_saved_engine_session_when_it_is_safe() {
     })
     .unwrap();
     let d = h
-        .dispatch("t".into(), o, SessionRole::Worker { assignment: "a".into() }, p.route())
+        .dispatch(
+            "t".into(),
+            o,
+            SessionRole::Worker {
+                assignment: "a".into(),
+            },
+            p.route(),
+        )
         .await
         .unwrap();
-    let reply = tokio::time::timeout(Duration::from_secs(5), d.prompt("fixture-usage-update")).await;
+    let reply =
+        tokio::time::timeout(Duration::from_secs(5), d.prompt("fixture-usage-update")).await;
     // The fixture worker keeps its turn open; the update arrives first and the dropped turn banks it.
     drop(reply);
     d.shutdown().await.unwrap();
@@ -6529,7 +7021,14 @@ async fn worker_attempts_continue_the_saved_engine_session_when_it_is_safe() {
         )?))
         .unwrap();
     let tokens: Value = serde_json::from_str(&tokens).unwrap();
-    assert_eq!((tokens["contextUsed"].as_u64(), tokens["contextSize"].as_u64()), (Some(48_000), Some(258_000)), "{tokens}");
+    assert_eq!(
+        (
+            tokens["contextUsed"].as_u64(),
+            tokens["contextSize"].as_u64()
+        ),
+        (Some(48_000), Some(258_000)),
+        "{tokens}"
+    );
     drop(s);
     close(h).await;
 }
@@ -8640,7 +9139,7 @@ async fn native_plan_review_verification_journey(
     );
     worker.shutdown().await.unwrap();
     // Another actor's uncommitted file in the shared checkout, changed outside any
-    // turn or command of this task: listed as context, never required or bound.
+    // turn or command of this task stays outside the packet.
     std::fs::write(p.0.join("unrelated.txt"), "someone else's work").unwrap();
     let mut step = h.advance("journey".into(), o.clone()).await.unwrap();
     assert_eq!(step["state"], "REVIEWING");
@@ -8656,7 +9155,7 @@ async fn native_plan_review_verification_journey(
     };
     assert_eq!(listed["attribution_complete"], true, "{listed}");
     assert_eq!(required("work.txt"), Some(json!(true)), "{listed}");
-    assert_eq!(required("unrelated.txt"), Some(json!(false)), "{listed}");
+    assert_eq!(required("unrelated.txt"), None, "{listed}");
     // The binding stays with the recorded packet, not in the reviewer's brief.
     assert!(step["assignments"][0]["review_packet"]["review_binding"].is_null());
     if !restart {
@@ -9577,7 +10076,13 @@ async fn native_local_handoff_keeps_independent_branch() -> bool {
         .iter()
         .find(|a| a["stage"] == "review")
         .unwrap_or_else(|| panic!("{ready}"));
-    assert!(node_review["node"].as_str().unwrap().starts_with("_node_review_"), "{ready}");
+    assert!(
+        node_review["node"]
+            .as_str()
+            .unwrap()
+            .starts_with("_node_review_"),
+        "{ready}"
+    );
     assert_eq!(
         node_review["review_packet"]["outcome_review"]["producer_node"], "c",
         "{ready}"
@@ -9934,7 +10439,11 @@ async fn xbranch_to_first_review(
             .cloned()
             .unwrap_or_default()
             .iter()
-            .filter(|a| a["node"].as_str().is_some_and(|n| n.starts_with("_node_review_")))
+            .filter(|a| {
+                a["node"]
+                    .as_str()
+                    .is_some_and(|n| n.starts_with("_node_review_"))
+            })
             .filter_map(|a| a["assignment_ref"].as_str().map(str::to_owned))
             .filter(|reference| !node_reviewed.contains(reference))
             .collect();
@@ -9944,7 +10453,9 @@ async fn xbranch_to_first_review(
                 .dispatch(
                     task.into(),
                     o.clone(),
-                    SessionRole::Worker { assignment: reference.clone() },
+                    SessionRole::Worker {
+                        assignment: reference.clone(),
+                    },
                     p.route(),
                 )
                 .await
@@ -9959,7 +10470,11 @@ async fn xbranch_to_first_review(
         }
         step = h.advance(task.into(), o.clone()).await.unwrap();
     }
-    assert_eq!(node_reviewed.len(), 2, "A and B each get one node review: {step}");
+    assert_eq!(
+        node_reviewed.len(),
+        2,
+        "A and B each get one node review: {step}"
+    );
     assert_eq!(step["state"], "REVIEWING", "{step}");
     let first_review = step["assignments"][0]["assignment_ref"]
         .as_str()
@@ -10822,7 +11337,10 @@ async fn shared_checkout_writer_waits_until_review_and_both_verify() -> bool {
     let released = queued["assignments"].as_array().unwrap();
     assert_eq!(released.len(), 1, "{queued}");
     assert!(
-        released[0]["node"].as_str().unwrap().starts_with("_node_review_"),
+        released[0]["node"]
+            .as_str()
+            .unwrap()
+            .starts_with("_node_review_"),
         "{queued}"
     );
     assert_eq!(released[0]["stage"], "review", "{queued}");
@@ -11980,7 +12498,10 @@ async fn native_workspace_binding_projects_activity_and_scoped_skills() {
         joined_text,
         "Findings: the layout has two options and one risk.Post-question coordinator text"
     );
-    assert!(streamed[0].1.ends_with(":fixture-midstream"), "{streamed:?}");
+    assert!(
+        streamed[0].1.ends_with(":fixture-midstream"),
+        "{streamed:?}"
+    );
     // The question call ends the run: text streamed before it never shares a row with text
     // streamed after it, so history places the question card between them.
     let before_row = streamed
@@ -16100,7 +16621,12 @@ fn main() {
         "broker-command-acceptance" | "managed-command-acceptance"
     )
     .then(command_acceptance::Inputs::new);
+    let mut filter_unmatched = false;
     tokio::runtime::Runtime::new().unwrap().block_on(async {
+        if mode == "plan-missing-piece" {
+            tokio::time::timeout(Duration::from_secs(60), plan_missing_piece_returns_located_refusal_through_gateway()).await.expect("plan missing piece scenario exceeded deadline");
+            return;
+        }
         if mode == "question-narration" {
             tokio::time::timeout(
                 Duration::from_secs(60),
@@ -16122,7 +16648,7 @@ fn main() {
         if mode == "outside-restart" {
             tokio::time::timeout(Duration::from_secs(100), outside_restart::run()).await
                 .expect("outside restart scenario exceeded deadline");
-            println!("outside restart: pre-launch no effect and completed exit/output survived two restarts");
+            println!("outside restart: dispatch, intent, process, settlement, response and confirmation survived two restarts");
             return;
         }
         if mode == "credential-publication" {
@@ -16539,6 +17065,14 @@ fn main() {
             println!("missing evidence refused and native publication retried without replay");
             return;
         }
+        // Cargo forwards its positional test filter to this harness=false binary.
+        // Only the intentional empty-argument aggregate may run here.
+        if !mode.is_empty() {
+            println!("native_sessions: no matching scenario for {mode:?}");
+            filter_unmatched = true;
+            return;
+        }
+
         // This executable serially exercises all scenarios, including full
         // before/after project observations for evidence-bearing commands. Keep
         // a separate bound for a stuck case and for the complete sequence.
@@ -16603,6 +17137,7 @@ fn main() {
                 eprintln!("native verification unavailable: owner finish journey not run");
             }
             run_case!(access_modes_and_outside_routes());
+            run_case!(command_acceptance::bound_task_outside_command());
             run_case!(sudo_prompts_and_host_reroute(), 90);
             });
             run_group!("sessions-and-relays", {
@@ -16622,6 +17157,7 @@ fn main() {
             run_group!("lifecycle-controls", {
             run_case!(legacy_task_admission_and_session_lifetime_fence());
             run_case!(coordinator_tools_not_chat_and_lease());
+            run_case!(plan_missing_piece_returns_located_refusal_through_gateway());
             run_case!(engine_model_name_is_recorded_with_the_configured_session());
             run_case!(worker_attempts_continue_the_saved_engine_session_when_it_is_safe(), 90);
             run_case!(worker_question_answer_exact_delivery_and_native_denial());
@@ -16663,6 +17199,9 @@ fn main() {
             std::process::exit(3);
         }
     });
+    if filter_unmatched {
+        return;
+    }
     if ![
         "trusted-credential",
         "credential-restart-child",

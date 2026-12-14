@@ -37,7 +37,9 @@ fn spec(mode: &str, engine: EngineKind) -> LaunchSpec {
     let home = std::env::current_dir().unwrap();
     LaunchSpec {
         engine,
-        executable: PathBuf::from(env!("CARGO_BIN_EXE_fake-engine")),
+        executable: PathBuf::from(
+            std::env::var_os("CARGO_BIN_EXE_fake-engine").expect("Cargo test binary: fake-engine"),
+        ),
         args: vec![mode.into()],
         cwd: home.clone(),
         native_home: home.clone(),
@@ -129,7 +131,10 @@ async fn real_engine_scope_preserves_payload_and_stops_one_process_group() {
         let pid = peer.pid();
         assert_eq!(
             fs::read_link(format!("/proc/{pid}/exe")).unwrap(),
-            Path::new(env!("CARGO_BIN_EXE_fake-engine"))
+            Path::new(
+                &std::env::var_os("CARGO_BIN_EXE_fake-engine")
+                    .expect("Cargo test binary: fake-engine"),
+            )
                 .canonicalize()
                 .unwrap()
         );
@@ -845,8 +850,8 @@ async fn opencode_session_is_configured_with_the_cortex_tool_permissions() {
             }
         }
     }
-    let config: Value = serde_json::from_str(&config.expect("the fixture echoes its configuration"))
-        .unwrap();
+    let config: Value =
+        serde_json::from_str(&config.expect("the fixture echoes its configuration")).unwrap();
     let permission = &config["permission"];
     assert_eq!(permission["*"], "deny");
     for allowed in ["execute", "cortex_*", "fixture_*", "my_server_*"] {
@@ -854,7 +859,16 @@ async fn opencode_session_is_configured_with_the_cortex_tool_permissions() {
     }
     // Reads, writes and commands go through Cortex, not OpenCode's native tools.
     for denied in [
-        "read", "glob", "grep", "edit", "write", "patch", "shell", "task", "question", "skill",
+        "read",
+        "glob",
+        "grep",
+        "edit",
+        "write",
+        "patch",
+        "shell",
+        "task",
+        "question",
+        "skill",
         "opencode_*",
     ] {
         assert_eq!(permission[denied], "deny", "{denied}");

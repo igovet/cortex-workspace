@@ -61,7 +61,13 @@ impl ExternalCore for Core {
             Ok(Reservation::Dispatch)
         })
     }
-    fn respawned<'a>(&'a self, _: &'a Credentials, _: &'a str, _: &'static str, _: &'static str) -> FutureResult<'a, ()> {
+    fn respawned<'a>(
+        &'a self,
+        _: &'a Credentials,
+        _: &'a str,
+        _: &'static str,
+        _: &'static str,
+    ) -> FutureResult<'a, ()> {
         Box::pin(async move {
             self.respawns.fetch_add(1, Ordering::SeqCst);
             Ok(())
@@ -97,7 +103,9 @@ async fn proxy(mode: &str, c: Arc<Core>) -> ExternalProxy {
     let home = std::env::current_dir().unwrap();
     ExternalProxy::launch(
         ExternalLaunch {
-            executable: PathBuf::from(env!("CARGO_BIN_EXE_fake-engine")),
+            executable: PathBuf::from(
+                std::env::var_os("CARGO_BIN_EXE_fake-engine").expect("Cargo test binary: fake-engine"),
+            ),
             args: vec![mode.into()],
             cwd: home,
             environment: BTreeMap::new(),
@@ -300,8 +308,9 @@ impl ExternalFixture {
 
     async fn start(&self, core: Arc<Core>, name: &str, grant_search_code: bool) -> ExternalProxy {
         let executable = self.0.join("codebase-memory-mcp");
-        let fake = env!("CARGO_BIN_EXE_fake-engine");
-        if std::fs::hard_link(fake, &executable).is_err() {
+        let fake = std::env::var_os("CARGO_BIN_EXE_fake-engine")
+            .expect("Cargo test binary: fake-engine");
+        if std::fs::hard_link(&fake, &executable).is_err() {
             std::fs::copy(fake, &executable).unwrap();
         }
         let mut read_only_tools = BTreeSet::from([
@@ -377,15 +386,29 @@ async fn discover(proxy: &ExternalProxy) {
 async fn a_runtime_call_needs_a_handshaken_connection_and_leaves_no_receipt() {
     let fixture = ExternalFixture::new();
     let core = core();
-    let p = fixture.start(core.clone(), "codebase-memory-mcp", false).await;
-    let call = || p.runtime_call("search_graph", json!({"project":"fixture"}), Duration::from_secs(3));
-    assert!(call().await.is_err(), "a connection the worker has not initialized is refused");
+    let p = fixture
+        .start(core.clone(), "codebase-memory-mcp", false)
+        .await;
+    let call = || {
+        p.runtime_call(
+            "search_graph",
+            json!({"project":"fixture"}),
+            Duration::from_secs(3),
+        )
+    };
+    assert!(
+        call().await.is_err(),
+        "a connection the worker has not initialized is refused"
+    );
     discover(&p).await;
     let dispatches = core.dispatches.load(Ordering::SeqCst);
     assert_eq!(call().await.unwrap(), json!({"tool":"search_graph"}));
     // Runtime-owned: no worker receipt is reserved, and the worker's own calls still work.
     assert_eq!(core.dispatches.load(Ordering::SeqCst), dispatches);
-    assert_eq!(p.handle(request(7, "search_graph")).await.unwrap().unwrap()["id"], 7);
+    assert_eq!(
+        p.handle(request(7, "search_graph")).await.unwrap().unwrap()["id"],
+        7
+    );
     p.shutdown().await.unwrap();
 }
 
@@ -564,7 +587,11 @@ async fn dropping_a_concurrent_external_read_fences_both_in_flight_exchanges() {
 async fn a_runtime_call_yields_to_a_worker_call_in_flight_and_never_delays_it() {
     let fixture = ExternalFixture::new();
     let core = core();
-    let p = std::sync::Arc::new(fixture.start(core.clone(), "codebase-memory-mcp", true).await);
+    let p = std::sync::Arc::new(
+        fixture
+            .start(core.clone(), "codebase-memory-mcp", true)
+            .await,
+    );
     discover(&p).await;
     // A lone paired read waits for its partner, so it holds the worker's lane.
     let mut graph = request(101, "search_graph");
@@ -594,7 +621,9 @@ async fn a_runtime_call_yields_to_a_worker_call_in_flight_and_never_delays_it() 
 async fn a_server_that_dies_mid_session_is_restarted_and_the_call_succeeds() {
     let fixture = ExternalFixture::new();
     let core = core();
-    let p = fixture.start(core.clone(), "codebase-memory-mcp", true).await;
+    let p = fixture
+        .start(core.clone(), "codebase-memory-mcp", true)
+        .await;
     discover(&p).await;
     let mut call = request(31, "search_graph");
     call["params"]["arguments"]["die_once"] = json!(true);
@@ -605,6 +634,12 @@ async fn a_server_that_dies_mid_session_is_restarted_and_the_call_succeeds() {
     assert_eq!(core.respawns.load(Ordering::SeqCst), 1);
     // Later calls keep working on the new server, and a server that died between calls
     // is restarted by the next one.
-    assert_eq!(p.handle(request(32, "search_graph")).await.unwrap().unwrap()["result"]["tool"], "search_graph");
+    assert_eq!(
+        p.handle(request(32, "search_graph"))
+            .await
+            .unwrap()
+            .unwrap()["result"]["tool"],
+        "search_graph"
+    );
     p.shutdown().await.unwrap();
 }
