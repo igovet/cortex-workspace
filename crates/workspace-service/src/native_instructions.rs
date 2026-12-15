@@ -316,7 +316,11 @@ pub(crate) fn compose(name: &str, stage: Option<&str>, engine: EngineKind) -> Co
         text.push_str(TOOL_CALLS_ONLY);
     }
     text.push_str(&p.body);
-    text.push_str("\n## Native capability boundary\n\nOnly the tools advertised on this channel are available. Report a missing capability; never replace it with native engine mutations or invented receipts.\n");
+    if tools.iter().any(|tool| tool["name"] == "plan_submit") {
+        text.push_str("\n## Native capability boundary\n\nCall only tools advertised on this channel. Never substitute native engine mutations or invented receipts.\n\nYour tools_discover lists only your channel. For even a single file or directory change, use plan_submit to assign a general worker the authorized paths and a check. Carry any owner requirement to use project tools into the assignment. The worker can use project_write, project_edit or project_mkdir within its permissions. Their absence here is expected and does not block planning.\n");
+    } else {
+        text.push_str("\n## Native capability boundary\n\nOnly the tools advertised on this channel are available. Report a missing capability; never replace it with native engine mutations or invented receipts.\n");
+    }
     if tools.iter().any(|tool| tool["name"] == "outside_command") {
         text.push_str("\nFor an in-scope host operation that needs outside_command, call it directly; in Workspace Auto that includes probes and dependency installs in a linked checkout. The runtime evaluates each request under the current access mode: report a refusal as returned and respect a denial.\n");
         text.push_str("\nA sudo preflight result of password_needed only records that sudo -n true failed. When the task permits the privileged operation and allows password prompts, submit the exact operation through outside_command with plain sudo so Workspace can show the owner its private Password for sudo prompt. Keep passwords out of chat, questions and command arguments.\n");
@@ -379,12 +383,13 @@ pub(crate) fn compose(name: &str, stage: Option<&str>, engine: EngineKind) -> Co
     }
     if engine == EngineKind::Codex {
         let start = text.len();
-        text.push_str("\n# Cortex tool cheat sheet (code mode)\n\nDerived from this channel's served schemas. Use actual arguments, not placeholders. Call tools as `await tools.mcp__cortex__<name>({...})`. Use tools_discover for entries without signatures.\n\n");
+        text.push_str("\n# Cortex tool cheat sheet (code mode)\n\nDerived from this channel's served schemas. Required fields first in each object, ? marks optional fields. Call `await tools.mcp__cortex__<name>({...})`. Use tools_discover for missing signatures.\n\n");
         let mut tools = tools;
         let priority = [
             "tools_discover",
             "read_batch",
             "result_submit",
+            "synthesis_submit",
             "command_run",
             "command_status",
             "external_job_wait",
@@ -438,18 +443,18 @@ pub(crate) fn compose(name: &str, stage: Option<&str>, engine: EngineKind) -> Co
     Ok(text)
 }
 fn signature(schema: &Value) -> String {
-    let required = schema["required"].as_array().cloned().unwrap_or_default();
+    let required = schema["required"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
     let Some(properties) = schema["properties"].as_object() else {
         return "no fields".into();
     };
-    properties
+    let mut fields = properties
         .iter()
         .map(|(name, field)| {
-            let mark = if required.iter().any(|v| v == name) {
-                ""
-            } else {
-                "?"
-            };
+            let optional = !required.iter().any(|v| v == name);
+            let mark = if optional { "?" } else { "" };
             let detail = field_kind(field);
             let min = field
                 .get("minimum")
@@ -465,23 +470,53 @@ fn signature(schema: &Value) -> String {
                 (None, Some(hi)) => format!(" <= {hi}"),
                 _ => String::new(),
             };
-            format!("{name}{mark}={detail}{bounds}")
+            // Schema titles qualify an array's conditional requirement or
+            // identify the exact source of a required item field.
+            let mut entry = format!("{name}{mark}={detail}{bounds}");
+            if let Some(title) = field["title"].as_str() {
+                entry.push_str(&format!(" ({title})"));
+            }
+            (optional, entry)
         })
+        .collect::<Vec<_>>();
+    // Keep short required fields visible before large nested object signatures.
+    fields.sort_by_key(|(optional, text)| (*optional, if *optional { 0 } else { text.len() }));
+    fields
+        .into_iter()
+        .map(|(_, text)| text)
         .collect::<Vec<_>>()
         .join(", ")
 }
 
 fn field_kind(field: &Value) -> String {
-    if let Some(alternatives) = field["anyOf"].as_array() {
+    // Object-level anyOf constraints refine the common fields. Their partial
+    // schemas alone omit types, item enums and unrelated required fields.
+    if field.get("properties").is_some() {
+        format!("{{{}}}", signature(field))
+    } else if let Some(alternatives) = field["anyOf"].as_array() {
         alternatives
             .iter()
             .map(field_kind)
             .collect::<Vec<_>>()
             .join(" | ")
     } else if let Some(items) = field.get("items") {
+        // A flat array of enum values must not look like a nested array.
+        // Keep JSON quoting for arbitrary strings and mixed-type enums.
+        if let Some(values) = items["enum"].as_array() {
+            let identifiers = values.iter().map(Value::as_str).collect::<Option<Vec<_>>>();
+            if let Some(ids) = identifiers.filter(|ids| {
+                !ids.is_empty()
+                    && ids.iter().all(|id| {
+                        !id.is_empty()
+                            && id
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                    })
+            }) {
+                return format!("[{}]", ids.join("|"));
+            }
+        }
         format!("[{}]", field_kind(items))
-    } else if field.get("properties").is_some() {
-        format!("{{{}}}", signature(field))
     } else if let Some(values) = field.get("enum") {
         values.to_string()
     } else {
@@ -493,6 +528,26 @@ fn field_kind(field: &Value) -> String {
 mod tests {
     use super::*;
     #[test]
+    fn small_file_changes_use_the_writing_workers_project_tools() {
+        let coordinator = catalogue("coordinator", None, None).unwrap();
+        let writer = catalogue("worker", Some("worker-general"), Some("execution")).unwrap();
+        for name in ["project_write", "project_edit", "project_mkdir"] {
+            assert!(!coordinator.iter().any(|tool| tool["name"] == name));
+            assert!(writer.iter().any(|tool| tool["name"] == name));
+        }
+        let guidance = "use plan_submit to assign a general worker";
+        for engine in [EngineKind::Claude, EngineKind::Codex, EngineKind::OpenCode] {
+            let prompt = compose("orchestrator", None, engine).unwrap();
+            assert!(prompt.contains(guidance));
+            assert!(prompt.contains("tools_discover lists only your channel"));
+            let steering = Some(cortex_core::lifecycle::steering::ACTIVE_STAGE);
+            assert!(!compose("orchestrator", steering, engine)
+                .unwrap()
+                .contains(guidance));
+        }
+    }
+
+    #[test]
     fn question_option_details_are_derived_from_the_worker_tool_schema() {
         let tools =
             schema::catalogue("worker", Some("worker-backend-dev"), Some("execution")).unwrap();
@@ -502,7 +557,7 @@ mod tests {
         assert!(signature.contains("recommended=integer 1..8"));
         assert_eq!(
             signature
-                .matches("[string | {detail?=string 1..1000, label=string 1..1000}]")
+                .matches("[string | {label=string 1..1000, detail?=string 1..1000}]")
                 .count(),
             2
         );
@@ -926,6 +981,38 @@ mod tests {
         assert!(sheet.contains("inputSchema.properties.calls.items.allOf"));
         assert!(sheet.contains("await tools.mcp__cortex__read_batch("));
         assert!(sheet.contains("- plan_submit:"));
+        let synthesis = sheet
+            .lines()
+            .find(|line| line.starts_with("- synthesis_submit:"))
+            .unwrap();
+        assert!(!synthesis.contains("request_key"));
+        assert!(synthesis.contains("required_not_verified"));
+        assert!(synthesis.contains("including on the first call"));
+        assert!(synthesis.contains("item=string"));
+        let plan = sheet
+            .lines()
+            .find(|line| line.starts_with("- plan_submit:"))
+            .unwrap();
+        assert!(plan.contains("verification=[[string]]"));
+        let tools = catalogue("coordinator", None, None).unwrap();
+        let schema = &tools.iter().find(|t| t["name"] == "plan_submit").unwrap()["inputSchema"];
+        let ids = schema["properties"]["plan"]["properties"]["tasks"]["items"]["properties"]
+            ["competencies"]["items"]["enum"]
+            .as_array()
+            .unwrap();
+        let choices = ids
+            .iter()
+            .map(|id| id.as_str().unwrap())
+            .collect::<Vec<_>>()
+            .join("|");
+        assert!(plan.contains(&format!("competencies=[{choices}]")));
+        assert!(plan.contains("base_sufficiency_reason?=string 1..600"));
+        assert!(plan.contains("required for competencies=[]"));
+        assert!(plan.contains("objective=string"));
+        assert!(plan.contains("Technical writing uses documentation"));
+        assert!(plan.find("verification=").unwrap() < plan.find("tasks=").unwrap());
+        assert!(sheet.contains(r#""priority":1"#));
+        assert!(sheet.contains(r#"execution_mode?=["fast","collaborative","deep"]"#));
         assert!(sheet.contains("- release_verification_set:"));
         assert!(sheet.contains("- read_skill:"));
         assert!(!sheet.contains("- result_submit:"));
@@ -948,6 +1035,30 @@ mod tests {
         );
         let worker = compose("worker-general", Some("execution"), EngineKind::Codex).unwrap();
         assert!(worker.contains("- result_submit:"));
+        let result = worker
+            .lines()
+            .find(|line| line.starts_with("- result_submit:"))
+            .unwrap();
+        assert!(result.find("checks=").unwrap() < result.find("assignment_outcome?=").unwrap());
+        assert!(result.contains("expected_exit_code?=integer 0..255"));
+        assert!(!result.contains("goal_coverage"));
+        let reviewer = compose("worker-code-reviewer", Some("review"), EngineKind::Codex).unwrap();
+        let review = reviewer
+            .lines()
+            .find(|line| line.starts_with("- result_submit:"))
+            .unwrap();
+        assert!(review.contains("Required on APPROVE"));
+        assert!(review.contains("goal.outcomes"));
+        assert!(review.contains("none for node or sprint plan reviews"));
+        for line in [result, review] {
+            assert!(line.contains(
+                "passed/failed require this attempt's command_run or outside_command tool_call_ref"
+            ));
+            assert!(line.contains("project_read and manual observations in the report"));
+            assert!(line.contains("Keep blocked checks with blockers"));
+            assert!(line.contains("tool_call_ref?=string 1..128 (Never empty"));
+            assert!(line.contains("For project_read alone use checks=[]"));
+        }
         assert!(worker.contains("- external_job_wait:"));
         let mobile = compose("worker-mobile-dev", Some("execution"), EngineKind::Codex).unwrap();
         let marker = "\n# Cortex tool cheat sheet (code mode)";

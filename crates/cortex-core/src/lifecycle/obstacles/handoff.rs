@@ -19,7 +19,10 @@ fn local_failed(db: &Connection, task: &str) -> CoreResult<Option<Failed>> {
         if !matches!(
             classification.as_ref().and_then(|c| c["rule"].as_str()),
             Some("blocker_other_role_work" | "access_requires_diagnosis")
-        ) {
+        ) && !classification
+            .as_ref()
+            .is_some_and(|c| c["class"] == EXTERNAL_OUTAGE && c["coordinator_required"] == true)
+        {
             return Ok(None);
         }
         let spent: bool = db.query_row(
@@ -138,6 +141,76 @@ pub fn handoff_trigger(db: &Connection, task: &str) -> CoreResult<Option<Handoff
     }).transpose()
 }
 
+pub fn handoff_effects_settled(db: &Connection, task: &str, assignment: &str) -> CoreResult<bool> {
+    let occupied: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM capacity_reservations
+         WHERE task_id=? AND assignment_ref=? AND state!='released')",
+        (task, assignment),
+        |r| r.get(0),
+    )?;
+    Ok(!occupied && !crate::lifecycle::effects::claim_blocked(db, task, assignment, None)?)
+}
+
+/// Finish an unavailable or interrupted turn without replaying it. Only an
+/// outstanding outage diagnosis can fall back to a scheduled recheck.
+pub fn fallback_handoff_tx(
+    db: &Transaction<'_>,
+    task: &str,
+    expected: &HandoffTrigger,
+    reason: &str,
+    failure: Option<&str>,
+) -> CoreResult<()> {
+    let Some(trigger) = handoff_trigger(db, task)?.filter(|t| {
+        t.revision == expected.revision
+            && t.node == expected.node
+            && t.assignment == expected.assignment
+    }) else {
+        return Ok(());
+    };
+    let obstacle = if trigger.classification["class"] == EXTERNAL_OUTAGE {
+        Some(park_outage_tx(db, task, &trigger)?)
+    } else {
+        None
+    };
+    event_tx(
+        db,
+        task,
+        "HANDOFF_COORDINATOR_FALLBACK",
+        json!({
+            "reason":reason,"failure":failure,"revision":trigger.revision,
+            "node":trigger.node,"assignment_ref":trigger.assignment,"obstacle":obstacle
+        }),
+    )?;
+    Ok(())
+}
+
+fn park_outage_tx(
+    db: &Transaction<'_>,
+    task: &str,
+    trigger: &HandoffTrigger,
+) -> CoreResult<String> {
+    // Re-read runtime evidence. A coordinator cannot supply a probe destination.
+    let found = classify(&node_signals(db, task, &trigger.assignment)?);
+    let source = &trigger.classification;
+    if source["class"] != EXTERNAL_OUTAGE
+        || source["coordinator_required"] != true
+        || found.class != EXTERNAL_OUTAGE
+        || source["rule"] != found.rule
+        || source["host"].as_str() != found.host.as_deref()
+    {
+        return refuse("handoff_outage_evidence_required");
+    }
+    let obstacle = open_obstacle_tx(db, task, &found, Some(&trigger.node), trigger.revision)?
+        .ok_or(CoreError::Refused("handoff_not_current"))?;
+    let mut classification = found.to_json();
+    classification["node"] = json!(trigger.node);
+    classification["revision"] = json!(trigger.revision);
+    classification["assignment_ref"] = json!(trigger.assignment);
+    classification["obstacle"] = json!(obstacle);
+    event_tx(db, task, "FAILURE_CLASSIFIED", classification)?;
+    Ok(obstacle)
+}
+
 fn contains_scope(allowed: &str, requested: &str) -> bool {
     let allowed = crate::scheduler::policy::canonical(allowed);
     if matches!(allowed.as_str(), "." | "**" | "**/*") || requested == allowed {
@@ -184,6 +257,7 @@ pub fn coordinator_handoff_retry_tx(
         let objective = arguments["objective"].as_str().unwrap_or_default().trim();
         let replan_reason = arguments["replan_reason"].as_str().map(str::trim);
         let owner_action_reason = arguments["owner_action_reason"].as_str().map(str::trim);
+        let wait_reason = arguments["wait_reason"].as_str().map(str::trim);
         let scope = arguments["scope"]
             .as_array()
             .ok_or(CoreError::Refused("handoff_scope_required"))?;
@@ -191,13 +265,15 @@ pub fn coordinator_handoff_retry_tx(
             || previous.is_empty()
             || objective.is_empty()
             || scope.is_empty()
-            || owner_action_reason.is_some_and(|reason| {
+            || (owner_action_reason.is_some() && wait_reason.is_some())
+            || owner_action_reason.or(wait_reason).is_some_and(|reason| {
                 reason.is_empty()
                     || reason.chars().count() > 1000
                     || replan_reason.is_some()
                     || !requested_role.is_empty()
             })
             || (owner_action_reason.is_none()
+                && wait_reason.is_none()
                 && replan_reason.map_or(requested_role.is_empty(), |reason| {
                     reason.is_empty() || reason.chars().count() > 1000 || !requested_role.is_empty()
                 }))
@@ -250,14 +326,24 @@ pub fn coordinator_handoff_retry_tx(
             }
             requested.push(crate::scheduler::policy::canonical(path));
         }
-        let occupied: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM capacity_reservations WHERE task_id=? AND assignment_ref=? AND state!='released')",
-            (task, previous), |r| r.get(0))?;
-        if occupied {
+        if !handoff_effects_settled(db, task, previous)? {
             return refuse("handoff_effect_unsettled");
         }
-        if crate::lifecycle::effects::claim_blocked(db, task, previous, None)? {
-            return refuse("handoff_effect_unsettled");
+        let outage = trigger.classification["class"] == EXTERNAL_OUTAGE;
+        if let Some(reason) = wait_reason {
+            let obstacle = park_outage_tx(db, task, &trigger)?;
+            event_tx(
+                db,
+                task,
+                "HANDOFF_COORDINATOR_FALLBACK",
+                json!({
+                    "reason":"outage_confirmed","detail":reason,"revision":revision,"node":node,
+                    "assignment_ref":previous,"channel_id":channel,"obstacle":obstacle
+                }),
+            )?;
+            return Ok(
+                json!({"node":node,"revision":revision,"status":"waiting_external","handoff":false,"obstacle":obstacle}),
+            );
         }
         if let Some(reason) = owner_action_reason {
             if trigger.classification["rule"] != "access_requires_diagnosis" {
@@ -298,7 +384,7 @@ pub fn coordinator_handoff_retry_tx(
                 json!({"node":node,"revision":revision,"status":"waiting_access","handoff":false,"obstacle":obstacle}),
             );
         }
-        if trigger.classification["rule"] == "access_requires_diagnosis"
+        if (outage || trigger.classification["rule"] == "access_requires_diagnosis")
             && objective == trigger.objective.trim()
         {
             return refuse("handoff_approach_unchanged");
@@ -330,6 +416,7 @@ pub fn coordinator_handoff_retry_tx(
             .any(|path| !current.iter().any(|allowed| contains_scope(allowed, path)));
         if let Some(detail) = replan_reason {
             if !outside_scope
+                && !outage
                 && !trigger.read_only
                 && trigger.classification["rule"] != "access_requires_diagnosis"
             {
@@ -359,6 +446,17 @@ pub fn coordinator_handoff_retry_tx(
         {
             return refuse("handoff_role_not_plannable");
         }
+        let current_role_name = current_role
+            .strip_prefix("worker-")
+            .unwrap_or(&current_role);
+        let replacement_role = role.strip_prefix("worker-").unwrap_or(&role);
+        if current_role_name == replacement_role
+            && objective == trigger.objective.trim()
+            && requested.iter().collect::<std::collections::BTreeSet<_>>()
+                == current.iter().collect()
+        {
+            return refuse("handoff_approach_unchanged");
+        }
         // Planned nodes update their accepted-plan entry. Review repairs are
         // already represented by their execution row and recorded provenance.
         let raw_plan: String = db.query_row(
@@ -373,6 +471,9 @@ pub fn coordinator_handoff_retry_tx(
             .and_then(|tasks| tasks.iter_mut().find(|item| item["id"] == node));
         let planned = plan_node.is_some();
         let replacement_read_only = crate::scheduler::policy::read_only(&role, "execution");
+        let proposal = json!({"id":node,"role":role,"objective":objective,"scope":requested,
+            "read_only":trigger.read_only || replacement_read_only});
+        super::super::worker_retry::require_changed_route(db, task, [&proposal])?;
         if let Some(plan_node) = plan_node {
             if crate::scheduler::policy::plan_node_read_only(plan_node) || trigger.read_only {
                 plan_node["read_only"] = json!(true);
@@ -446,8 +547,8 @@ pub fn coordinator_handoff_retry_tx(
             "ASSIGNMENT_RETRIED",
             json!({
                 "node":node,"revision":revision,"retry":retry+1,"previous_assignment":previous,
-                "previous_report":previous_report,"failure_class":if trigger.classification["rule"] == "access_requires_diagnosis" {"missing_access"} else {"other_role_work"},
-                "obstacle_retry":trigger.classification["rule"] == "access_requires_diagnosis","handoff":true,"channel_id":channel,
+                "previous_report":previous_report,"failure_class":if outage {EXTERNAL_OUTAGE} else if trigger.classification["rule"] == "access_requires_diagnosis" {"missing_access"} else {"other_role_work"},
+                "obstacle_retry":outage || trigger.classification["rule"] == "access_requires_diagnosis","handoff":true,"channel_id":channel,
                 "from_role":current_role,"role":role,"objective":objective,"scope":requested
             }),
         )?;

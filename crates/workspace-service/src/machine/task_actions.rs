@@ -7,6 +7,7 @@ use super::{
     settings::{self, Lock},
 };
 use cortex_core::{
+    store::journal,
     workspace::edits::{self, Change},
     OpenMode, Store,
 };
@@ -251,11 +252,15 @@ pub(crate) fn result_text(root: &Path, project: &str, p: &Value) -> Result<Value
             }
             // Read the frozen publication captured for the exact source event. The
             // runtime event is only the identity; re-reading its raw synthesis could
-            // expose an earlier draft that was replaced before publication. SQLite's
-            // substr/length keep each response bounded even for very large results.
-            let Some((text, total)): Option<(String, i64)> = db
+            // expose an earlier draft that was replaced before publication. Slice
+            // legacy inline rows in SQLite and resolve only the selected journal row.
+            let source = source_event.to_string();
+            let Some((session, seq, reference, inline_text, inline_total)) = db
                 .query_row(
-                    "SELECT substr(json_extract(h.update_json,'$.text'), ?3 + 1, ?4),
+                    "SELECT h.session_id, h.seq,
+                            CASE WHEN json_type(h.update_json,'$.text') IS NOT 'text'
+                                 THEN h.update_json END,
+                            substr(json_extract(h.update_json,'$.text'), ?3 + 1, ?4),
                             length(json_extract(h.update_json,'$.text'))
                      FROM host_updates h
                      WHERE h.session_id IN
@@ -263,21 +268,46 @@ pub(crate) fn result_text(root: &Path, project: &str, p: &Value) -> Result<Value
                         WHERE runtime_task_id=?1 AND execution_id=?2)
                        AND json_extract(h.update_json,'$.sessionUpdate')='workspace_result_snapshot'
                        AND json_extract(h.update_json,'$.resultSnapshot.sourceEventId')=?5
-                       AND json_type(h.update_json,'$.text')='text'
+                       AND (json_type(h.update_json,'$.text')='text'
+                         OR json_type(h.update_json,'$._cortexHistoryV1') IS NOT NULL)
                      ORDER BY h.seq DESC LIMIT 1",
                     (
                         &runtime,
                         &execution,
                         cursor as i64,
                         RESULT_TEXT_SLICE as i64,
-                        source_event.to_string(),
+                        &source,
                     ),
-                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, i64>(1)?,
+                            row.get::<_, Option<String>>(2)?,
+                            row.get::<_, Option<String>>(3)?,
+                            row.get::<_, Option<i64>>(4)?,
+                        ))
+                    },
                 )
                 .optional()?
             else {
                 return Err(cortex_core::CoreError::Refused("result_unavailable"));
             };
+            let (text, total) = if let Some(raw) = reference {
+                let raw = journal::resolve(db, &session, seq, "update", raw)?;
+                db.query_row(
+                    "SELECT substr(json_extract(?1,'$.text'), ?2 + 1, ?3),
+                            length(json_extract(?1,'$.text'))
+                     WHERE json_extract(?1,'$.sessionUpdate')='workspace_result_snapshot'
+                       AND json_extract(?1,'$.resultSnapshot.sourceEventId')=?4
+                       AND json_type(?1,'$.text')='text'",
+                    (&raw, cursor as i64, RESULT_TEXT_SLICE as i64, &source),
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+                )
+                .optional()?
+            } else {
+                inline_text.zip(inline_total)
+            }
+            .ok_or(cortex_core::CoreError::Refused("result_unavailable"))?;
             let start = (cursor as i64).min(total.max(0)) as usize;
             let end = start + text.chars().count();
             let mut result = json!({
@@ -289,7 +319,7 @@ pub(crate) fn result_text(root: &Path, project: &str, p: &Value) -> Result<Value
             });
             result["taskId"] = json!(task);
             result["executionId"] = json!(execution);
-            result["sourceEventId"] = json!(source_event.to_string());
+            result["sourceEventId"] = json!(source);
             Ok(result)
         })
         .map_err(context::core)
@@ -298,7 +328,7 @@ pub(crate) fn result_text(root: &Path, project: &str, p: &Value) -> Result<Value
 #[cfg(test)]
 mod result_text_endpoint_tests {
     use super::result_text;
-    use cortex_core::{projections::ProjectionReader, OpenMode, Store};
+    use cortex_core::{projections::ProjectionReader, store::journal, OpenMode, Store};
     use serde_json::json;
     use std::fs;
     use workspace_protocol::{
@@ -327,7 +357,9 @@ mod result_text_endpoint_tests {
             db.execute("INSERT INTO workspace_executions(execution_id,task_id,runtime_task_id,acp_session_id,owner_epoch,bound_at) VALUES ('ex','task','rt','sess',1,'now')", [])?;
             db.execute("INSERT INTO runtime_events(id,task_id,type,actor,payload_json,created_at) VALUES (42,'rt','ANSWER_SUBMITTED','runtime',?,'now')", [json!({"text":body}).to_string()])?;
             let update = json!({"sessionUpdate":"workspace_result_snapshot","resultSnapshot":{"sourceEventId":"42","version":"1"},"text":body}).to_string();
-            db.execute("INSERT INTO host_updates(session_id,seq,update_json,created_at) VALUES ('sess',7,?,'now')", [&update])?;
+            let stored = journal::store_body(db, "sess", 7, "update", &update)?;
+            assert!(journal::is_reference("update", &stored));
+            db.execute("INSERT INTO host_updates(session_id,seq,update_json,created_at) VALUES ('sess',7,?,'now')", [&stored])?;
             db.execute("INSERT INTO host_updates(session_id,seq,update_json,created_at) VALUES ('sess',8,?,'now')", [json!({"sessionUpdate":"assistant_message","text":"unpublished"}).to_string()])?;
             Ok(())
         }).unwrap();
@@ -372,6 +404,16 @@ mod result_text_endpoint_tests {
             combined.push_str(page["text"].as_str().unwrap());
         }
         assert_eq!(combined, body);
+        store.write(|db| {
+            let legacy = json!({"sessionUpdate":"workspace_result_snapshot","resultSnapshot":{"sourceEventId":"41","version":"1"},"text":"Earlier result 🙂"}).to_string();
+            db.execute("INSERT INTO host_updates VALUES ('sess',6,?,'now')", [legacy])?;
+            Ok(())
+        }).unwrap();
+        let legacy = json!({"action":"result_text","taskId":"task","executionId":"ex","sourceEventId":"41","cursor":"15"});
+        let page = result_text(&root, "p", &legacy).unwrap();
+        assert_eq!(page["text"], "🙂");
+        assert_eq!(page["totalCharacters"], 16);
+        assert!(page["nextCursor"].is_null());
         let wrong_scope = json!({"action":"result_text","taskId":"other","executionId":"ex","sourceEventId":"42"});
         assert!(result_text(&root, "p", &wrong_scope).is_err());
         let wrong_execution = json!({"action":"result_text","taskId":"task","executionId":"ex-elsewhere","sourceEventId":"42"});

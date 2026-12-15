@@ -48,12 +48,17 @@ function outsideGitFolder(): string {
   throw new Error("no writable scratch folder outside every Git checkout; set CORTEX_TEST_SCRATCH");
 }
 
+type FixtureProject = { id: string; repo: string; state: string };
+
 /** The real native service (configuration, product store, Git), but no account, network, engine or native shell bridge. */
-async function machine() {
+async function machine(seedStore?: (project: FixtureProject) => string) {
   // The whole disposable home is outside every Git checkout: the service refuses a worktree folder (its default included) inside one.
   const home=outsideGitFolder();
   // The service keeps its state under the dev channel's namespace in XDG_STATE_HOME; its worktrees default is below it.
-  const repo=resolve(home,"projects/project"), state=resolve(home,"xdg-state/cortex-workspace-dev");
+  const projects = resolve(home, "projects");
+  // The debug service's offline format-12 fixture path is confined to projects/example.
+  const repo = resolve(projects, seedStore ? "example" : "project");
+  const state = resolve(home, "xdg-state/cortex-workspace-dev");
   mkdirSync(repo,{recursive:true});
   const env={PATH:process.env.PATH!,HOME:home,XDG_CONFIG_HOME:resolve(home,"config"),XDG_STATE_HOME:resolve(home,"xdg-state")};
   function git(...args: string[]) {
@@ -63,10 +68,34 @@ async function machine() {
   }
   git("init","-q","-b","main"); git("config","user.name","Fixture"); git("config","user.email","fixture@example.invalid");
   writeFileSync(resolve(repo,"a.txt"),"one\ntwo\n"); git("add","."); git("commit","-qm","Initial");
-  const service=await NativeService.start(home,resolve(home,"projects")); services.push(service);
+  const start = async (env: Record<string, string> = {}) => {
+    const service = await NativeService.start(home, projects, env);
+    services.push(service);
+    return service;
+  };
+  let service = await start(seedStore ? { CORTEX_WEBDEV_FORMAT12_FIXTURE: repo } : {});
   const registered=await service.call("projects.register",{root:repo,displayName:"Fixture"}) as {projectId:string};
   // The service's own project identity is the one every screen and command uses.
   const id=registered.projectId;
+  if (seedStore) {
+    await service.call("projects.activate", { projectId: id });
+    await service.stop();
+    expect(await service.exited).toBe(0);
+    services.splice(services.indexOf(service), 1);
+    rmSync(resolve(home, "runtime/cortex-workspace-dev/service.sock"), { force: true });
+
+    const store = seedStore({ id, repo, state });
+    // Reopen without the fixture override so Workspace migrates the retained rows.
+    service = await start();
+    await expect.poll(async () =>
+      (await service.call("projects.status", { projectId: id }) as { ready: boolean }).ready,
+      { timeout: 20000 },
+    ).toBe(true);
+    const DatabaseSync = fixtureDatabaseSync();
+    const db = new DatabaseSync(store, { readOnly: true });
+    try { expect(db.prepare("PRAGMA user_version").get()?.user_version).toBe(13); }
+    finally { db.close(); }
+  }
   async function helper(op: string, params: unknown = {}) { inflight++; try { return await service.machine(op,id,params); } finally { inflight--; } }
   let active=false;
   const s=scriptedTransport({
@@ -87,10 +116,14 @@ async function machine() {
   return {id,home,repo,state,env,git,helper,service,s,p,command,facts,overview,ready};
 }
 
-/** Resolve the service's exact Dev store in this disposable fixture, whether it is local or home-backed. */
-function openFixtureStore(m: Awaited<ReturnType<typeof machine>>) {
+function fixtureDatabaseSync() {
   // Load SQLite in Node, outside Vite's jsdom module transform.
-  const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite") as typeof import("node:sqlite");
+  return (createRequire(import.meta.url)("node:sqlite") as typeof import("node:sqlite")).DatabaseSync;
+}
+
+/** Resolve the exact, offline format-12 Dev store in this disposable fixture. */
+function openFixtureStore(m: FixtureProject) {
+  const DatabaseSync = fixtureDatabaseSync();
   const project = realpathSync(m.repo);
   const anchorPath = resolve(project, ".cortex-dev/cortex.sqlite3");
   expect(lstatSync(anchorPath).isFile() && realpathSync(anchorPath) === anchorPath).toBe(true);
@@ -122,22 +155,19 @@ function openFixtureStore(m: Awaited<ReturnType<typeof machine>>) {
   uri.searchParams.set("mode", "rw");
   const db = new DatabaseSync(uri.href);
   try {
+    expect(db.prepare("PRAGMA user_version").get()?.user_version).toBe(12);
     expect(hasProjects(db)).toBe(true);
     if (binding) expect(bindingOf(db)).toEqual(binding);
-    return db;
+    return { db, path };
   } catch (error) {
     db.close();
     throw error;
   }
 }
 
-it("renders pending, uncaptured and empty command output from the native service on both feeds", async () => {
-  const m = await machine();
-  await m.service.call("projects.activate", { projectId: m.id });
-  await expect.poll(async () => (await m.service.call("projects.status", { projectId: m.id }) as { ready: boolean }).ready).toBe(true);
+function seedCommandOutput(m: FixtureProject): string {
   const at = "2026-11-24T01:00:00Z";
-  // Seed only synthetic engine records in the disposable Dev project. No engine is started.
-  const db = openFixtureStore(m);
+  const { db, path } = openFixtureStore(m);
   try {
     db.exec("BEGIN");
     db.prepare("INSERT OR IGNORE INTO workspace_projects(project_id,project_root,activated_by,activated_at) VALUES (?,?,'fixture',?)").run(m.id, m.repo, at);
@@ -147,7 +177,9 @@ it("renders pending, uncaptured and empty command output from the native service
     db.prepare("INSERT INTO acp_host_sessions(session_id,project_root,task_id,client_info,client_capabilities,mcp_servers,created_at) VALUES ('display',?,'runtime','{}','{}','[]',?)").run(m.repo, at);
     db.prepare("INSERT INTO workspace_executions(execution_id,task_id,runtime_task_id,acp_session_id,owner_epoch,bound_at) VALUES ('e','t','runtime','display',1,?)").run(at);
     db.prepare("INSERT INTO runtime_nodes(task_id,revision,node_id,role,objective,dependencies_json,scope_json,stage,status,assignment_ref) VALUES ('runtime',0,'worker','worker-frontend-dev','Output fixture','[]','[]','execution','running','w')").run();
-    db.prepare("INSERT INTO delegation_provisioning(idempotency_key,task_id,attempt_id,role_id,step,status,owner_epoch,created_at,updated_at) VALUES ('w','runtime','xa_fixture','worker-frontend-dev','ready','ready',1,?,?)").run(at, at);
+    // The assignment has no final outcome or live process. The display events keep
+    // the command statuses, including the pending output observed before shutdown.
+    db.prepare("INSERT INTO delegation_provisioning(idempotency_key,task_id,attempt_id,role_id,step,status,owner_epoch,created_at,updated_at) VALUES ('w','runtime','xa_fixture','worker-frontend-dev','ready','terminated',1,?,?)").run(at, at);
     const insert = db.prepare("INSERT INTO host_updates(session_id,seq,update_json,created_at) VALUES ('display',?,?,?)");
     const cases = [
       { command: "still running", status: "in_progress" },
@@ -161,7 +193,11 @@ it("renders pending, uncaptured and empty command output from the native service
     }
     db.exec("COMMIT");
   } finally { db.close(); }
+  return path;
+}
 
+it("renders pending, uncaptured and empty command output from the native service on both feeds", async () => {
+  const m = await machine(seedCommandOutput);
   const history = await m.service.call("native.query", {
     protocol: { major: 2, mapping: 2 }, requestId: "output-fixture", operation: "history.page", projectId: m.id,
     payload: { target: "t", cursor: null, limit: 20 },

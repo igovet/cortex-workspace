@@ -101,8 +101,21 @@ pub(super) fn set_worktree(record: &mut Value, w: &cortex_core::workspace::workt
     }
 }
 
+pub(super) fn screen_store(
+    root: &Path,
+    reader: Option<std::sync::Arc<Store>>,
+) -> Result<Option<std::sync::Arc<Store>>> {
+    if let Some(reader) = reader {
+        reader.validate_live_binding(key(root)?).map_err(core)?;
+        Ok(Some(reader))
+    } else {
+        Ok(open(root, OpenMode::LiveReadOnly)?.map(std::sync::Arc::new))
+    }
+}
+
 pub async fn product(root: &Path, state: &Path, project: &str, git: &mut Git) -> Result<Value> {
-    product_scoped(root, state, project, git, None).await
+    let store = open(root, OpenMode::LiveReadOnly)?;
+    product_scoped(root, state, project, git, None, store.as_ref()).await
 }
 
 pub(super) async fn product_scoped(
@@ -111,8 +124,9 @@ pub(super) async fn product_scoped(
     project: &str,
     git: &mut Git,
     scope: Option<&str>,
+    store: Option<&Store>,
 ) -> Result<Value> {
-    let (mut value, options) = match open(root, OpenMode::LiveReadOnly)? {
+    let (mut value, options) = match store {
         None => (super::native::product(state, project)?, Vec::new()),
         Some(store) => {
             let path = product_path(state, project)?;

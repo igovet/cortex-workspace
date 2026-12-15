@@ -259,7 +259,7 @@ fn note_text(unit: &str, argv: &[String], output: &str) -> String {
     format!(
         "Runtime early check failed for {unit} (`{}`). This is an early signal from the runtime, \
          not the final verification and not a review. Fix it within your scope before you submit \
-         your result; the full required checks still run once at the end.\n{output}",
+         your result; final verification runs the accepted plan's checks.\n{output}",
         argv.join(" ")
     )
 }
@@ -557,14 +557,13 @@ impl EarlyChecks {
     }
 
     /// What ran, failed or did not run for an assignment, and which declared checks relate
-    /// to the files changed so far (the others are not run, never passed). Neither
-    /// is a verification pass; the full required suite still runs once at the end.
+    /// to the files changed so far. These are intermediate results only.
     pub(crate) fn report(&self, assignment: &str) -> Value {
         let (results, root, changed, declared) = {
             let map = self.lock();
             let Some(state) = map.get(assignment) else {
                 return json!({"early_checks":[], "status":"not_run","reason":"no_early_check_results",
-                    "final_full_suite_required":true});
+                    "verification_evidence":false});
             };
             (
                 state.results.values().cloned().collect::<Vec<_>>(),
@@ -573,7 +572,7 @@ impl EarlyChecks {
                 state.declared.clone(),
             )
         };
-        let mut report = json!({"early_checks":results,"final_full_suite_required":true});
+        let mut report = json!({"early_checks":results,"verification_evidence":false});
         if !declared.is_empty() && !changed.is_empty() {
             report["declared_checks"] =
                 select(Phase::Intermediate, &root, Some(&changed), &declared).to_json();
@@ -995,7 +994,8 @@ mod tests {
         assert!(rx.try_recv().is_err());
         let report = early.report("t");
         assert_eq!(report["early_checks"][0]["status"], "failed");
-        assert_eq!(report["final_full_suite_required"], true);
+        assert_eq!(report["verification_evidence"], false);
+        assert!(report.get("final_full_suite_required").is_none());
     }
 
     #[tokio::test(start_paused = true)]

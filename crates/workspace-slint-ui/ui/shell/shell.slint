@@ -25,7 +25,7 @@ import { ShellTitleBand } from "title-band.slint";
 import { ShellSideKind, ShellSideRow, ShellBareIcon } from "sidebar.slint";
 import { StatusKind, StatusStyles } from "../status.slint";
 import { ShellStartup, ShellStartupState } from "startup.slint";
-import { ConvView, ConvItem, BoardView, BoardColumn, BoardCard, HomeView, HomeNeed,
+import { PlanReader, ConvView, ConvItem, BoardView, BoardColumn, BoardCard, HomeView, HomeNeed,
          HomeProject, SettingsView } from "../screens/index.slint";
 
 export { ShellPage, ShellBand, ShellNavItem, ShellFact, ShellKv, ShellSideKind, ShellSideRow,
@@ -79,6 +79,7 @@ component ShellMain inherits Rectangle {
     callback tab-move-requested(string, int);
     callback tab-new-requested();
     callback conversation-item-exited(string);
+    callback plan-requested();
     callback question-option-selected(int);
     callback board-card-opened(string);
     callback board-card-moved(string, int, int);
@@ -136,6 +137,7 @@ component ShellMain inherits Rectangle {
             home-project-opened(key) => { root.home-project-opened(key); }
             home-inbox-requested => { root.home-inbox-requested(); }
             conversation-item-exited(key) => { root.conversation-item-exited(key); }
+            plan-requested => { root.plan-requested(); }
             question-option-selected(index) => { root.question-option-selected(index); }
             board-card-opened(key) => { root.board-card-opened(key); }
             board-card-moved(key, dx, dy) => { root.board-card-moved(key, dx, dy); }
@@ -688,6 +690,7 @@ export component ShellWindow inherits KitWindow {
                             changed settings-capture-anchor => { root.settings-capture-anchor = self.settings-capture-anchor; }
                             changed question-focused => { if (!host.phone) { root.question-focused = self.question-focused; } }
                             conversation-item-exited(key) => { root.conversation-item-exited(key); }
+                            plan-requested => { plan-reader.show-plan(); }
                             question-option-selected(index) => { root.question-option-selected(index); }
                             board-card-opened(key) => { root.board-card-opened(key); }
                             board-card-moved(key, dx, dy) => { root.board-card-moved(key, dx, dy); }
@@ -881,6 +884,7 @@ export component ShellWindow inherits KitWindow {
                                 changed page-offset => { root.page-offset = self.page-offset; }
                                 changed question-focused => { root.question-focused = self.question-focused; }
                                 conversation-item-exited(key) => { root.conversation-item-exited(key); }
+                                plan-requested => { plan-reader.show-plan(); }
                                 question-option-selected(index) => { root.question-option-selected(index); }
                                 board-card-opened(key) => { root.board-card-opened(key); }
                                 board-card-moved(key, dx, dy) => { root.board-card-moved(key, dx, dy); }
@@ -920,6 +924,22 @@ export component ShellWindow inherits KitWindow {
                 }
             }
         }
+    }
+
+    callback plan-read(bool) -> bool;
+    callback plan-report-read(string, string) -> bool;
+    public function plan-report-page(id: string, cursor: string, title: string, body: string, next-cursor: string, success: bool) {
+        plan-reader.report-page(id, cursor, title, body, next-cursor, success);
+    }
+    plan-reader := PlanReader {
+        read(older) => { return root.plan-read(older); }
+        report-read(id, cursor) => { return root.plan-report-read(id, cursor); }
+        width: root.width;
+        height: root.height;
+        plan: root.conversation.plan;
+        serial: root.conversation.open-serial;
+        active: root.page == ShellPage.conversation && root.conversation.plan.count != "";
+        touch-layout: root.touch-layout;
     }
 
     // Until the frame is built nothing of it is shown: the startup screen stands alone.

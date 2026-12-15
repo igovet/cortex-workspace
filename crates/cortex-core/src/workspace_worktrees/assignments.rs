@@ -3737,10 +3737,180 @@ mod tests {
         }).unwrap();
     }
 
-    /// Owner store 2026-12-10: another task kept editing unrelated files of the
-    /// same checkout during a review. A review whose checkout holds another task's
-    /// running writer reads a frozen private copy even when that writer's scope does
-    /// not overlap the reviewed files; without such a writer it reads the checkout.
+    #[test]
+    fn scoped_review_freezes_its_input_before_a_disjoint_writer_starts() {
+        use crate::lifecycle::{completion, reconciliation, review as verdict};
+        use std::os::unix::fs::MetadataExt;
+
+        struct Host;
+        impl crate::scheduler::SchedulingPolicy for Host {
+            fn may_claim(&self, _: &Transaction<'_>, _: &str, _: &str) -> CoreResult<bool> {
+                Ok(true)
+            }
+
+            fn supports_review_worktrees(&self) -> bool {
+                true
+            }
+        }
+
+        let fixture = Fixture::new();
+        let (store, trees, owner) = setup(&fixture);
+        let root = store.key().checkout_root();
+        fs::write(root.join("alpha.txt"), "reviewed\n").unwrap();
+        store.write(|db| {
+            db.execute("UPDATE runtime_tasks SET state='REVIEWING' WHERE task_id='fixture'", [])?;
+            db.execute("UPDATE runtime_nodes SET status='completed' WHERE task_id='fixture'", [])?;
+            db.execute("INSERT INTO runtime_nodes VALUES ('fixture',1,'review','worker-code-reviewer','Review',
+                '[]','[\"alpha.txt\"]','review','pending',NULL,NULL)", [])?;
+            event_tx(db, "fixture", "NATIVE_PROJECT_WRITTEN",
+                json!({"path":"alpha.txt","sha256":crate::digest(b"reviewed\n")}))?;
+            assert!(policy::review_snapshot_candidate(db, "fixture")?);
+            Ok(())
+        }).unwrap();
+        let claims =
+            crate::scheduler::claim_ready(&store, "fixture", &owner, "host", &Host).unwrap();
+        assert_eq!(claims.len(), 1);
+        let assignment = &claims[0];
+        let copy = provision_review(&store, "fixture", &owner, assignment, &trees).unwrap();
+        let digest = store
+            .read(|db| review_source_digest(db, "fixture", assignment))
+            .unwrap()
+            .unwrap();
+        let observe = |dir: &Path| {
+            let file = dir.join("alpha.txt");
+            let mode = file.metadata().unwrap().mode() & 0o777;
+            let hash = crate::digest(&fs::read(file).unwrap());
+            completion::EvidenceSnapshot {
+                task_files: BTreeMap::from([("alpha.txt".into(), format!("file:{mode:o}:{hash}"))]),
+                ..Default::default()
+            }
+        };
+        let mut frozen = observe(copy.path());
+        frozen.review_checkout_evidence = Some(copy.evidence(owner.epoch).unwrap());
+        let report = "The change to alpha.txt is approved.";
+        frozen
+            .artifacts
+            .insert("approval".into(), crate::digest(report.as_bytes()));
+        let reviewed = completion::task_files_digest(&["alpha.txt".into()], &frozen).unwrap();
+        let hash = crate::digest(&fs::read(copy.path().join("alpha.txt")).unwrap());
+        store.write(|db| {
+            db.execute("INSERT INTO delegation_provisioning
+                (idempotency_key,task_id,attempt_id,role_id,step,status,channel_id,owner_epoch,created_at,updated_at)
+                VALUES (?,'fixture','review-attempt','worker-code-reviewer','ready','ready','review-channel',1,'now','now')",
+                [assignment])?;
+            db.execute("INSERT INTO trusted_channels
+                (channel_id,secret_hash,task_id,principal_thread_id,role,assignment_id,attempt_id,owner_epoch,issued_at)
+                VALUES ('review-channel','fixture','fixture','review-thread','worker',?,'review-attempt',1,'now')",
+                [assignment])?;
+            for (node, id, model) in [("first", "a1", "fixture-writer"), ("review", assignment.as_str(), "fixture-reviewer")] {
+                event_tx(db, "fixture", "NATIVE_ROUTE_SELECTED", json!({
+                    "assignment_ref":id,"node":node,"revision":1,"route_engine":"fixture","model":model
+                }))?;
+            }
+            let hashes = BTreeMap::from([("alpha.txt".to_owned(), hash.clone())]);
+            let packet = reconciliation::review_packet_tx(db, "fixture", "review", None, None, &hashes)?;
+            assert_eq!(packet["review_binding"]["paths"], json!(["alpha.txt"]));
+            event_tx(db, "fixture", "REVIEW_PACKET", json!({
+                "assignment_ref":assignment,"node":"review","binding":packet["review_binding"],"packet":packet
+            }))?;
+            completion::start_review_tx(db, "fixture", assignment, &frozen)?;
+            db.execute("INSERT INTO runtime_requests VALUES
+                ('fixture',?,'review-channel','native_file_read',?,?)",
+                (format!("file-read:{}",crate::digest(b"alpha.txt")), &hash,
+                json!({"observed":true,"complete":true,"sha256":hash}).to_string()))?;
+            Ok(())
+        }).unwrap();
+        TaskMachine::new(&store)
+            .create("peer", "Independent writer", "owner")
+            .unwrap();
+        store.write(|db| {
+            db.execute("UPDATE runtime_tasks SET state='EXECUTING',revision=1 WHERE task_id='peer'", [])?;
+            db.execute("INSERT INTO runtime_nodes VALUES
+                ('peer',1,'edit','worker-backend-dev','Edit','[]','[\"beta.txt\"]','execution','running','peer-a',NULL)", [])?;
+            Ok(())
+        }).unwrap();
+        fs::write(root.join("beta.txt"), "peer output\n").unwrap();
+        assert_eq!(
+            fs::read(copy.path().join("beta.txt")).unwrap(),
+            b"base beta\n"
+        );
+        assert_eq!(
+            fs::read(copy.path().join("alpha.txt")).unwrap(),
+            b"reviewed\n"
+        );
+        assert_eq!(
+            store
+                .read(|db| review_source_digest(db, "fixture", assignment))
+                .unwrap(),
+            Some(digest)
+        );
+        let approval =
+            json!({"summary":report,"report_ref":"approval","verdict":"APPROVE","checks":[]});
+        store.write(|db| {
+            assert!(verdict::preflight_result_tx(db, "fixture", assignment, "approve", &frozen)?.is_none());
+            db.execute("INSERT INTO reports VALUES ('approval','fixture','report','approval.md','now')", [])?;
+            db.execute("INSERT INTO task_events(task_id,event_type,assignment_ref,dedup_key,payload_json,origin,created_at)
+                VALUES ('fixture','worker_result',?,'approval',?,'runtime','now')",
+                (assignment, json!({"report_ref":"approval"}).to_string()))?;
+            completion::record_result_tx(db, "fixture", assignment, &approval, &frozen)?;
+            db.execute("UPDATE delegation_provisioning SET status='terminated' WHERE task_id='fixture' AND idempotency_key=?", [assignment])?;
+            db.execute("INSERT INTO capacity_reservations VALUES
+                ('review-cap','fixture','fixture',?,'review-attempt','worker','released','now','now','no_engine_process')",
+                [assignment])?;
+            verdict::advance_tx(db, "fixture")?;
+            Ok(())
+        }).unwrap();
+        cleanup_review(&store, "fixture", &owner, assignment).unwrap();
+        assert!(!copy.path().exists());
+        assert_eq!(fs::read(root.join("beta.txt")).unwrap(), b"peer output\n");
+        let key = store.key().clone();
+        drop(store);
+        let store = Store::open(key, OpenMode::Initialize).unwrap();
+        let root = store.key().checkout_root();
+        assert_eq!(
+            store
+                .write(|db| completion::record_result_tx(
+                    db, "fixture", assignment, &approval, &frozen
+                ))
+                .unwrap_err()
+                .code(),
+            "stale_assignment_result"
+        );
+        store
+            .write(|db| {
+                let (event, _, binding) = completion::verification_authority(db, "fixture")?;
+                assert_eq!(binding, reviewed);
+                let raw: String = db.query_row(
+                    "SELECT payload_json FROM runtime_events
+                WHERE task_id='fixture' AND type='WORKER_COMPLETED' AND id=?",
+                    [event.unwrap()],
+                    |r| r.get(0),
+                )?;
+                let approval: serde_json::Value = serde_json::from_str(&raw)?;
+                assert_eq!(approval["assignment_ref"], assignment.as_str());
+                assert_eq!(approval["result"]["verdict"], "APPROVE");
+                assert_eq!(
+                    approval["result"]["review_independence"]["status"],
+                    "independent"
+                );
+                assert_eq!(
+                    approval["result"]["review_checkout"],
+                    json!(frozen.review_checkout_evidence)
+                );
+                completion::verification_preflight_tx(db, "fixture", &observe(root))
+            })
+            .unwrap();
+        fs::write(root.join("alpha.txt"), "changed after approval\n").unwrap();
+        assert_eq!(
+            store
+                .write(|db| completion::verification_preflight_tx(db, "fixture", &observe(root)))
+                .unwrap_err()
+                .code(),
+            "verification_review_revision_changed"
+        );
+    }
+
+    /// With no exact lease, a running writer still calls for a frozen copy.
     #[test]
     fn a_review_in_a_checkout_shared_with_a_running_writer_reads_a_private_copy() {
         let fixture = Fixture::new();

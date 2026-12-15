@@ -2247,7 +2247,7 @@ impl RouteResolver {
                 });
             }
         }
-        if strict && usable.is_empty() {
+        if strict && usable.is_empty() && node.get("retry_route").is_none() {
             context.block = json!({
                 "work_kind":kind,"target_tier":target,"owner_list_exists":has_kind_list,
                 "message":format!("No usable model is listed for {kind} work (target tier: {target})."),
@@ -2348,6 +2348,20 @@ impl RouteResolver {
             if !preferred.is_empty() && !meaningfully_worse(&preferred, &usable) {
                 usable = preferred;
             }
+        }
+        // A named assignment already ran. Owner requests and pins above still
+        // take precedence. Apply the same eligibility and independence checks,
+        // but never let a hold, loss or changed ranking replace its model.
+        if let Some(prior) = node.get("retry_route") {
+            usable.retain(|(c, _)| {
+                prior["engine"] == c.engine() && prior["model"] == c.model() && !held(c)
+            });
+            if usable.is_empty() {
+                context.block = json!({"work_kind":kind,"target_tier":target,
+                    "retry_route":prior,"unavailable":unavailable});
+                return refuse("worker_reassignment_required");
+            }
+            decision["retry_route"] = prior.clone();
         }
         let costs = super::cost::table(&self.environment.state);
         // The role's own tier is what every pair's capability is measured against.

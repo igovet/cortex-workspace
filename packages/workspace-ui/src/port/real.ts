@@ -3352,15 +3352,49 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
       return result !== undefined ? result : presentedCards.get(id)?.get(taskId)?.result ?? undefined;
     };
     const execution = (taskId: string) => { const e = tasks.get(taskId)?.executionId; if (!e) throw new Refusal("not_started", "This task has not started."); return e; };
-    const prompt = async (taskId: string, text: string, key = requestId, attachments?: Message["attachments"]) => { historyChanged(taskId); const r = await transport.request("executions.prompt", { projectId: task(taskId), executionId: execution(taskId), text, requestId:key, ...(attachments?.length ? {attachments:wireAttachments(attachments)} : {}) }) as {outcome?:string}; if (r.outcome !== "recorded") throw new Refusal("unknown_outcome", OUTCOME_WORDS.unknown_outcome); return ok(); };
+    const prompt = async (taskId: string, text: string, key = requestId, attachments?: Message["attachments"]) => {
+      const projectId = task(taskId);
+      const executionId = execution(taskId);
+      historyChanged(taskId);
+      const reply = await transport.request("executions.prompt", {
+        projectId, executionId, text, requestId: key, ...(attachments?.length ? { attachments: wireAttachments(attachments) } : {}),
+      }).catch(error => {
+        const detail = error instanceof Error ? error.message : String(error);
+        // The bridge uses a generic failure for some malformed or incomplete replies.
+        // Older bridges also translated the native unknown outcome into display text.
+        if (detail === "service_request_failed" || detail === "native_control_outcome_unknown" ||
+            detail === "refused:The action or process exit could not be confirmed. Inspect the current state; do not repeat the action.") {
+          throw new Refusal("unknown_outcome", OUTCOME_WORDS.unknown_outcome);
+        }
+        throw error;
+      }) as { outcome?: string } | null;
+      if (reply?.outcome !== "recorded") throw new Refusal("unknown_outcome", OUTCOME_WORDS.unknown_outcome);
+      return projectId;
+    };
     const control = async (taskId: string, params: { action: ControlAction } & Record<string, unknown>) => { historyChanged(taskId); const reply = await transport.request("executions.control", {projectId:task(taskId), executionId:execution(taskId), requestId, ...params}) as {outcome?:string;message?:string}; if (reply.outcome && !RECORDED.has(reply.outcome) && reply.outcome !== "stop_requested") throw new Refusal(reply.outcome, reply.message ?? OUTCOME_WORDS[reply.outcome] ?? "The action could not run. Refresh and try again."); return ok(); };
     const messageCall = async (taskId: string, params: Record<string, unknown>) => { await machine("product.message", task(taskId), params); return ok(); };
     const workerTask = (workerId: string) => { const id = workerTasks.get(workerId); if (!id) throw new Refusal("worker_unavailable", "This worker is not available."); return id; };
-    const note = (taskId: string, text: string, delivery: "queued" | "recorded", attachments?: Message["attachments"]) => messageCall(taskId, {action:"add",message:{ id: requestId, taskId, workerId: null, text, mode: "queue", delivery, at: Date.now(), deliveredAt: null, failure: null, ...(attachments?.length ? { attachments: wireAttachments(attachments) } : {}) }});
+    const note = (projectId: string, taskId: string, text: string, delivery: "queued" | "recorded", attachments?: Message["attachments"]) => machine("product.message", projectId, {action:"add",message:{ id: requestId, taskId, workerId: null, text, mode: "queue", delivery, at: Date.now(), deliveredAt: null, failure: null, ...(attachments?.length ? { attachments: wireAttachments(attachments) } : {}) }});
     // The machine has the message by now: a copy that no longer fits must not turn a delivered message into a failed one.
-    const keepSent = async (taskId: string, text: string, attachments?: Message["attachments"]) => { if (attachments?.length) await note(taskId, text, "recorded", attachments).catch(() => undefined); };
-    // The runtime reopens a finished result; the saved card follows it, native or not.
-    const say = async (taskId: string, text: string, attachments?: Message["attachments"]) => { await prompt(taskId, text, requestId, attachments); await keepSent(taskId, text, attachments); await taskCall(task(taskId), {action:"reopen",taskId}); return ok(); };
+    const keepSent = async (projectId: string, taskId: string, text: string, attachments?: Message["attachments"]) => {
+      if (attachments?.length) await note(projectId, taskId, text, "recorded", attachments).catch(() => undefined);
+    };
+    const reconcileSent = async (projectId: string, taskId: string, text: string, attachments?: Message["attachments"]) => {
+      await keepSent(projectId, taskId, text, attachments);
+      await taskCall(projectId, { action: "reopen", taskId }).catch(() => undefined);
+    };
+    const say = async (taskId: string, text: string, attachments?: Message["attachments"]) => {
+      const projectId = await prompt(taskId, text, requestId, attachments);
+      // Capture is complete. The saved card and attachment copy have their own
+      // updates, followed by a fresh read of the task.
+      void reconcileSent(projectId, taskId, text, attachments).then(() => {
+        presentationFacts.delete(projectId);
+        invalidated.add(projectId);
+        unread.add(projectId);
+        readAfterCommands();
+      });
+      return ok();
+    };
     const queued = (id: string) => { const at = messages.findIndex(m => m.id === id && m.delivery === "queued"); if (at < 0) throw new Refusal("unknown_message", "This message is no longer in the queue."); return at; };
     const git = async (checkoutId: string, params: Record<string, unknown>) => { await machine("git", projectOfCheckout(checkoutId), { requestId, checkoutId, ...params }); return ok(); };
     const local = async (patch: unknown) => { await machine("machine.update", undefined, { patch }); return ok(); };
@@ -3386,7 +3420,9 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
       // Worker guidance targets one attempt; task steering uses durable source capture.
       case "send_message":
         if (command.workerId) return control(command.taskId, {action:"worker_message",workerId:command.workerId,text:command.text,attachments:wireAttachments(command.attachments)});
-        return command.mode === "queue" ? note(command.taskId, command.text, "queued", command.attachments) : say(command.taskId, command.text, command.attachments);
+        if (command.mode !== "queue") return say(command.taskId, command.text, command.attachments);
+        await note(task(command.taskId), command.taskId, command.text, "queued", command.attachments);
+        return ok();
       case "stop_worker": return control(workerTask(command.workerId), {action:"worker_stop",workerId:command.workerId,reason:command.reason});
       // Lifts exactly one of the owner's own write denials; it grants nothing else.
       case "allow_write": return control(command.taskId, {action:"allow_write",path:command.path});
@@ -3408,9 +3444,9 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
       case "send_queued": {
         // It leaves the queue only once the machine has it, so a failed send never loses a message.
         const message = messages[queued(command.messageId)];
-        await prompt(message.taskId, message.text, message.id, message.attachments);
+        const projectId = await prompt(message.taskId, message.text, message.id, message.attachments);
         await messageCall(message.taskId, {action:"remove",messageId:message.id});
-        await keepSent(message.taskId, message.text, message.attachments);
+        await keepSent(projectId, message.taskId, message.text, message.attachments);
         return ok();
       }
       case "request_changes": return say(command.taskId, command.text, command.attachments);
@@ -3440,11 +3476,16 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
       case "edit_comment": await machine("product.comment", task(command.taskId), {action:"edit",taskId:command.taskId,commentId:command.commentId,text:command.text,...(command.attachments === undefined ? {} : {attachments:wireAttachments(command.attachments)})}); return ok();
       case "remove_comment": await machine("product.comment", task(command.taskId), {action:"remove",taskId:command.taskId,commentId:command.commentId}); return ok();
       case "send_comments": {
-        const product = await machine<Product>("product.read", task(command.taskId));
-        const pending = (product.comments?.[command.taskId] ?? []).filter(c => !c.sent);
+        const { taskId } = command;
+        const projectId = task(taskId);
+        const product = await machine<Product>("product.read", projectId);
+        const pending = (product.comments?.[taskId] ?? []).filter(c => !c.sent);
         if (!pending.length) throw new Refusal("no_comments", "No draft comments to send.");
-        await say(command.taskId, "Please address these review comments:\n\n" + pending.map(c => `${c.path}:${c.line}\n${c.text}`).join("\n\n"), wireAttachments(pending.flatMap(c => c.attachments ?? [])));
-        await machine("product.comment", task(command.taskId), {action:"mark_sent",taskId:command.taskId,ids:pending.map(c => c.id)});
+        const text = "Please address these review comments:\n\n" + pending.map(c => `${c.path}:${c.line}\n${c.text}`).join("\n\n");
+        const attachments = wireAttachments(pending.flatMap(c => c.attachments ?? []));
+        await prompt(taskId, text, requestId, attachments);
+        await reconcileSent(projectId, taskId, text, attachments);
+        await machine("product.comment", projectId, { action: "mark_sent", taskId, ids: pending.map(c => c.id) });
         return ok();
       }
       case "resolve_block": await taskCall(task(command.taskId), {action:"resolve_block",taskId:command.taskId,path:command.path,blockId:command.blockId,choice:command.choice}); return ok();
@@ -3639,7 +3680,7 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
           // A lost reply can follow a committed decision. Only the machine's fresh, exact manual
           // acceptance can confirm it. An Automatic finish also needs evidence of a separate consent.
           if (command.automaticFinish || !/^service_disconnected(?::|$)/.test(reason)) throw error;
-          const facts = await machine<{ product: Product }>("product.facts", projectId, { taskIds: [command.taskId] }).catch(() => null);
+          const facts = await machine<{ product: Product }>("product.facts", projectId, { taskIds: [command.taskId], planSummaryOnly: true }).catch(() => null);
           const saved = facts?.product?.tasks?.[command.taskId];
           if (!saved?.acceptance || saved.acceptance.automatic === true ||
               (saved.status !== "ready_to_merge" && saved.status !== "done") ||
@@ -4511,11 +4552,11 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
       return () => { if (!released) { released = true; overviewWatchers--; } };
     },
     readWorkerAttempt,
-    async readTaskPlan(taskId) {
+    async readTaskPlan(taskId, historyCursor) {
       const projectId = projectOfTask(taskId), execution = tasks.get(taskId)?.executionId;
       if (!projectId || !execution) throw new Error("Unknown execution.");
       const plan = await machine<Awaited<ReturnType<NonNullable<WorkspacePort["readTaskPlan"]>>>>("workers", projectId,
-        { taskId, planDetail: true });
+        { taskId, planDetail: true, ...(historyCursor === undefined ? {} : { historyCursor }) });
       if (tasks.get(taskId)?.executionId !== execution || (plan !== null && (!Number.isSafeInteger(plan?.revision) || !Array.isArray(plan?.nodes))))
         throw new Error("Task plan could not be confirmed.");
       return plan;

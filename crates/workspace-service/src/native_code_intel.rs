@@ -241,19 +241,21 @@ pub(crate) fn affected_symbols(
 pub(crate) fn test_hint(payload: &Value) -> Option<Value> {
     let impact = payload["test_impact"].as_object()?;
     let decision = impact.get("decision")?.as_str()?;
-    if decision == "run_all" {
+    if decision != "run_selected" {
         return None;
     }
-    let lanes: Vec<Value> = impact
-        .get("lanes")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
+    let impact_lanes = impact.get("lanes")?.as_array()?;
+    if impact_lanes.is_empty() {
+        return None;
+    }
+    const MAX_LANES: usize = 8;
+    let lanes: Vec<Value> = impact_lanes
+        .iter()
         .map(|l| {
             json!({"lane":l["lane"],"decision":l["decision"],
             "runner_filter":l["runner_filter"],"suites":l["suites"]})
         })
-        .take(8)
+        .take(MAX_LANES)
         .collect();
     Some(json!({
         "source":"codebase-memory-mcp detect_changes",
@@ -261,7 +263,7 @@ pub(crate) fn test_hint(payload: &Value) -> Option<Value> {
         "lanes":lanes,
         "totals":impact.get("totals").cloned().unwrap_or(Value::Null),
         "suggestion_only":true,
-        "final_full_suite_required":true,
+        "truncated":impact_lanes.len() > MAX_LANES,
     }))
 }
 
@@ -564,9 +566,20 @@ mod tests {
             "lanes":[{"lane":"unit","decision":"run_selected","runner_filter":"-p a","suites":["a"]}]}});
         let hint = test_hint(&some).unwrap();
         assert_eq!(hint["suggestion_only"], true);
-        assert_eq!(hint["final_full_suite_required"], true);
+        assert_eq!(hint["truncated"], false);
+        assert!(hint.get("final_full_suite_required").is_none());
         assert_eq!(hint["lanes"][0]["runner_filter"], "-p a");
         assert!(test_hint(&json!({})).is_none());
+        assert!(
+            test_hint(&json!({"test_impact":{"decision":"run_selected","lanes":[]}})).is_none()
+        );
+        assert!(test_hint(&json!({"test_impact":{"decision":"unknown","lanes":[{}]}})).is_none());
+        let many = json!({"test_impact":{
+            "decision":"run_selected","lanes":vec![some["test_impact"]["lanes"][0].clone();9]
+        }});
+        let hint = test_hint(&many).unwrap();
+        assert_eq!(hint["lanes"].as_array().unwrap().len(), 8);
+        assert_eq!(hint["truncated"], true);
     }
 
     #[tokio::test]

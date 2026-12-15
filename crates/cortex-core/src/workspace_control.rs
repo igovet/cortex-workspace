@@ -4,6 +4,102 @@ mod coordinator_card_tests {
     use super::*;
 
     #[test]
+    fn deferred_active_prompt_binds_owner_and_replays_once() {
+        let root = std::env::temp_dir().join(format!("active-prompt-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let key = crate::ProjectKey::new(&root, crate::StoreChannel::Dev).unwrap();
+        let store = Store::open(key, crate::OpenMode::Initialize).unwrap();
+        store
+            .write(|db| {
+                db.execute(
+                    "INSERT INTO workspace_projects VALUES ('p',?,'owner','now',1)",
+                    [root.to_str()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let draft = crate::workspace::create_draft(
+            &store,
+            "p",
+            "owner",
+            &json!({
+                "protocol":{"major":1,"minor":8},"projectId":"p","actorId":"owner",
+                "requestId":"draft","operation":"tasks.create","target":"p",
+                "expectedVersion":"0","ownerEpoch":null,
+                "payload":{"description":"Read notes","checkout":{"kind":"main"}}
+            }),
+        )
+        .unwrap()
+        .receipt;
+        let start = crate::workspace::start_native(
+            &store,
+            "p",
+            "owner",
+            &json!({
+                "protocol":{"major":1,"minor":8},"projectId":"p","actorId":"owner",
+                "requestId":"start","operation":"tasks.start","target":draft["target"],
+                "expectedVersion":draft["entityVersion"],"ownerEpoch":null,"payload":{}
+            }),
+        )
+        .unwrap();
+        let mut request = json!({"projectId":"p","executionId":start["receipt"]["target"],
+            "requestId":"followup","action":"prompt","text":"Read the remaining notes"});
+        let set_state = |state: &str| {
+            store
+                .write(|db| {
+                    db.execute("UPDATE runtime_tasks SET state=?", [state])?;
+                    Ok(())
+                })
+                .unwrap()
+        };
+        set_state("EXECUTING");
+        let (b, receipt) = prepare_active_prompt(&store, "p", "owner", &request)
+            .unwrap()
+            .unwrap();
+        let apply = |req: &Value, owner: &OwnerEpoch| {
+            materialize_active_prompt(&store, "p", "owner", req, &receipt, &b.task, owner)
+        };
+        let mut wrong = b.owner.clone();
+        wrong.epoch += 1;
+        assert_eq!(
+            apply(&request, &wrong).unwrap_err().code(),
+            "stale_owner_prompt"
+        );
+        set_state("PAUSED");
+        assert_eq!(
+            apply(&request, &b.owner).unwrap_err().code(),
+            "stale_owner_prompt"
+        );
+        assert!(replay(&store, "p", "owner", &request).unwrap().is_none());
+        set_state("EXECUTING");
+        for _ in 0..2 {
+            apply(&request, &b.owner).unwrap();
+        }
+        assert_eq!(
+            replay(&store, "p", "owner", &request).unwrap().as_ref(),
+            Some(&receipt)
+        );
+        request["text"] = json!("Another message");
+        assert_eq!(
+            apply(&request, &b.owner).unwrap_err().code(),
+            "payload_conflict"
+        );
+        store
+            .read(|db| {
+                let count: i64 = db.query_row(
+                    "SELECT count(*) FROM runtime_events WHERE type='USER_STEERING'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(count, 1);
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn batch_requires_all_remaining_answers_after_a_saved_answer() {
         let mut cards = [
             json!({"batchId":"b","decisionId":"first","status":"pending"}),
@@ -1289,6 +1385,17 @@ pub fn replay(
     actor: &str,
     request: &Value,
 ) -> CoreResult<Option<Value>> {
+    replay_with_binding(store, project, actor, request).map(|(_, receipt)| receipt)
+}
+
+/// Keep the validated execution and its receipt on one snapshot. A later
+/// mutation still checks the binding in its own transaction.
+pub fn replay_with_binding(
+    store: &Store,
+    project: &str,
+    actor: &str,
+    request: &Value,
+) -> CoreResult<(Binding, Option<Value>)> {
     store.read(|db| {
         let b = binding(
             db,
@@ -1299,7 +1406,8 @@ pub fn replay(
                 .as_str()
                 .ok_or(CoreError::Refused("invalid_execution"))?,
         )?;
-        prior(db, &b, request)
+        let receipt = prior(db, &b, request)?;
+        Ok((b, receipt))
     })
 }
 pub fn admit(store: &Store, project: &str, actor: &str, request: &Value) -> CoreResult<Binding> {
@@ -1475,7 +1583,11 @@ pub fn recover_owner_close_as_is_tx(db: &Transaction<'_>, task: &str) -> CoreRes
     // The legacy question is already answered, so the ordinary cancellation
     // helper rejects its stale wait projection with `question_state`. Reconcile
     // the same terminal effects directly while preserving that durable answer.
-    domain::cancel_nodes_tx(db, task, domain::CancellationCause::OwnerResolvedWithoutCertification)?;
+    domain::cancel_nodes_tx(
+        db,
+        task,
+        domain::CancellationCause::OwnerResolvedWithoutCertification,
+    )?;
     domain::revoke_tx(db, task, None)?;
     db.execute(
         "UPDATE pending_questions SET status='cancelled',answered_at=?
@@ -1732,16 +1844,7 @@ pub(super) fn owner_message_tx(
     boundary: bool,
 ) -> CoreResult<()> {
     let (text, denied, lifted) = checked_owner_text(request)?;
-    let sessions = db
-        .prepare(
-            "SELECT session_id FROM acp_host_sessions WHERE task_id=?
-        AND json_extract(client_info,'$.name')='cortex-rust-acp'",
-        )?
-        .query_map([&b.task], |r| r.get::<_, String>(0))?
-        .collect::<Result<Vec<_>, _>>()?;
-    if sessions.len() > 1 {
-        return refuse("incoming_session_binding_conflict");
-    }
+    let sessions = owner_sessions(db, b)?;
     let attachments = match capture {
         Some(c) => Some(c.persist(
             store,
@@ -1774,10 +1877,11 @@ pub(super) fn owner_message_tx(
     let at = crate::now();
     for session in std::iter::once(&b.session).chain(sessions.iter()) {
         let seq:i64=db.query_row("SELECT coalesce(max(seq),-1)+1 FROM (
-            SELECT seq FROM host_transcript WHERE session_id=? UNION ALL SELECT seq FROM host_updates WHERE session_id=?)",
+            SELECT max(seq) AS seq FROM host_transcript WHERE session_id=? UNION ALL SELECT max(seq) FROM host_updates WHERE session_id=?)",
             (session,session),|r|r.get(0))?;
+        let body = crate::store::journal::store_body(db, session, seq, "text", text)?;
         db.execute("INSERT INTO host_transcript(session_id,seq,kind,text,attachments_json,created_at) VALUES (?,?,'user_message',?,?,?)",
-            (session,seq,text,&attachments,&at))?;
+            (session,seq,body,&attachments,&at))?;
     }
     Ok(())
 }
@@ -1831,6 +1935,173 @@ pub fn retry_delayed_execution(
         })?;
         Ok(Some((b, receipt)))
     })
+}
+
+fn owner_sessions(db: &Connection, b: &Binding) -> CoreResult<Vec<String>> {
+    let sessions = db
+        .prepare(
+            "SELECT session_id FROM acp_host_sessions WHERE task_id=?
+        AND json_extract(client_info,'$.name')='cortex-rust-acp'",
+        )?
+        .query_map([&b.task], |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    if sessions.len() > 1 {
+        return refuse("incoming_session_binding_conflict");
+    }
+    Ok(sessions)
+}
+
+enum PromptWrite<'a> {
+    Prepare,
+    Direct,
+    Materialize(&'a Value, &'a str, &'a OwnerEpoch),
+}
+
+fn active_prompt_tx(
+    store: &Store,
+    db: &Transaction<'_>,
+    project: &str,
+    actor: &str,
+    request: &Value,
+    mode: PromptWrite<'_>,
+) -> CoreResult<Option<(Binding, Value)>> {
+    if request["action"] != "prompt"
+        || request.get("capture").is_some()
+        || request.get("queued").is_some()
+    {
+        return refuse("invalid_request");
+    }
+    let b = binding(
+        db,
+        &store.key().checkout_root().to_string_lossy(),
+        project,
+        actor,
+        request["executionId"]
+            .as_str()
+            .ok_or(CoreError::Refused("invalid_execution"))?,
+    )
+    .map_err(|error| match error {
+        CoreError::Refused("native_execution_binding_invalid")
+            if matches!(mode, PromptWrite::Materialize(..)) =>
+        {
+            CoreError::Refused("stale_owner_prompt")
+        }
+        other => other,
+    })?;
+    if let PromptWrite::Materialize(_, task, owner) = mode {
+        if b.task != task || &b.owner != owner {
+            return refuse("stale_owner_prompt");
+        }
+    }
+    if let Some(result) = prior(db, &b, request)? {
+        if let PromptWrite::Materialize(receipt, ..) = mode {
+            if receipt != &result {
+                return refuse("payload_conflict");
+            }
+        }
+        return Ok(Some((b, result)));
+    }
+    let state = domain::task_tx(db, &b.task)?.0;
+    if !lifecycle::steering::boundary_tx(db, &b.task, state)? {
+        return Ok(None);
+    }
+    let id = key(request)?;
+    let receipt = || -> CoreResult<Value> {
+        let version = domain::pause_version_tx(db, &b.task)?;
+        Ok(
+            json!({"outcome":"recorded","native":true,"state":state,"entityVersion":version.to_string()}),
+        )
+    };
+    if matches!(mode, PromptWrite::Prepare) {
+        checked_owner_text(request)?;
+        owner_sessions(db, &b)?;
+        if id.chars().count() > 128 {
+            return refuse("invalid_request_key");
+        }
+        let occupied: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM runtime_requests WHERE task_id=? AND request_key=?
+             AND actor IN (?, 'native-desktop-finish'))",
+            (&b.task, id, &b.owner.owner),
+            |r| r.get(0),
+        )?;
+        if occupied {
+            return refuse("payload_conflict");
+        }
+        let result = receipt()?;
+        return Ok(Some((b, result)));
+    }
+    lifecycle::request_tx(
+        db,
+        &b.task,
+        &b.owner.owner,
+        id,
+        "native_desktop_control",
+        request,
+        || {
+            owner_message_tx(store, db, &b, request, None, state, true)?;
+            Ok(json!({"admitted":true}))
+        },
+    )?;
+    // The durable receipt describes admission, even if the task advanced while
+    // the writer was busy. Delivery remains a separate coordinator decision.
+    let result = lifecycle::request_tx(
+        db,
+        &b.task,
+        "native-desktop-finish",
+        id,
+        "native_desktop_finished",
+        request,
+        || match mode {
+            PromptWrite::Materialize(saved, ..) => Ok(saved.clone()),
+            _ => receipt(),
+        },
+    )?;
+    Ok(Some((b, result)))
+}
+
+/// Validate the same active boundary on the independent reader before journaling.
+pub(crate) fn prepare_active_prompt(
+    store: &Store,
+    project: &str,
+    actor: &str,
+    request: &Value,
+) -> CoreResult<Option<(Binding, Value)>> {
+    store.read_transaction(|db| {
+        active_prompt_tx(store, db, project, actor, request, PromptWrite::Prepare)
+    })
+}
+
+/// Never convert an already recorded boundary message into restart or reopen.
+pub(crate) fn materialize_active_prompt(
+    store: &Store,
+    project: &str,
+    actor: &str,
+    request: &Value,
+    receipt: &Value,
+    task: &str,
+    owner: &OwnerEpoch,
+) -> CoreResult<()> {
+    store.write(|db| {
+        active_prompt_tx(
+            store,
+            db,
+            project,
+            actor,
+            request,
+            PromptWrite::Materialize(receipt, task, owner),
+        )?
+        .ok_or(CoreError::Refused("stale_owner_prompt"))?;
+        Ok(())
+    })
+}
+
+pub fn record_active_prompt(
+    store: &Store,
+    project: &str,
+    actor: &str,
+    request: &Value,
+) -> CoreResult<Option<(Binding, Value)>> {
+    store.write(|db| active_prompt_tx(store, db, project, actor, request, PromptWrite::Direct))
 }
 
 /// Admit a canonical request from `canonical_request`. Captured attachments

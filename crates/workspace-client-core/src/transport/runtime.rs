@@ -971,12 +971,13 @@ fn request_name(request: &ClientRequest) -> &'static str {
         ClientRequest::ProjectFacts { .. } | ClientRequest::SettledProjectFacts { .. } => {
             "machine.call:product.facts"
         }
+        ClientRequest::PlanFacts { .. } => "machine.call:workers",
         ClientRequest::RepositoryFacts { .. } => "machine.call:repo.snapshot",
         ClientRequest::MachineOverview { .. } => "machine.call:overview",
         ClientRequest::MachineSettings { .. } => "machine.call:config.read",
         ClientRequest::SearchDirectories { .. } => "directories.search",
         ClientRequest::ListFolders { .. } => "machine.call:repo.list",
-        ClientRequest::ReportTitle { .. } => "reports.read",
+        ClientRequest::ReportTitle { .. } | ClientRequest::ReportPage(_) => "reports.read",
         ClientRequest::Decisions { .. } => "decisions.list",
         ClientRequest::LiveSprintGraph { .. } => "machine.call:product.sprint",
         ClientRequest::SidebarRead { .. } => "sidebar.read",

@@ -641,16 +641,182 @@ fn task_card_columns(db: &Connection) -> CoreResult<String> {
         .replace("%OPTIONS_JOIN%", join))
 }
 
-fn validate_board_size(db: &Connection, project: &str) -> CoreResult<()> {
+const BOARD_TASK_LIMIT: i64 = 1000;
+
+pub use crate::store::owner_commands::DraftDisplay as PendingBoardDraft;
+
+impl PendingBoardDraft {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn payload(&self) -> &Value {
+        &self.payload
+    }
+
+    fn card(&self, db: &Connection, project: &str, root: &str) -> CoreResult<TaskProjection> {
+        let description = if self.description_truncated {
+            ""
+        } else {
+            &self.description
+        };
+        let mut card = task_card(
+            db,
+            project,
+            root,
+            &json!({
+                "task_id": self.id,
+                "created_at": self.created_at,
+                "description": description,
+                "version": 1,
+            }),
+            true,
+            true,
+        )?;
+        if self.description_truncated {
+            card.description_availability = Some("unavailable".into());
+            card.warnings
+                .push("description_unavailable:page_limit".into());
+            card.description_preview = Some(self.description.clone());
+        }
+        Ok(card)
+    }
+}
+
+/// Read durable draft acknowledgements within the same checkout-authorized
+/// transaction that reads the corresponding materialized task rows.
+pub fn pending_board_drafts(
+    db: &Connection,
+    project: &str,
+    actor: &str,
+    root: &str,
+) -> CoreResult<Vec<PendingBoardDraft>> {
+    project_row(db, project, actor, root)?;
+    crate::store::owner_commands::pending_drafts(db, project, actor, std::path::Path::new(root))
+}
+
+fn board_tasks_on(
+    db: &Connection,
+    project: &str,
+    root: &str,
+    pending: &[PendingBoardDraft],
+) -> CoreResult<Vec<TaskProjection>> {
     let count: i64 = db.query_row(
-        "SELECT count(*) FROM (SELECT 1 FROM workspace_tasks WHERE project_id=? LIMIT 1001)",
-        [project],
+        "SELECT count(*) FROM (SELECT 1 FROM workspace_tasks WHERE project_id=? LIMIT ?)",
+        rusqlite::params![project, BOARD_TASK_LIMIT + 1],
         |row| row.get(0),
     )?;
-    if count > 1000 {
+    if count as usize + pending.len() > BOARD_TASK_LIMIT as usize {
         return refuse("board_too_large");
     }
-    Ok(())
+    let mut items = listed_tasks_on(db, project, root)?;
+    for draft in pending {
+        items.push(draft.card(db, project, root)?);
+    }
+    Ok(items)
+}
+
+fn owner_task_detail_on(
+    db: &Connection,
+    project: &str,
+    actor: &str,
+    root: &str,
+    id: &str,
+) -> CoreResult<TaskProjection> {
+    if let Some(task) = task_detail(db, project, root, id)? {
+        return Ok(task);
+    }
+    let pending = pending_board_drafts(db, project, actor, root)?;
+    pending
+        .iter()
+        .find(|draft| draft.id() == id)
+        .ok_or(CoreError::Refused("not_found"))?
+        .card(db, project, root)
+}
+
+fn task_page_on(
+    db: &Connection,
+    project: &str,
+    root: &str,
+    page: &workspace_protocol::core::Page,
+    binding: &str,
+    pending: &[PendingBoardDraft],
+    high: Version,
+) -> CoreResult<ReadPage<TaskProjection>> {
+    let cursor = page.cursor.as_deref();
+    let on_pending = cursor.is_some_and(|cursor| cursor.starts_with("nt3."));
+    let (after, mut pending_offset) = if on_pending {
+        let offset = parse_cursor(cursor, "nt3", binding)? as usize;
+        if offset == 0 || offset >= pending.len() {
+            return refuse("invalid_cursor");
+        }
+        (0, offset)
+    } else {
+        (parse_cursor(cursor, "nt2", binding)?, 0)
+    };
+    let rows = if on_pending {
+        Vec::new()
+    } else {
+        db.prepare("SELECT sequence,task_id FROM workspace_tasks WHERE project_id=? AND sequence>? ORDER BY sequence LIMIT ?")?
+            .query_map(rusqlite::params![project, after, page.limit + 1], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+    };
+
+    let limit = page.limit as usize;
+    let mut items = Vec::new();
+    let mut bytes = 0;
+    let mut consumed = after;
+    let mut add = |item: TaskProjection| -> CoreResult<bool> {
+        let size = serde_json::to_vec(&item)?.len() + 1;
+        if !items.is_empty() && bytes + size > 58_000 {
+            return Ok(false);
+        }
+        bytes += size;
+        items.push(item);
+        Ok(true)
+    };
+    let mut materialized_count = 0;
+    for (seq, id) in rows.iter().take(limit) {
+        let card =
+            listed_task(db, project, root, id)?.ok_or(CoreError::Refused("snapshot_expired"))?;
+        if !add(card)? {
+            break;
+        }
+        materialized_count += 1;
+        consumed = *seq;
+    }
+    if rows.len() == materialized_count {
+        let end = pending
+            .len()
+            .min(pending_offset + limit - materialized_count);
+        while pending_offset < end {
+            if !add(pending[pending_offset].card(db, project, root)?)? {
+                break;
+            }
+            pending_offset += 1;
+        }
+    }
+    let next_cursor = if rows.len() > materialized_count {
+        Some(format!("nt2.{binding}.{consumed}"))
+    } else if pending_offset < pending.len() {
+        Some(if pending_offset == 0 {
+            format!("nt2.{binding}.{consumed}")
+        } else {
+            format!("nt3.{binding}.{pending_offset}")
+        })
+    } else {
+        None
+    };
+    Ok(ReadPage {
+        items,
+        next_cursor,
+        high_watermark: high,
+        tail_cursor: None,
+        prev_cursor: None,
+        decision_revision: None,
+    })
 }
 
 fn listed_tasks_on(db: &Connection, project: &str, root: &str) -> CoreResult<Vec<TaskProjection>> {
@@ -878,6 +1044,40 @@ fn task_card(
                             }
                         }
                     }
+                    if state == "running" {
+                        let now = chrono::Utc::now().timestamp();
+                        if let Some(wait) =
+                            crate::lifecycle::scheduling_watchdog::stale_wait(db, runtime, now)?
+                        {
+                            let age = wait["wait_seconds"].as_i64().unwrap_or_default();
+                            let ru =
+                                crate::lifecycle::domain::task_language_tx(db, runtime)? == "ru";
+                            let duration = if ru {
+                                format!("{} мин.", age / 60)
+                            } else {
+                                format!("{} min", age / 60)
+                            };
+                            if wait["kind"] == "write_lease" {
+                                if let Some(message) = reason
+                                    .as_mut()
+                                    .filter(|_| checkout_wait_work_continues.is_some())
+                                {
+                                    message.push_str(&format!(" · {duration}"));
+                                    warnings.push("stale_scheduling_wait".into());
+                                }
+                            } else if reason.is_none() {
+                                let node = wait["blocker"]["node"].as_str().unwrap_or("?");
+                                let producer = wait["blocker"]["producer"].as_str();
+                                reason = Some(match (ru, producer) {
+                                    (true, Some(producer)) => format!("Шаг «{node}» ждёт шаг «{producer}», у которого нет активного исполнителя · {duration}"),
+                                    (false, Some(producer)) => format!("Step “{node}” is waiting for step “{producer}”, which has no active worker · {duration}"),
+                                    (true, None) => format!("Шаг «{node}» ждёт зависимость, исполнитель не назначен · {duration}"),
+                                    (false, None) => format!("Step “{node}” is waiting for a dependency with no assigned producer · {duration}"),
+                                });
+                                warnings.push("stale_scheduling_wait".into());
+                            }
+                        }
+                    }
                     if state != "paused"
                         && valid
                         && matches!(
@@ -886,19 +1086,29 @@ fn task_card(
                         )
                     {
                         let resource_waits = resource_waits(db, runtime)?;
-                        if checkout_wait_work_continues.is_some() {
+                        let stale_wait = warnings
+                            .iter()
+                            .any(|warning| warning == "stale_scheduling_wait");
+                        if checkout_wait_work_continues.is_some() || stale_wait {
                             let blocked = resource_waits
                                 .iter()
                                 .filter_map(|(_, assignment, _, _)| assignment.as_deref())
                                 .collect::<Vec<_>>();
-                            checkout_wait_work_continues = Some(checkout_wait_has_work(
+                            let continues = checkout_wait_has_work(
                                 db,
                                 runtime,
                                 raw,
                                 number(r, "revision"),
                                 epoch,
                                 &blocked,
-                            )?);
+                                stale_wait,
+                            )?;
+                            if stale_wait && !continues {
+                                warnings.push("stale_wait_no_active_work".into());
+                            }
+                            if checkout_wait_work_continues.is_some() {
+                                checkout_wait_work_continues = Some(continues);
+                            }
                         }
                         if let Some((_, _, code, detail)) = resource_waits.into_iter().next() {
                             let (warning, message) = resource_notice(db, runtime, &code)?;
@@ -1023,11 +1233,10 @@ fn task_card(
         description_availability: None,
         description_preview: None,
     };
-    const TASK_ROW_BYTES: usize = 58_000;
+    use crate::store::owner_commands::{CARD_BYTES as TASK_ROW_BYTES, PREVIEW_BYTES};
     if result.description.len() > TASK_ROW_BYTES
         || serde_json::to_vec(&result)?.len() > TASK_ROW_BYTES
     {
-        const PREVIEW_BYTES: usize = 160;
         let mut end = result.description.len().min(PREVIEW_BYTES);
         while !result.description.is_char_boundary(end) {
             end -= 1;
@@ -1322,6 +1531,7 @@ fn checkout_wait_has_work(
     revision: i64,
     epoch: i64,
     blocked: &[&str],
+    require_delivery: bool,
 ) -> CoreResult<bool> {
     Ok(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM runtime_nodes n
@@ -1337,15 +1547,22 @@ fn checkout_wait_has_work(
            AND (c.expires_at IS NULL OR c.expires_at>?5)
            AND NOT EXISTS(SELECT 1 FROM task_stopped s WHERE s.task_id=n.task_id)
            AND n.assignment_ref NOT IN (SELECT value FROM json_each(?6))
+           AND (NOT ?7 OR EXISTS (SELECT 1 FROM runtime_events delivery
+               WHERE delivery.task_id=n.task_id AND delivery.type='NATIVE_ATTEMPT_DELIVERY'
+                 AND json_extract(delivery.payload_json,'$.attempt')=p.attempt_id
+                 AND NOT EXISTS (SELECT 1 FROM runtime_events settled
+                    WHERE settled.task_id=n.task_id AND settled.type='NATIVE_TURN_SETTLED'
+                      AND json_extract(settled.payload_json,'$.channel_id')=p.channel_id
+                      AND settled.id>delivery.id)))
            AND NOT EXISTS(
                SELECT 1 FROM runtime_events w WHERE w.task_id=n.task_id AND w.type='WORKER_WAIT_CHANGED'
                  AND json_extract(w.payload_json,'$.assignment_ref')=n.assignment_ref
                  AND json_extract(w.payload_json,'$.channel_id')=c.channel_id
-                 AND json_extract(w.payload_json,'$.status') IN ('open','ready','resuming','checkpoint')
+                 AND json_extract(w.payload_json,'$.status') IN ('open','ready','resuming','checkpoint','parked')
                  AND NOT EXISTS(SELECT 1 FROM runtime_events later
                      WHERE later.task_id=w.task_id AND later.type=w.type AND later.id>w.id
                        AND json_extract(later.payload_json,'$.wait_id')=json_extract(w.payload_json,'$.wait_id'))))",
-        (task, revision, state, epoch, crate::now(), serde_json::to_string(blocked)?),
+        (task, revision, state, epoch, crate::now(), serde_json::to_string(blocked)?, require_delivery),
         |r| r.get(0),
     )?)
 }
@@ -2059,20 +2276,41 @@ pub fn board_snapshot<T>(
     actor: &str,
     generation: String,
     watermark: Version,
-    product: impl FnOnce(&Connection) -> CoreResult<T>,
+    product: impl FnOnce(&Connection, &[PendingBoardDraft]) -> CoreResult<T>,
+) -> CoreResult<(ReadReply, T)> {
+    board_snapshot_at(
+        store,
+        project,
+        actor,
+        |_| Ok((generation, watermark)),
+        product,
+    )
+}
+
+fn board_snapshot_at<T>(
+    store: &Store,
+    project: &str,
+    actor: &str,
+    boundary: impl FnOnce(&Connection) -> CoreResult<(String, Version)>,
+    product: impl FnOnce(&Connection, &[PendingBoardDraft]) -> CoreResult<T>,
 ) -> CoreResult<(ReadReply, T)> {
     let root = store.key().checkout_root().to_string_lossy();
-    let (version, items, product) = store.read(|db| {
+    let _pin = crate::store::owner_commands::pin(store)?;
+    let (generation, watermark, version, items, product) = store.read(|db| {
         let project_row = project_row(db, project, actor, &root)?;
+        let (generation, watermark) = boundary(db)?;
         let (high, _) = position(db, project)?;
         if high != watermark {
             return refuse("snapshot_expired");
         }
-        validate_board_size(db, project)?;
-        let product = product(db)?;
+        let pending = pending_board_drafts(db, project, actor, &root)?;
+        let items = board_tasks_on(db, project, &root, &pending)?;
+        let product = product(db, &pending)?;
         Ok((
+            generation,
+            watermark,
             ver(number(&project_row, "version"))?,
-            listed_tasks_on(db, project, &root)?,
+            items,
             product,
         ))
     })?;
@@ -2102,6 +2340,40 @@ pub struct HistoryFollowRead {
     pub decisions: Option<Value>,
 }
 impl ProjectionReader {
+    /// Publish a delta through exactly the board's read snapshot. Release
+    /// the stream before assembling cards and product data on that snapshot.
+    pub fn board_snapshot<T>(
+        &self,
+        store: &Store,
+        product: impl FnOnce(&Connection, &[PendingBoardDraft]) -> CoreResult<T>,
+    ) -> CoreResult<(ReadReply, T)> {
+        if self.store.key() != store.key()
+            || self.store.key().checkout_root() != store.key().checkout_root()
+            || self.store.key().database() != store.key().database()
+        {
+            return refuse("project_storage_mismatch");
+        }
+        let mut model = self
+            .model
+            .lock()
+            .map_err(|_| CoreError::Refused("storage_unavailable"))?;
+        board_snapshot_at(
+            store,
+            &self.project,
+            &self.actor,
+            move |db| {
+                self.poll_model_at(&mut model, Some(db))?;
+                let position = (
+                    model.stream.generation().to_owned(),
+                    model.stream.high_watermark(),
+                );
+                drop(model);
+                Ok(position)
+            },
+            product,
+        )
+    }
+
     pub fn stream_position(&self) -> CoreResult<(String, Version)> {
         let model = self
             .model
@@ -2229,6 +2501,19 @@ impl ProjectionReader {
             .map_err(|_| CoreError::Refused("storage_unavailable"))?;
         self.poll_model(&mut model)?;
         let generation = model.stream.generation().to_owned();
+        let _pin = if matches!(
+            query,
+            CoreQuery::TasksBoard(_)
+                | CoreQuery::TasksPage(_)
+                | CoreQuery::ProjectSnapshot(_)
+                | CoreQuery::TaskGet(_)
+                | CoreQuery::TaskState(_)
+                | CoreQuery::TaskDescription(_)
+        ) {
+            crate::store::owner_commands::pin(&self.store)?
+        } else {
+            None
+        };
         self.store.read_transaction(|db| {
             let p=project_row(db,&self.project,&self.actor,self.store.key().checkout_root().to_str().unwrap_or(""))?;
             let (high,_)=position(db,&self.project)?;
@@ -2237,41 +2522,48 @@ impl ProjectionReader {
             let data=match query {
                 CoreQuery::TasksBoard(target)=>{
                     if target.id!=self.project {return refuse("invalid_project");}
-                    validate_board_size(db, &self.project)?;
-                    let items=listed_tasks_on(db,&self.project,self.store.key().checkout_root().to_str().unwrap_or(""))?;
+                    let root = self.store.key().checkout_root().to_str().unwrap_or("");
+                    let pending = pending_board_drafts(db, &self.project, &self.actor, root)?;
+                    let items = board_tasks_on(db, &self.project, root, &pending)?;
                     QueryReply::Board(ReadPage {items,next_cursor:None,high_watermark:high,tail_cursor:None,prev_cursor:None,decision_revision:None})
                 },
                 CoreQuery::ProjectSnapshot(page)|CoreQuery::TasksPage(page)=>{
                     if page.target!=self.project {return refuse("invalid_project");}
-                    let binding=crate::digest(serde_json::to_string(&json!([generation,self.project,version,high,page.limit]))?.as_bytes());
-                    let after=parse_cursor(page.cursor.as_deref(),"nt2",&binding)?;
-                    let rows=db.prepare("SELECT sequence,task_id FROM workspace_tasks WHERE project_id=? AND sequence>? ORDER BY sequence LIMIT ?")?
-                        .query_map(rusqlite::params![self.project,after,page.limit+1],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?)))?
-                        .collect::<Result<Vec<_>,_>>()?;
-                    let mut items=Vec::new(); let mut consumed=after; let mut bytes=0;
-                    for (seq,id) in rows.iter().take(page.limit as usize) {
-                        let t=listed_task(db,&self.project,self.store.key().checkout_root().to_str().unwrap_or(""),id)?.ok_or(CoreError::Refused("snapshot_expired"))?;
-                        let size=serde_json::to_vec(&t)?.len()+1;
-                        if !items.is_empty() && bytes+size>58_000 {break;}
-                        bytes+=size;
-                        items.push(t); consumed=*seq;
+                    let root = self.store.key().checkout_root().to_str().unwrap_or("");
+                    let pending = pending_board_drafts(db, &self.project, &self.actor, root)?;
+                    let mut identity = json!([generation, self.project, version, high, page.limit]);
+                    if !pending.is_empty() {
+                        identity.as_array_mut().unwrap().push(json!(pending.iter().map(PendingBoardDraft::id).collect::<Vec<_>>()));
                     }
-                    let next_cursor=if rows.len()>items.len(){Some(format!("nt2.{binding}.{consumed}"))}else{None};
-                    QueryReply::Tasks(ReadPage {items,next_cursor,high_watermark:high,tail_cursor:None,prev_cursor:None,decision_revision:None})
+                    let binding = crate::digest(&serde_json::to_vec(&identity)?);
+                    QueryReply::Tasks(task_page_on(db, &self.project, root, &page, &binding, &pending, high)?)
                 },
-                CoreQuery::TaskGet(t)=>{
-                    let value=task_detail(db,&self.project,self.store.key().checkout_root().to_str().unwrap_or(""),&t.id)?.ok_or(CoreError::Refused("not_found"))?;
-                    QueryReply::Task(value)
+                CoreQuery::TaskGet(t) => {
+                    let root = self.store.key().checkout_root().to_str().unwrap_or("");
+                    QueryReply::Task(owner_task_detail_on(db, &self.project, &self.actor, root, &t.id)?)
                 },
                 CoreQuery::TaskDescription(t) => {
-                    let (description, version) = db.query_row(
+                    let materialized = db.query_row(
                         "SELECT description, version FROM workspace_tasks WHERE project_id=? AND task_id=?",
                         (&self.project, &t.id),
                         |row| Ok((row.get(0)?, row.get::<_, i64>(1)?)),
-                    ).optional()?.ok_or(CoreError::Refused("not_found"))?;
+                    ).optional()?;
+                    let (description, version) = match materialized {
+                        Some(task) => task,
+                        None => {
+                            let root = self.store.key().checkout_root().to_str().unwrap_or("");
+                            let pending = pending_board_drafts(db, &self.project, &self.actor, root)?;
+                            let draft = pending.iter().find(|draft| draft.id() == t.id)
+                                .ok_or(CoreError::Refused("not_found"))?;
+                            (draft.full_description()?, 1)
+                        }
+                    };
                     QueryReply::TaskDescription(TaskDescription { task_id: t.id, version: ver(version)?, description })
                 },
-                CoreQuery::TaskState(t)=>QueryReply::State(task_detail(db,&self.project,self.store.key().checkout_root().to_str().unwrap_or(""),&t.id)?.ok_or(CoreError::Refused("not_found"))?),
+                CoreQuery::TaskState(t) => {
+                    let root = self.store.key().checkout_root().to_str().unwrap_or("");
+                    QueryReply::State(owner_task_detail_on(db, &self.project, &self.actor, root, &t.id)?)
+                },
                 CoreQuery::HistoryStep(t) => QueryReply::History(history::step(db, &self.project, &t)?),
                 op @ (CoreQuery::History(_) | CoreQuery::HistoryEarlier(_) | CoreQuery::HistoryTail(_) | CoreQuery::HistoryPageCompact(_) | CoreQuery::HistoryTailCompact(_)) => {
                     let root = self.store.key().checkout_root().to_string_lossy().into_owned();
@@ -2341,45 +2633,84 @@ impl ProjectionReader {
     }
 
     fn poll_model(&self, model: &mut Model) -> CoreResult<()> {
+        self.poll_model_at(model, None)
+    }
+
+    fn poll_model_at(&self, model: &mut Model, snapshot: Option<&Connection>) -> CoreResult<()> {
         let after = model.stream.high_watermark();
         #[cfg(feature = "test-observations")]
         let mut timings =
             crate::test_observations::observing(Some(self.store.key().checkout_root()))
                 .then(Vec::new);
-        let (high,changes,history_heads,task_changes,activity_warning_updates)=self.store.read(|db| {
-            project_row(db,&self.project,&self.actor,self.store.key().checkout_root().to_str().unwrap_or(""))?;
-            let (high,floor)=position(db,&self.project)?;
-            if after<floor || after>high {return refuse("resync_required");}
-            if high==after {return Ok((high,Vec::new(),Vec::new(),Vec::new(),Vec::new()));}
+        let read = |db: &Connection| -> CoreResult<_> {
+            project_row(
+                db,
+                &self.project,
+                &self.actor,
+                self.store.key().checkout_root().to_str().unwrap_or(""),
+            )?;
+            let (high, floor) = position(db, &self.project)?;
+            if after < floor || after > high {
+                return refuse("resync_required");
+            }
+            if high == after {
+                return Ok((high, Vec::new(), Vec::new(), Vec::new(), Vec::new()));
+            }
             let entries=db.prepare("SELECT sequence,entity_id,kind FROM workspace_outbox WHERE project_id=? AND sequence>? ORDER BY sequence LIMIT 10001")?
                 .query_map(rusqlite::params![self.project,after.get()],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?)))?
                 .collect::<Result<Vec<_>,_>>()?;
-            if entries.len()>10000 || entries.first().map(|r|r.0)!=Some(after.get()+1) || entries.last().map(|r|r.0)!=Some(high.get()) || entries.windows(2).any(|w| w[1].0!=w[0].0+1) {return refuse("resync_required");}
+            if entries.len() > 10000
+                || entries.first().map(|r| r.0) != Some(after.get() + 1)
+                || entries.last().map(|r| r.0) != Some(high.get())
+                || entries.windows(2).any(|w| w[1].0 != w[0].0 + 1)
+            {
+                return refuse("resync_required");
+            }
             // The writer appends a task row immediately before its paired execution
             // row. Any legacy or explicit task row conservatively refreshes details.
             let mut scopes = BTreeMap::new();
             for (index, (_, id, kind)) in entries.iter().enumerate() {
-                if kind != "task" { continue; }
+                if kind != "task" {
+                    continue;
+                }
                 let pair = entries.get(index + 1).map(|row| row.2.as_str());
-                let history_only = matches!(pair, Some("execution_history" | "execution_history_reset"));
+                let history_only =
+                    matches!(pair, Some("execution_history" | "execution_history_reset"));
                 let history_reset = pair == Some("execution_history_reset");
-                scopes.entry(id.clone()).and_modify(|(only, reset): &mut (bool, bool)| {
-                    *only &= history_only;
-                    *reset |= history_reset;
-                }).or_insert((history_only, history_reset));
+                scopes
+                    .entry(id.clone())
+                    .and_modify(|(only, reset): &mut (bool, bool)| {
+                        *only &= history_only;
+                        *reset |= history_reset;
+                    })
+                    .or_insert((history_only, history_reset));
             }
-            let mut changes=Vec::new();
-            let mut task_changes=Vec::new();
-            let mut activity_warning_updates=Vec::new();
+            let mut changes = Vec::new();
+            let mut task_changes = Vec::new();
+            let mut activity_warning_updates = Vec::new();
             for (id, (history_only, history_reset)) in scopes {
                 #[cfg(feature = "test-observations")]
                 let started = timings.as_ref().map(|_| std::time::Instant::now());
-                let base_version=model.versions.get(&id).copied().unwrap_or(ver(0)?);
-                let current=listed_task(db,&self.project,self.store.key().checkout_root().to_str().unwrap_or(""),&id)?;
-                let (new_version,operation)=match current {
-                    Some(t) if t.version>base_version=>(t.version,DeltaOperation::Upsert(PublicEntity::TaskProjection(t))),
-                    Some(_)=>continue,
-                    None=>(ver(base_version.get().checked_add(1).ok_or(CoreError::Refused("resync_required"))?)?,DeltaOperation::Remove),
+                let base_version = model.versions.get(&id).copied().unwrap_or(ver(0)?);
+                let current = listed_task(
+                    db,
+                    &self.project,
+                    self.store.key().checkout_root().to_str().unwrap_or(""),
+                    &id,
+                )?;
+                let (new_version, operation) = match current {
+                    Some(t) if t.version > base_version => (
+                        t.version,
+                        DeltaOperation::Upsert(PublicEntity::TaskProjection(t)),
+                    ),
+                    Some(_) => continue,
+                    None => (
+                        ver(base_version
+                            .get()
+                            .checked_add(1)
+                            .ok_or(CoreError::Refused("resync_required"))?)?,
+                        DeltaOperation::Remove,
+                    ),
                 };
                 let result = matches!(&operation, DeltaOperation::Upsert(PublicEntity::TaskProjection(task)) if task.phase == "result");
                 let activity_warning = matches!(
@@ -2391,9 +2722,22 @@ impl ProjectionReader {
                     .activity_warning
                     .get(&id)
                     .is_some_and(|previous| *previous != activity_warning);
-                task_changes.push(TaskDeltaScope {task_id:id.clone(),history:true,history_reset,card:!history_only || warning_changed,decisions:!history_only,result:!history_only && result});
+                task_changes.push(TaskDeltaScope {
+                    task_id: id.clone(),
+                    history: true,
+                    history_reset,
+                    card: !history_only || warning_changed,
+                    decisions: !history_only,
+                    result: !history_only && result,
+                });
                 activity_warning_updates.push((id.clone(), activity_warning));
-                changes.push(EntityChange {kind:EntityKind::Task,id,base_version,new_version,operation});
+                changes.push(EntityChange {
+                    kind: EntityKind::Task,
+                    id,
+                    base_version,
+                    new_version,
+                    operation,
+                });
                 #[cfg(feature = "test-observations")]
                 if let (Some(timings), Some(started)) = (&mut timings, started) {
                     timings.push(started.elapsed());
@@ -2402,23 +2746,54 @@ impl ProjectionReader {
             if changes.is_empty() {
                 #[cfg(feature = "test-observations")]
                 let started = timings.as_ref().map(|_| std::time::Instant::now());
-                changes.push(EntityChange {kind:EntityKind::Project,id:self.project.clone(),base_version:model.project_version,new_version:high,operation:DeltaOperation::Invalidate});
+                changes.push(EntityChange {
+                    kind: EntityKind::Project,
+                    id: self.project.clone(),
+                    base_version: model.project_version,
+                    new_version: high,
+                    operation: DeltaOperation::Invalidate,
+                });
                 #[cfg(feature = "test-observations")]
                 if let (Some(timings), Some(started)) = (&mut timings, started) {
                     timings.push(started.elapsed());
                 }
             }
-            let head_ids = changes.iter().filter_map(|change| match &change.operation {
-                DeltaOperation::Upsert(PublicEntity::TaskProjection(task))
-                    if task.execution_id.is_some() && task.phase != "unknown" => Some(change.id.as_str()),
-                _ => None,
-            }).take(workspace_protocol::read::HISTORY_HEAD_LIMIT + 1).collect::<Vec<_>>();
+            let head_ids = changes
+                .iter()
+                .filter_map(|change| match &change.operation {
+                    DeltaOperation::Upsert(PublicEntity::TaskProjection(task))
+                        if task.execution_id.is_some() && task.phase != "unknown" =>
+                    {
+                        Some(change.id.as_str())
+                    }
+                    _ => None,
+                })
+                .take(workspace_protocol::read::HISTORY_HEAD_LIMIT + 1)
+                .collect::<Vec<_>>();
             // A missing optimization hint never prevents the durable delta
             // or changes what it authorizes.
-            let history_heads = history::heads(db, &self.project, self.store.key().checkout_root().to_str().unwrap_or(""), &head_ids)
-                .unwrap_or_default();
-            Ok((high,changes,history_heads,task_changes,activity_warning_updates))
-        })?;
+            let history_heads = history::heads(
+                db,
+                &self.project,
+                self.store.key().checkout_root().to_str().unwrap_or(""),
+                &head_ids,
+            )
+            .unwrap_or_default();
+            Ok((
+                high,
+                changes,
+                history_heads,
+                task_changes,
+                activity_warning_updates,
+            ))
+        };
+        #[cfg(feature = "test-observations")]
+        let mut read = read;
+        let (high, changes, history_heads, task_changes, activity_warning_updates) = match snapshot
+        {
+            Some(db) => read(db)?,
+            None => self.store.read(read)?,
+        };
         if high == after {
             return Ok(());
         }
@@ -2710,6 +3085,50 @@ mod latency_diagnostic {
         }
     }
 }
+#[cfg(test)]
+mod pending_draft_tests {
+    use super::*;
+    use workspace_protocol::core::Page;
+
+    #[test]
+    fn pending_drafts_are_paged_once_and_bound_to_the_snapshot() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE workspace_tasks (sequence INTEGER, task_id TEXT, project_id TEXT)",
+        )
+        .unwrap();
+        let pending: Vec<_> = (1..=3)
+            .map(|n| PendingBoardDraft::for_test(format!("wt_{n:032x}"), format!("Draft {n}")))
+            .collect();
+        let mut selector = Page {
+            target: "project".into(),
+            cursor: None,
+            limit: 1,
+        };
+        let high = Version::new(0).unwrap();
+        let mut seen = Vec::new();
+        for draft in &pending {
+            let page =
+                task_page_on(&db, "project", "/", &selector, "binding", &pending, high).unwrap();
+            assert_eq!(page.items.len(), 1);
+            let task = &page.items[0];
+            assert_eq!(task.task_id, draft.id());
+            assert_eq!(task.version.get(), 1);
+            assert_eq!(task.execution_state, "not_started");
+            assert!(seen.iter().all(|id| id != &task.task_id));
+            seen.push(task.task_id.clone());
+            assert_eq!(page.high_watermark, high);
+            selector.cursor = page.next_cursor;
+            if selector.cursor.is_some() {
+                let err = task_page_on(&db, "project", "/", &selector, "changed", &pending, high)
+                    .unwrap_err();
+                assert_eq!(err.code(), "snapshot_expired");
+            }
+        }
+        assert!(selector.cursor.is_none());
+    }
+}
+
 #[cfg(test)]
 mod files_wait_tests {
     use crate::{lifecycle, store::Store};

@@ -156,6 +156,12 @@ enum HoldingObservation {
     Blocked(Option<u64>),
 }
 
+enum HandoffProgress {
+    Idle,
+    Settling,
+    Served,
+}
+
 struct IdleSignals<'a> {
     wake: std::pin::Pin<Box<tokio::sync::futures::Notified<'a>>>,
     capacity: std::pin::Pin<Box<tokio::sync::futures::Notified<'a>>>,
@@ -461,6 +467,7 @@ pub fn worker_ending_class(cause: &str, facts: &Value) -> &'static str {
     let refused = facts["refused_results"].as_i64().unwrap_or(0) > 0;
     let sandbox = facts["sandbox_unavailable"] == true;
     match cause {
+        "question_writer_retiring" => "runtime_restart",
         "worker_refusal" => "refusal",
         "native_turn_degenerate" => "degenerate_turn",
         _ if facts["degenerate"] == true => "degenerate_turn",
@@ -529,6 +536,7 @@ pub fn service_stop_cause(cause: &str, stopping: bool) -> &str {
         | "worker_refusal"
         | "native_turn_degenerate"
         | "dependency_checkpoint"
+        | "question_writer_retiring"
         | "external_job_watch"
         | "owner_stopped"
         | "native_task_interrupted" => cause,
@@ -757,7 +765,7 @@ pub(crate) struct Runtime {
     release_runs: Mutex<()>,
     pub(super) technical_consultations: Mutex<()>,
     pub(super) command_controls: Mutex<()>,
-    pub(super) settings_controls: Arc<Mutex<()>>,
+    pub(super) settings_controls: Arc<Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>>,
     pub(super) settings_slots: Arc<tokio::sync::Semaphore>,
     pumps: Mutex<HashMap<String, Pump>>,
     /// Turns in flight per task (`watchdog::LiveTurn`), for the scheduling watchdog.
@@ -779,14 +787,14 @@ pub(crate) struct Runtime {
 
 const CORRECT_INITIAL_PLANNING: &str = "The previous coordinator turn ended without a recorded plan, answer, or question. Do not repeat its prose. Submit a supported plan for the work, use answer_submit only for an evidence-backed informational answer, or ask a structured question if the owner must supply information or make a decision. Do not claim missing work or evidence is complete.";
 
-/// Prompt for the coordinator continuation boundary. Planning is a fresh plan
+/// Prompt for the coordinator continuation boundary. Planning is a plan revision
 /// boundary (including after an accepted replan); `replan_request` is only a
 /// recovery/escalation action and must not be suggested again from PLANNING.
 pub(crate) fn coordinator_continuation_prompt(state: &str) -> String {
     let action = if state == "PLANNING" {
-        "You are at a planning boundary. For a bounded informational request whose answer you can establish now, use answer_submit while the Direct route is eligible. If new observations are needed, delegate their collection in a plan. Assign host-only observations to an eligible worker on the current access mode, with an explicit observation-only objective. Reserve only the paths a step actually writes. Give archive-only checks their own step after the archive is built. Streamed prose does not settle the request. Read the relevant retained reports and page sources on demand until the evidence needed for the next plan is complete, then submit plan_submit for the remaining outcomes. Do not send replan_request: this turn already follows an accepted planning/replan transition. A plan may preserve completed outcomes by id and must include every unresolved verification command."
+        "You are at a planning boundary. For a bounded informational request whose answer you can establish now, use answer_submit while the Direct route is eligible. If new observations are needed, delegate their collection in a plan. Assign host-only observations to an eligible worker on the current access mode, with an explicit observation-only objective. Reserve only the paths a step actually writes. Give archive-only checks their own step after the archive is built. Streamed prose does not settle the request. Read the relevant retained reports and page sources on demand until the evidence needed for the remaining work is complete, then submit plan_submit for the remaining outcomes. Do not send replan_request: this turn already follows an accepted planning/replan transition. The same plan preserves applicable completed work and must include every unresolved verification command."
     } else {
-        "For any unresolved outcome, do not synthesize: continue with replan_request and a plan that delivers the remaining outcomes (the capsule's plan_summary.outcomes lists every outcome verbatim; a new plan keeps each by its id)."
+        "After verification passes, a retained not_run or unverified check alone does not mean an outcome is unfinished. Replan for a check only if the owner requested it or the unchecked change puts the requested result at real risk. Otherwise, when all outcomes are met, disclose each remaining check in not_verified with its concrete blocker. For any unresolved outcome, do not synthesize: continue with replan_request and a plan that delivers the remaining outcomes (the capsule's plan_summary.outcomes lists every outcome verbatim; keep each by its id)."
     };
     format!(
         "Continue from the retained-state capsule. First compare the verified work with the original goal, the owner's messages and every plan outcome. Reconcile with synthesis_submit only when every outcome is done; {action} When an earlier step captured screenshots but could not inspect them, preserve the successful capture and plan a separate read-only review of the exact retained PNG files. A successful screen capture alone leaves the visual inspection unresolved. When only the owner can observe a required result, immediately use user_question_request with the exact action and observation needed. After a refused submission correct the indicated field and resubmit without posting a prose summary. Ask a structured user question only for a decision about the work itself (never about runtime failures, retries or limits) and keep working on everything it does not block, propose a scoped repair plan for failing project code and keep each unresolved verification command in it (plan_summary.required_verification lists their argv verbatim; the runtime appends any you leave out). Use verification_submit only to correct the verification procedure or rerun the reviewed work. Never certify missing evidence."
@@ -912,7 +920,7 @@ impl Runtime {
                 release_runs: Mutex::new(()),
                 technical_consultations: Mutex::new(()),
                 command_controls: Mutex::new(()),
-                settings_controls: Arc::new(Mutex::new(())),
+                settings_controls: Default::default(),
                 settings_slots: Arc::new(tokio::sync::Semaphore::new(8)),
                 pumps: Mutex::new(HashMap::new()),
                 live_turns: Default::default(),
@@ -953,9 +961,12 @@ impl Runtime {
         project: String,
         task: String,
     ) -> CoreResult<Value> {
-        self.host
-            .executor
-            .publication(move |store| {
+        // A pending card can be visible before its options are materialized.
+        // Only that card needs to wait for the writer.
+        let executor = &self.host.executor;
+        executor.wait_draft_projection(&task).await?;
+        executor
+            .read_store(move |store| {
                 cortex_core::workspace::draft_attachments(store, &project, &actor(), &task)
             })?
             .await
@@ -996,15 +1007,12 @@ impl Runtime {
         }
         // The task's settings profile: its own pick, else the project's, pinned as of now.
         let mut request = request;
-        let project_default = self
-            .host
-            .workspace_state
-            .as_deref()
-            .and_then(|state| crate::machine::project_profile(state, &project));
         let had_settings = request["payload"]["settings"].is_object();
         // A task created without settings (an external ACP client) still follows its
         // project's profile; it gains a settings object only when that profile pins.
-        if had_settings || project_default.is_some() {
+        if had_settings || self.host.workspace_state.is_some() {
+            let state = self.host.workspace_state.clone();
+            let project_id = project.clone();
             let (routes, mut settings) = (
                 self.routes.clone(),
                 if had_settings {
@@ -1013,14 +1021,20 @@ impl Runtime {
                     json!({})
                 },
             );
-            let pinned = tokio::task::spawn_blocking(move || {
-                let outcome = match project_default {
-                    Some(profile) if !settings["profile"].is_object() => {
-                        routes.pin_project_profile(&mut settings, &profile)
-                    }
-                    _ => routes.pin_profile_settings(&mut settings),
+            let pinned = tokio::task::spawn_blocking(move || -> CoreResult<Value> {
+                let project_default = if settings["profile"].is_object() {
+                    None
+                } else {
+                    state
+                        .as_deref()
+                        .and_then(|state| crate::machine::project_profile(state, &project_id))
                 };
-                outcome.map(|()| settings)
+                match project_default {
+                    Some(profile) => routes.pin_project_profile(&mut settings, &profile)?,
+                    None if had_settings => routes.pin_profile_settings(&mut settings)?,
+                    None => {}
+                }
+                Ok(settings)
             })
             .await
             .map_err(|_| failure("native_host_closed"))?
@@ -1045,13 +1059,7 @@ impl Runtime {
                     })
                     .await
             }
-            None => {
-                executor
-                    .owner_publication(move |store| {
-                        Ok(workspace::create_draft(store, &project, &actor(), &request)?.receipt)
-                    })
-                    .await
-            }
+            None => executor.create_owner_draft(project, actor(), request).await,
         }
         .map_err(err)
     }
@@ -1496,7 +1504,7 @@ impl Runtime {
         }
         // SessionDriver rebuilds the capsule on its serial writer lane immediately
         // before delivery; never reuse a snapshot captured before replacement.
-        let mut goal=String::from("Coordinator recovery on a new engine session. The prior process has a confirmed terminal observation. Do not replay commands, permissions or claimed deliveries. Continue from the fresh retained-state capsule. Missing outcomes remain unresolved. Keep repairs, prerequisites and evidence in tasks and checks for existing outcomes. Add only results requested by the owner. A new plan keeps every goal outcome of the plan in force, listed verbatim in the capsule's plan_summary.outcomes: repeat each id with its exact statement, or send only the id and the runtime fills the recorded statement. Verification commands that are still owed (the capsule's plan_summary.required_verification, argv verbatim) are appended to the plan by the runtime when left out; list them yourself with the same argv.");
+        let mut goal=String::from("Coordinator recovery on a new engine session. The prior process has a confirmed terminal observation. Do not replay commands, permissions or claimed deliveries. Continue from the fresh retained-state capsule. Missing outcomes remain unresolved. Keep repairs, prerequisites and evidence in tasks and checks for existing outcomes. Add only results requested by the owner. Continue the same plan. Read current_nodes and their reports. Link repairs to affected steps and preserve unrelated completed work. Keep every goal outcome, listed verbatim in the capsule's plan_summary.outcomes: repeat each id with its exact statement, or send only the id and the runtime fills the recorded statement. Verification commands that are still owed (the capsule's plan_summary.required_verification, argv verbatim) are appended to the plan by the runtime when left out; list them yourself with the same argv.");
         goal.push_str(&self.recovery_failure_guidance(task).await?);
         let route = self.coordinator_route(task, None).await?;
         self.drive(task, owner, &goal, route, cancelled, None).await
@@ -1540,6 +1548,29 @@ impl Runtime {
                  ORDER BY e.id DESC LIMIT 1", [&task], |r| r.get::<_, String>(0)
             ).optional()? {
                 goal.push_str(&format!("\nIndependent review could not bind a stable checkout. Read its blocker report {report}. Preserve completed work and applicable evidence, reconcile the changing checkout, and obtain a fresh independent review before verification."));
+            }
+            if let Some((review, report, data)) = db.query_row(
+                "SELECT json_extract(e.payload_json,'$.review'),json_extract(e.payload_json,'$.report_ref'),
+                        CASE WHEN length(CAST(e.payload_json AS BLOB)) <= 12288 THEN e.payload_json END
+                 FROM runtime_events e JOIN runtime_tasks t USING(task_id)
+                 WHERE e.task_id=?1 AND e.type='REVIEW_CHANGES_REQUESTED' AND e.actor='runtime'
+                 AND json_extract(e.payload_json,'$.revision')=t.revision
+                 AND json_type(e.payload_json,'$.returned')='true'
+                 AND json_type(e.payload_json,'$.review')='text'
+                 AND json_type(e.payload_json,'$.report_ref')='text'
+                 AND json_type(e.payload_json,'$.unowned_files')='array'
+                 AND json_array_length(e.payload_json,'$.unowned_files')>0
+                 AND e.id>coalesce((SELECT max(id) FROM runtime_events WHERE task_id=?1
+                     AND type IN ('PLAN_ACCEPTED','PLAN_AMENDED','TASK_REOPENED')),0)
+                 ORDER BY e.id DESC LIMIT 1", [&task],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, Option<String>>(2)?)),
+            ).optional()? {
+                goal.push_str(&format!("\nIndependent review {review} identified findings on files without a current assignment. Read its report {report} with read_report and use it as evidence. Assign the needed repair to a qualified writer with the required scope. Preserve independent completed work and applicable evidence, and keep the required review and verification."));
+                if let Some(data) = data {
+                    goal.push_str(&format!(" Review handoff data: {data}"));
+                } else {
+                    goal.push_str(" The handoff exceeds the prompt budget. Page through the review report for the findings.");
+                }
             }
             if let Some(data) = db.query_row(
                 "SELECT e.payload_json FROM runtime_events e JOIN runtime_tasks t USING(task_id)
@@ -1953,7 +1984,7 @@ impl Runtime {
                         }
                     }
                 }
-                let plan = idle_plan;
+                let mut plan = idle_plan;
                 match plan.wake.next {
                     driver_step::NextActor::Checkout => {
                         if self
@@ -1986,8 +2017,10 @@ impl Runtime {
                     driver_step::NextActor::Scheduler
                         if matches!(plan.reason, WaitReason::Retry) =>
                     {
-                        if self.serve_handoff(task, owner, cancelled.clone()).await? {
-                            continue;
+                        match self.serve_handoff(task, owner, cancelled.clone()).await? {
+                            HandoffProgress::Served => continue,
+                            HandoffProgress::Settling => plan.poll = Duration::from_secs(1),
+                            HandoffProgress::Idle => {}
                         }
                     }
                     _ => {}
@@ -2757,18 +2790,18 @@ impl Runtime {
         task: &str,
         owner: &OwnerEpoch,
         cancelled: watch::Receiver<bool>,
-    ) -> CoreResult<bool> {
+    ) -> CoreResult<HandoffProgress> {
         if *cancelled.borrow() || *self.stop.borrow() {
-            return Ok(false);
+            return Ok(HandoffProgress::Idle);
         }
         if self
             .serve_dependency_handoff(task, owner, cancelled.clone())
             .await?
         {
-            return Ok(true);
+            return Ok(HandoffProgress::Served);
         }
-        let Some(trigger) = self.host.handoff_turn(task).await? else {
-            return Ok(false);
+        let Some((trigger, settled)) = self.host.handoff_turn_readiness(task).await? else {
+            return Ok(HandoffProgress::Idle);
         };
         if self
             .host
@@ -2777,16 +2810,27 @@ impl Runtime {
         {
             let t = task.to_owned();
             let o = owner.clone();
-            self.host.executor.write(move |db| {
-                cortex_core::ownership::check_tx(db, &t, &o)?;
-                cortex_core::lifecycle::event_tx(db, &t, "HANDOFF_COORDINATOR_FALLBACK",
-                    serde_json::json!({"reason":"handoff_recovered_started","revision":trigger.revision,
-                        "node":trigger.node,"assignment_ref":trigger.assignment}))
-            })?.await.map_err(|_| CoreError::Refused("native_host_closed"))??;
-            return Ok(true);
+            self.host
+                .executor
+                .write(move |db| {
+                    cortex_core::ownership::check_tx(db, &t, &o)?;
+                    cortex_core::lifecycle::obstacles::fallback_handoff_tx(
+                        db,
+                        &t,
+                        &trigger,
+                        "handoff_recovered_started",
+                        None,
+                    )
+                })?
+                .await
+                .map_err(|_| CoreError::Refused("native_host_closed"))??;
+            return Ok(HandoffProgress::Served);
+        }
+        if !settled {
+            return Ok(HandoffProgress::Settling);
         }
         let node = trigger.node.clone();
-        let prompt = format!("A failed worker needs a scoped handoff. Use the advertised tool for node {}, previous assignment {}, original role {}, read-only {}, objective {}, scope {}, blocker {}, classification {}. A refusal of one method does not prove that the goal requires owner access. Diagnose an authorized alternative before requesting owner action. Preserve the goal, completed evidence and existing permissions. Retry only when the necessary work fits the existing authority. When the evidence shows a repair requires writes beyond that authority, record the reason and needed paths for ordinary coordinator recovery. Leave independent work running. End the turn after the tool accepts the decision.", trigger.node, trigger.assignment, trigger.role, trigger.read_only, trigger.objective, trigger.scope, trigger.blocker, trigger.classification);
+        let prompt = format!("A failed worker needs a scoped handoff. Use the advertised tool for node {}, previous assignment {}, original role {}, read-only {}, objective {}, scope {}, blocker {}, classification {}. A refusal of one method does not prove that the goal requires owner access. Diagnose an authorized alternative before requesting owner action. For an unreachable host or server error, choose a changed authorized method when possible. Otherwise explain why the host is indispensable and wait for the runtime recheck. Never bypass a provider hold. Preserve the goal, completed evidence and existing permissions. Retry only when the necessary work fits the existing authority. When the evidence shows a repair requires writes beyond that authority, record the reason and needed paths for ordinary coordinator recovery. Leave independent work running. End the turn after the tool accepts the decision.", trigger.node, trigger.assignment, trigger.role, trigger.read_only, trigger.objective, trigger.scope, trigger.blocker, trigger.classification);
         let result = async {
             let mut route = self.coordinator_route(task, None).await?;
             route.deadline = route
@@ -2804,6 +2848,12 @@ impl Runtime {
             .await
         }
         .await;
+        if result
+            .as_ref()
+            .is_err_and(|error| error.code() == "handoff_effect_unsettled")
+        {
+            return Ok(HandoffProgress::Settling);
+        }
         let submitted = self
             .host
             .handoff_submitted(task, &trigger.node, &trigger.assignment)
@@ -2812,15 +2862,27 @@ impl Runtime {
             let t = task.to_owned();
             let o = owner.clone();
             let failure = result.err().map(|error| error.code());
-            self.host.executor.write(move |db| {
-                cortex_core::ownership::check_tx(db, &t, &o)?;
-                cortex_core::lifecycle::event_tx(db, &t, "HANDOFF_COORDINATOR_FALLBACK",
-                    serde_json::json!({"reason":"handoff_turn_failed","failure":failure,"revision":trigger.revision,
-                        "node":trigger.node,"assignment_ref":trigger.assignment}))
-            })?.await.map_err(|_| CoreError::Refused("native_host_closed"))??;
-            return Ok(true);
+            self.host
+                .executor
+                .write(move |db| {
+                    cortex_core::ownership::check_tx(db, &t, &o)?;
+                    cortex_core::lifecycle::obstacles::fallback_handoff_tx(
+                        db,
+                        &t,
+                        &trigger,
+                        "handoff_turn_failed",
+                        failure,
+                    )
+                })?
+                .await
+                .map_err(|_| CoreError::Refused("native_host_closed"))??;
+            return Ok(HandoffProgress::Served);
         }
-        Ok(submitted)
+        Ok(if submitted {
+            HandoffProgress::Served
+        } else {
+            HandoffProgress::Idle
+        })
     }
 
     async fn fallback_owner_decision(
@@ -2938,12 +3000,20 @@ impl Runtime {
         signals: IdleSignals<'_>,
         check: HoldingCheck,
     ) -> CoreResult<()> {
-        if self
+        match self
             .serve_handoff(task, owner, signals.cancelled.clone())
             .await?
-            || self
-                .wait_for_write_holding(task, owner, signals, Some(check))
-                .await?
+        {
+            HandoffProgress::Served => return Ok(()),
+            HandoffProgress::Settling => {
+                signals.wait(Duration::from_secs(1), None, true).await;
+                return Ok(());
+            }
+            HandoffProgress::Idle => {}
+        }
+        if self
+            .wait_for_write_holding(task, owner, signals, Some(check))
+            .await?
         {
             return Ok(());
         }
@@ -3084,12 +3154,16 @@ impl Runtime {
             let mut node=cortex_core::lifecycle::plan::node_routing(&plan,&node_id);
             if !node.is_object(){node=json!({});}
             node["id"]=json!(node_id);
+            cortex_core::routing::bind_worker_retry(db,&t,&mut node,revision)?;
             // Only work that fell short escalates (`automatic::node_escalated`): this
             // node's own failure, a repeated review fix, or the one plan revision right
             // after an escalating ladder rung. A retry after an infrastructure failure
             // keeps its normal tier. An escalated dispatch moves away from the engine of
             // the attempt that fell short.
-            let escalated=cortex_core::lifecycle::automatic::node_escalated(db,&t,&node_id,revision)?;
+            let escalated=match node["retry_route"]["escalated"].as_bool() {
+                Some(prior) => prior,
+                None => cortex_core::lifecycle::automatic::node_escalated(db,&t,&node_id,revision)?,
+            };
             let mut previous=None;
             if escalated {
                 previous=cortex_core::routing::previous_dispatch_engine(db,&t,&node_id,revision)?;
@@ -3203,7 +3277,9 @@ impl Runtime {
         ) {
             Ok(selected) => selected,
             Err(error) => {
-                if cortex_core::lifecycle::automatic::route_blocked(error.code()) {
+                if cortex_core::lifecycle::automatic::route_blocked(error.code())
+                    || error.code() == "worker_reassignment_required"
+                {
                     let t = task.to_owned();
                     let a = assignment["assignment_ref"].as_str().unwrap().to_owned();
                     let o = owner.clone();
@@ -3970,6 +4046,24 @@ impl NativeHost {
         let t = task.to_owned();
         self.executor
             .read(move |db| cortex_core::lifecycle::obstacles::handoff_trigger(db, &t))?
+            .await
+            .map_err(|_| CoreError::Refused("native_host_closed"))?
+    }
+
+    async fn handoff_turn_readiness(
+        &self,
+        task: &str,
+    ) -> CoreResult<Option<(cortex_core::lifecycle::obstacles::HandoffTrigger, bool)>> {
+        let t = task.to_owned();
+        self.executor
+            .read(move |db| {
+                use cortex_core::lifecycle::obstacles::{handoff_effects_settled, handoff_trigger};
+                let Some(trigger) = handoff_trigger(db, &t)? else {
+                    return Ok(None);
+                };
+                let settled = handoff_effects_settled(db, &t, &trigger.assignment)?;
+                Ok(Some((trigger, settled)))
+            })?
             .await
             .map_err(|_| CoreError::Refused("native_host_closed"))?
     }

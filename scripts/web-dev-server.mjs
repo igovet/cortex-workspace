@@ -14,7 +14,7 @@ const { createServer } = await import(require.resolve("vite"));
 const token = randomBytes(32).toString("hex");
 // Engine execution is refused unless the launcher's paid live mode (--live) set WEBDEV_LIVE.
 const live = process.env.WEBDEV_LIVE === "1";
-const { allowed, method: socketMethod } = createPolicy(live);
+const { dispatch } = createPolicy(live, process.env.WEBDEV_LUNA_ONLY === "1");
 function frame(value) {
   const b = Buffer.from(JSON.stringify(value));
   if (!b.length || b.length > 8 * 1024 * 1024) throw Error("frame limit");
@@ -102,9 +102,7 @@ const plugin = {name:"private-webdev-bridge", enforce:"pre",
       let chunks = [], bytes = 0;
       for await (const chunk of req) { bytes += chunk.length; if (bytes > 8*1024*1024) throw Error("request too large"); chunks.push(chunk); }
       const {operation,message} = JSON.parse(Buffer.concat(chunks).toString());
-      if (!allowed(operation,message)) throw Error("web_dev_operation_refused");
-      const method = socketMethod(operation);
-      const result = await rpc(method,message);
+      const result = await dispatch(operation, message, rpc);
       res.writeHead(200,{"content-type":"application/json"}); res.end(JSON.stringify({result}));
     } catch (e) { res.writeHead(400,{"content-type":"application/json"}); res.end(JSON.stringify({error:String(e.message || "request failed")})); }
   });

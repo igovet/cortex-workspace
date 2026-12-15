@@ -1,5 +1,7 @@
 mod support;
-use cortex_core::{lifecycle::TaskMachine, OpenMode, Store, StoreChannel};
+use cortex_core::{
+    lifecycle::TaskMachine, store::executor::StoreExecutor, OpenMode, Store, StoreChannel,
+};
 use std::time::Duration;
 use support::*;
 
@@ -15,7 +17,9 @@ fn task(s: &Store, id: &str, state: &str, updated: &str) {
             db.execute("INSERT INTO task_events(task_id,event_type,assignment_ref,dedup_key,payload_json,origin,created_at) VALUES (?,'progress','a',?,'{}','runtime','now')", (id, format!("k{i}")))?;
         }
         db.execute("INSERT INTO acp_host_sessions VALUES (?,?,?,'{}','{}','[]','now',NULL)", (format!("s-{id}"), s.key().root().to_str(), id))?;
-        db.execute("INSERT INTO host_updates VALUES (?,1,'{}','now')", [format!("s-{id}")])?;
+        let session = format!("s-{id}");
+        let stored = cortex_core::store::journal::store_body(db, &session, 1, "update", "{}")?;
+        db.execute("INSERT INTO host_updates VALUES (?,1,?,'now')", (&session, stored))?;
         Ok(())
     })
     .unwrap();
@@ -81,6 +85,8 @@ fn deletes_unbound_tasks_with_dependents_and_keeps_bound_live_and_recent() {
     let (_p, s) = fixture();
     let report = s.purge_unbound_tasks(false, 8, IDLE).unwrap();
     assert_eq!(report.deleted, 3);
+    let journals = s.key().directory().join("history-jsonl");
+    assert_eq!(std::fs::read_dir(journals).unwrap().count(), 3);
     for id in ["gone-done", "gone-paused", "gone-executing"] {
         assert!(!exists(&s, id), "{id} remained");
     }
@@ -109,6 +115,84 @@ fn batches_are_bounded_and_space_is_reclaimed() {
     assert_eq!((second.deleted, second.more), (1, false));
     let (before, after) = s.reclaim_space().unwrap();
     assert!(after <= before);
+}
+
+#[test]
+fn unbound_file_store_purge_preserves_store_and_refreshes_open_reader() {
+    let project = Project::new();
+    let key = project.key();
+    drop(StoreExecutor::open_workspace(key.clone()).unwrap());
+    let reader = Store::read_for_workspace_retention(key.clone()).unwrap();
+    assert_eq!(reader.count_unbound_tasks(IDLE).unwrap().candidates, 0);
+
+    let writer = Store::open_for_workspace_retention(key.clone()).unwrap();
+    task(&writer, "file-state", "COMPLETED", OLD);
+    task(&writer, "bound", "COMPLETED", OLD);
+    bind(&writer, "bound");
+    let report = reader.count_unbound_tasks(IDLE).unwrap();
+    assert_eq!((report.candidates, report.bound_untouched), (1, 1));
+
+    let report = writer.purge_unbound_tasks(false, 8, IDLE).unwrap();
+    assert_eq!(report.deleted, 1);
+    assert!(key.directory().join("file-state").is_dir());
+    let journals = key.directory().join("history-jsonl");
+    assert_eq!(std::fs::read_dir(journals).unwrap().count(), 1);
+    drop(writer);
+
+    let reopened = Store::read_for_workspace_retention(key).unwrap();
+    for store in [&reader, &reopened] {
+        assert!(!exists(store, "file-state"));
+        assert!(exists(store, "bound"));
+    }
+}
+
+#[test]
+fn unbound_file_store_purge_removes_peer_bodies_at_either_endpoint() {
+    use sha2::{Digest, Sha256};
+    let project = Project::new();
+    let key = project.key();
+    let store = project.open();
+    task(&store, "expired", "COMPLETED", OLD);
+    for id in ["first", "second"] {
+        task(&store, id, "PAUSED", &cortex_core::now());
+    }
+    store
+        .write(|db| {
+            for (id, from, to) in [
+                ("incoming", "first", "expired"),
+                ("outgoing", "expired", "second"),
+                ("unrelated", "first", "second"),
+            ] {
+                db.execute(
+                "INSERT INTO peer_messages(message_id,request_key,source_task_id,source_attempt_id,
+                    source_channel_id,source_owner_epoch,target_task_id,kind,body,state,created_at)
+                 VALUES (?1,?1,?2,'attempt','channel',1,?3,'inform','body','pending','now')",
+                (id, from, to),
+            )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    drop(store);
+    drop(StoreExecutor::open_workspace(key.clone()).unwrap());
+    let store = Store::open_for_workspace_retention(key.clone()).unwrap();
+    let journal = |id: &str| {
+        let hash = format!("{:x}", Sha256::digest(id.as_bytes()));
+        key.directory()
+            .join("history-jsonl")
+            .join(format!("peer-{hash}.jsonl"))
+    };
+    for id in ["incoming", "outgoing", "unrelated"] {
+        assert!(journal(id).is_file());
+    }
+    assert_eq!(
+        store.purge_unbound_tasks(false, 8, IDLE).unwrap().deleted,
+        1
+    );
+    assert!(!journal("incoming").exists());
+    assert!(!journal("outgoing").exists());
+    assert!(journal("unrelated").is_file());
+    assert_eq!(count(&store, "peer_messages"), 1);
 }
 
 #[test]

@@ -556,11 +556,12 @@ fn a_failed_node_of_the_last_answer_plan_allows_an_answer_that_lists_the_failed_
         assert_eq!(payload["text"], text);
         assert_eq!(payload["not_verified"], gaps);
         assert!(linked);
-        let transcript: String = db.query_row(
-            "SELECT text FROM host_transcript WHERE session_id='research' AND kind='agent_message'",
+        let (seq, raw): (i64, String) = db.query_row(
+            "SELECT seq,text FROM host_transcript WHERE session_id='research' AND kind='agent_message'",
             [],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
+        let transcript = cortex_core::store::journal::resolve(db, "research", seq, "text", raw)?;
         assert_eq!(transcript, text);
         Ok(())
     })
@@ -854,7 +855,6 @@ fn an_undelivered_owner_message_returns_a_ready_answer_to_planning() {
                 &owner,
                 (TaskState::AnswerReady, 0),
                 &EvidenceSnapshot::default(),
-                None,
             )
         })
         .unwrap();

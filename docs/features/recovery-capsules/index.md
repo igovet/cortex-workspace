@@ -55,7 +55,7 @@ bounded by construction and never stops a task for size:
   capacity rows took them for exhausted capacity and gave up.
 - The full capsule is sent once per context generation (session open, session
   replacement, observed compaction). Later prompts in the same generation whose
-  engine confirmed the full capsule carry a one-line reference with the task
+  engine confirmed the full capsule carry a reference with the task
   state and plan revision, saying whether the retained state changed since; the
   model reads the current capsule with `read_capsule` (see
   [context generations](../context-generations/index.md)).
@@ -69,6 +69,36 @@ bounded by construction and never stops a task for size:
 - The accepted plan is carried once. `plan_summary` holds node ids and a bounded
   verification list; `PLAN_ACCEPTED` and `WORKER_COMPLETED`/`WORKER_FAILED`
   decision rows are reduced to ids, and results live only in `current_nodes`.
+- During `RECONCILING`, a coordinator capsule may include the bounded
+  `required_not_verified` list when there is room in the capsule budget. It names
+  current unresolved `not_run` or `unverified` checks that matching runtime
+  verification did not close, plus runtime-disclosed check limits; it does not
+  list unfinished goal work. If names exceed the list budget, `clipping` reports
+  the total, included and omitted counts. Use these exact names in the
+  synthesis's required `not_verified` disclosures, with a concrete blocker; the
+  `synthesis_submit` schema gives the correction guidance.
+- On a synthesis disclosure refusal, `required_not_verified` contains only the
+  names missing from that submitted `not_verified` array. The runtime may also
+  return `all_required_not_verified` with the complete unresolved-name list;
+  if that list exceeds its response bound, it returns
+  `all_required_not_verified_omitted_count` instead of a partial list. Keep the
+  recognized disclosures, add only the missing names, and use the complete list
+  when it is supplied.
+- The coordinator continues one plan after review, recovery or a change in
+  direction. `plan_summary.continuation` points to the exact proposal. Later
+  coordinator prompts, unchanged context receipts and deferred direct context
+  reads include `plan_progress` when the current plan has steps. Its
+  `steps` list has an 8,000-character budget for whole rows with node id,
+  status, stage and any report reference. `clipped` signals omitted steps.
+  Read `current_nodes` for details and `read_report` for the evidence.
+- The coordinator can call `task_get_context` with `include_plan=true` for
+  the same proposal view as live steering. It returns state, revision, the plan
+  (null before acceptance), and, for an accepted plan, `plan_digest` and
+  `locked_nodes`. Read a deferred response with `read_large_output`.
+  Only never-claimed pending steps are editable in place. A pending retry
+  remains locked. A repair can continue an earlier step under the same local
+  id in a later revision. The acceptance receipt lists reused results in
+  `retained_execution` when present.
 - `current_nodes` keeps every node's id, role, status, stage and assignment
   exactly, and beside its result the result's `report_ref`, `verdict`,
   `assignment_outcome` and report-structure marker, so clipping never cuts an
@@ -156,9 +186,7 @@ appear (about 300 bytes):
   (120,000 tokens, lowered for a smaller reported window; see
   `session_resume::continuation_gate`).
 - `retries_left` (`left/cap`, ordinary retries of this node in this plan revision,
-  cap 2) and, for an execution node, `review_repairs_left` (review-requested
-  re-executions, cap 2). They are counted exactly as the retry and node-review
-  decisions count them.
+  cap 2). Review findings require a coordinator decision and do not consume ordinary retries.
 - `last_decision_turn: true` on the repair turn of a dependency decision, after
   which the runtime replans instead of running a third turn.
 - `backstops`: the turn guard's tool-call ceiling (400 coordinator, 2,000 worker)

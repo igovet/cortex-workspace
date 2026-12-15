@@ -537,6 +537,28 @@ pub fn run(channel: &Channel, backend: &str, phase: &str, close_cycles: u32) -> 
                 ("error", s(error)),
             ],
         );
+        // This session already runs as the disposable store owner. Capture
+        // the failed phase's own fixture projection, including format 13.
+        let fixture = match phase {
+            "journey" => Some("journey"),
+            "native-journey" => Some("native-journey"),
+            _ => None,
+        };
+        if let Some(fixture) = fixture {
+            let home = Path::new("/home/acceptance");
+            let rows = channel
+                .store_db(home, &home.join(fixture))
+                .and_then(|db| {
+                    native::query(
+                        &db,
+                        "SELECT 'task '||task_id||' '||state FROM runtime_tasks;
+                         SELECT id||' '||created_at||' '||task_id||' '||type||' '||substr(payload_json,1,600)
+                         FROM runtime_events ORDER BY id",
+                    )
+                })
+                .unwrap_or_else(|error| error);
+            let _ = std::fs::write(logs.join("failure-runtime-events.log"), rows);
+        }
         if let Some(input) = slot.get() {
             if let Ok(nodes) = input.nodes_checked(false) {
                 let tree = arr(nodes.iter().map(Node::json).collect());

@@ -1026,6 +1026,13 @@ pub(super) fn automatic_status_fact(
         .and_then(|p| p.automatic_continuation.as_ref())
         .filter(|c| c.is_object())
     {
+        if continuation["lastContinuationReason"] == "native_exit_recheck_timeout" {
+            return Some(fact(
+                plain_reason(Some("native_exit_recheck_timeout"), ""),
+                "st-warn",
+                "hourglass",
+            ));
+        }
         if status == Paused {
             if let Some(pause) = continuation.get("pause").filter(|p| p.is_object()) {
                 return Some(fact(
@@ -1121,6 +1128,14 @@ fn wait_fact(view: &TaskView, rows: &ProjectSnapshot) -> Option<String> {
     let text = view
         .dependency_owner_input()
         .then(|| "Send an update to unblock the dependency".to_owned())
+        .or_else(|| {
+            warning(view, "stale_scheduling_wait").then(|| {
+                plain_reason(
+                    projection.wait_reason.as_deref(),
+                    "Waiting for a runtime dependency",
+                )
+            })
+        })
         .or(resource)
         .or_else(|| {
             projection
@@ -1176,6 +1191,7 @@ fn wait_fact(view: &TaskView, rows: &ProjectSnapshot) -> Option<String> {
         })
         .or_else(|| view.runtime_activity_wait().map(str::to_owned))?;
     if status == Working
+        && !warning(view, "stale_wait_no_active_work")
         && view
             .checkout_wait_work_continues()
             .unwrap_or(view.running > 0)
@@ -1721,6 +1737,8 @@ pub fn side_word(view: &TaskView) -> &str {
         ColumnId::Work => {
             if view.task.status == Some(TaskStatus::Stopping) {
                 "Stopping"
+            } else if warning(view, "stale_wait_no_active_work") {
+                "Waiting"
             } else if let Some(continues) = view
                 .resource_wait
                 .as_ref()

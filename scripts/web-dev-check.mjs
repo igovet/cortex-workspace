@@ -671,14 +671,14 @@ try {
     for(let i=0;i<attempts;i++) { if(await read(expression)) return; await delay(100); }
     throw Error(failure);
   }
-  const connected = "document.body.innerText.includes('Connected') && document.body.innerText.includes('Web development')";
+  const connected = "document.body?.innerText.includes('Connected') && document.body?.innerText.includes('Web development')";
   const machineConnected = "document.querySelector('.machine-connection-text')?.textContent === 'Connected'";
   await until(connected,"Connected fixture did not render",300);
   // Reload a History API route as Vite does after a full hot update.
   const diagnostics = new URL("/settings/machine/local/diagnostics", url);
   scenario("settings-route");
   await call("Page.navigate",{url:diagnostics.href},sessionId);
-  await until("location.pathname === '/settings/machine/local/diagnostics' && document.body.innerText.includes('Run diagnostics')","Deep link lost the disposable web transport or its route");
+  await until("location.pathname === '/settings/machine/local/diagnostics' && document.body?.innerText.includes('Run diagnostics')","Deep link lost the disposable web transport or its route");
   // Reopening the capability URL loads a fresh document. The tab layer restores
   // the tab saved before that reload, so the active route is the Settings
   // diagnostics page, not Home. Observe the restored page and the live machine

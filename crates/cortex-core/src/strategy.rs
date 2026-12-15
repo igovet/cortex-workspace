@@ -171,6 +171,17 @@ fn planned_risk(plan: &Value) -> Risk {
 }
 
 fn plan_mode(plan: &Value) -> Mode {
+    // The coordinator owns the requested execution depth. The runtime only
+    // applies the mandatory risk floor below, so a coordinator can choose a
+    // deeper route but cannot weaken evidence requirements for risky work.
+    if let Some(requested) = plan["execution_mode"].as_str().and_then(|mode| match mode {
+        "fast" => Some(Mode::Fast),
+        "collaborative" => Some(Mode::Collaborative),
+        "deep" => Some(Mode::Deep),
+        _ => None,
+    }) {
+        return requested;
+    }
     let Some(nodes) = plan["tasks"].as_array() else {
         return Mode::Fast;
     };
@@ -204,7 +215,13 @@ pub fn current_mode(db: &Connection, task: &str) -> CoreResult<Option<Mode>> {
 }
 
 pub fn select_plan(db: &Connection, task: &str, plan: &Value) -> CoreResult<Value> {
-    let selected = plan_mode(plan);
+    let requested = plan_mode(plan);
+    let floor = match planned_risk(plan) {
+        Risk::High => Mode::Deep,
+        Risk::Standard => Mode::Collaborative,
+        Risk::Low => Mode::Fast,
+    };
+    let selected = requested.max(floor);
     let previous = current_mode(db, task)?;
     let mode = previous.map_or(selected, |prior| prior.max(selected));
     Ok(
@@ -371,6 +388,25 @@ mod tests {
         );
         let deep = json!({"tasks":[node,{"role":"worker-backend-dev","scope":["crates/core/storage/migrate.rs"]}]});
         assert_eq!(plan_mode(&deep), Mode::Deep);
+    }
+
+    #[test]
+    fn coordinator_depth_is_honored_but_risk_floor_cannot_be_lowered() {
+        let ordinary = json!({"execution_mode":"collaborative","tasks":[
+            {"role":"worker-general","scope":["docs/guide.md"]}
+        ]});
+        assert_eq!(plan_mode(&ordinary), Mode::Collaborative);
+        let risky = json!({"execution_mode":"fast","tasks":[
+            {"role":"worker-general","scope":["crates/storage/migration.rs"]}
+        ]});
+        assert_eq!(plan_mode(&risky), Mode::Fast);
+        assert_eq!(planned_risk(&risky), Risk::High);
+        let db = db();
+        assert_eq!(select_plan(&db, "t", &risky).unwrap()["mode"], "deep");
+        assert_eq!(
+            select_plan(&db, "t", &ordinary).unwrap()["mode"],
+            "collaborative"
+        );
     }
 
     #[test]

@@ -39,11 +39,7 @@ pub use technical::{
 /// `Io`), and the blocker the task keeps in its own state after the driver retried it.
 pub const STORAGE_HELD_REASON: &str = "storage_unavailable";
 pub const STORAGE_HELD_BLOCKER: &str = "runtime_storage_transition_failed";
-/// The strategy ladder. Each stop fingerprint (reason, classification detail,
-/// blocking items, failed checks; see `stop_tx`) takes the first rung it has not used
-/// yet since the owner last changed the situation, skipping a rung that would repeat
-/// the previous attempt's routes; once every rung was used the loop guard breaks the
-/// loop (`LOOP_BROKEN`) instead of cycling:
+/// Strategies available for a coordinator decision, subject to the stop evidence.
 /// - `repair`: a fresh plan that repairs the recorded failure on the current routes;
 /// - `escalate_route`: workers run on escalated routes (a stronger tier, preferably
 ///   the other engine than the failed attempt) from here on;
@@ -54,20 +50,11 @@ pub const STORAGE_HELD_BLOCKER: &str = "runtime_storage_transition_failed";
 /// Escalated routing applies to the revision after an escalating rung and to the work
 /// that fell short (`node_escalated`).
 pub const STRATEGIES: [&str; 4] = ["repair", "escalate_route", "consult", "reassign"];
-/// The stop of a coordinator that ended turns without a plan, a result or a question
-/// (`coordinator_no_progress_limit`). Each rung already cost the coordinator's
-/// no-progress turns, so this stop takes at most this many rungs (`repair`, then
-/// `reassign`, which moves the coordinator to another model) before a technical
-/// consultation diagnoses a different approach without asking the owner to continue.
+/// Maximum ordinary strategy decisions before bounded technical diagnosis
+/// for a coordinator that repeatedly ends turns without making progress.
 pub const COORDINATOR_NO_PROGRESS_RUNGS: usize = 2;
 /// Model-facing note for every coordinator session.
 pub const COORDINATOR_NOTE: &str = "Runtime no-stop policy: the runtime owns recovery and cooldowns. Do not ask the owner to choose recovery mechanics for a technical coordinator stop. Diagnose its evidence and submit a changed repair approach through the offered recovery tool. When the actual work requires the owner’s decision, ask a structured question naming the blocker and the available actions. Keep working on everything the answer does not block. When the runtime reports effects with an unknown outcome, re-verify them from the files, Git state and receipts before redoing them. Keep using the normal permission and access routes. Never waive required review or verification.";
-
-/// The rung of the strategy ladder for continuation `count` (1-based) of a stop
-/// without a fingerprint: the plain cycle over [`STRATEGIES`].
-pub fn strategy_for(count: i64) -> &'static str {
-    STRATEGIES[((count.max(1) - 1) % STRATEGIES.len() as i64) as usize]
-}
 
 /// The coordinator instruction for one rung of the ladder.
 pub fn strategy_instruction(strategy: &str) -> &'static str {
@@ -77,7 +64,7 @@ pub fn strategy_instruction(strategy: &str) -> &'static str {
             "Change approach: the runtime now routes workers on escalated routes (a stronger model, preferably the other engine than the failed attempt). Plan the repair so that it does not repeat the failed steps unchanged."
         }
         "consult" => {
-            "Change approach: the runtime adds a senior consultant to the next plan. Evaluate the advice against the evidence. Keep what applies and explain any different approach. Preserve mandatory review and verification."
+            "Change approach: the runtime adds a senior consultant to the current plan. Evaluate the advice against the evidence. Keep what applies and explain any different approach. Preserve mandatory review and verification."
         }
         "reassign" => {
             "Change approach: give the failed work to a different role able to do it, or decompose it differently (smaller, independently checkable steps). Do not assign the same objective to the same role again."
@@ -86,10 +73,10 @@ pub fn strategy_instruction(strategy: &str) -> &'static str {
             "A decision only the owner can make blocks the work. Call user_question_request now with one question and concrete options; do not plan, retry or escalate the blocked work before the owner answers."
         }
         "retry_unblocked" => {
-            "The access or service that blocked this work is available again. Retry the blocked work with a fresh plan; do not change an approach that failed only because of it."
+            "The access or service that blocked this work is available again. Continue the same plan and retry only the blocked work; do not change an approach that failed only because of it."
         }
         _ => {
-            "Repair the recorded failure with a fresh plan. Read the cited reports first and change what failed."
+            "Link a repair to the failed step in the existing plan. Read the cited reports first and change what failed."
         }
     }
 }
@@ -429,6 +416,18 @@ pub fn projection(db: &Connection, task: &str) -> CoreResult<Option<Value>> {
     };
     let reason = match &last {
         Some((id, evidence))
+            if matches!(
+                evidence["reason"].as_str(),
+                Some("session_already_provisioned" | "native_shutdown_unconfirmed")
+            ) && !paused
+                && held(db, task)?
+                && latest(db, task, "NATIVE_EXIT_RECHECK_TIMEOUT")?
+                    .is_some_and(|(_, v)| v["continuation_event"] == *id)
+                && has_live_processes(db, task)? =>
+        {
+            json!("native_exit_recheck_timeout")
+        }
+        Some((id, evidence))
             if !paused && evidence["strategy"] == TECHNICAL_CONSULTATION && held(db, task)? =>
         {
             let status = technical::status(db, task, *id)?;
@@ -628,7 +627,7 @@ fn evidence(db: &Connection, task: &str, revision: i64, reason: &str) -> CoreRes
         if let Some((_, review)) = latest(db, task, "REVIEW_GOAL_NOT_MET")? {
             details["undelivered"] = review["undelivered"].clone();
             // A repeated delivery gap calls for a different strategy. Keep it
-            // separate from verification's owner-only no_progress decision.
+            // separate from verification's no_progress decision.
             let repeated = &review["no_progress"];
             if review["revision"] == revision
                 && repeated["rule"] == "same_undelivered_outcomes"
@@ -672,9 +671,8 @@ fn evidence(db: &Connection, task: &str, revision: i64, reason: &str) -> CoreRes
 /// in at least two dead-end reviews since the owner last renewed the budget, steered
 /// the task or reopened it, while the newest dead end still names it. A resumed
 /// continuation does not reset the count: every repeat passes through one. It is
-/// evidence only: the continuation then takes the `reassign` rung when that rung is
-/// still unused for the stop. Items compare by their name before any ` (` or `: `
-/// detail.
+/// evidence for the coordinator. Items compare by their name before any
+/// ` (` or `: ` detail.
 pub fn repeated_review_dead_end(db: &Connection, task: &str) -> CoreResult<Option<(String, i64)>> {
     let since: i64 = db.query_row(
         "SELECT coalesce(max(id),0) FROM runtime_events WHERE task_id=?
@@ -846,6 +844,7 @@ pub(super) fn infrastructure_stop(
         || matches!(
             reason,
             "native_process_exit_settled"
+                | "session_already_provisioned"
                 | "native_service_interrupted"
                 | "native_recovery_failed"
                 | "native_host_closed"
@@ -1016,6 +1015,16 @@ fn stop_fingerprint(
             failed.dedup();
             node = rows.first().map(|(n, _)| n.clone()).unwrap_or_default();
             items = failed;
+        }
+        super::review::FINDINGS_DECISION => {
+            node = "review".into();
+            let raw: String = db.query_row(
+                "SELECT result_json FROM runtime_nodes WHERE task_id=? AND revision=?
+                   AND stage='review' AND status='completed' ORDER BY rowid DESC LIMIT 1",
+                (task, revision),
+                |row| row.get(0),
+            )?;
+            parts.push(super::review::findings_key(&serde_json::from_str(&raw)?));
         }
         r if r.starts_with("review_") => node = "review".into(),
         _ => {}
@@ -1239,14 +1248,10 @@ pub fn retry_limit_waiting(db: &Connection, task: &str) -> CoreResult<bool> {
 /// revision. The runtime resumes its own waits, except when it records a runtime
 /// loop question for the owner.
 ///
-/// The ladder is chosen per stop fingerprint ([`stop_fingerprint`], loop guard kind
-/// `stop`): the rung is the first one this fingerprint has not used since the owner
-/// last changed the situation (a rung whose routes would equal the previous
-/// attempt's is skipped). Once every rung was used for one fingerprint the loop is
-/// broken (`LOOP_BROKEN`) instead of cycling: review dead ends are disclosed as
-/// `unverified` limits and the task continues to verification; anything else that
-/// cannot be disclosed (a failing check, repeated findings) goes to the bounded
-/// technical recovery consultation and then a bounded delivery decision. An infrastructure, host or owner interruption
+/// A first ordinary failure returns directly to planning. Repeats and
+/// specialized stops require a scoped coordinator choice. The loop guard
+/// bounds retries per fingerprint, including decisions from earlier builds.
+/// An infrastructure, host or owner interruption
 /// ([`infrastructure_stop`]) takes no rung: it resumes on the current rung, and when
 /// the same interruption repeats without progress the runtime waits it out
 /// (`pause_kind: infrastructure`). A coordinator turn interruption goes to the
@@ -1257,6 +1262,27 @@ pub fn retry_limit_waiting(db: &Connection, task: &str) -> CoreResult<bool> {
 /// process to be gone, and effects with an unknown outcome are re-verified by the
 /// next coordinator ([`settle_unknown_effects_tx`]), never replayed blindly.
 pub(super) fn stop_tx(db: &Transaction<'_>, task: &str, reason: &str) -> CoreResult<TaskState> {
+    stop_with_review_tx(db, task, reason, None)
+}
+
+/// A completed BLOCK is a verdict about the work. Bind the exact result
+/// selected by review settlement, including a merged slice, rather than a
+/// failed reviewer attempt from elsewhere in the revision.
+pub(super) fn blocked_review_tx(
+    db: &Transaction<'_>,
+    task: &str,
+    review: &str,
+    result: &Value,
+) -> CoreResult<TaskState> {
+    stop_with_review_tx(db, task, "review_blocked", Some((review, result)))
+}
+
+fn stop_with_review_tx(
+    db: &Transaction<'_>,
+    task: &str,
+    reason: &str,
+    blocked_review: Option<(&str, &Value)>,
+) -> CoreResult<TaskState> {
     use super::loop_guard::{self as guard, Verdict};
     if held(db, task)? {
         return Ok(TaskState::Recovering);
@@ -1305,6 +1331,11 @@ pub(super) fn stop_tx(db: &Transaction<'_>, task: &str, reason: &str) -> CoreRes
         return Ok(state);
     }
     let mut details = evidence(db, task, revision, reason)?;
+    if let Some((review, result)) = blocked_review {
+        if let Some(packet) = super::review::handoff_packet(revision, review, result)? {
+            details["review_recovery"] = packet;
+        }
+    }
     // A replacement pass cannot settle a failed check. Without the Automatic
     // sprint policy, ask for delivery input before allowing any more synthesis.
     if state == TaskState::Reconciling
@@ -1360,9 +1391,8 @@ pub(super) fn stop_tx(db: &Transaction<'_>, task: &str, reason: &str) -> CoreRes
     }
     let count = count(db, task)?;
     if reason == super::no_progress::BLOCKER {
-        // The same verification keeps failing on the same project state: no plan can
-        // change it. The runtime requests new delivery input before planning can
-        // create another revision (`technical_question_tx`).
+        // Stop the ordinary repair loop. Only one explicit change of strategy
+        // may continue this verification loop before a runtime pause.
         let Some((_, observed)) = latest(db, task, super::no_progress::EVENT)? else {
             return Err(CoreError::Refused("automatic_evidence_missing"));
         };
@@ -1380,41 +1410,21 @@ pub(super) fn stop_tx(db: &Transaction<'_>, task: &str, reason: &str) -> CoreRes
             &format!("{reason}|{}", commands.join("|")),
             json!({"stop":reason,"cycles":observed["cycles"],"rule":observed["rule"]}),
             false,
-            |_| Verdict::Break {
-                action: "ask_owner",
+            |_| Verdict::Continue {
+                rung: "coordinator_decision",
             },
         )?;
         let attempt = question_attempt(db, task, &history.key)?;
         let ru = domain::task_language_tx(db, task)? == "ru";
-        let name = task_name(db, task)?;
-        let shown: String = commands.join("; ").chars().take(240).collect();
-        let cycles = observed["cycles"].as_i64().unwrap_or_default();
-        let digest = observed["digest"]
-            .as_str()
-            .map(|d| d.chars().take(12).collect::<String>());
-        let wait = observed["external_wait"] == true;
-        let text = if ru {
-            let mut text = format!(
-                "Задача «{name}»: проверка не прошла {cycles} раз(а) подряд для одних и тех же команд ({shown}), состояние проекта не изменилось{}. Автоматическое перепланирование остановлено.",
-                digest.map(|d| format!(" (слепок {d})")).unwrap_or_default()
-            );
-            if wait {
-                text.push_str(" Ранее владелец уже откладывал задачу до внешнего изменения: рекомендуется пауза.");
-            }
-            text.push_str(" Выберите, как продолжить.");
-            text
-        } else {
-            let mut text = format!(
-                "Task \"{name}\": the verification failed {cycles} times in a row for the same commands ({shown}) and the project did not change{}. Automatic replanning is stopped.",
-                digest.map(|d| format!(" (checkout {d})")).unwrap_or_default()
-            );
-            if wait {
-                text.push_str(" The owner already deferred this task until something outside changes earlier, so pausing is recommended.");
-            }
-            text.push_str(" Choose how to continue.");
-            text
-        };
-        let mut details = evidence(db, task, revision, reason)?;
+        let fixed = routes_unchanged(db, task, revision)?;
+        let choices: Vec<_> = STRATEGIES
+            .into_iter()
+            .filter(|s| *s != "repair" && !(fixed && *s == "escalate_route"))
+            .collect();
+        details["strategy_owner"] = json!("coordinator");
+        details["available_recovery_strategies"] = json!(choices);
+        details["loop_key"] = json!(history.key);
+        details["loop"] = loop_json(&history, "stop");
         details["no_progress"] = observed;
         details["switch_coordinator"] = json!(false);
         return technical_question_tx(
@@ -1423,9 +1433,9 @@ pub(super) fn stop_tx(db: &Transaction<'_>, task: &str, reason: &str) -> CoreRes
             revision,
             reason,
             &history,
-            &[],
+            &commands,
             details,
-            &text,
+            "The same verification failures recurred. Identify the failed assumption and choose a different strategy. Preserve every required check. Do not repeat unchanged commands.",
             attempt,
             ru,
         );
@@ -1477,7 +1487,9 @@ pub(super) fn stop_tx(db: &Transaction<'_>, task: &str, reason: &str) -> CoreRes
             ru,
         );
     }
-    let unknown = reason.ends_with("outcome_unknown") || reason.ends_with("unconfirmed");
+    let unknown = reason.ends_with("outcome_unknown")
+        || reason.ends_with("unconfirmed")
+        || reason == "session_already_provisioned";
     if unknown {
         // Recorded for the coordinator; the effects are settled for re-verification
         // when the continuation resumes, once every owned process is gone.
@@ -1496,7 +1508,12 @@ pub(super) fn stop_tx(db: &Transaction<'_>, task: &str, reason: &str) -> CoreRes
     // owner's action, an outage for the runtime's own recheck, an owner decision for
     // the owner's answer, an interruption resumes on the same rung; only a failure of
     // the work takes the next rung of the ladder.
-    let (found, node) = if route_blocked(reason) {
+    let (found, node) = if let Some((review, _)) = blocked_review {
+        (
+            Some(obstacles::Classification::blocked_review()),
+            Some(review.to_owned()),
+        )
+    } else if route_blocked(reason) {
         (None, None)
     } else {
         let (found, node) = obstacles::classify_stop(db, task, revision, reason)?;
@@ -1586,8 +1603,6 @@ pub(super) fn stop_tx(db: &Transaction<'_>, task: &str, reason: &str) -> CoreRes
             && blocked_items(&dead_end_event(db, task, revision)?.unwrap_or(Value::Null))
                 .iter()
                 .all(|b| b["blocker"] == obstacles::OWNER_DECISION);
-        // A dead end that repeats goes to another role first.
-        let prefer = dead_end.is_some().then_some("reassign");
         let (history, verdict, _) = guard::observe_tx(
             db,
             task,
@@ -1599,54 +1614,44 @@ pub(super) fn stop_tx(db: &Transaction<'_>, task: &str, reason: &str) -> CoreRes
             // Completed independent work or a passed check can.
             technical::coordinator_cannot_continue(reason, &details),
             |h| {
-                let silent_coordinator = reason == "coordinator_no_progress_limit";
-                // A silent coordinator moves to another model on its second
-                // rung, then to bounded technical recovery.
-                let prefer = if silent_coordinator && !h.rungs_used.is_empty() {
-                    Some("reassign")
-                } else {
-                    prefer
+                if answered {
+                    return Verdict::Break { action: "disclose" };
+                }
+                // A stalled coordinator has fewer attempts. Keep that bound
+                // even if its decisions use one strategy with new guidance.
+                let limit = match reason {
+                    "coordinator_no_progress_limit" => COORDINATOR_NO_PROGRESS_RUNGS,
+                    "native_turn_degenerate" => STRATEGIES.len() - skip.len(),
+                    _ => usize::MAX,
                 };
-                // Only a stalled coordinator needs the runtime to choose help.
-                let prefer = if silent_coordinator
-                    && !h.rungs_used.iter().any(|r| r == "consult")
-                    && !skip.contains(&"consult")
+                if h.rungs_used.len() >= limit
+                    || (!matches!(
+                        reason,
+                        "review_cycle_limit" | super::review::FINDINGS_DECISION
+                    ) && guard::next_rung(&STRATEGIES, h, &skip, None).is_none())
                 {
-                    Some("consult")
-                } else {
-                    prefer
-                };
-                // The first repair already gives planning the failure evidence.
-                // A repeat needs a new idea, not an algorithmically selected model
-                // or decomposition. Reuse the authenticated recovery decision.
-                if !answered
-                    && !silent_coordinator
-                    && reason != "native_turn_degenerate"
-                    && (h.count > 1
-                        || matches!(reason, "review_cycle_limit" | "goal_not_met")
-                        || details["verification_recovery"].is_object())
-                    && (reason == "review_cycle_limit"
-                        || guard::next_rung(&STRATEGIES, h, &skip, prefer).is_some())
+                    return Verdict::Break {
+                        action: "ask_owner",
+                    };
+                }
+                if blocked_review.is_some()
+                    || h.count > 1
+                    || dead_end.is_some()
+                    || matches!(
+                        reason,
+                        "review_cycle_limit"
+                            | super::review::FINDINGS_DECISION
+                            | "goal_not_met"
+                            | "coordinator_no_progress_limit"
+                            | "native_turn_degenerate"
+                    )
+                    || details["verification_recovery"].is_object()
                 {
                     return Verdict::Continue {
                         rung: "coordinator_decision",
                     };
                 }
-                match guard::next_rung(&STRATEGIES, h, &skip, prefer) {
-                    _ if answered => Verdict::Break { action: "disclose" },
-                    Some(_)
-                        if silent_coordinator
-                            && h.rungs_used.len() >= COORDINATOR_NO_PROGRESS_RUNGS =>
-                    {
-                        Verdict::Break {
-                            action: "ask_owner",
-                        }
-                    }
-                    Some(rung) => Verdict::Continue { rung },
-                    None => Verdict::Break {
-                        action: "ask_owner",
-                    },
-                }
+                Verdict::Continue { rung: "repair" }
             },
         )?;
         if verdict == (Verdict::Break { action: "disclose" }) {
@@ -1688,7 +1693,9 @@ pub(super) fn stop_tx(db: &Transaction<'_>, task: &str, reason: &str) -> CoreRes
     if let Some(c) = classified(obstacle.as_ref()) {
         details["class"] = json!(c["class"]);
         event_tx(db, task, "FAILURE_CLASSIFIED", c.clone())?;
-        if class != Some(obstacles::TECHNICAL) {
+        if class != Some(obstacles::TECHNICAL)
+            || found.as_ref().is_some_and(|f| f.coordinator_required)
+        {
             details["classification"] = c;
         }
     }
@@ -1844,19 +1851,24 @@ pub(super) fn stop_tx(db: &Transaction<'_>, task: &str, reason: &str) -> CoreRes
         return Ok(TaskState::Recovering);
     }
     let next = count + 1;
-    let strategy = match &ladder {
-        Some((_, Verdict::Continue { rung }, _)) => *rung,
-        // Every rung was used and nothing can be disclosed: the consultation, then
-        // the runtime's pause; the owner's Resume or message starts a new round.
-        Some((_, Verdict::Break { .. }, _)) => "repair",
-        None => strategy_for(next),
-    };
-    if strategy == "coordinator_decision" {
-        let (history, _, items) = ladder
-            .as_ref()
-            .ok_or(CoreError::Refused("automatic_evidence_missing"))?;
-        details["count"] = json!(next);
-        details["switch_coordinator"] = json!(false);
+    // Only a classified work failure can reach this point. Never infer a
+    // strategy from a task-wide count when its fingerprint is missing.
+    let (history, verdict, items) = ladder
+        .as_ref()
+        .ok_or(CoreError::Refused("automatic_evidence_missing"))?;
+    details["count"] = json!(next);
+    details["loop_key"] = json!(history.key);
+    details["loop"] = loop_json(history, "stop");
+    details["switch_coordinator"] = json!(false);
+    if matches!(verdict, Verdict::Break { .. }) {
+        return loop_question_tx(db, task, revision, reason, history, items, details);
+    }
+    if matches!(
+        verdict,
+        Verdict::Continue {
+            rung: "coordinator_decision"
+        }
+    ) {
         details["strategy_owner"] = json!("coordinator");
         let mut choices = STRATEGIES
             .iter()
@@ -1866,10 +1878,18 @@ pub(super) fn stop_tx(db: &Transaction<'_>, task: &str, reason: &str) -> CoreRes
                 !repeated_goal || !history.rungs_used.iter().any(|used| used == strategy)
             })
             .collect::<Vec<_>>();
-        if reason == "review_cycle_limit" && state == TaskState::Reviewing {
-            if let Some(packet) = super::review::targeted_recovery_packet(db, task, revision)? {
+        if matches!(
+            reason,
+            "review_cycle_limit" | super::review::FINDINGS_DECISION
+        ) && state == TaskState::Reviewing
+        {
+            if let Some(packet) =
+                super::review::targeted_recovery_packet(db, task, revision, reason)?
+            {
                 details["review_recovery"] = packet;
                 choices.push(TARGETED_REPAIR);
+            } else if let Some(packet) = super::review::review_handoff(db, task, revision)? {
+                details["review_recovery"] = packet;
             }
         }
         details["available_recovery_strategies"] = json!(choices);
@@ -1884,8 +1904,6 @@ pub(super) fn stop_tx(db: &Transaction<'_>, task: &str, reason: &str) -> CoreRes
             "revision":row.get::<_,i64>(0)?, "strategy":row.get::<_,String>(1)?,
             "reason":row.get::<_,String>(2)?
         })))?.collect::<Result<Vec<_>,_>>()?);
-        details["loop_key"] = json!(history.key);
-        details["loop"] = loop_json(history, "stop");
         let ru = domain::task_language_tx(db, task)? == "ru";
         let attempt = question_attempt(db, task, &history.key)?;
         return technical_question_tx(
@@ -1905,37 +1923,13 @@ pub(super) fn stop_tx(db: &Transaction<'_>, task: &str, reason: &str) -> CoreRes
             ru,
         );
     }
-    details["count"] = json!(next);
-    details["strategy"] = json!(strategy);
-    let instruction = strategy_instruction(strategy);
-    details["instruction"] = if reason == "goal_not_met" {
-        json!(format!(
-            "{instruction} Use the independent review's undelivered outcomes to change the plan. Tie the next work to evidence that will demonstrate delivery of those outcomes."
-        ))
+    details["strategy"] = json!("repair");
+    details["instruction"] = if found.as_ref().is_some_and(|f| f.coordinator_required) {
+        json!("Diagnose the review access failure. Preserve independent review and existing permissions. Choose a changed authorized approach. Ask the owner only when the evidence shows that indispensable access has no authorized alternative.")
     } else {
-        json!(instruction)
+        json!(strategy_instruction("repair"))
     };
-    details["switch_coordinator"] =
-        json!(reason == "native_turn_degenerate" || strategy == "reassign");
-    if let Some((history, verdict, items)) = &ladder {
-        details["loop_key"] = json!(history.key);
-        details["loop"] = loop_json(history, "stop");
-        if matches!(verdict, Verdict::Break { .. }) {
-            details["switch_coordinator"] = json!(false);
-            return loop_question_tx(db, task, revision, reason, history, items, details);
-        }
-    }
-    let id = event_tx(db, task, "AUTOMATIC_CONTINUATION", details)?;
-    if strategy == "consult" {
-        event_tx(
-            db,
-            task,
-            "AUTOMATIC_CONSULTATION_REQUESTED",
-            json!({
-                "continuation_event":id, "reason":reason, "revision":revision, "count":next,
-            }),
-        )?;
-    }
+    event_tx(db, task, "AUTOMATIC_CONTINUATION", details)?;
     domain::state_tx(db, task, TaskState::Recovering, Some(PENDING))?;
     Ok(TaskState::Recovering)
 }
@@ -2595,7 +2589,7 @@ fn apply_loop_answer(evidence: &mut Value, answer: Option<(String, i64)>) -> Vec
         _ if interruption => format!("The owner approved another attempt after repeated coordinator interruptions. {}", evidence["instruction"].as_str().unwrap_or(INFRA_NOTE)),
         "other_approach" if !words.is_empty() => {
             evidence["owner_direction"] = json!(words);
-            format!("{round} and gave this direction for the next plan: \"{words}\". Plan the work along it; do not repeat the approaches that failed.")
+            format!("{round} and gave this direction for the remaining work: \"{words}\". Plan the work along it; do not repeat the approaches that failed.")
         }
         "other_approach" => format!("{round} and asked for a different approach. Choose one that none of the failed attempts used."),
         GIT_SETUP_CHOICE => format!("{round} and authorized the runtime to set up Git in the project folder (initialize it when it is in no repository and ignore generated folders) before one re-check. Do not ask the owner to do this setup by hand."),
@@ -2926,7 +2920,10 @@ pub fn resume_tx(db: &Transaction<'_>, task: &str, event: i64) -> CoreResult<Opt
     } else if evidence["strategy"] == TARGETED_REPAIR {
         let packet = &evidence["review_recovery"];
         let current = evidence["strategy_owner"] == "coordinator"
-            && evidence["reason"] == "review_cycle_limit"
+            && matches!(
+                evidence["reason"].as_str(),
+                Some("review_cycle_limit" | super::review::FINDINGS_DECISION)
+            )
             && evidence["revision"] == revision
             && effects_known
             && evidence["consultation_event"].is_i64();
@@ -2937,6 +2934,7 @@ pub fn resume_tx(db: &Transaction<'_>, task: &str, event: i64) -> CoreResult<Opt
                 task,
                 revision,
                 packet,
+                evidence["reason"].as_str().unwrap_or_default(),
                 evidence["consultation_guidance"]
                     .as_str()
                     .unwrap_or_default(),
@@ -2945,7 +2943,7 @@ pub fn resume_tx(db: &Transaction<'_>, task: &str, event: i64) -> CoreResult<Opt
             evidence["resume"] = json!("execution");
         } else {
             domain::settle_recovery_tx(db, task, TaskState::Planning)?;
-            evidence["instruction"] = json!("The reviewed inputs or effect evidence changed. Reconcile them before proposing a new plan. The earlier targeted repair was not dispatched.");
+            evidence["instruction"] = json!("The reviewed inputs or effect evidence changed. Reconcile them before revising the current plan. The earlier targeted repair was not dispatched.");
             evidence["targeted_repair_withdrawn"] = json!(true);
             evidence
                 .as_object_mut()
@@ -3036,15 +3034,19 @@ pub fn require_settled_execution(db: &Connection, task: &str) -> CoreResult<()> 
 /// Every owned engine session of the task is confirmed gone (the host settled it
 /// with process evidence). Until then the runtime waits; it never asks the owner.
 pub fn require_processes_gone(db: &Connection, task: &str) -> CoreResult<()> {
-    let live: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM delegation_provisioning WHERE task_id=? AND status!='terminated')
-         OR EXISTS(SELECT 1 FROM capacity_reservations WHERE task_id=? AND state!='released')",
-        (task, task), |r| r.get(0),
-    )?;
-    if live {
+    if has_live_processes(db, task)? {
         return Err(CoreError::Refused("lost_worker_termination_unconfirmed"));
     }
     Ok(())
+}
+
+fn has_live_processes(db: &Connection, task: &str) -> CoreResult<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM delegation_provisioning WHERE task_id=? AND status!='terminated')
+         OR EXISTS(SELECT 1 FROM capacity_reservations WHERE task_id=? AND state!='released')",
+        (task, task),
+        |r| r.get(0),
+    )?)
 }
 
 pub(super) fn require_known_effects(db: &Connection, task: &str) -> CoreResult<()> {
@@ -3117,13 +3119,9 @@ mod owner_reason_tests {
             [json!({"revision":76}).to_string()],
         )
         .unwrap();
-        let evidence = repeated_goal_not_met(
-            &db,
-            "t",
-            &[json!({"id":"a"}), json!({"id":"b"})],
-        )
-        .unwrap()
-        .expect("same missing outcomes must be recognized");
+        let evidence = repeated_goal_not_met(&db, "t", &[json!({"id":"a"}), json!({"id":"b"})])
+            .unwrap()
+            .expect("same missing outcomes must be recognized");
         assert_eq!(evidence["rule"], "same_undelivered_outcomes");
         assert_eq!(evidence["prior_event"], 1);
     }
@@ -3141,12 +3139,16 @@ mod owner_reason_tests {
             [],
         )
         .unwrap();
-        assert!(repeated_goal_not_met(&db, "t", &[json!({"id":"a"}), json!({"id":"b"})])
-            .unwrap()
-            .is_none());
-        assert!(repeated_goal_not_met(&db, "t", &[json!({"id":"a"}), json!({"id":"c"})])
-            .unwrap()
-            .is_none());
+        assert!(
+            repeated_goal_not_met(&db, "t", &[json!({"id":"a"}), json!({"id":"b"})])
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            repeated_goal_not_met(&db, "t", &[json!({"id":"a"}), json!({"id":"c"})])
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

@@ -1,6 +1,6 @@
 import { render } from "solid-js/web";
 import { afterEach, expect, it } from "vitest";
-import { emptySession, emptyWorkspace, LOCAL_MACHINE_ID, type Worker, type WorkspaceState } from "@cortex/workspace-domain";
+import { emptySession, emptyWorkspace, LOCAL_MACHINE_ID, type Worker, type WorkspacePort, type WorkspaceState } from "@cortex/workspace-domain";
 import { Workspace, type PhoneFrame } from "../src";
 import { flush, projection, scriptedPort, withTask } from "./support";
 
@@ -20,8 +20,10 @@ function world(workers: Worker[]): WorkspaceState {
   state.sessions = [session];
   return state;
 }
-async function mount(state: WorkspaceState, shell?: PhoneFrame) {
+async function mount(state: WorkspaceState, shell?: PhoneFrame, readReport?: WorkspacePort["readReport"], readTaskPlan?: WorkspacePort["readTaskPlan"]) {
   const p = scriptedPort({ capabilities: { everything: true, operations: [] } });
+  if (readReport) p.port.readReport = readReport;
+  if (readTaskPlan) p.port.readTaskPlan = readTaskPlan;
   history.replaceState(null, "", `/m/${LOCAL_MACHINE_ID}/t/t`);
   const root = document.createElement("div"); document.body.append(root);
   dispose = render(() => <Workspace port={p.port} shell={shell} />, root);
@@ -44,10 +46,10 @@ it("shows the service role label in the plan, worker list and live status", asyn
   expect(panel().querySelector(".work-dock-worker strong")?.textContent).toBe("Frontend / UX developer");
   // The composer's team line names the worker; the feed no longer repeats it as "Waiting for ..." (faa663f9).
   expect(document.querySelector(".ws-working")).toBeNull();
-  [...document.querySelectorAll<HTMLButtonElement>("button")].find(b => b.textContent?.includes("Plan r3: 0 of 2 done"))!.click();
+  [...document.querySelectorAll<HTMLButtonElement>("button")].find(b => b.textContent?.includes("Plan · 0 of 2 done"))!.click();
   expect([...document.querySelectorAll(".timeline .node .who")].map(n => n.textContent)).toEqual(["Frontend / UX developer", "Security investigator"]);
   // The plan lives with the conversation now, not in Work details.
-  expect(panel().querySelector(".work-dock-overview")?.textContent).not.toContain("Plan r3");
+  expect(panel().querySelector(".work-dock-overview")?.textContent).not.toContain("Plan ·");
   expect([...document.querySelectorAll(".timeline .ws-plan-node")].map(n => n.textContent).join(" ")).toContain("Check permissions");
 });
 
@@ -76,7 +78,7 @@ it("shows the plan as a button above the composer with its progress and lists th
   // In the bar pinned above the composer: outside the feed, so it never covers a message or the Latest control.
   expect(document.querySelector(".timeline")!.contains(button)).toBe(false);
   expect(button.closest(".task-panel > .dock")).not.toBeNull();
-  expect(button.getAttribute("aria-label")).toBe("Plan r2, 1 of 3 done");
+  expect(button.getAttribute("aria-label")).toBe("Plan, 1 of 3 done");
   expect(button.querySelector(".ws-plan-fab-count")?.textContent).toBe("1/3");
   const pop = await openPlan();
   expect(pop.querySelector(".wt-h")?.textContent).toContain("1 of 3 done");
@@ -84,7 +86,7 @@ it("shows the plan as a button above the composer with its progress and lists th
   expect([...pop.querySelectorAll(".ws-plan-pop-step .st")].map(s => s.textContent)).toEqual(["Done", "Running", "Pending"]);
   pop.querySelectorAll<HTMLButtonElement>(".ws-plan-pop-step")[1].click(); await settle();
   const dialog = stepDialog()!;
-  expect(dialog.querySelector("h2")?.textContent).toBe("Plan r2 · Step 2");
+  expect(dialog.querySelector("h2")?.textContent).toBe("Step 2");
   expect(dialog.querySelector('[aria-label="Depends on"]')?.textContent).toContain("Step 1 · Build the page");
   dialog.querySelector<HTMLButtonElement>('button[aria-label="Close plan step"]')!.click(); await settle();
   expect(document.activeElement).toBe(button);
@@ -119,9 +121,86 @@ it("shows a plan step's whole objective, scope and dependencies, however long, i
   expect(body.classList.contains("ws-plan-step")).toBe(true);
   // The feed's own plan expansion opens the same full text.
   dialog.querySelector<HTMLButtonElement>('button[aria-label="Close plan step"]')!.click(); await settle();
-  [...document.querySelectorAll<HTMLButtonElement>("button")].find(b => b.textContent?.includes("Plan r2: 0 of 2 done"))!.click(); await settle();
+  [...document.querySelectorAll<HTMLButtonElement>("button")].find(b => b.textContent?.includes("Plan · 0 of 2 done"))!.click(); await settle();
   document.querySelectorAll<HTMLButtonElement>(".timeline .ws-plan-node")[1].click(); await settle();
   expect(stepDialog()!.querySelector(".ws-plan-step-objective")!.textContent).toContain("END-OF-OBJECTIVE");
+});
+
+it("keeps the task plan continuous across a repair and puts replaced steps in history", async () => {
+  const original = world([]);
+  original.sessions[0].timeline.push({ id: "original-plan", kind: "plan" });
+  original.tasks[0].workerPlan = { revision: 1, note: "", nodes: [
+    { id: "implement", title: "Build the page", who: "general", workerId: null, completed: true, reportId: "r_0123456789ab" },
+    { id: "outdated", title: "Run the legacy check", who: "general", workerId: null },
+  ] };
+  const reportReads: [string, string][] = [];
+  const p = await mount(original, undefined, async (id, reportId, _cursor, limit) => {
+    if (limit === undefined) reportReads.push([id, reportId]);
+    return { reportId, title: "Page implementation", sha256: "f".repeat(64), markdown: "Page built", totalCharacters: 10, nextCursor: null, partial: false };
+  });
+  const trigger = planButton();
+  const pop = await openPlan();
+  expect(trigger.getAttribute("aria-label")).toBe("Plan, 1 of 2 done");
+
+  const next = structuredClone(original);
+  next.sessions[0].timeline.push({ id: "revised-plan", kind: "plan" });
+  next.workers = [worker({ id: "repair-worker", waitLabel: "Waiting for the checkout" }), worker({ id: "recheck-worker" })];
+  next.tasks[0].workerPlan = { revision: 2, note: "", nodes: [
+    original.tasks[0].workerPlan.nodes[0],
+    { id: "repair", title: "Fix the permission check", who: "general", workerId: "repair-worker", repairOf: ["implement"], reason: "The review found an uncovered permission." },
+    { id: "recheck", title: "Recheck the permission fix", who: "code-reviewer", workerId: "recheck-worker", stage: "review", repairOf: ["repair"] },
+  ], history: [{ reason: "The review found an uncovered permission.", removed: ["Run the legacy check"], added: ["repair", "recheck"] }] };
+  p.emit(projection("2", next)); await settle();
+  expect(planButton()).toBe(trigger);
+  expect(trigger.getAttribute("aria-label")).toBe("Plan, 1 of 3 done");
+  expect([...pop.querySelectorAll(".ws-plan-pop-title")].map(s => s.textContent)).toEqual([
+    "Build the page", "Fix the permission check", "Recheck the permission fix",
+  ]);
+  expect([...pop.querySelectorAll(".ws-plan-pop-step .st")].map(s => s.textContent)).toEqual([
+    "Done", "Waiting for the checkout", "Running",
+  ]);
+  expect([...document.querySelectorAll(".timeline button")].filter(b => b.textContent?.includes("Plan ·"))).toHaveLength(1);
+  expect(pop.textContent).not.toContain("Run the legacy check");
+  const changes = pop.querySelector<HTMLDetailsElement>(".ws-plan-history")!;
+  changes.open = true;
+  changes.dispatchEvent(new Event("toggle"));
+  await settle();
+  expect(changes.textContent).toContain("The review found an uncovered permission.");
+  expect(changes.textContent).toContain("Run the legacy check");
+  changes.querySelector<HTMLButtonElement>(".ws-plan-step-link")!.click(); await settle();
+  const repairs = stepDialog()!.querySelector('[aria-label="Repairs"]')!;
+  expect(repairs.textContent).toContain("Step 1 · Build the page");
+  repairs.querySelector("button")!.click(); await settle();
+  expect(stepDialog()!.querySelector("h2")?.textContent).toBe("Step 1");
+  const report = stepDialog()!.querySelector<HTMLAnchorElement>('[aria-label="Report"] a')!;
+  expect(report.textContent).toBe("Page implementation");
+  expect(stepDialog()!.querySelector('[aria-label="Follow-up steps"]')?.textContent).toContain("Step 2 · Fix the permission check");
+  report.click(); await settle();
+  expect(reportReads).toEqual([["t", "r_0123456789ab"]]);
+  expect(document.querySelector('dialog[data-dialog="Worker report"][open]')?.textContent).toContain("Page built");
+});
+
+it("closes a plan step when an amendment replaces pending work in the same revision", async () => {
+  const state = world([]);
+  state.tasks[0].workerPlanSummary = { revision: 1, version: 12, done: 0, total: 1 };
+  let plan = { revision: 1, version: 12, note: "", nodes: [
+    { id: "legacy", title: "Run the legacy check", who: "general", workerId: null },
+  ] };
+  const p = await mount(state, undefined, undefined, async () => plan);
+  const pop = await openPlan();
+  pop.querySelector<HTMLButtonElement>(".ws-plan-pop-step")!.click(); await settle();
+  expect(stepDialog()?.textContent).toContain("Run the legacy check");
+
+  const next = structuredClone(state);
+  next.tasks[0].workerPlanSummary!.version = 13;
+  plan = { ...plan, version: 13, nodes: [
+    { id: "updated", title: "Run the current check", who: "general", workerId: null },
+  ] };
+  p.emit(projection("2", next)); await settle();
+  expect(stepDialog()).toBeNull();
+  const reopened = await openPlan();
+  reopened.querySelector<HTMLButtonElement>(".ws-plan-pop-step")!.click(); await settle();
+  expect(stepDialog()?.textContent).toContain("Run the current check");
 });
 
 it("keeps Current workers as the last block of Work details, below every fold", async () => {
@@ -136,7 +215,7 @@ it("keeps Current workers as the last block of Work details, below every fold", 
   expect(folds.compareDocumentPosition(workers) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   const blocks = [...overview.querySelectorAll(".ins-sec, .work-folds")].filter(e => !e.closest(".work-folds") || e === folds);
   expect(blocks.at(-1)).toBe(workers);
-  expect(overview.textContent).not.toContain("Plan r1");
+  expect(overview.textContent).not.toContain("Plan ·");
 });
 
 it("shows a role id without hyphens, as a readable name, wherever a worker is named", async () => {

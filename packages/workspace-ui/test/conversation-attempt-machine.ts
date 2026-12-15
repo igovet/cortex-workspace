@@ -1,4 +1,4 @@
-import { emptyWorkspace, type Activity, type Worker } from "@cortex/workspace-domain";
+import { emptyWorkspace, type Activity, type TaskSession, type Worker } from "@cortex/workspace-domain";
 import type { HistoryRow } from "@cortex/workspace-contract";
 import { capabilitiesWire, scriptedTransport, snapshot, wireTask } from "./support";
 
@@ -42,11 +42,12 @@ export function attemptMachine(runningRetry = false, compact = false) {
   ].map((row, i) => ({ ...row, historyId: "h" + i, sequence: String(i + 1), revision: "1", recordedAt: new Date(1700000000000 + i * 1000).toISOString(), availability: "available", toolStatus: null }));
   const pages = [items.slice(0, 3), items.slice(3)];
   const gate: { read?: () => Promise<void>; plan?: () => Promise<void> } = {};
-  const plan = { revision: 1, note: "Keep API compatibility", nodes: [
+  const plan: NonNullable<TaskSession["plan"]> & { version: number } = { revision: 1, version: 1, note: "Keep API compatibility", nodes: [
     { id: "retry", workerId: last.id, who: last.role, title: "Check retry policy" },
     { id: "review", workerId: null, who: "code-reviewer", title: "Review retry policy" },
   ] };
-  const planSummary = { revision: plan.revision, done: 1, total: plan.nodes.length };
+  const planHistory = new Map<number, Pick<typeof plan, "history" | "historyCursor" | "historyMore">>();
+  const planSummary = { revision: plan.revision, version: plan.version, done: 1, total: plan.nodes.length };
   const planFacts: number[] = [];
   const transport = scriptedTransport({
     "service.capabilities": () => ({ methods: ["machine.call", "executions.control", "native.open_editor", "native.open_editor.vscode", "native.reveal_file"], machine: true }),
@@ -61,10 +62,14 @@ export function attemptMachine(runningRetry = false, compact = false) {
     "executions.get": () => ({ executionId: "e", taskId, version: "2", runtimeTaskId: "runtime", acpSessionId: "session", runtimePlanRevision: "1", ownerEpoch: "1", state: "running", warnings: [], resultId: null }),
     "reports.read": () => ({ reportId: "r_aabbccddeeff", title: "Sync retry verification", sha256: "a".repeat(64), markdown: "The sync tests passed.", totalCharacters: 22, nextCursor: null, partial: false }),
     "machine.call": async raw => {
-      const { op, params } = raw as { op: string; params?: { taskId?: string; planDetail?: boolean; planSummaryOnly?: boolean; workerId?: string; cursor?: string; attemptId?: string; toolCallRef?: string; workerSummaryOnly?: boolean; verificationSummaryOnly?: boolean; verificationRun?: {runId: string} } };
+      const { op, params } = raw as { op: string; params?: { taskId?: string; planDetail?: boolean; historyCursor?: number; planSummaryOnly?: boolean; workerId?: string; cursor?: string; attemptId?: string; toolCallRef?: string; workerSummaryOnly?: boolean; verificationSummaryOnly?: boolean; verificationRun?: {runId: string} } };
       if (op === "workers" && params?.planDetail) {
         await gate.plan?.();
-        return params.taskId === taskId ? { ok: true, result: structuredClone(plan) } : { ok: false, code: "invalid_task" };
+        if (params.taskId !== taskId) return { ok: false, code: "invalid_task" };
+        if (params.historyCursor === undefined) return { ok: true, result: structuredClone(plan) };
+        const page = planHistory.get(params.historyCursor);
+        return page ? { ok: true, result: structuredClone({ ...plan, historyMore: false, historyCursor: undefined, ...page }) }
+          : { ok: false, code: "invalid_history_cursor" };
       }
       if (op === "workers" && (params?.workerId || params?.verificationRun)) await gate.read?.();
       if (op === "workers" && params?.verificationRun) return { ok: true, result: { commands: [runtime, skipped], nextCursor: null } };
@@ -88,5 +93,5 @@ export function attemptMachine(runningRetry = false, compact = false) {
       return { ok: true, result: {} };
     },
   });
-  return { ...transport, workers, archived, pages, gate, plan, planSummary, planFacts };
+  return { ...transport, workers, archived, pages, gate, plan, planSummary, planFacts, planHistory };
 }

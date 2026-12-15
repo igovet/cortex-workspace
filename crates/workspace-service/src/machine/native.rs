@@ -239,6 +239,7 @@ pub(crate) mod board_snapshot {
             project: &str,
             sources: &Sources,
             branches: &super::super::task_branches::Branches,
+            pending: &[cortex_core::projections::PendingBoardDraft],
         ) -> CoreResult<Value> {
             use super::super::{sprint_materialize, task_facts, task_rework};
             if !settings::json_snapshot_is_current(&self.path, self.file.as_ref())
@@ -283,8 +284,39 @@ pub(crate) mod board_snapshot {
                         json!(release_qualification::status(db, &runtime, source)?);
                 }
             }
+            super::project_pending_drafts(
+                &mut product,
+                pending,
+                branches,
+                store.key().checkout_root(),
+            );
             Ok(board_product(product))
         }
+    }
+}
+
+fn project_pending_drafts(
+    product: &mut Value,
+    pending: &[cortex_core::projections::PendingBoardDraft],
+    branches: &super::task_branches::Branches,
+    root: &Path,
+) {
+    for draft in pending {
+        let payload = draft.payload();
+        let record = &mut product["tasks"][draft.id()];
+        if !record.is_object() {
+            *record = json!({});
+        }
+        if let Some(title) = payload["draftTitle"].as_str() {
+            record["title"] = json!(title.trim());
+            record["titleState"] = json!("user");
+        }
+        if let Some(mut settings) = payload["settings"].as_object().cloned() {
+            settings.entry("model").or_insert_with(|| json!(""));
+            settings.entry("effort").or_insert_with(|| json!(""));
+            record["settings"] = Value::Object(settings);
+        }
+        super::task_branches::project_draft(record, branches, root, &payload["checkout"]);
     }
 }
 
@@ -382,6 +414,59 @@ pub fn supported(op: &str) -> bool {
             | "product.attachment"
     )
 }
+pub(super) async fn board(
+    root: Option<&Path>,
+    project: &str,
+    state: &Path,
+    config: &crate::Config,
+    reader: Option<std::sync::Arc<cortex_core::Store>>,
+) -> Result<Value> {
+    let mut saved = product(state, project)?;
+    if let Some(root) = root {
+        saved["hasGit"] = json!(git::Git::for_service(config).is_repo(root).await?);
+        if let Some(store) = context::screen_store(root, reader)? {
+            super::task_rework::project(&store, project, &mut saved, true)?;
+            let branches = super::task_branches::observe_for_service(root, config).await;
+            let pin = cortex_core::store::owner_commands::pin(&store).map_err(context::core)?;
+            store
+                .read(|db| {
+                    let checkout = store.key().checkout_root();
+                    let checkout_string = checkout.to_string_lossy();
+                    crate::native_owner_controls::project_board_owner_fields_on(
+                        db,
+                        project,
+                        &checkout_string,
+                        &mut saved,
+                    )?;
+                    super::task_branches::project_on(
+                        db, project, checkout, &mut saved, &branches, None,
+                    )?;
+                    match cortex_core::projections::pending_board_drafts(
+                        db,
+                        project,
+                        &crate::actor(),
+                        &checkout_string,
+                    ) {
+                        Ok(pending) => {
+                            project_pending_drafts(&mut saved, &pending, &branches, checkout)
+                        }
+                        Err(error)
+                            if matches!(error.code(), "project_inactive" | "unauthorized") =>
+                        {
+                            ()
+                        }
+                        Err(error) => return Err(error),
+                    }
+                    Ok(())
+                })
+                .map_err(context::core)?;
+            drop(pin);
+            super::task_facts::release_board(&store, root, project, &mut saved).await?;
+        }
+    }
+    Ok(board_product(saved))
+}
+
 pub async fn run(
     op: &str,
     root: Option<&Path>,
@@ -415,29 +500,7 @@ pub async fn run(
         }
         "maintenance" => super::maintenance::action(state, params, projects).await,
         "workflow.describe" => super::workflow::describe(params),
-        "product.board" => {
-            let mut saved = product(state, project)?;
-            if let Some(root) = root {
-                saved["hasGit"] = json!(git::Git::for_service(config).is_repo(root).await?);
-                if let Some(store) = context::open(root, cortex_core::OpenMode::LiveReadOnly)? {
-                    super::task_rework::project(&store, project, &mut saved, true)?;
-                    crate::native_owner_controls::project_board_owner_fields(
-                        &store, project, &mut saved,
-                    )
-                    .map_err(context::core)?;
-                    let branches = super::task_branches::observe_for_service(root, config).await;
-                    store
-                        .read(|db| {
-                            super::task_branches::project_on(
-                                db, project, root, &mut saved, &branches, None,
-                            )
-                        })
-                        .map_err(context::core)?;
-                    super::task_facts::release_board(&store, root, project, &mut saved).await?;
-                }
-            }
-            Ok(board_product(saved))
-        }
+        "product.board" => board(root, project, state, config, None).await,
         "logs.folder" => Ok(json!({"folder":settings::log_folder(state)?})),
         "machine.update" => settings::update(state, params, projects).await,
         "overview" => settings::overview(state, projects),

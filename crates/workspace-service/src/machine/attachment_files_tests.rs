@@ -55,6 +55,24 @@ fn saved_text(state: &Path) -> String {
 }
 
 #[test]
+fn resolving_a_project_profile_leaves_legacy_attachments_for_the_product_reader() {
+    let state = temp("profile-only");
+    let path = product_path(&state, "p").unwrap();
+    let product = json!({
+        "profile":"saved-profile",
+        "messages":[{"id":"m","attachments":[inline("shot.png",b"screenshot")]}]
+    });
+    settings::write_json(&path, &product).unwrap();
+
+    assert_eq!(
+        crate::machine::project_profile(&state, "p").as_deref(),
+        Some("saved-profile")
+    );
+    assert_eq!(settings::read_json(&path, Value::Null).unwrap(), product);
+    assert!(!directory(&state).exists());
+}
+
+#[test]
 fn an_inline_product_file_is_migrated_once_and_keeps_every_body() {
     let state = temp("migrate");
     let shot = vec![7u8; 300_000];
@@ -213,11 +231,16 @@ fn saves_take_references_only_and_replies_carry_no_bytes() {
     .unwrap_err();
     assert_eq!(refused.code, "inline_attachment_refused");
     // The resolved form exists only inside the service, for Core and the engine.
+    assert!(!needs_resolution(
+        &json!({"payload":{"answers":[{"attachments":[]}]}})
+    ));
     let mut command = json!({"payload":{"attachments":refs,"answers":[{"attachments":[]}]}});
+    assert!(needs_resolution(&command));
     resolve_all(&state, &mut command).unwrap();
     assert_eq!(command["payload"]["attachments"][0]["data"], b64(&bytes));
     let mut inline_command =
         json!({"payload":{"answers":[{"attachments":[inline("s.png",&bytes)]}]}});
+    assert!(needs_resolution(&inline_command));
     assert_eq!(
         resolve_all(&state, &mut inline_command).unwrap_err().code,
         "inline_attachment_refused"

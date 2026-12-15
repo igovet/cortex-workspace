@@ -18,6 +18,7 @@ pub(crate) mod legacy_mediation;
 pub mod mediation;
 pub mod question_consultation;
 pub mod technical_timeout;
+pub(crate) mod write_scope;
 pub use command::{
     check_command_lease_tx, command_receipt, command_wait_history, has_settled_command,
     recovered_command_outcome, refresh_command_tx, request_command_tx, CommandReceipt,
@@ -33,6 +34,7 @@ pub use external_job_watch::{
     DEFAULT_SECONDS as EXTERNAL_JOB_WATCH_DEFAULT_SECONDS,
     MAX_SECONDS as EXTERNAL_JOB_WATCH_MAX_SECONDS,
 };
+pub use write_scope::{poll_question_scope_tx, retire_question_writer_tx, retired_writer_answers};
 
 pub(crate) fn field<'a>(v: &'a Value, key: &str) -> CoreResult<&'a str> {
     v[key]
@@ -215,6 +217,9 @@ pub fn valid_tx(db: &Connection, w: &Value) -> CoreResult<bool> {
             stage],|r|r.get(0))?)
 }
 pub fn check_mutation_tx(db: &Transaction<'_>, task: &str, assignment: &str) -> CoreResult<()> {
+    if write_scope::yielded(db, task, assignment)? {
+        return refuse("worker_waiting_for_answer");
+    }
     if let Some(wait) = current_tx(db, task, assignment)? {
         if matches!(
             wait["status"].as_str(),
@@ -544,55 +549,6 @@ pub(super) fn technical_choice(asked: &QuestionForm) -> Option<(usize, String)> 
     let position = recommended_position(&asked.options)?;
     let label = option_label(asked.options.get(position - 1)?)?;
     Some((position, label.to_owned()))
-}
-
-/// A worker question whose every member is declared technical and passes the
-/// shared guard is decided with its recommended options and recorded as
-/// `OWNER_QUESTION_DECIDED_BY_RUNTIME`; otherwise `None` and the question takes
-/// the coordinator consultation. The receipt is bound to the request key.
-pub fn decide_worker_technical_tx(
-    db: &Transaction<'_>,
-    task: &str,
-    channel: &str,
-    key: &str,
-    forms: &[QuestionForm],
-    topics: &[Option<String>],
-    technical: &[bool],
-) -> CoreResult<Option<Value>> {
-    if forms.is_empty() || technical.len() != forms.len() || !technical.iter().all(|t| *t) {
-        return Ok(None);
-    }
-    let choices = forms
-        .iter()
-        .map(technical_choice)
-        .collect::<Option<Vec<_>>>();
-    let Some(choices) = choices else {
-        return Ok(None);
-    };
-    let payload = question_payload(forms, topics);
-    request_tx(db, task, channel, key, "ask_question", &payload, || {
-        let automatic = super::automatic::enabled(db, task)?;
-        let (_, revision) = domain::task_tx(db, task)?;
-        let mut answers = Vec::new();
-        for ((form, topic), (position, label)) in forms.iter().zip(topics).zip(choices) {
-            event_tx(
-                db,
-                task,
-                super::skill_proposals::TECHNICAL_DECIDED,
-                json!({"question":form.question,"topic":topic,
-                    "options":form.options.iter().filter_map(option_label).collect::<Vec<_>>(),
-                    "chosen":label,"chosen_position":position,"decision_kind":"technical",
-                    "reason":"technical_decision_recommended_option","automatic":automatic,
-                    "revision":revision,"request_key":key,"decided_by":"runtime","asked_by":"worker"}),
-            )?;
-            answers.push(json!({"question":form.question,"answer":label,
-                "decided_by":"runtime","reason":"technical_decision_recommended_option"}));
-        }
-        Ok(json!({"status":"decided_by_runtime","complete":true,"answers":answers,
-            "answer_source":"runtime",
-            "next":"These technical decisions were applied with your recommended options and recorded for the owner. Continue the work from them; do not ask again."}))
-    })
-    .map(Some)
 }
 
 pub(super) fn recommended_position(options: &[Value]) -> Option<usize> {
@@ -1666,6 +1622,9 @@ pub fn claim_tx(
         w["status"] = json!("orphaned");
         w["reason"] = json!("continuation_binding_lost");
         change_tx(db, &mut w)?;
+        return Ok(None);
+    }
+    if !write_scope::reclaim(db, &w)? {
         return Ok(None);
     }
     let answer = if w["kind"] == "command" {

@@ -572,7 +572,34 @@ async fn workspace_activation_upgrades_and_recovers_legacy_work_under_the_same_f
     assert_eq!(s.activate(project).await.unwrap()["executionHost"], "rust");
     assert_eq!(s.project_status(project).await.unwrap()["ready"], true);
     let backup_dir = key.directory().join(".migration-backups");
-    assert_eq!(std::fs::read_dir(backup_dir).unwrap().count(), 1);
+    let mut versions = Vec::new();
+    for entry in std::fs::read_dir(backup_dir).unwrap() {
+        let path = entry.unwrap().path();
+        let backup = rusqlite::Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let version: i64 = backup
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert!(path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with(&format!("cortex.sqlite3.format{version}-")));
+        let count: i64 = backup
+            .query_row(
+                "SELECT count(*) FROM runtime_tasks WHERE task_id='legacy'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+        versions.push(version);
+    }
+    versions.sort_unstable();
+    assert_eq!(versions, [11, 12]);
     let store = Store::open(key, OpenMode::LiveReadOnly).unwrap();
     store
         .read(|db| {

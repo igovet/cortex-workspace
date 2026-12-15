@@ -70,6 +70,8 @@ pub enum CoreError {
         proposed: usize,
         maximum: usize,
     },
+    #[error("worker_retry_limit")]
+    WorkerRetryLimit(serde_json::Value),
     #[error("technical_recovery_question_actions")]
     RecoveryQuestionActions {
         problem: &'static str,
@@ -113,6 +115,7 @@ impl CoreError {
             Self::IndirectRequiredReport { .. } => "invalid_required_reports",
             Self::PlanContextLimit { .. } => "invalid_plan_context",
             Self::PlanOutcomeLimit { .. } => "plan_outcome_limit",
+            Self::WorkerRetryLimit(_) => "worker_retry_limit",
             Self::RecoveryQuestionActions { .. } => "technical_recovery_question_actions",
             Self::SynthesisCheckNames { code, .. } => code,
             Self::PromptOutcomeUnknown(_) => "native_turn_outcome_unknown",

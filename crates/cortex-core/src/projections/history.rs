@@ -1,9 +1,9 @@
 //! Allowlisted display projection; never return read bodies, thoughts or raw envelopes.
 use super::{field, row, ver};
-use crate::{error::refuse, CoreError, CoreResult};
+use crate::{error::refuse, store::journal, CoreError, CoreResult};
 use rusqlite::{types::Value as ValueSql, Connection, OptionalExtension};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::{borrow::Cow, collections::HashMap};
 use workspace_protocol::{
     core::{Page, Version},
     read::{HistoryRow, ReadPage, ResultSnapshot, WorkerDispatch, WorkerDispatchRoute},
@@ -335,6 +335,24 @@ const PRIOR: usize = 100;
 pub const STEP_PREFIX: &str = "Workspace step: ";
 /// The text of a compaction divider row (`kind` "system"); the Workspace draws it as a rule.
 pub const COMPACTION_DIVIDER: &str = "Context compacted";
+fn update_body<'a>(
+    db: &Connection,
+    session: &str,
+    seq: i64,
+    raw: &'a str,
+) -> CoreResult<Cow<'a, str>> {
+    if journal::is_reference("update", raw) {
+        return Ok(Cow::Owned(journal::resolve(
+            db,
+            session,
+            seq,
+            "update",
+            raw.to_owned(),
+        )?));
+    }
+    Ok(Cow::Borrowed(raw))
+}
+
 fn display(
     db: &Connection,
     session: &str,
@@ -347,11 +365,6 @@ fn display(
         |u| super::code_mode::calls(db, session, u),
     )
 }
-/// A call's newest retained updates up to a row, and its first one. Both are served by the
-/// `host_updates_by_call` index: through the session index alone, every tool row walked all
-/// earlier updates of its session, so a whole conversation read grew with its length squared.
-const PRIOR_SQL: &str = "SELECT update_json FROM host_updates WHERE session_id=? AND seq<=? AND json_valid(update_json) AND json_extract(update_json,'$.toolCallId')=? ORDER BY seq DESC LIMIT 100";
-const FIRST_SQL: &str = "SELECT update_json FROM host_updates WHERE session_id=? AND seq<=? AND json_valid(update_json) AND json_extract(update_json,'$.toolCallId')=? ORDER BY seq LIMIT 1";
 /// The retained updates of `call` up to `seq` that a display row merges (see `PRIOR`).
 fn prior_updates(
     db: &Connection,
@@ -359,15 +372,24 @@ fn prior_updates(
     seq: i64,
     call: &str,
 ) -> CoreResult<(Vec<String>, Option<String>)> {
+    let update_row = |r: &rusqlite::Row<'_>| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?));
+    let hydrate = |(seq, raw)| journal::resolve(db, session, seq, "update", raw);
     let prior = db
-        .prepare(PRIOR_SQL)?
-        .query_map(rusqlite::params![session, seq, call], |r| {
-            r.get::<_, String>(0)
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
+        .prepare(&journal::call_updates_sql(db, false)?)?
+        .query_map((session, seq, call), update_row)?
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .map(hydrate)
+        .collect::<CoreResult<Vec<_>>>()?;
     let initial = if prior.len() >= PRIOR {
-        row(db, FIRST_SQL, rusqlite::params![session, seq, call])?
-            .and_then(|initial| field(&initial, "update_json").map(str::to_owned))
+        db.query_row(
+            &journal::call_updates_sql(db, true)?,
+            (session, seq, call),
+            update_row,
+        )
+        .optional()?
+        .map(hydrate)
+        .transpose()?
     } else {
         None
     };
@@ -598,7 +620,8 @@ pub fn tool_step(
     seq: i64,
     raw: &str,
 ) -> CoreResult<Option<(String, Option<String>)>> {
-    Ok(match display(db, session, seq, raw)? {
+    let raw = update_body(db, session, seq, raw)?;
+    Ok(match display(db, session, seq, &raw)? {
         Some((kind, text, status)) if kind == "tool" => Some((text, status)),
         _ => None,
     })
@@ -860,41 +883,19 @@ fn legacy_history_available(db: &Connection, task: &str) -> CoreResult<bool> {
     };
     Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=? AND type='TASK_STATE_CHANGED' AND json_extract(payload_json,'$.state')='COMPLETED')", [task], |row| row.get(0))?)
 }
-/// The rows of `session` that one of `sqls` (one per display table, each through its (session, seq) index) selects,
-/// merged by sequence: ascending, or descending for a backward read. Each statement takes the session, its two
-/// position bounds `a` and `b` and the row limit.
-fn sources(
-    db: &Connection,
-    sqls: [&str; 2],
-    session: &str,
-    a: i64,
-    b: i64,
-    limit: u16,
-    descending: bool,
-) -> CoreResult<Vec<Source>> {
-    let mut rows = Vec::new();
-    for sql in sqls {
-        rows.extend(
-            db.prepare(sql)?
-                .query_map(rusqlite::params![session, a, b, limit + 1], |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, Option<String>>(2)?,
-                        r.get::<_, Option<String>>(3)?,
-                        r.get::<_, String>(4)?,
-                        r.get::<_, Option<String>>(5)?,
-                    ))
-                })?
-                .collect::<Result<Vec<_>, _>>()?,
-        );
-    }
-    rows.sort_by_key(|r| r.0);
-    if descending {
-        rows.reverse();
-    }
-    rows.truncate(limit as usize + 1);
-    Ok(rows)
+/// Decode only the next row from the ordered merge. Both inputs seek from
+/// the cursor, and SQLite keeps a single lookahead per input. In particular
+/// a page that fills its byte budget need not materialize the rest of either
+/// range, including legacy inline bodies.
+fn source_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Source> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+    ))
 }
 /// Older runtimes persisted a generated language notice as one plain transcript
 /// chunk, discarding its diagnostic metadata. Hide only those exact agent rows,
@@ -924,11 +925,13 @@ impl<'db> LegacyQuestionNarration<'db> {
             [],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
-        let chunks = indexed
+        let files = db.table_exists(Some("main"), "history_roots")?;
+        let chunks = (indexed || files)
             .then(|| {
+                // This prefix is too long to be an acknowledgement and holds
+                // a complete journal reference when the chunk was offloaded.
                 db.prepare(
                     "SELECT seq,substr(text,1,257),created_at FROM host_transcript
-                 INDEXED BY host_transcript_by_message
                  WHERE session_id=? AND kind='agent_message' AND message_id=? LIMIT 129",
                 )
             })
@@ -1000,9 +1003,11 @@ impl<'db> LegacyQuestionNarration<'db> {
         // The lookup uses the message index and reads only this exact message, regardless of chunk count. Min/max
         // timestamps conservatively bracket every chunk even when an adapter's timestamps are not monotonic.
         let bounds: (Option<i64>, Option<String>, Option<String>) = db.query_row(
-            "SELECT min(seq), min(created_at), max(created_at) FROM host_transcript INDEXED BY host_transcript_by_message
-             WHERE session_id=? AND kind='agent_message' AND message_id=?", (session, id),
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            "SELECT min(seq), min(created_at), max(created_at) FROM host_transcript
+             WHERE session_id=? AND kind='agent_message' AND message_id=?",
+            (session, id),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
         let sequence = if let (Some(first_seq), Some(first_at), Some(last_at)) = bounds {
             let mut query = db.prepare("SELECT DISTINCT json_extract(q.payload_json,'$.workspace_conversation_anchor.sequence')
                 FROM delegation_provisioning p JOIN runtime_events q ON q.task_id=p.task_id
@@ -1104,7 +1109,11 @@ fn legacy_question_acknowledgement(
         if *seq != first_seq + offset as i64 {
             return Ok(false);
         }
-        text.push_str(piece);
+        if journal::is_reference("text", piece) {
+            text.push_str(&journal::resolve(db, session, *seq, "text", piece.clone())?);
+        } else {
+            text.push_str(piece);
+        }
         if !crate::question_narration::possible_acknowledgement(&text) {
             return Ok(false);
         }
@@ -1307,24 +1316,38 @@ fn display_row(
     let (seq, kind, text, update, at, message) = source;
     // A worker's or reviewer's narration is not the task's conversation: it is read on that worker's own page. A row
     // left out is consumed like a hidden update, so paging never stalls on it.
-    if is_legacy_language_notice(kind, text.as_deref())
-        || (kind == "agent_message"
-            && from_worker(db, runtime, message.as_deref(), closed_replies)?)
-    {
+    if kind == "agent_message" && from_worker(db, runtime, message.as_deref(), closed_replies)? {
         return Ok(None);
     }
-    // A worker's tool calls (call identity `{attempt}:{call}`) belong to its own page, like its narration.
-    let update_value = if kind == "update" {
-        update
-            .as_deref()
-            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-    } else {
-        None
-    };
-    if let Some(update) = &update_value {
-        if from_worker(db, runtime, field(update, "toolCallId"), closed_replies)? {
+    // Load bodies as the reader consumes their indexed rows. A page may end
+    // at its byte limit before consuming every row returned by the query.
+    let text = text
+        .clone()
+        .map(|text| journal::resolve(db, session, *seq, "text", text))
+        .transpose()?;
+    if is_legacy_language_notice(kind, text.as_deref()) {
+        return Ok(None);
+    }
+    // Filter worker activity on the indexed call identity before reading
+    // JSONL. Long worker output is only needed on that worker's page.
+    let mut update_value = update
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+    if let Some(meta) = &update_value {
+        if from_worker(db, runtime, field(meta, "toolCallId"), closed_replies)? {
             return Ok(None);
         }
+    }
+    let update = update
+        .as_deref()
+        .map(|raw| update_body(db, session, *seq, raw))
+        .transpose()?;
+    if let Some(Cow::Owned(raw)) = &update {
+        let body: Value = serde_json::from_str(raw)?;
+        if update_value.as_ref().and_then(|v| v.get("toolCallId")) != body.get("toolCallId") {
+            return refuse("invalid_history_reference");
+        }
+        update_value = Some(body);
     }
     let worker_dispatch = update_value
         .as_ref()
@@ -1381,10 +1404,10 @@ fn display_row(
         let is_closed = if let Some(closed) = closed_replies.get(turn) {
             *closed
         } else {
+            let updates = journal::tool_updates(db)?;
             let closed = db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM host_updates WHERE session_id=?1 AND json_valid(update_json)
-                AND json_extract(update_json,'$.toolCallId')=?2
-                AND json_extract(update_json,'$.sessionUpdate')='workspace_reply_closed')",
+                &format!("SELECT EXISTS(SELECT 1 FROM {updates} WHERE session_id=?1
+                AND tool_call_id=?2 AND json_extract(update_json,'$.sessionUpdate')='workspace_reply_closed')"),
                 (session, format!("workspace-reply-closed:{turn}")),
                 |row| row.get::<_, bool>(0),
             )?;
@@ -1448,19 +1471,14 @@ fn display_row(
             }
             .into(),
             if kind == "agent_message" {
-                text.as_ref()
-                    .map(|t| {
-                        starts_message(db, session, *seq, message.as_deref()).map(|new| {
-                            if new {
-                                format!("{PARAGRAPH}{t}")
-                            } else {
-                                t.clone()
-                            }
-                        })
-                    })
-                    .transpose()?
+                match text {
+                    Some(text) if starts_message(db, session, *seq, message.as_deref())? => {
+                        Some(format!("{PARAGRAPH}{text}"))
+                    }
+                    text => text,
+                }
             } else {
-                text.clone()
+                text
             },
             None,
         )
@@ -1606,24 +1624,18 @@ pub(super) fn page_with(
     } else {
         (maximum, -1)
     };
-    // Each table is read on its own through its (session, seq) index, from the position on, and the two are merged in
-    // sequence order: the cost is the page's, never the length of the history before it.
-    let rows = sources(
-        db,
-        [TRANSCRIPT_SQL, UPDATES_SQL],
-        session,
-        after,
-        high,
-        p.limit,
-        false,
-    )?;
+    let mut query = db.prepare(FORWARD_SQL)?;
+    let rows = query.query_map((session, after, high, p.limit), source_row)?;
     let mut items = Vec::new();
     let mut consumed = after;
     let mut bytes = 256;
     let mut question_narration = LegacyQuestionNarration::new(db)?;
     let mut closed_replies = HashMap::new();
     let legacy_enabled = legacy_history_available(db, &runtime)?;
-    for source in rows.iter().take(p.limit as usize) {
+    let mut any = false;
+    for row in rows {
+        let source = &row?;
+        any = true;
         if !question_narration.hidden(db, session, &runtime, source)? {
             if let Some(mut item) = display_row(
                 db,
@@ -1643,7 +1655,7 @@ pub(super) fn page_with(
         }
         consumed = source.0;
     }
-    let next_cursor = if !rows.is_empty() && consumed < high {
+    let next_cursor = if any && consumed < high {
         Some(format!("nh2.{binding}.{high}.{consumed}"))
     } else {
         None
@@ -1707,15 +1719,8 @@ pub(super) fn earlier(
     } else {
         maximum + 1
     };
-    let rows = sources(
-        db,
-        [TRANSCRIPT_BEFORE_SQL, UPDATES_BEFORE_SQL],
-        session,
-        before,
-        -1,
-        p.limit,
-        true,
-    )?;
+    let mut query = db.prepare(BACKWARD_SQL)?;
+    let mut rows = query.query((session, before, i64::from(p.limit) + 1))?;
     let mut items = Vec::new();
     let mut consumed = before;
     let mut newest_consumed = None;
@@ -1723,7 +1728,12 @@ pub(super) fn earlier(
     let mut question_narration = LegacyQuestionNarration::new(db)?;
     let mut closed_replies = HashMap::new();
     let legacy_enabled = legacy_history_available(db, &runtime)?;
-    for source in rows.iter().take(p.limit as usize) {
+    let mut more = false;
+    for _ in 0..p.limit {
+        let Some(row) = rows.next()? else {
+            break;
+        };
+        let source = &source_row(row)?;
         if !question_narration.hidden(db, session, &runtime, source)? {
             if let Some(mut item) = display_row(
                 db,
@@ -1737,6 +1747,7 @@ pub(super) fn earlier(
                 item.question_context_sequence =
                     question_narration.context(db, session, &runtime, source)?;
                 if !fits(&mut items, &mut bytes, item)? {
+                    more = true;
                     break;
                 }
             }
@@ -1745,8 +1756,9 @@ pub(super) fn earlier(
         newest_consumed.get_or_insert(consumed);
     }
     items.reverse();
-    // `rows` holds the newest `limit + 1` rows before the position: a row it holds that was not consumed is an earlier one.
-    let prev_cursor = if rows.iter().any(|r| r.0 < consumed) {
+    // A row that did not fit belongs on the next page. Otherwise peek
+    // once past the row limit without decoding a further body.
+    let prev_cursor = if more || rows.next()?.is_some() {
         Some(format!(
             "np1.{binding}.{consumed}.{}",
             anchor(db, session, consumed)?
@@ -1777,7 +1789,6 @@ pub(super) fn earlier(
 }
 /// Source rows `history.tail` reads for one request, and the largest text one joined row carries.
 const TAIL_SCAN_ROWS: usize = 4_000;
-const TAIL_CHUNK: u16 = 200;
 const TAIL_JOIN_BYTES: usize = 24_000;
 /// A display-update system row no reader shows (every reader skips it before any other use of the row).
 fn tail_inert(row: &HistoryRow) -> bool {
@@ -1864,7 +1875,7 @@ pub(super) fn tail_with(
     let (session, runtime, binding) = bound(db, project, p)?;
     let session = session.as_str();
     let maximum: i64 = db.query_row(MAXIMUM_SQL, [session, session], |r| r.get(0))?;
-    let mut before = if let Some(c) = &p.cursor {
+    let before = if let Some(c) = &p.cursor {
         let fields: Vec<_> = c.split('.').collect();
         if fields.len() != 4 || !matches!(fields[0], "np1" | "nt1") || fields[1] != binding {
             return refuse("invalid_cursor");
@@ -1892,70 +1903,55 @@ pub(super) fn tail_with(
     let legacy_enabled = legacy_history_available(db, &runtime)?;
     // Newest first, with the source position each row came from.
     let mut kept: Vec<HistoryRow> = Vec::new();
-    let (mut scanned, mut units, mut estimate) = (0usize, 0usize, 256usize);
+    let (mut units, mut estimate) = (0usize, 256usize);
     let (mut consumed, mut newest_consumed) = (before, None);
     let limit = p.limit as usize;
-    'scan: loop {
-        let rows = sources(
-            db,
-            [TRANSCRIPT_BEFORE_SQL, UPDATES_BEFORE_SQL],
-            session,
-            before,
-            -1,
-            TAIL_CHUNK,
-            true,
-        )?;
-        if rows.is_empty() {
+    let mut query = db.prepare(BACKWARD_SQL)?;
+    let mut rows = query.query((session, before, TAIL_SCAN_ROWS as i64 + 1))?;
+    let mut more = false;
+    for _ in 0..TAIL_SCAN_ROWS {
+        let Some(row) = rows.next()? else {
             break;
-        }
-        for source in rows.iter().take(TAIL_CHUNK as usize) {
-            if scanned >= TAIL_SCAN_ROWS {
-                break 'scan;
+        };
+        let source = &source_row(row)?;
+        let item = if question_narration.hidden(db, session, &runtime, source)? {
+            None
+        } else {
+            match display_row(
+                db,
+                session,
+                &runtime,
+                source,
+                &mut closed_replies,
+                legacy_enabled,
+                compact,
+            )? {
+                Some(mut item) => {
+                    item.question_context_sequence =
+                        question_narration.context(db, session, &runtime, source)?;
+                    (!tail_inert(&item)).then_some(item)
+                }
+                None => None,
             }
-            let item = if question_narration.hidden(db, session, &runtime, source)? {
-                None
-            } else {
-                match display_row(
-                    db,
-                    session,
-                    &runtime,
-                    source,
-                    &mut closed_replies,
-                    legacy_enabled,
-                    compact,
-                )? {
-                    Some(mut item) => {
-                        item.question_context_sequence =
-                            question_narration.context(db, session, &runtime, source)?;
-                        (!tail_inert(&item)).then_some(item)
-                    }
-                    None => None,
-                }
-            };
-            if let Some(item) = item {
-                // The page is full once it holds `limit` rows or its bytes, and only a row that starts another reply
-                // (or nothing can be added) ends it.
-                let continues = kept
-                    .last()
-                    .is_some_and(|later| tail_joins(&item, later, breaks));
-                if !continues && (units >= limit || estimate > PAGE_BYTES * 3 / 2) {
-                    break 'scan;
-                }
-                if !continues {
-                    units += 1;
-                }
-                estimate +=
-                    item.text.as_deref().map_or(0, str::len) + if continues { 0 } else { 400 };
-                kept.push(item);
+        };
+        if let Some(item) = item {
+            // The page is full once it holds `limit` rows or its bytes, and only a row that starts another reply
+            // (or nothing can be added) ends it.
+            let continues = kept
+                .last()
+                .is_some_and(|later| tail_joins(&item, later, breaks));
+            if !continues && (units >= limit || estimate > PAGE_BYTES * 3 / 2) {
+                more = true;
+                break;
             }
-            scanned += 1;
-            consumed = source.0;
-            newest_consumed.get_or_insert(consumed);
+            if !continues {
+                units += 1;
+            }
+            estimate += item.text.as_deref().map_or(0, str::len) + if continues { 0 } else { 400 };
+            kept.push(item);
         }
-        before = consumed;
-        if rows.len() <= TAIL_CHUNK as usize {
-            break;
-        }
+        consumed = source.0;
+        newest_consumed.get_or_insert(consumed);
     }
     kept.reverse();
     let assembled = tail_assemble(kept, breaks)?;
@@ -1976,16 +1972,7 @@ pub(super) fn tail_with(
         consumed = at;
     }
     items.reverse();
-    let has_older = |sql: &str| -> CoreResult<bool> {
-        Ok(db
-            .prepare(sql)?
-            .query_map(rusqlite::params![session, consumed, -1i64, 1u16], |r| {
-                r.get::<_, i64>(0)
-            })?
-            .next()
-            .is_some())
-    };
-    let prev_cursor = if has_older(TRANSCRIPT_BEFORE_SQL)? || has_older(UPDATES_BEFORE_SQL)? {
+    let prev_cursor = if dropped || more || rows.next()?.is_some() {
         Some(format!(
             "np1.{binding}.{consumed}.{}",
             anchor(db, session, consumed)?
@@ -2047,18 +2034,10 @@ pub(super) fn step(
     if seq > maximum {
         return refuse("not_found");
     }
-    let source = sources(
-        db,
-        [TRANSCRIPT_SQL, UPDATES_SQL],
-        session,
-        seq - 1,
-        seq,
-        1,
-        false,
-    )?
-    .into_iter()
-    .find(|row| row.0 == seq)
-    .ok_or(CoreError::Refused("not_found"))?;
+    let source = db
+        .query_row(FORWARD_SQL, (session, seq - 1, seq, 1), source_row)
+        .optional()?
+        .ok_or(CoreError::Refused("not_found"))?;
     let legacy_enabled = legacy_history_available(db, &runtime)?;
     let item = display_row(
         db,
@@ -2106,11 +2085,22 @@ pub(super) fn heads(
     }
     Ok(heads)
 }
-const TRANSCRIPT_SQL: &str = "SELECT seq,kind,text,NULL,created_at,message_id FROM host_transcript WHERE session_id=?1 AND seq>?2 AND seq<=?3 ORDER BY seq LIMIT ?4";
-const UPDATES_SQL: &str = "SELECT seq,'update',NULL,update_json,created_at,NULL FROM host_updates WHERE session_id=?1 AND seq>?2 AND seq<=?3 ORDER BY seq LIMIT ?4";
-/// A backward read's rows of each table before a position (`?2`) and after `?3`, newest first.
-const TRANSCRIPT_BEFORE_SQL: &str = "SELECT seq,kind,text,NULL,created_at,message_id FROM host_transcript WHERE session_id=?1 AND seq<?2 AND seq>?3 ORDER BY seq DESC LIMIT ?4";
-const UPDATES_BEFORE_SQL: &str = "SELECT seq,'update',NULL,update_json,created_at,NULL FROM host_updates WHERE session_id=?1 AND seq<?2 AND seq>?3 ORDER BY seq DESC LIMIT ?4";
+// Keep the two branches in the original tie order, reversed for backward
+// reads. UNION ALL preserves both rows and uses the two session indexes.
+const FORWARD_SQL: &str = "
+    SELECT seq,kind,text,NULL,created_at,message_id FROM host_transcript
+    WHERE session_id=?1 AND seq>?2 AND seq<=?3
+    UNION ALL
+    SELECT seq,'update',NULL,update_json,created_at,NULL FROM host_updates
+    WHERE session_id=?1 AND seq>?2 AND seq<=?3
+    ORDER BY seq LIMIT ?4";
+const BACKWARD_SQL: &str = "
+    SELECT seq,'update',NULL,update_json,created_at,NULL FROM host_updates
+    WHERE session_id=?1 AND seq<?2 AND seq>-1
+    UNION ALL
+    SELECT seq,kind,text,NULL,created_at,message_id FROM host_transcript
+    WHERE session_id=?1 AND seq<?2 AND seq>-1
+    ORDER BY seq DESC LIMIT ?3";
 const ANCHOR_SQL: &str = "SELECT created_at FROM host_transcript WHERE session_id=?1 AND seq=?2 UNION ALL SELECT created_at FROM host_updates WHERE session_id=?1 AND seq=?2";
 /// What a forward cursor checks its position against: the recorded time of the row at that position, so a history that
 /// was removed or written again under the same positions is detected instead of continued. `0` before the first row.
@@ -2129,8 +2119,12 @@ fn anchor(db: &Connection, session: &str, position: i64) -> CoreResult<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     fn fixture() -> Connection {
-        let db = Connection::open_in_memory().unwrap();
+        fixture_with(Connection::open_in_memory().unwrap())
+    }
+
+    fn fixture_with(db: Connection) -> Connection {
         db.execute_batch(
             "CREATE TABLE workspace_tasks(task_id TEXT, project_id TEXT, execution_id TEXT);
              CREATE TABLE workspace_executions(execution_id TEXT, task_id TEXT, runtime_task_id TEXT, acp_session_id TEXT);
@@ -2143,6 +2137,120 @@ mod tests {
         )
         .unwrap();
         db
+    }
+
+    #[test]
+    fn conversation_reads_journal_bodies_and_the_first_update_of_a_long_call() {
+        use std::{fs, os::unix::fs::DirBuilderExt, path::PathBuf};
+
+        struct Scratch(PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let path = std::env::temp_dir().join(format!("history-{}", uuid::Uuid::new_v4()));
+        fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+        let scratch = Scratch(path);
+        let db = fixture_with(Connection::open(scratch.0.join("history.sqlite3")).unwrap());
+        db.execute_batch(
+            "CREATE INDEX host_transcript_by_message ON host_transcript(session_id,kind,message_id);
+             CREATE INDEX host_updates_by_call ON host_updates(session_id,json_extract(update_json,'$.toolCallId'),seq)
+             WHERE json_valid(update_json);",
+        )
+        .unwrap();
+
+        let narration = "Сохранённый текст\n".repeat(90);
+        let marker = journal::store_body(&db, "s", 0, "text", &narration).unwrap();
+        let owner_message = "Review the output.";
+        let owner_marker = journal::store_body(&db, "s", 1, "text", owner_message).unwrap();
+        assert!(journal::is_reference("text", &marker));
+        assert!(journal::is_reference("text", &owner_marker));
+        db.execute(
+            "INSERT INTO host_transcript VALUES
+             ('s',0,'agent_message',?1,'xa_c:message','now'),
+             ('s',1,'user_message',?2,NULL,'now')",
+            (&marker, &owner_marker),
+        )
+        .unwrap();
+
+        let output = "command output\n".repeat(100);
+        let first = json!({
+            "sessionUpdate":"tool_call", "toolCallId":"long", "status":"pending",
+            "title":"Run", "kind":"execute", "rawInput":{"command":"ls"}, "rawOutput":output
+        })
+        .to_string();
+        let first = journal::store_body(&db, "s", 2, "update", &first).unwrap();
+        assert!(journal::is_reference("update", &first));
+        db.execute("INSERT INTO host_updates VALUES ('s',2,?,'now')", [&first])
+            .unwrap();
+        let update = json!({
+            "sessionUpdate":"tool_call_update", "toolCallId":"long", "status":"completed"
+        })
+        .to_string();
+        let last = 2 + PRIOR as i64;
+        for seq in 3..=last {
+            db.execute(
+                "INSERT INTO host_updates VALUES ('s',?,?,'now')",
+                (seq, &update),
+            )
+            .unwrap();
+        }
+        let summary = "The check completed.";
+        let snapshot = json!({
+            "sessionUpdate":"workspace_result_snapshot", "text":summary,
+            "resultSnapshot":{"sourceEventId":"42","version":"1"}
+        })
+        .to_string();
+        let snapshot = journal::store_body(&db, "s", last + 1, "update", &snapshot).unwrap();
+        assert!(journal::is_reference("update", &snapshot));
+        db.execute(
+            "INSERT INTO host_updates VALUES ('s',?,?,'now')",
+            (last + 1, &snapshot),
+        )
+        .unwrap();
+
+        let page = page(
+            &db,
+            "p",
+            &Page {
+                target: "t".into(),
+                cursor: None,
+                limit: 3,
+            },
+        )
+        .unwrap();
+        assert_eq!(page.items[0].text.as_deref(), Some(narration.as_str()));
+        assert_eq!(page.items[1].text.as_deref(), Some(owner_message));
+        let read_step = |seq| {
+            super::step(
+                &db,
+                "p",
+                &workspace_protocol::core::StepTarget {
+                    target: "t".into(),
+                    sequence: ver(seq + 1).unwrap(),
+                },
+            )
+            .unwrap()
+        };
+        let tool_step = read_step(last);
+        let item = &tool_step.items[0];
+        let detail: Value = serde_json::from_str(
+            item.text
+                .as_deref()
+                .unwrap()
+                .strip_prefix(STEP_PREFIX)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(item.tool_status.as_deref(), Some("completed"));
+        assert_eq!(detail["command"], "ls");
+        assert_eq!(detail["output"], output);
+
+        let snapshot_step = read_step(last + 1);
+        let item = &snapshot_step.items[0];
+        assert_eq!(item.text.as_deref(), Some(summary));
+        assert_eq!(item.result_snapshot.as_ref().unwrap().source_event_id, "42");
     }
 
     #[test]
@@ -2979,7 +3087,8 @@ mod tests {
     #[test]
     fn a_rows_call_updates_are_read_through_the_call_index() {
         let db = retained(10);
-        for sql in [PRIOR_SQL, FIRST_SQL] {
+        for first in [false, true] {
+            let sql = journal::call_updates_sql(&db, first).unwrap();
             let plan = db
                 .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
                 .unwrap()
@@ -3389,7 +3498,7 @@ mod tests {
     fn a_forward_reads_statements_seek_through_the_session_indexes() {
         let db = session();
         grow(&db, 0, 50);
-        for sql in [TRANSCRIPT_SQL, UPDATES_SQL, ANCHOR_SQL, MAXIMUM_SQL] {
+        for sql in [FORWARD_SQL, ANCHOR_SQL, MAXIMUM_SQL] {
             let mut statement = db.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
             let count = statement.parameter_count();
             let values: Vec<rusqlite::types::Value> = (0..count)
@@ -3409,9 +3518,11 @@ mod tests {
                 .collect::<Result<Vec<_>, _>>()
                 .unwrap();
             assert!(
-                plan.iter().any(|s| s.starts_with("SEARCH host_")
-                    && s.contains("INDEX")
-                    && s.contains("session_id=?")),
+                ["host_updates", "host_transcript"].iter().all(|table| plan
+                    .iter()
+                    .any(|s| s.starts_with(&format!("SEARCH {table}"))
+                        && s.contains("INDEX")
+                        && s.contains("session_id=?"))),
                 "{sql}: {plan:?}"
             );
             assert!(
@@ -3446,6 +3557,42 @@ mod tests {
             rusqlite::ffi::sqlite3_progress_handler(db.handle(), 0, None, std::ptr::null_mut())
         };
         (counter.load(Ordering::Relaxed), value)
+    }
+
+    #[test]
+    fn history_stops_the_merge_when_a_page_fills_its_byte_budget() {
+        let db = session();
+        let body = "x".repeat(32_000);
+        say(&db, 0, "xa_c", 0, &body);
+        say(&db, 1, "xa_c", 1, &body);
+        grow(&db, 2, 500);
+        say(&db, 502, "xa_c", 502, &body);
+        say(&db, 503, "xa_c", 503, &body);
+        for backwards in [false, true] {
+            let read = |limit| {
+                steps(&db, || {
+                    let request = Page {
+                        target: "t".into(),
+                        cursor: None,
+                        limit,
+                    };
+                    if backwards {
+                        earlier(&db, "p", &request).unwrap()
+                    } else {
+                        page(&db, "p", &request).unwrap()
+                    }
+                })
+            };
+            let (small, first) = read(2);
+            let (large, second) = read(200);
+            assert_eq!(first.items.len(), 1);
+            assert_eq!(ids(&first.items), ids(&second.items));
+            assert!(second.prev_cursor.is_some() || second.next_cursor.is_some());
+            assert!(
+                large <= small + 100,
+                "backwards={backwards}, steps={small}/{large}"
+            );
+        }
     }
 
     /// A forward read of the same ten new rows costs the same on a conversation of 200 rows as on one of 10,000: its work
@@ -3846,20 +3993,21 @@ mod tests {
     fn a_backward_read_seeks_and_does_not_grow_with_the_history() {
         let db = session();
         grow(&db, 0, 50);
-        for sql in [TRANSCRIPT_BEFORE_SQL, UPDATES_BEFORE_SQL] {
+        {
+            let sql = BACKWARD_SQL;
             let plan = db
                 .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
                 .unwrap()
-                .query_map(rusqlite::params!["s", 40, -1, 10], |r| {
-                    r.get::<_, String>(3)
-                })
+                .query_map(rusqlite::params!["s", 40, 10], |r| r.get::<_, String>(3))
                 .unwrap()
                 .collect::<Result<Vec<_>, _>>()
                 .unwrap();
             assert!(
-                plan.iter().any(|s| s.starts_with("SEARCH host_")
-                    && s.contains("INDEX")
-                    && s.contains("session_id=?")),
+                ["host_updates", "host_transcript"].iter().all(|table| plan
+                    .iter()
+                    .any(|s| s.starts_with(&format!("SEARCH {table}"))
+                        && s.contains("INDEX")
+                        && s.contains("session_id=?"))),
                 "{sql}: {plan:?}"
             );
             assert!(
@@ -4058,13 +4206,12 @@ mod tests {
     fn a_tail_read_uses_the_indexed_seeks_and_leaves_out_display_updates() {
         let db = session();
         grow(&db, 0, 50);
-        for sql in [TRANSCRIPT_BEFORE_SQL, UPDATES_BEFORE_SQL] {
+        {
+            let sql = BACKWARD_SQL;
             let plan = db
                 .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
                 .unwrap()
-                .query_map(rusqlite::params!["s", 40, -1, 200], |r| {
-                    r.get::<_, String>(3)
-                })
+                .query_map(rusqlite::params!["s", 40, 200], |r| r.get::<_, String>(3))
                 .unwrap()
                 .collect::<Result<Vec<_>, _>>()
                 .unwrap();

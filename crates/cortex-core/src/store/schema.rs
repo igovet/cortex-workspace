@@ -1,4 +1,4 @@
-use crate::{CoreError, CoreResult, error::refuse};
+use crate::{error::refuse, CoreError, CoreResult};
 use rusqlite::{Connection, OptionalExtension};
 use std::collections::BTreeSet;
 pub const APPLICATION_ID: i64 = 1129467218;
@@ -113,13 +113,76 @@ pub fn validate_header(db: &Connection, initialize: bool) -> CoreResult<i64> {
     if version == 10 {
         return Err(CoreError::UnsupportedStorageFormat10);
     }
-    if version == 11 {
-        return Ok(11);
-    }
-    if version != FORMAT {
-        return refuse("unsupported_storage");
+    match version {
+        super::file_state::VERSION => validate_selector(db)?,
+        // A damaged version field must never cause the legacy installer to
+        // create empty domain tables beside a committed file generation.
+        11 | FORMAT if !db.table_exists(Some("main"), "file_state_marker")? => (),
+        _ => return refuse("unsupported_storage"),
     }
     Ok(version)
+}
+
+/// Format 13 has exactly one authority for domain rows. Reject a mixed
+/// catalogue before any reader can mistake leftover tables for live data.
+fn validate_selector(db: &Connection) -> CoreResult<()> {
+    let mut objects = db.prepare(
+        "SELECT name,type FROM pragma_table_list WHERE schema='main' AND name NOT GLOB 'sqlite_*'",
+    )?;
+    let mut rows = objects.query([])?;
+    let mut marker = false;
+    let mut history = false;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(0)?;
+        let expected: &[&str] = match name.as_str() {
+            "file_state_marker" => {
+                marker = true;
+                &["singleton", "generation"]
+            }
+            "format_history" => {
+                history = true;
+                &[
+                    "sequence",
+                    "action",
+                    "from_version",
+                    "to_version",
+                    "backup_path",
+                    "backup_digest",
+                    "at",
+                ]
+            }
+            "store_location" => &["singleton", "binding_json"],
+            _ => return refuse("unsupported_storage"),
+        };
+        if row.get::<_, String>(1)? != "table" {
+            return refuse("unsupported_storage");
+        }
+        let columns = db
+            .prepare("SELECT name FROM pragma_table_xinfo(?,'main')")?
+            .query_map([&name], |r| r.get::<_, String>(0))?
+            .collect::<Result<BTreeSet<_>, _>>()?;
+        if columns.len() != expected.len() || expected.iter().any(|c| !columns.contains(*c)) {
+            return refuse("unsupported_storage");
+        }
+    }
+    if !marker || !history || db.prepare(
+        "SELECT 1 FROM main.sqlite_schema WHERE type IN ('trigger','index') AND name NOT GLOB 'sqlite_*'",
+    )?.exists([])? {
+        return refuse("unsupported_storage");
+    }
+    let valid: bool = db.query_row(
+        "SELECT count(*)=1 AND count(*) FILTER (
+             WHERE typeof(singleton)='integer' AND singleton=1
+               AND typeof(generation)='text' AND length(generation)=32
+               AND instr(generation,char(0))=0 AND generation NOT GLOB '*[^0-9a-f]*'
+         )=1 FROM main.file_state_marker",
+        [],
+        |r| r.get(0),
+    )?;
+    if !valid {
+        return refuse("unsupported_storage");
+    }
+    Ok(())
 }
 /// An already initialized store is empty only if it has the expected shape and
 /// none of its tables contain records (including settings, history or upgrades).
@@ -135,7 +198,7 @@ pub(super) fn is_empty_store(db: &Connection) -> CoreResult<bool> {
     }
     let mut statement = db.prepare(
         "SELECT name,type FROM pragma_table_list
-         WHERE schema='main' AND name NOT GLOB 'sqlite_*' AND name<>'tasks'",
+         WHERE schema='main' AND name NOT GLOB 'sqlite_*' AND name NOT IN ('tasks','history_jsonl_progress')",
     )?;
     for table in statement.query_map([], |row| {
         Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
@@ -286,6 +349,11 @@ pub fn install(db: &Connection) -> CoreResult<()> {
     db.execute_batch(crate::read_model::SQL)?;
     crate::read_model::backfill_once(db)?;
     db.execute_batch(LARGE_OUTPUT_BLOCKS)?;
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS history_jsonl_progress(
+        kind TEXT PRIMARY KEY, session_id TEXT NOT NULL, seq INTEGER NOT NULL,
+        complete INTEGER NOT NULL) WITHOUT ROWID;",
+    )?;
     // Setting a pragma rewrites the database header even to the same value, which turns every
     // initializing open of an installed store into a synced write transaction: write only a change.
     let current = |name: &str| db.pragma_query_value(None, name, |r| r.get::<_, i64>(0));

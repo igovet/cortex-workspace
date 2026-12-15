@@ -52,6 +52,7 @@ pub struct ScopedProjectFacts {
     pub facts: ProjectFacts,
     /// Complete display worker list for an execution-scoped response, when present.
     pub workers: Option<Vec<Worker>>,
+    pub plan: Option<super::TaskPlan>,
 }
 
 #[derive(Debug)]

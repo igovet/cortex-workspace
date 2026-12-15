@@ -650,6 +650,7 @@ export component ShellPageArea inherits Rectangle {
     out property <bool> switching: page-fade.running;
     callback home-requested();
     callback conversation-item-exited(string);
+    callback plan-requested();
     callback question-option-selected(int);
     callback board-card-opened(string);
     callback board-card-moved(string, int, int);
@@ -782,6 +783,7 @@ export component ShellPageArea inherits Rectangle {
         touch-layout: root.touch-layout;
         question-focus-request: root.question-focus-request;
         item-exited(key) => { root.conversation-item-exited(key); }
+        plan-requested => { root.plan-requested(); }
         option-selected(index) => { root.question-option-selected(index); }
     }
     // Kept mounted for the same reason; its cards keep their identity across refreshes.

@@ -285,6 +285,8 @@ impl TabWork for NoWork {
 
 type BoardRequest = Rc<dyn Fn(&ProjectKey) -> bool>;
 type FollowRequest = Rc<dyn Fn(&ExecutionKey) -> bool>;
+type PlanRequest = Rc<dyn Fn(u64, &ExecutionKey, Option<u64>) -> bool>;
+type ReportRequest = Rc<dyn Fn(u64, &ExecutionKey, &str, Option<&str>) -> bool>;
 type FrameRequest = Rc<dyn Fn(SubscriptionId) -> bool>;
 type SettingsRequest = Rc<dyn Fn() -> bool>;
 
@@ -295,6 +297,13 @@ struct OpenConversation {
     /// Its history and the task's facts (its result) were both read and the page was
     /// placed for them.
     settled: bool,
+}
+
+struct PendingPlanReport {
+    request: u64,
+    execution: ExecutionKey,
+    open_serial: i32,
+    plan_epoch: u64,
 }
 
 struct State {
@@ -309,6 +318,10 @@ struct State {
     on_retry: Option<Rc<dyn Fn()>>,
     on_board: Option<BoardRequest>,
     on_follow: Option<FollowRequest>,
+    on_plan: Option<PlanRequest>,
+    on_report: Option<ReportRequest>,
+    next_reader_request: u64,
+    pending_plan_report: Option<PendingPlanReport>,
     on_frame: Option<FrameRequest>,
     on_settings: Option<SettingsRequest>,
     /// The settings read (and reachability) the Settings page shows now, so a redraw
@@ -420,6 +433,10 @@ impl Shell {
             on_retry: None,
             on_board: None,
             on_follow: None,
+            on_plan: None,
+            on_report: None,
+            next_reader_request: 0,
+            pending_plan_report: None,
             on_frame: None,
             on_settings: None,
             settings_shown: None,
@@ -495,6 +512,96 @@ impl Shell {
     pub fn on_follow_wanted(&self, follow: impl Fn(&ExecutionKey) -> bool + 'static) {
         self.state.borrow_mut().on_follow = Some(Rc::new(follow));
         self.request_follow();
+    }
+
+    pub fn on_plan_wanted(&self, read: impl Fn(u64, &ExecutionKey, Option<u64>) -> bool + 'static) {
+        self.state.borrow_mut().on_plan = Some(Rc::new(read));
+    }
+
+    pub fn on_report_wanted(
+        &self,
+        read: impl Fn(u64, &ExecutionKey, &str, Option<&str>) -> bool + 'static,
+    ) {
+        self.state.borrow_mut().on_report = Some(Rc::new(read));
+    }
+
+    fn current_execution(&self) -> Option<ExecutionKey> {
+        let state = self.state.borrow();
+        state.client.execution_of(&state.conv_open.as_ref()?.task)
+    }
+
+    fn read_plan(&self, older: bool) -> bool {
+        let Some(key) = self.current_execution() else {
+            return false;
+        };
+        let mut state = self.state.borrow_mut();
+        let Some(conversation) = state.client.conversation(&key) else {
+            return false;
+        };
+        let cursor = if older {
+            let Some(cursor) = conversation
+                .plan_detail
+                .as_ref()
+                .and_then(|p| p.history_cursor)
+            else {
+                return false;
+            };
+            Some(cursor)
+        } else {
+            None
+        };
+        if let Some((_, pending_cursor)) = conversation.plan_request {
+            return pending_cursor == cursor;
+        }
+        let Some(read) = state.on_plan.clone() else {
+            return false;
+        };
+        state.next_reader_request += 1;
+        let request = state.next_reader_request;
+        if !read(request, &key, cursor) {
+            return false;
+        }
+        if let Some(conversation) = state.client.conversation_mut(&key) {
+            conversation.plan_request = Some((request, cursor));
+        }
+        true
+    }
+
+    fn read_plan_report(&self, id: &str, cursor: Option<&str>) -> bool {
+        let Some(key) = self.current_execution() else {
+            return false;
+        };
+        if id.is_empty()
+            || !self
+                .window
+                .get_conversation()
+                .plan
+                .steps
+                .iter()
+                .any(|step| step.report == id)
+        {
+            return false;
+        }
+        let mut state = self.state.borrow_mut();
+        let Some(conversation) = state.client.conversation(&key) else {
+            return false;
+        };
+        let plan_epoch = conversation.plan_epoch;
+        let Some(read) = state.on_report.clone() else {
+            return false;
+        };
+        state.next_reader_request += 1;
+        let request = state.next_reader_request;
+        if !read(request, &key, id, cursor) {
+            return false;
+        }
+        state.pending_plan_report = Some(PendingPlanReport {
+            request,
+            execution: key,
+            open_serial: state.open_serial,
+            plan_epoch,
+        });
+        true
     }
 
     /// How the app pulls the next frame of the followed history (`next_history_frame`).
@@ -636,6 +743,44 @@ impl Shell {
 
     /// Applies one bootstrap event (UI thread only).
     pub fn accept(&self, event: &Event) {
+        if let Event::ReportPage {
+            reader_request,
+            execution,
+            report_id,
+            cursor,
+            result,
+        } = event
+        {
+            let current = self.current_execution();
+            let matches_reader = {
+                let mut state = self.state.borrow_mut();
+                let pending = state.pending_plan_report.take_if(|pending| {
+                    pending.request == *reader_request && &pending.execution == execution
+                });
+                pending.is_some_and(|pending| {
+                    current.as_ref() == Some(execution)
+                        && state.open_serial == pending.open_serial
+                        && state
+                            .client
+                            .conversation(execution)
+                            .is_some_and(|read| read.plan_epoch == pending.plan_epoch)
+                })
+            };
+            if matches_reader {
+                let page = result.as_ref().ok();
+                self.window.invoke_plan_report_page(
+                    report_id.as_str().into(),
+                    cursor.as_deref().unwrap_or_default().into(),
+                    page.map(|p| p.title.as_str()).unwrap_or_default().into(),
+                    page.map(|p| p.content.as_str()).unwrap_or_default().into(),
+                    page.and_then(|p| p.next_cursor.as_deref())
+                        .unwrap_or_default()
+                        .into(),
+                    page.is_some(),
+                );
+            }
+            return;
+        }
         let changed = {
             let mut state = self.state.borrow_mut();
             let changed = state.client.accept(event);
@@ -1076,6 +1221,23 @@ impl Shell {
                 let machine = shell.state.borrow().nav.machine().to_owned();
                 shell.open(&Route::Inbox { machine });
             })
+        });
+        let on = with.clone();
+        w.on_plan_read(move |older| {
+            let accepted = std::cell::Cell::new(false);
+            on(&|shell| accepted.set(shell.read_plan(older)));
+            accepted.get()
+        });
+        let on = with.clone();
+        w.on_plan_report_read(move |id, cursor| {
+            let accepted = std::cell::Cell::new(false);
+            on(&|shell| {
+                accepted.set(shell.read_plan_report(
+                    id.as_str(),
+                    (!cursor.is_empty()).then_some(cursor.as_str()),
+                ));
+            });
+            accepted.get()
         });
         let on = with.clone();
         w.on_conversation_item_exited(move |key| {

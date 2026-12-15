@@ -715,6 +715,8 @@ fn findings(items: &[(&str, &str)]) -> Value {
 /// One plan revision with an implementing node and its completed review `n`.
 fn review_round(s: &Store, task: &str, revision: i64, n: i64, digest: &str, found: &Value) {
     s.write(|db| {
+        db.execute("UPDATE runtime_nodes SET status='completed',result_json='{}'
+            WHERE task_id=? AND revision=? AND node_id GLOB '_fix_*' AND status='pending'",(task,revision))?;
         let plan = json!({"tasks":[{"id":"ru-deploy-guide","role":"worker-technical-writer","objective":"Guide",
             "dependencies":[],"scope":["docs"]}],"verification":[["make","docs"]]});
         db.execute("UPDATE runtime_tasks SET state='REVIEWING',revision=?,review_cycle=?,plan_json=? WHERE task_id=?",
@@ -732,7 +734,11 @@ fn review_round(s: &Store, task: &str, revision: i64, n: i64, digest: &str, foun
         }))?;
         lifecycle::event_tx(db, task, "REVIEW_STARTED",
             json!({"assignment_ref":format!("rv{revision}{n}"),"revision_digest":digest.repeat(64)}))?;
-        review::advance_tx(db, task)
+        review::advance_tx(db, task)?;
+        if lifecycle::automatic::owed(db, task)?.is_some_and(|o| o.evidence["reason"] == "review_findings_require_coordinator") {
+            support::authorize_review_repair(db,task)?;
+        }
+        Ok(())
     })
     .unwrap();
 }
@@ -815,7 +821,7 @@ fn new_problems_still_allow_rounds_and_repeated_ones_stop() {
     // stopping, because only the same problem coming back reaches the limit.
     review_round(&s, &task, 1, 3, "c", &f(6, "rollback"));
     assert_eq!(fixes(&s, &task, 1), 3);
-    assert_eq!(count(&s, &task, "AUTOMATIC_CONTINUATION"), 0);
+    assert_eq!(count(&s, &task, "TARGETED_REVIEW_REPAIR_ASSIGNED"), 3);
     let reset = latest(&s, &task, "REVIEW_CYCLE_RESET");
     assert_eq!(
         (reset["revision"].as_i64(), reset["base"].as_i64()),
@@ -824,7 +830,7 @@ fn new_problems_still_allow_rounds_and_repeated_ones_stop() {
     // The fourth review of the revision is the first since the restart.
     review_round(&s, &task, 1, 4, "d", &f(1, "cleanup"));
     assert_eq!(fixes(&s, &task, 1), 4);
-    assert_eq!(count(&s, &task, "AUTOMATIC_CONTINUATION"), 0);
+    assert_eq!(count(&s, &task, "TARGETED_REVIEW_REPAIR_ASSIGNED"), 4);
     // Revision 2: new problems, one fix round each, even when there are more of them.
     review_round(&s, &task, 2, 1, "d", &f(4, "count"));
     assert_eq!(fixes(&s, &task, 2), 1);
@@ -1033,7 +1039,7 @@ fn twelfth_review_can_repair_only_the_affected_nodes_without_a_new_plan() {
             )]),
         );
     }
-    assert_eq!(count(&store, &task, "AUTOMATIC_CONTINUATION"), 0);
+    assert_eq!(count(&store, &task, "TARGETED_REVIEW_REPAIR_ASSIGNED"), 11);
     let verification = json!([["make", "docs"], ["make", "examples"]]);
     let guidance = "The examples use a different default from the guide. Compare both against the shipped configuration and check a fresh installation.";
     store.write(|db| {
@@ -1093,7 +1099,7 @@ fn twelfth_review_can_repair_only_the_affected_nodes_without_a_new_plan() {
     }).unwrap();
     assert_eq!(observed(&store, &task, "review_cycle")["count"], 12);
     assert_eq!(count(&store, &task, "PLAN_ACCEPTED"), 1);
-    assert_eq!(count(&store, &task, "TARGETED_REVIEW_REPAIR_ASSIGNED"), 1);
+    assert_eq!(count(&store, &task, "TARGETED_REVIEW_REPAIR_ASSIGNED"), 12);
     assert_eq!(fixes(&store, &task, 28), 2);
     store.write(|db| {
         for (id, file, other) in [
@@ -1213,6 +1219,12 @@ fn revision_28_recovery(historical: bool) {
                     (&task,&assignment,json!({"settled":true,"complete":false,"failure":"outcome_not_recorded","outcome_unknown":true,"tool_call_ref":assignment}).to_string()))?;
             }
         }
+        // The first recovery now happens on the first review. Settle the
+        // older commands before entering the current revision, preserving
+        // their exact uncertain receipts for every subsequent consultation.
+        if historical {
+            assert_eq!(automatic::settle_unknown_effects_tx(db, &task)?.len(), 7);
+        }
         plan::accept_tx(db, &task, "coordinator", "plan28", &proposal)?;
         let snapshot = completion::EvidenceSnapshot {
             project_digest:Some("0".repeat(64)), ..Default::default()
@@ -1286,6 +1298,7 @@ fn revision_28_recovery(historical: bool) {
             event_tx(db, &task, "WORKER_COMPLETED",
                 json!({"assignment_ref":assignment,"attempt_id":format!("x{cycle}"),"result":result}))?;
             review::advance_tx(db, &task)?;
+            if cycle < 3 { support::authorize_review_repair(db,&task)?; }
             let fix = format!("_fix_{cycle}_writer");
             if cycle == 4 {
                 let next = automatic::owed(db, &task)?.expect("new review must have its own decision");
@@ -1340,14 +1353,16 @@ fn revision_28_recovery(historical: bool) {
                         assert_eq!(selected.evidence["strategy"],"targeted_repair");
                         assert_eq!(selected.evidence["consultation_guidance"],guidance);
                         assert_eq!(db.query_row("SELECT count(*) FROM runtime_events WHERE task_id=?
-                            AND type='AUTOMATIC_TECHNICAL_CONSULTATION_STARTED'",[&task],|r|r.get::<_,i64>(0))?,attempt);
+                            AND type='AUTOMATIC_TECHNICAL_CONSULTATION_STARTED' AND json_extract(payload_json,'$.continuation_event')=?",
+                            (&task,decision.event),|r|r.get::<_,i64>(0))?,attempt);
                         assert_eq!(automatic::resume_tx(db,&task,selected.event)?.unwrap()["resume"],"execution");
                         db.execute_batch("ROLLBACK TO changed; RELEASE changed")?;
                         db.execute("UPDATE runtime_events SET payload_json=json_set(payload_json,'$.not_before',0)
                             WHERE task_id=? AND type='AUTOMATIC_TECHNICAL_CONSULTATION_SETTLED'", [&task])?;
                     }
                     db.execute_batch("ROLLBACK TO old_version; RELEASE old_version")?;
-                    let old=automatic::settle_unknown_effects_tx(db,&task)?;
+                    assert!(automatic::settle_unknown_effects_tx(db,&task)?.is_empty());
+                    let old=automatic::unknown_effects(db,&task)?;
                     assert_eq!(old.len(),7);
                     // A previous version discarded this strategy after recording
                     // the very same seven command identities in its settlement.

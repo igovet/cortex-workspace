@@ -107,6 +107,15 @@ never substitutes for a lower target. The audit records it as
 `availability_failover`, with target and fallback tiers and the unavailable
 listed routes, separate from escalation. If none qualifies, routing waits.
 
+**Retries of named workers.** A plan that names an engine or model leaves initial
+selection subject to owner policy. A repeat of the same node in that revision
+keeps the engine, model and escalation level recorded at the previous dispatch.
+The runtime checks eligibility again. If a loss, provider hold or policy change
+would require another model, it records `worker_reassignment_required` for the
+coordinator. Owner requests and applicable pins retain precedence. A new plan
+revision resolves its choices afresh. Nodes set to `auto` retain automatic
+selection and availability failover on retries.
+
 The wildcard `*` pin does not bypass the work-kind list on either the normal or
 the escalated rung, nor for mandatory review and consultation; an off-kind `*`
 pin is ignored and selection proceeds from the listed models. When no model

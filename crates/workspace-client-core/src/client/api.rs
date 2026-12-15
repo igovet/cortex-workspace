@@ -17,6 +17,21 @@ pub struct RequestId(pub u64);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SubscriptionId(pub u64);
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReportRead {
+    pub reader_request: u64,
+    pub execution: ExecutionKey,
+    pub report_id: String,
+    pub cursor: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReportContent {
+    pub title: String,
+    pub content: String,
+    pub next_cursor: Option<String>,
+}
+
 /// Typed client intents. Implementations validate and authorize the selected
 /// operation; this type does not grant remote or native capabilities.
 pub enum ClientRequest {
@@ -35,6 +50,12 @@ pub enum ClientRequest {
     /// A deferring read. Pending inspections can be settled explicitly.
     ProjectFacts {
         scope: ReadScope,
+    },
+    /// Open plan disclosure only. Other product reads request compact progress.
+    PlanFacts {
+        reader_request: u64,
+        execution: ExecutionKey,
+        cursor: Option<u64>,
     },
     SettledProjectFacts {
         scope: ReadScope,
@@ -67,6 +88,7 @@ pub enum ClientRequest {
         task: TaskKey,
         report_id: String,
     },
+    ReportPage(ReportRead),
     LiveSprintGraph {
         sprint: SprintKey,
     },
@@ -116,6 +138,8 @@ pub enum ClientReply {
     DirectorySearch(DirectorySearch),
     FolderListing(FolderListing),
     ReportTitle(ReportTitle),
+    ReportPage(ReportContent),
+    PlanPage(crate::model::TaskPlan),
     /// A validated wire-1 receipt, not a confirmed read. Unlike a native Core
     /// receipt, this may not carry an owner epoch.
     WireReceipt(workspace_protocol::Receipt),

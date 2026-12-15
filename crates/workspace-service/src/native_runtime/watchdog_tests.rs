@@ -239,19 +239,364 @@ async fn a_live_turn_or_a_registered_wait_keeps_the_watchdog_quiet() {
         runtime.scheduling_watchdog("t", &owner).await.unwrap(),
         None
     );
-    write(&runtime, "UPDATE pending_questions SET status='answered'").await;
-    // A write-lease wait recorded by the driver.
+    assert!(firings(&runtime).await.is_empty());
+    runtime.shutdown().await;
+    drop(runtime);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+async fn bind_watchdog_card(runtime: &Runtime, root: &std::path::Path) {
+    let root = root.to_str().unwrap().to_owned();
+    runtime
+        .host
+        .executor
+        .write(move |db| {
+            let at = cortex_core::now();
+            db.execute(
+                "INSERT OR IGNORE INTO workspace_projects VALUES ('project',?,'owner',?,1)",
+                (&root, &at),
+            )?;
+            db.execute(
+                "INSERT INTO acp_host_sessions VALUES ('watchdog-session',?,'t','{}','{}','[]',?,NULL)",
+                (&root, &at),
+            )?;
+            db.execute(
+                "INSERT INTO workspace_tasks(task_id,project_id,description,execution_id,created_at)
+                 VALUES ('watchdog-card','project','Watchdog task','watchdog-run',?)",
+                [&at],
+            )?;
+            db.execute(
+                "INSERT INTO workspace_executions VALUES ('watchdog-run','watchdog-card','t','watchdog-session',1,1,?)",
+                [&at],
+            )?;
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+async fn watchdog_card(
+    runtime: &Runtime,
+    root: &std::path::Path,
+) -> workspace_protocol::read::TaskProjection {
+    let root = root.to_str().unwrap().to_owned();
+    runtime
+        .host
+        .executor
+        .read(move |db| {
+            cortex_core::projections::task_detail(db, "project", &root, "watchdog-card")
+        })
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn stale_scheduling_wait_rechecks_the_write_holder_and_wakes_the_driver() {
+    let root = scratch("stale-write-holding");
+    let runtime = open(&root).await;
+    task(&runtime, "EXECUTING", 0).await;
+    bind_watchdog_card(&runtime, &root).await;
+    runtime
+        .host
+        .executor
+        .publication(|store| {
+            cortex_core::lifecycle::TaskMachine::new(store).create("holder", "Checkout verification", "owner")?;
+            store.write(|db| {
+                db.execute_batch(
+                    "UPDATE runtime_tasks SET state='VERIFYING',revision=1 WHERE task_id='holder';
+                     UPDATE runtime_nodes SET role='worker-backend-dev',scope_json='[\"target.txt\"]'
+                      WHERE task_id='t' AND node_id='b';",
+                )?;
+                let blocker = cortex_core::lifecycle::admission::write_blocker_tx(db, "t")?.unwrap();
+                assert_eq!(blocker["holder_task"], "holder");
+                cortex_core::lifecycle::event_tx(db, "t", "NATIVE_WRITE_CONFLICT_WAITING", blocker)?;
+                Ok(())
+            })
+        })
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
+    let (cancel, cancelled) = watch::channel(false);
+    let (_done, finished) = watch::channel(false);
+    runtime.install_pump("t".into(), cancel, finished).await;
+    let owner = owner(&runtime).await;
+    runtime.scheduling_watchdog("t", &owner).await.unwrap();
+    assert_eq!(count(&runtime, watchdog::STALE_WAIT_EVENT).await, 0);
+    age_events(&runtime, watchdog::IDLE_SECS + 10).await;
+    for _ in 0..2 {
+        assert!(runtime
+            .scheduling_watchdog("t", &owner)
+            .await
+            .unwrap()
+            .is_some());
+    }
+    assert_eq!(count(&runtime, watchdog::STALE_WAIT_EVENT).await, 1);
+    assert!(firings(&runtime).await.is_empty());
+    runtime
+        .host
+        .executor
+        .read(|db| {
+            let payload: String = db.query_row(
+                "SELECT payload_json FROM runtime_events WHERE task_id='t' AND type=?",
+                [watchdog::STALE_WAIT_EVENT],
+                |row| row.get(0),
+            )?;
+            let wait: Value = serde_json::from_str(&payload)?;
+            assert_eq!(wait["kind"], "write_lease");
+            assert_eq!(wait["blocker"]["holder_task"], "holder");
+            assert_eq!(wait["blocker"]["node"], "b");
+            let context = cortex_core::recovery_context::snapshot(db, "t")?;
+            let current = &context["scheduling_wait"];
+            assert_eq!(current["source_event"], wait["source_event"]);
+            assert_eq!(current["blocker"]["holder_task"], "holder");
+            assert!(current["next_step"]
+                .as_str()
+                .unwrap()
+                .contains("rechecks write availability"));
+            let wait_seconds = wait["wait_seconds"].as_i64().unwrap();
+            assert!(wait_seconds >= watchdog::IDLE_SECS);
+            eprintln!("watchdog write-holding test observed wait_seconds={wait_seconds}");
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
+
+    let card = watchdog_card(&runtime, &root).await;
+    let reason = card.wait_reason.as_deref().unwrap();
+    assert!(
+        reason.contains("Checkout verification") && reason.contains(" · 3 min"),
+        "{reason}"
+    );
+    assert_eq!(card.checkout_wait_work_continues(), Some(false));
+    assert!(card
+        .warnings
+        .iter()
+        .any(|warning| warning == "stale_wait_no_active_work"));
+    eprintln!("watchdog projected write blocker: {reason}");
+
+    // Release while the driver is asleep. The watchdog checks live admission
+    // and wakes the driver even before the ordinary idle grace has elapsed.
+    let release_clock = std::time::Instant::now();
+    write(
+        &runtime,
+        "UPDATE runtime_tasks SET state='COMPLETED' WHERE task_id='holder'",
+    )
+    .await;
+    age_events(&runtime, 0).await;
+    {
+        let wake = runtime.wake.notified();
+        tokio::pin!(wake);
+        wake.as_mut().enable();
+        runtime.scheduling_watchdog("t", &owner).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), wake)
+            .await
+            .unwrap();
+        eprintln!(
+            "watchdog release to observed wake: {} ms",
+            release_clock.elapsed().as_millis()
+        );
+    }
+    assert_eq!(firings(&runtime).await, ["wake"]);
+    assert!(!runtime
+        .wait_for_write_holding("t", &owner, runtime.idle_signals(&cancelled), None)
+        .await
+        .unwrap());
+    assert_eq!(count(&runtime, "NATIVE_WRITE_CONFLICT_WAIT_ENDED").await, 1);
+    let card = watchdog_card(&runtime, &root).await;
+    runtime
+        .host
+        .executor
+        .read(|db| {
+            assert!(cortex_core::recovery_context::snapshot(db, "t")?
+                .get("scheduling_wait")
+                .is_none());
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!card
+        .warnings
+        .iter()
+        .any(|warning| warning == "stale_scheduling_wait"));
+    assert!(card.wait_reason.is_none(), "{:?}", card.wait_reason);
+    runtime.shutdown().await;
+    drop(runtime);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn stale_scheduling_wait_names_a_dependency_without_a_producer() {
+    let root = scratch("stale-dependency");
+    let runtime = open(&root).await;
+    task(&runtime, "EXECUTING", 0).await;
+    bind_watchdog_card(&runtime, &root).await;
     write(
         &runtime,
         "INSERT INTO runtime_events(task_id,type,actor,payload_json,created_at)
-         VALUES('t','NATIVE_WRITE_CONFLICT_WAITING','runtime','{}','2026-01-01T00:00:00+00:00')",
+         VALUES('t','WORKER_WAIT_CHANGED','runtime',
+              json_object('wait_id','dep','kind','dependency','status','parked',
+                          'node_id','b','revision',1),'2026-01-01T00:00:00+00:00')",
     )
     .await;
+    age_events(&runtime, watchdog::IDLE_SECS + 10).await;
+    let (cancel, _cancelled) = watch::channel(false);
+    let (_done, finished) = watch::channel(false);
+    runtime.install_pump("t".into(), cancel, finished).await;
+    let owner = owner(&runtime).await;
+    runtime.scheduling_watchdog("t", &owner).await.unwrap();
+    assert_eq!(count(&runtime, watchdog::STALE_WAIT_EVENT).await, 1);
+    assert_eq!(firings(&runtime).await, ["wake"]);
+    runtime
+        .host
+        .executor
+        .read(|db| {
+            let payload: String = db.query_row(
+                "SELECT payload_json FROM runtime_events WHERE task_id='t' AND type=?",
+                [watchdog::STALE_WAIT_EVENT],
+                |row| row.get(0),
+            )?;
+            let wait: Value = serde_json::from_str(&payload)?;
+            assert_eq!(wait["kind"], "dependency");
+            assert_eq!(wait["blocker"]["node"], "b");
+            assert!(wait["blocker"]["producer"].is_null());
+            let context = cortex_core::recovery_context::snapshot(db, "t")?;
+            let current = &context["scheduling_wait"];
+            assert_eq!(current["source_event"], wait["source_event"]);
+            assert_eq!(current["blocker"]["node"], "b");
+            assert!(current["wait_seconds"].as_i64().unwrap() >= watchdog::IDLE_SECS);
+            assert!(current["next_step"]
+                .as_str()
+                .unwrap()
+                .contains("accepted result"));
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
+    let card = watchdog_card(&runtime, &root).await;
+    let reason = card.wait_reason.as_deref().unwrap();
     assert_eq!(
-        runtime.scheduling_watchdog("t", &owner).await.unwrap(),
-        None
+        reason,
+        "Step “b” is waiting for a dependency with no assigned producer · 3 min"
     );
-    assert!(firings(&runtime).await.is_empty());
+    assert!(card
+        .warnings
+        .iter()
+        .any(|warning| warning == "stale_wait_no_active_work"));
+    eprintln!("watchdog projected dependency blocker: {reason}");
+    runtime.shutdown().await;
+    drop(runtime);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn stale_scheduling_wait_releases_only_after_an_accepted_dependency_result() {
+    let root = scratch("stale-dependency-result");
+    let runtime = open(&root).await;
+    task(&runtime, "EXECUTING", 0).await;
+    bind_watchdog_card(&runtime, &root).await;
+    write(
+        &runtime,
+        "UPDATE runtime_nodes SET status='pending',result_json=NULL WHERE task_id='t' AND node_id='a';
+         INSERT INTO runtime_events(task_id,type,actor,payload_json,created_at)
+         VALUES('t','WORKER_WAIT_CHANGED','runtime',
+              json_object('wait_id','dep','kind','dependency','status','parked',
+                 'node_id','b','producer','a','revision',1),'2026-01-01T00:00:00+00:00')",
+    )
+    .await;
+    age_events(&runtime, watchdog::IDLE_SECS + 10).await;
+    runtime
+        .host
+        .executor
+        .write(|db| {
+            watchdog::record_wait_tx(db, "t", unix_seconds())?;
+            // Completion without a bound report does not unblock a parked consumer.
+            db.execute(
+                "UPDATE runtime_nodes SET status='completed' WHERE task_id='t' AND node_id='a'",
+                [],
+            )?;
+            cortex_core::lifecycle::event_tx(db, "t", "NATIVE_TEST_OBSERVATION", json!({}))?;
+            assert!(matches!(
+                watchdog::check(db, "t", unix_seconds())?,
+                watchdog::Check::NotBefore(_)
+            ));
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
+    let blocked = watchdog_card(&runtime, &root).await;
+    assert!(
+        blocked.wait_reason.as_deref().is_some_and(|reason| {
+            reason.contains("Step “b” is waiting for step “a”") && reason.contains(" · 3 min")
+        }),
+        "{:?}",
+        blocked.wait_reason
+    );
+    assert!(blocked
+        .warnings
+        .iter()
+        .any(|warning| warning == "stale_scheduling_wait"));
+
+    let release_clock = std::time::Instant::now();
+    runtime
+        .host
+        .executor
+        .write(|db| {
+            // Seed the same durable binding the dependency decision requires.
+            db.execute(
+                "INSERT INTO reports(id,task_id,kind,filename,created_at)
+             VALUES('report-a','t','worker','report-a.md',?)",
+                [cortex_core::now()],
+            )?;
+            db.execute(
+                "UPDATE runtime_nodes SET result_json=json_object('report_ref','report-a')
+             WHERE task_id='t' AND node_id='a'",
+                [],
+            )?;
+            cortex_core::lifecycle::event_tx(
+                db,
+                "t",
+                "WORKER_COMPLETED",
+                json!({"assignment_ref":"asg-a","result":{"report_ref":"report-a"}}),
+            )?;
+            assert!(matches!(
+                watchdog::check(db, "t", unix_seconds())?,
+                watchdog::Check::Due { attempt: 1, .. }
+            ));
+            assert!(cortex_core::recovery_context::snapshot(db, "t")?
+                .get("scheduling_wait")
+                .is_none());
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
+    let released = watchdog_card(&runtime, &root).await;
+    assert!(released.wait_reason.is_none(), "{:?}", released.wait_reason);
+    assert!(!released.warnings.iter().any(|warning| {
+        matches!(
+            warning.as_str(),
+            "stale_scheduling_wait" | "stale_wait_no_active_work"
+        )
+    }));
+    eprintln!(
+        "Dependency report binding to cleared card {:?}",
+        release_clock.elapsed()
+    );
     runtime.shutdown().await;
     drop(runtime);
     std::fs::remove_dir_all(root).unwrap();

@@ -62,13 +62,35 @@ with `taskIds`, `workerId`, and the recorded `runtimeAttemptId`; omit
 earlier pages. Existing callers without the opt-in still receive activity in
 the bundled roster.
 
+The native client requests `workerSummaryWithEdits: true` on task-scoped
+`product.facts` reads. This also defers activity and keeps each worker
+result's `edits` in first-write order, with added and deleted line totals
+per path for that assignment and attempt. Older services ignore this field
+and return the full roster with the same edit totals.
+
 To read plan progress without node detail, pass `planSummaryOnly: true` to
-`product.facts`. A task with a current plan returns `workerPlan: {revision, done, total}`;
-without the flag, `workerPlan` retains its existing `{revision, note, nodes}`
-shape. Read the full current plan with `workers` for the same project and
-`{taskId, planDetail: true}`. A valid task with no current plan returns null;
-unknown or out-of-project tasks are refused. Clients discard detail once the
-disclosure closes or its revision changes.
+`product.facts`. The summary contains `revision`, `version`, `done` and `total`.
+Read the plan with `workers` for the same project and `{taskId, planDetail: true}`.
+A valid task without any plan steps returns null. Unknown or out-of-project
+tasks are refused. The service also includes detail in `workerPlan` for clients
+that omit the summary flag.
+
+The plan shows completed steps across the task's lifetime alongside current
+work, including review and corrections. A retained completion counts once and
+keeps its original `workerId` and `reportId` when available. `completed` describes
+the recorded step even if its worker is outside the roster window. A correction
+can name earlier steps in `repairOf` and explain the change in `reason`.
+Clients resolve these references against the returned `nodes` by `id`.
+
+The newest 32 changes appear in `history`, each with `id`, `reason`, `removed`
+and `added`. Each `removed` label uses the first 160 characters of the step
+objective immediately before the change, with an ellipsis for longer text.
+If that objective is missing or ambiguous, the label keeps the recorded step
+ID. The `added` IDs link to visible steps.
+When `historyMore` is true, repeat the same detail request with
+the returned `historyCursor`. The next page contains changes strictly older
+than that cursor. Each page carries the same plan steps while `version` is
+unchanged. Discard cached pages when the disclosure closes or the plan changes.
 
 For a compact verification projection, pass `verificationSummaryOnly: true` to
 `product.facts` or `product.read`. Each selected task's `verificationRuns` contains
@@ -213,8 +235,8 @@ and same-user transport. Description, saved settings and checkout choices, reque
 receipt and public outbox commit atomically. Repeating
 the same project/actor/request identity returns its original receipt; a different
 payload returns `payload_conflict`. The receipt means saved draft, never started
-or accepted work. Existing title/queue watchers observe the committed WAL and
-outbox; task deltas use the native read stream above.
+or accepted work. Existing title/queue watchers read committed state and
+outbox updates. Task deltas use the native read stream above.
 
 Starting with wire 1.17, `tasks.create` accepts optional `payload.draftTitle`, a
 string of 1–200 characters. The writer trims surrounding whitespace and refuses
@@ -299,7 +321,7 @@ with a leading paragraph break, so two messages never read as one. Unknown or ov
 explicit, not silently clipped. The shell exposes a closed allowlist; it cannot forward arbitrary methods
 or paths.
 
-**Saved task editor and sprint archive.** These use the local `machine.call` helper; the generated public adapter wire schema is unchanged. `product.task` action `edit` delegates to the adapter's host-only, version-checked draft write. Title, description, attachment bytes and options commit in the draft's SQLite transaction; the helper projects the saved title over auxiliary naming. A stale version or any execution identity refuses editing.
+**Saved task editor and sprint archive.** These use the local `machine.call` helper; the generated public adapter wire schema is unchanged. `product.task` action `edit` delegates to the adapter's host-only, version-checked draft write. Title, description, attachment bytes and options commit in one store transaction. The helper projects the saved title over auxiliary naming. A stale version or any execution identity refuses editing.
 
 Send `product.sprint` with `action: "close"`, `sprintId` and `confirmed: true`. Closure serializes with start admission under the existing machine lock and saves the sprint and its member archives together. A blocked reply names the members in its message (`sprint_close_blocked`, or `rework_pending` if any member has open rework). Reread the board after success: archived drafts remain drafts and carry `previousStatus: "draft"`. A repeat close does not rearchive restored tasks. See [editing and closure](local-task-execution.md#editing-saved-tasks-and-closing-sprints).
 
@@ -466,7 +488,8 @@ version moving, so they are not projections: each read replaces the last one for
 rereads them on a short poll. Owner records (titles, acceptance, Ready to merge, closing, archive,
 sprints, unsent queue and review comments) live in the service's private state as
 `product/<project>.json`, never in a project's `.cortex`. Archive purge now removes the bound runtime and
-adapter rows through journaled cleanup and attempts SQLite space reclamation. Active or unknown executions
+adapter rows through journaled cleanup and reclaims space through the store's
+retention path. Active or unknown executions
 are protected; unmerged work requires the owner decision. See [task execution](local-task-execution.md).
 
 #### Read-only Settings comparison

@@ -157,7 +157,7 @@ pub fn catalogue(role: &str, profile: Option<&str>, stage: Option<&str>) -> Resu
                     continue;
                 }
                 Some("replan_request") => {
-                    tool["description"] = json!("Ask for a new plan when evidence shows that the current decomposition cannot reach the goal even with access_request. Report failing tests, environment issues and incidental work in the result. Independent work continues before replanning. End the turn after acceptance.");
+                    tool["description"] = json!("Request a revision of the remaining work when evidence shows that the current decomposition cannot reach the goal even with access_request. Report failing tests, environment issues and incidental work in the result. Independent work continues before replanning. End the turn after acceptance.");
                     continue;
                 }
                 Some("escalation_request") => {
@@ -385,22 +385,24 @@ pub fn catalogue(role: &str, profile: Option<&str>, stage: Option<&str>) -> Resu
             "name":"handoff_retry",
             "title":"Resolve one scoped worker handoff",
             "annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false},
-            "description":"Resolve exactly one failed execution node after a role handoff or an access failure. For access failures, diagnose whether another currently authorized method can deliver the goal; a refused method alone does not establish that the owner must act. An access retry must state its changed authorized approach in objective; an unchanged objective is refused. Retry it at the current revision when the blocked work fits its existing authority. Check that the previous process and receipts have settled. If a necessary repair instead needs writes outside its scope or the node is read-only, record the reason and paths for ordinary coordinator recovery. This records the need for a revised plan without authorizing the writes. For access diagnosis, replan_reason may also record a necessary different approach within the existing scope. If actual access is indispensable and no authorized alternative meets the goal, use owner_action_reason instead of role or replan_reason. That opens the existing access action without granting access. Independent nodes remain untouched by the handoff.",
+            "description":"Resolve exactly one failed execution node after a role handoff, access failure or network outage. For an outage choose a changed authorized method that avoids the unavailable endpoint, or explain why no such method can meet the goal in wait_reason. Never bypass a provider hold. For access failures, diagnose whether another currently authorized method can deliver the goal; a refused method alone does not establish that the owner must act. An access retry must state its changed authorized approach in objective; an unchanged objective is refused. Retry it at the current revision when the blocked work fits its existing authority. Check that the previous process and receipts have settled. If a necessary repair instead needs writes outside its scope or the node is read-only, record the reason and paths for ordinary coordinator recovery. This records the need for a revised plan without authorizing the writes. For access or outage diagnosis, replan_reason may also record a necessary different approach within the existing scope. If actual access is indispensable and no authorized alternative meets the goal, use owner_action_reason instead of role or replan_reason. That opens the existing access action without granting access. Independent nodes remain untouched by the handoff.",
             "inputSchema":{"type":"object","additionalProperties":false,
                 "required":["request_key","node","previous_assignment","objective","scope"],
                 "oneOf":[
-                    {"required":["role"],"not":{"anyOf":[{"required":["replan_reason"]},{"required":["owner_action_reason"]}]}},
-                    {"required":["replan_reason"],"not":{"anyOf":[{"required":["role"]},{"required":["owner_action_reason"]}]}},
-                    {"required":["owner_action_reason"],"not":{"anyOf":[{"required":["role"]},{"required":["replan_reason"]}]}}
+                    {"required":["role"]},
+                    {"required":["replan_reason"]},
+                    {"required":["owner_action_reason"]},
+                    {"required":["wait_reason"]}
                 ],
                 "properties":{
                     "request_key":{"type":"string","minLength":1,"maxLength":128,"description":"Stable key for this exact handoff proposal. Reuse only to replay the same call."},
                     "node":{"type":"string","minLength":1,"maxLength":128,"description":"Exact failed node id from the recovery capsule."},
                     "previous_assignment":{"type":"string","minLength":1,"maxLength":256,"description":"Exact failed assignment reference for that node."},
-                    "role":{"type":"string","enum":["explorer","general"],"description":"Required for an in-scope retry. Choose the qualified execution base. Omit when recording replan_reason or owner_action_reason."},
-                    "objective":{"type":"string","minLength":1,"maxLength":4000,"description":"Concrete blocked work for the replacement, preserving the original goal. After an access failure, explain the changed authorized approach; an unchanged objective is refused."},
+                    "role":{"type":"string","enum":["explorer","general"],"description":"Required for an in-scope retry. Choose the qualified execution base. Omit when recording a reason instead."},
+                    "objective":{"type":"string","minLength":1,"maxLength":4000,"description":"Concrete blocked work for the replacement, preserving the original goal. After an access failure or outage, explain the changed authorized approach; an unchanged objective is refused."},
                     "scope":{"type":"array","minItems":1,"maxItems":128,"description":"For a retry, a subset of the existing scope. With replan_reason, the project-relative paths that need writes.","items":{"type":"string","minLength":1,"maxLength":512}},
-                    "replan_reason":{"type":"string","minLength":1,"maxLength":1000,"description":"Set when essential writes require a revised plan because they fall outside scope or the node is read-only, or an access diagnosis requires a different plan. Explain the confirmed blocker and changed approach. Omit role and owner_action_reason."},
+                    "replan_reason":{"type":"string","minLength":1,"maxLength":1000,"description":"Set when essential writes require a revised plan because they fall outside scope or the node is read-only, or an access or outage diagnosis requires a different plan. Explain the confirmed blocker and changed approach. Omit role and owner_action_reason."},
+                    "wait_reason":{"type":"string","minLength":1,"maxLength":1000,"description":"Only for a runtime-classified external outage. Explain why the unavailable endpoint is indispensable and no authorized alternative meets the original goal. Omit role and other reasons. The runtime schedules a recheck of the recorded endpoint."},
                     "owner_action_reason":{"type":"string","minLength":1,"maxLength":1000,"description":"Only for a runtime-classified access diagnosis. Explain why the failed operation is indispensable to the original goal and why currently authorized alternatives cannot achieve it. Omit role and replan_reason. This retains the exact failure and opens the existing access wait; it grants no permission."}
                 }
             }
@@ -447,19 +449,49 @@ pub fn catalogue(role: &str, profile: Option<&str>, stage: Option<&str>) -> Resu
                 || active_steering_read(t["name"].as_str().unwrap_or_default())
         });
     }
+    if let Some(context) = tools.iter_mut().find(|t| t["name"] == "task_get_context") {
+        context["inputSchema"]["properties"]["include_plan"] = json!({
+            "type":"boolean",
+            "description":"Set true for the exact current plan alone, with state, revision, digest and locked_nodes. Use this when current_nodes previews are clipped. Read deferred data with read_large_output. A null plan means none was accepted yet. Omit for the normal capsule with node statuses and report references."
+        });
+    }
+    if role == "coordinator" {
+        if let Some(check) = tools
+            .iter_mut()
+            .find(|t| t["name"] == "verification_submit")
+        {
+            let description =
+                &mut check["inputSchema"]["properties"]["verification"]["description"];
+            *description = json!(description.as_str().unwrap_or_default().replace(
+                "submit a new plan instead",
+                "link a repair to the affected step in the current plan"
+            ));
+        }
+        if let Some(replan) = tools.iter_mut().find(|t| t["name"] == "replan_request") {
+            replan["description"] = json!("Request a planning turn to revise remaining work in the same plan when the current decomposition cannot reach the goal. State the reason and the evidence that changed. After verification passes, replan for a check only if the owner requested it or the unchecked change puts the requested result at real risk. Otherwise disclose retained not_run or unverified checks in synthesis_submit.not_verified with their blockers once all outcomes are met. Preserve applicable completed work. End the turn on acceptance. In PLANNING use plan_submit directly.");
+        }
+    }
     if let Some(plan) = tools.iter_mut().find(|t| t["name"] == "plan_submit") {
         let description = plan["description"].as_str().unwrap_or_default();
-        plan["description"] = json!(format!("{description} On plan_inputs_changed, send each read_batches entry to read_batch, reassess the changed inputs and revise the plan before resubmitting."));
+        plan["description"] = json!(format!("{description} Continue one plan throughout the task, including after review and recovery. Read current_nodes and their reports before revising remaining work. Only never-claimed pending steps can be edited in place. Stop running work explicitly when necessary and await settlement. Submit every remaining step, including unchanged pending work. Omitted pending steps are cancelled. Preserve applicable completed steps. The receipt lists retained_execution ids when the runtime reuses exact results. Answer plans, typed sprint outputs, private handoff checks and outcome actions require current assignments. For a repair, identify the affected step, finding and changed input in the objective. A changed assignment under the same id is a successor, not a rewrite of the earlier result. The coordinator owns the work strategy, task ordering and the decision to request an intermediate review. Choose Fast, Collaborative or Deep from the task evidence, assign independent work explicitly, and keep an intermediate review only when it protects a concrete integration risk. The runtime validates permissions, dependencies, resource limits, review requirements and completion evidence; it does not invent a decomposition or replace a coordinator decision. On plan_inputs_changed, send each read_batches entry to read_batch, reassess the changed inputs and revise the plan before resubmitting."));
         let verification =
             &mut plan["inputSchema"]["properties"]["plan"]["properties"]["verification"];
         let description = verification["description"].as_str().unwrap_or_default();
         verification["description"] = json!(format!("{description} Verification protects reviewed source from writes. If the check generates output, explicitly direct it to the verifier's invocation scratch (TMPDIR, expanded by an explicit shell when needed), or use an isolated verification command with a writable output directory. For example, use tsc --noEmit for a type check or tsc --outDir under TMPDIR for an emit check."));
         verification["items"]["items"]["description"] = json!("Literal verification argument. Use the project's documented command, interpreter included. The runtime does not expand environment variables in argv. Use a single-check script for expansion when needed, for example [\"sh\",\"-ec\",\"tsc --outDir \\\"$TMPDIR/dist\\\"\"] for a TypeScript emit check.");
         let properties = &mut plan["inputSchema"]["properties"]["plan"]["properties"];
+        properties["tasks"]["items"]["properties"]["competencies"]["title"] =
+            json!("Technical writing uses documentation");
+        properties["tasks"]["items"]["properties"]["base_sufficiency_reason"]["title"] =
+            json!("required for competencies=[]");
+        let dependencies =
+            &mut properties["tasks"]["items"]["properties"]["dependencies"]["description"];
+        let original = dependencies.as_str().unwrap_or_default();
+        *dependencies = json!(format!("{original} When continuing the same plan, you may reference an omitted completed predecessor by its exact id if the runtime can retain its bound result. Inspect the report before relying on it."));
         properties["tasks"]["items"]["properties"]["required_tools"] = json!({
             "type":"array","minItems":1,"maxItems":16,"uniqueItems":true,
             "items":{"type":"string","pattern":"^[a-z0-9_]+$","minLength":1,"maxLength":64},
-            "description":"List the exact Cortex tool names this execution worker must call, for example project_edit. Omit when no particular tool is essential. Choose a worker with those tools and the needed access. Explorer and read_only workers cannot write. Give workers the input data from coordinator-only reads via context or required_reports. Keep service-owned operations outside worker assignments. This declaration grants no permissions."
+            "description":"List the exact Cortex tool names this execution worker must call, for example project_edit. Omit when no particular tool is essential. The coordinator chooses the worker and its assignment from this requirement. Runtime checks that the selected route advertises the tool and access, then enforces the boundary. Explorer and read_only workers cannot write. Give workers the input data from coordinator-only reads via context or required_reports. Keep service-owned operations outside worker assignments. This declaration grants no permissions."
         });
         let statement =
             &mut properties["outcomes"]["items"]["properties"]["statement"]["description"];
@@ -536,7 +568,7 @@ pub fn catalogue(role: &str, profile: Option<&str>, stage: Option<&str>) -> Resu
         if let Some(question) = tools.iter_mut().find(|t| t["name"] == "ask_question") {
             let kind = json!({
                 "type":"string","enum":["technical"],
-                "description":"Optional. Set technical, with a recommended option, for a purely technical or process choice that you can settle yourself (for example whether to run a full test suite, retry, keep both versions of a conflicting file or pick between equivalent implementations): the runtime applies your recommendation without asking, records the decision as an event the owner sees, and returns it to you. Every worker question reaches your coordinator before the owner; a technical question the runtime may not decide (its wording touches consent or safety) is consulted there first. Omit it for product or scope decisions, and never set it for credentials, deletion, sudo, paid or production actions, Cortex private state or any owner consent: such a question is always asked."
+                "description":"Set technical for an unresolved technical choice that needs the coordinator. Include your recommendation. The coordinator can answer within existing authority or explicitly forward a decision only the owner can make. Omit this marker for product or scope choices, credentials, deletion, sudo, paid or production actions, Cortex private state and owner consent."
             });
             let schema = &mut question["inputSchema"];
             schema["properties"]["decision_kind"] = kind.clone();
@@ -597,7 +629,7 @@ pub fn catalogue(role: &str, profile: Option<&str>, stage: Option<&str>) -> Resu
             plan_tool["inputSchema"]["properties"]["plan"]["properties"]["outcomes"]["items"]
                 ["properties"]["ready_action"] = json!({
                 "type":"object","additionalProperties":false,"required":["repository","issue"],
-                "description":"Close one exact GitHub issue when its single repair node, independent scoped review and every verification command bound to this outcome have current evidence. Only use for an owner-requested early close. Use one repair node whose delivers contains this outcome. The repository must match the checkout's GitHub origin. This declaration grants no authorization.",
+                "description":"Requires review_policy.intermediate=true. Close one exact GitHub issue when its single repair node, independent scoped review and every verification command bound to this outcome have current evidence. Only use for an owner-requested early close. Use one repair node whose delivers contains this outcome. The repository must match the checkout's GitHub origin. This declaration grants no authorization.",
                 "properties":{
                     "repository":{"type":"string","maxLength":140,"pattern":"^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}$","description":"Exact GitHub owner/repository for this issue."},
                     "issue":{"type":"integer","minimum":1,"maximum":2147483647,"description":"Exact GitHub issue number."}
@@ -666,7 +698,7 @@ pub fn catalogue(role: &str, profile: Option<&str>, stage: Option<&str>) -> Resu
             .ok_or(Error::Forbidden)?
             .remove("deferred_by");
         tools.push(json!({"name":"steer_plan",
-            "description":"Amend never-claimed work in the executing plan. Prefer changes for a targeted amendment: the runtime carries all other tasks, outcomes, and verification unchanged. Steering cannot change routing or claimed work; use the task's ordinary planning flow if those must change. Use plan for a full editable replacement, including confirmed outcome exclusions from the live snapshot. Preserve the remaining tasks, dependencies, and verification inputs. Submit the proposal before telling the owner the plan changed. Independent review and verification still run normally.",
+            "description":"Amend never-claimed work in the executing plan. Prefer changes for a targeted amendment: the runtime carries all other tasks, outcomes, and verification unchanged. Steering cannot change routing or claimed work. If running work must stop, use the offered stop tool and await settlement. Link subsequent repairs to the affected steps. Use plan for a full editable replacement, including confirmed outcome exclusions from the live snapshot. Preserve the remaining tasks, dependencies, and verification inputs. Submit the proposal before telling the owner the plan changed. Independent review and verification still run normally.",
             "inputSchema":{"type":"object","additionalProperties":false,
                 "required":["source_request","request_key","expected_plan"],
                 "anyOf":[{"required":["changes"]},{"required":["plan"]}],
@@ -725,7 +757,7 @@ pub fn catalogue(role: &str, profile: Option<&str>, stage: Option<&str>) -> Resu
         tools.retain(|t| active_steering_read(t["name"].as_str().unwrap_or_default()));
         // The channel checks membership against the current packet. This stage
         // catalogue describes the choices for both full and description-only hosts.
-        let strategies = "Use targeted_repair only when stop is review_cycle_limit and available_recovery_strategies explicitly offers it. It reuses the existing plan and applies your guidance in reason to the owned findings. Independent review and mandatory checks still apply. Use repair for a new plan on current routes. escalate_route requests stronger qualified worker routes, consult requests senior advice, and reassign changes the decomposition and requests another qualified coordinator route.";
+        let strategies = "Use targeted_repair only when available_recovery_strategies explicitly offers it for review_findings_require_coordinator or review_cycle_limit. It reuses the existing plan for owned findings. Authorize the displayed repair assignments and evidence requests only if their distribution fits. Explain the correction in reason. To change the distribution choose repair. Independent review and mandatory checks still apply. Use repair to revise remaining work in the same plan on current routes. escalate_route requests stronger qualified worker routes, consult requests senior advice, and reassign changes the decomposition and requests another qualified coordinator route.";
         let guidance = "State the changed hypothesis and how to verify it. Identify the new evidence or changed requirement and which prior result it invalidates. Retain independent completed work. For technical_delivery_scope omit strategy. Only facts.retry=true permits retry. Cite one exact facts.references entry in reason and explain the changed premise and concrete next step in at least four additional words. Otherwise use ask_owner for a specific missing input, access boundary or scope decision. Never offer a retry menu or waive verification.";
         tools.push(json!({
             "name":"runtime_recovery_decide",
@@ -822,8 +854,11 @@ pub fn catalogue(role: &str, profile: Option<&str>, stage: Option<&str>) -> Resu
             let rule = "For an inline shell the runtime cannot verify as a check: cite the original failure as failed, not the exit-0 rerun as passed. The runtime can close only that failure's history when the latest exact rerun has complete output and binds to the submitted checkout or unchanged work set. Describe both runs in the report. Run the real check directly for a verified pass.";
             let description = tool["description"].as_str().unwrap_or_default();
             tool["description"] = json!(format!("{description} {rule}"));
-            let outcome = &mut tool["inputSchema"]["properties"]["checks"]["items"]["properties"]
-                ["outcome"]["description"];
+            let checks = &mut tool["inputSchema"]["properties"]["checks"];
+            checks["title"] = json!("passed/failed require this attempt's command_run or outside_command tool_call_ref. Put project_read and manual observations in the report. Keep blocked checks with blockers.");
+            checks["items"]["properties"]["tool_call_ref"]["title"] =
+                json!("Never empty. For project_read alone use checks=[] unless an actual check was blocked");
+            let outcome = &mut checks["items"]["properties"]["outcome"]["description"];
             let description = outcome.as_str().unwrap_or_default();
             *outcome = json!(format!("{description} {rule}"));
         }
@@ -908,6 +943,15 @@ pub fn catalogue(role: &str, profile: Option<&str>, stage: Option<&str>) -> Resu
     }
     if role == "coordinator" {
         for tool in &mut tools {
+            if tool["name"] == "synthesis_submit" {
+                let gaps = &mut tool["inputSchema"]["properties"]["not_verified"];
+                gaps["items"]["properties"]["item"]["title"] =
+                    json!("Copy each required_not_verified name verbatim from the reconciling capsule, including on the first call");
+                let description = gaps["description"].as_str().unwrap_or_default();
+                gaps["description"] = json!(format!(
+                    "Before submitting, include every required_not_verified name from the current capsule. Check retained reports and runtime limits for additional gaps if the list is clipped or absent. On retry include all_required_not_verified when supplied, keeping recognized entries and adding every missing name. {description}"
+                ));
+            }
             let guidance = match tool["name"].as_str() {
                 Some("user_question_request") => "Write the question and every option label and description in the currently selected chat language. Preserve exact quoted evidence and command arguments.",
                 Some("answer_submit" | "synthesis_submit") => "Write owner-facing prose and any unresolved verification descriptions in the currently selected chat language. Preserve exact quoted evidence, command arguments and evidence identifiers.",
@@ -931,6 +975,7 @@ pub fn catalogue(role: &str, profile: Option<&str>, stage: Option<&str>) -> Resu
             tool["description"] = json!(format!("{description} Use a raw output ID only within your authorized output scope. A citation in a published report does not transfer access. Read the report with read_report for its bounded command summary or other authorized evidence references. When publishing a report, include that summary and any evidence readers can access. For command_status, copy only the structured tool_call_ref supplied for a bound receipt on this channel. When command_reference_available is false, there is no callable reference on the page."));
         }
         if tool["name"] == "result_submit" {
+            describe_result_language(tool);
             let blocker = &mut tool["inputSchema"]["properties"]["blocker"];
             if blocker["properties"]["capability"].is_object() {
                 blocker["if"] = json!({"required":["kind"],"properties":{"kind":{"enum":["tool_unavailable"]}}});
@@ -968,11 +1013,43 @@ pub fn catalogue(role: &str, profile: Option<&str>, stage: Option<&str>) -> Resu
             ""
         };
         let description = report["description"].as_str().unwrap_or_default();
-        report["description"] = json!(format!("{description} Required fields are {required}.{handoff}"));
+        report["description"] = json!(format!(
+            "{description} Required fields are {required}.{handoff}"
+        ));
     }
     describe_batch_members(&mut tools);
     Ok(tools)
 }
+
+// Match native_publication_language::mismatch_field across the resolved worker
+// schemas. Preserve literal evidence and leave fixed blocker enums alone.
+fn describe_result_language(tool: &mut Value) {
+    let description = tool["description"].as_str().unwrap_or_default();
+    tool["description"] = json!(format!(
+        "{description} Write the summary, report and other authored prose in English regardless of the chat language. Preserve exact quotations, paths, commands and identifiers."
+    ));
+    let properties = &mut tool["inputSchema"]["properties"];
+    for path in [
+        "/summary",
+        "/report",
+        "/report_title",
+        "/blocker/properties/detail",
+        "/remaining/items",
+        "/checks/items/properties/name",
+        "/checks/items/properties/blocker",
+        "/checks/items/properties/probe_withdrawn",
+        "/not_covered/items/properties/item",
+        "/not_covered/items/properties/reason",
+        "/findings/items/properties/fix",
+        "/goal_coverage/items/properties/note",
+    ] {
+        if let Some(field) = properties.pointer_mut(path) {
+            let description = field["description"].as_str().unwrap_or_default();
+            field["description"] = json!(format!("{description} Write prose in English."));
+        }
+    }
+}
+
 /// Derive the discriminated member schemas after role and stage narrowing.
 pub fn describe_batch_members(tools: &mut [Value]) {
     const REQUIRED_REPORT: &str = "Required predecessor reports and required report sections must be read with direct read_report calls, including continuation pages. Only optional reports may be batched.";
@@ -1134,6 +1211,21 @@ fn parallel_scope_request_describes_the_worker_checkpoint_only_on_execution() {
 
 #[cfg(test)]
 #[test]
+fn coordinator_replan_distinguishes_check_gaps_from_unfinished_work() {
+    let tools = catalogue("coordinator", None, None).unwrap();
+    let replan = tools
+        .iter()
+        .find(|t| t["name"] == "replan_request")
+        .unwrap();
+    let description = replan["description"].as_str().unwrap();
+    assert!(description.contains("only if the owner requested it"));
+    assert!(description.contains("requested result at real risk"));
+    assert!(description.contains("synthesis_submit.not_verified"));
+    assert!(description.contains("once all outcomes are met"));
+}
+
+#[cfg(test)]
+#[test]
 fn external_job_wait_is_scoped_to_workers_with_project_reads() {
     for (role, profile, stage, expected) in [
         ("worker", Some("worker-general"), Some("execution"), true),
@@ -1242,6 +1334,13 @@ fn plan_advertises_an_explicit_competency_choice() {
         .remove("base_sufficiency_reason");
     input["competencies"] = json!(["database"]);
     assert!(validate(node, &input).is_ok());
+    input["competencies"] = json!(["technical writing"]);
+    assert!(matches!(
+        validate(node, &input),
+        Err(Error::InvalidField {field, reason:"invalid_enum"}) if field == "arguments.competencies[0]"
+    ));
+    input["competencies"] = json!(["documentation"]);
+    validate(node, &input).unwrap();
 }
 
 #[cfg(test)]
@@ -1416,7 +1515,31 @@ fn the_coordinator_requests_a_stronger_route_and_the_runtime_decides() {
 fn plan_submit_advertises_a_valid_example_that_covers_its_outcomes() {
     let tools = catalogue("coordinator", None, None).unwrap();
     let tool = tools.iter().find(|t| t["name"] == "plan_submit").unwrap();
+    let plan_description = tool["description"].as_str().unwrap();
+    assert!(plan_description.contains("Continue one plan"));
+    let context = tools
+        .iter()
+        .find(|t| t["name"] == "task_get_context")
+        .unwrap();
+    let schema = &context["inputSchema"];
+    assert!(validate(schema, &json!({"include_plan":true})).is_ok());
+    assert!(validate(schema, &json!({"include_plan":"yes"})).is_err());
+    assert!(plan_description.contains("coordinator owns the work strategy"));
+    assert!(plan_description.contains("does not invent a decomposition"));
     let fields = &tool["inputSchema"]["properties"]["plan"]["properties"];
+    assert_eq!(
+        fields["execution_mode"]["enum"],
+        json!(["fast", "collaborative", "deep"])
+    );
+    assert_eq!(fields["runtime_fusion"]["type"], json!("boolean"));
+    assert_eq!(
+        fields["review_policy"]["properties"]["intermediate"]["type"],
+        json!("boolean")
+    );
+    let priority = &fields["tasks"]["items"]["properties"]["priority"];
+    assert_eq!(priority["type"], json!("integer"));
+    assert_eq!(priority["minimum"], json!(0));
+    assert_eq!(priority["maximum"], json!(1_000_000));
     let description = fields["outcomes"]["items"]["properties"]["after_verification"]
         ["description"]
         .as_str()
@@ -1435,6 +1558,31 @@ fn plan_submit_advertises_a_valid_example_that_covers_its_outcomes() {
         .contains("retain their original bindings"));
     let example = &tool["inputSchema"]["examples"][0];
     assert!(validate(&tool["inputSchema"], example).is_ok());
+    assert!(plan_description.contains("Always include plan.verification"));
+    let mut missing = example.clone();
+    missing["plan"]
+        .as_object_mut()
+        .unwrap()
+        .remove("verification");
+    assert!(matches!(
+        validate(&tool["inputSchema"], &missing),
+        Err(Error::InvalidField { field, reason: "missing_required_field" })
+            if field == "arguments.plan.verification"
+    ));
+    missing["plan"]["verification"] = Value::Null;
+    assert!(matches!(
+        validate(&tool["inputSchema"], &missing),
+        Err(Error::InvalidField { field, reason: "wrong_type" })
+            if field == "arguments.plan.verification"
+    ));
+    let mut proposal = example.clone();
+    proposal["plan"]["execution_mode"] = json!("fast");
+    proposal["plan"]["runtime_fusion"] = json!(false);
+    proposal["plan"]["review_policy"] = json!({"intermediate":true});
+    proposal["plan"]["tasks"][0]["priority"] = json!(0);
+    assert!(validate(&tool["inputSchema"], &proposal).is_ok());
+    proposal["plan"]["execution_mode"] = json!("direct");
+    assert!(validate(&tool["inputSchema"], &proposal).is_err());
     let plan = &example["plan"];
     for outcome in plan["outcomes"].as_array().unwrap() {
         assert!(
@@ -1527,6 +1675,12 @@ fn live_steering_advertises_targeted_changes_without_promising_replan_fallback()
     // The targeted item schema is closed and never exposes routing fields, so
     // each one the runtime refuses is also rejected before the call is sent.
     let item = &schema["properties"]["changes"]["properties"]["upsert_tasks"]["items"];
+    args["changes"]["upsert_tasks"][0]["priority"] = json!(1_000_000);
+    assert!(validate(schema, &args).is_ok());
+    assert_eq!(
+        item["properties"]["priority"],
+        schema["properties"]["plan"]["properties"]["tasks"]["items"]["properties"]["priority"]
+    );
     assert_eq!(item["additionalProperties"], false);
     for field in [
         "complexity",
@@ -1948,6 +2102,25 @@ mod tests {
     }
 
     #[test]
+    fn project_reads_do_not_supply_command_references() {
+        let tools = catalogue("worker", Some("worker-general"), Some("execution")).unwrap();
+        let submit = tools.iter().find(|t| t["name"] == "result_submit").unwrap();
+        let schema = &submit["inputSchema"];
+        let mut args = json!({
+            "request_key":"submit", "objective_status":"complete", "summary":"Read the file.",
+            "report":"## Evidence\nRead the file with project_read.",
+            "checks":[{"name":"read","outcome":"passed","expected_exit_code":0,"tool_call_ref":""}]
+        });
+        assert!(matches!(
+            validate(schema, &args),
+            Err(Error::InvalidField {field, reason:"string_length"})
+                if field == "arguments.checks[0].tool_call_ref"
+        ));
+        args["checks"] = json!([]);
+        validate(schema, &args).unwrap();
+    }
+
+    #[test]
     fn result_check_argv_accepts_the_execution_argument_bound_without_requiring_it() {
         let tools = catalogue("worker", Some("worker-backend-dev"), Some("execution")).unwrap();
         let submit = tools.iter().find(|t| t["name"] == "result_submit").unwrap();
@@ -1969,6 +2142,57 @@ mod tests {
     }
 
     #[test]
+    fn result_submit_language_guidance_preserves_literal_evidence() {
+        for (profile, stage) in [
+            ("worker-general", "execution"),
+            ("worker-code-reviewer", "review"),
+            ("worker-senior-consultant", "execution"),
+        ] {
+            let tools = catalogue("worker", Some(profile), Some(stage)).unwrap();
+            let result = tools.iter().find(|t| t["name"] == "result_submit").unwrap();
+            let description = result["description"].as_str().unwrap();
+            assert!(description.contains("in English regardless of the chat language"));
+            assert!(description.contains("Preserve exact quotations"));
+            let fields = &result["inputSchema"]["properties"];
+            let checks = &fields["checks"]["items"]["properties"];
+            let english = |field: &Value| {
+                field["description"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("Write prose in English"))
+            };
+            for field in [
+                &fields["summary"],
+                &fields["report"],
+                &fields["report_title"],
+                &fields["blocker"]["properties"]["detail"],
+                &checks["name"],
+                &checks["blocker"],
+            ] {
+                assert!(english(field), "{profile} {field}");
+            }
+            assert_eq!(
+                english(&checks["probe_withdrawn"]),
+                checks["tool_call_ref"].is_object()
+            );
+            assert!(!english(&checks["tool_call_ref"]));
+            if stage == "review" {
+                let gaps = &fields["not_covered"]["items"]["properties"];
+                assert!(english(&gaps["item"]));
+                assert!(english(&gaps["reason"]));
+                assert!(!english(&gaps["blocker"]));
+                assert!(english(&fields["findings"]["items"]["properties"]["fix"]));
+                assert!(english(
+                    &fields["goal_coverage"]["items"]["properties"]["note"]
+                ));
+                assert!(fields.get("remaining").is_none());
+            } else {
+                assert!(english(&fields["remaining"]["items"]));
+                assert!(fields.get("goal_coverage").is_none());
+            }
+        }
+    }
+
+    #[test]
     fn submission_guidance_matches_the_resolved_channel() {
         for (profile, stage) in [
             ("worker-general", "execution"),
@@ -1979,12 +2203,27 @@ mod tests {
             let result = tools.iter().find(|t| t["name"] == "result_submit").unwrap();
             let description = result["description"].as_str().unwrap();
             for field in result["inputSchema"]["required"].as_array().unwrap() {
-                assert!(description.contains(field.as_str().unwrap()), "{profile} {field}");
+                assert!(
+                    description.contains(field.as_str().unwrap()),
+                    "{profile} {field}"
+                );
             }
             assert!(description.contains("report.sections"));
             let checks = &result["inputSchema"]["properties"]["checks"]["items"]["properties"];
-            assert_eq!(description.contains("command_run"), checks["tool_call_ref"].is_object());
-            assert_eq!(description.contains("outside_command"), checks["tool_call_ref"].is_object());
+            assert_eq!(
+                result["inputSchema"]["properties"]["checks"]["title"]
+                    .as_str()
+                    .is_some_and(|title| title.contains("passed/failed require")),
+                checks["tool_call_ref"].is_object()
+            );
+            assert_eq!(
+                description.contains("command_run"),
+                checks["tool_call_ref"].is_object()
+            );
+            assert_eq!(
+                description.contains("outside_command"),
+                checks["tool_call_ref"].is_object()
+            );
             if stage == "review" {
                 assert!(!description.contains("objective_status"));
                 assert!(description.contains("item, reason and blocker"));
@@ -1998,12 +2237,17 @@ mod tests {
             let description = report["description"].as_str().unwrap();
             assert!(description.contains("result_submit with a distinct request_key"));
             for field in report["inputSchema"]["required"].as_array().unwrap() {
-                assert!(description.contains(field.as_str().unwrap()), "{profile} {field}");
+                assert!(
+                    description.contains(field.as_str().unwrap()),
+                    "{profile} {field}"
+                );
             }
         }
         let tools = catalogue("coordinator", None, None).unwrap();
         let description = |name: &str| {
-            tools.iter().find(|t| t["name"] == name).unwrap()["description"].as_str().unwrap()
+            tools.iter().find(|t| t["name"] == name).unwrap()["description"]
+                .as_str()
+                .unwrap()
         };
         assert!(!description("write_report").contains("result_submit"));
         assert!(description("plan_submit").contains("read_batches"));
@@ -2449,11 +2693,14 @@ fn recovery_strategy_selection_is_advertised_on_the_existing_scoped_tool() {
     );
     for description in [&tool["description"], &strategy["description"]] {
         let text = description.as_str().unwrap();
-        assert!(text.contains("targeted_repair only when stop is review_cycle_limit"));
+        assert!(text.contains(
+            "targeted_repair only when available_recovery_strategies explicitly offers it"
+        ));
+        assert!(text.contains("review_findings_require_coordinator or review_cycle_limit"));
         assert!(text.contains("available_recovery_strategies explicitly offers it"));
         assert!(text.contains("reuses the existing plan") && text.contains("owned findings"));
         assert!(text.contains("Independent review and mandatory checks"));
-        assert!(text.contains("repair for a new plan"));
+        assert!(text.contains("repair to revise remaining work in the same plan"));
     }
     let reason = tool["inputSchema"]["properties"]["reason"]["description"]
         .as_str()

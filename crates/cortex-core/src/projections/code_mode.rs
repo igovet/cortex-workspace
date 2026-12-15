@@ -124,14 +124,20 @@ fn linked(db: &Connection, session: &str, call: &str, terminal: bool) -> CoreRes
     else {
         return Ok(vec![]);
     };
-    let window: (Option<String>, Option<String>, Option<String>) = db.query_row(
-        "SELECT (SELECT created_at FROM host_updates WHERE session_id=?1 AND json_valid(update_json)
-            AND json_extract(update_json,'$.toolCallId')=?2 ORDER BY seq LIMIT 1),
-            created_at,json_extract(update_json,'$.status') FROM host_updates WHERE session_id=?1 AND json_valid(update_json)
-            AND json_extract(update_json,'$.toolCallId')=?2 ORDER BY seq DESC LIMIT 1",
-        (session, call),
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-    ).optional()?.unwrap_or_default();
+    let updates = crate::store::journal::tool_updates(db)?;
+    let window: (Option<String>, Option<String>, Option<String>) = db
+        .query_row(
+            &format!(
+                "SELECT (SELECT created_at FROM {updates} WHERE session_id=?1
+            AND tool_call_id=?2 ORDER BY seq LIMIT 1),
+            created_at,json_extract(update_json,'$.status') FROM {updates} WHERE session_id=?1
+            AND tool_call_id=?2 ORDER BY seq DESC LIMIT 1"
+            ),
+            (session, call),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?
+        .unwrap_or_default();
     let (Some(from), last, status) = window else {
         return Ok(vec![]);
     };

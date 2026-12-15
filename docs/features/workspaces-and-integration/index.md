@@ -105,8 +105,10 @@ after every affected file is complete. The runtime checks the original inputs
 again and applies the resolution
 after confirming the resolver exited. Unresolved effects block dependents, review,
 verification and completion. Review and verification bind to the integrated
-state of the intended checkout. An eligible independent reviewer blocked by a
-canonical writer can inspect a verified, read-only snapshot instead. The
+state of the intended checkout. On a supported Git checkout, an independent
+reviewer with an exact, nonempty file lease gets a verified read-only snapshot
+on the first claim, even before a second writer starts. An active canonical
+writer can also trigger a snapshot for a wider review. The
 runtime rechecks the review input before accepting the canonical result.
 Before provisioning a new copy, Cortex checks recorded write paths, command
 changes and review dependencies against the copy’s scope. For an ignored input
@@ -481,8 +483,11 @@ The driver retries the transfer on every release it is woken for (a worker
 exit, a capacity change, an owner action) and otherwise every second, so a
 released file lands on the next pass. While a named holder is still active,
 the scheduling watchdog treats the copy as waiting (`integration_wait`) and
-does not wake or restart the driver, and the task card reads "Waiting for
-«holder title» to finish writing N files".
+does not wake or restart the driver. The Rust projection supplies the fallback
+message "Waiting for «holder title» to finish writing N files". The web task
+card uses the structured holder and file count to show "Waiting for «holder
+title» to release access to N files". A reservation on a parent directory can
+delay the transfer even when the holder never edits the listed files.
 
 When the task then returns to planning, a copy whose accepted result waits only
 for such a busy destination is no checkout question. The plan check records

@@ -55,6 +55,7 @@ pub mod verification_repair;
 pub mod waits;
 pub mod worker_checks;
 pub mod worker_recovery;
+mod worker_retry;
 
 pub const MAX_NODES: usize = 64;
 pub const MAX_REVIEW_CYCLES: usize = 3;

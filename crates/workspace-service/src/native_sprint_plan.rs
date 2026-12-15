@@ -61,30 +61,39 @@ pub(super) async fn execute(
     checkout: Option<Value>,
 ) -> CoreResult<Value> {
     let c = credential;
+    let tools = cortex_engine::schema::catalogue("coordinator", None, None)
+        .map_err(|_| CoreError::Refused("tool_refused"))?;
+    let tool = tools
+        .iter()
+        .find(|t| t["name"] == "sprint_plan_submit")
+        .ok_or(CoreError::Refused("tool_refused"))?;
+    cortex_engine::schema::validate(&tool["inputSchema"], &arguments)
+        .map_err(|_| CoreError::Refused("invalid_arguments"))?;
+    let key = arguments["request_key"]
+        .as_str()
+        .ok_or(CoreError::Refused("invalid_request_key"))?;
+    let inputs = if arguments["final"] != false {
+        crate::native_project::prepare_plan_inputs(
+            &executor,
+            c.clone(),
+            root.clone(),
+            checkout,
+            key.to_owned(),
+        )
+        .await?
+    } else {
+        None
+    };
+    let key = key.to_owned();
     recv(executor.write(move |db| {
         let i = channels::authenticate(db, &c.channel_id, c.secret(), true)?;
         if i.role != "coordinator" {
             return Err(CoreError::Refused("tool_refused"));
         }
-        let tools = cortex_engine::schema::catalogue(&i.role, None, None)
-            .map_err(|_| CoreError::Refused("tool_refused"))?;
-        let tool = tools
-            .iter()
-            .find(|t| t["name"] == "sprint_plan_submit")
-            .ok_or(CoreError::Refused("tool_refused"))?;
-        cortex_engine::schema::validate(&tool["inputSchema"], &arguments)
-            .map_err(|_| CoreError::Refused("invalid_arguments"))?;
-        let key = arguments["request_key"]
-            .as_str()
-            .ok_or(CoreError::Refused("invalid_request_key"))?;
-        if arguments["final"] != false && !is_replay(db, &i.task, &c.channel_id, key)? {
-            if let Some(refusal) = crate::native_project::plan_inputs_refusal(
-                db,
-                &root,
-                &i.task,
-                &c.channel_id,
-                checkout.as_ref(),
-            )? {
+        if arguments["final"] != false && !is_replay(db, &i.task, &c.channel_id, &key)? {
+            if let Some(refusal) =
+                crate::native_project::commit_plan_inputs(db, &root, &i, &c.channel_id, inputs)?
+            {
                 return Ok(refusal);
             }
         }

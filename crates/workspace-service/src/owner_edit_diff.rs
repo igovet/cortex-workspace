@@ -1,6 +1,6 @@
 //! An owner reads one successful project write by receipt. Checkout contents are never a historical source.
-use cortex_core::{CoreError, CoreResult, Store};
-use rusqlite::{params, Connection, OptionalExtension};
+use cortex_core::{store::journal, CoreError, CoreResult, Store};
+use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -150,6 +150,23 @@ fn missing() -> CoreError {
     CoreError::Refused("edit_receipt_unavailable")
 }
 
+fn edit_arguments(
+    db: &Connection,
+    session: &str,
+    seq: i64,
+    raw: String,
+) -> CoreResult<Option<Value>> {
+    let raw = journal::resolve(db, session, seq, "update", raw)?;
+    if raw.len() > PATCH_BYTES {
+        return Ok(None);
+    }
+    let mut update: Value = serde_json::from_str(&raw)?;
+    Ok(update
+        .pointer_mut("/rawInput/arguments")
+        .filter(|args| args.is_object())
+        .map(Value::take))
+}
+
 pub(crate) fn read(store: &Store, project: &str, params: &Value) -> CoreResult<Value> {
     let request: Read = serde_json::from_value(params.clone()).map_err(|_| missing())?;
     if !public_path(&request.path) || request.task_id.is_empty() || request.task_id.len() > 256 {
@@ -206,17 +223,24 @@ fn load(db: &Connection, project: &str, p: &Read) -> CoreResult<Option<Patch>> {
     let [(session, task, channel)] = bindings.as_slice() else {
         return Err(missing());
     };
-    let call_input: Option<String> = if let Some(call) = call {
-        db.query_row("SELECT json_extract(update_json,'$.rawInput.arguments') FROM host_updates
-            WHERE session_id=?1 AND json_valid(update_json) AND json_extract(update_json,'$.toolCallId')=?2 AND length(CAST(update_json AS BLOB))<=2097152 AND json_extract(update_json,'$.rawInput.arguments.path')=?3 AND json_type(update_json,'$.rawInput.arguments.request_key')='text' LIMIT 1",
-            params![session,call,p.path],|r|r.get(0)).optional()?
-    } else {
-        None
-    };
-    let call_args: Option<Value> = call_input
-        .as_deref()
-        .map(serde_json::from_str)
-        .transpose()?;
+    let mut call_args = None;
+    if let (Some(call), Some(session)) = (call, session.as_deref()) {
+        let updates = cortex_core::store::journal::tool_updates(db)?;
+        let mut q = db.prepare(&format!(
+            "SELECT seq,update_json FROM {updates}
+            WHERE session_id=?1 AND json_valid(update_json) AND tool_call_id=?2
+              AND json_extract(update_json,'$.rawInput.arguments.path')=?3
+              AND json_type(update_json,'$.rawInput.arguments.request_key')='text'"
+        ))?;
+        let mut rows = q.query((session, call, &p.path))?;
+        while let Some(row) = rows.next()? {
+            call_args = edit_arguments(db, session, row.get(0)?, row.get(1)?)?
+                .filter(|args| args["path"] == p.path && args["request_key"].is_string());
+            if call_args.is_some() {
+                break;
+            }
+        }
+    }
     let call_key = call_args.as_ref().and_then(|v| v["request_key"].as_str());
     if call.is_some() && call_key.is_none() {
         return Err(missing());
@@ -282,26 +306,38 @@ fn find_arguments(
     digest: &str,
     call: Option<&str>,
 ) -> CoreResult<Option<Value>> {
-    let mut q = db.prepare("SELECT json_extract(h.update_json,'$.rawInput.arguments')
-        FROM workspace_executions x JOIN host_updates h ON h.session_id=x.acp_session_id
+    let updates = cortex_core::store::journal::tool_updates(db)?;
+    let mut q = db.prepare(&format!(
+        "SELECT h.session_id,h.seq,h.update_json
+        FROM workspace_executions x JOIN {updates} h ON h.session_id=x.acp_session_id
         WHERE x.runtime_task_id=?1 AND json_valid(h.update_json)
-          AND json_extract(h.update_json,'$.toolCallId')>=?2 AND json_extract(h.update_json,'$.toolCallId')<?3
-          AND json_extract(h.update_json,'$.rawInput.arguments.request_key')=?4 AND length(CAST(h.update_json AS BLOB))<=?5
-          AND (?6 IS NULL OR json_extract(h.update_json,'$.toolCallId')=?6) LIMIT 8")?;
+          AND h.tool_call_id>=?2 AND h.tool_call_id<?3
+          AND json_extract(h.update_json,'$.rawInput.arguments.request_key')=?4
+          AND (?5 IS NULL OR h.tool_call_id=?5)"
+    ))?;
     let mut rows = q.query(params![
         task,
         format!("{attempt}:"),
         format!("{attempt};"),
         key,
-        PATCH_BYTES as i64,
         call
     ])?;
+    let mut candidates = 0;
     while let Some(row) = rows.next()? {
-        let args: Value = serde_json::from_str(&row.get::<_, String>(0)?)?;
+        let session: String = row.get(0)?;
+        let Some(args) = edit_arguments(db, &session, row.get(1)?, row.get(2)?)?
+            .filter(|args| args["request_key"] == key)
+        else {
+            continue;
+        };
         if crate::native_project::digest(&serde_json::to_vec(&json!(["project_edit", &args]))?)
             == digest
         {
             return Ok(Some(args));
+        }
+        candidates += 1;
+        if candidates == 8 {
+            break;
         }
     }
     Ok(None)
@@ -357,7 +393,7 @@ mod tests {
             INSERT INTO trusted_channels VALUES ('run','channel','attempt');
             CREATE TABLE runtime_events(id,type,task_id,payload_json);
             CREATE TABLE runtime_requests(task_id,actor,operation,request_key,digest,result_json);
-            CREATE TABLE host_updates(session_id,update_json);",
+            CREATE TABLE host_updates(session_id,seq,update_json);",
         )
         .unwrap();
         let mut req = Read {
@@ -386,8 +422,9 @@ mod tests {
             .unwrap();
             db.execute("INSERT INTO runtime_requests VALUES ('run','channel','project_edit',?1,?2,?3)",params![key,digest,json!({"complete":true,"reply":{"structuredContent":{"outcome":"written","path":"src/a","sha256":sha,"diff":"---","diff_truncated":true}}}).to_string()]).unwrap();
             db.execute(
-                "INSERT INTO host_updates VALUES ('session',?1)",
-                [
+                "INSERT INTO host_updates VALUES ('session',?1,?2)",
+                params![
+                    id,
                     json!({"toolCallId":format!("attempt:edit{id}"),"rawInput":{"arguments":args}})
                         .to_string(),
                 ],

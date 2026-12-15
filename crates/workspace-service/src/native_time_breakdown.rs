@@ -21,12 +21,13 @@
 //! outrank running because a worker blocked on a permission is not working. A wait that
 //! no event closed ends at the next recorded stop, pause or recovery. Counts come from
 //! the same events. A task with more than [`LIMIT`] relevant events is marked truncated.
-//! The result is cached per task and last event; a hit only extends the open category.
+//! The result is cached per store, task and last event; a hit only extends the open category.
 use super::progress::{Event, AT_MS};
-use cortex_core::CoreResult;
+use cortex_core::{store::database_path, CoreResult};
 use rusqlite::Connection;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
 const LIMIT: usize = 20_000;
@@ -615,7 +616,7 @@ pub(crate) fn compute(created: i64, events: &[Event], now: i64, truncated: bool)
     }
 }
 
-type CacheKey = (String, String);
+type CacheKey = (PathBuf, String);
 fn cache() -> &'static Mutex<HashMap<CacheKey, (i64, Breakdown)>> {
     static CACHE: OnceLock<Mutex<HashMap<CacheKey, (i64, Breakdown)>>> = OnceLock::new();
     CACHE.get_or_init(Default::default)
@@ -628,9 +629,9 @@ pub(crate) fn read(db: &Connection, task: &str, now: i64) -> CoreResult<Breakdow
         [task],
         |r| r.get(0),
     )?;
-    let key = (db.path().unwrap_or("").to_owned(), task.to_owned());
-    if let Ok(cached) = cache().lock() {
-        if let Some((_, b)) = cached.get(&key).filter(|(at, _)| *at == last) {
+    let key = database_path(db).map(|p| (p, task.to_owned()));
+    if let (Some(key), Ok(cached)) = (&key, cache().lock()) {
+        if let Some((_, b)) = cached.get(key).filter(|(at, _)| *at == last) {
             return Ok(b.extended(now));
         }
     }
@@ -663,7 +664,7 @@ pub(crate) fn read(db: &Connection, task: &str, now: i64) -> CoreResult<Breakdow
     let truncated = events.len() > LIMIT;
     events.truncate(LIMIT);
     let computed = compute(created, &events, now, truncated);
-    if let Ok(mut cached) = cache().lock() {
+    if let (Some(key), Ok(mut cached)) = (key, cache().lock()) {
         if cached.len() >= CACHE_ENTRIES {
             cached.clear();
         }
@@ -965,7 +966,7 @@ mod tests {
     }
 
     #[test]
-    fn reading_a_store_matches_the_pure_projection_and_reuses_the_cache() {
+    fn reading_a_store_matches_the_pure_projection() {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(include_str!("../../cortex-core/src/store/schema.sql"))
             .unwrap();

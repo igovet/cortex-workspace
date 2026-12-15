@@ -1295,6 +1295,19 @@ pub fn propose_replan_tx(
             }
             receipt
         } else {
+            // A worker requesting its own handoff ends its turn. A planning
+            // request cannot stand in for stopping any other live assignment.
+            if db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM runtime_nodes n
+                 WHERE n.task_id=?1 AND n.revision=?2 AND n.status='running'
+                   AND NOT EXISTS(SELECT 1 FROM trusted_channels c
+                     WHERE c.task_id=n.task_id AND c.channel_id=?3 AND c.role='worker'
+                       AND c.assignment_id=n.assignment_ref AND c.revoked_at IS NULL))",
+                (task, revision, actor),
+                |r| r.get::<_, bool>(0),
+            )? {
+                return refuse("active_plan_node_already_claimed");
+            }
             if matches!(state, TaskState::Executing | TaskState::Reviewing)
                 && super::stall::obstacle_pending(db, task)?
             {

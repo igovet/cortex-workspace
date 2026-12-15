@@ -1,5 +1,11 @@
 [
   {
+    "name": "history_jsonl_progress",
+    "type": "table",
+    "tbl_name": "history_jsonl_progress",
+    "sql": "CREATE TABLE history_jsonl_progress(\n        kind TEXT PRIMARY KEY, session_id TEXT NOT NULL, seq INTEGER NOT NULL,\n        complete INTEGER NOT NULL) WITHOUT ROWID"
+  },
+  {
     "name": "external_job_poll_checkpoints",
     "type": "table",
     "tbl_name": "external_job_poll_checkpoints",

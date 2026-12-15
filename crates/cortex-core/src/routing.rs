@@ -219,6 +219,38 @@ pub fn evidence(db: &Connection, task: &str, root: &Path) -> CoreResult<Evidence
     Ok(result)
 }
 
+/// A named worker choice delegates initial resolution to the owner's policy.
+/// Within that revision a retry keeps the actual model and escalation level.
+/// Never take this binding from the plan or another node's dispatch.
+pub fn bind_worker_retry(
+    db: &Connection,
+    task: &str,
+    node: &mut Value,
+    revision: i64,
+) -> CoreResult<()> {
+    let Some(fields) = node.as_object_mut() else {
+        return Err(crate::CoreError::Refused("invalid_plan_node"));
+    };
+    fields.remove("retry_route");
+    if node["model"].as_str().is_none_or(|model| model == "auto") {
+        return Ok(());
+    }
+    let prior = db.query_row(
+        "SELECT coalesce(json_extract(payload_json,'$.route_engine'),json_extract(payload_json,'$.engine')),
+                json_extract(payload_json,'$.model'),json_extract(payload_json,'$.decision.escalated')
+           FROM runtime_events WHERE task_id=? AND type='NATIVE_ROUTE_SELECTED'
+             AND json_extract(payload_json,'$.node')=? AND json_extract(payload_json,'$.revision')=?
+           ORDER BY id DESC LIMIT 1",
+        (task, node["id"].as_str(), revision),
+        |r| Ok(json!({"engine":r.get::<_,Option<String>>(0)?,"model":r.get::<_,Option<String>>(1)?,
+            "escalated":r.get::<_,Option<bool>>(2)?.unwrap_or(false)})),
+    ).optional()?;
+    if let Some(route) = prior {
+        node["retry_route"] = route;
+    }
+    Ok(())
+}
+
 /// Engine of the previous dispatch of `node` within plan `revision`, if any. A node
 /// id reused by a later revision (a replan) or a later review cycle (the cycle is
 /// part of the `_review_`/`_fix_` id) has no previous dispatch, so it is not routed

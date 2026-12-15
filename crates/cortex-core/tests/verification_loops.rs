@@ -690,46 +690,59 @@ fn a_repeated_failing_scenario_owes_a_diagnosis_and_another_test_does_not() {
     assert_eq!(state(&s), "PLANNING");
 }
 
-/// Defect 14: the coordinator could resubmit the identical verification on an
-/// unchanged project forever. One identical resubmission (a possible flake) is
-/// accepted; another with nothing changed since is refused `verification_unchanged`.
 #[test]
-fn an_identical_verification_on_unchanged_work_is_refused_after_one_rerun() {
+fn an_unrouted_verification_requires_a_changed_input_before_another_run() {
+    use lifecycle::verification_repair;
     let (_p, s, o, e) = setup();
-    s.write(|db| {
-        db.execute(
-            "UPDATE runtime_tasks SET state='VERIFYING' WHERE task_id='t'",
-            [],
-        )?;
-        Ok(())
-    })
-    .unwrap();
+    verifying(&s);
     let same = json!({"verification":[["cargo","test"]]});
     verify(&s, &o, &e, "first", 1);
-    s.write(|db| submit_verification_tx(db, "t", "coordinator", "again-1", &same))
-        .unwrap();
-    // A renewed automatic budget is an owner input for the no-progress guard (with an
-    // unchanged digest it would already have stopped the task at the second failure), but
-    // not a change of the project, so the identical resubmission is still refused below.
-    s.write(|db| {
-        lifecycle::event_tx(db, "t", "AUTOMATIC_CAP_RENEWED", json!({}))?;
-        Ok(())
-    })
-    .unwrap();
-    verify(&s, &o, &e, "second", 1);
     assert_eq!(
-        s.write(|db| submit_verification_tx(db, "t", "coordinator", "again-2", &same))
+        s.write(|db| submit_verification_tx(db, "t", "coordinator", "unchanged", &same))
             .unwrap_err()
             .code(),
         "verification_unchanged"
     );
-    // A worker command since (the environment may have changed) allows it again.
     s.write(|db| {
+        let context = cortex_core::recovery_context::snapshot(db, "t")?;
+        let route = &context["verification_failure"]["targeted_repairs"][0];
+        assert_eq!(route["reason"], "no_failing_file");
+        assert_eq!(route["detail"]["argv"], same["verification"][0]);
+        assert_eq!(route["detail"]["receipt_ref"], "first");
+        lifecycle::event_tx(db, "t", "AUTOMATIC_CAP_RENEWED", json!({}))?;
         lifecycle::event_tx(
             db,
             "t",
             "NATIVE_COMMAND_STARTED",
             json!({"ref":"native-command:x","channel_id":"ch_1","argv":["cargo","fetch"]}),
+        )?;
+        assert!(verification_repair::diagnosis_recheck(
+            db,
+            "t",
+            &same["verification"],
+            e.project_digest.as_deref(),
+        )?
+        .unwrap()["changed_input"]
+            .is_null());
+        let changed = "b".repeat(64);
+        let recheck =
+            verification_repair::diagnosis_recheck(db, "t", &same["verification"], Some(&changed))?
+                .unwrap();
+        assert_eq!(recheck["verification_event"], route["verification_event"]);
+        assert_eq!(recheck["changed_input"]["checkout_digest"], changed);
+        assert!(verification_repair::diagnosis_recheck(
+            db,
+            "t",
+            &same["verification"],
+            e.project_digest.as_deref(),
+        )?
+        .unwrap()["changed_input"]
+            .is_null());
+        lifecycle::event_tx(
+            db,
+            "t",
+            "NATIVE_PROJECT_WRITTEN",
+            json!({"path":"src/lib.rs"}),
         )?;
         Ok(())
     })
@@ -739,10 +752,131 @@ fn an_identical_verification_on_unchanged_work_is_refused_after_one_rerun() {
     assert_eq!(state(&s), "VERIFYING");
 }
 
+#[test]
+fn incomplete_verification_preserves_the_receipt_and_blocks_unchanged_rerun() {
+    let (_p, s, o, e) = setup();
+    verifying(&s);
+    s.write(|db| {
+        retain_check_tx(
+            db,
+            "t",
+            &o,
+            "incomplete",
+            &["cargo".into(), "test".into()],
+            &CommandObservation {
+                complete: false,
+                exit_code: None,
+                receipt_ref: "incomplete".into(),
+            },
+            &e,
+        )?;
+        assert!(!record_verification_tx(
+            db,
+            "t",
+            &["incomplete".into()],
+            &e
+        )?);
+        let context = cortex_core::recovery_context::snapshot(db, "t")?;
+        let route = &context["verification_failure"]["targeted_repairs"][0];
+        assert_eq!(route["reason"], "incomplete_check");
+        assert_eq!(
+            route["detail"]["observations"][0]["receipt_ref"],
+            "incomplete"
+        );
+        assert_eq!(route["detail"]["observations"][0]["complete"], false);
+        Ok(())
+    })
+    .unwrap();
+    assert!(events(&s, "VERIFICATION_PASSED").is_empty());
+    assert_eq!(
+        s.write(|db| submit_verification_tx(
+            db,
+            "t",
+            "coordinator",
+            "again",
+            &json!({"verification":[["cargo","test"]]})
+        ))
+        .unwrap_err()
+        .code(),
+        "verification_unchanged",
+    );
+}
+
+#[test]
+fn unowned_verification_failure_is_assigned_from_the_retained_original_failure() {
+    assign_diagnosis("unassigned/a.rs", "unowned_files", "debugging");
+}
+
+#[test]
+fn an_owned_failure_can_be_assigned_to_qa_by_the_coordinator() {
+    assign_diagnosis("src/a.rs", "coordinator_diagnosis", "testing");
+}
+
+fn assign_diagnosis(file: &str, reason: &str, competency: &str) {
+    use cortex_core::{
+        channels::{self, Principal},
+        scheduler::{claim_ready_tx, policy::NativePolicy},
+    };
+
+    let (_p, s, o, e) = setup();
+    s.write(|db| {
+        db.execute(
+            "UPDATE runtime_tasks SET plan_json=json_set(plan_json,'$.tasks',json(?)) WHERE task_id='t'",
+            [json!([{"id":"work"}]).to_string()],
+        )?;
+        Ok(())
+    }).unwrap();
+    verifying(&s);
+    retain_output(&s, "failed-check", &BROKEN_OUTPUT.replace("src/a.rs", file));
+    verify(&s, &o, &e, "failed-check", 1);
+    let original = events(&s, "VERIFICATION_FAILED");
+    assert!(events(&s, "VERIFICATION_REPAIR_ASSIGNED").is_empty());
+    assert_eq!(state(&s), "PLANNING");
+    s.write(|db| {
+        let context = cortex_core::recovery_context::snapshot(db, "t")?;
+        let route = &context["verification_failure"]["targeted_repairs"][0];
+        assert_eq!(route["reason"], reason);
+        assert_eq!(route["verification_event"], context["verification_failure"]["event"]);
+        assert_eq!(route["detail"]["files"], json!([file]));
+        assert_eq!(route["detail"]["receipt_ref"], "failed-check");
+        assert!(route["instruction"].is_string());
+        let recheck = lifecycle::verification_repair::diagnosis_recheck(
+            db, "t", &json!([route["detail"]["argv"]]), e.project_digest.as_deref(),
+        )?.expect("the same command is bound to the failure");
+        assert!(recheck["changed_input"].is_null());
+        let coordinator = channels::issue_tx(db, "t", &o, Principal::Coordinator)?;
+        let plan = with_goal(&json!({
+            "tasks":[{
+                "id":"diagnose","role":"general",
+                "objective":format!("Diagnose the failure retained in verification event {} and repair its cause.",route["verification_event"]),
+                "dependencies":[],"scope":route["detail"]["files"],"competencies":[competency]
+            }],
+            "verification":[route["detail"]["argv"]]
+        }));
+        let accepted = lifecycle::plan::accept_tx(db, "t", &coordinator.channel_id, "diagnose", &plan)?;
+        assert_eq!(accepted["revision"], 2);
+        execution_baseline_tx(db, "t", &e)?;
+        let claims = claim_ready_tx(db, "t", &o, "native-host", &NativePolicy::default())?;
+        assert_eq!(claims.len(), 1);
+        assert_eq!(lifecycle::plan::assignment_competencies(db, "t", &claims[0])?, [competency]);
+        let assignment: (String, String, String) = db.query_row(
+            "SELECT node_id,role,scope_json FROM runtime_nodes
+             WHERE task_id='t' AND revision=2 AND status='running' AND assignment_ref=?",
+            [&claims[0]],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        assert_eq!(assignment, ("diagnose".into(), "worker-general".into(), route["detail"]["files"].to_string()));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(state(&s), "EXECUTING");
+    assert_eq!(events(&s, "VERIFICATION_FAILED"), original);
+    assert!(events(&s, "VERIFICATION_PASSED").is_empty());
+}
+
 /// Owner store t_68e007df: a gate that cannot pass until someone outside acts failed
 /// three times on one checkout digest and every failure replanned. The second identical
-/// failure now stops replanning (`VERIFICATION_NO_PROGRESS`) and the task waits on the
-/// owner's question instead of planning again.
+/// failure stops replanning and requests a changed strategy from the coordinator.
 #[test]
 fn the_same_failure_on_an_unchanged_project_stops_replanning_at_the_second_failure() {
     let (_p, s, o, e) = setup();
@@ -777,9 +911,11 @@ fn the_same_failure_on_an_unchanged_project_stops_replanning_at_the_second_failu
     assert_eq!(stopped[0]["rule"], "same_state");
     assert_eq!(stopped[0]["commands"], json!(["cargo test"]));
     assert_eq!(stopped[0]["digest"], "a".repeat(64));
-    // The guard stages an authored delivery decision without another repair.
-    assert_eq!(state(&s), "WAITING_USER");
-    assert_eq!(events(&s, "OWNER_ROUTING_QUESTION_REQUESTED").len(), 1);
+    assert_eq!(state(&s), "RECOVERING");
+    assert!(events(&s, "OWNER_ROUTING_QUESTION_REQUESTED").is_empty());
+    let pending = events(&s, "AUTOMATIC_CONTINUATION");
+    assert_eq!(pending[0]["strategy_owner"], "coordinator");
+    assert_eq!(pending[0]["no_progress"], stopped[0]);
     assert!(events(&s, "USER_QUESTION_REQUESTED").is_empty());
 }
 
@@ -1263,10 +1399,7 @@ fn verifying(s: &Store) {
     .unwrap();
 }
 
-/// A plan-supplied command that fails the same way on the task's base revision is a
-/// broken verifier: the failure goes to the coordinator with the instruction to fix the
-/// verifier, and no branch repairs the product for it. Without that record the same
-/// failure is a targeted repair of the owning branch.
+/// A matching base failure is diagnostic evidence, not a cause or repair decision.
 #[test]
 fn a_verifier_that_fails_identically_on_the_base_goes_to_the_coordinator() {
     use cortex_core::lifecycle::verification_repair as repair;
@@ -1314,32 +1447,20 @@ fn a_verifier_that_fails_identically_on_the_base_goes_to_the_coordinator() {
         events(&s, "VERIFIER_BASE_CHECKED")[0]["verdict"],
         "identical"
     );
-    let broken = events(&s, "VERIFIER_BROKEN");
-    assert_eq!(broken.len(), 1);
-    assert_eq!(broken[0]["argv"], argv);
-    assert_eq!(broken[0]["base"], "b".repeat(40));
-    assert!(broken[0]["fingerprint"].as_str().unwrap().len() >= 16);
-
-    // The same failure again: not a branch repair, the coordinator is told.
+    assert!(events(&s, "VERIFIER_BROKEN").is_empty());
+    let base = events(&s, "VERIFIER_BASE_CHECKED");
+    assert_eq!(base[0]["argv"], argv);
+    assert_eq!(base[0]["base"], "b".repeat(40));
+    assert!(base[0]["fingerprint"].as_str().unwrap().len() >= 16);
     retain_output(&s, "c2", BROKEN_OUTPUT);
     verify(&s, &o, &e, "c2", 1);
     assert!(events(&s, "VERIFICATION_REPAIR_ASSIGNED").is_empty());
-    let unrouted = events(&s, "VERIFICATION_REPAIR_UNROUTED");
-    assert_eq!(unrouted.len(), 1);
-    assert_eq!(unrouted[0]["reason"], "verifier_broken");
-    assert_eq!(unrouted[0]["detail"]["commands"], json!([argv]));
-    assert!(unrouted[0]["detail"]["instruction"]
-        .as_str()
-        .unwrap()
-        .contains("verifier itself is broken"));
     s.read(|db| {
         let context = cortex_core::recovery_context::snapshot(db, "t")?;
-        let repairs = &context["verification_failure"]["targeted_repairs"];
-        assert_eq!(repairs[0]["reason"], "verifier_broken", "{context}");
-        assert!(repairs[0]["instruction"]
-            .as_str()
-            .unwrap()
-            .contains("do not change the product"));
+        let detail = &context["verification_failure"]["targeted_repairs"][0]["detail"];
+        assert_eq!(detail["matching_base_failure"], true);
+        assert_eq!(detail["receipt_ref"], "c2");
+        assert_eq!(detail["argv"], argv);
         Ok(())
     })
     .unwrap();
@@ -1348,10 +1469,8 @@ fn a_verifier_that_fails_identically_on_the_base_goes_to_the_coordinator() {
     assert_eq!(failed[0]["failure_classes"][0]["class"], "unclassified");
 }
 
-/// A different failure of a command recorded as broken (the verifier was fixed and now
-/// shows another failure) is judged on its own.
 #[test]
-fn a_changed_failure_of_a_broken_verifier_is_not_the_recorded_breakage() {
+fn a_different_failure_does_not_inherit_the_base_match() {
     use cortex_core::lifecycle::verification_repair as repair;
     let (_p, s, o, e) = setup();
     verifying(&s);
@@ -1372,9 +1491,10 @@ fn a_changed_failure_of_a_broken_verifier_is_not_the_recorded_breakage() {
     .unwrap();
     retain_output(&s, "d1", BROKEN_OUTPUT);
     verify(&s, &o, &e, "d1", 1);
-    assert!(events(&s, "VERIFICATION_REPAIR_UNROUTED")
-        .iter()
-        .all(|e| e["reason"] != "verifier_broken"));
+    assert_eq!(
+        events(&s, "VERIFICATION_REPAIR_UNROUTED")[0]["detail"]["matching_base_failure"],
+        false
+    );
 }
 
 /// Three independently reviewed snapshots, eleven passes and the same failing
@@ -1474,6 +1594,14 @@ fn repeated_exclusive_memory_pressure_preserves_the_suite_and_requests_diagnosis
                 let open = diagnosis::open(db, "t")?.unwrap();
                 let node = diagnosis::node(&open);
                 assert_eq!(node["read_only"], true);
+                assert_eq!(
+                    open["observations"][0]["receipt_ref"],
+                    format!("{run}:11:rerun")
+                );
+                assert!(node["objective"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&format!("{run}:11:rerun")));
                 assert!(node["objective"]
                     .as_str()
                     .unwrap()
@@ -1518,4 +1646,57 @@ fn a_flaky_test_and_its_rerun_are_recorded_with_their_class() {
     assert_eq!(flaky["scenarios"][0], "test a::b :: assertion failed");
     assert!(events(&s, "VERIFICATION_REPAIR_ASSIGNED").is_empty());
     assert_eq!(state(&s), "VERIFYING");
+}
+
+#[test]
+fn flaky_context_requires_one_matching_pass_in_the_failed_suite() {
+    use cortex_core::lifecycle::{event_tx, verification_repair::record_flaky_tx};
+    let (_p, store, _owner, _evidence) = setup();
+    verifying(&store);
+    let argv = json!(["cargo", "test"]);
+    store
+        .write(|db| {
+            let pair = || record_flaky_tx(db, "t", &argv, &json!("first"), &json!("retry"), &[]);
+            let check = json!({"argv":argv,"revision":1,"revision_digest":"source",
+            "receipt_ref":"retry","complete":true,"exit_code":0});
+            let view = |check: Value| -> cortex_core::CoreResult<Value> {
+                event_tx(
+                    db,
+                    "t",
+                    "VERIFICATION_FAILED",
+                    json!({
+                        "revision":1,"revision_digest":"source",
+                        "checks":[check,{"argv":["cargo","build"],"complete":true,"exit_code":1}]
+                    }),
+                )?;
+                Ok(
+                    cortex_core::recovery_context::snapshot(db, "t")?["verification_failure"]
+                        ["flaky_tests"]
+                        .clone(),
+                )
+            };
+            for (field, value) in [
+                ("receipt_ref", json!("different")),
+                ("argv", json!(["other"])),
+                ("revision", json!(2)),
+                ("revision_digest", json!("other")),
+                ("complete", json!(false)),
+                ("exit_code", json!(1)),
+                ("output_truncated", json!(true)),
+                ("signal", json!(9)),
+            ] {
+                pair()?;
+                let mut unrelated = check.clone();
+                unrelated[field] = value;
+                assert!(view(unrelated)?.is_null(), "{field}");
+            }
+            pair()?;
+            assert_eq!(view(check.clone())?[0]["first_receipt"], "first");
+            assert!(view(check.clone())?.is_null(), "previous run");
+            pair()?;
+            pair()?;
+            assert!(view(check)?.is_null(), "ambiguous pair");
+            Ok(())
+        })
+        .unwrap();
 }

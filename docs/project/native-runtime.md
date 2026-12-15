@@ -107,7 +107,7 @@ than rounding them. Ceiling validation lists multiple problems in sorted key
 order. An unsafe-storage refusal keeps the native message text. A project-ceiling
 write opens a format-11 store without migrating it.
 
-`cortex-owner-tools task-timings` is the one read-only store reader. It opens the
+`cortex-owner-tools task-timings` opens the
 store only through cortex-core's non-initializing live read-only mode, so a
 format-11 store refuses (`legacy_storage_migration_required`) instead of being
 migrated. The Workspace service upgrades a format-11 store only on its writable initializing
@@ -115,6 +115,13 @@ open, with a verified private backup and validation before commit; the reader do
 not upgrade. Continuing Python-era tasks or sessions is intentionally not supported
 (a product decision). Native session execution currently selects native-account
 routes only; API-key catalogue/efforts visibility is not execution support.
+
+`cortex-owner-tools dev-draft-status PROJECT_ROOT TASK_ID` independently reads
+one committed draft by exact ID. It requires the private `WEBDEV_SCRATCH` and
+`XDG_STATE_HOME` of an isolated web Dev run and the relocated Dev store bound to
+that checkout. It opens Core in live read-only mode and returns only the draft
+identity and status. It recognizes both a committed pending owner command and a
+materialized draft.
 
 
 ## Access authority and startup

@@ -1457,9 +1457,17 @@ fn read_task(
     let mut since = None;
     let mut working = None;
     if let Some(hours) = hours.filter(|_| {
-        view.runtime_state
-            .as_deref()
-            .is_some_and(|s| progress::WORKING.contains(&s))
+        view.checkout_wait_work_continues() != Some(false)
+            && !view.warnings.iter().any(|warning| {
+                matches!(
+                    warning.as_str(),
+                    "execution_activity_unconfirmed" | "stale_wait_no_active_work"
+                )
+            })
+            && view
+                .runtime_state
+                .as_deref()
+                .is_some_and(|s| progress::WORKING.contains(&s))
     }) {
         since = progress::deadline_since(db, &runtime)?;
         if let Some(start) = since.filter(|start| stall_elapsed(*start, now, hours).is_some()) {

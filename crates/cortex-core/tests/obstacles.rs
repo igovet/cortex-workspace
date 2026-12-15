@@ -647,23 +647,48 @@ fn environment_deadline_survives_store_reopen_and_terminal_cancel_closes_card() 
 }
 
 #[test]
-fn genuine_completion_closes_remaining_owner_action_without_granting_access() {
+fn package_admission_does_not_open_a_sudo_card_and_completion_closes_a_real_one() {
     let p = Project::new();
     let s = p.open();
     lifecycle::TaskMachine::new(&s)
         .create("answer", "One answer", "owner")
         .unwrap();
     s.write(|db| {
-        let found = obstacles::classify(&signals(Some("missing_access"), "GitHub is not logged in", &[], ""));
-        let id = obstacles::open_obstacle_tx(db, "answer", &found, None, 0)?.unwrap();
+        let sudo_fact = json!({"sudo":{"status":"password_needed"}});
+        lifecycle::event_tx(db, "answer", "ENVIRONMENT_PREFLIGHT", sudo_fact.clone())?;
+        let admission = obstacles::classify(&signals(
+            Some("missing_access"),
+            "sudo: a password is required",
+            &["env", "-u", "SUDO_ASKPASS", "bash", "scripts/qualify-dev-deb.sh", "install"],
+            "Dev qualification: package_admission_path_refused: helper rejected the archive path; apt fallback also failed.",
+        ));
+        assert_eq!(admission.rule, "package_admission_path_refused");
+        assert!(obstacles::open_obstacle_tx(db, "answer", &admission, None, 0)?.is_none());
+        assert!(obstacles::open_actions(db, "answer")?.is_empty());
+
+        let access = obstacles::classify(&signals(
+            None,
+            "",
+            &["sudo", "-n", "apt-get", "install", "fixture.deb"],
+            "sudo: a password is required",
+        ));
+        let id = obstacles::open_obstacle_tx(db, "answer", &access, None, 0)?.unwrap();
+        let actions = obstacles::open_actions(db, "answer")?;
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0]["id"], id);
+        assert_eq!(actions[0]["service"], "sudo");
+        assert_eq!(actions[0]["environment_status"], "password_needed");
+        assert!(obstacles::resolve_by_environment_tx(db, "answer", &sudo_fact)?.is_empty());
+
         db.execute("UPDATE runtime_tasks SET state='ANSWER_READY',synthesis='Retained answer' WHERE task_id='answer'", [])?;
         lifecycle::event_tx(db, "answer", "ANSWER_SUBMITTED", json!({"text":"Retained answer"}))?;
         lifecycle::completion::complete_tx(db, "answer", &Default::default())?;
         assert_eq!(domain::task_tx(db, "answer")?.0, TaskState::Completed);
         assert!(obstacles::open_actions(db, "answer")?.is_empty());
-        assert!(!obstacles::open_actions(db, "answer")?.iter().any(|a| a["id"] == id));
         Ok(())
     }).unwrap();
+    assert_eq!(count(&s, "answer", "OWNER_ACTION_REQUIRED"), 1);
+    assert_eq!(count(&s, "answer", "ENVIRONMENT_PREFLIGHT"), 1);
     assert_eq!(count(&s, "answer", "OWNER_ACTION_RESOLVED"), 1);
     assert_eq!(
         latest(&s, "answer", "OWNER_ACTION_RESOLVED")["state"],
@@ -690,6 +715,113 @@ fn an_unsupported_outage_does_not_start_a_wait() {
 }
 
 #[test]
+fn outage_alternative_is_scoped_and_consumes_one_handoff() {
+    let (_p, s, task) = started();
+    let blocker = json!({"kind":"tool_unavailable","detail":"Failed to connect to api.github.com port 443: Connection refused"});
+    plan(&s, &task, blocker.clone());
+    s.write(|db| {
+        db.execute("UPDATE runtime_tasks SET plan_json=? WHERE task_id=?", (json!({"tasks":[{"id":"a","role":"general","objective":"A","dependencies":[],"scope":["src"]}],"verification":[]}).to_string(), &task))?;
+        obstacles::classify_failed_tx(db, &task)?;
+        assert!(obstacles::open_waits(db, &task)?.is_empty());
+        assert!(obstacles::return_handoff_to_coordinator_tx(db, &task)?);
+        let owner = db.query_row("SELECT owner_ref,epoch FROM task_owners WHERE task_id=?", [&task],
+            |r| Ok(cortex_core::ownership::OwnerEpoch{owner:r.get(0)?,epoch:r.get(1)?}))?;
+        let channel = cortex_core::channels::issue_tx(db, &task, &owner, cortex_core::channels::Principal::Handoff{node:"a"})?;
+        let args = json!({"node":"a","previous_assignment":"asg-a","role":"general","objective":"Use the verified local checkout for A","scope":["src"]});
+        let result = obstacles::coordinator_handoff_retry_tx(db, &task, &channel.channel_id, "alternative", &args)?;
+        assert_eq!(result["status"], "pending");
+        assert!(obstacles::open_waits(db, &task)?.is_empty());
+        db.execute("UPDATE runtime_nodes SET status='failed',assignment_ref='asg-next',result_json=? WHERE task_id=? AND node_id='a'", (json!({"assignment_outcome":"failed","blocker":blocker}).to_string(), &task))?;
+        obstacles::classify_failed_tx(db, &task)?;
+        assert!(!obstacles::return_handoff_to_coordinator_tx(db, &task)?);
+        assert_eq!(obstacles::open_waits(db, &task)?.len(), 1);
+        Ok(())
+    }).unwrap();
+    assert_eq!(count(&s, &task, "HANDOFF_COORDINATOR_REQUIRED"), 1);
+    assert_eq!(
+        latest(&s, &task, "ASSIGNMENT_RETRIED")["failure_class"],
+        "external_outage"
+    );
+}
+
+#[test]
+fn outage_handoff_waits_for_the_failed_assignments_capacity_to_settle() {
+    let (_p, store, task) = started();
+    plan(
+        &store,
+        &task,
+        json!({"kind":"tool_unavailable","detail":"Failed to connect to api.github.com port 443: Connection refused"}),
+    );
+    let owner = store
+        .write(|db| {
+            obstacles::classify_failed_tx(db, &task)?;
+            assert!(obstacles::return_handoff_to_coordinator_tx(db, &task)?);
+            db.execute(
+                "INSERT INTO capacity_reservations VALUES
+                 ('handoff-a','fixture',?1,'asg-a','attempt-a','worker','reserved','now','now',NULL),
+                 ('independent-b','fixture',?1,'asg-b','attempt-b','worker','reserved','now','now',NULL)",
+                [&task],
+            )?;
+            Ok(db.query_row(
+                "SELECT owner_ref,epoch FROM task_owners WHERE task_id=?",
+                [&task],
+                |row| {
+                    Ok(cortex_core::ownership::OwnerEpoch {
+                        owner: row.get(0)?,
+                        epoch: row.get(1)?,
+                    })
+                },
+            )?)
+        })
+        .unwrap();
+    let open_handoff = |db: &rusqlite::Transaction<'_>| {
+        cortex_core::channels::issue_tx(
+            db,
+            &task,
+            &owner,
+            cortex_core::channels::Principal::Handoff { node: "a" },
+        )
+    };
+
+    let blocked = store
+        .write(open_handoff)
+        .err()
+        .expect("an unsettled assignment cannot start a handoff turn");
+    assert_eq!(blocked.code(), "handoff_effect_unsettled");
+    assert_eq!(count(&store, &task, "HANDOFF_COORDINATOR_REQUIRED"), 1);
+    assert_eq!(count(&store, &task, "HANDOFF_COORDINATOR_STARTED"), 0);
+    assert_eq!(count(&store, &task, "HANDOFF_COORDINATOR_FALLBACK"), 0);
+
+    store
+        .write(|db| {
+            db.execute(
+                "UPDATE capacity_reservations SET state='released',release_observation='process_exited'
+                 WHERE reservation_id='handoff-a' AND task_id=?",
+                [&task],
+            )?;
+            let channel = open_handoff(db)?;
+            let decision = obstacles::coordinator_handoff_retry_tx(
+                db,
+                &task,
+                &channel.channel_id,
+                "wait-for-outage",
+                &json!({
+                    "node":"a","previous_assignment":"asg-a","objective":"A","scope":["src"],
+                    "wait_reason":"The required API data has no authorized local copy."
+                }),
+            )?;
+            assert_eq!(decision["status"], "waiting_external");
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(count(&store, &task, "HANDOFF_COORDINATOR_STARTED"), 1);
+    assert_eq!(count(&store, &task, "HANDOFF_COORDINATOR_FALLBACK"), 1);
+    let accepted = latest(&store, &task, "HANDOFF_COORDINATOR_FALLBACK");
+    assert_eq!(accepted["reason"], "outage_confirmed");
+    assert!(accepted["channel_id"].is_string());
+}
+
+#[test]
 fn an_outage_waits_with_backoff_and_a_successful_recheck_retries() {
     let (_p, s, task) = started();
     plan(
@@ -700,6 +832,10 @@ fn an_outage_waits_with_backoff_and_a_successful_recheck_retries() {
     s.write(|db| {
         db.execute("UPDATE runtime_nodes SET status='completed',result_json='{}' WHERE task_id=? AND node_id='b'", [&task])?;
         obstacles::classify_failed_tx(db, &task)?;
+        assert!(obstacles::return_handoff_to_coordinator_tx(db, &task)?);
+        let trigger = obstacles::handoff_trigger(db, &task)?.unwrap();
+        obstacles::fallback_handoff_tx(db, &task, &trigger, "handoff_turn_failed", Some("no_route"))?;
+        assert!(obstacles::handoff_trigger(db, &task)?.is_none());
         assert!(obstacles::settle_parked_tx(db, &task)?);
         Ok(())
     })
@@ -894,7 +1030,8 @@ fn scoped_handoff_preserves_independent_nodes_and_replays_without_duplicate_assi
     );
     s.write(|db| {
         obstacles::classify_failed_tx(db, &task)?;
-        db.execute("UPDATE runtime_tasks SET plan_json=? WHERE task_id=?", (json!({"tasks":[{"id":"a","role":"worker-backend-dev","objective":"A","dependencies":[],"scope":["src"]}],"verification":[]}).to_string(), &task))?;
+        db.execute("UPDATE runtime_nodes SET role='worker-general' WHERE task_id=? AND node_id='a'",[&task])?;
+        db.execute("UPDATE runtime_tasks SET plan_json=? WHERE task_id=?", (json!({"tasks":[{"id":"a","role":"worker-general","objective":"A","dependencies":[],"scope":["src"]}],"verification":[]}).to_string(), &task))?;
         lifecycle::event_tx(db, &task, "PLAN_ACCEPTED", json!({"revision":1,"outcome_order_contract":1}))?;
         assert!(obstacles::return_handoff_to_coordinator_tx(db, &task)?);
         let trigger = obstacles::handoff_trigger(db, &task)?.unwrap();
@@ -931,6 +1068,20 @@ fn scoped_handoff_preserves_independent_nodes_and_replays_without_duplicate_assi
         obstacles::coordinator_handoff_retry_tx(db, &task, "foreign-channel", "foreign", &args)
     });
     assert!(foreign.is_err());
+    let unchanged = json!({"node":"a","previous_assignment":"asg-a","role":"general","objective":"A","scope":["src"]});
+    let error = s
+        .write(|db| {
+            obstacles::coordinator_handoff_retry_tx(
+                db,
+                &task,
+                &credential.channel_id,
+                "unchanged",
+                &unchanged,
+            )
+        })
+        .unwrap_err();
+    assert_eq!(error.code(), "handoff_approach_unchanged");
+    assert_eq!(count(&s, &task, "ASSIGNMENT_RETRIED"), 0);
     let first = s
         .write(|db| {
             obstacles::coordinator_handoff_retry_tx(
@@ -1316,6 +1467,7 @@ fn access_failure_requires_scoped_diagnosis_before_an_owner_wait() {
             let trigger = obstacles::handoff_trigger(db, &task)?.unwrap();
             assert_eq!(trigger.assignment, "asg-a");
             assert_eq!(trigger.blocker["detail"], detail);
+            assert_eq!(trigger.classification["coordinator_required"], true);
             let statuses: Vec<String> = db
                 .prepare("SELECT status FROM runtime_nodes WHERE task_id=? ORDER BY node_id")?
                 .query_map([&task], |r| r.get(0))?

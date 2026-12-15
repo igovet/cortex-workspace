@@ -231,6 +231,121 @@ fn an_option_is_chosen_by_pointer_and_the_question_takes_keyboard_focus() {
 }
 
 #[test]
+fn continuous_plan_binds_history_and_reports_to_the_current_version() {
+    use workspace_client_core::client::{ClientError, ReportContent};
+
+    let shell = open(1280., TALL);
+    shell.open_href("/m/local/t/t3");
+    let session = seed::demo()
+        .conversations
+        .into_iter()
+        .find(|(execution, _, _)| execution.task.task_id.as_str() == "t3")
+        .unwrap()
+        .2
+        .unwrap();
+    let execution = session.execution.clone();
+    let install_summary = |version| {
+        let mut session = session.clone();
+        session.plan = Some(
+            serde_json::from_value(json!({"revision":2,"version":version,"done":1,"total":1}))
+                .unwrap(),
+        );
+        shell.accept(&Event::Store(Box::new(StoreChanges {
+            session: Some(std::sync::Arc::new(session)),
+            ..StoreChanges::default()
+        })));
+        advance(300);
+    };
+    install_summary(33);
+    let reads = Rc::new(RefCell::new(Vec::new()));
+    let recorded = reads.clone();
+    shell.on_plan_wanted(move |request, key, cursor| {
+        recorded.borrow_mut().push((request, key.clone(), cursor));
+        true
+    });
+    let reports = Rc::new(RefCell::new(Vec::new()));
+    let recorded = reports.clone();
+    shell.on_report_wanted(move |request, key, id, cursor| {
+        assert_eq!(id, "r_0123456789ab");
+        assert!(cursor.is_none());
+        recorded.borrow_mut().push((request, key.clone()));
+        true
+    });
+
+    assert!(reads.borrow().is_empty());
+    click(&one(&shell, "Plan, 1 of 1 done", AccessibleRole::Button));
+    advance(300);
+    assert_eq!(reads.borrow().len(), 1);
+    let latest_plan = || reads.borrow().last().unwrap().clone();
+    assert_eq!(latest_plan().1, execution);
+    assert_eq!(latest_plan().2, None);
+    let page = |version, next, reason| {
+        serde_json::from_value(json!({"revision":2,"version":version,"nodes":[
+            {"id":"step","who":"reviewer","title":"Review","completed":true,"reportId":"r_0123456789ab"}
+        ],"historyCursor":next,"history":[{"reason":reason,"added":["step"],"removed":["Old work"]}]}))
+        .unwrap()
+    };
+    let apply = |(reader_request, execution, cursor), result| {
+        shell.accept(&Event::PlanPage {
+            reader_request,
+            execution,
+            cursor,
+            result,
+        });
+        advance(300);
+    };
+    apply(latest_plan(), Ok(page(33, Some(12), "Update")));
+    assert!(shell.window().invoke_plan_read(true));
+    let stale_history = latest_plan();
+    click(&one(&shell, "Step 1", AccessibleRole::Button));
+    click(&one(&shell, "Open report", AccessibleRole::Button));
+    let stale_report = reports.borrow()[0].clone();
+
+    install_summary(34);
+    assert!(shown(&shell, "Back to plan", AccessibleRole::Button).is_empty());
+    assert_eq!(latest_plan().2, None);
+    apply(latest_plan(), Ok(page(34, Some(12), "Amended")));
+    assert!(shell.window().invoke_plan_read(true));
+    apply(stale_history, Err(ClientError::Disconnected));
+    let plan = shell.window().get_conversation().plan;
+    assert!(!plan.failed);
+    assert_eq!(plan.history.row_count(), 1);
+    apply(latest_plan(), Ok(page(33, None, "Stale version")));
+    assert!(shell.window().get_conversation().plan.failed);
+    assert!(shell.window().invoke_plan_read(true));
+    apply(latest_plan(), Ok(page(34, None, "Earlier")));
+    let plan = shell.window().get_conversation().plan;
+    assert_eq!(plan.history.row_count(), 2);
+    assert_eq!(plan.history.row_data(1).unwrap().reason, "Earlier");
+    assert!(!plan.more);
+
+    click(&one(&shell, "Step 1", AccessibleRole::Button));
+    click(&one(&shell, "Open report", AccessibleRole::Button));
+    let apply_report = |(reader_request, execution), body: &str| {
+        shell.accept(&Event::ReportPage {
+            reader_request,
+            execution,
+            report_id: "r_0123456789ab".into(),
+            cursor: None,
+            result: Ok(ReportContent {
+                title: "Report".into(),
+                content: body.into(),
+                next_cursor: None,
+            }),
+        });
+        advance(300);
+    };
+    apply_report(stale_report, "Stale report");
+    assert!(shown(&shell, "Stale report", AccessibleRole::Text).is_empty());
+    apply_report(reports.borrow()[1].clone(), "Current report");
+    one(&shell, "Current report", AccessibleRole::Text);
+
+    shell.open_href("/m/local/t/t2");
+    advance(300);
+    assert!(shown(&shell, "Current report", AccessibleRole::Text).is_empty());
+}
+
+#[test]
 fn the_question_result_composer_and_workers_follow_the_webview_structure() {
     let shell = open(1280., TALL);
     shell.open_href("/m/local/t/t3");

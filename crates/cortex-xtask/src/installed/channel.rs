@@ -2,6 +2,7 @@
 
 use super::util::{require, run_ok, sha_bytes};
 use crate::json::{parse, Res, Value};
+use cortex_core::store::{ProjectKey, StoreChannel, StoreRoot};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -67,6 +68,17 @@ impl Channel {
         }
     }
 
+    pub(super) fn project_key(&self, home: &Path, project: &Path) -> Res<ProjectKey> {
+        let channel = if self.name == "dev" {
+            StoreChannel::Dev
+        } else {
+            StoreChannel::Release
+        };
+        StoreRoot::new(&self.route_state(home), channel)
+            .and_then(|root| root.project_key(project))
+            .map_err(|error| error.to_string())
+    }
+
     pub fn store_anchor(&self, project: &Path) -> PathBuf {
         project.join(&self.store).join("cortex.sqlite3")
     }
@@ -119,14 +131,15 @@ impl Channel {
                 "the project anchor has live SQLite sidecars",
             )?;
         }
-        let binding = read_binding(&anchor, "12001", metadata.uid())?;
+        let (_, binding) = read_binding(&anchor, &["12001"], metadata.uid())?;
         let directory = self.bound_directory(home, &project, &binding, &metadata)?;
         let db = directory.join("cortex.sqlite3");
-        let actual = read_binding(&db, "12", metadata.uid())?;
+        let (version, actual) = read_binding(&db, &["12", "13"], metadata.uid())?;
         require(
             actual == binding,
             "store binding differs from the project anchor",
         )?;
+        super::native::register_fixture_store(&db, home, &project, self, version == "13")?;
         Ok(db)
     }
 
@@ -156,7 +169,7 @@ impl Channel {
     }
 }
 
-fn read_binding(db: &Path, expected_version: &str, uid: u32) -> Res<Value> {
+fn read_binding(db: &Path, expected_versions: &[&str], uid: u32) -> Res<(String, Value)> {
     let metadata = db
         .symlink_metadata()
         .map_err(|_| "fixture store file missing")?;
@@ -168,20 +181,27 @@ fn read_binding(db: &Path, expected_version: &str, uid: u32) -> Res<Value> {
             && db.canonicalize().ok().as_deref() == Some(db),
         "fixture store file is unsafe",
     )?;
-    let result = super::native::query(db,
-        "PRAGMA application_id; PRAGMA user_version; SELECT binding_json FROM store_location WHERE singleton=1;")?;
-    parse_binding(&result, expected_version)
+    let result = super::native::query_disk(
+        db,
+        "PRAGMA application_id; PRAGMA user_version; SELECT binding_json FROM store_location WHERE singleton=1;",
+    )?;
+    parse_binding(&result, expected_versions)
 }
 
-fn parse_binding(result: &str, expected_version: &str) -> Res<Value> {
+fn parse_binding(result: &str, expected_versions: &[&str]) -> Res<(String, Value)> {
     let mut lines = result.lines();
     require(
-        lines.next() == Some("1129467218") && lines.next() == Some(expected_version),
+        lines.next() == Some("1129467218"),
+        "wrong project-store format",
+    )?;
+    let version = lines.next().ok_or("missing project-store format")?;
+    require(
+        expected_versions.contains(&version),
         "wrong project-store format",
     )?;
     let binding = lines.next().ok_or("project-store binding missing")?;
     require(lines.next().is_none(), "ambiguous project-store binding")?;
-    parse(binding)
+    Ok((version.to_owned(), parse(binding)?))
 }
 
 /// Reject mixed channels before launching any container or installing anything.
@@ -204,12 +224,16 @@ mod tests {
     fn rejects_a_store_in_either_wrong_role_and_ambiguous_binding() {
         let anchor = "1129467218\n12001\n{\"store_id\":\"bound\"}";
         let live = "1129467218\n12\n{\"store_id\":\"bound\"}";
-        assert!(parse_binding(anchor, "12001").is_ok());
-        assert!(parse_binding(live, "12").is_ok());
-        assert!(parse_binding(anchor, "12").is_err());
-        assert!(parse_binding(live, "12001").is_err());
-        assert!(parse_binding("1129467218\n12001", "12001").is_err());
-        assert!(parse_binding(&format!("{live}\n{{}}"), "12").is_err());
+        let file_state = "1129467218\n13\n{\"store_id\":\"bound\"}";
+        assert!(parse_binding(anchor, &["12001"]).is_ok());
+        assert!(parse_binding(live, &["12", "13"]).is_ok());
+        assert!(parse_binding(file_state, &["12", "13"]).is_ok());
+        assert!(parse_binding(anchor, &["12", "13"]).is_err());
+        assert!(parse_binding(live, &["12001"]).is_err());
+        assert!(parse_binding(file_state, &["12001"]).is_err());
+        assert!(parse_binding("1129467218\n12001", &["12001"]).is_err());
+        assert!(parse_binding(&format!("{live}\n{{}}"), &["12", "13"]).is_err());
+        assert!(parse_binding("1129467218\n14\n{}", &["12", "13"]).is_err());
     }
 
     #[test]

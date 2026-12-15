@@ -49,6 +49,16 @@ fn label<'a>(
     branches.get(path).map(String::as_str)
 }
 
+pub(super) fn project_draft(
+    record: &mut Value,
+    branches: &Branches,
+    root: &Path,
+    checkout: &Value,
+) {
+    record["checkoutBranch"] = json!(label(branches, root, None, checkout["kind"].as_str()));
+    record["checkoutBranchSelection"] = json!(checkout["existingBranch"].as_str());
+}
+
 fn accepted_branch<'a>(record: &'a Value, checkout: Option<&str>) -> Option<&'a str> {
     let source = &record["acceptance"]["commitSource"];
     (checkout.map_or_else(

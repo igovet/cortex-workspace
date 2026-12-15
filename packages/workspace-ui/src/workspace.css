@@ -922,6 +922,15 @@ input.chk { margin-top: 1px; }
 /* The plan is a list in a bounded box that scrolls inside itself, in the feed and in the workers menu. */
 .ws-plan-scroll { max-height: min(50vh, 420px); overflow-y: auto; overscroll-behavior: contain; }
 .ws-plan-note { margin: 0; padding: 6px 12px; color: var(--fg-3); font-size: var(--t-cap); }
+.ws-plan-wait { display: flex; gap: 6px; align-items: baseline; margin: 0; padding: 6px 12px; color: var(--warn); font-size: var(--t-sec); }
+.ws-plan-wait svg { flex: none; align-self: center; }
+.ws-plan-history { border-top: 1px solid var(--line); font-size: var(--t-sec); }
+.ws-plan-history summary { cursor: pointer; color: var(--fg-2); padding: 8px 12px; }
+.ws-plan-changes { display: grid; gap: 8px; margin: 0; padding: 0 12px 10px 28px; overflow-wrap: anywhere; }
+.ws-plan-changes > li > .muted { margin-top: 4px; }
+.ws-plan-history-more { padding: 0 12px 10px; }
+.ws-plan-history-more p { color: var(--warn); margin: 0 0 6px; }
+.ws-plan-step-link { text-align: start; overflow-wrap: anywhere; }
 .ws-plan-scroll .ws-plan-node:first-child { border-top: 0; }
 .ws-plan-scroll .ws-plan-node { width: 100%; border-inline: 0; border-bottom: 0; background: transparent; color: inherit; text-align: start; cursor: pointer; display: grid; grid-template-columns: minmax(0, 1fr); align-items: start; gap: 4px; padding: 8px 12px; }
 .ws-plan-meta { display: grid; grid-template-columns: min(10ch, 38%) minmax(0, 1fr); column-gap: 12px; align-items: start; }

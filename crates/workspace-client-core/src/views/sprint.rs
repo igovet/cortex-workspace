@@ -354,6 +354,8 @@ fn wait_word(v: &TaskView, key: &SprintKey, index: &WorkspaceIndex) -> Option<Wo
         .flatten();
     let mut text = if v.dependency_owner_input() {
         "Send an update to unblock the dependency".into()
+    } else if has("stale_scheduling_wait") {
+        plain_reason(p.wait_reason.as_deref(), "Waiting for a runtime dependency")
     } else if let Some(label) = resource {
         label.into()
     } else if has("waiting_for_provider_capacity") || has("waiting_for_engine_capacity") {
@@ -403,6 +405,7 @@ fn wait_word(v: &TaskView, key: &SprintKey, index: &WorkspaceIndex) -> Option<Wo
         return None;
     };
     if status == Some(TaskStatus::Working)
+        && !has("stale_wait_no_active_work")
         && v.checkout_wait_work_continues().unwrap_or(v.running > 0)
     {
         let mut chars = text.chars();
@@ -447,6 +450,14 @@ fn automatic_word(v: &TaskView, hold: Option<&SprintQueue>, sprint: &Sprint) -> 
         .and_then(|saved| saved.issue.as_deref())
         .or_else(|| p.and_then(|p| p.wait_reason.as_deref()));
     if let Some(c) = p.and_then(|p| p.automatic_continuation.as_ref()) {
+        if c["lastContinuationReason"] == "native_exit_recheck_timeout" {
+            return Some(word(
+                plain_reason(Some("native_exit_recheck_timeout"), ""),
+                "st-warn",
+                "hourglass",
+                Blocked,
+            ));
+        }
         if let Some(pause) = c
             .get("pause")
             .filter(|p| p.is_object())

@@ -108,15 +108,31 @@ fn latest(db: &Transaction<'_>, task: &str, kind: &str) -> Value {
     serde_json::from_str(&raw).unwrap()
 }
 
-fn report(db: &Transaction<'_>, task: &str) -> Value {
-    latest(db, task, "OWNER_ROUTING_QUESTION_REQUESTED")["facts"].clone()
+fn change_strategy(db: &Transaction<'_>, task: &str) -> cortex_core::CoreResult<()> {
+    support::coordinator_selects_strategy(
+        db, task, "reassign",
+        "Separate the baseline comparison from the implementation and assign the failing gate to QA.",
+    )?;
+    let selected = automatic::owed(db, task)?.unwrap();
+    assert_eq!(selected.evidence["strategy"], "reassign");
+    assert!(automatic::resume_tx(db, task, selected.event)?.is_some());
+    assert_eq!(domain::task_tx(db, task)?.0, TaskState::Planning);
+    Ok(())
 }
 
 fn tripped(db: &Transaction<'_>, task: &str) {
     assert!(!gate(db, task, 1), "the first failure replans as before");
     assert_eq!(count(db, task, no_progress::EVENT), 0);
     assert!(gate(db, task, 2));
-    assert_eq!(domain::task_tx(db, task).unwrap().0, TaskState::WaitingUser);
+    assert_eq!(domain::task_tx(db, task).unwrap().0, TaskState::Recovering);
+    let pending = automatic::owed(db, task).unwrap().unwrap();
+    assert_eq!(pending.evidence["strategy_owner"], "coordinator");
+    let choices = pending.evidence["available_recovery_strategies"]
+        .as_array()
+        .unwrap();
+    assert!(choices.contains(&json!("reassign")));
+    assert!(!choices.contains(&json!("repair")));
+    assert_eq!(count(db, task, "OWNER_ROUTING_QUESTION_REQUESTED"), 0);
     let open: i64 = db
         .query_row(
             "SELECT count(*) FROM pending_questions WHERE task_id=? AND status='open'",
@@ -128,7 +144,7 @@ fn tripped(db: &Transaction<'_>, task: &str) {
 }
 
 #[test]
-fn a_repeating_gate_stops_after_the_second_failure_for_a_delivery_decision() {
+fn a_repeating_gate_allows_one_changed_strategy_then_pauses_without_an_owner_question() {
     let (_p, s, task) = start();
     s.write(|db| {
         let assignments = count(db, &task, "ASSIGNMENT_CREATED");
@@ -142,19 +158,25 @@ fn a_repeating_gate_stops_after_the_second_failure_for_a_delivery_decision() {
             json!(["bash dist/gate/verify.sh --baseline"])
         );
         assert_eq!(recorded["digest"], "1d7981ad".repeat(8));
-        let report = report(db, &task);
-        assert_eq!(report["details"]["no_progress"]["cycles"], 2);
+        let pending = automatic::owed(db, &task)?.unwrap();
+        assert_eq!(pending.evidence["no_progress"], recorded);
+        change_strategy(db, &task)?;
+        assert!(gate(db, &task, 3));
+        assert_eq!(domain::task_tx(db, &task)?.0, TaskState::Paused);
+        let report = latest(db, &task, "TASK_PAUSED_BY_RUNTIME");
+        assert_eq!(report["evidence"]["details"]["no_progress"]["cycles"], 3);
         assert_eq!(report["reason"], no_progress::BLOCKER);
         assert!(
             report["tried"].to_string().contains("verification cycles"),
             "{report}"
         );
         assert_eq!(count(db, &task, "USER_QUESTION_REQUESTED"), 0);
+        assert_eq!(count(db, &task, "OWNER_ROUTING_QUESTION_REQUESTED"), 0);
         assert_eq!(
             count(db, &task, "AUTOMATIC_TECHNICAL_CONSULTATION_STARTED"),
-            0
+            1
         );
-        // Nothing runs: no plan, no worker and no coordinator turn while paused.
+        assert_eq!(count(db, &task, "VERIFICATION_PASSED"), 0);
         assert!(automatic::owed(db, &task)?.is_none());
         Ok(())
     })
@@ -168,8 +190,15 @@ fn owner_input_renews_a_bounded_window() {
     let (_p, s, task) = start();
     s.write(|db| {
         tripped(db, &task);
-        support::answer_delivery_input(db, &task)?;
-        // The one more cycle: a fresh plan, then the same failure on the same project.
+        change_strategy(db, &task)?;
+        answer_other_question(
+            db,
+            &task,
+            "q-gate",
+            json!([]),
+            "The baseline has been restored.",
+            None,
+        );
         plan::accept_tx(
             db,
             &task,
@@ -181,8 +210,8 @@ fn owner_input_renews_a_bounded_window() {
         assert!(gate(db, &task, 4));
         assert_eq!(latest(db, &task, no_progress::EVENT)["cycles"], 2);
         assert_eq!(count(db, &task, no_progress::EVENT), 2);
-        assert_eq!(domain::task_tx(db, &task)?.0, TaskState::WaitingUser);
-        assert_eq!(count(db, &task, "OWNER_ROUTING_QUESTION_REQUESTED"), 2);
+        assert_eq!(domain::task_tx(db, &task)?.0, TaskState::Recovering);
+        assert_eq!(count(db, &task, "OWNER_ROUTING_QUESTION_REQUESTED"), 0);
         Ok(())
     })
     .unwrap();
@@ -195,15 +224,30 @@ fn an_owner_message_after_exhaustion_starts_a_new_window() {
     let (_p, s, task) = start();
     s.write(|db| {
         tripped(db, &task);
-        support::answer_delivery_input(db, &task)?;
+        change_strategy(db, &task)?;
+        assert!(gate(db, &task, 3));
+        assert_eq!(domain::task_tx(db, &task)?.0, TaskState::Paused);
+        let owner = db.query_row(
+            "SELECT owner_ref,epoch FROM task_owners WHERE task_id=?",
+            [&task],
+            |r| {
+                Ok(cortex_core::ownership::OwnerEpoch {
+                    owner: r.get(0)?,
+                    epoch: r.get(1)?,
+                })
+            },
+        )?;
+        let version = domain::pause_version_tx(db, &task)?;
+        domain::owner_pause_tx(db, &task, &owner, "resume", true, version)?;
         lifecycle::event_tx(
             db,
             &task,
             "USER_STEERING",
             json!({"text":"the service is up now"}),
         )?;
-        assert!(!gate(db, &task, 3));
-        assert!(gate(db, &task, 4));
+        assert!(!gate(db, &task, 4));
+        assert!(gate(db, &task, 5));
+        assert_eq!(domain::task_tx(db, &task)?.0, TaskState::Recovering);
         Ok(())
     })
     .unwrap();

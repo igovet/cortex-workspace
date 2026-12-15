@@ -9,7 +9,60 @@ pub struct TaskSession {
     pub execution: ExecutionKey,
     pub rows: Vec<ConversationRow>,
     pub workers: Vec<Worker>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<TaskPlan>,
     pub decisions: Vec<Decision>,
+}
+
+/// Display facts installed with the execution's roster, independent of message history.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskPlan {
+    #[serde(default)]
+    pub revision: u64,
+    pub version: Option<u64>,
+    pub done: Option<usize>,
+    pub total: Option<usize>,
+    #[serde(default)]
+    pub nodes: Vec<PlanStep>,
+    #[serde(default)]
+    pub history: Vec<PlanChange>,
+    #[serde(rename = "historyCursor")]
+    pub history_cursor: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub results: std::collections::BTreeMap<String, PlanResult>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanResult {
+    pub report_id: Option<String>,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanChange {
+    pub reason: String,
+    pub removed: Vec<String>,
+    pub added: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanStep {
+    pub id: String,
+    pub title: String,
+    pub who: String,
+    pub role_label: Option<String>,
+    pub worker_id: Option<WorkerId>,
+    pub completed: Option<bool>,
+    pub report_id: Option<String>,
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub repair_of: Vec<String>,
+    #[serde(default)]
+    pub scope: Vec<String>,
+    #[serde(default)]
+    pub dependencies: Vec<String>,
 }
 
 /// A normalized display row, not the native `HistoryRow` envelope.

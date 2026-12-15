@@ -104,27 +104,35 @@ refuses() {
     fi
 }
 
-refuses 'Missing or unsafe Dev build manifest.' install --archive "$archive"
+refuses 'package_admission_path_refused: Missing or unsafe Dev build manifest.' install --archive "$archive"
+mkdir "$fixture/frozen"
+frozen="$fixture/frozen/${archive##*/}"
+cp -- "$archive" "$frozen"
+refuses 'package_admission_path_refused: Archive must be in the checkout local Dev build directory.' install --archive "$frozen"
+mv "$fixture/.workspace-build/local-dev" "$fixture/held-local-dev"
+refuses 'package_admission_path_refused: Expected safe local Dev build roots.' install --archive "$frozen"
+refuses 'package_admission_path_refused: Archive does not exist.' install --archive "$archive"
+mv "$fixture/held-local-dev" "$fixture/.workspace-build/local-dev"
 write_manifest "$other"
 refuses 'Archive hash differs from its Dev build manifest.' install --archive newest
 [[ ! -e $fixture/diagnostics ]]
 rm "$build/manifest.json"
 
 source_args=(smoke --real-display --archive "$archive")
-refuses 'Missing or unsafe Dev build manifest.' "${source_args[@]}"
-refuses 'No unambiguous local Dev archive to reuse;' smoke --real-display --archive newest
+refuses 'package_admission_path_refused: Missing or unsafe Dev build manifest.' "${source_args[@]}"
+refuses 'package_admission_path_refused: No unambiguous local Dev archive to reuse;' smoke --real-display --archive newest
 write_manifest "$digest"
 mv "$build/manifest.json" "$fixture/actual.json"
 ln -s "$fixture/actual.json" "$build/manifest.json"
-refuses 'Missing or unsafe Dev build manifest.' "${source_args[@]}"
+refuses 'package_admission_path_refused: Missing or unsafe Dev build manifest.' "${source_args[@]}"
 rm "$build/manifest.json"
 write_manifest "$other"
 refuses 'Archive hash differs from its Dev build manifest.' "${source_args[@]}"
 write_manifest "$digest"
 chmod 0666 "$build/manifest.json"
-refuses 'Missing or unsafe Dev build manifest.' "${source_args[@]}"
+refuses 'package_admission_path_refused: Missing or unsafe Dev build manifest.' "${source_args[@]}"
 chmod 0000 "$build/manifest.json"
-refuses 'Missing or unsafe Dev build manifest.' "${source_args[@]}"
+refuses 'package_admission_path_refused: Missing or unsafe Dev build manifest.' "${source_args[@]}"
 chmod 0644 "$build/manifest.json"
 
 drive_args=(drive --archive newest --smoke-evidence "$smoke" -- "$fixture/driver")
@@ -191,7 +199,9 @@ write_manifest "$digest"
 printf '%s\n' 'qualification_docker_preflight=not_applicable' >"$smoke/docker-preflight.out"
 refuses 'Drive requires smoke evidence bound' drive "${market[@]}" --smoke-evidence "$smoke" -- "$fixture/driver"
 cp "$gate/bundled-passed" "$smoke/bundled-binding"
-# Force the launcher's primary scratch into the fallback path.
+# Force the launcher's extraction prefix selection. Block scratch allocation
+# under the fixture home so it cannot bypass the marked TMPDIR.
+touch "$fixture/home/.git"
 touch "$launcher_scratch/.cortex"
 # A marked candidate must be rejected, without reaching extraction.
 mkdir -p "$fixture/rejected"
@@ -211,7 +221,7 @@ for invocation in smoke drive; do
         -f $fixture/extraction.started && ! -e $fixture/bundled.started && ! -e $fixture/diagnostics ]]
     rm "$fixture/extraction.started"
 done
-rm "$launcher_scratch/.cortex"
+rm "$launcher_scratch/.cortex" "$fixture/home/.git"
 
 # The separately requested broad probe must still report gaps and exit zero.
 probe_output=$(env -i TMPDIR="$launcher_scratch" HOME="$fixture/home" PATH="$fixture/bin" FIXTURE="$fixture" \

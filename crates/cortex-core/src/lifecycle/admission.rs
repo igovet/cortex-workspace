@@ -141,9 +141,9 @@ pub enum Admission {
 /// A previous access request can reserve the next place in the queue even
 /// when no writer holds the requested path. Classify it in the claim
 /// transaction and use the same lookup when refreshing the wait notice.
-pub fn write_blocker_tx(db: &Transaction<'_>, task: &str) -> CoreResult<Option<Value>> {
+pub fn write_blocker_tx(db: &rusqlite::Connection, task: &str) -> CoreResult<Option<Value>> {
     use scheduler::policy;
-    if let Some(conflict) = policy::write_conflict_tx(db, task)? {
+    if let Some(conflict) = policy::write_conflict(db, task)? {
         return Ok(Some(conflict));
     }
     let now = policy::NativePolicy::default().now_seconds;

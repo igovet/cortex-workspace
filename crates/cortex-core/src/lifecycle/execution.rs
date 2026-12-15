@@ -122,7 +122,20 @@ pub fn advance_tx(
             {
                 lifecycle::reconciliation::record_baseline_manifest_tx(db, t, digest, manifest)?;
             }
-            if recovering {
+            // A replacement plan can retain every completed result. There is
+            // no worker to claim in that case. Re-enter Executing so the
+            // ordinary manifest, review and verification gates still run.
+            if recovering
+                || (revision > 1
+                    && db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM runtime_nodes
+                            WHERE task_id=?1 AND revision=?2 AND stage='execution')
+                         AND NOT EXISTS(SELECT 1 FROM runtime_nodes
+                            WHERE task_id=?1 AND revision=?2 AND status!='completed')",
+                        (t, revision),
+                        |row| row.get::<_, bool>(0),
+                    )?)
+            {
                 return Ok(ExecutionStep::Continue);
             }
         }
@@ -287,6 +300,7 @@ pub fn advance_tx(
                     if !require_producer_outputs_tx(store, db, t, false)? {
                         return Ok(ExecutionStep::Continue);
                     }
+                    lifecycle::plan::record_execution_inputs_tx(db, t, baseline_manifest)?;
                     completion::add_review_tx(db, t, e)?;
                 }
             }
@@ -447,7 +461,6 @@ pub fn finish_tx(
     owner: &OwnerEpoch,
     expected: (TaskState, i64),
     e: &completion::EvidenceSnapshot,
-    manifest: Option<&std::collections::BTreeMap<String, String>>,
 ) -> CoreResult<Finish> {
     ownership::check_tx(db, t, owner)?;
     let (state, revision) = domain::task_tx(db, t)?;
@@ -516,23 +529,14 @@ pub fn finish_tx(
         }
         return Err(error);
     }
-    let saved: Option<String> = db.query_row(
-        "SELECT synthesis FROM runtime_tasks WHERE task_id=?",
+    let saved: bool = db.query_row(
+        "SELECT synthesis IS NOT NULL FROM runtime_tasks WHERE task_id=?",
         [t],
         |r| r.get(0),
     )?;
-    if saved.is_none() {
-        // Only the clean fast path may compose without a coordinator.
-        if lifecycle::reconciliation::compose_runtime_synthesis_tx(
-            db,
-            t,
-            manifest,
-            e.ignored_digest.as_deref(),
-        )?
-        .is_none()
-        {
-            return decide(true);
-        }
+    if !saved {
+        resume_input("missing_answer")?;
+        return decide(true);
     }
     let certification = if state == TaskState::AnswerReady {
         lifecycle::reconciliation::close_answer_tx(db, t, e)
@@ -540,7 +544,11 @@ pub fn finish_tx(
         completion::complete_tx(db, t, e)
     };
     match certification {
-        Err(CoreError::Refused("outcome_provider_unconfirmed")) => {
+        // Older versions could leave an unpublished runtime draft behind.
+        // Preserve the history and request a coordinator result on this revision.
+        Err(CoreError::Refused(
+            "coordinator_synthesis_required" | "outcome_provider_unconfirmed",
+        )) => {
             db.execute(
                 "UPDATE runtime_tasks SET synthesis=NULL WHERE task_id=?",
                 [t],

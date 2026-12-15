@@ -9,19 +9,25 @@ cd "$root"
 case ${1:-} in
   run) shift ;;
   *) echo "Usage: bash scripts/web-dev.sh run [--seed [--native-no-engine]] [-- DRIVER [ARG ...]]
-       bash scripts/web-dev.sh run --live --approval-ref REF [--project ABS_GIT_REPO] [-- DRIVER [ARG ...]]" >&2; exit 2 ;;
+       bash scripts/web-dev.sh run --live --approval-ref REF [--project ABS_GIT_REPO | --luna-only] [-- DRIVER [ARG ...]]" >&2; exit 2 ;;
 esac
 seed=0 live=0 approval_ref= live_project=
+live_selection=()
 real_home=$HOME
 while (($#)); do
   case $1 in
     --seed) seed=1; shift ;;
     --live) live=1; shift ;;
+    --luna-only) live_selection=(--luna-only); shift ;;
     --approval-ref) (($# >= 2)) || { echo '--approval-ref needs a value' >&2; exit 2; }; approval_ref=$2; shift 2 ;;
     --project) (($# >= 2)) || { echo '--project needs a value' >&2; exit 2; }; live_project=$2; shift 2 ;;
     *) break ;;
   esac
 done
+if ((${#live_selection[@]})) && [[ $live != 1 || -n $live_project ]]; then
+  echo '--luna-only requires --live and a launcher-created disposable project' >&2
+  exit 2
+fi
 if ((live)); then
   ((!seed)) || { echo '--live cannot be combined with --seed' >&2; exit 2; }
   [[ -n $approval_ref && $approval_ref =~ ^[A-Za-z0-9._:-]{1,120}$ ]] || { echo '--live is paid: it requires --approval-ref naming the owner request (letters, digits, . _ : -)' >&2; exit 2; }
@@ -99,13 +105,17 @@ if ((live)); then
   # Release settings are read-only inputs; the private Dev config root gets a sanitized copy.
   [[ -d $live_config_source ]] || { echo "Release machine settings not found at $live_config_source" >&2; exit 1; }
   mkdir -p -m 700 "$scratch/config/cortex-workspace-dev/cortex"
-  node "$root/scripts/web-dev-live-settings.mjs" "$live_config_source" "$scratch/config/cortex-workspace-dev/cortex" | tee "$scratch/live-settings.txt"
+  node "$root/scripts/web-dev-live-settings.mjs" "$live_config_source" "$scratch/config/cortex-workspace-dev/cortex" "${live_selection[@]}" | tee "$scratch/live-settings.txt"
   # Native login status by exit code only; no credential is read or printed.
   login_status() { local rc=0; if command -v "$2" >/dev/null 2>&1; then timeout --kill-after=2 8 "${@:2}" </dev/null >/dev/null 2>&1 || rc=$?; printf '%s exit=%s\n' "$1" "$rc"; else printf '%s not-installed\n' "$1"; fi; }
   { login_status codex codex login status; login_status claude claude auth status; login_status gh gh auth status --active --hostname github.com
     if command -v opencode >/dev/null 2>&1 || [[ -x $real_home/.opencode/bin/opencode ]]; then echo 'opencode installed (login not probed: its listing prints account names)'; else echo 'opencode not-installed'; fi
   } | tee "$scratch/live-login-status.txt"
-  live_env=(GH_CONFIG_DIR="${GH_CONFIG_DIR:-${XDG_CONFIG_HOME:-$real_home/.config}/gh}" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/bus}")
+  if ((${#live_selection[@]})); then
+    grep -Fxq 'codex exit=0' "$scratch/live-login-status.txt" || { echo 'Codex login required' >&2; exit 1; }
+    live_env+=(WEBDEV_LUNA_ONLY=1)
+  fi
+  live_env+=(GH_CONFIG_DIR="${GH_CONFIG_DIR:-${XDG_CONFIG_HOME:-$real_home/.config}/gh}" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/bus}")
   [[ -z ${CODEX_HOME:-} ]] || live_env+=(CODEX_HOME="$CODEX_HOME")
   [[ -z ${CLAUDE_CONFIG_DIR:-} ]] || live_env+=(CLAUDE_CONFIG_DIR="$CLAUDE_CONFIG_DIR")
   live_home=$real_home
@@ -121,7 +131,13 @@ export HOME="$live_home" XDG_RUNTIME_DIR="$scratch/run" XDG_CONFIG_HOME="$scratc
 export WEBDEV_SCRATCH="$scratch" WEBDEV_SOCKET="$scratch/run/cortex-workspace-dev/service.sock" TMPDIR="$scratch"
 unset CORTEX_ROUTING CORTEX_WORKSPACE_DEV_EXTRACTED_PREFIX DBUS_SESSION_BUS_ADDRESS
 start_service() {
-  start_owned_test "$service_slot" "$scratch/service.out" "$scratch/service.err" env -i HOME="$HOME" PATH="$PATH" TMPDIR="$TMPDIR" LANG="${LANG:-C.UTF-8}" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" XDG_CONFIG_HOME="$XDG_CONFIG_HOME" XDG_STATE_HOME="$XDG_STATE_HOME" XDG_CACHE_HOME="$XDG_CACHE_HOME" XDG_DATA_HOME="$XDG_DATA_HOME" CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" "${live_env[@]}" "$service" "$allowed_root" "$root" "${service_args[@]}"
+  # Only the offline fixture writer needs a legacy registration. The final
+  # service activates the seeded data with the normal migration path.
+  local fixture=()
+  if ((seed)) && [[ $service_slot == service-initial || ( $service_slot == service-seeded && ${WEBDEV_SEED_PROFILE:-default} == slice ) ]]; then
+    fixture+=(CORTEX_WEBDEV_FORMAT12_FIXTURE="$scratch/projects/example")
+  fi
+  start_owned_test "$service_slot" "$scratch/service.out" "$scratch/service.err" env -i HOME="$HOME" PATH="$PATH" TMPDIR="$TMPDIR" LANG="${LANG:-C.UTF-8}" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" XDG_CONFIG_HOME="$XDG_CONFIG_HOME" XDG_STATE_HOME="$XDG_STATE_HOME" XDG_CACHE_HOME="$XDG_CACHE_HOME" XDG_DATA_HOME="$XDG_DATA_HOME" CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" "${live_env[@]}" "${fixture[@]}" "$service" "$allowed_root" "$root" "${service_args[@]}"
   service_pid=${owned_test_pid[$service_slot]}
   for ((i=0;i<600;i++)); do
     [[ -S $WEBDEV_SOCKET ]] && break
@@ -131,6 +147,10 @@ start_service() {
   [[ -S $WEBDEV_SOCKET ]] || { echo 'Service socket did not become ready' >&2; exit 1; }
 }
 start_service
+if ((${#live_selection[@]})); then
+  # 60 s initial read, 65 s catalogue deadline, 30 s final in-flight read.
+  timeout --kill-after=5 165 node "$root/scripts/qualify-dev-readiness.mjs" "$WEBDEV_SOCKET" codex-acp gpt-6-luna high --web-luna-only 2>&1 | tee "$scratch/live-route.txt"
+fi
 if ((seed)); then
   node "$root/scripts/web-dev-seed.mjs" register
   stop_owned_test "$service_slot"
@@ -158,12 +178,18 @@ if ((${#service_args[@]})); then
 fi
 start_owned_test web "$scratch/web.out" "$scratch/web.err" env -i HOME="$HOME" PATH="$PATH" TMPDIR="$TMPDIR" WEBDEV_SCRATCH="$WEBDEV_SCRATCH" WEBDEV_SOCKET="$WEBDEV_SOCKET" "${live_env[@]}" node "$root/scripts/web-dev-server.mjs"
 web_pid=${owned_test_pid[web]}
-for ((i=0;i<300;i++)); do
+report_web_startup_error() {
+  local phase=$1 child=$2 log=$3 stderr=empty
+  [[ ! -s $log ]] || stderr=present
+  echo "web_startup_failure phase=$phase child=$child stderr=$stderr url=absent" >&2
+}
+for ((i=0;i<1200;i++)); do
   [[ -s $scratch/url ]] && break
-  kill -0 "$web_pid" 2>/dev/null || { echo 'Web server exited during startup' >&2; cat "$scratch/web.err" >&2; exit 1; }
+  kill -0 "$web_pid" 2>/dev/null || { report_web_startup_error server_exited_before_private_url exited "$scratch/web.err"; exit 1; }
+  (( i != 300 )) || echo 'web_startup_progress phase=waiting_for_private_url elapsed_seconds=30 child=alive' >&2
   sleep .1
 done
-[[ -s $scratch/url ]] || { echo 'Web server did not become ready' >&2; exit 1; }
+[[ -s $scratch/url ]] || { report_web_startup_error private_url_deadline alive "$scratch/web.err"; exit 1; }
 echo "Private run: $scratch"
 echo "Open the URL stored in $scratch/url; the fragment is a private capability. Stop with Ctrl-C."
 if (($#)); then env -i HOME="$HOME" PATH="$PATH" TMPDIR="$TMPDIR" WEBDEV_SCRATCH="$WEBDEV_SCRATCH" WEBDEV_SOCKET="$WEBDEV_SOCKET" "${live_env[@]}" "$@"; else wait "$web_pid"; fi

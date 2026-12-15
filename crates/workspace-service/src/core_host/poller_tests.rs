@@ -64,7 +64,7 @@ impl Fixture {
             .unwrap();
         let entry = Arc::new(AsyncMutex::new(Some(Entry {
             project: project.to_owned(),
-            reader,
+            reader: Arc::new(reader),
             subscription,
         })));
         (

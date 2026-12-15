@@ -10,9 +10,14 @@ use rusqlite::{Connection, OptionalExtension, Transaction};
 #[derive(Clone)]
 pub struct Credential {
     pub channel_id: String,
+    // Used only to group display fragments. The writer still checks the live binding.
+    display_task: String,
     secret: String,
 }
 impl Credential {
+    pub fn display_task(&self) -> &str {
+        &self.display_task
+    }
     pub fn secret(&self) -> &str {
         &self.secret
     }
@@ -481,9 +486,14 @@ pub fn issue_tx(
             ("coordinator", "orchestrator".to_owned(), None)
         }
         Principal::Handoff { node } => {
-            let trigger = crate::lifecycle::obstacles::handoff_trigger(db, task)?;
-            if trigger.is_none_or(|trigger| trigger.node != node) {
+            let Some(trigger) = crate::lifecycle::obstacles::handoff_trigger(db, task)?
+                .filter(|trigger| trigger.node == node)
+            else {
                 return refuse("handoff_not_current");
+            };
+            if !crate::lifecycle::obstacles::handoff_effects_settled(db, task, &trigger.assignment)?
+            {
+                return refuse("handoff_effect_unsettled");
             }
             ("coordinator", "orchestrator".to_owned(), None)
         }
@@ -618,7 +628,11 @@ pub fn issue_tx(
             serde_json::json!({"channel_id":channel_id,"request":request,"action":action,"revision":revision}),
         )?;
     }
-    Ok(Credential { channel_id, secret })
+    Ok(Credential {
+        channel_id,
+        secret,
+        display_task: task.to_owned(),
+    })
 }
 fn equal(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |n, (a, b)| n | (a ^ b)) == 0
@@ -659,7 +673,11 @@ pub fn issue_outcome_provider_tx(
             "outcome":outcome,"channel_id":channel_id,
         }),
     )?;
-    Ok(Credential { channel_id, secret })
+    Ok(Credential {
+        channel_id,
+        secret,
+        display_task: task.to_owned(),
+    })
 }
 
 pub fn authenticate(

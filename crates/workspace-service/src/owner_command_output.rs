@@ -79,20 +79,7 @@ pub(crate) fn coordinator_marker(
                 "code":"broker_command_failed","reason":"see_retained_command_receipt","role":"orchestrator"
             });
         }
-        db.execute(
-            "INSERT INTO host_updates(session_id,seq,update_json,created_at)
-             SELECT s.session_id, max(
-                 coalesce((SELECT max(seq) FROM host_transcript WHERE session_id=s.session_id),-1),
-                 coalesce((SELECT max(seq) FROM host_updates WHERE session_id=s.session_id),-1)
-             )+1, ?, ? FROM acp_host_sessions s
-             WHERE s.task_id=? AND s.client_info=?",
-            (
-                update.to_string(),
-                cortex_core::now(),
-                task,
-                r#"{"name":"cortex-native"}"#,
-            ),
-        )?;
+        crate::native_activity::record_workspace_update_tx(db, task, &update)?;
     }
     Ok(())
 }
@@ -671,10 +658,11 @@ mod tests {
                 lifecycle::event_tx(db, "runtime", "NATIVE_COMMAND_STARTED",
                     json!({"ref":coordinator_ref,"channel_id":"coordinator"}))?;
                 coordinator_marker(db, "runtime", "coordinator", coordinator_ref, "failed")?;
-                let (session, raw): (String, String) =
-                    db.query_row("SELECT session_id,update_json FROM host_updates", [], |r| {
-                        Ok((r.get(0)?, r.get(1)?))
+                let (session, seq, raw): (String, i64, String) =
+                    db.query_row("SELECT session_id,seq,update_json FROM host_updates", [], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
                     })?;
+                let raw = cortex_core::store::journal::resolve(db, &session, seq, "update", raw)?;
                 assert_eq!(session, "display");
                 let v: Value = serde_json::from_str(&raw)?;
                 assert_eq!(

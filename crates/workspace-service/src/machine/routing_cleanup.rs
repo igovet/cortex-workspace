@@ -1092,22 +1092,26 @@ pub(in crate::machine) fn finish_background(
     prepare(folder, None, Some((inventory, Some(exposure))), true)?.commit(folder)
 }
 
-pub(crate) fn startup(config: &crate::Config) -> Result<()> {
-    let folder = reader::owner_folder(config)?;
-    let committed = read(&folder, JOURNAL).map_err(|_| incomplete())?.is_some();
-    if committed || read(&folder, STATE)?.is_some() {
+/// The synchronous part of `startup`: recover a cleanup committed by a previous
+/// run, or honor a disable recorded only in the machine file before this version
+/// had an event. Production `startup` runs exactly this before it may queue the
+/// first catalogue observation; that detached observation is not part of the
+/// cleanup decision, so a caller can observe this outcome without racing it.
+fn reconcile_startup(folder: &Path) -> Result<()> {
+    let committed = read(folder, JOURNAL).map_err(|_| incomplete())?.is_some();
+    if committed || read(folder, STATE)?.is_some() {
         let _lock =
-            write::owner_lock(&folder)
+            write::owner_lock(folder)
                 .map_err(|error| if committed { incomplete() } else { error })?;
-        reconcile(&folder)?;
-    } else if read(&folder, PROFILES).is_ok_and(|b| b.is_some()) {
+        reconcile(folder)?;
+    } else if read(folder, PROFILES).is_ok_and(|b| b.is_some()) {
         // First start of a version with cleanup: no event has been recorded yet, but
         // the machine file may already carry an explicit disable made since the
         // applied profile was synchronized. Honor it before the catalogue
         // observation, which does not depend on provider availability. A refusal
         // here is not fatal; every later reconcile or refresh repeats the check.
-        if let Ok(_lock) = write::owner_lock(&folder) {
-            if let Err(error) = reconcile(&folder) {
+        if let Ok(_lock) = write::owner_lock(folder) {
+            if let Err(error) = reconcile(folder) {
                 if error.code == "machine_outcome_unknown" {
                     return Err(error);
                 }
@@ -1118,6 +1122,12 @@ pub(crate) fn startup(config: &crate::Config) -> Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+pub(crate) fn startup(config: &crate::Config) -> Result<()> {
+    let folder = reader::owner_folder(config)?;
+    reconcile_startup(&folder)?;
     if needs_bootstrap(&folder) {
         super::config_action::catalog_refresh::startup::bootstrap(config);
     }

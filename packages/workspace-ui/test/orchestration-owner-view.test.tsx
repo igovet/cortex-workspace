@@ -137,6 +137,35 @@ it("keeps the explicit session-start wait until current activity is confirmed, t
   expect(dock()).not.toMatch(/start the worker session/i);
 });
 
+it("renders an overdue blocker on the board card and clears it when execution resumes", async () => {
+  const running: Wire = { phase: "execution", runtimeState: "EXECUTING", executionState: "running" };
+  const waitReason = "Step “consumer” is waiting for step “producer”, which has no active worker · 3 min";
+  const waiting = world({
+    ...running, waitReason, warnings: ["stale_scheduling_wait", "stale_wait_no_active_work"],
+  }, { workers: [worker({ status: "working", executionId: "e" })] });
+  const port = await mount(waiting, "/m/local/p/p/board");
+  const card = () => document.querySelector('.card[data-task="t"] .card-s')?.textContent;
+  expect(card()).toBe(waitReason);
+  expect(sideWord(view(waiting))).toBe("Waiting");
+  expect(actorWorking(model(waiting))).toBe(false);
+  expect(model(waiting).running).toHaveLength(0);
+
+  const fileReason = "Waiting for the task “Checkout verification” to release target.txt · 3 min";
+  port.emit(projection("2", world({
+    ...running, waitReason: fileReason,
+    warnings: ["waiting_for_files", "checkout_wait_no_active_work", "stale_scheduling_wait", "stale_wait_no_active_work"],
+  })));
+  await settle();
+  expect(card()).toBe(fileReason);
+
+  const resumed = world(running, { workers: [worker({ status: "working", executionId: "e" })] });
+  port.emit(projection("3", resumed));
+  await settle();
+  expect(card()).toBe("Execution");
+  expect(sideWord(view(resumed))).toBe("Working");
+  expect(actorWorking(model(resumed))).toBe(true);
+});
+
 it("shows unconfirmed activity until the runtime confirms work, with specific waits taking priority", async () => {
   const running: Wire = { phase: "execution", runtimeState: "EXECUTING", executionState: "running" };
   const pending: Wire = { ...running, warnings: ["execution_activity_unconfirmed"] };

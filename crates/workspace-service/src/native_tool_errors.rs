@@ -97,6 +97,7 @@ fn field(code: &str) -> Option<&'static str> {
         | "verification_shell_syntax"
         | "verification_executable_unavailable" => "argv",
         "verification_failed_check_missing" | "automatic_required_check_missing" => "verification",
+        "verification_unchanged" => "verification",
         "synthesis_text_required" => "text",
         "plan_outcomes_required"
         | "invalid_plan_outcome"
@@ -126,6 +127,8 @@ fn field(code: &str) -> Option<&'static str> {
         "verification_required"
         | "verification_trivial_command"
         | "verification_compound_command" => "plan.verification",
+        "reopened_execution_inputs_unavailable" => "plan.tasks",
+        "invalid_review_policy" => "plan.review_policy",
         "invalid_plan_fields" => "plan",
         "automatic_answer_plan_not_allowed" => "plan.deliverable",
         "invalid_plan_deliverable" => "plan.deliverable",
@@ -193,7 +196,14 @@ fn field(code: &str) -> Option<&'static str> {
 
 /// A short correction for the codes a model can act on.
 fn hint(code: &str) -> &'static str {
-    match code {
+    known_hint(code).unwrap_or("No change was made by this refusal unless the code says the outcome is unknown. Correct the call according to the code and the tool's live description.")
+}
+
+/// Only explicitly registered codes have a specific hint. The generic
+/// fallback is never evidence that an adapter-supplied code is known.
+pub(crate) fn known_hint(code: &str) -> Option<&'static str> {
+    Some(match code {
+        "handoff_approach_unchanged" => "Change the assignment to resolve the recorded blocker. Specify the new approach and what remains, or hand the work to a role that can perform the prerequisite.",
         "credential_in_publication" => "Private credential material was detected. Use the registered reference and resubmit the complete clean text. The proposed publication was refused.",
         "credential_scan_incomplete" => "The private credential check could not cover this text within its limit. Use a smaller complete submission.",
         "credential_in_command_arguments" => "Use the registered reference with the outside_command http-status or tracked-scan operation. Keep the login, password and Basic Auth header out of command arguments.",
@@ -288,6 +298,8 @@ fn hint(code: &str) -> &'static str {
         "scope_reduction_review_changed" => "Keep the existing independent handoff review requirement.",
         "invalid_verification_outcome_bindings" => "Each binding needs one exact planned command and distinct outcome IDs from this plan.",
         "verification_outcome_binding_changed" => "Keep the outcome binding of that command. The runtime removes the outcome IDs the owner excluded.",
+        "reopened_execution_inputs_unavailable" => "A completed step lacks a comparable scope observation after reopening. Reconcile its previous effects, then propose a scoped successor explaining what needs fresh evidence. Keep independent work separate.",
+        "retained_execution_unbound" | "completion_retained_execution_unbound" => "The earlier execution result could not be bound to this revision. Inspect current_nodes, the exact plan and the prior report. Reconcile any effects before proposing a scoped successor. Record what changed and why the earlier evidence no longer applies.",
         "plan_not_expected" => "A plan is accepted only while planning; end the turn and wait for the runtime.",
         "plan_outcomes_required" | "invalid_plan_outcome" => "List every required result of the original goal and the owner's messages in plan.outcomes, each with a unique id and a statement in the owner's terms.",
         "invalid_outcome_ready_action" => "For an early issue close, name one exact GitHub target, one distinct repair node in delivers, and bind at least one substantive verification command to its outcome. Each GitHub issue can appear only once.",
@@ -298,7 +310,7 @@ fn hint(code: &str) -> &'static str {
         "plan_outcome_deferral_conflict" => "An outcome a task delivers is not deferred; remove deferred, or remove the id from delivers.",
         "plan_carry_forward_unbound" => "A carried outcome must name an outcome that the latest independent review of the plan in force approved as delivered; the runtime binds the review's own report_ref to the id, so a stale or missing report_ref is corrected (task_get_context plan_summary.carry_forward_available lists the exact id and report_ref pairs). Remove the entry from plan.carried_outcomes and list the outcome in a task's delivers instead, or use an id and report_ref from that list.",
         "plan_carry_forward_conflict" => "An outcome is carried forward or delivered by a task, never both and not deferred as well; remove it from plan.carried_outcomes, or remove the id from delivers and deferred.",
-        "plan_carry_forward_not_amendable" => "An amendment may keep or remove carried outcomes but never add one; remove the new entry, or submit a new plan with plan_submit.",
+        "plan_carry_forward_not_amendable" => "An amendment may keep or remove carried outcomes but never add one; remove the new entry, or revise the plan with plan_submit at a planning boundary.",
         "invalid_plan_carry_forward" => "Each plan.carried_outcomes entry has an outcome id of this plan and optionally the report_ref of the approving review (r_ and 12 lowercase hex characters; the runtime fills it); every id appears once.",
         "plan_outcome_deferral_reason_required" => "A deferred outcome needs a concrete reason.",
         "plan_outcome_verification_order" => "An outcome with after_verification=true must be deferred, the plan needs verification commands, verification_requires_outcomes must not list that outcome, and at least one outcome must be listed in tasks[].delivers so the checks verify current work. Move checks that require a deferred result to the phase that produces it.",
@@ -316,6 +328,7 @@ fn hint(code: &str) -> &'static str {
         "not_verified_not_a_check" => "not_verified lists only recorded checks and runtime limits that did not pass. Unfinished work is not a check gap: report it as a not_done outcome, and continue the work instead of synthesizing.",
         "owner_question_required" => "A decision only the owner can make blocks this work (capsule obstacles.owner_decisions). Ask it first with user_question_request: one question with concrete options. Plan the blocked work after the answer.",
         "verification_failed_check_missing" | "automatic_required_check_missing" => "Keep the unresolved verification commands in the repair plan with their exact argv. Assign the underlying code fix to a writing worker so the runtime can verify it again.",
+        "verification_unchanged" => "Use the retained verification failure and routing detail. Assign a scoped diagnosis or repair, or ask for an owner decision if the available roles and tools cannot resolve the cause. The unchanged procedure cannot start another full run.",
         "verification_repair_not_expected" => "No verification repair is expected now; end the turn and wait for the runtime.",
         "unknown_model_hint" => "Use a model from list_route_options, or omit the model hint.",
         "worker_waiting_for_command" => "End this turn. Cortex will continue this assignment with the command outcome.",
@@ -377,6 +390,7 @@ fn hint(code: &str) -> &'static str {
         "verification_required" => "plan.verification needs 1 to 16 commands, each an argv array of literal strings. Send [] only for an answer plan or a read-only sprint planning task.",
         "verification_trivial_command" => "A verification command only prints, reads, lists or searches, so its exit status proves nothing. Use the project's documented check (test runner, build, linter, type checker), or test -f / grep -q.",
         "verification_compound_command" => "A verification command is one inline shell script that chains several checks (joined by &&, ;, | or ||), and one receipt verifies one check. List each check as its own argv in plan.verification, for example [[\"npx\",\"tsc\",\"--noEmit\"],[\"npx\",\"vitest\",\"run\"]]; setup (umask, cd, export, set) may stay in front of a single check, as [\"bash\",\"-c\",\"umask 022 && cargo test\"].",
+        "invalid_review_policy" => "Use only the boolean intermediate in review_policy. Set it to true when any outcome declares ready_action. Final review remains mandatory for changes.",
         "invalid_plan_fields" => "Check plan_submit's advertised plan properties. Supply tasks, verification and outcomes. Omitted deliverable means changes. Use missing_piece only on the second answer plan for the same question.",
         "invalid_plan_size" => "plan.tasks needs 1 to 64 tasks.",
         "invalid_plan_node" => "Each task accepts only the advertised properties. model_reason goes only with model; read_only, test_first_baseline and isolate are booleans; model, role and objective are strings.",
@@ -437,8 +451,8 @@ fn hint(code: &str) -> &'static str {
 "turn_tool_loop_limit" => "The runtime ended this turn: the same call kept repeating without any change in the task, or the turn made too many calls. Make no further calls and end the turn. The next turn starts from the retained state; correct the call before repeating it.",
         "review_read_budget" => "This review turn reached its call budget. End the turn. Committed file coverage remains available to the assignment.",
         "busy" | "storage_unavailable" | "session_host_closed" | "native_host_closed" => "The runtime store was briefly unavailable; nothing new is known about the outcome. Retry the identical call once, then report it.",
-        _ => "No change was made by this refusal unless the code says the outcome is unknown. Correct the call according to the code and the tool's live description.",
-    }
+        _ => return None,
+    })
 }
 
 /// Why a launch admission timeout ran nothing and how to retry it: the refusal's
@@ -702,6 +716,10 @@ pub(crate) fn core_detail(error: &CoreError) -> Option<Value> {
             "proposed_count":proposed,"maximum":maximum,
             "hint":"Keep the accepted outcomes and their verification. If the owner requested an additional result and the plan is full, bring it to the ordinary planning boundary to arrange separate work."
         }),
+        CoreError::WorkerRetryLimit(blocked) => json!({
+            "code":code,"field":"plan.tasks","blocked":blocked,
+            "hint":"Use a role with the needed authority and tools or assign a prerequisite that resolves the recorded blocker. Keep completed independent work and its evidence. If the capability is unavailable on the current host, explain the exact obstacle and the action or decision needed from the owner."
+        }),
         CoreError::VerificationOutcomeBindingChanged {
             command_index,
             submitted,
@@ -900,6 +918,7 @@ mod tests {
             "verification_trivial_command",
             "verification_compound_command",
             "invalid_plan_fields",
+            "invalid_review_policy",
             "invalid_plan_deliverable",
             "answer_plan_verification_unexpected",
             "invalid_plan_missing_piece",

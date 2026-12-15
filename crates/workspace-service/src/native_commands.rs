@@ -342,21 +342,24 @@ pub(super) fn defer_json(store: &Store, i: &Identity, value: Value) -> CoreResul
         &bytes,
         i.assignment.as_deref().unwrap_or("coordinator"),
         false,
+        None,
     )
 }
 
-/// Retain the bytes already measured by the batch. Skill readback stays with
+/// Retain the exact bytes measured for delivery. Skill readback stays with
 /// the exact channel and reuses an identical body.
-pub(super) fn retain_batch_json(
+pub(super) fn retain_tool_json(
     store: &Store,
     i: &Identity,
+    credential: &Credential,
     bytes: &[u8],
-    skill_channel: Option<&str>,
+    skill: bool,
 ) -> CoreResult<Value> {
-    let scope = skill_channel
+    let scope = skill
+        .then_some(credential.channel_id.as_str())
         .or(i.assignment.as_deref())
         .unwrap_or("coordinator");
-    retain_json(store, i, bytes, scope, skill_channel.is_some())
+    retain_json(store, i, bytes, scope, skill, Some(credential))
 }
 
 fn retain_json(
@@ -365,6 +368,7 @@ fn retain_json(
     bytes: &[u8],
     scope: &str,
     skill: bool,
+    credential: Option<&Credential>,
 ) -> CoreResult<Value> {
     let hash = digest(bytes);
     let result = |id| {
@@ -394,16 +398,18 @@ fn retain_json(
     } else {
         format!("{id}.bin")
     };
-    let mut file = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(dir.join(&filename))?;
+    let (mut file, mut output) = UncommittedOutput::create(&dir, &filename)?;
     file.write_all(bytes)?;
     file.sync_all()?;
     File::open(&dir)?.sync_all()?;
-    store.write(|db| {
+    let mut inserted = false;
+    let committed = store.write(|db| {
+        if let Some(c) = credential {
+            let current = channels::authenticate(db, &c.channel_id, c.secret(), true)?;
+            if &current != i {
+                return Err(CoreError::Refused("channel_identity_changed"));
+            }
+        }
         db.execute(
             "INSERT INTO large_outputs VALUES (?,?,?,'tool_result',?,?,?,?,NULL,NULL,NULL,?)",
             rusqlite::params![
@@ -417,8 +423,25 @@ fn retain_json(
                 cortex_core::now()
             ],
         )?;
+        inserted = true;
         Ok(())
-    })?;
+    });
+    // A failed head sync or projection commit can follow durable publication.
+    // Remove a prepared body only when the index definitely does not own it.
+    if committed.is_ok()
+        || inserted
+            && !matches!(
+                store.read(|db| Ok(db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM large_outputs WHERE task_id=? AND filename=?)",
+                    (&i.task, &filename),
+                    |row| row.get::<_, bool>(0),
+                )?)),
+                Ok(false)
+            )
+    {
+        output.retain();
+    }
+    committed?;
     Ok(result(id))
 }
 pub(super) fn read_output(
@@ -1309,6 +1332,9 @@ pub(super) async fn outside_capture(
     let initial_fence = fence.clone();
     let work_set = recv(executor.write(move |db| {
         initial_fence.check_tx(db, &c)?;
+        if let Some(assignment) = assignment.as_deref() {
+            waits::check_mutation_tx(db, &t, assignment)?;
+        }
         crate::native_access::still_confirmed(db, &c, &mode)?;
         crate::native_workflow_dispatch::require_current(db, &t, &dispatch_args, dispatch_approval.as_ref())?;
         let bound = db.execute("UPDATE runtime_requests SET result_json=json_set(result_json,
@@ -4417,6 +4443,9 @@ pub(super) async fn execute(
                 || denials(db, &i.task)? != denied_copy
             {
                 return Err(CoreError::Refused("channel_or_access_changed"));
+            }
+            if let Some(assignment) = i.assignment.as_deref() {
+                waits::check_mutation_tx(db, &i.task, assignment)?;
             }
             if let Some(authority) = &start_authority {
                 authority.check(db, &current)?;

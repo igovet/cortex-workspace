@@ -4,8 +4,20 @@ use super::channel::Channel;
 use super::input::{Input, Node, TASK_COMPOSER};
 use super::util::*;
 use crate::json::{dumps, Format, Res, Value};
+use cortex_core::{
+    store::{journal, OpenMode, Store},
+    CoreError, CoreResult,
+};
+use rusqlite::{
+    fallible_iterator::FallibleIterator, ffi, types::ValueRef, Batch, Connection, OpenFlags,
+};
+use std::collections::HashMap;
+use std::ffi::{c_char, c_int, c_void, CStr};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::ptr;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 pub(crate) const GENERAL_WORKER_READY_QUERY: &str =
     "SELECT EXISTS(SELECT 1 FROM delegation_provisioning
@@ -212,8 +224,245 @@ pub(super) fn prepare_route(
     Ok(root)
 }
 
-/// One read-only query against a project's store; rows are `|`-separated.
+struct FixtureStore {
+    home: PathBuf,
+    project: PathBuf,
+    channel: Channel,
+    identity: (u64, u64),
+    owner: u32,
+    reader: Mutex<Option<Arc<Store>>>,
+}
+
+fn fixture_stores() -> &'static Mutex<HashMap<PathBuf, Arc<FixtureStore>>> {
+    static STORES: OnceLock<Mutex<HashMap<PathBuf, Arc<FixtureStore>>>> = OnceLock::new();
+    STORES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Called only after the checkout and live store have the same validated binding.
+pub(super) fn register_fixture_store(
+    db: &Path,
+    home: &Path,
+    project: &Path,
+    channel: &Channel,
+    file_state: bool,
+) -> Res<()> {
+    let mut stores = fixture_stores()
+        .lock()
+        .map_err(|_| "fixture store registry unavailable")?;
+    if !file_state {
+        stores.remove(db);
+        return Ok(());
+    }
+    let metadata = db.symlink_metadata().map_err(|e| e.to_string())?;
+    let identity = (metadata.dev(), metadata.ino());
+    if stores
+        .get(db)
+        .is_some_and(|store| store.identity == identity)
+    {
+        return Ok(());
+    }
+    stores.insert(
+        db.to_owned(),
+        Arc::new(FixtureStore {
+            home: home.to_owned(),
+            project: project.to_owned(),
+            channel: channel.clone(),
+            identity,
+            owner: metadata.uid(),
+            reader: Mutex::new(None),
+        }),
+    );
+    Ok(())
+}
+
+fn fixture_reader(db: &Path) -> Res<Option<Arc<Store>>> {
+    let store = fixture_stores()
+        .lock()
+        .map_err(|_| "fixture store registry unavailable")?
+        .get(db)
+        .cloned();
+    let Some(store) = store else {
+        return Ok(None);
+    };
+    require(
+        store.owner == unsafe { libc::getuid() },
+        "format-13 fixture evidence requires the store owner",
+    )?;
+    let mut reader = store
+        .reader
+        .lock()
+        .map_err(|_| "fixture store reader unavailable")?;
+    if let Some(reader) = reader.as_ref() {
+        return Ok(Some(Arc::clone(reader)));
+    }
+    let key = store.channel.project_key(&store.home, &store.project)?;
+    let opened = Store::open(key, OpenMode::LiveReadOnly).map_err(|error| error.to_string())?;
+    require(
+        opened.key().database() == db,
+        "fixture read resolved a different store",
+    )?;
+    let opened = Arc::new(opened);
+    *reader = Some(Arc::clone(&opened));
+    Ok(Some(opened))
+}
+
+/// Read committed fixture state using the same read-only projection as the service.
+/// Keep the existing output shape from SQLite's CLI for archived format-12 fixtures.
 pub fn query(db: &Path, sql: &str) -> Res<String> {
+    query_inner(db, sql, false)
+}
+
+pub(super) fn query_snapshot(db: &Path, sql: &str) -> Res<String> {
+    query_inner(db, sql, true)
+}
+
+fn query_inner(db: &Path, sql: &str, snapshot: bool) -> Res<String> {
+    match fixture_reader(db)? {
+        Some(store) => store
+            .read(|db| projected_query(db, sql))
+            .map_err(|error| error.to_string()),
+        None if snapshot => query_disk(db, &format!("BEGIN;\n{sql}\nCOMMIT;")),
+        None => query_disk(db, sql),
+    }
+}
+
+fn projected_query(db: &Connection, sql: &str) -> CoreResult<String> {
+    let _select = SelectOnly::new(db)?;
+    let mut batch = Batch::new(db, sql);
+    let mut output = String::new();
+    while let Some(mut statement) = batch.next()? {
+        let columns = statement.column_count();
+        if !statement.readonly() || columns == 0 {
+            return Err(CoreError::Refused("fixture_store_query_requires_select"));
+        }
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            for index in 0..columns {
+                if index > 0 {
+                    output.push('|');
+                }
+                match row.get_ref(index)? {
+                    ValueRef::Null => {}
+                    ValueRef::Integer(value) => output.push_str(&value.to_string()),
+                    ValueRef::Real(value) => output.push_str(&value.to_string()),
+                    ValueRef::Text(value) | ValueRef::Blob(value) => output.push_str(
+                        std::str::from_utf8(value)
+                            .map_err(|_| CoreError::Refused("fixture_store_query_invalid_utf8"))?,
+                    ),
+                }
+            }
+            output.push('\n');
+        }
+    }
+    Ok(output.trim().to_owned())
+}
+
+struct SelectOnly<'a> {
+    db: &'a Connection,
+    _deadline: Box<Instant>,
+}
+
+impl<'a> SelectOnly<'a> {
+    fn new(db: &'a Connection) -> CoreResult<Self> {
+        let deadline = Box::new(Instant::now() + Duration::from_secs(30));
+        // The Core read transaction holds the connection mutex. Install the
+        // authorizer before SQLite can act on a statement during preparation.
+        // Both callbacks are removed before the transaction commits or rolls back.
+        unsafe {
+            let handle = db.handle();
+            if ffi::sqlite3_set_authorizer(handle, Some(select_action), ptr::null_mut())
+                != ffi::SQLITE_OK
+            {
+                return Err(CoreError::Refused("fixture_store_query_guard_unavailable"));
+            }
+            ffi::sqlite3_progress_handler(
+                handle,
+                1000,
+                Some(query_deadline),
+                ptr::from_ref(deadline.as_ref()).cast_mut().cast(),
+            );
+        }
+        Ok(Self {
+            db,
+            _deadline: deadline,
+        })
+    }
+}
+
+impl Drop for SelectOnly<'_> {
+    fn drop(&mut self) {
+        // The connection and heap deadline still outlive both registrations.
+        unsafe {
+            let handle = self.db.handle();
+            ffi::sqlite3_progress_handler(handle, 0, None, ptr::null_mut());
+            ffi::sqlite3_set_authorizer(handle, None, ptr::null_mut());
+        }
+    }
+}
+
+unsafe extern "C" fn select_action(
+    _data: *mut c_void,
+    action: c_int,
+    table: *const c_char,
+    function: *const c_char,
+    _schema: *const c_char,
+    _view: *const c_char,
+) -> c_int {
+    // SQLite owns these optional NUL-terminated arguments for this callback.
+    let allowed = match action {
+        ffi::SQLITE_SELECT | ffi::SQLITE_RECURSIVE => true,
+        ffi::SQLITE_READ => {
+            !table.is_null()
+                && !unsafe { CStr::from_ptr(table) }
+                    .to_bytes()
+                    .starts_with(b"pragma_")
+        }
+        ffi::SQLITE_FUNCTION => {
+            if function.is_null() {
+                return ffi::SQLITE_DENY;
+            }
+            let name = unsafe { CStr::from_ptr(function) }.to_bytes();
+            // SQLite's read-only flags do not cover a function's own file I/O.
+            !name.eq_ignore_ascii_case(b"load_extension")
+                && !name.eq_ignore_ascii_case(b"cortex_history_mutate")
+        }
+        _ => false,
+    };
+    if allowed {
+        ffi::SQLITE_OK
+    } else {
+        ffi::SQLITE_DENY
+    }
+}
+
+unsafe extern "C" fn query_deadline(data: *mut c_void) -> c_int {
+    // SelectOnly owns this deadline until the callback is unregistered.
+    c_int::from(Instant::now() >= *unsafe { &*data.cast::<Instant>() })
+}
+
+pub(crate) fn read_history(
+    database: &Path,
+    session: &str,
+    seq: i64,
+    kind: &str,
+    raw: String,
+) -> Res<String> {
+    if !journal::is_reference(kind, &raw) {
+        return Ok(raw);
+    }
+    let resolve = |db: &Connection| journal::resolve(db, session, seq, kind, raw);
+    let result = if let Some(store) = fixture_reader(database)? {
+        store.read(resolve)
+    } else {
+        let db = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|error| error.to_string())?;
+        resolve(&db)
+    };
+    result.map_err(|error| error.to_string())
+}
+
+/// Read the physical selector and archived SQLite fixtures.
+pub(super) fn query_disk(db: &Path, sql: &str) -> Res<String> {
     let done = capture(
         std::process::Command::new("sqlite3")
             .args(["-readonly", "-batch", "-noheader", "-cmd", ".timeout 5000"])
@@ -319,6 +568,32 @@ fn creation_project_picker(nodes: &[Node]) -> Option<Node> {
 fn creation_targets_project(nodes: &[Node], project: &str) -> bool {
     creation_project_picker(nodes)
         .is_some_and(|n| n.name.split_whitespace().last() == Some(project))
+}
+
+fn native_result_rendered(nodes: &[Node], title: &str, synthesis: &str) -> bool {
+    let active_tab = nodes
+        .iter()
+        .any(|node| node.role == "page tab" && node.name == title && node.selected);
+    let pane = nodes
+        .iter()
+        .find(|node| node.role == "scroll pane" && node.name == title && node.w > 0 && node.h > 0);
+    active_tab
+        && pane.is_some_and(|pane| {
+            let contains = |node: &Node| {
+                node.w > 0
+                    && node.h > 0
+                    && node.x >= pane.x
+                    && node.y >= pane.y
+                    && node.x + node.w <= pane.x + pane.w
+                    && node.y + node.h <= pane.y + pane.h
+            };
+            nodes
+                .iter()
+                .any(|node| node.role == "heading" && node.name == "Result v1" && contains(node))
+                && nodes.iter().any(|node| {
+                    node.role == "paragraph" && node.text == synthesis && contains(node)
+                })
+        })
 }
 
 pub fn journey(input: &Input, backend: &str, channel: &Channel) -> Res<()> {
@@ -444,8 +719,18 @@ pub fn journey(input: &Input, backend: &str, channel: &Channel) -> Res<()> {
         wait_secs("native task completed", 90, || {
             Ok(task_state()? == "COMPLETED")
         })?;
+        // The native fixture uses the default English coordinator synthesis,
+        // distinct from the worker's summary rendered in the worker panel.
+        let synthesis = query(
+            &db,
+            &format!("SELECT synthesis FROM runtime_tasks WHERE task_id='{runtime}'"),
+        )?;
+        require(
+            synthesis == "The requested change is complete.",
+            "unexpected coordinator synthesis for the native draft execution",
+        )?;
         wait_secs("native result rendered", 30, || {
-            input.seen("Fixture result.")
+            Ok(native_result_rendered(&input.nodes()?, title, &synthesis))
         })?;
         require(
             !input.seen("Stale result")?,
@@ -480,6 +765,96 @@ pub fn journey(input: &Input, backend: &str, channel: &Channel) -> Res<()> {
 #[cfg(test)]
 mod project_binding_tests {
     use super::*;
+    use cortex_core::store::executor::StoreExecutor;
+
+    #[test]
+    fn fixture_queries_reopen_committed_format_13_state_read_only() {
+        let home = crate::proc::TempDir::new("installed-format13").unwrap();
+        let home_path = home.0.canonicalize().unwrap();
+        let project = home_path.join("fixture");
+        std::fs::create_dir(&project).unwrap();
+        let channel = Channel::new("dev").unwrap();
+        let key = channel.project_key(&home_path, &project).unwrap();
+        let writer = StoreExecutor::open_workspace(key).unwrap();
+        let db = channel
+            .store_destination(&home_path, &project)
+            .join("cortex.sqlite3");
+        register_fixture_store(&db, &home_path, &project, &channel, true).unwrap();
+        assert_eq!(query(&db, "SELECT count(*) FROM tasks").unwrap(), "0");
+        assert_eq!(
+            query(
+                &db,
+                "SELECT count(*) FROM host_transcript; SELECT count(*) FROM host_updates",
+            )
+            .unwrap(),
+            "0\n0"
+        );
+
+        let project_name = project.to_str().unwrap().to_owned();
+        writer
+            .write(move |tx| {
+                tx.execute(
+                    "INSERT INTO tasks VALUES ('fixture-task',?,'now')",
+                    [&project_name],
+                )?;
+                tx.execute(
+                    "INSERT INTO acp_host_sessions VALUES ('fixture-session',?,'fixture-task','{}','{}','[]','now',NULL)",
+                    [&project_name],
+                )?;
+                let raw = journal::store_body(tx, "fixture-session", 0, "text", "retained answer")?;
+                tx.execute(
+                    "INSERT INTO host_transcript(session_id,seq,kind,text,created_at)
+                     VALUES ('fixture-session',0,'agent_message',?,'now')",
+                    [&raw],
+                )?;
+                let raw = journal::store_body(
+                    tx,
+                    "fixture-session",
+                    0,
+                    "update",
+                    r#"{"sessionUpdate":"usage_update","fixture":"retained update"}"#,
+                )?;
+                tx.execute(
+                    "INSERT INTO host_updates(session_id,seq,update_json,created_at)
+                     VALUES ('fixture-session',0,?,'now')",
+                    [&raw],
+                )?;
+                Ok(())
+            })
+            .unwrap()
+            .blocking_recv()
+            .unwrap()
+            .unwrap();
+        let raw = query(&db, "SELECT text FROM host_transcript").unwrap();
+        assert_eq!(
+            read_history(&db, "fixture-session", 0, "text", raw).unwrap(),
+            "retained answer"
+        );
+        let raw = query(&db, "SELECT update_json FROM host_updates").unwrap();
+        assert_eq!(
+            read_history(&db, "fixture-session", 0, "update", raw).unwrap(),
+            r#"{"sessionUpdate":"usage_update","fixture":"retained update"}"#
+        );
+        assert!(query(&db, "SELECT * FROM tasks; DELETE FROM tasks").is_err());
+        assert!(query(&db, "PRAGMA query_only=OFF").is_err());
+        assert!(query(&db, "ATTACH DATABASE 'unexpected.sqlite3' AS external").is_err());
+        assert!(query(
+            &db,
+            "SELECT Cortex_History_Mutate(
+                    'host_updates', 0, 'INSERT', NULL, 1, 'fixture-session', 7, '{}', 'now'
+                )",
+        )
+        .is_err());
+        assert_eq!(
+            query(
+                &db,
+                "SELECT id FROM tasks; SELECT kind,seq FROM host_transcript",
+            )
+            .unwrap(),
+            "fixture-task\nagent_message|0"
+        );
+        register_fixture_store(&db, &home_path, &project, &channel, false).unwrap();
+    }
 
     fn node(role: &str, name: &str, x: i64, y: i64, w: i64, h: i64) -> Node {
         Node {

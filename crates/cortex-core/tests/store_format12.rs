@@ -34,6 +34,22 @@ fn schema_matches_frozen_python_base_and_rust_additions() {
             );
             assert!(expected.insert(name, definition).is_none());
         }
+        // Keep the historical DDL frozen. New projections use the existing
+        // UNIQUE index for each session range instead of maintaining a copy.
+        for table in ["host_transcript", "host_updates"] {
+            let name = format!("{table}_by_session");
+            let (kind, owner, sql) = expected.remove(&name).unwrap();
+            assert_eq!(kind, "index");
+            assert_eq!(owner, table);
+            assert_eq!(sql, format!("CREATE INDEX {name} ON {table}(session_id, seq)"));
+            let plan = db.query_row(
+                &format!("EXPLAIN QUERY PLAN SELECT seq FROM {table}
+                          WHERE session_id='s' AND seq<100 ORDER BY seq DESC LIMIT 10"),
+                [], |row| row.get::<_, String>(3),
+            )?;
+            assert!(plan.contains(&format!("SEARCH {table} USING COVERING INDEX sqlite_autoindex_{table}_")), "{plan}");
+            assert!(plan.contains("session_id=? AND seq<?"), "{plan}");
+        }
         assert_eq!(actual.keys().collect::<Vec<_>>(), expected.keys().collect::<Vec<_>>());
         for (name, definition) in expected {
             assert_eq!(actual[&name], definition, "{name}");

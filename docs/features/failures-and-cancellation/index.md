@@ -303,12 +303,13 @@ Replacement requires evidence that superseded work has settled. The Rust recover
   `plan_superseded`, `node_not_in_plan` or `condition_cleared` (its node completed, or
   the task made progress after a task-wide stall question). The check runs on
   `PLAN_ACCEPTED`, on every `TASK_PROGRESS`, in the stall sweep and once per store at
-  service start. New questions require a coordinator or worker author. A model that lost the same node lineage twice
-  is routed away from on the next dispatch (another model when one is usable,
-  preferably another engine) without raising the tier. A quality retry
-  (`result_refused`, `degenerate_turn`, `indeterminate`) escalates the node, and
-  after two quality retries of a node in one plan revision the next quality
-  failure stops with `worker_retry_limit` (a rung of the strategy ladder).
+  service start. New questions require a coordinator or worker author. A model that
+  lost the same node lineage twice is returned with its evidence to the coordinator.
+  The approved next-build target lets the coordinator choose whether to retain the
+  role, change the route or revise the assignment. Runtime enforces the remaining
+  attempt bound and refuses an unchanged retry. A quality retry (`result_refused`,
+  `degenerate_turn`, `indeterminate`) supplies evidence for that decision; it does
+  not silently choose another model.
   `TaskMachine._ready_nodes` holds the node until its delay ends, with the
   scheduler wait reason `retry_backoff`. The chat shows that wait as a card
   titled `Retry N: <node> — the worker's engine failed`.
@@ -521,7 +522,10 @@ authorize deletion, mark the path changed, or convert the refusal into a pass.
 
 - **Execution access, coordinator first.** A refused method retains its failed assignment and enters the existing scoped handoff (`access_requires_diagnosis`). The coordinator can choose a changed approach within current authority, record a need for ordinary replanning, or confirm why indispensable access has no authorized alternative. Confirmation opens the existing owner action. Unsettled commands hold every disposition; a retry keeps the original scope and independent completed work. A failed diagnosis falls through ordinary recovery rather than manufacturing an owner question. Earlier execution access waits receive the same diagnosis on recheck; closing that superseded wait records `access_granted: false`, never a successful access probe.
 - **Owner decision, coordinator first.** The classification records `OWNER_DECISION_REQUIRED` and the durable `OWNER_DECISION_COORDINATOR_REQUIRED` trigger and parks the node. The idle obstacle wait and the live execution loop serve the trigger even after restart and while independent nodes run. The coordinator retries that node with `owner_decision_retry` or asks the owner with `user_question_request`. A failed, timed-out or decision-less turn records `OWNER_DECISION_CONSULTATION_UNRESOLVED` for ordinary recovery. An explicit owner's answer retries exactly the blocked node and stays attached to that assignment. [Owner decision blockers](../steering-and-questions/index.md#owner-decision-blockers)
-- **Access on a review node.** A reviewer blocked only by access has its review node parked by `park_review_access_tx` with an owner action, its result stays attributable to the old assignment, and resolving the action retries that review with a fresh packet rather than pausing the whole task.
+- **Access on a review node.** A failed reviewer or incomplete review returns the evidence to the coordinator through technical recovery. The coordinator must preserve independent review and can ask the owner a structured question when the evidence establishes that only the owner can provide the necessary access. Existing review access waits remain valid.
+- **Execution network failures.** The first unreachable supported endpoint or HTTP 5xx can use the node’s scoped handoff for this revision. The coordinator chooses a changed authorized approach, requests replanning, or explains why the endpoint is indispensable. An unavailable or interrupted coordinator leaves the runtime to schedule the original recheck. The same handoff is never replayed. A spent handoff, provider hold or rate limit keeps the ordinary wait and repeat limits.
+
+A scoped handoff trigger remains pending until its exact failed assignment has no unreleased capacity reservation and its effects no longer block a claim. The runtime checks this before starting the coordinator turn, and Core checks it again when admitting the handoff channel and accepting a retry. If the assignment is still settling, the runtime waits and rechecks without spending a handoff turn; independent assignments can continue. If a handoff turn had already started before interruption, recovery records its existing fallback instead of replaying it.
 - **Recheck schedule in the store.** The environment recheck of an open owner action is persisted as `OWNER_ACTION_RECHECK_SCHEDULED {id, attempt, next_check_at}` and read back by `claim_environment_rechecks_tx`, so the backoff survives a store reopen or service restart and a second claim at the same instant is empty. External waits keep `next_check_at` in `EXTERNAL_WAIT_STARTED` and `EXTERNAL_WAIT_RECHECKED`.
 - **Terminal closure.** When a task is cancelled, completed or otherwise reaches a terminal state, every open owner action is closed with `OWNER_ACTION_RESOLVED {by: task_terminal, state}`, every open external wait with `EXTERNAL_WAIT_ENDED {reason: task_terminal}` and open `pending_questions` are cancelled. This grants no access and is never recorded as a successful probe; a later environment claim for a terminal task returns nothing.
 - **No access card without a named service.** A missing-access claim that names no service, host or credential (for example a worker that could not obtain data) is classified `technical` (`blocker_missing_access_unnamed`) and stays in the task's own flow; an owner action always names a concrete service. An open owner action is shown inside its task's page (same card and actions) as well as in the floating stack, so Open task lands on it.
@@ -607,30 +611,18 @@ the worker's node and plan revision, the rule, the engine message id, the messag
 size and, for `repetition`, the share; never the text), sends `session/cancel`
 and gives the engine the same 25 seconds as a revoked worker before the turn
 ends with its outcome unknown and the session is terminated. Agent text that
-arrives after the trip is not added to the conversation. The turn is then
-retried once in a fresh engine session:
+arrives after the trip is not added to the conversation. Recovery depends on the role.
 
-- A coordinator turn that left the task's state and plan revision unchanged runs
-  again with the same prompt in a new session. A degenerate turn that still
-  changed the task (an accepted plan, a question) stands, and the driver
-  continues from that state.
-- A worker turn ends with its node still open and its session terminated, so the
-  lost-worker path (`ASSIGNMENT_RETRIED`, failure class `degenerate_turn`, a quality
-  class) replaces the assignment in a fresh session on an escalated route at the
-  next step.
+- A coordinator turn that committed a plan, question or synthesis keeps that
+  result. Otherwise the runtime retries once in a fresh session with the same
+  role, route and prompt. A second failure records `native_turn_degenerate` and
+  requests a [scoped coordinator decision](../task-lifecycle/index.md#no-stop-policy-and-the-strategy-ladder).
+  The runtime excludes an unchanged repair and validates the proposed strategy
+  against available routes and remaining attempts.
+- A worker turn ends with its node still open and its session terminated.
+  The scheduler reconciles the lost assignment under the worker retry policy.
 
-A degenerate turn never stops the task and never runs a third time on the same
-model. When the coordinator's retry degenerates too, the coordinator moves to
-another qualified model, preferably on another engine or account
-(`NATIVE_COORDINATOR_ESCALATED`; later coordinator turns stay there until the
-owner chooses a model again), and the turn runs there. Only when no other model
-qualifies, or that one degenerates as well, does the turn end with
-`native_turn_degenerate`, which the [no-stop policy](../task-lifecycle/index.md#no-stop-policy-and-the-strategy-ladder)
-records as a continuation on at least the `escalate_route` rung that again moves
-the coordinator to another model. A worker node that degenerates again is
-replaced each time on an escalated route (another model or engine than the
-previous attempt), and the lost-worker retries then continue on the strategy
-ladder. Direct `SessionDriver::prompt` callers outside the
+Direct `SessionDriver::prompt` callers outside the
 runtime's turn loop still see a `refusal` stop reason as an ordinary reply.
 
 ### Stopping one worker command
@@ -662,11 +654,11 @@ state. The runtime's own bounds, in the order a stuck task meets them:
 
 | State or wait | What bounds it | Exit |
 | --- | --- | --- |
-| One coordinator or worker turn that acts without effect | `tool_loop`, `tool_calls` and `silence` above, and the text rules; every trip is a degenerate turn | the turn is cancelled and retried once in a fresh session, then on another model, then a continuation on an escalated rung |
-| PLANNING, RECONCILING, RECOVERING (coordinator turns) | 3 `NATIVE_COORDINATOR_CONTINUED` turns since the last `PLAN_ACCEPTED`, `VERIFICATION_*`, `REPLAN_REQUEST_ACCEPTED`, owner answer, owner steering, `AUTOMATIC_RESUMED` or `OWNER_TASK_RESUMED`. The driver allows 128 runtime steps in all (`native_progress_limit`) | `coordinator_no_progress_limit` tries senior consultation and reassignment to another qualified coordinator before the bounded technical consultation |
-| EXECUTING (waiting for workers) | each worker turn is bounded as above; a lost process ends the turn at once (transport close), a live but silent one after 20 minutes of silence; a slot or scope wait has the scheduler's 30-minute `scheduler_capacity_timeout` (not while the holder is observed alive) | the node is replaced on the lost-worker path (`ASSIGNMENT_RETRIED`), then the strategy ladder |
+| One coordinator or worker turn that acts without effect | `tool_loop`, `tool_calls` and `silence` above, and the text rules; every trip is a degenerate turn | the turn is cancelled, its evidence is recorded, and the coordinator chooses the next permitted action in the approved target |
+| PLANNING, RECONCILING, RECOVERING (coordinator turns) | 3 `NATIVE_COORDINATOR_CONTINUED` turns since the last `PLAN_ACCEPTED`, `VERIFICATION_*`, `REPLAN_REQUEST_ACCEPTED`, owner answer, owner steering, `AUTOMATIC_RESUMED` or `OWNER_TASK_RESUMED`. The driver allows 128 runtime steps in all (`native_progress_limit`) | `coordinator_no_progress_limit` records the no-progress evidence and returns it to the coordinator for a changed decision; the runtime may pause only after its bounded safety limit |
+| EXECUTING (waiting for workers) | each worker turn is bounded as above; a lost process ends the turn at once (transport close), a live but silent one after 20 minutes of silence; a slot or scope wait has the scheduler's 30-minute `scheduler_capacity_timeout` (not while the holder is observed alive) | the node and evidence return to the coordinator for a permitted replacement or changed plan |
 | REVIEWING | reviewers are workers: the same bounds; a fix and review round ends on unchanged files or repeated findings (`review_no_progress`) | coordinator selection of a changed recovery strategy for a repeated work failure; the existing total budget and final consultation still bound the loop |
-| VERIFYING | the runtime's own commands run until they exit (no time limit by design); an environment failure is rerun then waited; a timeout, memory-pressure or failing-test outcome is rerun once, alone on the host (a passing rerun of a test is a recorded flake); a command that fails identically on the task's base revision is a broken verifier and goes to the coordinator; a product failure in an owned file is a targeted repair, at most two per command | the owner's Stop ends a command; a check that fails the same way repeatedly reaches the loop guard |
+| VERIFYING | The runtime records the first ordinary test failure and returns it for diagnosis. QA chooses the diagnostic method. Environmental failures retain bounded rechecks, and deadline or memory signals permit one exclusive retry. A matching base comparison is evidence for the worker. | Stop ends a command. Repeated failures reach the loop guard. |
 | WAITING_USER | the owner's question (its card and notification are the visible state); no model call while it is open | the owner's answer, Continue, close as is, or Stop |
 | Obstacle holds (access, external outage) | an owner action card or the runtime's recheck at 1, 2, 5, 10 and then every 30 minutes, without model calls | resolved by the owner or the recheck; the owner can dismiss |
 | Provider route, capacity and quota holds | a recorded hold with its own expiry or probe; a waiting worker shows `waiting_for_engine_capacity` | the hold ends by itself or the owner changes the route |
@@ -683,13 +675,15 @@ stand in for it.
 
 ### The runtime's own pause
 
-When coordinator recovery is exhausted, the runtime opens a bounded technical
-consultation for the task's coordinator. A grounded changed approach can return
-to planning. An unavailable route or an empty, invalid or repeated decision
-leaves the consultation pending with a delay of one, two or four minutes.
+When coordinator recovery is exhausted, the runtime records the bounded failure
+and gives its evidence to the task's coordinator through the authenticated
+channel. A grounded changed approach can return to planning. An unavailable
+route or an empty, invalid or repeated decision remains visible as unresolved
+and may lead to the runtime's safety pause.
 The fourth unavailable admission pauses the task with a report. A loop can
 accept two distinct retry diagnoses before the next exhaustion pauses it.
-Cortex owns the decisions to retry, wait and replan during this recovery.
+The approved target leaves retry, wait, replan and consultation choices with
+the coordinator. Runtime retains only the safety bounds and enforcement.
 The following situations can pause the task with a recorded report
 (`cortex_core::lifecycle::runtime_pause`). Before that it always tries its next
 strategy through the existing transitions, with bounded totals:
@@ -697,7 +691,7 @@ strategy through the existing transitions, with bounded totals:
 | Situation | Strategies tried first | Pause |
 | --- | --- | --- |
 | A stop that took every rung of the strategy ladder (verification, review, goal, worker) | repair, escalated route, senior consultation, reassignment; then the technical recovery consultation, which may grant at most 2 retries with new guidance per loop (`CONSULTATION_RETRY_LIMIT`) | the consultation's bounded attempts (`CONSULTATION_ATTEMPT_LIMIT`) or the next exhaustion after 2 granted retries; the runtime pauses without an owner recovery question |
-| The no-progress verification guard (`verification_no_progress`) | the repair cycles the guard counted | at once, without a consultation |
+| The no-progress verification guard (`verification_no_progress`) | one changed strategy selected by the coordinator through technical consultation | when the same loop recurs or consultation attempts run out |
 | The checkout observation reaches its path limit | technical recovery can recheck the bound checkout | the pause retains the revision and the stopped driver phase. Resume runs that phase's observation again |
 | A verifier environment that keeps failing | the waits and retries described above, then the technical recovery consultation | as for the ladder |
 | A dependency decision without progress | two coordinator decision turns, then one replan of the step | the next dead end of the same node |

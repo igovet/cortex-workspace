@@ -603,6 +603,8 @@ pub(super) fn invalidate_tx(
     before: &Value,
     source: &str,
     items: &Value,
+    next: &mut Value,
+    changes: &mut Value,
 ) -> CoreResult<()> {
     let Some(items) = items.as_array() else {
         return Ok(());
@@ -630,52 +632,156 @@ pub(super) fn invalidate_tx(
             .ok_or(CoreError::Refused("outcome_ready_action_unknown"))?;
         let (state, revision) = super::domain::task_tx(db, task)?;
         let prior = execution(db, task, spec)?;
-        if let Some((_, prior)) = &prior {
+        let mut followup = None;
+        if let Some((execution_event, prior)) = &prior {
             let assignment = prior["assignment_ref"]
                 .as_str()
                 .ok_or(CoreError::Refused("invalid_outcome_invalidation"))?;
-            let active_dependent: bool = db.query_row(
-                "WITH RECURSIVE dependent(id) AS (
-                    SELECT node_id FROM runtime_nodes, json_each(dependencies_json)
-                     WHERE task_id=?1 AND revision=?2 AND stage='execution' AND value=?3
-                    UNION SELECT n.node_id FROM runtime_nodes n, json_each(n.dependencies_json) dep
-                       JOIN dependent d ON d.id=dep.value
-                     WHERE n.task_id=?1 AND n.revision=?2 AND n.stage='execution')
-                 SELECT EXISTS(SELECT 1 FROM runtime_nodes n JOIN dependent d ON d.id=n.node_id
-                    WHERE n.task_id=?1 AND n.revision=?2 AND n.status!='pending')",
-                (task, revision, &spec.node),
-                |r| r.get(0),
-            )?;
             let active_producer: bool = db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM capacity_reservations
                     WHERE task_id=? AND assignment_ref=? AND state!='released')",
                 (task, assignment),
                 |r| r.get(0),
             )?;
-            if state != crate::TaskState::Executing || active_dependent || active_producer {
+            if state != crate::TaskState::Executing
+                || active_producer
+                || provider_in_flight(db, task, Some(outcome))?
+                || super::effects::claim_blocked(
+                    db,
+                    task,
+                    assignment,
+                    prior["attempt_id"].as_str(),
+                )?
+                || crate::deliverables::runtime_contract(db, task)?.is_some()
+            {
                 return refuse("outcome_invalidation_replan_required");
             }
-            if db.execute(
-                "UPDATE runtime_nodes SET status='pending',assignment_ref=NULL,result_json=NULL,
-                   objective=objective||?4 WHERE task_id=?1 AND revision=?2 AND node_id=?3
-                   AND assignment_ref=?5 AND stage='execution' AND status='completed'",
+            // Only future work can change inputs. Check the real graph, including
+            // worker-linked dependencies and already claimed pending retries.
+            let mut graph: Vec<_> = crate::scheduler::revision_nodes(db, task, revision)?
+                .into_iter()
+                .map(|(node, _)| node)
+                .collect();
+            super::waits::dependency::apply_edges(db, task, revision, &mut graph)?;
+            let locked = plan::locked_execution_nodes(db, task, revision)?;
+            let mut affected = BTreeSet::from([spec.node.clone()]);
+            loop {
+                let count = affected.len();
+                for node in graph.iter().filter(|n| n.stage == "execution") {
+                    if node.dependencies.iter().any(|d| affected.contains(d)) {
+                        if locked.contains(&node.id) {
+                            return refuse("outcome_invalidation_replan_required");
+                        }
+                        affected.insert(node.id.clone());
+                    }
+                }
+                if affected.len() == count {
+                    break;
+                }
+            }
+            let id = format!("followup_{source_event}_{execution_event}");
+            let nodes = next["tasks"]
+                .as_array_mut()
+                .ok_or(CoreError::Refused("invalid_plan_node"))?;
+            let producer = nodes
+                .iter_mut()
+                .find(|node| node["id"] == spec.node)
+                .ok_or(CoreError::Refused("active_plan_graph_mismatch"))?;
+            let mut work = producer.clone();
+            // The assignment and its report stay intact. Only the obligation
+            // to supply fresh proof for this exact outcome moves to the new row.
+            producer["delivers"]
+                .as_array_mut()
+                .ok_or(CoreError::Refused("invalid_outcome_invalidation"))?
+                .retain(|value| value != outcome);
+            work["id"] = json!(id);
+            work["delivers"] = json!([outcome]);
+            work["dependencies"] = json!([spec.node]);
+            work["objective"] = json!(format!(
+                "Update outcome {outcome} from completed step {}. Owner update: {reason}",
+                spec.node
+            ));
+            let denials = super::steering::denials(db, task)?;
+            if !crate::scheduler::policy::plan_node_read_only(&work)
+                && work["scope"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .any(|path| {
+                        denials
+                            .iter()
+                            .any(|d| crate::scheduler::policy::overlaps(path, d))
+                    })
+            {
+                return refuse("write_denied");
+            }
+            super::worker_retry::require_changed_route(db, task, std::iter::once(&work))?;
+            if graph.iter().any(|n| n.id == id) {
+                return refuse("duplicate_or_invalid_node");
+            }
+            db.execute(
+                "INSERT INTO runtime_nodes VALUES (?,?,?,?,?,?,?,'execution','pending',NULL,NULL)",
                 (
                     task,
                     revision,
-                    &spec.node,
-                    format!("\nOwner update: {reason}"),
-                    assignment,
+                    &id,
+                    work["role"].as_str(),
+                    work["objective"].as_str(),
+                    work["dependencies"].to_string(),
+                    work["scope"].to_string(),
                 ),
-            )? != 1
+            )?;
+            for consumer in graph
+                .iter()
+                .filter(|n| n.stage == "execution" && n.dependencies.contains(&spec.node))
             {
-                return refuse("invalid_outcome_invalidation");
+                let current = nodes
+                    .iter_mut()
+                    .find(|n| n["id"] == consumer.id)
+                    .ok_or(CoreError::Refused("outcome_invalidation_replan_required"))?;
+                let deps = current["dependencies"]
+                    .as_array_mut()
+                    .ok_or(CoreError::Refused("invalid_dependencies"))?;
+                deps.push(json!(id));
+                if db.execute(
+                    "UPDATE runtime_nodes SET dependencies_json=? WHERE task_id=? AND revision=?
+                    AND node_id=? AND status='pending' AND assignment_ref IS NULL",
+                    (
+                        current["dependencies"].to_string(),
+                        task,
+                        revision,
+                        &consumer.id,
+                    ),
+                )? != 1
+                {
+                    return refuse("active_plan_graph_mismatch");
+                }
+                let changed = changes["changed"].as_array_mut().unwrap();
+                if !changed.contains(&current["id"])
+                    && !changes["added"]
+                        .as_array()
+                        .unwrap()
+                        .contains(&current["id"])
+                {
+                    changes["changed"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(current["id"].clone());
+                }
             }
+            nodes.push(work);
+            changes["added"].as_array_mut().unwrap().push(json!(id));
+            plan::validate(&plan::steerable_plan(next)?)?;
+            plan::validate_amended_graph(db, task, revision, None)?;
+            followup = Some(id);
         }
         event_tx(
             db,
             task,
             "OUTCOME_EVIDENCE_INVALIDATED",
             json!({
+                "revision":revision,"followup_node":followup,
                 "outcome":outcome,"node":spec.node,"execution_event":prior.as_ref().map(|(id,_)|id),
                 "previous_assignment":prior.as_ref().map(|(_,event)|&event["assignment_ref"]),
                 "previous_report":prior.as_ref().map(|(_,event)|&event["result"]["report_ref"]),

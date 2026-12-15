@@ -1674,11 +1674,13 @@ fn retire_planner(product: &mut Value, task: &str) -> Result<()> {
 /// The project's own settings profile (`None`: it follows the global default profile). Read
 /// without a lock: the value is only a default for the next task or sprint, never a gate.
 pub(crate) fn project_profile(state: &Path, project: &str) -> Option<String> {
-    product(state, project)
-        .ok()?
-        .get("profile")?
-        .as_str()
-        .map(str::to_owned)
+    let path = product_path(state, project).ok()?;
+    let mut saved = settings::read_json(&path, Value::Null).ok()?;
+    // Product normalization can migrate unrelated attachments. Read the default
+    // directly and preserve the publication check for an existing profile.
+    saved.get("profile")?.as_str()?;
+    super::sprint_materialize::resolve_publication(project, &mut saved).ok()?;
+    saved["profile"].as_str().map(str::to_owned)
 }
 /// The pinned profile reference of a sprint's settings (`Null` when it follows the machine files).
 pub(crate) fn sprint_profile(state: &Path, project: &str, sprint: &str) -> Value {

@@ -2714,6 +2714,7 @@ pub async fn main() {
                 // wait branches (A: handoff, B: dependency) can be read from the live service, and
                 // across a real service restart, until the scenario drops `hold`.
                 if handoff_fixture
+                    && !full_scenario.contains("outage")
                     && full_scenario.contains("restart")
                     && full_scenario.contains("hold")
                     && mode == "desktop-coordinator"
@@ -3052,7 +3053,7 @@ pub async fn main() {
                     } else if language_fixture && mode == "desktop-coordinator" {
                         match (context["state"].as_str(), context["revision"].as_u64()) {
                             (Some("RECONCILING"), _) => json!({"name":"synthesis_submit","arguments":{
-                                "text":"Language fixture complete.","request_key":"language-synthesis"}}),
+                                "text":"Language fixture complete."}}),
                             (Some("PLANNING"), Some(0)) if !raw.contains("Language fixture answer") =>
                                 json!({"name":"user_question_request","arguments":{"question":"Which option?",
                                     "options":["Language fixture answer","Other option"],"recommended":1,"request_key":"language-question","owner_decision_kind":"product_choice","why_only_owner":"Fixture owner choice."}}),
@@ -3221,13 +3222,17 @@ pub async fn main() {
                             std::process::exit(17);
                         }
                         let previous = raw
-                            .split("previous assignment ")
-                            .nth(1)
+                            .rsplit("previous assignment ")
+                            .next()
                             .and_then(|rest| rest.split(',').next())
                             .unwrap_or_default()
                             .trim()
                             .to_owned();
-                        if full_scenario.contains("scope-recovery") {
+                        if full_scenario.contains("outage") {
+                            json!({"name":"handoff_retry","arguments":{"request_key":"handoff-a","node":"a",
+                                "previous_assignment":previous,"objective":"Prepare the producer output","scope":["a.txt"],
+                                "wait_reason":"The producer needs current GitHub API data and has no authorized local copy."}})
+                        } else if full_scenario.contains("scope-recovery") {
                             json!({"name":"handoff_retry","arguments":{"request_key":"handoff-a","node":"a",
                                 "previous_assignment":previous,
                                 "objective":"Fix the navigation defect and repeat the check.","scope":["src/form.rs"],
@@ -3266,7 +3271,7 @@ pub async fn main() {
                     } else if mode == "desktop-coordinator" && stage_steering {
                         if context["state"] == "RECONCILING" {
                             let output = std::fs::read_to_string("stage.txt").unwrap();
-                            json!({"name":"synthesis_submit","arguments":{"text":format!("Stage output: {output}"),"request_key":"stage-synthesis"}})
+                            json!({"name":"synthesis_submit","arguments":{"text":format!("Stage output: {output}")}})
                         } else {
                             let mut stage = stage_steering_node(STAGE_STEERING_ORIGINAL);
                             stage["model"] = json!("auto");
@@ -3308,6 +3313,13 @@ pub async fn main() {
                         json!({"name":"answer_submit","arguments":{
                             "text":"The new session can answer without changing the old project.",
                             "request_key":"legacy-open-answer"}})
+                    } else if mode == "desktop-coordinator" && full_scenario == "cutover-shared"
+                        && context["state"] == "RECONCILING"
+                    {
+                        assert_eq!(std::fs::read_to_string("work.txt").unwrap(), "after");
+                        json!({"name":"synthesis_submit","arguments":{
+                            "text":"The shared file contains the requested result."},
+                            "__fixture_expect":{"/result/structuredContent/recorded":true}})
                     } else if mode == "desktop-coordinator" && full_scenario == "handoff-restart-go"
                         && context["state"] == "RECONCILING"
                     {
@@ -3318,8 +3330,15 @@ pub async fn main() {
                         && context["state"] == "RECONCILING"
                     {
                         json!({"name":"synthesis_submit","arguments":{
-                            "text":"The requested change passed an independent review and its verification check.",
-                            "request_key":"routing-synthesis"}})
+                            "text":"The requested change passed an independent review and its verification check."}})
+                    } else if mode == "desktop-coordinator" && context["state"] == "RECONCILING" {
+                        let text = if raw.contains("Owner-selected response language: ru.") {
+                            "Запрошенное изменение внесено."
+                        } else {
+                            "The requested change is complete."
+                        };
+                        json!({"name":"synthesis_submit","arguments":{"text":text},
+                            "__fixture_expect":{"/result/structuredContent/recorded":true}})
                     } else if mode == "desktop-coordinator" && proposal.is_some() {
                         if *n == 1 {
                             json!({"name":"user_question_request","arguments":serde_json::from_str::<Value>(&proposal.unwrap()).unwrap()})
@@ -3361,6 +3380,10 @@ pub async fn main() {
                             .trim()
                             == "slow-check";
                         let mut tasks = json!([{"id":"work","role":"general","objective":"Change work.txt","dependencies":[],"scope":["work.txt"],"model":"auto"}]);
+                        if matches!(full_scenario.as_str(), "cutover-first" | "cutover-second" | "cutover-third" | "cutover-fourth") {
+                            tasks[0]["scope"] = json!([format!("{full_scenario}.txt")]);
+                            tasks[0]["objective"] = json!(format!("Change {full_scenario}.txt"));
+                        }
                         if full_scenario == "command-scratch-hold" {
                             // Keep the command read-only even when the fixture task uses Auto.
                             tasks[0]["read_only"] = json!(true);
@@ -3636,7 +3659,20 @@ pub async fn main() {
                                 ];
                             }
                         } else if handoff_fixture && mode == "desktop-worker" && !consultant {
-                            if !failing_explorer {
+                            if failing_explorer && full_scenario.contains("outage") {
+                                // Verify the offline alternative on the same assignment. The
+                                // acknowledged command receipt precedes result_submit even if
+                                // the ACP failure update is still in flight on its own stream.
+                                let argv = ["/usr/bin/test", "-s", "a.txt"];
+                                let check = terminal_fixture_call(&servers[&sid], json!({
+                                    "name":"command_run","arguments":{
+                                        "argv":argv,"request_key":"check-offline-copy"}
+                                })).await;
+                                let check = &check["structuredContent"];
+                                assert_eq!(check["exit_code"], 1, "{check}");
+                                isolated_checks.push(json!({"name":"Local API snapshot is available",
+                                    "outcome":"failed","command":argv,"tool_call_ref":check["tool_call_ref"]}));
+                            } else if !failing_explorer {
                                 let node = assignment["node"].as_str().unwrap_or("work");
                                 let file = if ["a", "b", "c"].contains(&node) { format!("{node}.txt") } else { "work.txt".to_owned() };
                                 std::fs::write(file, "handoff").unwrap();
@@ -3661,6 +3697,10 @@ pub async fn main() {
                                 }}),
                             ).await;
                             assert_eq!(write["structuredContent"]["outcome"], "written", "{write}");
+                        } else if mode == "desktop-worker" && !consultant
+                            && matches!(full_scenario.as_str(), "cutover-first" | "cutover-second" | "cutover-third" | "cutover-fourth")
+                        {
+                            std::fs::write(format!("{full_scenario}.txt"), "after").unwrap();
                         } else if mode == "desktop-worker" && !consultant && !language_fixture
                             && full_scenario != "typed-deliverables-auto" && stage_result.is_none()
                         {
@@ -3762,7 +3802,7 @@ pub async fn main() {
                             arguments["assignment_outcome"] = json!("failed");
                             arguments["objective_status"] = json!("partial");
                             arguments["blocker"] = if full_scenario.contains("outage") {
-                                // `handoff-restart-outage-*`: an outage of a supported host instead of a handoff;
+                                // `handoff-restart-outage-*`: the coordinator confirms a supported host is indispensable;
                                 // the runtime parks A in an external wait with a scheduled recheck.
                                 json!({"kind":"tool_unavailable","capability":"curl access to the GitHub API","detail":"curl: (7) Failed to connect to api.github.com port 443: Connection refused"})
                             } else {
@@ -3888,10 +3928,15 @@ pub async fn main() {
                         wire::write_frame(&mut output, &chunk(text)).await.unwrap();
                     }
                     if tool_failure {
+                        let (title, code, error) = if handoff_fixture && full_scenario.contains("outage") {
+                            ("curl https://api.github.com", 7, "curl: (7) Failed to connect to api.github.com port 443: Connection refused")
+                        } else {
+                            ("fixture-tool --run", 127, "fixture-tool: command not found")
+                        };
                         for update in [
-                            json!({"sessionUpdate":"tool_call","toolCallId":"fixture-failed-call","title":"fixture-tool --run","kind":"execute","status":"in_progress"}),
+                            json!({"sessionUpdate":"tool_call","toolCallId":"fixture-failed-call","title":title,"kind":"execute","status":"in_progress"}),
                             json!({"sessionUpdate":"tool_call_update","toolCallId":"fixture-failed-call","status":"failed",
-                                "rawOutput":{"exit_code":127,"stderr":"fixture-tool: command not found"}}),
+                                "rawOutput":{"exit_code":code,"stderr":error}}),
                         ] {
                             wire::write_frame(&mut output,&json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":update}})).await.unwrap();
                         }
@@ -4996,20 +5041,21 @@ pub async fn main() {
                     )
                     .await
                     .unwrap();
-                    let mut reply = wire::read_frame(&mut stdout).await.unwrap().unwrap();
-                    // A fixture coordinator keeps its plan order: the runtime's one
-                    // parallelism hint per planning round is answered by resubmitting.
-                    if params["name"] == "plan_submit"
-                        && reply.pointer("/result/structuredContent/code")
-                            == Some(&json!("plan_parallelism_available"))
+                    let reply = wire::read_frame(&mut stdout).await.unwrap().unwrap();
+                    if full_scenario == "cutover-shared"
+                        && params["name"] == "synthesis_submit"
+                        && reply.pointer("/result/structuredContent/recorded") != Some(&json!(true))
                     {
-                        wire::write_frame(
-                            &mut stdin,
-                            &json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":params}),
-                        )
-                        .await
-                        .unwrap();
-                        reply = wire::read_frame(&mut stdout).await.unwrap().unwrap();
+                        let code = reply
+                            .pointer("/error/data/code")
+                            .or_else(|| reply.pointer("/result/structuredContent/code"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("unclassified");
+                        let field = reply
+                            .pointer("/error/data/field")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        std::fs::write(".git/cutover-refused", format!("{code} {field}")).unwrap();
                     }
                     if capture_reply {
                         assert_eq!(mode, "native-host");
@@ -5034,7 +5080,9 @@ pub async fn main() {
                     // A refused call (a JSON-RPC refusal or a structured tool error) opened nothing.
                     let accepted =
                         reply.get("error").is_none() && reply["result"]["isError"] != true;
-                    if (active_steering || language_fixture || stage_steering) && !accepted {
+                    if (active_steering || language_fixture || stage_steering || handoff_fixture)
+                        && !accepted
+                    {
                         let code = reply
                             .pointer("/error/data/code")
                             .or_else(|| reply.pointer("/result/structuredContent/code"))

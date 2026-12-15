@@ -437,7 +437,7 @@ impl CorePolicy {
             .find(|tool| tool["name"] == "ask_question")
             .ok_or(Error::Refused("tool_refused"))?;
         cortex_engine::schema::validate(&tool["inputSchema"], arguments)?;
-        // Only a genuine owner decision goes on to the coordinator and the owner.
+        // Technical proposals go to the coordinator without an owner declaration.
         cortex_core::lifecycle::owner_gate::require_request(arguments).map_err(tool_error)?;
         let mismatch =
             crate::native_publication_language::mismatch_field("en", "ask_question", arguments);
@@ -455,7 +455,7 @@ impl CorePolicy {
             .iter()
             .map(|item| item["topic"].as_str().map(str::to_owned))
             .collect::<Vec<_>>();
-        let technical = items
+        let technical_flags = items
             .iter()
             .map(|item| item["decision_kind"] == "technical")
             .collect::<Vec<_>>();
@@ -478,8 +478,7 @@ impl CorePolicy {
 
         let c = self.credential.clone();
         let expected = channel.clone();
-        let technical_flags = technical.clone();
-        let source = (forms.clone(), topics.clone(), key.clone(), technical);
+        let source = (forms.clone(), topics.clone(), key.clone());
         let (receipt, mediation) = receive(
             self.executor
                 .write(move |db| {
@@ -487,7 +486,7 @@ impl CorePolicy {
                     if !same(&current, &expected) {
                         return Err(CoreError::Refused("channel_identity_changed"));
                     }
-                    let (forms, topics, key, technical) = source;
+                    let (forms, topics, key) = source;
                     if let Some(result) = waits::question_replay_tx(
                         db,
                         &current.task,
@@ -544,17 +543,6 @@ impl CorePolicy {
                             forms: &forms,
                             topics: &topics,
                         },
-                    )? {
-                        return Ok((Some(reply(result)), None));
-                    }
-                    if let Some(result) = waits::decide_worker_technical_tx(
-                        db,
-                        &current.task,
-                        &c.channel_id,
-                        &key,
-                        &forms,
-                        &topics,
-                        &technical,
                     )? {
                         return Ok((Some(reply(result)), None));
                     }

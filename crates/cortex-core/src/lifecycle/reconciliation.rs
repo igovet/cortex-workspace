@@ -328,6 +328,54 @@ fn check_names(
     }
     Ok(names)
 }
+fn needs_evidence(item: &Value) -> bool {
+    item["status"] == "done"
+        && item["evidence"]
+            .as_str()
+            .is_none_or(|e| e.trim().is_empty())
+}
+
+/// Name every correctable omission in the same refused submission. Never
+/// echo evidence text or ask for evidence against an unplanned identifier.
+pub fn final_outcome_diagnosis(
+    db: &Connection,
+    task: &str,
+    submitted: &Value,
+) -> CoreResult<Value> {
+    let planned = plan::task_outcomes(db, task)?;
+    let expected: BTreeSet<_> = planned
+        .iter()
+        .flatten()
+        .filter_map(|item| plan::outcome_id(&item["id"]))
+        .collect();
+    let mut seen = BTreeSet::new();
+    let mut missing_evidence = BTreeSet::new();
+    let mut unknown = BTreeSet::new();
+    let mut unfinished = BTreeSet::new();
+    for item in submitted.as_array().into_iter().flatten() {
+        let Some(id) = plan::outcome_id(&item["id"]) else {
+            continue;
+        };
+        if planned.is_some() && !expected.contains(id) {
+            unknown.insert(id);
+            continue;
+        }
+        seen.insert(id);
+        if needs_evidence(item) {
+            missing_evidence.insert(id);
+        } else if item["status"] == "not_done" {
+            unfinished.insert(id);
+        }
+    }
+    Ok(json!({
+        "plan_outcomes":planned,
+        "missing_outcome_ids":expected.difference(&seen).collect::<Vec<_>>(),
+        "unknown_outcome_ids":unknown,
+        "missing_evidence_for":missing_evidence,
+        "not_done_outcome_ids":unfinished,
+    }))
+}
+
 /// How a final result reports each goal outcome. `allow_not_done` is the owner's
 /// decision to close the task as is (an answer to a question asked after
 /// verification or after a runtime stop): only then may an outcome stay not done,
@@ -365,15 +413,10 @@ pub fn final_outcomes(
             return refuse("invalid_final_outcomes");
         }
         match item["status"].as_str() {
-            Some("done") => {
-                if item["evidence"]
-                    .as_str()
-                    .is_none_or(|e| e.trim().is_empty())
-                {
-                    return refuse("final_outcome_evidence_required");
-                }
+            Some("done") if needs_evidence(item) => {
+                return refuse("final_outcome_evidence_required")
             }
-            Some("not_done") => {}
+            Some("done" | "not_done") => {}
             _ => return refuse("invalid_final_outcomes"),
         }
     }
@@ -686,10 +729,6 @@ pub fn submit_synthesis_tx(db: &Transaction<'_>, task: &str, args: &Value) -> Co
     Ok(json!({"recorded":true,"state":"RECONCILING"}))
 }
 const MAX_MANIFEST_FILES: usize = 20_000;
-/// Final text of a runtime-composed synthesis never exceeds this many bytes.
-pub const SYNTHESIS_BYTE_LIMIT: usize = 48 * 1024;
-/// Total characters of quoted execution summaries.
-pub const SUMMARY_CHAR_LIMIT: usize = 1_600;
 const BASELINE_PHASE: &str = "execution_baseline";
 fn baseline_attempt(task: &str) -> String {
     format!("baseline:{task}")
@@ -2186,14 +2225,6 @@ fn review_goal(db: &Connection, task: &str) -> CoreResult<Value> {
     }
     Ok(out)
 }
-/// Characters that are control or invisible formatting (Unicode Cc/Cf) but not
-/// ordinary whitespace.
-fn hidden_character(c: char) -> bool {
-    (c.is_control() && !c.is_whitespace())
-        || matches!(c, '\u{00AD}' | '\u{061C}' | '\u{180E}' | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206F}'
-            | '\u{FEFF}' | '\u{FFF9}'..='\u{FFFB}' | '\u{E0001}' | '\u{E0020}'..='\u{E007F}')
-}
 fn escape_markdown(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
@@ -2227,162 +2258,6 @@ pub fn investigation_only(db: &rusqlite::Connection, task: &str) -> CoreResult<b
         }
     }
     Ok(true)
-}
-/// Compose the final text without a coordinator turn on the clean first-review
-/// path, record it and `SYNTHESIS_RUNTIME_COMPOSED`. Returns None, changing
-/// nothing, whenever any condition of that path does not hold; the coordinator
-/// then reconciles. `current` is the manifest of the project at this moment and
-/// `current_ignored` its ignored-files digest.
-pub fn compose_runtime_synthesis_tx(
-    db: &Transaction<'_>,
-    task: &str,
-    current: Option<&BTreeMap<String, String>>,
-    current_ignored: Option<&str>,
-) -> CoreResult<Option<String>> {
-    if domain::task_tx(db, task)?.0 != TaskState::Reconciling {
-        return Ok(None);
-    }
-    if !super::sprint_planning::completion_ready(db, task)? {
-        return Ok(None);
-    }
-    let (review_cycle, existing): (i64, Option<String>) = db.query_row(
-        "SELECT review_cycle,synthesis FROM runtime_tasks WHERE task_id=?",
-        [task],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    // A repair path, any replan, a waived or repeated review, or open owner input
-    // keeps the coordinator.
-    let blocked: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=?
-            AND (type IN ('REPLAN_REQUEST_ACCEPTED','RETURNED_TO_COORDINATOR','TASK_REOPENED',
-                'VERIFICATION_REVISED','REVIEW_CHANGES_REQUESTED','REVIEW_NOT_REQUIRED',
-                'REVIEW_LATE_FINDINGS')
-              OR type='VERIFICATION_FAILED' AND NOT EXISTS(SELECT 1 FROM runtime_events h
-                WHERE h.task_id=runtime_events.task_id AND h.type='VERIFICATION_HANDOFF_RECORDED'
-                AND json_extract(h.payload_json,'$.verification_event')=runtime_events.id)))
-         OR EXISTS(SELECT 1 FROM pending_questions WHERE task_id=? AND status='open')",
-        (task, task),
-        |r| r.get(0),
-    )?;
-    if existing.is_some()
-        || blocked
-        || review_cycle != 1
-        || !super::steering::undelivered(db, task)?.is_empty()
-        || !gaps(db, task)?.is_empty()
-        || investigation_only(db, task)?
-    {
-        return Ok(None);
-    }
-    // The goal outcomes are done only on the approving reviewer's goal coverage;
-    // anything less keeps the coordinator.
-    let mut outcomes = Vec::new();
-    if let Some(planned) = plan::task_outcomes(db, task)? {
-        let review: Option<String> = db
-            .query_row(
-                "SELECT n.result_json FROM runtime_nodes n JOIN runtime_tasks t USING(task_id)
-                 WHERE n.task_id=? AND n.revision=t.revision AND n.stage='review' AND n.status='completed'
-                 ORDER BY n.rowid DESC LIMIT 1",
-                [task],
-                |r| r.get(0),
-            )
-            .optional()?
-            .flatten();
-        let review: Value = review
-            .and_then(|r| serde_json::from_str(&r).ok())
-            .unwrap_or(Value::Null);
-        for outcome in planned {
-            let delivered = review["goal_coverage"].as_array().is_some_and(|c| {
-                c.iter()
-                    .any(|g| g["id"] == outcome["id"] && g["delivered"] == true)
-            });
-            if review["verdict"] != "APPROVE" || !delivered {
-                return Ok(None);
-            }
-            outcomes.push(json!({"id":outcome["id"],"status":"done",
-                "evidence":review["report_ref"].as_str().unwrap_or("approving review")}));
-        }
-    }
-    let rows = db
-        .prepare(
-            "SELECT n.result_json FROM runtime_nodes n JOIN runtime_tasks t USING(task_id)
-        WHERE n.task_id=? AND n.revision=t.revision AND n.stage='execution' AND n.result_json IS NOT NULL ORDER BY n.rowid",
-        )?
-        .query_map([task], |r| r.get::<_, String>(0))?
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut summaries = Vec::new();
-    let mut total = 0;
-    for row in rows {
-        let result: Value = serde_json::from_str(&row)?;
-        let flat = result["summary"]
-            .as_str()
-            .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
-            .unwrap_or_default();
-        if flat.is_empty() || flat.chars().any(hidden_character) {
-            return Ok(None);
-        }
-        total += flat.chars().count();
-        summaries.push(escape_markdown(&flat));
-    }
-    if summaries.is_empty() || total > SUMMARY_CHAR_LIMIT {
-        return Ok(None);
-    }
-    // Ignored files are not deliverable: whether they changed never keeps the
-    // coordinator, and they are not listed as changed files.
-    let Some(ChangeSet {
-        files: mut changed, ..
-    }) = changed_files(db, task, current, current_ignored)?
-    else {
-        return Ok(None);
-    };
-    let handoff: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=? AND type='VERIFICATION_HANDOFF_RECORDED')",
-        [task], |r| r.get(0),
-    )?;
-    if handoff {
-        let files = super::completion::bound_files_tx(db, task)?;
-        if files.is_empty() {
-            return Ok(None);
-        }
-        changed.retain(|file| files.contains(file));
-    }
-    if changed.iter().any(|f| {
-        f.contains('`')
-            || f.chars()
-                .any(|c| hidden_character(c) || matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}'))
-    }) {
-        return Ok(None);
-    }
-    let mut text = String::new();
-    for s in &summaries {
-        text += &format!("- {s}\n");
-    }
-    if !changed.is_empty() {
-        let files_label = if domain::task_language_tx(db, task)? == "ru" {
-            "Изменённые файлы:"
-        } else {
-            "Changed files:"
-        };
-        text += &format!("\n{files_label}\n");
-        for f in &changed {
-            text += &format!("- `{f}`\n");
-        }
-    }
-    let text = text.trim_end().to_owned();
-    if text.len() > SYNTHESIS_BYTE_LIMIT {
-        return Ok(None);
-    }
-    db.execute(
-        "UPDATE runtime_tasks SET synthesis=? WHERE task_id=?",
-        (&text, task),
-    )?;
-    event_tx(
-        db,
-        task,
-        "SYNTHESIS_RUNTIME_COMPOSED",
-        json!({"text":text,"source":"retained-worker-summaries","summaries":summaries.len(),"changed_files":changed.len(),
-            "outcomes":if outcomes.is_empty() { Value::Null } else { json!(outcomes) }}),
-    )?;
-    Ok(Some(text))
 }
 pub fn direct_answer_allowed(db: &Connection, task: &str) -> CoreResult<bool> {
     Ok(answer_grounds(db, task)?.is_some())
@@ -2842,7 +2717,8 @@ fn fast_close_binding(
         (task, pass),
         |r| r.get(0),
     )?;
-    let prior: Value = serde_json::from_str(&raw)?;
+    let mut prior: Value = serde_json::from_str(&raw)?;
+    super::completion::expand_comparisons(db, task, pass, &mut prior)?;
     let checkout_changed = prior["observed_checkout_digest"]
         .as_str()
         .is_some_and(|prior| Some(prior) != evidence.project_digest.as_deref());
@@ -2997,15 +2873,8 @@ pub fn submit_answer_tx(
                 Err(error) => return Err(error),
             }
         }
-        // Planned work: the answer reports every goal outcome. Only the owner's own
-        // decision about how the task ends lets an outcome stay not done, and the
-        // runtime then discloses it below.
-        let outcomes = final_outcomes(db, task, &args["outcomes"], owner_closed)?;
-        super::outcome_readiness::require_provider_confirmation(
-            db,
-            task,
-            if owner_closed { &outcomes } else { &[] },
-        )?;
+        // As for synthesis, return check names first. The same tool reply can
+        // then identify missing outcome evidence from this submitted answer.
         let mut text = disclosed_with_reviewed_pass(
             db,
             task,
@@ -3014,6 +2883,15 @@ pub fn submit_answer_tx(
                 .ok_or(CoreError::Refused("synthesis_text_required"))?,
             &args["not_verified"],
             fast_close.is_none(),
+        )?;
+        // Planned work: the answer reports every goal outcome. Only the owner's own
+        // decision about how the task ends lets an outcome stay not done, and the
+        // runtime then discloses it below.
+        let outcomes = final_outcomes(db, task, &args["outcomes"], owner_closed)?;
+        super::outcome_readiness::require_provider_confirmation(
+            db,
+            task,
+            if owner_closed { &outcomes } else { &[] },
         )?;
         if let Some(close) = &fast_close {
             let paths = close["changed_paths"].as_array().map(|paths| {
@@ -3164,8 +3042,8 @@ fn hold_answer_tx(
     for session in sessions {
         let mut seq: i64 = db.query_row(
             "SELECT coalesce(max(seq),-1)+1 FROM (
-                SELECT seq FROM host_transcript WHERE session_id=? UNION ALL
-                SELECT seq FROM host_updates WHERE session_id=?)",
+                SELECT max(seq) AS seq FROM host_transcript WHERE session_id=? UNION ALL
+                SELECT max(seq) FROM host_updates WHERE session_id=?)",
             (&session, &session),
             |r| r.get(0),
         )?;
@@ -3174,7 +3052,7 @@ fn hold_answer_tx(
         for part in chars.chunks(16_000) {
             db.execute(
                 "INSERT INTO host_transcript(session_id,seq,kind,text,message_id,created_at) VALUES (?,?,'agent_message',?,?,?)",
-                (&session, seq, part.iter().collect::<String>(), &message, &at),
+                (&session, seq, crate::store::journal::store_body(db, &session, seq, "text", &part.iter().collect::<String>())?, &message, &at),
             )?;
             seq += 1;
         }
@@ -3257,6 +3135,11 @@ pub fn submit_verification_tx(
             return accept_all_unverified_tx(db, task, revision);
         }
         let failed: Value = serde_json::from_str(&raw)?;
+        if super::verification_repair::unchanged_diagnosis(db, task, &args["verification"], None)?
+            .is_some()
+        {
+            return refuse("verification_unchanged");
+        }
         // The identical procedure may be resubmitted once with nothing changed (one
         // rerun of a possibly flaky check). Again, with still nothing changed since (no
         // project write, no worker or outside command that could have changed the

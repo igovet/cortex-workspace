@@ -765,6 +765,53 @@ pub(crate) fn parked_waits(db: &Connection, task: &str, revision: i64) -> CoreRe
         .collect())
 }
 
+/// A parked dependency whose producer is absent or has no running assignment.
+pub(crate) fn without_executor(
+    db: &Connection,
+    task: &str,
+    revision: i64,
+) -> CoreResult<Option<Value>> {
+    for mut wait in parked_waits(db, task, revision)? {
+        if ready_result(db, task, revision, &wait)?.is_some() {
+            continue;
+        }
+        let producer: Option<(String, bool)> = db
+            .query_row(
+                "SELECT n.status, n.status='running' AND EXISTS (
+                   SELECT 1 FROM delegation_provisioning p JOIN trusted_channels c
+                     ON c.channel_id=p.channel_id AND c.task_id=p.task_id
+                    AND c.assignment_id=n.assignment_ref AND c.attempt_id=p.attempt_id
+                   WHERE p.task_id=n.task_id AND p.idempotency_key=n.assignment_ref
+                     AND p.step='ready' AND p.status='ready' AND p.engine_session_ref<>''
+                     AND c.role='worker' AND c.revoked_at IS NULL
+                     AND (c.expires_at IS NULL OR c.expires_at>?4)
+                     AND c.owner_epoch=(SELECT epoch FROM task_owners WHERE task_id=n.task_id))
+                 FROM runtime_nodes n WHERE n.task_id=?1 AND n.revision=?2 AND n.node_id=?3",
+                (task, revision, wait["producer"].as_str(), crate::now()),
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if producer.as_ref().is_some_and(|(_, bound)| *bound) {
+            continue;
+        }
+        wait["producer_status"] = json!(producer.map(|(status, _)| status));
+        return Ok(Some(wait));
+    }
+    Ok(None)
+}
+
+pub(crate) fn ready_after_report(db: &Connection, task: &str, source: i64) -> CoreResult<bool> {
+    let (state, revision) = domain::task_tx(db, task)?;
+    if state == TaskState::Executing {
+        for wait in parked_waits(db, task, revision)? {
+            if wait["event_id"] == source && ready_result(db, task, revision, &wait)?.is_some() {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 pub fn awaiting_decision(db: &Connection, task: &str, revision: i64) -> CoreResult<Vec<String>> {
     let mut blocked = Vec::new();
     for wait in waits(db, task, revision)? {
@@ -953,7 +1000,7 @@ pub(crate) fn parallel_worker_checkpoint(
     });
     if !local {
         receipt["message"] = json!(
-            "End this turn. Cortex will settle independent work before starting the new plan."
+            "End this turn. Cortex will settle independent work before revising the remaining steps."
         );
     }
     Ok(Some(receipt))

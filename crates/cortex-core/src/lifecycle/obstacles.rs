@@ -20,7 +20,10 @@
 //!   alone, [`TIMER`]); `EXTERNAL_WAIT_STARTED`,
 //!   `EXTERNAL_WAIT_RECHECKED` and `EXTERNAL_WAIT_ENDED` record it, and the parked
 //!   work resumes once a recheck succeeds.
-//! - `technical`: everything else, which continues on the strategy ladder.
+//! - `technical`: everything else, which continues on the strategy ladder. A
+//!   failed access-related operation is first marked `coordinator_required` and
+//!   handed to the coordinator. Only a confirmed indispensable owner action can
+//!   park the task for the owner.
 //!
 //! Repeating the same decision after a retry of that node routes it as a technical
 //! failure instead of opening another question. Missing access whose action was
@@ -103,22 +106,29 @@ mod package_admission_tests {
         };
         assert_eq!(classify(&signals).rule, "package_admission_path_refused");
         signals.outputs = vec![output(
-            &["bash", "scripts/qualify-dev-deb.sh"],
-            "Dev qualification: package_admission_path_refused: helper rejected the archive path",
+            &["env", "-u", "SUDO_ASKPASS", "bash", "scripts/qualify-dev-deb.sh", "install"],
+            "Dev qualification: package_admission_path_refused: Archive must be in the checkout local Dev build directory.",
         )];
         assert_eq!(classify(&signals).rule, "package_admission_path_refused");
         signals.outputs.clear();
-        signals.blocker_detail =
-            Some("package_admission_path_refused: helper rejected the archive path".into());
-        assert_eq!(classify(&signals).class, TECHNICAL);
+        signals.blocker_detail = Some(
+            "sudo: a password is required; someone mentioned package_admission_path_refused:"
+                .into(),
+        );
+        assert_eq!(classify(&signals).class, ACCESS);
         signals.blocker_detail = Some("sudo: a password is required".into());
         signals.outputs = vec![output(
-            &["sudo", "-n", "/usr/local/sbin/cortex-install-local-deb"],
+            &[
+                "sudo",
+                "-n",
+                "/usr/local/sbin/cortex-install-local-deb",
+                "/expected/archive.deb",
+            ],
             "cortex-install-local-deb: signed checksum sidecar is missing.",
         )];
         assert_eq!(classify(&signals).rule, "package_admission_refused");
         signals.outputs = vec![output(
-            &["bash", "scripts/qualify-dev-deb.sh"],
+            &["bash", "scripts/qualify-dev-deb.sh", "install"],
             "Dev qualification: package_admission_refused: signed inputs",
         )];
         assert_eq!(classify(&signals).rule, "package_admission_refused");
@@ -128,8 +138,18 @@ mod package_admission_tests {
         )];
         assert_eq!(classify(&signals).class, ACCESS);
         signals.outputs = vec![output(
-            &["test-runner"],
-            "package_admission_path_refused: example",
+            &["test-runner", "scripts/qualify-dev-deb.sh", "install"],
+            "Dev qualification: package_admission_path_refused: example",
+        )];
+        assert_eq!(classify(&signals).class, ACCESS);
+        signals.outputs = vec![output(
+            &[
+                "sudo",
+                "-n",
+                "echo",
+                "/usr/local/sbin/cortex-install-local-deb",
+            ],
+            "refused: path",
         )];
         assert_eq!(classify(&signals).class, ACCESS);
     }
@@ -169,9 +189,19 @@ pub struct Classification {
     pub probe: Option<&'static str>,
     /// A short plain-English statement of what and why.
     pub detail: String,
+    /// The coordinator must choose the next authorized route before this
+    /// obstacle can become an owner access request or a network wait.  Runtime never infers
+    /// that a failed command needs the owner merely from a non-zero exit.
+    pub coordinator_required: bool,
 }
 
 impl Classification {
+    pub(super) fn blocked_review() -> Self {
+        let mut found = Self::new(TECHNICAL, "review_findings", "review_blocked".into());
+        found.coordinator_required = true;
+        found
+    }
+
     fn new(class: &'static str, rule: &'static str, detail: String) -> Self {
         Self {
             class,
@@ -182,10 +212,23 @@ impl Classification {
             scheme: None,
             probe: None,
             detail,
+            coordinator_required: false,
         }
     }
+    fn require_access_diagnosis(mut self) -> Self {
+        if self.class == ACCESS {
+            self.class = TECHNICAL;
+            self.rule = "access_requires_diagnosis";
+            self.coordinator_required = true;
+        }
+        self
+    }
+
     pub fn to_json(&self) -> Value {
         let mut v = json!({"class":self.class,"rule":self.rule,"detail":self.detail});
+        if self.coordinator_required {
+            v["coordinator_required"] = json!(true);
+        }
         for (key, value) in [
             ("service", self.service.as_deref()),
             ("host", self.host.as_deref()),
@@ -545,6 +588,32 @@ fn command_name(arg: &str) -> &str {
     arg.rsplit('/').next().unwrap_or(arg)
 }
 
+fn dev_qualification_command(mut argv: &[String]) -> bool {
+    if matches!(argv, [env, flag, variable, ..]
+        if command_name(env) == "env" && flag == "-u" && variable == "SUDO_ASKPASS")
+    {
+        argv = &argv[3..];
+    }
+    if matches!(argv, [shell, ..] if command_name(shell) == "bash") {
+        argv = &argv[1..];
+    }
+    matches!(argv, [script, mode, ..]
+        if command_name(script) == "qualify-dev-deb.sh"
+            && matches!(mode.as_str(), "install" | "smoke" | "drive" | "package-engines"))
+}
+
+fn dev_install_helper(argv: &[String]) -> bool {
+    let Some((sudo, mut args)) = argv.split_first() else {
+        return false;
+    };
+    if matches!(args, [flag, ..] if matches!(flag.as_str(), "-n" | "-A")) {
+        args = &args[1..];
+    }
+    command_name(sudo) == "sudo"
+        && matches!(args, [helper, archive]
+            if helper == "/usr/local/sbin/cortex-install-local-deb" && archive.starts_with('/'))
+}
+
 /// Only commands known to contact a service or request credentials. Do not
 /// unwrap shell commands or treat package scripts as network evidence.
 fn access_command(argv: &[String]) -> bool {
@@ -744,46 +813,29 @@ pub fn classify(s: &Signals) -> Classification {
     // A package rejected by the installer is not repaired by rechecking sudo.
     // Prefer this actionable input failure over a later apt authorization error,
     // but only for the launcher's explicit marker or a direct helper receipt.
-    let admission_marker = "package_admission_path_refused:";
-    let admission = detail.contains(admission_marker)
-        || s.outputs.iter().any(|output| {
-            let text = tail(&output.text, OUTPUT_TAIL).to_lowercase();
-            (output
-                .argv
-                .iter()
-                .any(|arg| arg.contains("qualify-dev-deb.sh"))
-                && text.lines().any(|line| {
-                    line.starts_with("dev qualification: package_admission_path_refused:")
-                }))
-                || (output
-                    .argv
-                    .first()
-                    .is_some_and(|arg| command_name(arg) == "sudo")
-                    && output
-                        .argv
-                        .iter()
-                        .any(|arg| command_name(arg) == "cortex-install-local-deb")
-                    && text.lines().any(|line| line.trim() == "refused: path"))
-        });
+    let admission = s.outputs.iter().any(|output| {
+        let text = tail(&output.text, OUTPUT_TAIL).to_lowercase();
+        (dev_qualification_command(&output.argv)
+            && text
+                .lines()
+                .any(|line| line.starts_with("dev qualification: package_admission_path_refused:")))
+            || (dev_install_helper(&output.argv)
+                && text.lines().any(|line| line.trim() == "refused: path"))
+    });
     if admission {
         return Classification::new(
             TECHNICAL,
             "package_admission_path_refused",
-            summary("The package helper rejected the archive path; correct the supported input before retrying authorization"),
+            summary("The Dev archive path failed package admission; use the supported build directory and its verified archive"),
         );
     }
-    let signed_admission = detail.contains("package_admission_refused:")
-        || s.outputs.iter().any(|output| {
+    let signed_admission = s.outputs.iter().any(|output| {
             let text = tail(&output.text, OUTPUT_TAIL).to_lowercase();
-            (output.argv.iter().any(|arg| arg.contains("qualify-dev-deb.sh"))
+            (dev_qualification_command(&output.argv)
                 && text.lines().any(|line| {
                     line.starts_with("dev qualification: package_admission_refused:")
                 }))
-                || (output.argv.first().is_some_and(|arg| command_name(arg) == "sudo")
-                    && output
-                        .argv
-                        .iter()
-                        .any(|arg| command_name(arg) == "cortex-install-local-deb")
+                || (dev_install_helper(&output.argv)
                     && text.lines().any(|line| {
                         matches!(
                             line.trim(),
@@ -1610,8 +1662,7 @@ pub fn classify_failed_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
             // that every authorized way to deliver the goal needs owner access.
             // Reuse the handoff and ordinary recovery budgets, never replay the
             // failed command and never expand the worker's authority.
-            found.class = TECHNICAL;
-            found.rule = "access_requires_diagnosis";
+            found = found.require_access_diagnosis();
             if let Some(id) = previous.as_ref().and_then(|c| c["obstacle"].as_str()) {
                 let shared_confirmed: bool = db.query_row(
                     "SELECT EXISTS(SELECT 1 FROM runtime_nodes n JOIN runtime_tasks t USING(task_id)
@@ -1650,7 +1701,24 @@ pub fn classify_failed_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
                 ),
             );
         }
-        let obstacle = if found.class == OWNER_DECISION {
+        // One scoped choice per node and revision. Provider limits, including
+        // timer-only holds, and repeated outages keep their runtime backoff.
+        let diagnose_outage = found.class == EXTERNAL_OUTAGE
+            && matches!(found.rule, "network_unreachable" | "server_error")
+            && !db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=?
+                 AND type IN ('HANDOFF_COORDINATOR_REQUIRED','ASSIGNMENT_RETRIED')
+                 AND json_extract(payload_json,'$.revision')=? AND json_extract(payload_json,'$.node')=?
+                 AND (type='HANDOFF_COORDINATOR_REQUIRED' OR json_extract(payload_json,'$.handoff')=1))",
+                (task, revision, &node), |r| r.get::<_, bool>(0))?;
+        let obstacle = if diagnose_outage {
+            found.coordinator_required = true;
+            found.detail = format!(
+                "{} is unavailable. Check for an authorized alternative before waiting.",
+                found.host.as_deref().unwrap_or("The host")
+            );
+            None
+        } else if found.class == OWNER_DECISION {
             let id = new_id("od");
             event_tx(
                 db,
@@ -2074,50 +2142,14 @@ pub fn retry_decision_answer(
         AND q.status='answered'", (task, node, revision), |r| r.get(0)).optional()?)
 }
 
-/// Park a review that cannot proceed solely because of access. Its result and
-/// binding remain attributable to the old assignment; a retry gets a fresh packet.
-pub(super) fn park_review_access_tx(
-    db: &Transaction<'_>,
-    task: &str,
-    node: &str,
-    assignment: &str,
-    revision: i64,
-    found: Classification,
-) -> CoreResult<bool> {
-    if classified(db, task, assignment)?.is_some_and(|c| c["class"] == ACCESS) {
-        return Ok(true);
-    }
-    let found = settle_repeats_tx(db, task, found, Some(node), Some(assignment))?;
-    if found.class != ACCESS {
-        return Ok(false);
-    }
-    let Some(id) = open_obstacle_tx(db, task, &found, Some(node), revision)? else {
-        return Ok(false);
-    };
-    db.execute(
-        "UPDATE runtime_nodes SET status='failed'
-        WHERE task_id=? AND revision=? AND node_id=? AND assignment_ref=? AND stage='review'",
-        (task, revision, node, assignment),
-    )?;
-    let mut payload = found.to_json();
-    payload["node"] = json!(node);
-    payload["revision"] = json!(revision);
-    payload["assignment_ref"] = json!(assignment);
-    payload["obstacle"] = json!(id);
-    event_tx(db, task, "FAILURE_CLASSIFIED", payload)?;
-    Ok(true)
-}
-
-/// A failed reviewer without a completed review may also be blocked by access.
+/// Preserve the existing wait for reviews parked by an earlier release.
+/// New failures use review recovery so the coordinator can assess the evidence.
 pub fn park_failed_review_tx(db: &Transaction<'_>, task: &str) -> CoreResult<bool> {
-    let Some((revision, node, assignment)) = latest_failed_review(db, task)? else {
+    let Some((_, _, assignment)) = latest_failed_review(db, task)? else {
         return Ok(false);
     };
-    if super::review::checkout_drift_tx(db, task, &assignment)?.is_some() {
-        return Ok(false);
-    }
-    let found = classify(&node_signals(db, task, &assignment)?);
-    park_review_access_tx(db, task, &node, &assignment, revision, found)
+    Ok(classified(db, task, &assignment)?
+        .is_some_and(|c| c["class"] == ACCESS && c["obstacle"].is_string()))
 }
 
 fn latest_failed_review(db: &Connection, task: &str) -> CoreResult<Option<(i64, String, String)>> {
@@ -2125,8 +2157,9 @@ fn latest_failed_review(db: &Connection, task: &str) -> CoreResult<Option<(i64, 
     if state != TaskState::Reviewing {
         return Ok(None);
     }
-    let row: Option<(String, String)> = db.query_row(
-        "WITH latest AS (
+    let row: Option<(String, String)> = db
+        .query_row(
+            "WITH latest AS (
             SELECT node_id FROM runtime_nodes
             WHERE task_id=? AND revision=? AND stage='review'
             ORDER BY rowid DESC LIMIT 1
@@ -2152,8 +2185,10 @@ fn latest_failed_review(db: &Connection, task: &str) -> CoreResult<Option<(i64, 
                      AND json_extract(e2.payload_json,'$.slice_group')=(SELECT id FROM group_id))
              )))
          ORDER BY n.rowid DESC LIMIT 1",
-        (task, revision, task, task, revision), |r| Ok((r.get(0)?, r.get(1)?)),
-    ).optional()?;
+            (task, revision, task, task, revision),
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
     Ok(row.map(|(node, assignment)| (revision, node, assignment)))
 }
 
@@ -2381,8 +2416,8 @@ pub fn unparked_failures_are_worker_refusals(db: &Connection, task: &str) -> Cor
 
 mod handoff;
 pub use handoff::{
-    coordinator_handoff_retry_tx, handoff_trigger, has_local_handoff_failure,
-    return_handoff_to_coordinator_tx, HandoffTrigger,
+    coordinator_handoff_retry_tx, fallback_handoff_tx, handoff_effects_settled, handoff_trigger,
+    has_local_handoff_failure, return_handoff_to_coordinator_tx, HandoffTrigger,
 };
 
 fn obstacle_retry_evidence(
@@ -2398,9 +2433,9 @@ fn obstacle_retry_evidence(
             (task, format!("obstacle:{id}"), &f.assignment),
             |r| r.get::<_, bool>(0),
         )?;
-        return Ok(answered.then(|| {
-            json!({"decided_by":"owner","reason":"owner_decision_answered"})
-        }));
+        return Ok(
+            answered.then(|| json!({"decided_by":"owner","reason":"owner_decision_answered"}))
+        );
     }
     // A missing wait is not evidence that it ended. Link the actual
     // resolution, which may be a dismissal or an elapsed backoff.
@@ -2729,7 +2764,7 @@ pub fn classify_stop(
                     };
                     let found =
                         settle_repeats_tx(db, task, classify(&signals), review.as_deref(), None)?;
-                    return Ok((found, review));
+                    return Ok((found.require_access_diagnosis(), review));
                 }
             }
             if let Some((item, answer)) = answered {
@@ -2779,7 +2814,7 @@ pub fn classify_stop(
                 Some((node, assignment)) => {
                     let found = classify(&node_signals(db, task, &assignment)?);
                     let found = settle_repeats_tx(db, task, found, Some(&node), Some(&assignment))?;
-                    Ok((found, Some(node)))
+                    Ok((found.require_access_diagnosis(), Some(node)))
                 }
                 None => Ok(technical()),
             }
@@ -3052,7 +3087,7 @@ pub fn capsule(db: &Connection, task: &str) -> CoreResult<Value> {
     Ok(
         json!({"open":!(actions.is_empty() && waits.is_empty() && decisions.is_empty()),
         "owner_actions":actions,"external_waits":waits,"owner_decisions":decisions,"recent_classifications":recent,
-        "note":"The runtime classifies failures. An execution access failure first receives a scoped coordinator diagnosis: choose a changed currently authorized approach, ordinary replanning, or confirm why indispensable access has no authorized alternative. An open owner access action waits for that access and is retried by the runtime when resolved; do not bypass its permission boundary. An outage is rechecked by the runtime without model calls and resumed when the host answers; do not escalate or repeat the blocked operation during its wait. An open owner decision must be asked with user_question_request (one question with concrete options) before the blocked work is planned again."}),
+        "note":"The runtime classifies failures. An execution access failure first receives a scoped coordinator diagnosis: choose a changed currently authorized approach, ordinary replanning, or confirm why indispensable access has no authorized alternative. An open owner access action waits for that access and is retried by the runtime when resolved; do not bypass its permission boundary. For an execution network outage, choose a changed authorized method where possible before waiting. A parked outage is rechecked by the runtime without model calls and resumed when the host answers; do not escalate or repeat the blocked operation during its wait. An open owner decision must be asked with user_question_request (one question with concrete options) before the blocked work is planned again."}),
     )
 }
 

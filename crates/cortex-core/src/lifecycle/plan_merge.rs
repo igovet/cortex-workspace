@@ -1,14 +1,11 @@
-//! Runtime-owned step size (node fusion): at plan acceptance, consecutive or
-//! overlapping nodes of one role are fused into one coherent assignment so each
-//! worker session does not re-read the capsule and reports for a tiny step.
+//! The coordinator can opt into combining compatible steps at plan submission.
 //!
 //! The fusion is deterministic and conservative. Nodes stay separate when their
 //! role, competencies, access class or routing differ, when the coordinator
 //! marked one `isolate`, when they carry required reads, visual evidence or a
 //! test-first marker, when their typed outputs collide, when the fusion would
-//! create a cycle, when either step looks long-running (an external wait) or
-//! the result would exceed the size bounds below. The caller never fuses an
-//! answer plan, a sprint planning task or a sprint member with a declared
+//! create a cycle or the result would exceed the size bounds below. The caller
+//! never fuses an answer plan, a sprint planning task or a sprint member with a declared
 //! contract. Original node ids stay mapped: the record names each original
 //! step with the outcomes it delivered, and the fused assignment's brief lists
 //! the steps (`fused_from`), so reports, review and verification stay per
@@ -28,21 +25,14 @@ pub const MAX_SCOPE_PATHS: usize = 8;
 /// steps are not small and keep their own worker.
 const MAX_OBJECTIVE: usize = 3500;
 const SEPARATOR: &str = "\n\n";
-/// Phrases of an objective that waits on something outside the worker (a CI
-/// run, a deployment, a soak): such a step is long-running and never fused.
-const LONG_WAIT: [&str; 10] = [
-    "wait for",
-    "waiting for",
-    "poll ",
-    "polling",
-    "soak",
-    "overnight",
-    "until ci",
-    "ci run",
-    "pipeline to",
-    "deployment to",
+const ROUTING: [&str; 6] = [
+    "priority",
+    "role",
+    "work_kind",
+    "provider",
+    "model",
+    "read_only",
 ];
-const ROUTING: [&str; 5] = ["role", "work_kind", "provider", "model", "read_only"];
 
 fn strings(node: &Value, key: &str) -> Vec<String> {
     node[key]
@@ -66,15 +56,6 @@ fn mergeable(node: &Value) -> bool {
         && !present(node, "visual_evidence")
         && !present(node, "test_first_baseline")
         && !present(node, "isolate")
-        && !long_running(node)
-}
-
-fn long_running(node: &Value) -> bool {
-    let text = node["objective"]
-        .as_str()
-        .unwrap_or_default()
-        .to_lowercase();
-    LONG_WAIT.iter().any(|phrase| text.contains(phrase))
 }
 
 /// `complexity` omitted, null or `normal` route alike.
@@ -584,15 +565,11 @@ mod tests {
     }
 
     #[test]
-    fn isolate_long_waits_and_differing_competencies_keep_nodes_apart() {
+    fn isolate_and_differing_competencies_keep_nodes_apart() {
         assert_eq!(pair(|_| {}), 1);
         assert_eq!(pair(|b| b["isolate"] = json!(true)), 2);
         // isolate=false is the same as omitted.
         assert_eq!(pair(|b| b["isolate"] = json!(false)), 1);
-        assert_eq!(
-            pair(|b| b["objective"] = json!("Wait for the CI run to finish and read it")),
-            2
-        );
         assert_eq!(pair(|b| b["competencies"] = json!(["security"])), 2);
         assert_eq!(pair(|b| b["complexity"] = json!("high")), 2);
         // normal and omitted complexity route alike.

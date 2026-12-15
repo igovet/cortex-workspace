@@ -255,26 +255,26 @@ probe() {
         printf 'exit %s: %s\n' "${t%% *}" "$rc"
     done
     printf 'newest local Dev archive: %s\n' "$(newest_archive || echo none)"
-    echo 'sudo exit 1 means a password is needed: the owner password prompt supplies it.'
+    echo 'The generic sudo probe tests only sudo -n true; it cannot establish archive admission or install authorization.'
 }
 
 archive_arg() {
     case $1 in
-        newest) archive=$(newest_archive) || die 'No unambiguous local Dev archive to reuse; check build manifests or select an exact Dev build path.' ;;
-        *) [[ ! -L $1 ]] || die 'Expected a non-symlink archive path.'
-           archive=$(realpath -e -- "$1") || die 'Archive does not exist.' ;;
+        newest) archive=$(newest_archive) || die 'package_admission_path_refused: No unambiguous local Dev archive to reuse; check build manifests or select an exact Dev build path.' ;;
+        *) [[ ! -L $1 ]] || die 'package_admission_path_refused: Expected a non-symlink archive path.'
+           archive=$(realpath -e -- "$1") || die 'package_admission_path_refused: Archive does not exist.' ;;
     esac
 }
 
 snapshot_dev_archive() {
     local build_dir manifest archive_name expected
     # Only accept manifests in the project builder's owned local Dev output.
-    safe_build_roots || die 'Expected safe local Dev build roots.'
+    safe_build_roots || die 'package_admission_path_refused: Expected safe local Dev build roots.'
     build_dir=${archive%/*}
     [[ ${build_dir%/*} == "$local_dev" ]] && build_id "${build_dir##*/}" &&
-        owned_dir "$build_dir" || die 'Archive must be in the checkout local Dev build directory.'
+        owned_dir "$build_dir" || die 'package_admission_path_refused: Archive must be in the checkout local Dev build directory.'
     manifest="$build_dir/manifest.json"
-    owned_file "$manifest" || die 'Missing or unsafe Dev build manifest.'
+    owned_file "$manifest" || die 'package_admission_path_refused: Missing or unsafe Dev build manifest.'
     archive_name=${archive##*/}
     [[ $archive_name =~ ^cortex-workspace-dev_[a-zA-Z0-9.+:_~-]+[.]deb$ ]] &&
         owned_file "$archive" || die 'Expected a safe cortex-workspace-dev archive file.'

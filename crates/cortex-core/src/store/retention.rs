@@ -8,12 +8,116 @@ use crate::{CoreError, CoreResult, error::refuse};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeSet,
     fs,
-    io::Read,
+    io::{ErrorKind, Read},
     os::unix::fs::MetadataExt,
-    path::{Component, Path},
+    path::{Component, Path, PathBuf},
     time::Duration,
 };
+
+const HISTORY_JSONL_DIR: &str = "history-jsonl";
+
+// Format 13 exposes both required history relations as writable views.
+// Their deletions must run before the corresponding session is removed.
+fn purge_relations(store: &Store, db: &Connection) -> CoreResult<BTreeSet<String>> {
+    let mut names = schema::tables(db)?;
+    if store.file_state.is_some() {
+        names.insert("host_transcript".into());
+        names.insert("host_updates".into());
+    }
+    Ok(names)
+}
+
+/// Capture private journal paths before their index rows are deleted.
+fn task_jsonl_paths(
+    store: &Store,
+    db: &Connection,
+    tables: &BTreeSet<String>,
+    task: &str,
+) -> CoreResult<Vec<PathBuf>> {
+    let dir = store.key.directory().join(HISTORY_JSONL_DIR);
+    match dir.symlink_metadata() {
+        Ok(_) => locks::private_directory(&dir, false)?,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    }
+    let mut paths = Vec::new();
+    if tables.contains("peer_messages") {
+        // Both endpoints cascade to this row. Each branch can use its endpoint
+        // index, and each filename belongs to one exact message.
+        let mut statement = db.prepare(
+            "SELECT message_id FROM peer_messages WHERE source_task_id=?1 AND typeof(body)='blob'
+             UNION
+             SELECT message_id FROM peer_messages WHERE target_task_id=?1 AND typeof(body)='blob'",
+        )?;
+        let ids = statement.query_map([task], |row| row.get::<_, String>(0))?;
+        for id in ids {
+            let name = super::journal::peer::stream_name(&id?);
+            let path = dir.join(format!("{name}.jsonl"));
+            match path.symlink_metadata() {
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+                Ok(_) => locks::regular(&path)?,
+            }
+            paths.push(path);
+        }
+    }
+    if !tables.contains("acp_host_sessions") {
+        return Ok(paths);
+    }
+    let mut statement = db.prepare("SELECT session_id FROM acp_host_sessions WHERE task_id=?")?;
+    let sessions = statement.query_map([task], |r| r.get::<_, String>(0))?;
+    let mut session_hashes = BTreeSet::new();
+    for session in sessions {
+        let session = session?;
+        let session_hash = crate::digest(session.as_bytes());
+        for name in [&session_hash, &super::journal::stream::name(&session)] {
+            let path = dir.join(format!("{name}.jsonl"));
+            match path.symlink_metadata() {
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+                Ok(_) => locks::regular(&path)?,
+            }
+            paths.push(path);
+        }
+        session_hashes.insert(session_hash);
+    }
+    // Include worker streams whose append was never published. Their names
+    // still identify the owning session after a rollback.
+    if !session_hashes.is_empty() {
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            if entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.strip_suffix(".jsonl"))
+                .and_then(super::journal::worker_stream_session_hash)
+                .is_some_and(|session| session_hashes.contains(session))
+            {
+                let path = entry.path();
+                locks::regular(&path)?;
+                paths.push(path);
+            }
+        }
+    }
+    Ok(paths)
+}
+
+/// Both purge routes hold the exclusive store fence across commit and unlink.
+pub(super) fn remove_task_jsonl(store: &Store, paths: &[PathBuf]) -> CoreResult<()> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let dir = store.key.directory().join(HISTORY_JSONL_DIR);
+    locks::private_directory(&dir, false)?;
+    for path in paths {
+        locks::regular(path)?;
+        fs::remove_file(path)?;
+    }
+    locks::sync_directory(&dir)?;
+    Ok(())
+}
 
 mod unbound;
 pub use unbound::{UNBOUND_BATCH, UnboundReport};
@@ -171,6 +275,20 @@ fn remove_tree(store: &Store, path: &Path, sub: &str) -> CoreResult<()> {
     locks::sync_directory(parent)?;
     Ok(())
 }
+
+fn remove_task_directory(store: &Store, task: &str) -> CoreResult<()> {
+    if [HISTORY_JSONL_DIR, "file-state"].contains(&task) {
+        return Ok(());
+    }
+    let dir = store.key.directory().join(task);
+    if dir.symlink_metadata().is_ok() {
+        locks::private_directory(&dir, false)?;
+        fs::remove_dir_all(&dir)?;
+        locks::sync_directory(&store.key.directory())?;
+    }
+    Ok(())
+}
+
 fn remove_source(
     root: &Path,
     path: &Path,
@@ -428,11 +546,18 @@ impl Store {
         ) {
             return refuse("inspection_read_only");
         }
+        // A short concurrent read should not defeat an owner deletion. Wait
+        // only before validation and intent, never replay the purge itself.
+        let wait = if scheduled.is_some() {
+            Duration::ZERO
+        } else {
+            self.access_wait.min(Duration::from_secs(2))
+        };
         let _access = AccessLock::acquire(
             &self.key.directory().join(".access.lock"),
             false,
             true,
-            Duration::ZERO,
+            wait,
         )?;
         self.key.validate_sidecars()?;
         let metadata = self.key.database().symlink_metadata()?;
@@ -443,6 +568,7 @@ impl Store {
             .connection
             .lock()
             .map_err(|_| CoreError::Refused("storage_unavailable"))?;
+        let _file = self.file_write_guard(&mut db, false)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let exists: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM workspace_tasks WHERE project_id=? AND task_id=?)",
@@ -452,13 +578,14 @@ impl Store {
         if !exists {
             return refuse("not_found");
         }
-        let runtime: Option<String> = tx
+        let binding: Option<(String, String)> = tx
             .query_row(
-                "SELECT runtime_task_id FROM workspace_executions WHERE task_id=?",
+                "SELECT runtime_task_id, execution_id FROM workspace_executions WHERE task_id=?",
                 [task],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
+        let runtime = binding.as_ref().map(|(runtime, _)| runtime.as_str());
         let start: Option<String> = tx
             .query_row(
                 "SELECT state FROM workspace_starts WHERE task_id=?",
@@ -473,9 +600,7 @@ impl Store {
             if !expired_closed_archive(record, now_ms, retention_days) {
                 return refuse("archive_not_expired");
             }
-            let runtime = runtime
-                .as_deref()
-                .ok_or(CoreError::Refused("active_execution"))?;
+            let runtime = runtime.ok_or(CoreError::Refused("active_execution"))?;
             // Native Workspace task directories use the t_<simple UUID>
             // namespace. An arbitrary ID must never name a private store area.
             if !runtime.strip_prefix("t_").is_some_and(|id| {
@@ -497,7 +622,7 @@ impl Store {
                 runtime,
             )?;
         }
-        if let Some(runtime) = &runtime {
+        if let Some(runtime) = runtime {
             safe_id(runtime)?;
             let root: Option<String> = tx
                 .query_row(
@@ -514,17 +639,25 @@ impl Store {
                 "INSERT OR IGNORE INTO pending_deletions VALUES (?)",
                 [runtime],
             )?;
-            tx.commit()?;
+            self.commit_deltas(tx, Default::default())?;
             *committed = inserted != 0;
         } else {
+            super::owner_commands::purge_task(self, Some((project, task, None)), None)?;
             adapter(&tx, project, task)?;
-            tx.commit()?;
+            let cleanup = self.commit_purge(tx, &[])?;
             *committed = true;
-            return Ok(reclamation(self, &db, reclaim));
+            let mut result = reclamation(self, &db, reclaim);
+            record_cleanup_error(&mut result, cleanup);
+            return Ok(result);
         }
-        let runtime = runtime.unwrap();
+        let (runtime, execution) = binding.unwrap();
         // Intent is durable before the first file removal. The exclusive access fence stays
         // held over both transactions; other cooperative stores cannot resume this task.
+        super::owner_commands::purge_task(
+            self,
+            Some((project, task, Some(&execution))),
+            Some(&runtime),
+        )?;
         let sources = db
             .prepare(
                 "SELECT path,device,inode,published_digest,id,kind FROM drafts WHERE task_id=?",
@@ -583,17 +716,13 @@ impl Store {
                 .ok_or(CoreError::Refused("unsafe_storage"))?;
             remove_tree(self, parent, "candidates")?;
         }
-        let dir = self.key.directory().join(&runtime);
-        if dir.symlink_metadata().is_ok() {
-            locks::private_directory(&dir, false)?;
-            fs::remove_dir_all(&dir)?;
-            locks::sync_directory(&self.key.directory())?;
-        }
+        remove_task_directory(self, &runtime)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         quiet(&tx, &runtime)?;
         crate::workspace::worktrees::queue_purge_tx(&tx, project, task, &runtime)?;
         adapter(&tx, project, task)?;
-        let tables = schema::tables(&tx)?;
+        let tables = purge_relations(self, &tx)?;
+        let jsonl_paths = task_jsonl_paths(self, &tx, &tables, &runtime)?;
         for sql in DELETIONS {
             let table = sql.split_whitespace().nth(2).unwrap();
             if !tables.contains(table) {
@@ -605,15 +734,26 @@ impl Store {
                 tx.execute(sql, [&runtime])?;
             }
         }
-        tx.commit()?;
+        let cleanup = self.commit_purge(tx, &jsonl_paths)?;
         *committed = true;
-        Ok(reclamation(self, &db, reclaim))
+        let mut result = reclamation(self, &db, reclaim);
+        record_cleanup_error(&mut result, cleanup);
+        Ok(result)
+    }
+}
+fn record_cleanup_error(result: &mut Value, cleanup: Option<CoreError>) {
+    if let Some(error) = cleanup {
+        eprintln!(
+            "cortex: retention cleanup failed after commit: {}",
+            error.code()
+        );
+        result["journal_cleanup_error"] = json!(error.code());
     }
 }
 // Deletion is already committed. Reclamation failure must not invite replay.
 fn reclamation(store: &Store, db: &Connection, reclaim: bool) -> Value {
     let mut result = json!({"deleted":true,"vacuum_status":"not_needed","reclaimed_bytes":0});
-    if reclaim {
+    if reclaim && store.file_state.is_none() {
         let reclaimed = (|| -> CoreResult<u64> {
             let busy: i64 = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
             if busy != 0 {

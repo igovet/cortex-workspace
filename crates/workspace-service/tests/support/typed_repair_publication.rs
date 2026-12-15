@@ -10,6 +10,29 @@ impl Drop for Project {
     }
 }
 
+fn task_owner(db: &rusqlite::Connection, task: &str) -> CoreResult<OwnerEpoch> {
+    Ok(db.query_row(
+        "SELECT owner_ref,epoch FROM task_owners WHERE task_id=?",
+        [task],
+        |r| {
+            Ok(OwnerEpoch {
+                owner: r.get(0)?,
+                epoch: r.get(1)?,
+            })
+        },
+    )?)
+}
+
+// These fixtures bind in-process sessions. Close each one when its last call returns.
+fn close_session(db: &rusqlite::Transaction<'_>, channel: &Credential) -> CoreResult<()> {
+    channels::revoke_tx(db, &channel.channel_id)?;
+    db.execute(
+        "UPDATE delegation_provisioning SET status='terminated' WHERE channel_id=?",
+        [&channel.channel_id],
+    )?;
+    Ok(())
+}
+
 struct Worker {
     channel: Credential,
     identity: Identity,
@@ -29,16 +52,7 @@ impl Worker {
                 (&assignment, task, node),
             )?;
             assert_eq!(updated, 1);
-            let owner = db.query_row(
-                "SELECT owner_ref,epoch FROM task_owners WHERE task_id=?",
-                [task],
-                |r| {
-                    Ok(OwnerEpoch {
-                        owner: r.get(0)?,
-                        epoch: r.get(1)?,
-                    })
-                },
-            )?;
+            let owner = task_owner(db, task)?;
             let channel = channels::issue_tx(
                 db,
                 task,
@@ -98,10 +112,14 @@ impl Worker {
 
     fn finish(&self, store: &Store, report: &Value) -> CoreResult<()> {
         crate::native_results::submit(
-            store, &self.channel, &self.identity,
+            store,
+            &self.channel,
+            &self.identity,
             &json!({"report":report["report_id"],"summary":"Recorded results","request_key":"result","checks":[]}),
-            lifecycle::completion::EvidenceSnapshot::default(), &[],
-        ).map(|_| ())
+            lifecycle::completion::EvidenceSnapshot::default(),
+            &[],
+        )?;
+        store.write(|db| close_session(db, &self.channel))
     }
 }
 
@@ -181,8 +199,65 @@ fn review_result(
         }))?;
         let errors = review::finding_scope_errors(db, task, &reviewer, findings.as_array().unwrap(), true)?;
         assert!(errors.references.is_empty() && errors.files.is_empty(), "{:?} {:?}", errors.references, errors.files);
-        review::advance_tx(db, task)
+        review::advance_tx(db, task)?;
+        authorize_repair(db, task, &reviewer, &report.report_id)
     })
+}
+
+fn authorize_repair(
+    db: &rusqlite::Transaction<'_>,
+    task: &str,
+    reviewer: &str,
+    report: &str,
+) -> CoreResult<()> {
+    use lifecycle::automatic::{self, ConsultationAdmission, ConsultationDecision};
+    let owed = automatic::owed(db, task)?.expect("pending review decision");
+    assert_eq!(
+        owed.evidence["reason"],
+        "review_findings_require_coordinator"
+    );
+    let packet = &owed.evidence["review_recovery"];
+    assert_eq!(packet["review"], reviewer);
+    assert_eq!(packet["report_ref"], report);
+    assert!(automatic::resume_tx(db, task, owed.event)?.is_none());
+    let ConsultationAdmission::Run(admission) =
+        automatic::admit_consultation_tx(db, task, owed.event)?
+    else {
+        panic!("missing review consultation")
+    };
+    let request = format!("stop:{}:{admission}", owed.event);
+    let channel = channels::issue_tx(
+        db,
+        task,
+        &task_owner(db, task)?,
+        channels::Principal::TechnicalRecovery {
+            request: &request,
+            action: "retry",
+        },
+    )?;
+    channels::bind_session_tx(db, &channel, &request)?;
+    let identity = channels::authenticate(db, &channel.channel_id, channel.secret(), true)?;
+    channels::record_technical_recovery_tx(
+        db,
+        &identity,
+        &channel.channel_id,
+        &json!({"decision":"retry","strategy":"targeted_repair",
+            "reason":format!("Follow the findings from {report}. Keep independent outputs and check the corrected document against the cited observations.")}),
+    )?;
+    close_session(db, &channel)?;
+    automatic::finish_consultation_tx(db, task, owed.event, ConsultationDecision::Retry)?;
+    let chosen = automatic::owed(db, task)?.expect("accepted review decision");
+    assert_eq!(chosen.evidence["strategy"], "targeted_repair");
+    let resumed = automatic::resume_tx(db, task, chosen.event)?.expect("authorized repair");
+    assert_eq!(resumed["resume"], "execution");
+    Ok(())
+}
+
+fn finish_evidence(store: &Store, task: &str) -> CoreResult<()> {
+    let sibling = Worker::start(store, task, "evidence")?;
+    let (draft, _) = sibling.draft(store, "Independent observation.")?;
+    let observations = sibling.publish(store, &draft, &json!([]))?;
+    sibling.finish(store, &observations)
 }
 
 fn fixture(owner: &str, outputs: Value) -> CoreResult<(Project, Store, String)> {
@@ -235,9 +310,9 @@ fn fixture(owner: &str, outputs: Value) -> CoreResult<(Project, Store, String)> 
     let task = started["task"].as_str().unwrap().to_owned();
     store.write(|db|{
         db.execute("INSERT INTO workspace_task_options VALUES (?,?) ON CONFLICT(task_id) DO UPDATE SET options_json=excluded.options_json",(card,json!({"sprintDeliverables":{"sprintId":"s","produces":outputs}}).to_string()))?;
-        let mut plan=json!({"tasks":[
+        let mut plan=json!({"outcomes":[{"id":"publication","statement":"Publish the requested sprint outputs for downstream consumers."}],"tasks":[
             {"id":owner,"role":"worker-general","dependencies":[],"scope":["docs"],
-             "work_kind":"writing","competencies":["documentation"],"typed_outputs":outputs},
+             "work_kind":"writing","competencies":["documentation"],"typed_outputs":outputs,"delivers":["publication"]},
             {"id":"evidence","role":"worker-general","dependencies":[],"scope":["observations"]}
         ],"verification":[]});
         deliverables::bind_plan_outputs(db,&task,&mut plan)?;
@@ -390,6 +465,7 @@ fn same_node_evidence_keeps_the_accepted_typed_report() -> CoreResult<()> {
     let (draft, _) = producer.draft(&store, "Accepted evidence map.")?;
     let original = producer.publish(&store, &draft, &json!([output]))?;
     producer.finish(&store, &original)?;
+    finish_evidence(&store, &task)?;
     request_changes(
         &store,
         &task,
@@ -550,6 +626,8 @@ fn review_repair_without_an_output_claim_resolves_authority_from_its_lineage() -
             .code(),
         "deliverable_output_wrong_node"
     );
+    let observation = sibling.publish(&store, &other, &json!([]))?;
+    sibling.finish(&store, &observation)?;
     request_changes(
         &store,
         task,
@@ -607,6 +685,7 @@ fn refused_repair_publication_raises_the_coordinator_requirement_immediately() -
     let (draft, _) = owner.draft(&store, "Original guide.")?;
     let prior = owner.publish(&store, &draft, &json!([output]))?;
     owner.finish(&store, &prior)?;
+    finish_evidence(&store, task)?;
     request_changes(
         &store,
         task,
@@ -700,6 +779,7 @@ fn repair_that_later_owns_its_output_is_not_escalated() -> CoreResult<()> {
     let (draft, _) = owner.draft(&store, "Original guide.")?;
     let prior = owner.publish(&store, &draft, &json!([output]))?;
     owner.finish(&store, &prior)?;
+    finish_evidence(&store, task)?;
     request_changes(
         &store,
         task,
@@ -811,6 +891,15 @@ fn blocked_repair_routes_conflicting_publication_to_one_writer() -> CoreResult<(
         let pending:Vec<String> = db.prepare("SELECT node_id FROM runtime_nodes WHERE task_id=? AND status='pending'")?
             .query_map([task],|r|r.get(0))?.collect::<Result<_,_>>()?;
         assert_eq!(pending,[publisher]);
+        let authorized = db.prepare(
+            "SELECT payload_json FROM runtime_events WHERE task_id=? AND type='TARGETED_REVIEW_REPAIR_ASSIGNED'
+             AND json_extract(payload_json,'$.cycle')=2",
+        )?.query_map([task], |row| row.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(authorized.len(), 1);
+        let decision: Value = serde_json::from_str(&authorized[0])?;
+        assert_eq!(decision["revision"], 1);
+        assert_eq!(decision["review"], "_review_2");
+        assert_eq!(decision["fixes"], json!([publisher]));
         assert_eq!(lifecycle::domain::task_tx(db,task)?.1,1);
         assert_eq!(db.query_row("SELECT json_extract(result_json,'$.report_ref') FROM runtime_nodes WHERE task_id=? AND node_id='evidence'",
             [task], |r|r.get::<_,String>(0))?,report["report_id"].as_str().unwrap());
@@ -941,7 +1030,10 @@ fn blocked_repair_routes_conflicting_publication_to_one_writer() -> CoreResult<(
         json!({"report_id":publication["report_id"]}),
     )?;
     assert_eq!(page["markdown"], bytes);
-    let mut report = String::from("# Review of corrected bytes\n");
+    let mut report = format!(
+        "# Review of corrected bytes\n\nThe writing-skills v1 report {} matches the corrected Markdown for both consumers.\n",
+        publication["report_id"].as_str().unwrap()
+    );
     for section in cortex_core::assignment_brief::skeleton("worker-code-reviewer", "review")
         ["sections"]
         .as_array()
@@ -956,7 +1048,8 @@ fn blocked_repair_routes_conflicting_publication_to_one_writer() -> CoreResult<(
         &store,
         &reviewer.channel,
         &reviewer.identity,
-        &json!({"report":report,"summary":"Reviewed revised handoff.","checks":[],"verdict":"APPROVE","request_key":"approve"}),
+        &json!({"report":report,"summary":"Reviewed revised handoff.","checks":[],"verdict":"APPROVE",
+            "goal_coverage":[{"id":"publication","delivered":true}],"request_key":"approve"}),
         observe()?,
         &[],
     )?;
@@ -966,6 +1059,7 @@ fn blocked_repair_routes_conflicting_publication_to_one_writer() -> CoreResult<(
         .status()?;
     assert!(status.success());
     store.write(|db| {
+        close_session(db, &reviewer.channel)?;
         review::advance_tx(db,task)?;
         let review_id:i64=db.query_row("SELECT max(id) FROM runtime_events WHERE task_id=? AND type='WORKER_COMPLETED'",[task],|r|r.get(0))?;
         let epoch:i64=db.query_row("SELECT epoch FROM task_owners WHERE task_id=?",[task],|r|r.get(0))?;
@@ -973,7 +1067,29 @@ fn blocked_repair_routes_conflicting_publication_to_one_writer() -> CoreResult<(
             "owner_epoch":epoch,"revision":1,"revision_digest":snapshot.project_digest,"review_event":review_id});
         db.execute("INSERT INTO runtime_requests VALUES (?,'compare','runtime-verifier','verification_command','fixture',?)",(task,receipt.to_string()))?;
         assert!(lifecycle::completion::record_verification_tx(db,task,&["compare".into()],&snapshot)?);
-        db.execute("UPDATE runtime_tasks SET state='COMPLETED',synthesis='Published' WHERE task_id=?",[task])?;
+        let coordinator = channels::issue_tx(db,task,&task_owner(db,task)?,channels::Principal::Coordinator)?;
+        channels::bind_session_tx(db,&coordinator,"publication-summary")?;
+        let identity = channels::authenticate(db,&coordinator.channel_id,coordinator.secret(),true)?;
+        assert_eq!(identity.role, "coordinator");
+        let outcomes = json!([{"id":"publication","status":"done","evidence":format!(
+            "The reviewed writing-skills v1 report {} (SHA-256 {}) matched the corrected Markdown byte for byte in cmp, receipt {}.",
+            publication["report_id"].as_str().unwrap(), bytes_digest.as_str().unwrap(), receipt["receipt_ref"].as_str().unwrap()
+        )}]);
+        let summary = lifecycle::reconciliation::submit_synthesis_tx(
+            db, &identity.task, &json!({"text":"Published the corrected writing guide and checked its contents.","outcomes":outcomes}),
+        )?;
+        assert_eq!(summary["recorded"], true);
+        let saved: String = db.query_row(
+            "SELECT payload_json FROM runtime_events WHERE task_id=? AND type='SYNTHESIS_SUBMITTED'",
+            [task], |row| row.get(0),
+        )?;
+        let saved: Value = serde_json::from_str(&saved)?;
+        assert_eq!(saved["outcomes"], outcomes);
+        assert!(lifecycle::reconciliation::goal_met(db, task, &saved)?);
+        close_session(db, &coordinator)?;
+        // Seed the consumer readiness boundary. In-process workers have no host
+        // process observations for the desktop completion gate.
+        assert_eq!(db.execute("UPDATE runtime_tasks SET state='COMPLETED' WHERE task_id=? AND state='RECONCILING' AND synthesis IS NOT NULL",[task])?,1);
         lifecycle::event_tx(db,task,"TASK_STATE_CHANGED",json!({"previous":"RECONCILING","state":"COMPLETED"}))?;
         Ok(())
     })?;

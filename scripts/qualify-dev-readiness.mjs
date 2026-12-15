@@ -1,21 +1,25 @@
-// Host qualification only. Read the extracted service's native settings wire;
+// Host qualification and disposable Web preflight. Read the service's native settings wire;
 // do not retain settings bodies, connection details or CLI authentication output.
 import { connect } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 
-const [path, engine, model, effort] = process.argv.slice(2);
+const [path, engine, model, effort, mode] = process.argv.slice(2);
 const maxFrame = 8 * 1024 * 1024; // workspace_protocol::FRAME_BYTES
 let nextId = 0;
 class GateFailure extends Error {}
 const require = (condition, reason) => { if (!condition) throw new GateFailure(reason); };
 
-async function machine(op, params = {}) {
+async function machine(op, params = {}, timeoutMs = 10_000) {
   const id = ++nextId;
   const body = Buffer.from(JSON.stringify({ jsonrpc: "2.0", id, method: "machine.call", params: { op, params } }));
   const header = Buffer.alloc(4);
   header.writeUInt32BE(body.length);
   const socket = connect(path);
-  const timer = setTimeout(() => socket.destroy(), 10_000);
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    socket.destroy();
+  }, timeoutMs);
   try {
     socket.on("connect", () => socket.write(Buffer.concat([header, body])));
     let frame = Buffer.alloc(0);
@@ -34,6 +38,10 @@ async function machine(op, params = {}) {
       return result.result;
     }
     throw new GateFailure("incomplete_settings_frame");
+  } catch (error) {
+    if (timedOut) throw new GateFailure(id === 1 ? "initial_config_read_timeout" : "settings_rpc_timeout");
+    if (error instanceof GateFailure) throw error;
+    throw new GateFailure(error instanceof SyntaxError ? "invalid_settings_json" : "settings_socket_failed");
   } finally {
     clearTimeout(timer);
     socket.destroy();
@@ -42,20 +50,30 @@ async function machine(op, params = {}) {
 
 try {
   require(!Object.hasOwn(process.env, "CORTEX_ROUTING"), "inherited_routing_override");
-  const initial = await machine("config.read");
+  const web = mode === "--web-luna-only";
+  require(!mode || (web && engine === "codex-acp" && model === "gpt-6-luna" && effort === "high"
+    && path === process.env.WEBDEV_SCRATCH + "/run/cortex-workspace-dev/service.sock"), "invalid_probe_mode");
+  const checkSelection = web ? (await import("./web-dev-luna.mjs")).lunaOnly : null;
+  // The checkout service binds the socket before it finishes startup. Keep
+  // this one read outstanding through cold startup without resending it.
+  const initial = await machine("config.read", {}, web ? 60_000 : 10_000);
   require(initial.config && !initial.config.unavailable && initial.config.files?.invalidRouting === false,
     "machine_settings_unavailable");
   console.log("machine config.read=ok");
   // The service verifies its bundled native Codex binary's login-status exit
   // and registers only this run's connection. Catalogue discovery sends no prompt.
-  await machine("engine.connection", { action: "recheck", engine });
-  console.log("native login status exit=0 engine=" + engine + " (service recheck)");
+  // The Web launcher already checked native login and copied existing connections.
+  if (!web) {
+    await machine("engine.connection", { action: "recheck", engine });
+    console.log("native login status exit=0 engine=" + engine + " (service recheck)");
+  }
 
   const deadline = Date.now() + 65_000;
   for (;;) {
-    const { config, catalogueRefresh } = await machine("config.read");
+    const { config, catalogueRefresh } = await machine("config.read", {}, web ? 30_000 : 10_000);
     require(config && !config.unavailable && config.files?.invalidRouting === false, "machine_settings_unavailable");
     const { routing, user_defaults: defaults } = config.surfaces ?? {};
+    if (web) require(checkSelection(config.surfaces), "unexpected_web_model_selection");
     require(routing?.engines?.[engine]?.enabled?.includes(model), "coordinator_model_not_enabled");
     const light = routing.coordinatorModels?.find(row => row.engine === engine && row.model === model)?.tiers?.light;
     require(light?.min === effort, "coordinator_light_effort_not_permitted");

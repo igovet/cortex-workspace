@@ -941,7 +941,6 @@ fn verified_study_cannot_complete_sprint_planning_without_a_reviewed_submission(
                 &["study-check".into()],
                 &evidence
             )?);
-            assert!(reconciliation::compose_runtime_synthesis_tx(db, &task, None, None)?.is_none());
             Ok(())
         })
         .unwrap();

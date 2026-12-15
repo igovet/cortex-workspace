@@ -865,6 +865,7 @@ pub(crate) async fn native_saved(
 /// `native_saved` for the service's product reads: the Ready-to-merge integration facts
 /// come from one background inspection per folder (`task_facts_presented`). With
 /// `defer` the read never waits for it; without, it answers as `native_saved` does.
+#[cfg(test)]
 pub(crate) async fn native_presented(
     root: &Path,
     state: &Path,
@@ -873,9 +874,22 @@ pub(crate) async fn native_presented(
     defer: bool,
     scope: Option<&str>,
 ) -> Result<Value> {
-    materialized(root, project)?;
-    let mut product = context::product_scoped(root, state, project, git, scope).await?;
-    if let Some(store) = context::open(root, OpenMode::LiveReadOnly)? {
+    native_presented_with_reader(root, state, project, git, defer, scope, None).await
+}
+
+pub(super) async fn native_presented_with_reader(
+    root: &Path,
+    state: &Path,
+    project: &str,
+    git: &mut Git,
+    defer: bool,
+    scope: Option<&str>,
+    reader: Option<std::sync::Arc<Store>>,
+) -> Result<Value> {
+    let store = context::screen_store(root, reader)?;
+    let mut product =
+        context::product_scoped(root, state, project, git, scope, store.as_deref()).await?;
+    if let Some(store) = store {
         super::task_rework::project_scoped(&store, project, &mut product, true, scope)?;
         let branches = super::task_branches::observe(root, git).await;
         store

@@ -47,10 +47,19 @@ pub(super) fn task_context(
     store: &Store,
     i: &Identity,
     channel: &str,
+    include_plan: bool,
     batched: bool,
 ) -> CoreResult<Value> {
     if i.role != "coordinator" {
         return Err(CoreError::Refused("tool_refused"));
+    }
+    if include_plan {
+        let value = store.read(|db| current_plan(db, &i.task))?;
+        return if batched {
+            Ok(value)
+        } else {
+            crate::native_commands::defer_json(store, i, value)
+        };
     }
     let mut value = store.read(|db| recovery_context::snapshot(db, &i.task))?;
     let nodes_failed = value["current_nodes"]
@@ -85,10 +94,33 @@ pub(super) fn task_context(
     }
     let mut compact = json!({"unchanged_since_last_read":true,"state":value["state"],"revision":value["revision"]});
     merge(&mut compact, plan_outcomes(&value));
+    if let Some(progress) = recovery_context::plan_progress(&value) {
+        compact["plan_progress"] = progress;
+    }
     if nothing {
         compact["hint"] = json!(NOTHING_NEEDED);
     }
     Ok(compact)
+}
+
+/// Read the same proposal view as live steering, including exact fields that
+/// were clipped for the prompt. Explicit reads never return an unchanged hint.
+pub(super) fn current_plan(db: &rusqlite::Connection, task: &str) -> CoreResult<Value> {
+    let (state, revision, raw): (String, i64, Option<String>) = db.query_row(
+        "SELECT state,revision,plan_json FROM runtime_tasks WHERE task_id=?",
+        [task],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    let mut value = json!({"state":state,"revision":revision,"plan":null});
+    if let Some(raw) = raw {
+        let stored = serde_json::from_str(&raw)?;
+        value["plan"] = cortex_core::lifecycle::plan::steerable_plan(&stored)?;
+        value["plan_digest"] = json!(crate::native_project::digest(raw.as_bytes()));
+        value["locked_nodes"] = json!(cortex_core::lifecycle::plan::locked_execution_nodes(
+            db, task, revision
+        )?);
+    }
+    Ok(value)
 }
 
 /// This channel's own recovery capsule. `at_revision` bounds the captured
@@ -119,7 +151,7 @@ pub(super) fn capsule(
         })?;
         value["result_preflight"] = json!({"required_reports":reports});
         // Which tests the changes so far touch, as the graph sees them: a suggestion for
-        // targeted runs while working; the final verification is complete regardless.
+        // targeted runs while working. The accepted plan controls final verification.
         if let Some(hint) = crate::native_code_intel::hint(&credential.channel_id) {
             value["test_impact_hint"] = hint;
         }
@@ -274,6 +306,22 @@ pub(super) async fn preflight(
     Ok(json!({"available":available,"reason":reason,"message":message,"evidence":false}))
 }
 
+pub(super) fn peer_read_action(args: &Value) -> bool {
+    matches!(
+        args["action"].as_str(),
+        Some("discover" | "context" | "inbox")
+    )
+}
+
+pub(super) fn read_peer_coordination(
+    db: &rusqlite::Connection,
+    identity: &Identity,
+    args: &Value,
+) -> CoreResult<Value> {
+    crate::native_documents::validate(identity, "peer_coordination", args)?;
+    cortex_core::scheduler::policy::read_peer_coordination(db, identity, args)
+}
+
 pub(super) fn peer_coordination(
     store: &Store,
     credential: &cortex_core::channels::Credential,
@@ -406,7 +454,7 @@ pub(super) fn sprint_read(
     crate::native_commands::defer_json(store, identity, value)
 }
 
-/// The small dedicated form of what a coordinator must carry into a new plan: the
+/// The small dedicated form of what a coordinator must carry into a revision: the
 /// state, the revision and the goal outcomes of the plan in force verbatim. It stays
 /// inline beside a deferred (large) context or capsule reply, so a reply that does
 /// not fit a batch item or the inline budget never hides the outcomes.
@@ -432,6 +480,11 @@ fn defer_keeping_outcomes(store: &Store, i: &Identity, value: Value) -> CoreResu
     if let Some(preflight) = value.get("result_preflight") {
         compact["result_preflight"] = preflight.clone();
     }
+    if i.role == "coordinator" {
+        if let Some(progress) = recovery_context::plan_progress(&value) {
+            compact["plan_progress"] = progress;
+        }
+    }
     let mut reply = crate::native_commands::defer_json(store, i, value)?;
     if reply["deferred"] == true {
         merge(&mut reply, compact);
@@ -456,6 +509,34 @@ mod checkout_yield_gateway_tests {
     use std::{os::unix::fs::DirBuilderExt, path::PathBuf};
 
     struct Project(PathBuf);
+
+    #[test]
+    fn current_plan_has_exact_objectives_and_locks_claimed_retries() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE runtime_tasks(task_id,state,revision,plan_json);
+             CREATE TABLE runtime_events(task_id,type,payload_json);
+             CREATE TABLE runtime_nodes(task_id,revision,node_id,stage,status,assignment_ref,result_json);
+             INSERT INTO runtime_tasks VALUES('t','PLANNING',1,NULL);
+             INSERT INTO runtime_nodes VALUES('t',1,'retry','execution','pending',NULL,NULL),
+                                             ('t',1,'later','execution','pending',NULL,NULL);
+             INSERT INTO runtime_events VALUES('t','ASSIGNMENT_CREATED','{\"node\":\"retry\",\"revision\":1}');",
+        ).unwrap();
+        assert!(current_plan(&db, "t").unwrap()["plan"].is_null());
+        let plan = json!({"tasks":[
+            {"id":"retry","objective":"x".repeat(8000),"dependencies":[]},
+            {"id":"later","dependencies":["retry"]}],"verification":[]});
+        db.execute("UPDATE runtime_tasks SET plan_json=?", [plan.to_string()])
+            .unwrap();
+        let view = current_plan(&db, "t").unwrap();
+        assert_eq!(view["locked_nodes"], json!(["retry"]));
+        assert_eq!(view["plan"], plan);
+        assert_eq!(
+            view["plan_digest"],
+            crate::native_project::digest(plan.to_string().as_bytes())
+        );
+    }
+
     impl Drop for Project {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);

@@ -1116,7 +1116,37 @@ fn active_consultation_plan_preserves_runtime_node_and_gates_new_work() {
 }
 
 #[test]
-fn reopening_one_outcome_is_an_action_even_when_the_plan_is_unchanged() {
+fn coordinator_replan_does_not_cancel_running_work() {
+    let (_p, store) = setup();
+    let (task, _) = started(&store, 1);
+    working(&store, &task, "EXECUTING", "execution");
+    let error = store
+        .write(|db| {
+            domain::propose_replan_tx(
+                db,
+                &task,
+                "coordinator",
+                "revise",
+                "replan_request",
+                &json!({"reason":"Future work has changed"}),
+            )
+        })
+        .unwrap_err();
+    assert_eq!(error.code(), "active_plan_node_already_claimed");
+    assert_eq!(one(&store, "SELECT state FROM runtime_tasks"), "EXECUTING");
+    assert_eq!(
+        one(
+            &store,
+            "SELECT status || ':' || assignment_ref FROM runtime_nodes"
+        ),
+        "running:a-n"
+    );
+    assert_eq!(count(&store, "LIVE_ASSIGNMENTS_CANCELLED"), 0);
+    assert_eq!(count(&store, "REPLAN_REQUEST_ACCEPTED"), 0);
+}
+
+#[test]
+fn reopening_one_outcome_preserves_the_original_result_and_links_the_followup() {
     use cortex_core::{channels, lifecycle::event_tx, ownership::OwnerEpoch};
     let (_p, s) = setup();
     let (task, execution) = started(&s, 1);
@@ -1125,13 +1155,18 @@ fn reopening_one_outcome_is_an_action_even_when_the_plan_is_unchanged() {
     let mut sibling = node("docs", "general", &[]);
     sibling["scope"] = json!(["docs"]);
     sibling["delivers"] = json!(["guide"]);
-    begin_plan(&s, &task, &json!({
-        "tasks":[producer,sibling],
-        "verification":[["cargo","test"]],
-        "verification_outcomes_by_command":[{"argv":["cargo","test"],"outcomes":["issue"]}],
-        "outcomes":[{"id":"issue","statement":"Fix issue 7","ready_action":{"repository":"org/repo","issue":7}},
-                    {"id":"guide","statement":"Write the guide"}]
-    }));
+    begin_plan(
+        &s,
+        &task,
+        &json!({
+            "review_policy":{"intermediate":true},
+            "tasks":[producer,sibling,node("publish", "general", &["fix"])],
+            "verification":[["cargo","test"]],
+            "verification_outcomes_by_command":[{"argv":["cargo","test"],"outcomes":["issue"]}],
+            "outcomes":[{"id":"issue","statement":"Fix issue 7","ready_action":{"repository":"org/repo","issue":7}},
+                        {"id":"guide","statement":"Write the guide"}]
+        }),
+    );
     s.write(|db| {
         for id in ["fix", "docs"] {
             let digest = "a".repeat(64);
@@ -1163,7 +1198,15 @@ fn reopening_one_outcome_is_an_action_even_when_the_plan_is_unchanged() {
         let (handoff, inputs) = steering::hand_active_tx(db, &task, channel, 0, through)?;
         assert_eq!(inputs.len(), 2);
         let receipt = steering::active_action_tx(db, &identity, channel, "steer_plan", &args)?;
-        assert_eq!(receipt["changed"], false);
+        assert_eq!(receipt["changed"], true);
+        assert_ne!(receipt["plan_digest"], args["expected_plan"]);
+        assert_eq!(
+            steering::active_action_tx(db, &identity, channel, "steer_plan", &args)?,
+            receipt
+        );
+        let spec = cortex_core::lifecycle::outcome_readiness::specs(db, &task)?.remove(0);
+        assert_eq!(receipt["nodes"]["added"], json!([spec.node]));
+        assert!(cortex_core::lifecycle::outcome_readiness::execution(db, &task, &spec)?.is_none());
         db.execute("INSERT INTO acp_host_sessions(session_id,project_root,task_id,client_info,client_capabilities,mcp_servers,created_at)
             VALUES ('display','/fixture',?,'{\"name\":\"cortex-native\"}','{}','[]','now')", [&task])?;
         db.execute("INSERT INTO host_transcript(session_id,seq,kind,text,message_id,created_at)
@@ -1179,10 +1222,29 @@ fn reopening_one_outcome_is_an_action_even_when_the_plan_is_unchanged() {
         assert_eq!(owed[0]["request"], "other");
         Ok(())
     }).unwrap();
-    assert_eq!(count(&s, "PLAN_AMENDED"), 0);
+    assert_eq!(count(&s, "PLAN_AMENDED"), 1);
     assert_eq!(count(&s, "OUTCOME_EVIDENCE_INVALIDATED"), 1);
-    assert_eq!(one(&s, "SELECT status FROM runtime_nodes WHERE node_id='fix'"), "pending");
-    assert_eq!(one(&s, "SELECT assignment_ref FROM runtime_nodes WHERE node_id='docs'"), "docs");
+    assert_eq!(one(&s, "SELECT status || ':' || assignment_ref || ':' || json_extract(result_json,'$.report_ref') FROM runtime_nodes WHERE node_id='fix'"), "completed:fix:fix");
+    let followup = one(&s, "SELECT json_extract(payload_json,'$.followup_node') FROM runtime_events WHERE type='OUTCOME_EVIDENCE_INVALIDATED'");
+    assert_eq!(one(&s, "SELECT node_id FROM runtime_nodes WHERE status='pending' AND dependencies_json='[\"fix\"]'"), followup);
+    assert_eq!(
+        one(
+            &s,
+            "SELECT dependencies_json FROM runtime_nodes WHERE node_id='publish'"
+        ),
+        json!(["fix", followup]).to_string()
+    );
+    let current = active_plan_args(&s);
+    assert_eq!(current["plan"]["tasks"][0]["delivers"], json!([]));
+    assert_eq!(current["plan"]["tasks"][3]["id"], followup);
+    assert_eq!(current["plan"]["tasks"][3]["delivers"], json!(["issue"]));
+    assert_eq!(
+        one(
+            &s,
+            "SELECT assignment_ref FROM runtime_nodes WHERE node_id='docs'"
+        ),
+        "docs"
+    );
 }
 
 #[test]

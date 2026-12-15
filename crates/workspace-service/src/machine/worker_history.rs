@@ -706,7 +706,7 @@ pub(super) fn detail(v: &Value) -> CoreResult<(Value, String)> {
     Ok((Value::Object(pairs.into_iter().collect()), args))
 }
 fn activity(db: &Connection, rows: &[Value]) -> CoreResult<Vec<Value>> {
-    let mut calls: Vec<(Value, Value)> = vec![];
+    let mut calls: Vec<(&Value, Value)> = vec![];
     for row in rows {
         let mut payload = object(row["payload_json"].as_str().unwrap_or(""));
         if let Some(r) = tool_ref(&payload) {
@@ -716,7 +716,7 @@ fn activity(db: &Connection, rows: &[Value]) -> CoreResult<Vec<Value>> {
                 continue;
             }
         }
-        calls.push((row.clone(), payload));
+        calls.push((row, payload));
     }
     let mut out = vec![];
     for (row, v) in calls {
@@ -881,23 +881,20 @@ impl History<'_> {
         let mut items: Vec<Value> = vec![];
         let mut messages = vec![];
         let mut consumed = 0;
-        // A task event page commonly contains several projections of the same
-        // tool call.  Keep the raw related rows once per activity ref and clone
-        // them for each projection.  The cache is deliberately scoped to this
-        // bounded page, so it cannot retain unbounded task history or cross a
-        // task/attempt boundary.
+        // A page can mention the same tool repeatedly. Keep its rendered
+        // items for this page and release the raw updates after merging.
         let mut related_cache: HashMap<String, Vec<Value>> = HashMap::new();
         for (row, is_runtime) in pending.iter().take(200) {
             let (added, said) = if *is_runtime {
                 self.controls(db, row)?
             } else {
                 let payload = object(row["payload_json"].as_str().unwrap_or(""));
-                let related = if let Some(r) = tool_ref(&payload) {
+                let added = if let Some(r) = tool_ref(&payload) {
                     let err = r
                         .strip_prefix("tool:")
                         .map(|r| format!("tool-error:{r}"))
                         .unwrap_or_else(|| r.clone());
-                    let mut related = cached_related(&mut related_cache, r.clone(), || {
+                    cached_related(&mut related_cache, r.clone(), || {
                         let sql=format!("SELECT id,event_type,created_at,payload_json FROM task_events WHERE task_id=? AND +assignment_ref IN ({marks}) AND json_extract(payload_json,'$.activity_ref') IN (?,?) AND id<? ");
                         let mut args = vec![json!(self.runtime)];
                         args.extend_from_slice(self.refs);
@@ -911,20 +908,19 @@ impl History<'_> {
                                 related.insert(0, first.clone());
                             }
                         }
-                        Ok(related)
-                    })?;
-                    if related.len() >= 100 {
-                        if let Some(last) = related.last_mut() {
-                            let mut p = object(last["payload_json"].as_str().unwrap_or(""));
-                            p["projection_partial"] = json!(true);
-                            last["payload_json"] = json!(p.to_string());
+                        if related.len() >= 100 {
+                            if let Some(last) = related.last_mut() {
+                                let mut p = object(last["payload_json"].as_str().unwrap_or(""));
+                                p["projection_partial"] = json!(true);
+                                last["payload_json"] = json!(p.to_string());
+                            }
                         }
-                    }
-                    related
+                        activity(db, &related)
+                    })?
                 } else {
-                    vec![(*row).clone()]
+                    activity(db, std::slice::from_ref(*row))?
                 };
-                (activity(db, &related)?, vec![])
+                (added, vec![])
             };
             let (t, r) = if *is_runtime {
                 (before_t, row["id"].as_i64().unwrap())
@@ -963,17 +959,30 @@ impl History<'_> {
         let at = at(db, &row["created_at"])?;
         if row["type"] == "COMMAND_PROCESS_STARTED" {
             let r = data["tool_call_ref"].clone();
-            let later=query(db,"SELECT type,payload_json FROM runtime_events WHERE task_id=? AND type IN ('COMMAND_PROCESS_EXITED','COMMAND_STOPPED','COMMAND_STOP_MISSED','COMMAND_STOP_REQUESTED') AND json_extract(payload_json,'$.tool_call_ref')=? ORDER BY id DESC LIMIT 1",&[json!(self.runtime),r.clone()])?;
-            let detail = later
-                .first()
-                .map(|v| object(v["payload_json"].as_str().unwrap_or("")))
-                .unwrap_or(json!({}));
-            let kind = later.first().and_then(|v| v["type"].as_str()).unwrap_or("");
+            // These are two independent indexed latest-row lookups. Keep them
+            // in one SQLite call so a bounded history page does not pay two
+            // prepare/step/row-conversion cycles for every command row.
+            let (kind, detail, completed): (Option<String>, Option<String>, Option<String>) =
+                db.query_row(
+                    "SELECT
+                       (SELECT type FROM runtime_events WHERE task_id=?1
+                        AND type IN ('COMMAND_PROCESS_EXITED','COMMAND_STOPPED','COMMAND_STOP_MISSED','COMMAND_STOP_REQUESTED')
+                        AND json_extract(payload_json,'$.tool_call_ref')=?2 ORDER BY id DESC LIMIT 1),
+                       (SELECT payload_json FROM runtime_events WHERE task_id=?1
+                        AND type IN ('COMMAND_PROCESS_EXITED','COMMAND_STOPPED','COMMAND_STOP_MISSED','COMMAND_STOP_REQUESTED')
+                        AND json_extract(payload_json,'$.tool_call_ref')=?2 ORDER BY id DESC LIMIT 1),
+                       (SELECT payload_json FROM runtime_events WHERE task_id=?1 AND type='TOOL_COMPLETED'
+                        AND json_extract(payload_json,'$.tool_call_ref')=?2 ORDER BY id DESC LIMIT 1)",
+                    rusqlite::params![self.runtime, r.as_str()],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )?;
+            let detail = detail.as_deref().map(object).unwrap_or_else(|| json!({}));
+            let kind = kind.as_deref().unwrap_or("");
             let state = match kind {
                 "COMMAND_STOP_REQUESTED" => "stopping",
                 "COMMAND_STOPPED" => "stopped",
                 "COMMAND_STOP_MISSED" => "failed",
-                _ if later.is_empty() => "running",
+                _ if kind.is_empty() => "running",
                 _ if detail["exit_code"] == 0 && !truthy(&detail["failure"]) => "passed",
                 _ => "failed",
             };
@@ -982,11 +991,10 @@ impl History<'_> {
                 .filter(|a| a.iter().all(Value::is_string))
                 .map(|a| shell(a))
                 .unwrap_or_else(|| "Command text was not recorded".into());
-            let completed=query(db,"SELECT payload_json FROM runtime_events WHERE task_id=? AND type='TOOL_COMPLETED' AND json_extract(payload_json,'$.tool_call_ref')=? ORDER BY id DESC LIMIT 1",&[json!(self.runtime),r.clone()])?;
             let result = completed
-                .first()
-                .map(|v| object(v["payload_json"].as_str().unwrap_or("")))
-                .unwrap_or(json!({}));
+                .as_deref()
+                .map(object)
+                .unwrap_or_else(|| json!({}));
             // Python: `history_text(str(...))` of whatever the retained receipt holds.
             let tail = result["result"]
                 .get("output")
@@ -1029,6 +1037,46 @@ impl History<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_history_reads_latest_control_and_receipt_together() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE runtime_events(
+                id INTEGER PRIMARY KEY, task_id TEXT, type TEXT, payload_json TEXT
+             );",
+        )
+        .unwrap();
+        let history = History {
+            runtime: "runtime",
+            refs: &[],
+            channel: None,
+            task: "task",
+            worker: "worker",
+            status: "working",
+            binding: "binding",
+        };
+        let start = json!({"id":1,"type":"COMMAND_PROCESS_STARTED","created_at":"2026-01-01T00:00:00Z",
+            "payload_json":json!({"tool_call_ref":"call","argv":["echo","ok"]}).to_string()});
+
+        let running = history.controls(&db, &start).unwrap().0.remove(0);
+        assert_eq!(running["command"]["state"], "running");
+        assert_eq!(running["command"]["tail"], "");
+
+        db.execute(
+            "INSERT INTO runtime_events VALUES (1,'runtime','COMMAND_PROCESS_EXITED',?1),
+             (2,'runtime','TOOL_COMPLETED',?2)",
+            rusqlite::params![
+                json!({"tool_call_ref":"call","exit_code":0}).to_string(),
+                json!({"tool_call_ref":"call","result":{"output":"done"}}).to_string(),
+            ],
+        )
+        .unwrap();
+        let complete = history.controls(&db, &start).unwrap().0.remove(0);
+        assert_eq!(complete["command"]["state"], "passed");
+        assert_eq!(complete["command"]["exit"], 0);
+        assert_eq!(complete["command"]["tail"], "done");
+    }
 
     #[test]
     fn native_command_text_distinguishes_missing_from_captured_empty_in_feed_steps() {
@@ -1220,14 +1268,22 @@ mod tests {
     }
 
     #[test]
-    fn related_activity_cache_deduplicates_without_changing_bounded_rows() {
+    fn related_activity_cache_keeps_only_the_merged_display_row() {
+        let db = Connection::open_in_memory().unwrap();
         let mut cache = HashMap::new();
         let mut loads = 0;
         let load = || {
             loads += 1;
-            Ok((0..100)
-                .map(|id| json!({"id": id, "payload_json": "{}"}))
-                .collect::<Vec<_>>())
+            let rows = (0..100)
+                .map(|id| {
+                    let payload = json!({
+                        "activity_ref":"tool:duplicate", "tool_kind":"read",
+                        "title":format!("Read {id}"), "projection_partial":id == 99,
+                    });
+                    json!({"id": id, "payload_json": payload.to_string()})
+                })
+                .collect::<Vec<_>>();
+            activity(&db, &rows)
         };
         let first = cached_related(&mut cache, "tool:duplicate".into(), load).unwrap();
         let second = cached_related(&mut cache, "tool:duplicate".into(), || {
@@ -1237,7 +1293,14 @@ mod tests {
         .unwrap();
 
         assert_eq!(loads, 1);
-        assert_eq!(first.len(), 100);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0]["text"], "Read 99");
+        assert_eq!(first[0]["sequence"], 0);
+        assert!(first[0]["args"]
+            .as_str()
+            .unwrap()
+            .contains("last 100 updates"));
+        assert!(cache["tool:duplicate"][0].get("payload_json").is_none());
         assert_eq!(second, first);
         assert_eq!(cache.len(), 1);
     }

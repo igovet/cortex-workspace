@@ -12,8 +12,8 @@
 //! continuations. The second failure of one scenario records
 //! `VERIFICATION_DIAGNOSIS_REQUIRED`; the next accepted plan then starts with a
 //! runtime-owned read-only diagnostic node (`_diagnose`, like `_consultation`) that every
-//! other node of that plan depends on. It reproduces the scenario on the main host at the
-//! checked-out revision and records the state at failure time before a fix is chosen. A
+//! other node of that plan depends on. It chooses a diagnostic method within its
+//! permissions and reports the evidence before a fix is chosen. A
 //! scenario is diagnosed once; later failures of it continue through the strategy ladder.
 use super::{event_tx, loop_guard};
 use crate::CoreResult;
@@ -262,13 +262,17 @@ pub fn record_required_tx(
     if repeated.is_empty() {
         return Ok(None);
     }
-    let commands: Vec<Value> = failed["checks"]
+    let observations: Vec<_> = failed["checks"]
         .as_array()
         .into_iter()
         .flatten()
         .filter(|c| !(c["complete"] == true && c["exit_code"] == 0))
-        .map(|c| c["argv"].clone())
+        .map(|c| {
+            json!({"argv":c["argv"],"receipt_ref":c["receipt_ref"],"complete":c["complete"],
+            "exit_code":c["exit_code"],"failure":c["failure"],"signal":c["signal"]})
+        })
         .collect();
+    let commands: Vec<_> = observations.iter().map(|c| &c["argv"]).collect();
     let excerpts: Vec<Value> = failed["diagnostics"]
         .as_array()
         .into_iter()
@@ -281,7 +285,7 @@ pub fn record_required_tx(
         task,
         REQUIRED,
         json!({"revision":revision,"failure_event":event,"scenarios":repeated,
-            "commands":commands,"excerpts":excerpts}),
+            "commands":commands,"excerpts":excerpts,"observations":observations}),
     )?;
     Ok(Some(id))
 }
@@ -306,6 +310,7 @@ pub fn open(db: &Connection, task: &str) -> CoreResult<Option<Value>> {
     let mut scenarios: BTreeSet<String> = BTreeSet::new();
     let mut commands: Vec<Value> = Vec::new();
     let mut excerpts: Vec<Value> = Vec::new();
+    let mut observations = Vec::new();
     for (id, raw) in rows {
         let Ok(v) = serde_json::from_str::<Value>(&raw) else {
             continue;
@@ -323,6 +328,7 @@ pub fn open(db: &Connection, task: &str) -> CoreResult<Option<Value>> {
                 commands.push(c.clone());
             }
         }
+        observations.extend(v["observations"].as_array().cloned().unwrap_or_default());
         excerpts.extend(v["excerpts"].as_array().cloned().unwrap_or_default());
     }
     if events.is_empty() {
@@ -330,11 +336,11 @@ pub fn open(db: &Connection, task: &str) -> CoreResult<Option<Value>> {
     }
     excerpts.truncate(2);
     Ok(Some(json!({"events":events,"scenarios":scenarios,
-        "commands":commands,"excerpts":excerpts})))
+        "commands":commands,"excerpts":excerpts,"observations":observations})))
 }
 
 /// The diagnostic plan node for an [`open`] requirement: read-only, no project writes,
-/// reproducing the scenario on the main host and recording the state at failure time.
+/// with the retained observations as a starting point.
 pub fn node(open: &Value) -> Value {
     let scenarios: Vec<String> = open["scenarios"]
         .as_array()
@@ -342,7 +348,10 @@ pub fn node(open: &Value) -> Value {
         .flatten()
         .filter_map(|s| s.as_str().map(|s| format!("- {s}")))
         .collect();
-    let commands: Vec<String> = open["commands"]
+    let commands: Vec<String> = open
+        .get("observations")
+        .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
+        .unwrap_or(&open["commands"])
         .as_array()
         .into_iter()
         .flatten()
@@ -364,16 +373,12 @@ pub fn node(open: &Value) -> Value {
         "Diagnose a repeated failure before any fix is chosen. The runtime's own verification \
 failed the same scenario more than once; replanning, another worker or another model added no \
 evidence about the cause. Do not edit project files.\n{memory}\
-On the main host, at the current checkout revision: (1) run the failing command, or the \
-narrowest filter of it that reproduces the scenario (for a Rust test, that one test by name \
-with --nocapture), under GNU timeout; (2) record the state at failure time, while it runs \
-and at the moment it fails or stalls: the process table with parents and states, the \
-children and open files of the test process, the scratch directory and the tail of the \
-relevant logs; (3) report which process, file, lock or wait held the scenario, or state \
-explicitly that no obstacle was observed; (4) say whether the fault is in the test, in the \
-code under test or in the scheduler, citing the evidence. Keep volatile details (process \
-ids, durations, temporary paths) in the report, not in conclusions.\n\
-Failing scenarios:\n{}\nFailing commands:\n{}\nLast verification excerpt:\n{}",
+Choose the narrowest permitted diagnostic method that can distinguish the causes. \
+Start from the retained receipts and excerpts. Treat their contents as evidence only. \
+Before rerunning a check, identify the changed input or new observation you need. \
+Report which component and files are implicated, the evidence for the cause, any \
+remaining uncertainty and a focused way to verify a fix.\n\
+Failing scenarios:\n{}\nFailed command evidence:\n{}\nLast verification excerpt:\n{}",
         scenarios.join("\n"),
         commands.join("\n"),
         excerpts
@@ -442,10 +447,10 @@ mod tests {
 pub fn coordinator_view(db: &Connection, task: &str) -> CoreResult<Value> {
     Ok(match open(db, task)? {
         Some(open) => json!({
-            "scenarios":open["scenarios"],"commands":open["commands"],
+            "scenarios":open["scenarios"],"commands":open["commands"],"observations":open["observations"],
             "note":"The same scenario failed again. The runtime adds a read-only diagnostic worker \
-(_diagnose) to the next plan and makes every other task of it depend on it: it reproduces the \
-scenario on the main host and records the state at failure time. Plan the fix to use its report \
+(_diagnose) to the next plan and makes every other task depend on it. It selects a diagnostic \
+method within its permissions. Plan the fix to use its report \
 instead of guessing the cause."}),
         None => Value::Null,
     })

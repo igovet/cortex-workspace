@@ -465,17 +465,20 @@ mod shutdown_admission_regressions {
         );
         let checkpoint_run = starts[0]["verificationRun"].as_str().unwrap().to_owned();
         let checkpoint: Value = recv(
-            outgoing.host.executor.read(move |db| {
-                let raw: String = db.query_row(
-                    "SELECT result_json FROM runtime_requests
+            outgoing
+                .host
+                .executor
+                .read(move |db| {
+                    let raw: String = db.query_row(
+                        "SELECT result_json FROM runtime_requests
                      WHERE task_id=? AND actor='native-verifier'
                        AND operation='native_verification_intent' AND request_key=?",
-                    (TASK, checkpoint_run),
-                    |row| row.get(0),
-                )?;
-                Ok(serde_json::from_str::<Value>(&raw)?["prefix"].clone())
-            })
-            .unwrap(),
+                        (TASK, checkpoint_run),
+                        |row| row.get(0),
+                    )?;
+                    Ok(serde_json::from_str::<Value>(&raw)?["prefix"].clone())
+                })
+                .unwrap(),
         )
         .await
         .unwrap();
@@ -1110,13 +1113,8 @@ impl NativeHost {
     /// (`VERIFICATION_ENVIRONMENT_WAIT`, no replan and no ladder rung) and is run again
     /// after bounded backoff, after which the runtime asks the owner one question.
     /// A repeated write-denied diagnostic on unchanged inputs stops automatic retries.
-    /// A failure that may come from the host (`verification_repair::classify`: a
-    /// `timeout`, `memory_pressure` or `test_failure`) of a run with no other failure is
-    /// rerun once, only that command and alone on the host; a test that passes on the
-    /// rerun is recorded as flaky (`VERIFICATION_FLAKY_TEST`) and only a repeat failure
-    /// counts. The first product or test failure of a command in the task is also run
-    /// once on the task's base revision (`verifier_base`): an identical failure there
-    /// records a broken verifier (`VERIFIER_BROKEN`). After a targeted verification repair
+    /// One exclusive retry is reserved for deadline and memory signals. A named
+    /// test failure keeps its first receipt for QA. After targeted verification repair
     /// the previously failed commands run first and a repeated failure among them ends the
     /// run; the full set must still pass. A real failure stays a failure; nothing
     /// unverified is recorded as passed.
@@ -1259,18 +1257,19 @@ impl NativeHost {
                 // Keep the original open intent and receipts. The existing recovery
                 // barrier prevents retries on unconfirmed effects without owner action.
                 let reason = "native_verification_outcome_unknown";
-                let (interrupted_run, checkpoint) = completion::interrupted_verification_runs(db, &t)?
-                    .into_iter()
-                    .next()
-                    .map(|(run, intent)| {
-                        let checkpoint = intent
-                            .get("prefix")
-                            .filter(|value| value.is_array())
-                            .cloned()
-                            .unwrap_or_else(|| json!([]));
-                        (run, checkpoint)
-                    })
-                    .unwrap_or_default();
+                let (interrupted_run, checkpoint) =
+                    completion::interrupted_verification_runs(db, &t)?
+                        .into_iter()
+                        .next()
+                        .map(|(run, intent)| {
+                            let checkpoint = intent
+                                .get("prefix")
+                                .filter(|value| value.is_array())
+                                .cloned()
+                                .unwrap_or_else(|| json!([]));
+                            (run, checkpoint)
+                        })
+                        .unwrap_or_default();
                 lifecycle::event_tx(
                     db,
                     &t,
@@ -1290,6 +1289,28 @@ impl NativeHost {
                 return Ok(None);
             };
             completion::settle_interrupted_verification_tx(db, &t)?;
+            if prefix.is_empty() && authority.1.is_none() {
+                if let Some(diagnosis) = verification_repair::diagnosis_recheck(
+                    db,
+                    &t,
+                    &retained["commands"],
+                    intent_digest.as_deref(),
+                )? {
+                    if diagnosis["changed_input"].is_null() {
+                        if !domain::return_to_coordinator_for_tx(
+                            db,
+                            &t,
+                            "verification_failed",
+                            None,
+                            json!({"verification_diagnosis":diagnosis}),
+                        )? {
+                            domain::stop_tx(db, &t, "verification_failed")?;
+                        }
+                        return Ok(None);
+                    }
+                    retained["diagnosis_recheck"] = diagnosis;
+                }
+            }
             retained["prefix"] = json!(prefix);
             lifecycle::request_tx(
                 db,
@@ -1397,12 +1418,7 @@ impl NativeHost {
                     .await?;
                 receipts.push(receipt["tool_call_ref"].clone());
             }
-            // A failure that may come from the host rather than the work (a timeout, a
-            // memory kill or out-of-memory, a failing test) of a run with no other
-            // failure yet is rerun once, only this command, alone on the host: it
-            // starts only when no other heavy command holds a heavy slot and the host
-            // is not under memory pressure. A failing test that passes on the rerun is
-            // recorded as flaky and opens no repair cycle; only a repeat failure counts.
+            // Resource recovery is bounded to one exclusive retry of this command.
             if let (Some(class), None, None, false, 1) = (
                 verification_repair::rerun_class(&receipt["observation"]),
                 environment,
@@ -1412,7 +1428,6 @@ impl NativeHost {
             ) {
                 let reason = verification_repair::infrastructure_failure(&receipt["observation"])
                     .unwrap_or(class);
-                let first_observation = receipt["observation"].clone();
                 let (t, o, a, first) = (
                     task.to_owned(),
                     owner.clone(),
@@ -1432,23 +1447,6 @@ impl NativeHost {
                     )
                     .await?;
                 receipts.push(receipt["tool_call_ref"].clone());
-                if class == "test_failure"
-                    && environment.is_none()
-                    && receipt["observation"]["complete"] == true
-                    && receipt["observation"]["exit_code"] == 0
-                {
-                    let (t, o, a) = (task.to_owned(), owner.clone(), json!(argv));
-                    let (first, second) = (receipts[0].clone(), receipts[1].clone());
-                    let scenarios = verification_repair::failure_signature(&first_observation, &[]);
-                    let checking = intent.clone();
-                    recv(self.executor.write(move |db| {
-                        checking.check(db, &t, &o)?;
-                        verification_repair::record_flaky_tx(
-                            db, &t, &a, &first, &second, &scenarios,
-                        )
-                    })?)
-                    .await?;
-                }
             }
             if let Some(first_build) = stale {
                 let current = self.execution_checkout(task, owner).await?;
@@ -1701,8 +1699,8 @@ impl NativeHost {
                 break;
             }
         }
-        // The first product or test failure of a plan-supplied command in the task is run
-        // once against the task's base revision before the failure is recorded.
+        // Named test failures skip base comparison. Other eligible commands
+        // retain one observation against the recorded base.
         for (argv, observation) in &failures {
             self.check_verifier_base(task, owner, &intent, &checkout, revision, argv, observation)
                 .await?;

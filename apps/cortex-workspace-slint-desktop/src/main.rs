@@ -300,11 +300,29 @@ fn run_shell(options: &Options) -> Result<(), slint::PlatformError> {
                     .is_some_and(|client| client.follow_execution(execution.clone()).is_ok())
             })
         });
+        let plan = app.clone();
+        shell.on_plan_wanted(move |request, execution, cursor| {
+            plan.try_borrow().is_ok_and(|slot| {
+                slot.as_ref().is_some_and(|client| {
+                    client.read_plan(request, execution.clone(), cursor).is_ok()
+                })
+            })
+        });
         let pull = app.clone();
         shell.on_history_frame(move |subscription| {
             pull.try_borrow().is_ok_and(|slot| {
                 slot.as_ref()
                     .is_some_and(|client| client.next_history_frame(subscription).is_ok())
+            })
+        });
+        let reports = app.clone();
+        shell.on_report_wanted(move |request, execution, report_id, cursor| {
+            reports.try_borrow().is_ok_and(|slot| {
+                slot.as_ref().is_some_and(|client| {
+                    client
+                        .read_report(request, execution, report_id, cursor)
+                        .is_ok()
+                })
             })
         });
         // The Settings page reads the machine's settings when it is first on view.

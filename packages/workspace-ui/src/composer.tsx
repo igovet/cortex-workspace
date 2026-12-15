@@ -977,9 +977,10 @@ export function Composer(props: { status?: JSX.Element; registerChanges?: (actio
       if (changeBlocked()) return;
       const draft = local.snapshot(), clearFiles = files.clearSubmitted();
       setSending(true);
-      void ws.run({ type: "request_changes", taskId: request.taskId, ...prepared, now: now() }).then(receipt => {
-        if (!receipt.ok) return;
-        draft?.confirm();
+      const command: WorkspaceCommand = { type: "request_changes", taskId: request.taskId, ...prepared, now: now() };
+      if (draft) ws.store.sends.trackDraft(command, draft);
+      void ws.run(command).then(receipt => {
+        if (!receipt.ok && receipt.outcome !== "unknown_outcome" && receipt.outcome !== "unknown") return;
         clearFiles();
         if (changeDraft() === request) {
           if (!draft && text() === value && JSON.stringify(scope()) === JSON.stringify(request.scope)) write("");
@@ -1032,10 +1033,7 @@ export function Composer(props: { status?: JSX.Element; registerChanges?: (actio
     if (draft) ws.store.sends.trackDraft(command, draft);
     const clearSubmitted = files.clearSubmitted();
     void ws.run(command).then(receipt => {
-      if (receipt.ok) {
-        draft?.confirm();
-        clearSubmitted();
-      }
+      if (receipt.ok || receipt.outcome === "unknown_outcome" || receipt.outcome === "unknown") clearSubmitted();
     });
     // The optimistic sending row is now the owner's copy while the command is
     // in flight. A composer without persistent drafts must become free at
@@ -1209,13 +1207,18 @@ export function Composer(props: { status?: JSX.Element; registerChanges?: (actio
         <For each={queueIds()}>{qid => <QueueRow message={() => m().queue.find(q => q.id === qid)!} ids={queueIds} mode={() => m().mode} onEdit={message => { write(text().trim() ? `${text().trimEnd()}\n${message.text}` : message.text); files.add(message.attachments ?? []); queueMicrotask(() => input?.focus()); }} />}</For>
         {/* A message being queued stands at the end of the queue from the press until the machine's row takes its place. */}
         <For each={queueSending().map(e => e.key)}>{key => <Show when={queueSending().find(e => e.key === key)}>{e => <div class="qrow" data-sent={e().state}>
-          <I n={e().state === "failed" ? "alert" : "loader"} s={14} class={e().state === "failed" ? "st-bad" : "spin ws-wait"} />
+          <I n={e().state === "sending" ? "loader" : e().state === "sent" ? "check" : "alert"} s={14}
+            class={e().state === "sending" ? "spin ws-wait" : e().state === "failed" ? "st-bad" : undefined} />
           <Whole class="qrow-t" text={e().text} />
           <span class="qrow-end">
-            <Show when={e().state === "failed"} fallback={<span class="cap faint" aria-live="polite">{e().state === "sent" ? "Queued" : "Queuing…"}</span>}>
-              <span class="cap st-bad" role="alert">Not queued: {e().reason}</span>
-              <Action kind="line" onClick={() => void ws.store.sends.retry(e().key)}>Retry</Action>
-              <Action kind="line" onClick={() => ws.store.sends.edit(e().key)}>Edit</Action>
+            <Show when={e().state === "unconfirmed"} fallback={
+              <Show when={e().state === "failed"} fallback={<span class="cap faint" aria-live="polite">{e().state === "sent" ? "Queued" : "Queuing…"}</span>}>
+                <span class="cap st-bad" role="alert">Not queued: {e().reason}</span>
+                <Action kind="line" onClick={() => void ws.store.sends.retry(e().key)}>Retry</Action>
+                <Action kind="line" onClick={() => ws.store.sends.edit(e().key)}>Edit</Action>
+              </Show>
+            }>
+              <span class="cap" role="alert">Queue status unconfirmed.</span>
             </Show>
           </span>
         </div>}</Show>}</For>

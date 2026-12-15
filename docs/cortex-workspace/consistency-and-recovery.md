@@ -92,7 +92,10 @@ exhaustion falls back to live reads. A fresh profile with no prior snapshot
 obtains the board from the service.
 
 With `native.board.snapshot`, one request reads up to 1,000 compact task cards,
-saved owner overlays and sprint membership from the same SQLite snapshot. The
+saved owner overlays and sprint membership from the same SQLite snapshot.
+The live reader publishes changes through that snapshot's outbox watermark
+before the board assembles its cards. Later commits can be delivered while
+the board is still being assembled. The
 card query selects the visible execution fields and leaves the runtime plan and
 full result in the store. A separate read connection assembles the board while
 the project's live reader continues delivering events and conversation updates.
@@ -264,23 +267,24 @@ or busy answer from an older service as still loading, never as an error.
 ## Native desktop reads
 
 The service lazily retains one Rust Core read provider per logical project/channel.
-A SQLite read-only connection sees committed WAL; no initialization, schema repair,
-migration or writer hooks run. Every reply reads facts and its watermark in one
-transaction. Task-page cursors bind generation, project, version, watermark and
-page size; a concurrent write expires continuation with `snapshot_expired` rather
-than mixing pages. These are expiring keyset pages, not a retained immutable
-30-second projection-root implementation.
+The provider reads the committed format-13 prefix into a transient SQLite
+projection with a companion conversation index. A history read uses the index
+roots selected by its SQL snapshot for the duration of that read. A format-12
+provider uses a read-only connection to committed WAL. Both paths leave the
+durable store schema untouched. Every reply reads facts and its watermark in
+one transaction. Task-page cursors bind generation, project, version, watermark
+and page size. A concurrent write expires continuation with `snapshot_expired`.
 
 A successful native snapshot starts an independent reader loop for its active
 project. A commit with outbox changes in the same process wakes that reader;
 the first change after idle is read without a debounce, and a burst leaves one
 pending wake with at least 25 ms between poll starts. A commit during a read can
 still trigger a follow-up. On Linux, a reader opened on a verified home store also
-watches its database directory for WAL activity from separate processes. An empty read after an early WAL
+watches its database directory for format-12 WAL activity from separate processes. An empty read after an early WAL
 hint can cause up to two throttled follow-ups. Only committed outbox rows can
 produce updates. Watching the directory keeps WAL replacement visible. Each
-reader retries a lost watch and keeps its 250 ms fallback, including when the
-watch is unavailable or wakes before a commit. Storage or a concurrent query can delay a project's reader
+reader keeps its 250 ms fallback, including for format-13 commits from another
+process. Storage or a concurrent query can delay a project's reader
 without holding back other projects. Removing a project or stopping the service
 retires its loop and prevents late publication. A blocking SQLite call already
 in progress can finish on its own.

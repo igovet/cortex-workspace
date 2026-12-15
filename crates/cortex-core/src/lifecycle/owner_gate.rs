@@ -164,7 +164,7 @@ fn form_text(form: &Value) -> String {
 
 /// Admit one owner question form, or refuse it: a declared owner category must be
 /// one of [`OWNER_DECISION_KINDS`], and wording about an internal process subject is
-/// refused. A form declared `technical` is the runtime's to decide and is not gated.
+/// refused. Technical forms use coordinator consultation or recommendation handling.
 pub fn check(form: &Value) -> CoreResult<()> {
     if form["decision_kind"] == "technical" {
         return Ok(());

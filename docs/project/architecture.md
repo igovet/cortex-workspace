@@ -4,9 +4,41 @@ Cortex is the Cortex Workspace: native desktop and Android apps over the local `
 
 The product contains no Python. The Python runtime (`src/`), its tests, `.venv` and the Python helper scripts were removed on 2026-11-16. The workspace service has only the native Rust execution host: it has no legacy child, no helper scripts, and no `CORTEX_WORKSPACE_NATIVE=0` emergency opt-out. Build, packaging and setup tooling is Rust (`cortex-xtask`, `cortex-owner-tools`).
 
+## Approved next-build responsibility boundary
+
+The following boundary is approved for the next build and is a target until its
+implementation and release checks are complete. It does not change the current
+runtime contract by itself. The coordinator remains responsible for task
+strategy, decomposition, worker selection, recovery choices, review findings,
+and the decision to request another model turn. Workers solve their assigned
+work within their declared role, tools and scope. The independent reviewer
+continues to provide the required independent assessment.
+
+The runtime remains responsible for tool admission, permissions, process
+settlement, resource and write-conflict control, durable state, receipts,
+recovery of uncertain effects, evidence binding, required review and
+verification gates, and completion safety. It may refuse an unsafe action and
+may report a typed obstacle, but it must not silently turn a technical failure
+into a different model strategy or owner request. A retry requires changed
+evidence or an explicitly recorded coordinator decision. Completed independent
+work remains applicable when a later repair affects a narrower scope.
+
+The target preserves the existing role model and the mandatory independent
+review. It reduces automatic plan fusion, repair routing, review cycling and
+failure classification to runtime safety checks plus coordinator decisions.
+The target is a planned change, not a release claim. See the [orchestration
+responsibility boundary](../features/orchestration/index.md#responsibility-boundary).
+
 ## Crates
 
-- `crates/cortex-core`: the Rust store domain and engine-independent core: one SQLite store per logical project and channel (reusable connections, transaction/outbox primitives, verified format-11 to format-12 migration and offline restore), lifecycle, scheduler, routing, recovery context, workspace edits and file-backed draft/report/pipeline publication with request receipts and crash intents. See [storage](storage.md#rust-core-storage-domain).
+- `crates/cortex-core` owns the store, lifecycle, scheduler, routing, recovery
+  context and report publication. Each logical project and channel has a
+  private store with transactional state and outbox records. Workspace stores
+  them in format-13 transaction files with disposable disk-backed SQL
+  projections and a companion conversation index per projection. Core also
+  supports direct format-12 SQLite opens and verified migration from format 11.
+  Draft, report and pipeline publication uses file intents and request receipts.
+  [Core storage](storage.md#rust-core-storage-domain)
 - `crates/cortex-engine`: outgoing engine sessions, the brokered MCP gateway, permission policy, tool schema catalogue (`schema::catalogue`), and the `cortex-mcp-relay` relay.
 - `crates/workspace-service`: the window-independent native execution host (`native_*` modules), configuration readers and the owner/maintenance machine tools.
 - `crates/workspace-protocol`: the Workspace wire contract; its schema is `crates/workspace-protocol/schema/workspace.json`.
@@ -53,9 +85,42 @@ The desktop service selects the Rust Core for native-owned projects. It hosts on
 
 Core [execution](../../crates/cortex-core/src/lifecycle/execution.rs) settles review and reserves assignments. Both a full pass and a refill use the same [worker recovery](../../crates/cortex-core/src/lifecycle/worker_recovery.rs), [admission checks](../../crates/cortex-core/src/lifecycle/admission.rs) and scheduler. A refill returns only new reservations. A repair enters execution again before its first claim so pending input can change what runs.
 
+Format 13 has an ordered transaction prefix per project. A transaction
+whose changes all belong to one task can refer to a synced task segment.
+Independent live text uses up to four concurrent append slots, one per
+active task. The writer collects finished appends and can publish their
+indexes while other slots are still running. Mixed display batches and
+ordered barriers still use the shared commit ordering.
+Eligible worker tool activity publishes through numbered slots after the
+journal and task segment sync. Different tasks can publish concurrently.
+Readers project the contiguous slot tail in order, and the next exclusive
+publication folds it into the transaction file before committing new deltas.
+Eligible plain owner commands can be recorded during an independent display
+or task-bound SQL batch. The project writer applies the
+durable command records under the current lease and checkout binding before
+they enter the normal draft or steering flow.
+[Storage and commit order](storage.md#workspace-format-13)
+
 The host obtains checkout observations outside the write transaction and runs bounded read-only verification commands. The [driver](../../crates/workspace-service/src/native_driver.rs) passes observations to Core lifecycle transactions and returns a typed [DriverStep](../../crates/cortex-core/src/lifecycle/driver_step.rs) to the [runtime](../../crates/workspace-service/src/native_runtime.rs). The step distinguishes dispatch, waiting, further observation, shared-conflict handling, rechecking, coordinator continuation, hold and stop. The [JSON view](../../crates/workspace-service/src/native_step_view.rs) serves callers of the public advance operations. It cannot be submitted as a decision.
 
 A wait carries its reason, task or revision scope, next actor, wake signal and any earlier retry deadline. Before reading the graph, the runtime registers for task, capacity and dependency notifications. The selected wait always listens for task notifications and can also listen for capacity changes or dependency notifications according to its reason. Stop and cancellation can interrupt the wait. The timer uses the earlier of the polling interval and the retry deadline when a retry is pending.
+
+If another task needs a waiting writer's shared checkout files, the native
+runtime checks earlier effects at the end of the turn and retires the session.
+Only confirmed shutdown releases its reservation. An answer makes the step
+eligible for normal admission and the new brief links to the original answers.
+The scheduling watchdog rechecks write admission and records a stale wait
+once per source event when it persists for three minutes. The diagnostic
+preserves the waiting step and any known holder. The watchdog also surfaces
+stalled parked dependencies without active producers. Confirmed release
+wakes the scheduler through the ordinary admission path.
+
+Automatic continuation can reconcile an earlier provisioned session after
+checking its retained owner epoch, channel, assignment and reservation, the
+absence of a running driver and project engine, and the command outcomes.
+An unresolved eligible exit produces a delay diagnostic after 15 seconds
+and continues through background rechecks.
+[Worker recovery](../features/recovery-and-replacement/index.md)
 
 An immediate `Recheck` sends the runtime through queued owner input before it asks the driver for another step. For consecutive immediate rechecks, the runtime compares the reason and revision in the decision together with the stored task phase, revision and latest event ID, read in one snapshot. An identical consecutive value returns `native_driver_progress_limit`. A wait or another decision ends that chain. Coordinator continuation separately rechecks ownership, phase and revision after route lookup, before recording a coordinator turn.
 

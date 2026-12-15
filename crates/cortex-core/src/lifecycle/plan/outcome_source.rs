@@ -1,6 +1,11 @@
 //! A repair step or check must not become an independent goal merely because
 //! a replacement plan names it. A missed owner result can still be recovered.
-use crate::{error::refuse, input::MAX_BYTES, store::locks, CoreResult};
+use crate::{
+    error::refuse,
+    input::MAX_BYTES,
+    store::{database_path, locks},
+    CoreResult,
+};
 use rusqlite::Connection;
 use serde_json::Value;
 use std::{collections::BTreeSet, io::Read, path::Path};
@@ -88,7 +93,8 @@ pub(super) fn require_owner_additions(
 // The same private, digest-bound source bodies as the native prompt. Read
 // only retained text, at most once per body and within the task input cap.
 fn match_attachments(db: &Connection, task: &str, missing: &mut BTreeSet<&str>) -> CoreResult<()> {
-    let Some(root) = db.path().and_then(|path| Path::new(path).parent()) else {
+    let database = database_path(db);
+    let Some(root) = database.as_deref().and_then(Path::parent) else {
         return Ok(());
     };
     if task.is_empty() || task.contains('/') || matches!(task, "." | "..") {

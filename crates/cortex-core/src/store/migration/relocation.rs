@@ -88,7 +88,7 @@ pub(super) fn fence(dir: &Path, name: &str) -> CoreResult<locks::AccessLock> {
     locks::AccessLock::acquire(&dir.join(name), true, true, Duration::ZERO)
 }
 
-pub(super) fn rename_new(source: &Path, target: &Path) -> CoreResult<()> {
+pub(in crate::store) fn rename_new(source: &Path, target: &Path) -> CoreResult<()> {
     let source = CString::new(source.as_os_str().as_bytes())
         .map_err(|_| CoreError::Refused("unsafe_storage"))?;
     let target = CString::new(target.as_os_str().as_bytes())
@@ -1143,6 +1143,26 @@ mod tests {
             "relocate_after_anchor_rename",
         ] {
             let fixture = Fixture::new(false);
+            let anchor = fixture.key().anchor_directory();
+            let history = anchor.join("history-jsonl");
+            let session = "relocated-history";
+            let filename = format!("{}.jsonl", crate::digest(session.as_bytes()));
+            let body = b"{\"text\":\"private history\"}\n";
+            let legacy = sql(&anchor.join(DATABASE), false).unwrap();
+            legacy
+                .execute(
+                    "INSERT INTO acp_host_sessions
+                     (session_id, project_root, task_id, client_info, client_capabilities, mcp_servers, created_at)
+                     VALUES (?,?,'t_moved','{}','{}','[]','test')",
+                    (session, string(&fixture.project).unwrap()),
+                )
+                .unwrap();
+            drop(legacy);
+            locks::private_directory(&history, true).unwrap();
+            create(&history.join(&filename))
+                .unwrap()
+                .write_all(body)
+                .unwrap();
             fixture.crash_at(point);
             let store = fixture
                 .open()
@@ -1166,8 +1186,14 @@ mod tests {
                     b"body",
                     "{point}"
                 );
+                assert_eq!(
+                    fs::read(root.join("history-jsonl").join(&filename)).unwrap(),
+                    body,
+                    "{point}"
+                );
                 verify(&sql(&root.join(DATABASE), true).unwrap(), 12).unwrap();
             }
+            assert!(!history.exists(), "{point}");
             assert!(!store.key().directory().join(INTENT).exists(), "{point}");
         }
     }

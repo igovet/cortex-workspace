@@ -518,31 +518,40 @@ pub(super) fn read_only(name: &str) -> bool {
 /// completion uses these receipts to prove that the reviewer actually consumed every
 /// predecessor report through its final page; prose in the result is not evidence.
 pub(super) struct PageReceipt {
-    task: String,
+    identity: Identity,
     payload: Value,
-    required: Option<(Credential, Identity)>,
+    required: bool,
 }
 impl PageReceipt {
     pub(super) fn required(&self) -> bool {
-        self.required.is_some()
+        self.required
     }
-    pub(super) fn record(&self, db: &rusqlite::Transaction<'_>) -> CoreResult<()> {
-        if let Some((credential, identity)) = &self.required {
-            let current =
-                channels::authenticate(db, &credential.channel_id, credential.secret(), true)?;
-            if current != *identity {
-                return Err(CoreError::Refused("channel_identity_changed"));
-            }
+    /// The caller authenticated this channel inside the same transaction.
+    pub(super) fn record(
+        &self,
+        db: &rusqlite::Transaction<'_>,
+        credential: &Credential,
+        current: &Identity,
+    ) -> CoreResult<()> {
+        if current != &self.identity || self.payload["channel_id"] != credential.channel_id {
+            return Err(CoreError::Refused("channel_identity_changed"));
+        }
+        if self.required {
             let duplicate: bool = db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=? AND type='REPORT_PAGE_READ'
                  AND actor='runtime' AND payload_json=?)",
-                (&self.task, self.payload.to_string()), |r| r.get(0),
+                (&current.task, self.payload.to_string()), |r| r.get(0),
             )?;
             if duplicate {
                 return Ok(());
             }
         }
-        cortex_core::lifecycle::event_tx(db, &self.task, "REPORT_PAGE_READ", self.payload.clone())?;
+        cortex_core::lifecycle::event_tx(
+            db,
+            &current.task,
+            "REPORT_PAGE_READ",
+            self.payload.clone(),
+        )?;
         Ok(())
     }
 }
@@ -670,8 +679,8 @@ pub(super) fn read_tool(
             payload["report_task_id"] = json!(bound.task_id);
         }
         PageReceipt {
-            task: i.task.clone(),
-            required: required.then(|| (c.clone(), i.clone())),
+            identity: i.clone(),
+            required,
             payload,
         }
     });
@@ -920,17 +929,17 @@ pub(super) fn reconcile_legacy_draft_writes(
     db: &rusqlite::Transaction<'_>,
     task: &str,
 ) -> CoreResult<()> {
+    let updates = cortex_core::store::journal::tool_updates(db)?;
     let mut rows = db.prepare(
-        "SELECT q.actor,q.request_key,q.digest,q.result_json,u.update_json
+        &format!("SELECT q.actor,q.request_key,q.digest,q.result_json,u.session_id,u.seq,u.update_json
          FROM runtime_requests q JOIN trusted_channels c ON c.channel_id=q.actor AND c.task_id=q.task_id
          JOIN acp_host_sessions s ON s.task_id=q.task_id
-         JOIN host_updates u ON u.session_id=s.session_id AND json_valid(u.update_json)
-            AND json_extract(u.update_json,'$.toolCallId') >= c.attempt_id||':'
-            AND json_extract(u.update_json,'$.toolCallId') < c.attempt_id||';'
+         JOIN {updates} u ON u.session_id=s.session_id AND json_valid(u.update_json)
+            AND u.tool_call_id >= c.attempt_id||':'
+            AND u.tool_call_id < c.attempt_id||';'
          WHERE q.task_id=? AND q.operation='draft_write' AND json_extract(q.result_json,'$.status')='pending'
             AND json_extract(q.result_json,'$.settled') IS NOT 1
-            AND json_extract(u.update_json,'$.rawInput.request_key')=q.request_key
-            AND json_type(u.update_json,'$.rawInput.content')='text'")?;
+            AND json_extract(u.update_json,'$.rawInput.request_key')=q.request_key"))?;
     let mut proved = std::collections::BTreeMap::new();
     for row in rows.query_map([task], |row| {
         Ok((
@@ -939,16 +948,20 @@ pub(super) fn reconcile_legacy_draft_writes(
             row.get::<_, String>(2)?,
             row.get::<_, String>(3)?,
             row.get::<_, String>(4)?,
+            row.get::<_, i64>(5)?,
+            row.get::<_, String>(6)?,
         ))
     })? {
-        let (channel, key, expected, intent, raw) = row?;
+        let (channel, key, expected, intent, session, seq, raw) = row?;
+        let raw = cortex_core::store::journal::resolve(db, &session, seq, "update", raw)?;
         let update: Value = serde_json::from_str(&raw)?;
         let args = &update["rawInput"];
         let (Some(id), Some(content)) = (args["draft_id"].as_str(), args["content"].as_str())
         else {
             continue;
         };
-        if !cortex_core::store::documents::draft_marker_matches(id, content)
+        if args["request_key"] == key
+            && !cortex_core::store::documents::draft_marker_matches(id, content)
             && lifecycle::request_digest("draft_write", args)? == expected
         {
             proved.insert((channel, key), intent);
@@ -1035,7 +1048,10 @@ pub(super) fn execute_workspace_read(
         if receipt.required() && batched {
             return Err(CoreError::Refused("required_report_direct_read"));
         }
-        store.write(|db| receipt.record(db))?;
+        store.write(|db| {
+            let current = channels::authenticate(db, &c.channel_id, c.secret(), true)?;
+            receipt.record(db, c, &current)
+        })?;
     }
     if batched {
         Ok(value)

@@ -208,6 +208,7 @@ pub fn session(
     decisions: Vec<Decision>,
 ) -> TaskSession {
     TaskSession {
+        plan: None,
         execution: execution.clone(),
         rows: Vec::new(),
         workers,

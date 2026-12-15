@@ -59,17 +59,9 @@ struct TurnMarker {
 }
 
 impl Runtime {
-    /// One runtime turn with the degenerate-turn watchdog (see
-    /// `native_sessions::degenerate`). A coordinator turn that degenerated without
-    /// changing the task's state or plan revision runs once more, with the same
-    /// prompt, in a fresh engine session; when that degenerates too, the coordinator
-    /// moves to another qualified model (`NATIVE_COORDINATOR_ESCALATED`, preferably
-    /// the other engine) and runs the turn there. Only when no other model exists, or
-    /// it degenerates as well, does the turn end with `native_turn_degenerate`, which
-    /// the no-stop policy turns into a continuation on an escalated rung, never an
-    /// owner hold. A worker's degenerate turn ends with its node still open and its
-    /// session terminated, so the lost-worker path replaces it in a fresh session on
-    /// an escalated route (another model or engine) at the next step, every time.
+    /// Retry an uncommitted coordinator turn once in a fresh session with
+    /// the original authority and route. A second watchdog trip returns
+    /// the evidence for a scoped decision before any model switch.
     pub(super) async fn turn(
         &self,
         task: &str,
@@ -79,77 +71,30 @@ impl Runtime {
         prompt: &str,
         cancelled: watch::Receiver<bool>,
     ) -> CoreResult<()> {
-        const DEGENERATE: &str = "native_turn_degenerate";
-        let assignment = match &role {
-            SessionRole::Worker { assignment } => Some(assignment.clone()),
-            SessionRole::Coordinator
-            | SessionRole::ActiveSteering
-            | SessionRole::PeerCoordination { .. }
-            | SessionRole::OwnerDecision { .. }
-            | SessionRole::Handoff { .. }
-            | SessionRole::DependencyHandoff { .. }
-            | SessionRole::SharedConflict { .. }
-            | SessionRole::TechnicalRecovery { .. } => None,
-        };
-        let retry = route.clone();
         let before = self.turn_marker(task).await?;
-        match self
-            .turn_once(task, owner, role, route, prompt, cancelled.clone(), None)
-            .await
-        {
-            Err(error) if error.code() == DEGENERATE => {}
-            other => return self.keep_committed_turn(task, &before, other).await,
-        }
-        if assignment.is_some() {
-            // The replacement routes as an escalated redispatch of the same node.
-            return Ok(());
-        }
-        // A degenerate turn that still changed the task (a plan, a question) stands;
-        // the driver continues from that state as after any other turn.
-        if self.turn_marker(task).await?.state_and_revision != before.state_and_revision {
-            return Ok(());
-        }
-        match self
+        let first = self
             .turn_once(
                 task,
                 owner,
-                SessionRole::Coordinator,
-                retry.clone(),
+                role.clone(),
+                route.clone(),
                 prompt,
                 cancelled.clone(),
                 None,
             )
-            .await
-        {
-            Err(error) if error.code() == DEGENERATE => {}
-            other => return self.keep_committed_turn(task, &before, other).await,
+            .await;
+        let result = self.keep_committed_turn(task, &before, first).await;
+        if !matches!(&result, Err(error) if error.code() == "native_turn_degenerate") {
+            return result;
         }
-        if self.turn_marker(task).await?.state_and_revision != before.state_and_revision {
+        if matches!(role, SessionRole::Worker { .. }) {
+            // The scheduler reconciles the terminated assignment separately.
             return Ok(());
         }
-        // Never the same model a third time: move the coordinator to another one.
-        let current = self.coordinator_route(task, Some(retry)).await?;
-        let Some(alternate) = self
-            .escalate_coordinator(task, &current, DEGENERATE)
-            .await?
-        else {
-            return Err(CoreError::Refused(DEGENERATE));
-        };
-        match self
-            .turn_once(
-                task,
-                owner,
-                SessionRole::Coordinator,
-                alternate,
-                prompt,
-                cancelled,
-                None,
-            )
-            .await
-        {
-            Err(error) if error.code() == DEGENERATE => Err(CoreError::Refused(DEGENERATE)),
-            other => self.keep_committed_turn(task, &before, other).await,
-        }
+        let retry = self
+            .turn_once(task, owner, role, route, prompt, cancelled, None)
+            .await;
+        self.keep_committed_turn(task, &before, retry).await
     }
 
     /// A tool can commit a plan, result or question before the prompt reply is
@@ -160,7 +105,8 @@ impl Runtime {
         before: &TurnMarker,
         result: CoreResult<()>,
     ) -> CoreResult<()> {
-        if matches!(&result, Err(error) if error.code() == "native_turn_outcome_unknown") {
+        if matches!(&result, Err(error) if matches!(error.code(), "native_turn_outcome_unknown" | "native_turn_degenerate"))
+        {
             let after = self.turn_marker(task).await?;
             // Submitting the final synthesis can commit without changing state or revision.
             if after.state_and_revision != before.state_and_revision
@@ -1063,6 +1009,7 @@ impl Runtime {
                                 return Ok("worker_refusal");
                             }
                             _ if driver.worker_refused() => return Ok("worker_refusal"),
+                            SessionWait::QuestionWriterRetiring => return Ok("question_writer_retiring"),
                             SessionWait::DependencyCheckpoint => return Ok("dependency_checkpoint"),
                             // The worker has asked the runtime to watch the job: end the
                             // engine session; the node parks with no live session.

@@ -698,22 +698,85 @@ pub(super) async fn sprint() {
         .await["sprintId"].clone();
     // If the service's initial reconciliation observes the new sprint first,
     // it marks the unstarted plan interrupted. Resume it through the owner API.
-    let resumed = std::cell::Cell::new(false);
+    use std::cell::Cell;
+    let resumed = Cell::new(false);
+    // Keep only phase and status metadata for the timeout. The last completed
+    // board read may precede a stalled read, resume or execution lookup.
+    struct PlanningProbe<'a> {
+        runner: &'a tokio::task::JoinHandle<std::io::Result<()>>,
+        resumed: &'a Cell<bool>,
+        phase: Cell<&'static str>,
+        boards: Cell<usize>,
+        linked: Cell<bool>,
+        pass_failed: Cell<bool>,
+        planning: Cell<&'static str>,
+        failure: Cell<&'static str>,
+    }
+    impl Drop for PlanningProbe<'_> {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                eprintln!(
+                    "sprint planning probe phase={} boards={} planning={} linked={} resumed={} last_failure={} pass_failed_warning={} service_finished={}",
+                    self.phase.get(), self.boards.get(), self.planning.get(), self.linked.get(),
+                    self.resumed.get(), self.failure.get(), self.pass_failed.get(), self.runner.is_finished()
+                );
+            }
+        }
+    }
+    let probe = PlanningProbe {
+        runner: &runner,
+        resumed: &resumed,
+        phase: Cell::new("initial"),
+        boards: Cell::new(0),
+        linked: Cell::new(false),
+        pass_failed: Cell::new(false),
+        planning: Cell::new("unobserved"),
+        failure: Cell::new("none"),
+    };
     let execution = until("sprint planning execution", || async {
+        probe.phase.set("board_read");
         let board = machine(&service,"product.board",&project,json!({})).await;
+        probe.boards.set(probe.boards.get() + 1);
+        probe.phase.set("sprint_lookup");
         let current = board["sprints"].as_array().unwrap().iter().find(|row| row["id"] == sprint).unwrap();
+        probe.linked.set(current["planningTaskId"].is_string());
+        probe.pass_failed.set(current["planningWarning"]["code"] == "planning_pass_failed");
+        probe.planning.set(match current["planning"].as_str() {
+            Some("planning") => "planning",
+            Some("cancelled") => "cancelled",
+            Some("question") => "question",
+            Some("ready") => "ready",
+            _ => "other",
+        });
+        if let Some(code) = current["planningFailure"]["code"].as_str() {
+            probe.failure.set(match code {
+                "planning_interrupted" => "planning_interrupted",
+                "planning_request_invalid" => "planning_request_invalid",
+                "planning_task_create_failed" => "planning_task_create_failed",
+                "planning_start_refused" => "planning_start_refused",
+                "planning_start_failed" => "planning_start_failed",
+                _ => "other",
+            });
+        }
         if current["planning"] == "cancelled" {
-            assert!(!resumed.replace(true), "{current}");
+            probe.phase.set("resume");
+            assert!(!resumed.replace(true), "sprint planning cancelled twice");
             machine(&service,"product.sprint",&project,
                 json!({"action":"patch","sprintId":sprint,"patch":{"planning":"planning"}})).await;
+            probe.phase.set("resumed");
             return None;
         }
+        probe.phase.set("waiting_for_link");
         let draft = current["planningTaskId"].as_str()?;
-        f.store().read(|db| {
+        probe.phase.set("execution_lookup");
+        let execution = f.store().read(|db| {
             use rusqlite::OptionalExtension;
             Ok(db.query_row("SELECT e.execution_id FROM workspace_tasks w JOIN workspace_executions e ON e.execution_id=w.execution_id WHERE w.task_id=?", [draft], |row| row.get::<_,String>(0)).optional()?)
-        }).unwrap()
+        }).unwrap();
+        probe.phase.set("waiting_for_execution");
+        execution
     }).await;
+    drop(probe);
     let store = f.store();
     let questions = open_questions(&service, &project, &execution, 3).await;
     assert_question_batch(&questions);

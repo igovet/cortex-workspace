@@ -7,12 +7,13 @@ import { ResultText } from "./result-text";
 import { humanStatus } from "./selectors";
 import type { Sending, SendPlace } from "./sends";
 
-/** What a sent message's line says while the machine confirms it, and what the owner can do when it did not arrive. */
+/** Delivery status and recovery actions for a confirmed refusal. */
 function SentStatus(props: { e: Sending }) {
   const ws = useWs();
   return <Switch>
     <Match when={props.e.state === "sending"}><I n="loader" s={12} class="spin ws-wait" /><span aria-live="polite">Sending…</span></Match>
     <Match when={props.e.state === "sent"}><I n="check" s={12} /><span aria-live="polite">Sent</span></Match>
+    <Match when={props.e.state === "unconfirmed"}><I n="alert" s={12} /><span role="alert">Delivery unconfirmed. Check the conversation before sending again.</span></Match>
     <Match when={props.e.state === "failed"}><I n="alert" s={12} class="st-bad" /><span class="st-bad" role="alert">Not sent: {humanStatus(props.e.reason)}</span>
       <span class="act">
         <button type="button" class="lnk" onClick={() => void ws.store.sends.retry(props.e.key)}>Retry</button>
@@ -23,8 +24,8 @@ function SentStatus(props: { e: Sending }) {
 
 /**
  * The owner's messages sent from this window that do not read in their place yet: shown the moment they are sent, with their
- * state, until the machine's record of each takes its place. A message that did not arrive keeps its text and files, says why,
- * and can be sent again or taken back into the composer.
+ * state, until the machine's record of each takes its place. A confirmed refusal keeps its text and files available for
+ * retry or editing.
  */
 export function SentMessages(props: { place: SendPlace; worker?: boolean }) {
   const ws = useWs();

@@ -3,7 +3,7 @@ use super::{ClientError, ClientReply, ClientRequest};
 use crate::model::{
     Capabilities, ConversationUpdate, DirectorySearch, ExecutionKey, FolderListing,
     LiveSprintGraph, MachineId, Project, ProjectFacts, ProjectKey, ProjectionUpdate, ReadIdentity,
-    ReadScope, ReadState, ReportTitle, ScopedProjectFacts, StoreInput, TaskKey, Worker,
+    ReadScope, ReadState, ReportTitle, ScopedProjectFacts, StoreInput, TaskKey, TaskPlan, Worker,
     WorkerStatus,
 };
 use crate::store::{
@@ -91,6 +91,7 @@ pub(crate) fn request_scope(request: &ClientRequest) -> Option<ReadScope> {
         | ClientRequest::SettledProjectFacts { scope }
         | ClientRequest::Subscribe { scope } => scope.clone(),
         ClientRequest::ReportTitle { task, .. } => ReadScope::Task(task.clone()),
+        ClientRequest::ReportPage(page) => ReadScope::Execution(page.execution.clone()),
         ClientRequest::LiveSprintGraph { sprint } => ReadScope::Project(sprint.project.clone()),
         ClientRequest::Query { project, request } => match &request.body {
             CoreQuery::TaskGet(t) | CoreQuery::TaskState(t) | CoreQuery::TaskDescription(t) => {
@@ -101,7 +102,8 @@ pub(crate) fn request_scope(request: &ClientRequest) -> Option<ReadScope> {
             }
             _ => ReadScope::Project(project.clone()),
         },
-        ClientRequest::FollowHistory { execution, .. }
+        ClientRequest::PlanFacts { execution, .. }
+        | ClientRequest::FollowHistory { execution, .. }
         | ClientRequest::Decisions { execution, .. } => ReadScope::Execution(execution.clone()),
         ClientRequest::NextHistoryFrame { .. } => return None,
     })
@@ -349,6 +351,43 @@ pub(crate) async fn ordinary(
         ClientRequest::SettledProjectFacts { scope } => {
             project_facts(bridge, profile, scope, read, false).await
         }
+        ClientRequest::PlanFacts {
+            execution, cursor, ..
+        } => {
+            let mut params = json!({"taskId":execution.task.task_id,"planDetail":true});
+            if let Some(cursor) = cursor {
+                params["historyCursor"] = json!(cursor);
+            }
+            let raw = helper(bridge, profile, &execution.task.project, "workers", params).await?;
+            // Bind each continuation to the last displayed event and reject
+            // duplicate, reversed or missing rows before they reach the reader.
+            let mut last = cursor;
+            let history = raw["history"].as_array();
+            if cursor.is_some() && history.is_none_or(Vec::is_empty) {
+                return Err(ClientError::InvalidMessage);
+            }
+            for change in history.into_iter().flatten() {
+                let id = change["id"].as_u64().ok_or(ClientError::InvalidMessage)?;
+                if id == 0 || last.is_some_and(|previous| id >= previous) {
+                    return Err(ClientError::InvalidMessage);
+                }
+                last = Some(id);
+            }
+            let more = raw["historyMore"] == true;
+            let page: TaskPlan = decode(raw)?;
+            let mut ids = std::collections::HashSet::new();
+            if page.nodes.is_empty()
+                || page
+                    .nodes
+                    .iter()
+                    .any(|step| step.id.is_empty() || !ids.insert(&step.id))
+                || more != page.history_cursor.is_some()
+                || more && page.history_cursor != last
+            {
+                return Err(ClientError::InvalidMessage);
+            }
+            Ok(ClientReply::PlanPage(page))
+        }
         ClientRequest::RepositoryFacts { project } => {
             repository_facts(bridge, profile, &project).await
         }
@@ -419,6 +458,36 @@ pub(crate) async fn ordinary(
                 return Err(ClientError::InvalidMessage);
             }
             Ok(ClientReply::FolderListing(listing))
+        }
+        ClientRequest::ReportPage(request) => {
+            let raw = call(bridge, profile, "reports.read", json!({
+                "protocol":{"major":workspace_protocol::WIRE_MAJOR,"minor":workspace_protocol::WIRE_MINOR},
+                "requestId":format!("report-{}", read.order),
+                "projectId":request.execution.task.project.project_id,"operation":"reports.read",
+                "target":request.report_id,"cursor":request.cursor,"limit":4000
+            }), false).await?;
+            let page: workspace_protocol::ReportPage = decode(raw)?;
+            let value = page.as_value();
+            let content = value["markdown"]
+                .as_str()
+                .ok_or(ClientError::InvalidMessage)?;
+            let next_cursor = value["nextCursor"].as_str();
+            if value["reportId"] != request.report_id
+                || value["partial"] != next_cursor.is_some()
+                || next_cursor.is_some_and(|next| {
+                    content.is_empty() || Some(next) == request.cursor.as_deref()
+                })
+            {
+                return Err(ClientError::InvalidMessage);
+            }
+            Ok(ClientReply::ReportPage(super::ReportContent {
+                title: value["title"]
+                    .as_str()
+                    .ok_or(ClientError::InvalidMessage)?
+                    .into(),
+                content: content.into(),
+                next_cursor: next_cursor.map(str::to_owned),
+            }))
         }
         ClientRequest::ReportTitle { task, report_id } => {
             let raw = call(bridge, profile, "reports.read", json!({
@@ -713,8 +782,11 @@ async fn project_facts(
         _ => None,
     };
     let params = match task {
-        Some(task) => json!({"taskIds":[task.task_id],"scoped":true,"defer":defer}),
-        None => json!({"taskIds":[],"defer":defer}),
+        // An older service ignores workerSummaryWithEdits and returns full
+        // workers. workerSummaryOnly would also omit the recorded paths.
+        Some(task) => json!({"taskIds":[task.task_id],"scoped":true,"defer":defer,
+            "workerSummaryWithEdits":true,"verificationSummaryOnly":true,"planSummaryOnly":true}),
+        None => json!({"taskIds":[],"defer":defer,"planSummaryOnly":true}),
     };
     let bundle = helper(bridge, profile, project, "product.facts", params).await?;
     let product = &bundle["product"];
@@ -723,6 +795,7 @@ async fn project_facts(
         .as_object()
         .ok_or(ClientError::InvalidMessage)?;
     let mut overlays = Vec::with_capacity(tasks.len());
+    let mut plan = None;
     for (id, row) in tasks {
         if task.is_some_and(|task| task.task_id.as_str() != id) {
             return Err(ClientError::InvalidMessage);
@@ -740,6 +813,9 @@ async fn project_facts(
         let overlay = task_overlay(id.as_str().into(), row, &product["comments"][id], paths)
             .map_err(|_| ClientError::InvalidMessage)?;
         if let ReadScope::Execution(key) = &scope {
+            if !row["workerPlan"].is_null() {
+                plan = Some(execution_plan(key, &row["workerPlan"], &bundle["workers"])?);
+            }
             // A live task can have only task-level product facts even though
             // the bundle independently identifies its workers by execution.
             match overlay.execution_id.as_ref() {
@@ -762,7 +838,40 @@ async fn project_facts(
             tasks: overlays,
         },
         workers,
+        plan,
     })))
+}
+
+fn execution_plan(
+    execution: &ExecutionKey,
+    raw: &Value,
+    workers: &Value,
+) -> Result<TaskPlan, ClientError> {
+    let mut plan: TaskPlan = decode(raw.clone())?;
+    if plan.nodes.is_empty()
+        && !matches!((plan.done, plan.total), (Some(done), Some(total)) if done <= total && total > 0)
+    {
+        return Err(ClientError::InvalidMessage);
+    }
+    plan.results = workers
+        .as_array()
+        .ok_or(ClientError::InvalidMessage)?
+        .iter()
+        .filter(|row| {
+            row["taskId"] == execution.task.task_id.as_str()
+                && row["executionId"] == execution.execution_id.as_str()
+        })
+        .filter_map(|row| {
+            Some((
+                row["id"].as_str()?.to_owned(),
+                crate::model::PlanResult {
+                    summary: row["result"]["summary"].as_str()?.to_owned(),
+                    report_id: row["result"]["reportId"].as_str().map(str::to_owned),
+                },
+            ))
+        })
+        .collect();
+    Ok(plan)
 }
 
 fn execution_workers(execution: &ExecutionKey, rows: &Value) -> Result<Vec<Worker>, ClientError> {
@@ -781,19 +890,22 @@ fn execution_workers(execution: &ExecutionKey, rows: &Value) -> Result<Vec<Worke
             let optional = |key: &str| row[key].as_str().map(str::to_owned);
             // A plan replacement can keep the execution id. Preserve historical
             // outcomes, but never publish the old assignment as live work.
-            let status = serde_json::from_value(row["status"].clone())
-                .unwrap_or(WorkerStatus::Unknown);
-            let historical = row["stale"] == true
-                || row["superseded"] == true
-                || !row["replacedIn"].is_null();
-            let retired = historical
-                && matches!(status, WorkerStatus::Working | WorkerStatus::WaitingYou);
+            let status =
+                serde_json::from_value(row["status"].clone()).unwrap_or(WorkerStatus::Unknown);
+            let historical =
+                row["stale"] == true || row["superseded"] == true || !row["replacedIn"].is_null();
+            let retired =
+                historical && matches!(status, WorkerStatus::Working | WorkerStatus::WaitingYou);
             Ok(Worker {
                 id: id.into(),
                 runtime_attempt_id: optional("runtimeAttemptId"),
                 role: optional("role").ok_or(ClientError::InvalidMessage)?,
                 role_label: optional("roleLabel"),
-                status: if retired { WorkerStatus::Unknown } else { status },
+                status: if retired {
+                    WorkerStatus::Unknown
+                } else {
+                    status
+                },
                 goal: optional("goal").ok_or(ClientError::InvalidMessage)?,
                 now: if retired { None } else { optional("now") },
                 waits_for: if retired { None } else { optional("waitsFor") },

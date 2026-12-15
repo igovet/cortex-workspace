@@ -29,7 +29,7 @@ use workspace_client_core::{
     model::{
         ConnectionInfo, ConnectionState, ConversationKey, ConversationRow, ExecutionKey, Machine,
         MachineId, MachineKind, Project, ProjectKey, ReadScope, RefreshReason, Sprint, SprintId,
-        Task, TaskId, TaskKey, TaskOverlay, TaskSession,
+        Task, TaskId, TaskKey, TaskOverlay, TaskPlan, TaskSession,
     },
     store::{
         selectors::{home_view, inbox_items, HomeView, InboxRow},
@@ -93,8 +93,60 @@ struct Board {
 pub struct Conversation {
     pub rows: Vec<(ConversationKey, Arc<ConversationRow>)>,
     pub session: Option<Arc<TaskSession>>,
+    pub plan_detail: Option<TaskPlan>,
+    pub plan_failed: bool,
+    /// Changes whenever the accepted plan or its connection is replaced.
+    pub plan_epoch: u64,
+    /// Reader request identity and the cursor it was issued from.
+    pub plan_request: Option<(u64, Option<u64>)>,
     /// A history page was accepted: an empty list means nothing was said yet.
     pub read: bool,
+}
+
+impl Conversation {
+    fn invalidate_plan(&mut self) {
+        self.plan_detail = None;
+        self.plan_failed = false;
+        self.plan_request = None;
+        self.plan_epoch += 1;
+    }
+
+    fn plan_page(&mut self, request: u64, cursor: Option<u64>, page: Option<&TaskPlan>) -> bool {
+        if self.plan_request != Some((request, cursor)) {
+            return false;
+        }
+        self.plan_request = None;
+        let Some(summary) = self.session.as_ref().and_then(|s| s.plan.as_ref()) else {
+            return false;
+        };
+        if cursor != self.plan_detail.as_ref().and_then(|p| p.history_cursor) && cursor.is_some() {
+            return false;
+        }
+        let Some(page) = page.filter(|p| {
+            p.revision == summary.revision
+                && p.version == summary.version
+                && summary.total.is_none_or(|total| total == p.nodes.len())
+        }) else {
+            self.plan_failed = true;
+            return true;
+        };
+        if let Some(cursor) = cursor {
+            let Some(detail) = self.plan_detail.as_mut() else {
+                return false;
+            };
+            if detail.nodes != page.nodes || page.history_cursor.is_some_and(|next| next >= cursor)
+            {
+                self.plan_failed = true;
+                return true;
+            }
+            detail.history.extend_from_slice(&page.history);
+            detail.history_cursor = page.history_cursor;
+        } else {
+            self.plan_detail = Some(page.clone());
+        }
+        self.plan_failed = false;
+        true
+    }
 }
 
 /// The execution the shell follows and where its history stream stands.
@@ -218,6 +270,10 @@ impl ClientIndex {
     /// The conversation of an execution, once anything of it arrived.
     pub fn conversation(&self, execution: &ExecutionKey) -> Option<&Conversation> {
         self.conversations.get(execution)
+    }
+
+    pub fn conversation_mut(&mut self, execution: &ExecutionKey) -> Option<&mut Conversation> {
+        self.conversations.get_mut(execution)
     }
 
     /// The current execution of a task of the shell's machine, when it has started.
@@ -477,6 +533,17 @@ impl ClientIndex {
     /// Applies one bootstrap event. Returns whether anything the shell shows may change.
     pub fn accept(&mut self, event: &Event) -> bool {
         match event {
+            Event::PlanPage {
+                reader_request,
+                execution,
+                cursor,
+                result,
+            } => {
+                let Some(read) = self.conversations.get_mut(execution) else {
+                    return false;
+                };
+                return read.plan_page(*reader_request, *cursor, result.as_ref().ok());
+            }
             Event::State(state) => self.state = Some(state.clone()),
             Event::MachineReadsStarted { new_connection } => {
                 if *new_connection {
@@ -491,6 +558,7 @@ impl ClientIndex {
                     self.snapshot.projects.clear();
                     for conversation in self.conversations.values_mut() {
                         conversation.session = None;
+                        conversation.invalidate_plan();
                     }
                     self.wanted = self.registry.iter().map(|(key, _)| key.clone()).collect();
                     // A new connection has no stream: follow the task on view again.
@@ -674,10 +742,15 @@ impl ClientIndex {
                 return;
             };
             rows.mirror_session(session);
-            self.conversations
+            let conversation = self
+                .conversations
                 .entry(session.execution.clone())
-                .or_default()
-                .session = Some(session.clone());
+                .or_default();
+            if conversation.session.as_ref().and_then(|s| s.plan.as_ref()) != session.plan.as_ref()
+            {
+                conversation.invalidate_plan();
+            }
+            conversation.session = Some(session.clone());
         }
     }
 

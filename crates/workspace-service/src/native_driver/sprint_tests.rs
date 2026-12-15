@@ -109,7 +109,9 @@ case "$line" in
     *'Run a fresh independent review and runtime verification for the resolved task merge'*)
         printf '%s\n' "$line" >> "$0/.git/merge-fresh-check-prompts"
         update '{fixture}' ;;
-    *'Automatic recovery. Inspect the current task'*)
+    *'\n\nAutomatic recovery. Inspect the current task'*)
+        # Count the instruction paragraph. The retained-state capsule can
+        # quote the same text inside its JSON on later coordinator turns.
         printf '%s\n' "$line" > "$0/.git/automatic-repair-prompt"
         printf 'repair\n' >> "$0/.git/automatic-repair-input"
         update '{fixture}' ;;

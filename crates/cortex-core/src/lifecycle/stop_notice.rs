@@ -994,10 +994,9 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        // A concrete finding in an INCOMPLETE review is repairable now. The
-        // coverage gap is carried into the fix's objective, and the mandatory
-        // fresh review is scheduled only after that fix.
-        lifecycle::TaskMachine::new(&store)
+        // A concrete finding in an INCOMPLETE review awaits the coordinator's
+        // decision. Carry the coverage gap into the authorized fix objective.
+        let owner = lifecycle::TaskMachine::new(&store)
             .create("f", "g", "o")
             .unwrap();
         store
@@ -1010,6 +1009,30 @@ mod tests {
                     "not_covered":[{"item":"src/b.rs","blocker":"other_role_work","reason":"its behaviour depends on the fix to src/a.rs"}]
                 }).to_string()])?;
                 lifecycle::review::advance_tx(db, "f")?;
+                use crate::{channels, lifecycle::automatic};
+                assert_eq!(domain::task_tx(db, "f")?.0, crate::TaskState::Recovering);
+                assert_eq!(db.query_row("SELECT count(*) FROM runtime_nodes WHERE task_id='f' AND node_id='_fix_1_worker'", [], |r| r.get::<_, i64>(0))?, 0);
+                let decision = automatic::owed(db, "f")?.expect("review decision");
+                assert_eq!(decision.evidence["review_recovery"]["report_ref"], "r_ffffffffffff");
+                let automatic::ConsultationAdmission::Run(admission) =
+                    automatic::admit_consultation_tx(db, "f", decision.event)? else {
+                    panic!("expected coordinator admission");
+                };
+                let request = format!("stop:{}:{admission}", decision.event);
+                let channel = channels::issue_tx(db, "f", &owner, channels::Principal::TechnicalRecovery {
+                    request: &request, action: "retry",
+                })?;
+                channels::bind_session_tx(db, &channel, "review-coordinator")?;
+                let identity = channels::authenticate(db, &channel.channel_id, channel.secret(), true)?;
+                channels::record_technical_recovery_tx(db, &identity, &channel.channel_id, &json!({
+                    "decision":"retry", "strategy":"targeted_repair",
+                    "reason":"Repair the branch and verify its dependent behavior before reviewing again."
+                }))?;
+                channels::revoke_tx(db, &channel.channel_id)?;
+                db.execute("UPDATE delegation_provisioning SET status='terminated' WHERE channel_id=?", [&channel.channel_id])?;
+                automatic::finish_consultation_tx(db, "f", decision.event, automatic::ConsultationDecision::Retry)?;
+                let selected = automatic::owed(db, "f")?.expect("selected repair");
+                assert_eq!(automatic::resume_tx(db, "f", selected.event)?.unwrap()["resume"], "execution");
                 assert_eq!(domain::task_tx(db, "f")?.0, crate::TaskState::Executing);
                 let objective: String = db.query_row("SELECT objective FROM runtime_nodes WHERE task_id='f' AND node_id='_fix_1_worker'", [], |r| r.get(0))?;
                 assert!(objective.contains("Fix the unsafe branch."), "{objective}");

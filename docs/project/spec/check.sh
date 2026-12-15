@@ -48,7 +48,7 @@ else
   curl -fsSL --max-time 30 -o tla2tools.jar \
     https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
 fi
-echo 'a44d1d017b5f3c3c3e55434793e4ab35e740d08f3da2327b4733a184f90ed8b6  tla2tools.jar' | sha256sum -c -
+echo '23fd7a13617b05a86f2ed3de0d86776968fa1f4096bbff2f5db98190728d091d  tla2tools.jar' | sha256sum -c -
 sha256sum tla2tools.jar > "$evidence/sha256"
 for model in "$@"; do
   cp "$specs/$model.tla" "$specs/$model.cfg" .

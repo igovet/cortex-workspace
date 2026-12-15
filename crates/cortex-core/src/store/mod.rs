@@ -1,10 +1,14 @@
 //! Reusable blocking connections for one logical project and channel.
 mod commit_signal;
+mod file_state;
+pub(crate) mod history_files;
 pub use commit_signal::CommitSignal;
+pub use file_state::database_path;
 mod diagnostic;
 pub use diagnostic::StorageDiagnostic;
 pub mod documents;
 pub mod executor;
+pub mod journal;
 mod location;
 pub mod telemetry;
 pub use location::StoreRoot;
@@ -15,6 +19,7 @@ pub mod locks;
 pub mod migration;
 pub(crate) mod open_commands;
 mod outbox;
+pub mod owner_commands;
 pub mod owner_file_leases;
 pub mod publication;
 mod retention;
@@ -68,11 +73,13 @@ pub struct Store {
     key: ProjectKey,
     mode: OpenMode,
     connection: Mutex<Connection>,
+    file_state: Option<file_state::State>,
     inspection: Option<AccessLock>,
     // Fences offline replacement while a reusable connection is alive.
     _connection_guard: Option<AccessLock>,
     identity: (u64, u64),
     access_wait: Duration,
+    sqlite_wait: Duration,
     /// True while the connection is at `synchronous=NORMAL` (see [`Store::write_relaxed`]).
     /// Changed only while holding `connection`.
     relaxed: std::sync::atomic::AtomicBool,
@@ -114,7 +121,7 @@ impl Store {
         access_wait: Duration,
         sqlite_wait: Duration,
     ) -> CoreResult<Self> {
-        Self::open_checked(key, mode, access_wait, sqlite_wait, None)
+        Self::open_checked(key, mode, access_wait, sqlite_wait, None, false)
             .map(|store| store.expect("ordinary store open does not probe ACP sessions"))
     }
 
@@ -128,6 +135,7 @@ impl Store {
             Duration::from_secs(2),
             Duration::from_secs(15),
             Some(session),
+            false,
         )
     }
 
@@ -137,6 +145,7 @@ impl Store {
         access_wait: Duration,
         sqlite_wait: Duration,
         acp_session: Option<&str>,
+        activate_files: bool,
     ) -> CoreResult<Option<Self>> {
         let location::Resolution {
             key,
@@ -287,7 +296,7 @@ impl Store {
             migration::upgrade11(&mut db, &key.directory())?;
             connection_guard.as_ref().unwrap().downgrade()?;
         }
-        if initialize {
+        if initialize && version != file_state::VERSION {
             // A database created now returns freed pages to the file incrementally. SQLite only
             // honours this before the first table exists; an existing store keeps its mode.
             if version == 0 {
@@ -306,7 +315,53 @@ impl Store {
             // It runs under this open's exclusive `.access.lock`, in SQLite's own transaction.
             db.execute_batch("PRAGMA analysis_limit=1000; PRAGMA optimize=0x10002;")?;
         }
-        schema::validate_groups(&db)?;
+        if version != file_state::VERSION {
+            schema::validate_groups(&db)?;
+        }
+        // A failed relocation must remain retryable by the format-12 mover.
+        let migrate = activate_files
+            && version != file_state::VERSION
+            && (key.store_root().is_none() || key.directory() != key.anchor_directory());
+        let resume_cleanup = initialize
+            && version == file_state::VERSION
+            && file_state::cleanup_pending(&directory)?;
+        let resume_purge =
+            initialize && version == file_state::VERSION && file_state::purge_pending(&directory)?;
+        if migrate || resume_cleanup || resume_purge {
+            let guard = connection_guard
+                .as_ref()
+                .ok_or(CoreError::Refused("inspection_read_only"))?;
+            guard.upgrade()?;
+            if migrate {
+                locks::open_private(&directory.join(".file-state.lock"), true, false)?;
+                file_state::migrate(&mut db, &directory)?;
+            }
+            if resume_cleanup {
+                file_state::finish_cleanup(&db, &directory)?;
+            }
+            if resume_purge {
+                file_state::finish_purge(&db, &directory)?;
+            }
+            guard.downgrade()?;
+        }
+        let file_state = if version == file_state::VERSION || migrate {
+            let (projection, mut state) = file_state::open(db, &key.database(), read_only)?;
+            db = projection;
+            schema::validate_project(
+                &db,
+                key.root()
+                    .to_str()
+                    .ok_or(CoreError::Refused("invalid_project"))?,
+            )?;
+            if initialize && version == file_state::VERSION {
+                // The exclusive access lock still fences every store operation.
+                // Upgrade only after replay and project binding have succeeded.
+                state.enable_slots(&directory)?;
+            }
+            Some(state)
+        } else {
+            None
+        };
         if read_only {
             db.pragma_update(None, "query_only", "ON")?;
         } else {
@@ -324,9 +379,11 @@ impl Store {
         Ok(Some(Self {
             identity: (metadata.dev(), metadata.ino()),
             access_wait,
+            sqlite_wait,
             key,
             mode,
             connection: Mutex::new(db),
+            file_state,
             inspection: if inspection { Some(lock) } else { None },
             _connection_guard: connection_guard,
             relaxed: std::sync::atomic::AtomicBool::new(false),
@@ -340,6 +397,24 @@ impl Store {
     }
     pub fn key(&self) -> &ProjectKey {
         &self.key
+    }
+
+    /// Validate an active reader against the current checkout marker and
+    /// project rows without replaying the complete log into a new connection.
+    pub fn validate_live_binding(&self, key: ProjectKey) -> CoreResult<()> {
+        let current = location::resolve(key, OpenMode::LiveReadOnly, READ_ACCESS_WAIT)?;
+        if current.root() != self.key.root()
+            || current.database() != self.key.database()
+            || current.channel() != self.key.channel()
+        {
+            return refuse("project_storage_mismatch");
+        }
+        locks::private_directory(&current.directory(), false)?;
+        let root = current
+            .root()
+            .to_str()
+            .ok_or(CoreError::Refused("invalid_project"))?;
+        self.read(|db| schema::validate_project(db, root))
     }
 
     /// Bind a verified checkout to this logical store in the same transaction
@@ -410,11 +485,13 @@ impl Store {
             .connection
             .lock()
             .map_err(|_| CoreError::Refused("storage_unavailable"))?;
+        self.refresh_state(&db)?;
         db.pragma_update(None, "query_only", "ON")?;
         let result = (|| {
             // Start timing before BEGIN: SQLite may wait on the writer here.
             let started = std::time::Instant::now();
             let tx = db.unchecked_transaction()?;
+            let _history = journal::ReadScope::start();
             let value = body(&tx);
             telemetry::sqlite(true, started.elapsed());
             let value = value?;
@@ -481,6 +558,15 @@ impl Store {
         durable: bool,
         body: impl FnOnce(&Transaction<'_>) -> CoreResult<(T, bool)>,
     ) -> CoreResult<T> {
+        self.write_tracked_inner(durable, false, |tx, _| body(tx))
+    }
+
+    fn write_tracked_inner<T>(
+        &self,
+        durable: bool,
+        try_begin: bool,
+        body: impl FnOnce(&Transaction<'_>, &mut file_state::Deltas) -> CoreResult<(T, bool)>,
+    ) -> CoreResult<T> {
         use std::sync::atomic::Ordering;
         if matches!(
             self.mode,
@@ -496,9 +582,10 @@ impl Store {
             .connection
             .lock()
             .map_err(|_| CoreError::Refused("storage_unavailable"))?;
+        let _writer = self.file_write_guard(&mut db, try_begin)?;
         // The level is a connection setting, changed outside any transaction. A FULL
         // write never starts while the connection is still relaxed.
-        if self.relaxed.load(Ordering::SeqCst) == durable {
+        if self.file_state.is_none() && self.relaxed.load(Ordering::SeqCst) == durable {
             db.pragma_update(None, "synchronous", if durable { "FULL" } else { "NORMAL" })?;
             self.relaxed.store(!durable, Ordering::SeqCst);
         }
@@ -506,16 +593,30 @@ impl Store {
             // BEGIN IMMEDIATE can block on another connection; include that wait
             // in the operation telemetry rather than timing only the callback.
             let started = std::time::Instant::now();
-            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if try_begin {
+                db.busy_timeout(Duration::ZERO)?;
+            }
+            let tx = match db.transaction_with_behavior(TransactionBehavior::Immediate) {
+                Err(e)
+                    if try_begin
+                        && e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) =>
+                {
+                    return refuse("stream_index_busy");
+                }
+                other => other?,
+            };
             #[cfg(feature = "test-observations")]
             let marks = crate::test_observations::before_write(&self.key, &tx);
-            let result = body(&tx);
+            let batch = journal::Batch::start(self.key.directory());
+            let mut deltas = file_state::Deltas::default();
+            let result = body(&tx, &mut deltas);
             telemetry::sqlite(false, started.elapsed());
             let (value, changed) = result?;
+            batch.flush()?;
             #[cfg(feature = "test-observations")]
             let observation = marks.map(|before| before.finish(&tx));
             let started = std::time::Instant::now();
-            let committed = tx.commit();
+            let committed = self.commit_deltas(tx, deltas);
             telemetry::commit(false, started.elapsed());
             committed?;
             #[cfg(feature = "test-observations")]
@@ -524,7 +625,13 @@ impl Store {
             }
             Ok((value, changed))
         })();
-        if !durable && db.pragma_update(None, "synchronous", "FULL").is_ok() {
+        if try_begin {
+            db.busy_timeout(self.sqlite_wait)?;
+        }
+        if self.file_state.is_none()
+            && !durable
+            && db.pragma_update(None, "synchronous", "FULL").is_ok()
+        {
             self.relaxed.store(false, Ordering::SeqCst);
         }
         drop(db);

@@ -2848,82 +2848,202 @@ fn title(args: &Value) -> CoreResult<&str> {
         .find_map(|line| line.strip_prefix("# "))
         .unwrap_or("Native worker report"))
 }
-/// A review rebinds to the current project revision when the project changes while
-/// it runs (`preflight_result_tx`), and the reviewer is told to re-check the changed
-/// project. Its recorded packet still names the bytes each changed file had at
-/// delivery, so a complete read of the new bytes could never satisfy the coverage
-/// check and every later verdict would be refused. Whenever the newest binding is
-/// newer than the newest packet, the packet is recorded again with each listed
-/// file's current bytes, read like `project_read` reads them. A file without such
-/// bytes now (removed, a symlink) has nothing to read, like a deletion. Nothing else
-/// in the packet changes, and an unchanged project never rewrites it.
+/// Capture the runtime events in one read snapshot. The slow part runs after
+/// that snapshot closes, before the submission enters the project writer.
+#[derive(PartialEq)]
+pub(super) struct ReviewInput {
+    start: Option<(i64, String)>,
+    packet: Option<(i64, String)>,
+    paths: Option<Vec<String>>,
+    base: Option<String>,
+    receipt_matches: bool,
+}
+
+impl ReviewInput {
+    pub(super) fn read(
+        db: &rusqlite::Connection,
+        task: &str,
+        assignment: &str,
+    ) -> CoreResult<Self> {
+        use rusqlite::OptionalExtension;
+        let latest = |kind: &str| -> CoreResult<Option<(i64, String)>> {
+            Ok(db
+                .query_row(
+                    "SELECT id,payload_json FROM runtime_events WHERE task_id=? AND type=?
+                 AND json_extract(payload_json,'$.assignment_ref')=? ORDER BY id DESC LIMIT 1",
+                    (task, kind, assignment),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?)
+        };
+        let start = latest("REVIEW_STARTED")?;
+        let packet = latest("REVIEW_PACKET")?;
+        let base = match &packet {
+            Some((_, raw)) => crate::native_project::review_base(
+                db,
+                task,
+                &serde_json::from_str::<Value>(raw)?["packet"],
+            )?,
+            None => None,
+        };
+        let receipt_matches = match &start {
+            Some((_, raw)) => cortex_core::workspace::worktrees::receipt_matches(
+                db,
+                task,
+                &serde_json::from_str::<Value>(raw)?,
+                true,
+            )?,
+            None => false,
+        };
+        Ok(Self {
+            start,
+            packet,
+            paths: completion::review_bound_files(db, task, assignment)?,
+            base,
+            receipt_matches,
+        })
+    }
+
+    pub(super) fn prepare(
+        self,
+        root: std::path::PathBuf,
+        project_digest: Option<String>,
+    ) -> CoreResult<PreparedReview> {
+        use crate::native_project::{open_project_root, review_identity};
+        use std::os::unix::fs::MetadataExt;
+        let folder = open_project_root(&root)?;
+        let directory = folder.metadata()?;
+        let mut versions = std::collections::BTreeMap::new();
+        let mut observation = EvidenceSnapshot::default();
+        let digest = if let Some(paths) = &self.paths {
+            for path in paths {
+                versions.insert(path.clone(), review_identity(&folder, path)?);
+            }
+            observation.task_files =
+                crate::native_change_set::identify(&root, paths.iter().cloned().collect());
+            Some(completion::task_files_digest(paths, &observation)?)
+        } else {
+            project_digest
+        };
+        // This is only an optimization. Core decides whether to rebind in
+        // preflight_result_tx, and an unprepared refresh fails closed.
+        let mut refresh = None;
+        if let (Some((bound, start)), Some((recorded, raw))) = (&self.start, &self.packet) {
+            let start: Value = serde_json::from_str(start)?;
+            let pending = bound > recorded && start["rebind"].is_number();
+            if pending
+                || !self.receipt_matches
+                || start["revision_digest"].as_str() != digest.as_deref()
+            {
+                let mut event: Value = serde_json::from_str(raw)?;
+                for path in event["packet"]["changed_files"]["files"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|file| file["path"].as_str())
+                {
+                    if !versions.contains_key(path) {
+                        versions.insert(path.to_owned(), review_identity(&folder, path)?);
+                    }
+                }
+                let bytes = crate::native_project::rebound_review_lines(
+                    &root,
+                    self.base.as_deref(),
+                    &mut event["packet"],
+                )
+                .map_err(|_| CoreError::Refused("review_revision_unavailable"))?;
+                refresh = Some((event, bytes));
+            }
+        }
+        Ok(PreparedReview {
+            input: self,
+            root,
+            directory: (directory.dev(), directory.ino()),
+            versions,
+            files: observation.task_files,
+            refresh,
+        })
+    }
+}
+
+pub(super) struct PreparedReview {
+    input: ReviewInput,
+    root: std::path::PathBuf,
+    directory: (u64, u64),
+    versions: std::collections::BTreeMap<String, Option<[u64; 8]>>,
+    files: std::collections::BTreeMap<String, String>,
+    refresh: Option<(Value, Option<usize>)>,
+}
+
+impl PreparedReview {
+    fn verify(&self, db: &rusqlite::Connection, task: &str, assignment: &str) -> CoreResult<()> {
+        use std::os::unix::fs::MetadataExt;
+        let folder = crate::native_project::open_project_root(&self.root)?;
+        let directory = folder.metadata()?;
+        if self.input != ReviewInput::read(db, task, assignment)?
+            || self.directory != (directory.dev(), directory.ino())
+            || self.versions.iter().any(|(path, version)| {
+                crate::native_project::review_identity(&folder, path)
+                    .ok()
+                    .as_ref()
+                    != Some(version)
+            })
+        {
+            return Err(CoreError::Refused("review_revision_unavailable"));
+        }
+        Ok(())
+    }
+}
+
+/// A rebind must publish a matching packet atomically. Never reuse the
+/// previous packet's file hashes, line ranges or coverage obligations.
 fn refresh_rebound_review_packet_tx(
     db: &rusqlite::Transaction<'_>,
-    root: &std::path::Path,
+    prepared: &PreparedReview,
     task: &str,
     assignment: &str,
-) -> CoreResult<()> {
-    use rusqlite::OptionalExtension;
-    let latest = |kind: &str| -> CoreResult<Option<(i64, String)>> {
-        Ok(db
-            .query_row(
-                "SELECT id,payload_json FROM runtime_events WHERE task_id=? AND type=?
-                 AND json_extract(payload_json,'$.assignment_ref')=? ORDER BY id DESC LIMIT 1",
-                (task, kind, assignment),
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?)
+) -> CoreResult<bool> {
+    let (Some((bound, started)), Some((recorded, _))) = (
+        ReviewInput::read(db, task, assignment)?.start,
+        &prepared.input.packet,
+    ) else {
+        return Ok(false);
     };
-    let (Some((bound, started)), Some((recorded, raw))) =
-        (latest("REVIEW_STARTED")?, latest("REVIEW_PACKET")?)
-    else {
-        return Ok(());
-    };
-    // The first binding follows its packet (the packet names what it binds); only
-    // a re-binding newer than the packet refreshes it.
-    let rebound = serde_json::from_str::<Value>(&started)?["rebind"].is_number();
-    if bound < recorded || !rebound {
-        return Ok(());
+    if bound <= *recorded || !serde_json::from_str::<Value>(&started)?["rebind"].is_number() {
+        return Ok(false);
     }
-    let mut event: Value = serde_json::from_str(&raw)?;
-    if let Some(files) = event["packet"]["changed_files"]["files"].as_array_mut() {
-        for file in files {
-            if file["change"] == "deleted" {
-                continue;
-            }
-            let Some(path) = file["path"].as_str() else {
-                continue;
-            };
-            file["current_sha256"] =
-                crate::native_project::current_sha256(root, path).map_or(Value::Null, Value::from);
-        }
-    }
-    let base = crate::native_project::review_base(db, task, &event["packet"])?;
-    let bytes =
-        crate::native_project::add_review_lines(root, base.as_deref(), &mut event["packet"]);
+    let (mut event, bytes) = prepared
+        .refresh
+        .clone()
+        .ok_or(CoreError::Refused("review_revision_unavailable"))?;
     if event["packet"]["review_strategy"].is_object() {
         let risk = cortex_core::strategy::review_strategy(db, task, &mut event["packet"], bytes)?;
         lifecycle::review::escalate_for_observed_risk_tx(db, task, risk)?;
     }
     lifecycle::completion::mark_reviewed_before(db, task, assignment, &mut event["packet"])?;
     event["refreshed_from"] = json!(recorded);
-    crate::native_command_credential::PublicationGuard::load(root)?.check(&event)?;
+    crate::native_command_credential::PublicationGuard::load(&prepared.root)?.check(&event)?;
     lifecycle::event_tx(db, task, "REVIEW_PACKET", event)?;
-    Ok(())
+    Ok(true)
 }
 fn review_revision_refusal(
     db: &rusqlite::Transaction<'_>,
-    root: &std::path::Path,
+    prepared: &PreparedReview,
     task: &str,
     assignment: &str,
     key: &str,
     evidence: &mut EvidenceSnapshot,
 ) -> CoreResult<Option<CoreError>> {
-    if let Some(paths) = completion::review_bound_files(db, task, assignment)? {
-        evidence.task_files = crate::native_change_set::identify(root, paths.into_iter().collect());
+    prepared.verify(db, task, assignment)?;
+    if prepared.input.paths.is_some() {
+        evidence.task_files.clone_from(&prepared.files);
     }
     let refusal = lifecycle::review::preflight_result_tx(db, task, assignment, key, evidence)?;
-    refresh_rebound_review_packet_tx(db, root, task, assignment)?;
+    if refresh_rebound_review_packet_tx(db, prepared, task, assignment)? && refusal.is_none() {
+        // A pending refresh changed the coverage contract. Validate again
+        // against the newly published packet on a fresh submission.
+        return Ok(Some(CoreError::Refused("review_resubmit_required")));
+    }
     Ok(refusal.map(|r| {
         CoreError::Refused(match r["error"].as_str() {
             Some("review_project_revision_changed") => "review_project_revision_changed",
@@ -2975,10 +3095,7 @@ fn copy_evidence(e: &EvidenceSnapshot) -> EvidenceSnapshot {
         verification_files: e.verification_files.clone(),
     }
 }
-/// Only called after schema validation, on the serial writer lane. A correctable
-/// refusal that already repeated identically ([`SAME_REFUSAL_LIMIT`]) is relieved
-/// once ([`relieve`]): the submission is recorded with what stays open disclosed,
-/// and `LOOP_BROKEN` names the loop. Every other outcome is the submission's own.
+#[cfg(test)]
 pub(super) fn submit(
     store: &Store,
     credential: &Credential,
@@ -2986,6 +3103,49 @@ pub(super) fn submit(
     args: &Value,
     evidence: EvidenceSnapshot,
     superseded_commands: &[String],
+) -> CoreResult<Value> {
+    let review = if expected.stage.as_deref() == Some("review") {
+        let binding = crate::native_project::checkout_binding(store, expected)?;
+        let root = binding
+            .as_ref()
+            .and_then(|b| b["root"].as_str())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| store.key().checkout_root().to_path_buf());
+        let assignment = expected
+            .assignment
+            .as_deref()
+            .ok_or(CoreError::Refused("worker_required"))?;
+        Some(
+            store
+                .read(|db| ReviewInput::read(db, &expected.task, assignment))?
+                .prepare(root, evidence.project_digest.clone()),
+        )
+    } else {
+        None
+    };
+    submit_prepared(
+        store,
+        credential,
+        expected,
+        args,
+        evidence,
+        superseded_commands,
+        review.as_ref(),
+    )
+}
+
+/// Only called after schema validation, on the serial writer lane. A correctable
+/// refusal that already repeated identically ([`SAME_REFUSAL_LIMIT`]) is relieved
+/// once ([`relieve`]): the submission is recorded with what stays open disclosed,
+/// and `LOOP_BROKEN` names the loop. Every other outcome is the submission's own.
+pub(super) fn submit_prepared(
+    store: &Store,
+    credential: &Credential,
+    expected: &Identity,
+    args: &Value,
+    evidence: EvidenceSnapshot,
+    superseded_commands: &[String],
+    review: Option<&CoreResult<PreparedReview>>,
 ) -> CoreResult<Value> {
     let spare = copy_evidence(&evidence);
     let first = submit_once(
@@ -2996,6 +3156,7 @@ pub(super) fn submit(
         evidence,
         &Relief::default(),
         superseded_commands,
+        review,
     );
     let code = match &first {
         Err(error) if correctable(error.code()) => error.code(),
@@ -3016,6 +3177,7 @@ pub(super) fn submit(
         spare,
         &relief,
         superseded_commands,
+        review,
     );
     if outcome.is_ok() {
         let attempt = expected.attempt.clone();
@@ -3516,6 +3678,7 @@ fn relieve(
 /// Only called after schema validation, on the serial writer lane. Re-authenticate
 /// before every phase; external epoch changes may fence a publication in progress.
 /// Such a publication remains retained, but is never promoted to a node result.
+#[allow(clippy::too_many_arguments)]
 fn submit_once(
     store: &Store,
     credential: &Credential,
@@ -3524,6 +3687,7 @@ fn submit_once(
     mut evidence: EvidenceSnapshot,
     relief: &Relief,
     superseded_commands: &[String],
+    review: Option<&CoreResult<PreparedReview>>,
 ) -> CoreResult<Value> {
     let i = store
         .read(|db| channels::authenticate(db, &credential.channel_id, credential.secret(), true))?;
@@ -3607,28 +3771,35 @@ fn submit_once(
     }
     // A review verdict is compared with what its review binds: the current bytes
     // of the task's own files (`native_change_set`), or the whole checkout.
-    let review_root = if i.stage.as_deref() == Some("review") && !unstable_review {
+    let prepared = if i.stage.as_deref() == Some("review") && !unstable_review {
         let binding = crate::native_project::checkout_binding(store, &i)?;
         let root = binding
             .as_ref()
             .and_then(|b| b["root"].as_str())
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| store.key().checkout_root().to_path_buf());
-        Some(root)
+        let prepared = review
+            .ok_or(CoreError::Refused("review_revision_unavailable"))?
+            .as_ref()
+            .map_err(|error| CoreError::Refused(error.code()))?;
+        if prepared.root != root {
+            return Err(CoreError::Refused("review_revision_unavailable"));
+        }
+        Some(prepared)
     } else {
         None
     };
     let intent_actor = format!("native-publication:{}", credential.channel_id);
     // Conflict-check the complete payload before any file effect. This committed
     // intent makes a crash/retry deterministic, not a new report or changed claim.
-    if let Some(root) = &review_root {
+    if let Some(review) = prepared {
         if let Some(refusal) = store.write(|db| {
             let current =
                 channels::authenticate(db, &credential.channel_id, credential.secret(), true)?;
             if current != i {
                 return Err(CoreError::Refused("channel_identity_changed"));
             }
-            review_revision_refusal(db, root, &i.task, assignment, key, &mut evidence)
+            review_revision_refusal(db, review, &i.task, assignment, key, &mut evidence)
         })? {
             // Commit the re-binding before asking the reviewer to recheck.
             return Err(refusal);
@@ -3860,8 +4031,8 @@ fn submit_once(
         }
         // Publication can take time. Re-observe the leased review inputs in
         // the transaction that records the verdict, even after preflight passed.
-        if let Some(root) = &review_root {
-            if let Some(refusal) = review_revision_refusal(db, root, &i.task, assignment, key, &mut evidence)? {
+        if let Some(review) = prepared {
+            if let Some(refusal) = review_revision_refusal(db, review, &i.task, assignment, key, &mut evidence)? {
                 return Ok(Err(refusal));
             }
         }
@@ -3949,9 +4120,20 @@ mod rebound_packet_tests {
             {"path":"gone.md","change":"added","current_sha256":old},
             {"path":"was.md","change":"deleted"},
         ]);
-        let refresh = || {
+        let prepare = || {
             store
-                .write(|db| refresh_rebound_review_packet_tx(db, &root, "t", "a1"))
+                .read(|db| ReviewInput::read(db, "t", "a1"))
+                .unwrap()
+                .prepare(root.clone(), None)
+                .unwrap()
+        };
+        let refresh = || {
+            let prepared = prepare();
+            store
+                .write(|db| {
+                    prepared.verify(db, "t", "a1")?;
+                    refresh_rebound_review_packet_tx(db, &prepared, "t", "a1")
+                })
                 .unwrap()
         };
         store
@@ -3978,6 +4160,7 @@ mod rebound_packet_tests {
         // Without a rebind the delivered packet stays as recorded.
         refresh();
         assert_eq!(packets(&store).len(), 1);
+        let prior_binding = prepare();
 
         store
             .write(|db| {
@@ -3991,7 +4174,22 @@ mod rebound_packet_tests {
                 Ok(())
             })
             .unwrap();
-        refresh();
+        assert_eq!(
+            store
+                .write(|db| prior_binding.verify(db, "t", "a1"))
+                .unwrap_err()
+                .code(),
+            "review_revision_unavailable"
+        );
+        let prior_packet = prepare();
+        assert!(refresh());
+        assert_eq!(
+            store
+                .write(|db| prior_packet.verify(db, "t", "a1"))
+                .unwrap_err()
+                .code(),
+            "review_revision_unavailable"
+        );
         let all = packets(&store);
         assert_eq!(all.len(), 2);
         let files = &all[1]["packet"]["changed_files"]["files"];
@@ -4083,6 +4281,93 @@ mod refusal_limit_tests {
             assert!(hint.contains("objective_status") && hint.contains("remaining"));
             assert!(!hint.contains("not_covered"));
         }
+    }
+
+    #[tokio::test]
+    async fn corrected_execution_result_is_reconciled_without_replaying_publication() {
+        let (root, store, _, _) = fixture("execution");
+        let owner = cortex_core::ownership::OwnerEpoch {
+            owner: "owner".into(),
+            epoch: 1,
+        };
+        let worker = store.write(|db| {
+            lifecycle::event_tx(db, "t", "TASK_CREATED", json!({"execution_host":"rust"}))?;
+            db.execute("UPDATE runtime_tasks SET state='EXECUTING', revision=1, plan_json='{}' WHERE task_id='t'", [])?;
+            db.execute("INSERT INTO runtime_nodes VALUES ('t',1,'work','worker-backend-dev','Implement','[]','[]','execution','running','a',NULL)", [])?;
+            let worker = channels::issue_tx(db, "t", &owner, channels::Principal::Worker { assignment: "a" })?;
+            channels::bind_session_tx(db, &worker, "fixture-session")?;
+            Ok(worker)
+        }).unwrap();
+        let identity = store
+            .read(|db| channels::authenticate(db, &worker.channel_id, worker.secret(), true))
+            .unwrap();
+        let mut args = json!({"request_key":"submit", "report":"# Execution result",
+            "summary":"Implementation complete.", "checks":[]});
+        let submit_result = |args: &Value| {
+            submit(
+                &store,
+                &worker,
+                &identity,
+                args,
+                EvidenceSnapshot::default(),
+                &[],
+            )
+        };
+        assert_eq!(
+            submit_result(&args).unwrap_err().code(),
+            "report_sections_missing"
+        );
+        let mut report = String::from("# Execution result\n");
+        let skeleton = cortex_core::assignment_brief::skeleton("worker-backend-dev", "execution");
+        for section in skeleton["sections"].as_array().unwrap() {
+            report.push_str(&format!(
+                "\n{}\n\nImplementation details for this fixture.\n",
+                section["heading"].as_str().unwrap()
+            ));
+        }
+        args["report"] = json!(report);
+        let original = submit_result(&args).unwrap();
+        assert_eq!(original["outcome"], "recorded");
+        assert_eq!(original["certified"], false);
+        // The channel is closed by the commit even if the worker loses the reply.
+        assert_eq!(
+            submit_result(&args).unwrap_err().code(),
+            "channel_authority_refused"
+        );
+        let key = store.key().clone();
+        drop(store);
+
+        let host =
+            tokio::task::spawn_blocking(move || crate::native_sessions::NativeHost::open(key))
+                .await
+                .unwrap()
+                .unwrap();
+        for _ in 0..2 {
+            let recovered = host
+                .result_receipt("t".into(), owner.clone(), "a".into(), "submit".into())
+                .await
+                .unwrap();
+            assert_eq!(recovered.as_ref(), Some(&original));
+        }
+        host.executor
+            .read(|db| {
+                let counts: (i64, i64, i64) = db.query_row(
+                    "SELECT (SELECT count(*) FROM reports WHERE task_id='t' AND kind='report'),
+                            (SELECT count(*) FROM task_events WHERE task_id='t' AND event_type='worker_result'),
+                            (SELECT count(*) FROM runtime_requests WHERE task_id='t' AND operation='result_submit')",
+                    [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )?;
+                assert_eq!(counts, (1, 1, 1));
+                Ok(())
+            })
+            .unwrap()
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::task::spawn_blocking(move || drop(host))
+            .await
+            .unwrap();
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -4643,17 +4928,36 @@ mod refusal_limit_tests {
             completion::start_review_tx(db, "t", "a", &evidence)
         }).unwrap();
         std::fs::write(root.join("other.md"), "written by a different task").unwrap();
-        let mut check = |key| {
+        let prepare = || {
             store
-                .write(|db| review_revision_refusal(db, &root, "t", "a", key, &mut evidence))
+                .read(|db| ReviewInput::read(db, "t", "a"))
                 .unwrap()
-                .map(|error| error.code())
+                .prepare(root.clone(), None)
+                .unwrap()
         };
-        assert_eq!(check("verdict"), None);
+        let mut check = |key, review: &PreparedReview| {
+            store
+                .write(|db| review_revision_refusal(db, review, "t", "a", key, &mut evidence))
+                .map(|refusal| refusal.map(|error| error.code()))
+                .map_err(|error| error.code())
+        };
+        let original = prepare();
+        assert!(original.refresh.is_none());
+        assert_eq!(check("verdict", &original), Ok(None));
         std::fs::write(root.join("shared.md"), "changed after preflight").unwrap();
-        assert_eq!(check("verdict"), Some("review_project_revision_changed"));
-        assert_eq!(check("verdict"), Some("review_resubmit_required"));
-        assert_eq!(check("new verdict"), None);
+        assert_eq!(
+            check("verdict", &original),
+            Err("review_revision_unavailable")
+        );
+        assert_eq!(
+            check("verdict", &prepare()),
+            Ok(Some("review_project_revision_changed"))
+        );
+        assert_eq!(
+            check("verdict", &prepare()),
+            Ok(Some("review_resubmit_required"))
+        );
+        assert_eq!(check("new verdict", &prepare()), Ok(None));
         drop(store);
         std::fs::remove_dir_all(&root).unwrap();
     }

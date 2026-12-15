@@ -854,8 +854,9 @@ evidence, not rendered GUI, installed archive or real-account qualification.
 
 ### Legacy task adoption
 
-Native workspace-service activation opens existing format-12 stores under the
-shared scheduler fence and the Core lifetime fence before any recovery writes.
+Native workspace-service activation takes the scheduler and Core lifetime
+fences and converts eligible format-12 stores before any recovery writes.
+[Workspace format 13](../project/storage.md#workspace-format-13)
 For each nonterminal Python-owned task, one transaction advances the CAS owner
 epoch, records `NATIVE_TASK_ADOPTED`, revokes old channels and moves matching
 desktop execution/wait bindings to the new epoch. Original `TASK_CREATED`
@@ -1220,7 +1221,7 @@ previous PR attempt still blocks another PR.
 
 An action receipt acknowledges the service reply, not completion of a later display refresh. Task and sprint actions reconcile their own project in the background and show Updating confirmed state until that read settles; a failed read retains the previous view and offers Retry. A newer command reply fences pre-reply reads. Confirmed renames and queue controls can display immediately, but a failed or unknown action never applies its requested change. New/activated projects still reread registry and capabilities. Product and worker facts share one helper call; Git inspection overlaps rather than serializing those reads.
 
-A confirmed draft rename also returns the SQLite task version committed by that
+A confirmed draft rename also returns the task version committed by that
 write. The port keeps it for Start immediately, without awaiting the board refresh;
 an older in-flight snapshot cannot replace it. The service still checks the actual
 current version, so a competing edit may legitimately refuse Start without replay.
@@ -2442,7 +2443,11 @@ cannot be waived by that acknowledgement.
 <a id="storage-retention"></a>
 Maintenance runs once when a local project is activated and then every 60 minutes while the service runs (a service-owned loop, separate from sprint execution; passes are coalesced and never overlap). Done records are eligible for archive after the machine's
 auto-archive interval `autoArchiveDays` (default seven days). A done record is archived without a question, with its work kept; a record saved with the retired archive-question fields loads as an ordinary Done or archived task and shows no question. Archive retention `retentionDays` defaults to 30 days, counted from the archive time (except a Done task newly archived by sprint closure, which counts from its completion time plus the auto-archive delay; see [closing sprints](#editing-saved-tasks-and-closing-sprints)), and is machine-configurable. The background purge is on by default (`automaticArchivePurge`: `true`) and can be switched off; the manual "Run cleanup now" is independent of that switch. Scheduled purge requires archived state (previously Done), an affirmative closure (merged, closed as-is by the owner, cancelled or closed externally) and a verified linked execution whose runtime state is COMPLETED, FAILED or CANCELLED. Paused, blocked, executing, awaiting-decision, unclosed, unlinked or ambiguous records, loaded sessions and unsettled attempts, processes or reservations are never purged, and eligibility and age are rechecked at the deletion fence. A scheduled pass never forces, and a transient refusal is retried at a later pass without writing a blocker. Unreferenced attachment files are swept by the same pass after `unreferencedAttachmentRetentionDays` (default 1). Runtime deletion reuses the existing exclusive-lock,
-journaled retention cleanup and reports SQLite checkpoint/VACUUM outcomes. Storage shows a persistent count of purged records with failed space reclamation, including explicit purges, and a per-maintenance-run count.
+journaled retention cleanup. Format-13 purge verifies and publishes a
+replacement generation. Older format-12 maintenance reports SQLite
+checkpoint and vacuum outcomes. Storage shows a persistent count of purged
+records with failed space reclamation, including explicit purges, and a
+per-maintenance-run count.
 Dirty worktrees explicitly allowed for discard can still be retained rather than
 force-removed; their Git branch and files remain available. Owner queue/comment
 records are removed with the purged item. No unrelated project is swept. Retention boundary tests inject a maintenance-only clock callable through an unshipped test launcher: neither the desktop protocol nor the packaged launch path accepts clock overrides. The host clock and existing task rows are never rewritten.

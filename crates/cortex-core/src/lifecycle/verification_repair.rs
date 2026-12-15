@@ -1,43 +1,24 @@
-//! Routing of a failed runtime verification by what failed.
-//!
-//! The runtime's own verification runs every command of the plan on the reviewed
-//! bytes. A failed command is one of two kinds, judged from its retained receipt:
-//!
-//! - **Infrastructure-like** ([`infrastructure_failure`]): the command or a stage of it
-//!   hit a wall-clock limit (exit 124 or 137, a `test-fast` stage that exited 124 or
-//!   137, the verifier's own deadline) or every failing test failed on a timing
-//!   deadline (`Elapsed(())`, `deadline has elapsed`, `exceeded 60s`). The service
-//!   reruns only that command once, admitted through the same resource gate as every
-//!   verification command (it waits while the host is under memory pressure), and only
-//!   a repeat failure counts. Memory pressure after an exclusive rerun goes to
-//!   the coordinator for diagnosis before another product change.
-//! - **Product**: anything else with complete output (a failed assertion, a compile
-//!   error, a lint), and repeat failures outside the diagnostic cases above.
-//!
-//! A product failure whose failing files every belong to current plan branches goes
-//! back to those branches as a targeted repair of the same revision ([`route_tx`]):
-//! one `_fix_<cycle>_<node>` execution node per owning branch, with the failed command
-//! and its bounded failure excerpt in the objective, the same node shape and routing a
-//! review repair uses. The repair is reviewed (a re-review scoped to the repair delta)
-//! and verification runs again, the previously failed commands first
-//! ([`rerun_first`]); the full set must still pass on the final bytes. A command that
-//! already received [`MAX_TARGETED_REPAIRS`] targeted repairs in the task, a failure
-//! with no failing file, or a file no branch owns goes to the coordinator with the
-//! failure history instead (`VERIFICATION_REPAIR_LIMIT_REACHED`,
-//! `VERIFICATION_REPAIR_UNROUTED`).
+//! Technical signals and bounded diagnostics for failed runtime verification.
+//! Only a resource or deadline signal allows an exclusive retry. A named test
+//! failure is handed back on its first receipt. The assigned worker determines
+//! the cause and diagnostic method, and the coordinator chooses the repair.
+//! Existing repair events remain readable for in-flight tasks and ordering.
 use super::{diagnosis, domain, event_tx, loop_guard};
 use crate::{CoreResult, TaskState};
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 /// Recorded when failed verification commands go back to the branches that own them.
 pub const ASSIGNED: &str = "VERIFICATION_REPAIR_ASSIGNED";
 /// Recorded when a failed command already had its targeted repairs.
 pub const LIMIT_REACHED: &str = "VERIFICATION_REPAIR_LIMIT_REACHED";
-/// Recorded when a product failure has no branch that owns it.
+/// A failed verification returned to the coordinator for diagnosis.
 pub const UNROUTED: &str = "VERIFICATION_REPAIR_UNROUTED";
 const MEMORY_RERUN: &str = "memory_pressure_after_exclusive_rerun";
+const INCOMPLETE_CHECK: &str = "incomplete_check";
+const NO_FAILING_FILE: &str = "no_failing_file";
+const UNOWNED_FILES: &str = "unowned_files";
 const MEMORY_INSTRUCTION: &str = "What caused the command to fail even when run alone? Compare both receipts with memory measurements at failure time. The marker alone cannot establish resource exhaustion or a product defect. Keep the reviewed files unchanged until the cause is understood. If resources were exhausted, wait for recovery. Keep every required check on the final revision.";
 /// Recorded when a failed command passed on its rerun: the flaky test is kept as
 /// evidence and no repair cycle opens.
@@ -45,9 +26,6 @@ pub const FLAKY_TEST: &str = "VERIFICATION_FLAKY_TEST";
 /// Recorded once per command and task when the command was run against the task's base
 /// revision, whatever the verdict (including "not checked").
 pub const BASE_CHECKED: &str = "VERIFIER_BASE_CHECKED";
-/// Recorded when a plan-supplied command fails identically on the task's base revision:
-/// the verifier itself is broken, not the product.
-pub const VERIFIER_BROKEN: &str = "VERIFIER_BROKEN";
 /// Targeted repairs one failing command receives in a task before the coordinator
 /// replans with the failure history.
 pub const MAX_TARGETED_REPAIRS: usize = 2;
@@ -171,18 +149,7 @@ fn has_memory_pressure_diagnostic(text: &str) -> bool {
     })
 }
 
-/// The class of a failed verification command, judged from its retained observation:
-///
-/// - `timeout`: the command, a stage of it or a test hit a wall-clock limit
-///   ([`infrastructure_failure`] other than a bare kill);
-/// - `memory_pressure`: out-of-memory markers in the output, or the command was killed
-///   (exit 137 or SIGKILL) without a time limit;
-/// - `test_failure`: complete output whose failures are identified failing tests (no
-///   compile, lint or suite-level error);
-/// - `product`: any other complete failure (a compile error, a lint, a failure with no
-///   named test).
-///
-/// `None` for a pass, truncated or incomplete output, and environmental outcomes.
+/// Record the observed signal or output shape without inferring the cause.
 pub fn classify(observation: &Value) -> Option<&'static str> {
     if observation["failure"] == "command_timeout" {
         return Some("timeout");
@@ -201,7 +168,6 @@ pub fn classify(observation: &Value) -> Option<&'static str> {
         return None;
     }
     let text = output(observation);
-    let lower = text.to_lowercase();
     if has_memory_pressure_diagnostic(&text) {
         return Some("memory_pressure");
     }
@@ -214,27 +180,16 @@ pub fn classify(observation: &Value) -> Option<&'static str> {
         return Some("memory_pressure");
     }
     let scenarios = diagnosis::scenarios(&text);
-    let compile_error = lower.contains("error[e")
-        || lower.contains("could not compile")
-        || lower.contains("error ts")
-        || lower.contains("error: aborting due to");
-    // Scenarios are `test <name>`; a vitest `FAIL` line names a test only when it has
-    // the `file > test` form, a bare file or suite line is a suite-level error.
-    let named_test = |s: &String| {
-        s.strip_prefix("test ")
-            .is_some_and(|name| !name.starts_with("fail ") || name.contains(" > "))
-    };
-    if !scenarios.is_empty() && !compile_error && scenarios.iter().all(named_test) {
-        return Some("test_failure");
+    if scenarios.iter().any(|s| s.starts_with("test ")) {
+        return Some("named_test");
     }
-    Some("product")
+    Some("command_failed")
 }
 
-/// The class when the failure is one the runtime reruns once before it counts
-/// (`timeout`, `memory_pressure`, `test_failure`); `None` for a product failure, a pass
-/// and anything incomplete.
+/// Resource isolation and timeout recovery remain bounded runtime obligations.
+/// An ordinary failing test does not authorize either an automatic retry or a pass.
 pub fn rerun_class(observation: &Value) -> Option<&'static str> {
-    classify(observation).filter(|class| *class != "product")
+    classify(observation).filter(|class| matches!(*class, "timeout" | "memory_pressure"))
 }
 
 /// The failing-scenario signature that compares two runs of one command: its
@@ -265,7 +220,7 @@ pub fn failure_signature(observation: &Value, roots: &[String]) -> Vec<String> {
 }
 
 /// How a command's run on the task's base revision compares with its failure now:
-/// `identical` (the same failing scenarios, so the verifier is broken), `base_passes`,
+/// `identical` (the same failing scenarios and exit status), `base_passes`,
 /// `differs` or `inconclusive` (the base run was incomplete, truncated, or named nothing).
 pub fn base_verdict(
     current: &Value,
@@ -283,7 +238,7 @@ pub fn base_verdict(
     if base["exit_code"] == 0 {
         return ("base_passes", Vec::new());
     }
-    if !matches!(classify(base), Some("product" | "test_failure")) {
+    if !matches!(classify(base), Some("command_failed" | "named_test")) {
         return ("inconclusive", Vec::new());
     }
     let (now, then) = (
@@ -297,7 +252,7 @@ pub fn base_verdict(
     }
 }
 
-/// The identity of one broken verifier: its command and the failure it shows.
+/// Stable key for matching historical base observations.
 pub fn verifier_fingerprint(argv: &Value, signature: &[String]) -> String {
     loop_guard::key(
         "verifier_broken",
@@ -305,10 +260,6 @@ pub fn verifier_fingerprint(argv: &Value, signature: &[String]) -> String {
         &format!("{argv}|{}", signature.join("\n")),
     )
 }
-
-/// The instruction the coordinator receives for a verifier that fails the same way on
-/// the task's base revision.
-pub const BROKEN_INSTRUCTION: &str = "This verification command fails identically on the task's base revision, before any change of this task. The verifier itself is broken: fix or replace the command in the plan's verification (or the project's test setup it depends on), and do not change the product to satisfy it.";
 
 /// Whether the task already ran `argv` against its base revision.
 pub fn base_checked(db: &Connection, task: &str, argv: &Value) -> CoreResult<bool> {
@@ -323,7 +274,7 @@ pub fn base_checked(db: &Connection, task: &str, argv: &Value) -> CoreResult<boo
 /// Record the one base-revision check of `argv`. `verdict` is one of
 /// [`base_verdict`]'s, or `not_checked` with `reason` when an exact base run was not
 /// possible (no recorded base, no Git, the run could not start); nothing is inferred.
-/// An `identical` verdict also records [`VERIFIER_BROKEN`].
+/// Matching failures are observations. Neither establishes the cause.
 #[allow(clippy::too_many_arguments)]
 pub fn record_base_check_tx(
     db: &Transaction<'_>,
@@ -344,15 +295,6 @@ pub fn record_base_check_tx(
         json!({"revision":revision,"argv":argv,"base":base,"verdict":verdict,"reason":reason,
             "fingerprint":fingerprint,"base_receipt":base_receipt}),
     )?;
-    if let Some(fingerprint) = fingerprint {
-        event_tx(
-            db,
-            task,
-            VERIFIER_BROKEN,
-            json!({"revision":revision,"argv":argv,"base":base,"fingerprint":fingerprint,
-                "scenarios":signature,"instruction":BROKEN_INSTRUCTION}),
-        )?;
-    }
     Ok(())
 }
 
@@ -511,8 +453,8 @@ pub(super) fn memory_rerun_evidence(
     })))
 }
 
-/// Whether `argv` failing with `signature` is a verifier recorded as broken in the task.
-fn broken_verifier(
+/// Whether this signature also occurred on the recorded base.
+fn also_failed_on_base(
     db: &Connection,
     task: &str,
     argv: &Value,
@@ -521,7 +463,7 @@ fn broken_verifier(
     Ok(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=?1 AND type=?2
            AND json_extract(payload_json,'$.argv')=json(?3) AND json_extract(payload_json,'$.fingerprint')=?4)",
-        (task, VERIFIER_BROKEN, argv.to_string(), verifier_fingerprint(argv, signature)),
+        (task, BASE_CHECKED, argv.to_string(), verifier_fingerprint(argv, signature)),
         |r| r.get(0),
     )?)
 }
@@ -675,30 +617,140 @@ fn unrouted_tx(
     event: i64,
     reason: &str,
     detail: Value,
-) -> CoreResult<bool> {
+) -> CoreResult<()> {
     event_tx(
         db,
         task,
         UNROUTED,
         json!({"revision":revision,"verification_event":event,"reason":reason,"detail":detail}),
     )?;
-    Ok(false)
+    Ok(())
 }
 
-/// Route the failed verification `event` (payload `verification`) of `revision` as a
-/// targeted repair when every failure is a product failure in files current branches
-/// own and no failing command is past [`MAX_TARGETED_REPAIRS`]. Creates one fix node
-/// per owning branch, records [`ASSIGNED`] and moves the task to EXECUTING. Returns
-/// false, having changed no state, when the coordinator route applies.
-pub fn route_tx(
+/// Find the unresolved coordinator handoff for a command that the proposed
+/// procedure would repeat without a changed checkout or a recorded intervention.
+pub(super) fn unchanged_diagnosis(
+    db: &Connection,
+    task: &str,
+    commands: &Value,
+    checkout_digest: Option<&str>,
+) -> CoreResult<Option<Value>> {
+    Ok(diagnosis_recheck(db, task, commands, checkout_digest)?
+        .filter(|diagnosis| diagnosis["changed_input"].is_null()))
+}
+
+/// The native intent records the exact earlier failure and the new observation
+/// that permits a new run. New plan or review identities alone are insufficient.
+pub fn diagnosis_recheck(
+    db: &Connection,
+    task: &str,
+    commands: &Value,
+    checkout_digest: Option<&str>,
+) -> CoreResult<Option<Value>> {
+    let unrouted: Option<(i64, String, String)> = db
+        .query_row(
+            "SELECT e.id,e.payload_json,f.payload_json
+             FROM runtime_events e JOIN runtime_events f
+               ON f.task_id=e.task_id AND f.id=json_extract(e.payload_json,'$.verification_event')
+             WHERE e.task_id=?1 AND e.actor='runtime' AND e.type=?2
+               AND f.actor='runtime' AND f.type='VERIFICATION_FAILED'
+               AND json_extract(e.payload_json,'$.reason') IN ('incomplete_check','no_failing_file','unowned_files','coordinator_diagnosis')
+               AND e.id>coalesce((SELECT max(id) FROM runtime_events WHERE task_id=?1
+                 AND type='VERIFICATION_PASSED'),0)
+             ORDER BY e.id DESC LIMIT 1",
+            (task, UNROUTED),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((id, raw, failure)) = unrouted else {
+        return Ok(None);
+    };
+    let route: Value = serde_json::from_str(&raw)?;
+    let Some(reason) = route["reason"].as_str() else {
+        return Ok(None);
+    };
+    let Some(instruction) = diagnosis_instruction(reason) else {
+        return Ok(None);
+    };
+    let Some(commands) = commands.as_array() else {
+        return Ok(None);
+    };
+    let failure: Value = serde_json::from_str(&failure)?;
+    let detail = &route["detail"];
+    if !commands.iter().any(|argv| {
+        *argv == detail["argv"]
+            || detail["commands"]
+                .as_array()
+                .is_some_and(|items| items.contains(argv))
+            || detail["checks"]
+                .as_array()
+                .is_some_and(|items| items.iter().any(|check| check["argv"] == *argv))
+            || detail["observations"]
+                .as_array()
+                .is_some_and(|items| items.iter().any(|obs| obs["argv"] == *argv))
+    }) {
+        return Ok(None);
+    }
+    // At submission we may have no fresh checkout observation. Native launch
+    // confirms the digest before running commands. A started or read-only
+    // command, a new plan and a new review do not establish changed inputs.
+    let intervention: Option<(i64, String)> = db.query_row(
+        "SELECT e.id,e.type FROM runtime_events e WHERE e.task_id=?1 AND e.id>?2 AND e.actor='runtime' AND (
+           (e.type IN ('NATIVE_PROJECT_WRITTEN','NATIVE_PROJECT_CHANGED','NATIVE_WRITER_TURN_CHANGES')
+            AND ?3 IS NULL)
+           OR e.type IN ('USER_STEERING','USER_ANSWER_RECEIVED','OWNER_ACTION_RESOLVED')
+           OR (e.type='NATIVE_OUTSIDE_SETTLED' AND json_extract(e.payload_json,'$.allowed')=1
+            AND EXISTS(SELECT 1 FROM runtime_events done WHERE done.task_id=e.task_id
+              AND done.id>?2 AND done.id<e.id AND done.type='NATIVE_COMMAND_FINISHED' AND done.actor='runtime'
+              AND json_extract(done.payload_json,'$.receipt.channel_id')=json_extract(e.payload_json,'$.channel_id')
+              AND json_extract(done.payload_json,'$.receipt.request_key')=json_extract(e.payload_json,'$.request_key')
+              AND json_extract(done.payload_json,'$.receipt.observation.complete')=1
+              AND json_extract(done.payload_json,'$.receipt.observation.exit_code')=0)))
+           ORDER BY e.id DESC LIMIT 1",
+        (task, id, checkout_digest),
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    ).optional()?;
+    let changed_input = checkout_digest.zip(failure["observed_checkout_digest"].as_str())
+        .filter(|(current, previous)| current != previous)
+        .map(|(current, previous)| json!({"checkout_digest":current,"previous_checkout_digest":previous}))
+        .or_else(|| intervention.map(|(event, kind)| json!({"event":event,"type":kind})));
+    Ok(Some(json!({
+        "event":id,"verification_event":route["verification_event"],"reason":reason,
+        "detail":detail,"instruction":instruction,"changed_input":changed_input,
+    })))
+}
+
+fn diagnosis_instruction(reason: &str) -> Option<&'static str> {
+    match reason {
+        "coordinator_diagnosis" => Some("Use the receipt and output to assign diagnosis. The worker determines the cause and affected files. QA chooses the permitted checks for suspected instability. Keep every required verification."),
+        INCOMPLETE_CHECK => Some("Find why the check produced no complete, bound outcome. Inspect its retained status, receipt and diagnostics before selecting a targeted probe or repairing its prerequisites."),
+        NO_FAILING_FILE => Some("Trace the failure from the retained command and diagnostic output. Assign a read-only investigation if the failing component is unclear."),
+        UNOWNED_FILES => Some("Check which role and scope own the reported files. Scope a diagnosis or repair with the available roles and keep completed independent work."),
+        _ => None,
+    }
+}
+
+/// Record the evidence for the coordinator without creating a worker or
+/// changing the task phase. The caller applies the normal failure budget.
+pub(super) fn record_diagnosis_tx(
     db: &Transaction<'_>,
     task: &str,
     revision: i64,
     event: i64,
     verification: &Value,
-) -> CoreResult<bool> {
+) -> CoreResult<()> {
     if domain::task_tx(db, task)? != (TaskState::Verifying, revision) {
-        return Ok(false);
+        return Ok(());
+    }
+    if let Some(incomplete) = verification.get("incomplete_observations") {
+        return unrouted_tx(
+            db,
+            task,
+            revision,
+            event,
+            INCOMPLETE_CHECK,
+            incomplete.clone(),
+        );
     }
     let failed: Vec<&Value> = verification["checks"]
         .as_array()
@@ -707,7 +759,7 @@ pub fn route_tx(
         .filter(|c| !(c["complete"] == true && c["exit_code"] == 0))
         .collect();
     if failed.is_empty() {
-        return Ok(false);
+        return Ok(());
     }
     if let Some(evidence) = verification["memory_pressure_reruns"].as_array() {
         let commands: Vec<_> = evidence.iter().map(|item| &item["argv"]).collect();
@@ -720,9 +772,9 @@ pub fn route_tx(
             json!({"commands":commands,"instruction":MEMORY_INSTRUCTION,"evidence":evidence}),
         );
     }
-    // Product failures to repair, and infrastructure-like failures this run did not
-    // rerun (an earlier failure already failed the run): those are rerun first next time.
-    let mut product: Vec<(&Value, Value)> = Vec::new();
+    // Keep diagnostic observations separate from technical retries that could
+    // not run after an earlier failure.
+    let mut diagnostics: Vec<(&Value, Value)> = Vec::new();
     let mut pending_infrastructure: Vec<Value> = Vec::new();
     for check in &failed {
         let observed = check["complete"] == true
@@ -738,8 +790,11 @@ pub fn route_tx(
                 task,
                 revision,
                 event,
-                "incomplete_check",
-                json!({"argv":check["argv"],"exit_code":check["exit_code"],"failure":check["failure"]}),
+                INCOMPLETE_CHECK,
+                json!({"argv":check["argv"],"receipt_ref":check["receipt_ref"],
+                    "complete":check["complete"],"exit_code":check["exit_code"],
+                    "failure":check["failure"],"signal":check["signal"],
+                    "output_truncated":check["output_truncated"],"truncated":check["truncated"]}),
             );
         }
         let seen = observation(db, task, check["receipt_ref"].as_str().unwrap_or(""))?;
@@ -749,7 +804,7 @@ pub fn route_tx(
             continue;
         }
         if classify(&seen) == Some("memory_pressure") {
-            // A missing or ambiguous pair cannot justify a product repair either.
+            // A missing or ambiguous pair cannot justify a repair either.
             return unrouted_tx(
                 db,
                 task,
@@ -759,9 +814,9 @@ pub fn route_tx(
                 json!({"commands":[check["argv"]],"instruction":MEMORY_INSTRUCTION}),
             );
         }
-        product.push((check, seen));
+        diagnostics.push((check, seen));
     }
-    if product.is_empty() {
+    if diagnostics.is_empty() {
         return unrouted_tx(
             db,
             task,
@@ -769,25 +824,6 @@ pub fn route_tx(
             event,
             "infrastructure_only",
             json!({"commands":pending_infrastructure}),
-        );
-    }
-    // A command that fails identically on the task's base revision is a broken verifier:
-    // the coordinator fixes the verifier, no branch repairs the product for it.
-    let mut broken = Vec::new();
-    for (check, seen) in &product {
-        let signature = failure_signature(seen, &roots(db, task, check)?);
-        if !signature.is_empty() && broken_verifier(db, task, &check["argv"], &signature)? {
-            broken.push(check["argv"].clone());
-        }
-    }
-    if !broken.is_empty() {
-        return unrouted_tx(
-            db,
-            task,
-            revision,
-            event,
-            "verifier_broken",
-            json!({"commands":broken,"instruction":BROKEN_INSTRUCTION}),
         );
     }
     let prior = prior_repairs(db, task)?;
@@ -801,7 +837,7 @@ pub fn route_tx(
             })
             .count()
     };
-    let exhausted: Vec<Value> = product
+    let exhausted: Vec<Value> = diagnostics
         .iter()
         .map(|(check, _)| &check["argv"])
         .filter(|argv| attempts(argv) >= MAX_TARGETED_REPAIRS)
@@ -827,159 +863,39 @@ pub fn route_tx(
             json!({"revision":revision,"verification_event":event,"commands":exhausted,
                 "limit":MAX_TARGETED_REPAIRS,"repairs":history}),
         )?;
-        return Ok(false);
+        return Ok(());
     }
-    let (plan, graph) = super::review::RepairGraph::load(db, task, revision)?;
-    // Each owning branch with the failures (command, its files there, excerpt) it repairs.
-    let mut grouped: BTreeMap<String, Vec<(Value, Vec<String>, String)>> = BTreeMap::new();
-    let mut routes = Vec::new();
-    for (check, seen) in &product {
-        let files = failing_files(&output(seen), &roots(db, task, check)?);
-        if files.is_empty() {
-            return unrouted_tx(
-                db,
-                task,
-                revision,
-                event,
-                "no_failing_file",
-                json!({"argv":check["argv"]}),
-            );
-        }
-        let Some(owners) = graph.verification_owners(&files) else {
-            return unrouted_tx(
-                db,
-                task,
-                revision,
-                event,
-                "unowned_files",
-                json!({"argv":check["argv"],"files":files}),
-            );
+    let (_, graph) = super::review::RepairGraph::load(db, task, revision)?;
+    let mut checks = Vec::new();
+    for (check, seen) in &diagnostics {
+        let roots = roots(db, task, check)?;
+        let files = failing_files(&output(seen), &roots);
+        let signature = failure_signature(seen, &roots);
+        let base_match =
+            !signature.is_empty() && also_failed_on_base(db, task, &check["argv"], &signature)?;
+        checks.push(json!({
+            "argv":check["argv"],"receipt_ref":check["receipt_ref"],
+            "exit_code":check["exit_code"],"files":files,
+            "excerpt":excerpt(verification,&check["argv"],seen),
+            "hint":classify(seen),"matching_base_failure":base_match,
+            "covered_by_plan":graph.verification_owners(&files).is_some(),
+        }));
+    }
+    let (reason, mut detail) = if checks.len() == 1 {
+        let check = checks.remove(0);
+        let reason = if check["files"].as_array().is_some_and(Vec::is_empty) {
+            NO_FAILING_FILE
+        } else if check["covered_by_plan"] == false {
+            UNOWNED_FILES
+        } else {
+            "coordinator_diagnosis"
         };
-        let text = excerpt(verification, &check["argv"], seen);
-        routes.push(
-            json!({"argv":check["argv"],"files":files,"nodes":owners.keys().collect::<Vec<_>>()}),
-        );
-        for (node, owned) in owners {
-            grouped.entry(node.to_owned()).or_default().push((
-                check["argv"].clone(),
-                owned,
-                text.clone(),
-            ));
-        }
-    }
-    let cycle: i64 = db.query_row(
-        "SELECT review_cycle FROM runtime_tasks WHERE task_id=?",
-        [task],
-        |r| r.get(0),
-    )?;
-    for node in grouped.keys() {
-        let fix = format!("_fix_{cycle}_{node}");
-        let exists: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM runtime_nodes WHERE task_id=? AND revision=? AND node_id=?)",
-            (task, revision, &fix),
-            |r| r.get(0),
-        )?;
-        if exists {
-            return unrouted_tx(
-                db,
-                task,
-                revision,
-                event,
-                "repair_node_exists",
-                json!({"node":fix}),
-            );
-        }
-    }
-    let attempt = product
-        .iter()
-        .map(|(check, _)| attempts(&check["argv"]))
-        .max()
-        .unwrap_or(0)
-        + 1;
-    let mut fixes = Vec::new();
-    for (node, items) in &grouped {
-        let fix = format!("_fix_{cycle}_{node}");
-        let (role, scope) = graph.branch(node)?;
-        let mut dependencies = vec![node.clone()];
-        dependencies.extend(graph.dependencies(node, cycle, &grouped));
-        let mut objective = String::from(
-            "The runtime's final verification of this revision failed after the review approved it. Repair the failure within your assigned scope:\n",
-        );
-        let mut files = Vec::new();
-        for (argv, owned, text) in items {
-            let command = argv
-                .as_array()
-                .map(|parts| {
-                    parts
-                        .iter()
-                        .map(|p| p.as_str().unwrap_or_default())
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                })
-                .unwrap_or_default();
-            objective.push_str(&format!(
-                "- Command: {command}\n  Failing files in your scope: {}\n  Failure excerpt:\n{}\n",
-                owned.join(", "),
-                text.lines()
-                    .map(|line| format!("    {line}"))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            ));
-            files.extend(owned.iter().cloned());
-        }
-        objective.push_str(
-            "\nFind the cause from the excerpt, fix it, and run the failing test or check itself before reporting. Leave unrelated issues alone and report any required change outside your scope. In your report, list every changed project-relative path and your verification. The runtime reruns the failed commands first, then the full verification.\n",
-        );
-        db.execute(
-            "INSERT INTO runtime_nodes(task_id,revision,node_id,role,objective,dependencies_json,scope_json,stage,status)
-             VALUES (?,?,?,'worker-general',?,?,?,'execution','pending')",
-            (task, revision, &fix, objective, json!(dependencies).to_string(), json!(scope).to_string()),
-        )?;
-        let routing = super::review::repair_routing(
-            &plan,
-            node,
-            role,
-            scope,
-            &files,
-            "runtime_verification_repair",
-        );
-        super::plan::record_node_routing_tx(db, task, &fix, &routing)?;
-        fixes.push(fix);
-    }
-    let commands: Vec<Value> = product.iter().map(|(c, _)| c["argv"].clone()).collect();
-    let mut rerun_first = commands.clone();
-    for argv in pending_infrastructure {
-        if !rerun_first.contains(&argv) {
-            rerun_first.push(argv);
-        }
-    }
-    // The re-review that follows covers the repair, not the same review problem coming
-    // back: the review cycle counter restarts like a review raising a new problem.
-    event_tx(
-        db,
-        task,
-        "REVIEW_CYCLE_RESET",
-        json!({"review":Value::Null,"revision":revision,"base":cycle,"reason":"verification_repair"}),
-    )?;
-    let key = loop_guard::key(
-        "verification_repair",
-        "",
-        &commands
-            .iter()
-            .map(Value::to_string)
-            .collect::<Vec<_>>()
-            .join("|"),
-    );
-    event_tx(
-        db,
-        task,
-        ASSIGNED,
-        json!({"revision":revision,"verification_event":event,"attempt":attempt,
-            "limit":MAX_TARGETED_REPAIRS,"fixes":fixes,"commands":commands,
-            "rerun_first":rerun_first,"routes":routes,"key":key}),
-    )?;
-    domain::state_tx(db, task, TaskState::Executing, None)?;
-    Ok(true)
+        (reason, check)
+    } else {
+        ("coordinator_diagnosis", json!({"checks":checks}))
+    };
+    detail["pending_infrastructure"] = json!(pending_infrastructure);
+    unrouted_tx(db, task, revision, event, reason, detail)
 }
 
 /// The commands the next verification of the current revision runs first: those of
@@ -1043,7 +959,12 @@ pub fn history(db: &Connection, task: &str) -> CoreResult<Vec<Value>> {
                 _ if v["reason"] == "verifier_broken" => {
                     json!({"event":id,"type":kind,"verification_event":v["verification_event"],
                     "reason":v["reason"],"commands":v["detail"]["commands"],
-                    "instruction":v["detail"]["instruction"]})
+                    "instruction":"The base comparison found the same failure. Determine the cause from the evidence before choosing a repair."})
+                }
+                _ if diagnosis_instruction(v["reason"].as_str().unwrap_or_default()).is_some() => {
+                    json!({"event":id,"type":kind,"verification_event":v["verification_event"],
+                    "reason":v["reason"],"detail":v["detail"],
+                    "instruction":diagnosis_instruction(v["reason"].as_str().unwrap_or_default())})
                 }
                 _ => json!({"event":id,"type":kind,"verification_event":v["verification_event"],
                     "reason":v["reason"]}),
@@ -1149,7 +1070,7 @@ mod tests {
     }
 
     #[test]
-    fn an_assertion_compile_error_or_mixed_failure_is_a_product_failure() {
+    fn an_assertion_compile_error_or_mixed_failure_is_not_a_deadline() {
         let assertion = "test pins::tests::consistent ... FAILED\n\
             thread 'pins::tests::consistent' (1) panicked at crates/cortex-xtask/src/pins.rs:418:9:\n\
             assertion `left == right` failed\n";
@@ -1170,16 +1091,19 @@ mod tests {
     #[test]
     fn a_failed_command_is_classified_by_what_its_output_shows() {
         let test = "test a::b ... FAILED\nthread 'a::b' (1) panicked at src/a.rs:1:1:\nassertion `left == right` failed\n";
-        assert_eq!(classify(&observed(101, test)), Some("test_failure"));
+        assert_eq!(classify(&observed(101, test)), Some("named_test"));
         let vitest = " FAIL  tests/ui.test.ts > suite > case\nAssertionError: expected 1 to be 2\n";
-        assert_eq!(classify(&observed(1, vitest)), Some("test_failure"));
-        // A suite-level failure and a compile error are product failures.
+        assert_eq!(classify(&observed(1, vitest)), Some("named_test"));
+        // The presence of a test marker suffices to leave diagnosis to the worker.
         let suite =
             " FAIL  tests/ui.test.ts [ tests/ui.test.ts ]\nError: Failed to resolve import\n";
-        assert_eq!(classify(&observed(1, suite)), Some("product"));
+        assert_eq!(classify(&observed(1, suite)), Some("named_test"));
         let compile = "error[E0308]: mismatched types\n  --> src/lib.rs:3:5\ntest x ... FAILED\n";
-        assert_eq!(classify(&observed(101, compile)), Some("product"));
-        assert_eq!(classify(&observed(1, "lint failed\n")), Some("product"));
+        assert_eq!(classify(&observed(101, compile)), Some("named_test"));
+        assert_eq!(
+            classify(&observed(1, "lint failed\n")),
+            Some("command_failed")
+        );
         // Wall-clock limits.
         assert_eq!(classify(&observed(124, "")), Some("timeout"));
         assert_eq!(
@@ -1216,7 +1140,7 @@ mod tests {
             "thread 'unrelated_failure' panicked at src/a.rs:1:1:\n",
             "assertion `left == right` failed\n",
         );
-        assert_eq!(classify(&observed(101, named_marker)), Some("test_failure"));
+        assert_eq!(classify(&observed(101, named_marker)), Some("named_test"));
         // Passes, truncated output and environmental failures are not classified.
         assert_eq!(classify(&observed(0, "")), None);
         let mut truncated = observed(101, test);
@@ -1226,8 +1150,8 @@ mod tests {
             classify(&json!({"complete":false,"failure":"program_not_found"})),
             None
         );
-        // Reruns cover everything except a product failure.
-        assert_eq!(rerun_class(&observed(101, test)), Some("test_failure"));
+        // Only technical signals allow an automatic rerun.
+        assert_eq!(rerun_class(&observed(101, test)), None);
         assert_eq!(rerun_class(&observed(137, "")), Some("memory_pressure"));
         assert_eq!(rerun_class(&observed(1, "lint failed\n")), None);
     }

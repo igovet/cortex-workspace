@@ -119,13 +119,13 @@ pub(crate) fn state(root: &Path, path: &str, budget: &mut u64) -> Option<String>
     if !kind.is_file() {
         return Some(format!("special:{:o}", meta.mode()));
     }
-    if meta.nlink() != 1 {
+    if meta.nlink() != 1 || meta.len() > *budget {
         return None;
     }
     let folder = crate::native_project::open_project_root(root).ok()?;
     let file = crate::native_project::openat(&folder, path, libc::O_RDONLY).ok()?;
     let mut hasher = Sha256::new();
-    let mut reader = file.take(*budget + 1);
+    let mut reader = file.take(meta.len().checked_add(1)?);
     let mut buffer = [0u8; 65536];
     let mut read = 0u64;
     loop {
@@ -134,6 +134,9 @@ pub(crate) fn state(root: &Path, path: &str, budget: &mut u64) -> Option<String>
             break;
         }
         read += n as u64;
+        // Even a failed proof consumed these bytes. A growing or replaced
+        // file must not restore the full allowance for every later path.
+        *budget = budget.saturating_sub(n as u64);
         hasher.update(&buffer[..n]);
     }
     let unchanged = |observed: &std::fs::Metadata| {
@@ -153,13 +156,12 @@ pub(crate) fn state(root: &Path, path: &str, budget: &mut u64) -> Option<String>
             meta.ctime_nsec(),
         )
     };
-    if read > *budget
+    if read != meta.len()
         || !unchanged(&reader.get_ref().metadata().ok()?)
         || !unchanged(&at.symlink_metadata().ok()?)
     {
         return None;
     }
-    *budget -= read;
     Some(format!(
         "file:{:o}:{:x}",
         meta.mode() & 0o777,
@@ -328,6 +330,24 @@ pub(crate) fn binding_at_submission(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_entries_leave_the_budget_for_smaller_files() {
+        let root = std::env::temp_dir().join(crate::native_effects::identity().unwrap());
+        std::fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        std::fs::write(root.join("large"), b"abcd").unwrap();
+        std::fs::write(root.join("small"), b"abc").unwrap();
+        let mut budget = 3;
+        assert_eq!(state(&root, "large", &mut budget), None);
+        assert_eq!(budget, 3);
+        assert!(state(&root, "small", &mut budget)
+            .unwrap()
+            .starts_with("file:"));
+        assert_eq!(budget, 0);
+        assert_eq!(state(&root, "small", &mut budget), None);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     fn git(root: &Path, args: &[&str]) {
         assert!(std::process::Command::new("git")

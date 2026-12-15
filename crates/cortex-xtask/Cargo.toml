@@ -10,10 +10,11 @@ description = "Python-free build, generation and packaging toolchain for Cortex.
 name = "cortex-xtask"
 path = "src/main.rs"
 
-# Deliberately minimal and exactly pinned: JSON handling is in-tree because the
-# generators need Python-compatible key order and formatting, which serde_json's
-# feature-unified Map cannot provide without changing every other workspace member.
+# JSON handling for generators stays in-tree for Python-compatible formatting.
+# Installed-package evidence uses the same bound, read-only store as Workspace.
 [dependencies]
+cortex-core = { path = "../cortex-core" }
+rusqlite = { version = "=0.42.0", default-features = false }
 ed25519-dalek = "=3.0.0"
 zeroize = "=1.9.2"
 sha2 = "=0.10.9"

@@ -579,8 +579,8 @@ pub fn confirm_active_tx(
     reply: i64,
 ) -> CoreResult<bool> {
     use rusqlite::OptionalExtension;
-    let evidence: Option<(i64, i64, String)> = db.query_row(
-        "SELECT h.id, c.id, transcript.text
+    let evidence: Option<(i64, i64, String, i64, String)> = db.query_row(
+        "SELECT h.id, c.id, transcript.session_id, transcript.seq, transcript.text
          FROM runtime_events s
          JOIN runtime_events h ON h.task_id=s.task_id AND h.type='NATIVE_ACTIVE_STEER_HANDOFF'
              AND h.id=json_extract(s.payload_json,'$.handoff')
@@ -604,11 +604,12 @@ pub fn confirm_active_tx(
              AND EXISTS(SELECT 1 FROM runtime_events a WHERE a.task_id=s.task_id
                  AND a.type='NATIVE_ACTIVE_STEER_CHANNEL' AND a.id<h.id
                  AND json_extract(a.payload_json,'$.channel_id')=?3)",
-        (task, reply, channel), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        (task, reply, channel), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
     ).optional()?;
-    let Some((handoff, chunk, text)) = evidence else {
+    let Some((handoff, chunk, session, seq, text)) = evidence else {
         return Ok(false);
     };
+    let text = crate::store::journal::resolve(db, &session, seq, "text", text)?;
     if text.trim().is_empty() {
         return Ok(false);
     }
@@ -638,9 +639,8 @@ pub fn confirm_active_tx(
                 |r| r.get::<_, bool>(0),
             )?;
         if in_turn && !unresolved {
-            // Reopening one completed producer changes its scheduling even
-            // when the plan JSON is unchanged. An invalidation without a
-            // previous execution does not prove that any work was reopened.
+            // Older invalidations requeued the producer without changing the
+            // plan JSON. Require the previous execution for that receipt.
             let action: bool = db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM runtime_events a WHERE a.task_id=?1 AND a.id>?2 AND a.id<?3
                     AND a.actor='runtime' AND json_extract(a.payload_json,'$.source_request')=?4
@@ -911,12 +911,12 @@ pub fn guidance_prompt(messages: &[Value]) -> String {
     let coordination = messages.iter().any(|m| m["coordination_required"] == true);
     let mut out = if boundary {
         format!("{BOUNDARY_HEADER} (oldest first; they are also retained in the capsule). \
-Running work was not stopped for them. Apply them now: if one changes the work, submit a new plan through plan_submit; \
+Running work was not stopped for them. Apply them now: if one changes the work, revise the remaining work through plan_submit while planning; \
 an explicit `deny-write:` path is already enforced by the runtime.")
     } else {
         String::from("Owner input (oldest first; also retained in the capsule):")
     };
-    out.push_str(" Use a confirmed scope reduction in the capsule to submit the replacement plan. If an owner message removes work and the exact exclusions still need confirmation, use the scope reduction form of user_question_request.");
+    out.push_str(" Use a confirmed scope reduction in the capsule to revise the current plan. If an owner message removes work and the exact exclusions still need confirmation, use the scope reduction form of user_question_request.");
     if coordination {
         out.push_str(" Some live-steering messages were answered in chat without a structured plan or worker action. They are delivered history, not evidence of a change: decide once at this ordinary coordinator boundary whether each requires an amendment or is informational, and do not replan solely because this notice is present.");
     }

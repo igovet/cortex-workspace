@@ -485,33 +485,29 @@ async fn a_timing_deadline_failure_is_rerun_once_and_passes_without_a_replan() {
     close(h).await;
 }
 
-/// A test that fails once and passes on the runtime's rerun is a flaky test: the rerun
-/// runs alone, the flake is recorded with both receipts and its scenarios, and the
-/// verification passes without a repair cycle or a replan.
+/// A second invocation would pass. Only QA can choose that diagnostic, and a
+/// diagnostic alone cannot discharge the original failed verification.
 #[tokio::test]
-async fn a_failing_test_that_passes_on_the_rerun_is_recorded_as_flaky_and_opens_no_repair() {
+async fn intermittent_assertion_stays_failed_until_qa_chooses_a_diagnostic() {
     let p = Project::new("flakytest");
     let (h, o, s) = verifying(&p, "flakytest").await;
     reconcile(&h, &o).await;
     if sandbox_ran(&s) {
-        assert_eq!(count(&s, "VERIFICATION_RERUN"), 1);
-        let rerun = latest(&s, "VERIFICATION_RERUN");
-        assert_eq!(rerun["class"], "test_failure");
-        assert_eq!(rerun["exclusive"], true);
-        assert_eq!(count(&s, "VERIFICATION_FLAKY_TEST"), 1);
-        let flaky = latest(&s, "VERIFICATION_FLAKY_TEST");
-        assert_eq!(flaky["argv"], json!(["/bin/sh", "check.sh", "flakytest"]));
-        assert_eq!(flaky["first_receipt"], rerun["first_receipt"]);
-        assert_ne!(flaky["first_receipt"], flaky["rerun_receipt"]);
-        assert!(flaky["scenarios"][0]
-            .as_str()
-            .unwrap()
-            .contains("tests::timing"));
-        assert_eq!(count(&s, "VERIFICATION_PASSED"), 1);
-        assert_eq!(count(&s, "VERIFICATION_FAILED"), 0);
+        assert!(p.0.join("state/flaky").exists());
+        assert_eq!(count(&s, "NATIVE_COMMAND_STARTED"), 1);
+        assert_eq!(count(&s, "VERIFICATION_RERUN"), 0);
+        assert_eq!(count(&s, "VERIFICATION_FLAKY_TEST"), 0);
+        assert_eq!(count(&s, "VERIFICATION_PASSED"), 0);
+        assert_eq!(count(&s, "VERIFICATION_FAILED"), 1);
         assert_eq!(count(&s, "VERIFICATION_REPAIR_ASSIGNED"), 0);
         assert_eq!(count(&s, "VERIFIER_BASE_CHECKED"), 0);
-        assert_ne!(state(&s), "PLANNING");
+        let detail = latest(&s, "VERIFICATION_REPAIR_UNROUTED");
+        assert_eq!(
+            detail["detail"]["receipt_ref"],
+            latest(&s, "NATIVE_COMMAND_STARTED")["ref"]
+        );
+        assert_eq!(detail["detail"]["exit_code"], 101);
+        assert_eq!(state(&s), "PLANNING");
     }
     close(h).await;
 }
@@ -540,63 +536,46 @@ fn nodes(s: &Store) -> Vec<(String, String)> {
     .unwrap()
 }
 
-/// An assertion failure in a file of branch `work` goes back to `work` only, as a
-/// targeted repair of the same revision with the command and the failure excerpt in
-/// its objective, not as a new plan.
+/// An owned path in the test output is evidence for the coordinator only.
 #[tokio::test]
-async fn an_assertion_failure_in_an_owned_file_is_repaired_by_that_branch_only() {
+async fn an_owned_assertion_failure_returns_the_receipt_without_dispatching_a_writer() {
     let p = Project::new("owned");
     let (h, o, s) = verifying(&p, "owned").await;
     two_branches(&s, json!([["/bin/sh", "check.sh", "owned"]]));
     let _ = h.advance("t".into(), o.clone()).await;
     if sandbox_ran(&s) {
         assert_eq!(count(&s, "VERIFICATION_FAILED"), 1);
-        // A failing test is rerun once, alone; its repeat failure counts.
-        assert_eq!(count(&s, "VERIFICATION_RERUN"), 1);
-        let rerun = latest(&s, "VERIFICATION_RERUN");
-        assert_eq!(rerun["class"], "test_failure");
-        assert_eq!(rerun["exclusive"], true);
+        assert_eq!(count(&s, "VERIFICATION_RERUN"), 0);
         assert_eq!(count(&s, "VERIFICATION_FLAKY_TEST"), 0);
         assert_eq!(
             latest(&s, "VERIFICATION_FAILED")["failure_classes"][0]["class"],
-            "test_failure"
+            "named_test"
         );
-        // No Git base is recorded for this checkout: the base check is recorded as not
-        // made, never as a pass, and the failure takes the normal repair route.
-        let checked = latest(&s, "VERIFIER_BASE_CHECKED");
-        assert_eq!(checked["verdict"], "not_checked");
-        assert_eq!(checked["reason"], "no_recorded_base");
-        assert_eq!(count(&s, "VERIFIER_BASE_CHECKED"), 1);
+        assert_eq!(count(&s, "VERIFIER_BASE_CHECKED"), 0);
         assert_eq!(count(&s, "VERIFIER_BROKEN"), 0);
-        assert_eq!(count(&s, "VERIFICATION_REPAIR_ASSIGNED"), 1);
-        let repair = latest(&s, "VERIFICATION_REPAIR_ASSIGNED");
-        assert_eq!(repair["fixes"], json!(["_fix_0_work"]), "{repair}");
-        assert_eq!(repair["attempt"], 1);
+        assert_eq!(count(&s, "VERIFICATION_REPAIR_ASSIGNED"), 0);
+        assert!(nodes(&s).iter().all(|(id, _)| !id.starts_with("_fix_")));
+        let context = s
+            .read(|db| cortex_core::recovery_context::snapshot(db, "t"))
+            .unwrap();
+        let failure = &context["verification_failure"];
+        let diagnosis = &failure["targeted_repairs"][0];
+        assert_eq!(diagnosis["verification_event"], failure["event"]);
+        assert_eq!(diagnosis["reason"], "coordinator_diagnosis");
+        let detail = &diagnosis["detail"];
+        assert_eq!(detail["argv"], json!(["/bin/sh", "check.sh", "owned"]));
+        assert_eq!(detail["files"], json!(["src/a.rs"]));
         assert_eq!(
-            repair["rerun_first"],
-            json!([["/bin/sh", "check.sh", "owned"]])
+            detail["receipt_ref"],
+            latest(&s, "VERIFICATION_FAILED")["checks"][0]["receipt_ref"]
         );
-        assert_eq!(repair["routes"][0]["files"], json!(["src/a.rs"]));
-        let fixes: Vec<_> = nodes(&s)
-            .into_iter()
-            .filter(|(id, _)| id.starts_with("_fix_"))
-            .collect();
-        assert_eq!(fixes.len(), 1, "{fixes:?}");
-        assert_eq!(fixes[0].0, "_fix_0_work");
-        assert!(
-            fixes[0].1.contains("/bin/sh check.sh owned"),
-            "{}",
-            fixes[0].1
-        );
-        assert!(
-            fixes[0].1.contains("assertion failed: left == right"),
-            "{}",
-            fixes[0].1
-        );
-        assert!(fixes[0].1.contains("src/a.rs"), "{}", fixes[0].1);
+        assert!(detail["excerpt"]
+            .as_str()
+            .unwrap()
+            .contains("assertion failed: left == right"));
         assert_eq!(count(&s, "PLAN_ACCEPTED"), 0);
         assert_eq!(count(&s, "AUTOMATIC_CONTINUATION"), 0);
-        assert_ne!(state(&s), "PLANNING");
+        assert_eq!(state(&s), "PLANNING");
     }
     close(h).await;
 }
@@ -636,9 +615,11 @@ async fn after_a_repair_the_failed_command_runs_first_and_a_repeat_stops_the_run
         assert_eq!(failed["checks"].as_array().unwrap().len(), 1, "{failed}");
         assert_eq!(failed["checks"][0]["argv"], owned);
         assert_eq!(failed["unresolved_commands"], json!([owned, pass]));
-        let repair = latest(&s, "VERIFICATION_REPAIR_ASSIGNED");
-        assert_eq!(repair["attempt"], 2, "{repair}");
-        assert_eq!(count(&s, "VERIFICATION_REPAIR_ASSIGNED"), 2);
+        assert_eq!(count(&s, "VERIFICATION_REPAIR_ASSIGNED"), 1);
+        let diagnosis = latest(&s, "VERIFICATION_REPAIR_UNROUTED");
+        assert_eq!(diagnosis["reason"], "coordinator_diagnosis");
+        assert_eq!(diagnosis["detail"]["argv"], owned);
+        assert_eq!(state(&s), "PLANNING");
     }
     close(h).await;
 }

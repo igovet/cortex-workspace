@@ -1,6 +1,6 @@
 //! Audits the exact successful skill body selected for return by the gateway.
 use cortex_core::{
-    channels::{self, Credential, Identity},
+    channels::{Credential, Identity},
     lifecycle, CoreError, CoreResult,
 };
 use rusqlite::{OptionalExtension, Transaction};
@@ -99,44 +99,42 @@ fn scoped(c: &Credential, i: &Identity, mut skill: Value, delivery: &str) -> Val
     skill
 }
 
+/// Called with the live identity from `write_channel_receipt` after the
+/// caller compares it to the identity that selected the delivered body.
 pub(super) fn record(
     db: &Transaction<'_>,
     c: &Credential,
-    expected: &Identity,
+    i: &Identity,
     actions: Vec<Delivery>,
 ) -> CoreResult<()> {
-    let i = channels::authenticate(db, &c.channel_id, c.secret(), true)?;
-    if &i != expected {
-        return Err(CoreError::Refused("channel_identity_changed"));
-    }
     for action in actions {
         match action {
             Delivery::Inline(skill) => {
-                let receipt = scoped(c, &i, skill, "inline");
+                let receipt = scoped(c, i, skill, "inline");
                 let key = format!(
                     "native-skill:inline:{}",
                     crate::native_project::digest(&serde_json::to_vec(&receipt)?)
                 );
-                append(db, c, &i, &key, "NATIVE_SKILL_DELIVERED", &receipt)?;
+                append(db, c, i, &key, "NATIVE_SKILL_DELIVERED", &receipt)?;
             }
             Delivery::Deferred { skill, output } => {
                 let output_id = output["large_output_id"]
                     .as_str()
                     .ok_or(CoreError::Refused("skill_delivery_invalid_output"))?;
-                let mut receipt = scoped(c, &i, skill, "deferred");
+                let mut receipt = scoped(c, i, skill, "deferred");
                 receipt["large_output_id"] = json!(output_id);
                 receipt["output_sha256"] = output["result_sha256"].clone();
                 receipt["output_bytes"] = output["byte_count"].clone();
                 append(
                     db,
                     c,
-                    &i,
+                    i,
                     &format!("native-skill:offer:{output_id}"),
                     "NATIVE_SKILL_DEFERRED",
                     &receipt,
                 )?;
             }
-            Delivery::Readback(output) => readback(db, c, &i, &output)?,
+            Delivery::Readback(output) => readback(db, c, i, &output)?,
         }
     }
     Ok(())

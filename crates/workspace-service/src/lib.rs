@@ -382,6 +382,24 @@ fn writable(path: &Path) -> bool {
         .is_ok_and(|path| unsafe { libc::access(path.as_ptr(), libc::W_OK) } == 0)
 }
 impl Service {
+    /// Connection-local failure injection for the native integration harness.
+    /// No socket or machine operation exposes this executor.
+    #[cfg(any(
+        debug_assertions,
+        feature = "restart-census",
+        feature = "test-observations"
+    ))]
+    #[doc(hidden)]
+    pub async fn fixture_writer(
+        &self,
+        project: &str,
+    ) -> Arc<cortex_core::store::executor::StoreExecutor> {
+        self.state.lock().await.native[project]
+            .host
+            .executor
+            .clone()
+    }
+
     pub async fn bind(config: Config) -> io::Result<Arc<Self>> {
         Self::bind_with_mode(config, false).await
     }
@@ -1305,6 +1323,9 @@ impl Service {
     /// Owner files travel as saved references (`product.attachment`). Core and the engine
     /// prompt get the bodies read here, at this moment; inline bytes are refused here.
     async fn resolved_attachments(&self, mut value: Value) -> io::Result<Value> {
+        if !machine::attachment_files::needs_resolution(&value) {
+            return Ok(value);
+        }
         let state = self.config.state_dir.clone();
         tokio::task::spawn_blocking(move || {
             machine::attachment_files::resolve_all(&state, &mut value)

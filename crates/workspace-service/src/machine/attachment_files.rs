@@ -235,6 +235,18 @@ pub fn resolve(state: &Path, items: &Value) -> Result<Value> {
     }
     Ok(json!(out))
 }
+/// A nonempty `attachments` list needs validation and may read saved files.
+pub(crate) fn needs_resolution(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => map.iter().any(|(key, value)| match value {
+            Value::Array(items) if key == "attachments" => !items.is_empty(),
+            other => needs_resolution(other),
+        }),
+        Value::Array(items) => items.iter().any(needs_resolution),
+        _ => false,
+    }
+}
+
 /// Every `attachments` list in a command resolved to inline bodies for Core.
 pub fn resolve_all(state: &Path, value: &mut Value) -> Result<()> {
     fn resolve_tree(

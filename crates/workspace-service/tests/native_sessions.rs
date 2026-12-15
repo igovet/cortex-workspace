@@ -12,6 +12,8 @@ mod orch_metrics;
 mod outside_restart;
 #[path = "../../cortex-engine/src/bin/fake-engine.rs"]
 mod peer;
+#[path = "support/qa_handoff.rs"]
+mod qa_handoff;
 #[allow(dead_code)]
 #[path = "support/scratch.rs"]
 mod scratch;
@@ -42,12 +44,23 @@ mod fixture_choices;
 
 use cortex_core::{
     lifecycle::{domain, runtime::RuntimeAction},
-    OpenMode, ProjectKey, Store, StoreChannel, TaskState,
+    store::journal,
+    CoreResult, OpenMode, ProjectKey, Store, StoreChannel, TaskState,
 };
 use cortex_engine::environment::{CodexLauncher, EngineKind, LaunchSpec};
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, os::unix::fs::DirBuilderExt, path::PathBuf, time::Duration};
 use workspace_service::native_sessions::{NativeHost, SessionRole, SessionRoute};
+
+// History queries select session_id, seq and the stored body in that order.
+fn history_body(
+    db: &rusqlite::Connection,
+    row: &rusqlite::Row<'_>,
+    kind: &str,
+) -> CoreResult<String> {
+    let session: String = row.get(0)?;
+    journal::resolve(db, &session, row.get(1)?, kind, row.get(2)?)
+}
 
 struct Project(PathBuf);
 impl Project {
@@ -487,10 +500,14 @@ async fn approved_workspace_drafts_through_engine_and_relay() {
     };
     let notices = || -> Vec<String> {
         s.read(|db| {
-            let mut q = db.prepare("SELECT json_extract(update_json,'$.text') FROM host_updates WHERE session_id='host'
+            let mut q = db.prepare("SELECT session_id,seq,update_json FROM host_updates WHERE session_id='host'
                 AND json_extract(update_json,'$.sessionUpdate')='workspace_runtime_notice' ORDER BY seq")?;
-            let rows = q.query_map([], |r| r.get(0))?.collect::<Result<Vec<String>, _>>()?;
-            Ok(rows)
+            let rows = q.query_and_then([], |row| {
+                let raw = history_body(db, row, "update")?;
+                let notice: Value = serde_json::from_str(&raw)?;
+                Ok(notice["text"].as_str().expect("runtime notice text").to_owned())
+            })?;
+            rows.collect()
         }).unwrap()
     };
     async fn check(
@@ -7253,6 +7270,65 @@ async fn worker_question_answer_exact_delivery_and_native_denial() {
         println!("worker consultation coordinator_answer assignment={assignment} proposal={proposal} event={resolved}");
         Ok(())
     }).unwrap();
+    // A worker's recommendation cannot settle a new decision. Exercise single,
+    // batched and permission-sensitive proposals through the dispatched tools.
+    let technical = json!({"decision_kind":"technical","recommended":1,
+        "question":"Run every test now?","options":["Run everything","Start with unit tests"]});
+    let another = json!({"decision_kind":"technical","recommended":1,
+        "question":"Run the UI suite first?","options":["UI first","Unit tests first"]});
+    for (key, mut args) in [
+        ("technical", technical.clone()),
+        ("batch-technical", json!({"questions":[technical,another]})),
+        (
+            "sensitive",
+            json!({"decision_kind":"technical","recommended":1,
+            "question":"Install dependencies using sudo?","options":["Install","Use existing tools"]}),
+        ),
+    ] {
+        args["request_key"] = json!(key);
+        let answer = "Use existing tools and start with unit tests.";
+        let prompt = format!(
+            "call:{}",
+            json!({
+                "name":"ask_question","arguments":args,
+                "__fixture_expect":{"/result/isError":false,
+                    "/result/structuredContent/status":"answered_by_coordinator",
+                    "/result/structuredContent/answer_source":"coordinator",
+                    "/result/structuredContent/answer":answer}
+            })
+        );
+        assert_eq!(
+            consult_worker_question_as(&p, &h, &o, "t", d.prompt(&prompt), Some(answer))
+                .await
+                .unwrap()
+                .stop_reason,
+            "end_turn"
+        );
+        assert_eq!(d.prompt(&prompt).await.unwrap().stop_reason, "end_turn");
+    }
+    s.read(|db| {
+        for (kind, expected) in [
+            ("WORKER_QUESTION_CONSULTATION_REQUESTED", 4),
+            ("WORKER_QUESTION_CONSULTATION_SETTLED", 4),
+            ("OWNER_QUESTION_DECIDED_BY_RUNTIME", 0),
+        ] {
+            assert_eq!(
+                db.query_row(
+                    "SELECT count(*) FROM runtime_events WHERE task_id='t' AND type=?",
+                    [kind],
+                    |r| r.get::<_, i64>(0)
+                )?,
+                expected
+            );
+        }
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM pending_questions", [], |r| r
+                .get::<_, i64>(0))?,
+            0
+        );
+        Ok(())
+    })
+    .unwrap();
     let q = call(
         "ask_question",
         json!({"recommended":2,"question":"Which output?","options":["Detailed","Brief"],"request_key":"question"}),
@@ -9049,6 +9125,108 @@ async fn result_failure_and_review_refusal_are_not_acceptance() {
     }
 }
 
+async fn reconcile_verified_work(
+    p: &Project,
+    h: &NativeHost,
+    task: &str,
+    owner: &cortex_core::ownership::OwnerEpoch,
+    step: Value,
+    text: &str,
+) -> Value {
+    assert_eq!(step["state"], "RECONCILING", "{step}");
+    let coordinator = h
+        .dispatch(
+            task.into(),
+            owner.clone(),
+            SessionRole::Coordinator,
+            p.route(),
+        )
+        .await
+        .unwrap();
+    coordinator
+        .prompt(&call("synthesis_submit", json!({"text":text})))
+        .await
+        .unwrap();
+    coordinator.shutdown().await.unwrap();
+    let completed = h.advance(task.into(), owner.clone()).await.unwrap();
+    assert_eq!(completed["state"], "COMPLETED", "{completed}");
+    completed
+}
+
+/// Authorize the exact review split through a dispatched coordinator session.
+async fn choose_review_repair(
+    p: &Project,
+    h: &NativeHost,
+    task: &str,
+    owner: &cortex_core::ownership::OwnerEpoch,
+    stopped: Value,
+    expected: &[&str],
+    reason: &str,
+) -> Value {
+    use cortex_core::lifecycle::automatic::{self, ConsultationAdmission, ConsultationDecision};
+    assert_eq!(stopped["state"], "RECOVERING", "{stopped}");
+    assert_eq!(stopped["assignments"], json!([]));
+    let (event, request) = p
+        .store()
+        .write(|db| {
+            let owed = automatic::owed(db, task)?.expect("pending review decision");
+            assert_eq!(
+                owed.evidence["reason"],
+                "review_findings_require_coordinator"
+            );
+            let packet = &owed.evidence["review_recovery"];
+            let nodes: Vec<_> = packet["assignments"]
+                .as_array()
+                .expect("offered repair split")
+                .iter()
+                .map(|job| job["node"].as_str().unwrap())
+                .collect();
+            assert_eq!(nodes, expected);
+            if expected.is_empty() {
+                assert_eq!(packet["evidence_nodes"], json!(["a"]));
+            }
+            assert!(automatic::resume_tx(db, task, owed.event)?.is_none());
+            let ConsultationAdmission::Run(admission) =
+                automatic::admit_consultation_tx(db, task, owed.event)?
+            else {
+                panic!("review decision unavailable")
+            };
+            Ok((owed.event, format!("stop:{}:{admission}", owed.event)))
+        })
+        .unwrap();
+    let coordinator = h
+        .dispatch(
+            task.into(),
+            owner.clone(),
+            SessionRole::TechnicalRecovery {
+                request,
+                action: "retry".into(),
+            },
+            p.route(),
+        )
+        .await
+        .unwrap();
+    coordinator
+        .prompt(&call(
+            cortex_core::channels::TECHNICAL_RECOVERY_TOOL,
+            json!({"decision":"retry","strategy":"targeted_repair","reason":reason}),
+        ))
+        .await
+        .unwrap();
+    coordinator.shutdown().await.unwrap();
+    p.store()
+        .write(|db| {
+            automatic::finish_consultation_tx(db, task, event, ConsultationDecision::Retry)?;
+            let chosen = automatic::owed(db, task)?.expect("accepted review decision");
+            assert_eq!(chosen.evidence["strategy"], "targeted_repair");
+            let resumed = automatic::resume_tx(db, task, chosen.event)?.expect("authorized repair");
+            assert_eq!(resumed["resume"], "execution");
+            Ok(())
+        })
+        .unwrap();
+    h.advance(task.into(), owner.clone()).await.unwrap()
+}
+
 async fn native_plan_review_verification_journey(
     restart: bool,
     failing: bool,
@@ -9461,6 +9639,7 @@ async fn native_plan_review_verification_journey(
     review.shutdown().await.unwrap();
     let mut final_step = h.advance("journey".into(), o.clone()).await.unwrap();
     if fix {
+        final_step = choose_review_repair(&p, &h, "journey", &o, final_step, &["work"], "The reviewer rejected work.txt. Correct that file and have the reviewer verify the new bytes.").await;
         assert_eq!(final_step["state"], "EXECUTING");
         let worker = h
             .dispatch(
@@ -9506,30 +9685,19 @@ async fn native_plan_review_verification_journey(
         review.shutdown().await.unwrap();
         final_step = h.advance("journey".into(), o.clone()).await.unwrap();
     }
-    if final_step["state"] == "RECONCILING" {
-        // Repair history deliberately disables runtime-composed synthesis.
-        // Verification is not completion until a coordinator reconciles it.
-        assert!(!failing && !truncated);
+    if !failing && !truncated {
+        assert_eq!(final_step["state"], "RECONCILING", "{final_step}");
         assert_eq!(p.store().read(|db|Ok(db.query_row(
             "SELECT count(*) FROM runtime_tasks WHERE task_id='journey' AND synthesis IS NOT NULL",[],|r|r.get::<_,i64>(0))?)).unwrap(),0);
-        let coordinator = h
-            .dispatch(
-                "journey".into(),
-                o.clone(),
-                SessionRole::Coordinator,
-                p.route(),
-            )
-            .await
-            .unwrap();
-        coordinator
-            .prompt(&call(
-                "synthesis_submit",
-                json!({"text":"Reviewed repair and runtime verification reconciled."}),
-            ))
-            .await
-            .unwrap();
-        coordinator.shutdown().await.unwrap();
-        final_step = h.advance("journey".into(), o.clone()).await.unwrap();
+        final_step = reconcile_verified_work(
+            &p,
+            &h,
+            "journey",
+            &o,
+            final_step,
+            "Reviewed work and runtime verification reconciled.",
+        )
+        .await;
     }
     assert_eq!(
         final_step["state"],
@@ -9924,7 +10092,8 @@ async fn plain_folder_work(owner_finish: Option<bool>) -> bool {
             }
             Ok(())
         }).unwrap();
-    } else if final_step["state"] == "RECONCILING" {
+    } else {
+        assert_eq!(final_step["state"], "RECONCILING", "{final_step}");
         let coordinator = h
             .dispatch(
                 "plain".into(),
@@ -9970,16 +10139,41 @@ async fn plain_folder_work(owner_finish: Option<bool>) -> bool {
         assert_eq!(sqlite, 1);
         assert!(reports > 0);
         println!("scanned real Store, journal files and {reports} Markdown files");
-        p.store().read(|db|{
-            for event in ["NATIVE_WORKER_BRIEF_RETAINED","REVIEW_PACKET","PLAN_ACCEPTED","SYNTHESIS_SUBMITTED","VERIFICATION_PASSED"] {
-                let count:i64=db.query_row("SELECT count(*) FROM runtime_events WHERE task_id='plain' AND type=?",[event],|r|r.get(0))?;
-                assert!(count>0,"missing authenticated lifecycle event {event}");
-                println!("credential lifecycle {event}={count}");
-            }
-            let withheld:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM host_transcript WHERE text LIKE '%Message withheld by the credential check%')",[],|r|r.get(0))?;
-            assert!(withheld,"missing explicit notice for withheld coordinator message");
-            Ok(())
-        }).unwrap();
+        p.store()
+            .read(|db| {
+                for event in [
+                    "NATIVE_WORKER_BRIEF_RETAINED",
+                    "REVIEW_PACKET",
+                    "PLAN_ACCEPTED",
+                    "SYNTHESIS_SUBMITTED",
+                    "VERIFICATION_PASSED",
+                ] {
+                    let count: i64 = db.query_row(
+                        "SELECT count(*) FROM runtime_events WHERE task_id='plain' AND type=?",
+                        [event],
+                        |r| r.get(0),
+                    )?;
+                    assert!(count > 0, "missing authenticated lifecycle event {event}");
+                    println!("credential lifecycle {event}={count}");
+                }
+                let mut query = db.prepare("SELECT session_id,seq,text FROM host_transcript")?;
+                let mut rows = query.query([])?;
+                let mut withheld = false;
+                while let Some(row) = rows.next()? {
+                    if history_body(db, row, "text")?
+                        .contains("Message withheld by the credential check")
+                    {
+                        withheld = true;
+                        break;
+                    }
+                }
+                assert!(
+                    withheld,
+                    "missing explicit notice for withheld coordinator message"
+                );
+                Ok(())
+            })
+            .unwrap();
     }
     // The runtime never created a repository in the folder.
     assert!(std::fs::symlink_metadata(p.0.join(".git")).is_err());
@@ -10035,7 +10229,7 @@ async fn native_local_handoff_keeps_independent_branch() -> bool {
     // supported role (general) at the same plan revision. A read-only node may
     // only name scope that already exists, so the file is seeded.
     std::fs::write(p.0.join("a.txt"), "seed").unwrap();
-    let plan = json!({"tasks":[
+    let plan = json!({"review_policy":{"intermediate":true},"tasks":[
         {"id":"a","role":"explorer","objective":"Prepare the producer output","dependencies":[],"scope":["a.txt"],"model":"auto"},
         {"id":"b","role":"general","objective":"Consume the producer output","dependencies":["a"],"scope":["b.txt"],"model":"auto"},
         {"id":"c","role":"general","objective":"Do independent work","dependencies":[],"scope":["c.txt"],"model":"auto"}
@@ -10468,7 +10662,7 @@ async fn xbranch_to_first_review(
         .dispatch(task.into(), o.clone(), SessionRole::Coordinator, p.route())
         .await
         .unwrap();
-    let plan = json!({"tasks":[
+    let plan = json!({"review_policy":{"intermediate":true},"tasks":[
         {"id":"a","role":"general","objective":"Write a.txt","dependencies":[],"scope":["a.txt"],"model":"auto"},
         {"id":"b","role":"general","objective":"Write b.txt","dependencies":[],"scope":["b.txt"],"model":"auto"},
         {"id":"c","role":"general","objective":"Write c.txt","dependencies":[],"scope":["c.txt"],"model":"auto"}
@@ -10693,28 +10887,8 @@ async fn native_review_retries_a_failed_search_without_replanning() -> bool {
         "request_key":"review-approved"
     })).await;
     reviewer.shutdown().await.unwrap();
-    let mut end = h.advance(task.into(), owner.clone()).await.unwrap();
-    if end["state"] == "RECONCILING" {
-        let coordinator = h
-            .dispatch(
-                task.into(),
-                owner.clone(),
-                SessionRole::Coordinator,
-                p.route(),
-            )
-            .await
-            .unwrap();
-        coordinator
-            .prompt(&call(
-                "synthesis_submit",
-                json!({"text":"Reviewed and verified."}),
-            ))
-            .await
-            .unwrap();
-        coordinator.shutdown().await.unwrap();
-        end = h.advance(task.into(), owner).await.unwrap();
-    }
-    assert_eq!(end["state"], "COMPLETED", "{end}");
+    let end = h.advance(task.into(), owner.clone()).await.unwrap();
+    reconcile_verified_work(&p, &h, task, &owner, end, "Reviewed and verified.").await;
     p.store().read(|db| {
         let tied_to_retry: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM runtime_events v JOIN runtime_events r
@@ -10829,6 +11003,7 @@ async fn native_review_fixes_leave_independent_branches(local: bool) -> bool {
     .await;
     review.shutdown().await.unwrap();
     let fixing = h.advance("xbranch".into(), o.clone()).await.unwrap();
+    let fixing = choose_review_repair(&p, &h, "xbranch", &o, fixing, if local { &["a"] } else { &["a", "b"] }, "Align the files named by the reviewer and verify the corrected outputs together. Keep the independent branch unchanged.").await;
     assert_eq!(fixing["state"], "EXECUTING", "{fixing}");
     let mut fix_nodes: Vec<String> = fixing["assignments"]
         .as_array()
@@ -10925,28 +11100,16 @@ async fn native_review_fixes_leave_independent_branches(local: bool) -> bool {
     submit_result(&h, &review, "xbranch", &o, &second_review, json!({"report":"# Fresh review\n\nThe repaired output meets the finding.","summary":"Approved.",
         "checks":[],"verdict":"APPROVE","request_key":"review-fresh","findings":[]})).await;
     review.shutdown().await.unwrap();
-    let mut last = h.advance("xbranch".into(), o.clone()).await.unwrap();
-    if last["state"] == "RECONCILING" {
-        let coordinator = h
-            .dispatch(
-                "xbranch".into(),
-                o.clone(),
-                SessionRole::Coordinator,
-                p.route(),
-            )
-            .await
-            .unwrap();
-        coordinator
-            .prompt(&call(
-                "synthesis_submit",
-                json!({"text":"Repaired work and runtime verification reconciled."}),
-            ))
-            .await
-            .unwrap();
-        coordinator.shutdown().await.unwrap();
-        last = h.advance("xbranch".into(), o.clone()).await.unwrap();
-    }
-    assert_eq!(last["state"], "COMPLETED", "{last}");
+    let last = h.advance("xbranch".into(), o.clone()).await.unwrap();
+    reconcile_verified_work(
+        &p,
+        &h,
+        "xbranch",
+        &o,
+        last,
+        "Repaired work and runtime verification reconciled.",
+    )
+    .await;
     if local {
         orch_metrics::capture_session_harness(
             "F4-local-review",
@@ -11122,6 +11285,7 @@ async fn native_review_requests_missing_execution_evidence() -> bool {
     .await;
     reviewer.shutdown().await.unwrap();
     let next = h.advance(task.into(), owner.clone()).await.unwrap();
+    let next = choose_review_repair(&p, &h, task, &owner, next, &[], "The original report lacks the full reply. Obtain the missing transcript from its producer and check it against the fixture.").await;
     assert_eq!(next["state"], "EXECUTING", "{next}");
     let jobs = next["assignments"].as_array().unwrap();
     assert_eq!(jobs.len(), 1, "{next}");
@@ -11311,6 +11475,7 @@ async fn native_review_second_misbinding_falls_back_to_every_branch() -> bool {
     .await;
     review.shutdown().await.unwrap();
     let fixing = h.advance("rebind".into(), o.clone()).await.unwrap();
+    let fixing = choose_review_repair(&p, &h, "rebind", &o, fixing, &["a", "b"], "Assign a.txt and b.txt to their respective writers and check both corrected files together.").await;
     assert_eq!(fixing["state"], "EXECUTING", "{fixing}");
     p.store().read(|db| {
         let all: Vec<String> = db.prepare("SELECT node_id FROM runtime_nodes WHERE task_id='rebind' AND node_id LIKE '\\_fix\\_%' ESCAPE '\\' ORDER BY node_id")?
@@ -11357,10 +11522,8 @@ async fn shared_checkout_writer_waits_until_review_and_both_verify() -> bool {
         ];
         if extra {
             nodes.push(json!({"id":"more","role":"general","objective":"Finish the file","dependencies":["work"],"scope":["a.txt"],"model":"auto","complexity":"high"}));
-            // Different routing keeps `more` a separate node: the runtime merges a sequential
-            // pair with the same routing into one node (plan normalization).
         }
-        coordinator.prompt(&call("plan_submit",json!({"request_key":"plan","plan":{"tasks":nodes,"verification":[["/usr/bin/cmp","/dev/null","/dev/null"]]}}))).await.unwrap();
+        coordinator.prompt(&call("plan_submit",json!({"request_key":"plan","plan":{"review_policy":{"intermediate":extra},"tasks":nodes,"verification":[["/usr/bin/cmp","/dev/null","/dev/null"]]}}))).await.unwrap();
         coordinator.shutdown().await.unwrap();
         let work = h.advance(task.into(), owner.clone()).await.unwrap();
         (owner, work)
@@ -11412,28 +11575,16 @@ async fn shared_checkout_writer_waits_until_review_and_both_verify() -> bool {
         let review = h.advance(task.into(), owner.clone()).await.unwrap();
         assert_eq!(review["assignments"][0]["stage"], "review", "{review}");
         finish_step(task, owner, &review).await;
-        let mut step = h.advance(task.into(), owner.clone()).await.unwrap();
-        if step["state"] == "RECONCILING" {
-            let coord = h
-                .dispatch(
-                    task.into(),
-                    owner.clone(),
-                    SessionRole::Coordinator,
-                    p.route(),
-                )
-                .await
-                .unwrap();
-            coord
-                .prompt(&call(
-                    "synthesis_submit",
-                    json!({"text":"Reviewed work and runtime verification reconciled."}),
-                ))
-                .await
-                .unwrap();
-            coord.shutdown().await.unwrap();
-            step = h.advance(task.into(), owner.clone()).await.unwrap();
-        }
-        assert_eq!(step["state"], "COMPLETED", "{step}");
+        let step = h.advance(task.into(), owner.clone()).await.unwrap();
+        reconcile_verified_work(
+            &p,
+            &h,
+            task,
+            owner,
+            step,
+            "Reviewed work and runtime verification reconciled.",
+        )
+        .await;
     };
     let (a, work_a) = plan("a", false).await;
     let (b, work_b) = plan("b", true).await;
@@ -12480,10 +12631,13 @@ async fn native_workspace_binding_projects_activity_and_scoped_skills() {
     );
     let rows: Vec<String> = s
         .read(|db| {
-            Ok(db
-                .prepare("SELECT update_json FROM host_updates WHERE json_extract(update_json,'$.toolCallId') LIKE '%:claude-batch' OR json_extract(update_json,'$.toolCallId') LIKE '%:codex-report' ORDER BY seq")?
-                .query_map([], |r| r.get::<_, String>(0))?
-                .collect::<Result<Vec<_>, _>>()?)
+            let mut query = db.prepare(
+                "SELECT session_id,seq,update_json FROM host_updates
+                 WHERE json_extract(update_json,'$.toolCallId') LIKE '%:claude-batch'
+                    OR json_extract(update_json,'$.toolCallId') LIKE '%:codex-report' ORDER BY seq",
+            )?;
+            let rows = query.query_and_then([], |row| history_body(db, row, "update"))?;
+            rows.collect()
         })
         .unwrap();
     let retained = rows.join("\n");
@@ -12541,10 +12695,14 @@ async fn native_workspace_binding_projects_activity_and_scoped_skills() {
     assert_eq!(driver.prompt("native-chunked").await.unwrap().updates, 6);
     let rows: Vec<(String, Option<String>)> = s
         .read(|db| {
-            Ok(db
-                .prepare("SELECT text,message_id FROM host_transcript WHERE kind='agent_message' AND seq>? ORDER BY seq")?
-                .query_map([before], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect::<Result<_, _>>()?)
+            let mut query = db.prepare(
+                "SELECT session_id,seq,text,message_id FROM host_transcript
+                 WHERE kind='agent_message' AND seq>? ORDER BY seq",
+            )?;
+            let rows = query.query_and_then([before], |row| {
+                Ok((history_body(db, row, "text")?, row.get(3)?))
+            })?;
+            rows.collect()
         })
         .unwrap();
     // Chunks of one message that were still pending together share a row: group the rows
@@ -12565,11 +12723,17 @@ async fn native_workspace_binding_projects_activity_and_scoped_skills() {
     driver.prompt("native-chunked-next").await.unwrap();
     let next: Option<String> = s
         .read(|db| {
-            Ok(db.query_row(
-                "SELECT message_id FROM host_transcript WHERE kind='agent_message' AND text='Next turn.' ORDER BY seq DESC LIMIT 1",
-                [],
-                |r| r.get(0),
-            )?)
+            let mut query = db.prepare(
+                "SELECT session_id,seq,text,message_id FROM host_transcript
+                 WHERE kind='agent_message' ORDER BY seq DESC",
+            )?;
+            let mut rows = query.query([])?;
+            while let Some(row) = rows.next()? {
+                if history_body(db, row, "text")? == "Next turn." {
+                    return Ok(row.get(3)?);
+                }
+            }
+            Err(rusqlite::Error::QueryReturnedNoRows.into())
         })
         .unwrap();
     assert_ne!(
@@ -12596,10 +12760,14 @@ async fn native_workspace_binding_projects_activity_and_scoped_skills() {
     );
     let streamed: Vec<(String, String)> = s
         .read(|db| {
-            Ok(db
-                .prepare("SELECT text,message_id FROM host_transcript WHERE kind='agent_message' AND seq>? ORDER BY seq")?
-                .query_map([before], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect::<Result<_, _>>()?)
+            let mut query = db.prepare(
+                "SELECT session_id,seq,text,message_id FROM host_transcript
+                 WHERE kind='agent_message' AND seq>? ORDER BY seq",
+            )?;
+            let rows = query.query_and_then([before], |row| {
+                Ok((history_body(db, row, "text")?, row.get(3)?))
+            })?;
+            rows.collect()
         })
         .unwrap();
     // Chunks still pending together on the writer lane share one row: the text of the
@@ -13090,8 +13258,10 @@ async fn optional_external_failures_on(engine: EngineKind) {
             WHERE task_id='t' AND type='NATIVE_EXTERNAL_MCP_OFFERED'",[], |r|r.get(0))?;
         assert_eq!(serde_json::from_str::<Value>(&offered).unwrap()["servers"],
             json!([{"server":"fixture","tools":2}]));
-        let notes = db.prepare("SELECT update_json FROM host_updates WHERE session_id='host' ORDER BY seq")?
-            .query_map([],|r|r.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?;
+        let notes = db.prepare(
+            "SELECT session_id,seq,update_json FROM host_updates WHERE session_id='host' ORDER BY seq",
+        )?.query_and_then([], |row| history_body(db, row, "update"))?
+            .collect::<CoreResult<Vec<_>>>()?;
         assert!(notes.iter().all(|note| !note.contains(PRIVATE_DETAIL)));
         for (server, reason) in [
             ("guarded", "protected_path_refused"),
@@ -13471,7 +13641,10 @@ async fn reopened_synthesis_feedback() -> bool {
                     .stop_reason,
                 "end_turn"
             );
-            let mut plan = json!({"tasks":[{"id":"recheck","role":"general","competencies":["testing"],"objective":"Check unchanged work.txt",
+            // Only the observed file changed. Keep the submitted node identical.
+            let objective =
+                "Check the current contents of work.txt and record any unavailable check.";
+            let mut plan = json!({"tasks":[{"id":"recheck","role":"general","competencies":["testing"],"objective":objective,
                 "dependencies":[],"scope":["work.txt"],"model":"auto"}],
                 "verification":[["/usr/bin/cmp","/dev/null","/dev/null"]]});
             if revision == 2 {
@@ -13542,6 +13715,18 @@ async fn reopened_synthesis_feedback() -> bool {
             .await
             .unwrap();
             if revision == 2 {
+                s.read(|db| {
+                    let reason: String = db.query_row(
+                        "SELECT json_extract(payload_json,'$.nodes.continued[0].reason')
+                         FROM runtime_events WHERE task_id='retry' AND type='PLAN_ACCEPTED'
+                           AND json_extract(payload_json,'$.revision')=2",
+                        [],
+                        |row| row.get(0),
+                    )?;
+                    assert_eq!(reason, "execution_inputs_changed");
+                    Ok(())
+                })
+                .unwrap();
                 let kept = s
                     .read(|db| cortex_core::lifecycle::plan::task_outcomes(db, "retry"))
                     .unwrap()
@@ -13554,6 +13739,10 @@ async fn reopened_synthesis_feedback() -> bool {
             d.shutdown().await.unwrap();
             let step = h.advance("retry".into(), o.clone()).await.unwrap();
             assert_eq!(step["state"], "EXECUTING");
+            assert_eq!(
+                step["assignments"][0]["node"], "recheck",
+                "{revision}: {step}"
+            );
             let assignment = step["assignments"][0]["assignment_ref"].as_str().unwrap();
             let worker = h
                 .dispatch(
@@ -13579,6 +13768,15 @@ async fn reopened_synthesis_feedback() -> bool {
                 "refusal"
             );
             let gap = if revision == 1 { old } else { current };
+            let expected = if revision == 1 {
+                "unchanged"
+            } else {
+                "changed between turns"
+            };
+            worker.prompt(&format!("call:{}", json!({
+                "name":"project_read","arguments":{"path":"work.txt","line_numbers":false},
+                "__fixture_expect":{"/result/isError":false,"/result/structuredContent/content":expected}
+            }))).await.unwrap();
             submit_result(
                 &h,
                 &worker,
@@ -13586,8 +13784,8 @@ async fn reopened_synthesis_feedback() -> bool {
                 &o,
                 assignment,
                 json!({
-                    "report":"# Recheck\n\nNo project changes. Optional pytest unavailable.",
-                    "summary":"Rechecked unchanged fixture.",
+                    "report":format!("# Recheck\n\nRead work.txt containing `{expected}`. No edits. Optional pytest unavailable."),
+                    "summary":"Checked the current fixture contents.",
                     "checks":[{"name":gap,"outcome":"not_run","blocker":"pytest is not installed"}],
                     "request_key":"recheck"
                 }),
@@ -13656,14 +13854,22 @@ async fn reopened_synthesis_feedback() -> bool {
                 }
                 d.prompt("native-chunked-next").await.unwrap();
                 s.read(|db| {
-                    let drafts: i64 = db.query_row(
-                        "SELECT count(*) FROM host_transcript h JOIN acp_host_sessions s USING(session_id)
-                         WHERE s.task_id='retry' AND h.kind='agent_message' AND h.text='Next turn.'",
-                        [], |r| r.get(0),
+                    let mut query = db.prepare(
+                        "SELECT h.session_id,h.seq,h.text FROM host_transcript h
+                         JOIN acp_host_sessions s USING(session_id)
+                         WHERE s.task_id='retry' AND h.kind='agent_message'",
                     )?;
+                    let mut drafts = 0;
+                    let mut rows = query.query([])?;
+                    while let Some(row) = rows.next()? {
+                        if history_body(db, row, "text")? == "Next turn." {
+                            drafts += 1;
+                        }
+                    }
                     assert_eq!(drafts, 0, "a refused synthesis exposed coordinator drafts");
                     Ok(())
-                }).unwrap();
+                })
+                .unwrap();
                 // A duplicate authored disclosure is a different correction, not an access refusal.
                 d.prompt(&format!(
                     "call:{}",
@@ -13724,6 +13930,7 @@ async fn reopened_synthesis_feedback() -> bool {
             }
             let corrected = json!({"name":"synthesis_submit","arguments":{
                 "text":"Rechecked the fixture.",
+                "outcomes":[{"id":"goal","status":"done","evidence":format!("Assignment {assignment} read work.txt and observed '{expected}'.")}],
                 "not_verified":[{"item":gap,"blocker":"pytest is not installed"}]},
                 "__fixture_expect":{"/result/isError":false,"/result/structuredContent/recorded":true}});
             // An acknowledged identical retry is idempotent.
@@ -16744,6 +16951,11 @@ fn main() {
     .then(command_acceptance::Inputs::new);
     let mut filter_unmatched = false;
     tokio::runtime::Runtime::new().unwrap().block_on(async {
+        if mode == "qa-handoff" {
+            tokio::time::timeout(Duration::from_secs(45), qa_handoff::run()).await.expect("QA handoff scenario exceeded deadline");
+            println!("QA handoff through scripted ACP peers passed");
+            return;
+        }
         if mode == "plan-missing-piece" {
             tokio::time::timeout(Duration::from_secs(60), plan_missing_piece_returns_located_refusal_through_gateway()).await.expect("plan missing piece scenario exceeded deadline");
             return;
@@ -17262,6 +17474,7 @@ fn main() {
             run_case!(reopened_synthesis_feedback());
             if verification_available(std::path::Path::new(".")) {
                 run_case!(owner_finish_uses_the_runtime_verifier_only_when_needed());
+                run_case!(qa_handoff::run(), 45);
             } else {
                 eprintln!("native verification unavailable: owner finish journey not run");
             }

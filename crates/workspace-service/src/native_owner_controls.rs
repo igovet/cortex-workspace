@@ -15,6 +15,7 @@ use serde_json::{json, Value};
 use std::{borrow::Cow, sync::Arc, time::Duration};
 use tokio::sync::watch;
 
+mod plan_view;
 mod result_scope;
 
 pub(super) enum TurnInput<'a> {
@@ -48,17 +49,12 @@ pub(crate) fn worker_display_competencies(
 /// Each node carries its whole objective (`title`), scope and dependencies: the plan-step
 /// popup shows them in full. The accepted plan already bounds these fields, so no preview clip
 /// is applied here; an earlier 400-character clip cut objectives off mid-sentence in the popup.
-fn worker_plan(
-    plan: &Value,
-    revision: i64,
-    assignments: &std::collections::HashMap<&str, &str>,
-) -> Value {
+fn worker_plan(plan: &Value, revision: i64) -> Value {
     use workspace_protocol::worker_labels::display_label;
     let nodes = plan["tasks"]
         .as_array()
         .into_iter()
         .flatten()
-        .take(lifecycle::MAX_NODES)
         .filter_map(|node| {
             let id = node["id"].as_str()?;
             let role = node["role"].as_str()?;
@@ -81,9 +77,15 @@ fn worker_plan(
                 .collect::<Vec<_>>();
             let who = role.strip_prefix("worker-").unwrap_or(role);
             let label = display_label(who, modules.iter().copied());
-            Some(json!({"id":id,"title":title,"who":who,"roleLabel":label,
+            let mut step = json!({"id":id,"title":title,"who":who,"roleLabel":label,
             "competencies":modules,"scope":scope,"dependencies":dependencies,
-            "workerId":assignments.get(id)}))
+            "workerId":node["workerId"]});
+            for key in ["completed", "stage", "reportId", "reason", "repairOf"] {
+                if let Some(value) = node.get(key) {
+                    step[key] = value.clone();
+                }
+            }
+            Some(step)
         })
         .collect::<Vec<_>>();
     if nodes.is_empty() {
@@ -391,20 +393,12 @@ impl Runtime {
         let q = r.clone();
         let binding = executor
             .owner_publication(move |s| {
-                if let Some(receipt) = control::replay(s, &p, &actor(), &q)? {
+                let (bound, prior) = control::replay_with_binding(s, &p, &actor(), &q)?;
+                if let Some(receipt) = prior {
                     return Ok(Err(receipt));
                 }
                 validate(&q)?;
-                s.read(|db| {
-                    control::binding(
-                        db,
-                        &s.key().checkout_root().to_string_lossy(),
-                        &p,
-                        &actor(),
-                        text(&q, "executionId")?,
-                    )
-                    .map(Ok)
-                })
+                Ok(Ok(bound))
             })
             .await?;
         let b = match binding {
@@ -869,6 +863,7 @@ fn narration(
     let mut messages: Vec<(i64, Option<i64>, String, Vec<String>)> = Vec::new();
     for (seq, id, chunk, at) in rows.into_iter().take(NARRATION_CHUNKS as usize) {
         let Some(chunk) = chunk else { continue };
+        let chunk = cortex_core::store::journal::resolve(db, session, seq, "text", chunk)?;
         match messages.last_mut() {
             Some(m) if m.2 == id => {
                 m.0 = seq;
@@ -1667,6 +1662,16 @@ impl Runtime {
     }
     /// Read the current plan of exactly one task in this registered project.
     pub(crate) async fn owner_plan(&self, project: &str, params: Value) -> CoreResult<Value> {
+        let before = params
+            .get("historyCursor")
+            .filter(|cursor| !cursor.is_null())
+            .map(|cursor| {
+                cursor
+                    .as_i64()
+                    .filter(|id| *id > 0)
+                    .ok_or(CoreError::Refused("invalid_request"))
+            })
+            .transpose()?;
         let task_id = text(&params, "taskId")?.to_owned();
         let project = project.to_owned();
         let root = self.host.root.clone();
@@ -1682,17 +1687,7 @@ impl Runtime {
             let (revision, reopened, plan): (i64, Option<i64>, Option<String>) = db.query_row(
                 "SELECT revision,(SELECT max(json_extract(payload_json,'$.revision')) FROM runtime_events WHERE task_id=runtime_tasks.task_id AND type='TASK_REOPENED'),plan_json FROM runtime_tasks WHERE task_id=?",
                 [&task], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
-            if reopened.is_some_and(|r| r >= revision) { return Ok(Value::Null); }
-            let mut rows = db.prepare(&worker_rows_sql())?.query_map((&task, Option::<&str>::None, Option::<&str>::None), |r|
-                Ok((r.get::<_,String>(0)?,r.get::<_,i64>(7)?,r.get::<_,Option<String>>(9)?,r.get::<_,bool>(13)?)))?
-                .collect::<Result<Vec<_>,_>>()?;
-            rows.truncate(1000);
-            rows.reverse();
-            let assignments = rows.iter().filter(|n| n.1 == revision && !n.3)
-                .filter_map(|n| n.2.as_deref().map(|id| (id,n.0.as_str())))
-                .collect::<std::collections::HashMap<_,_>>();
-            let plan = plan.as_deref().and_then(|p| serde_json::from_str(p).ok()).unwrap_or(Value::Null);
-            Ok(worker_plan(&plan, revision, &assignments))
+            plan_view::read(db, &task, revision, reopened, plan.as_deref(), false, before)
         })?).await
     }
 
@@ -1890,33 +1885,37 @@ impl Runtime {
                     .collect::<Result<Vec<_>,_>>()?;
                 // A worker of an earlier version (the plan revision moved on, or the task was
                 // reopened after it) is history: its checks are not the current version's.
-                let (current_revision,reopened,plan):(i64,Option<i64>,Option<String>)=db.query_row("SELECT revision,(SELECT max(json_extract(payload_json,'$.revision')) FROM runtime_events WHERE task_id=runtime_tasks.task_id AND type='TASK_REOPENED'),plan_json FROM runtime_tasks WHERE task_id=?",
-                    [&task],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
-                if !workers_only && reopened.is_none_or(|r| r < current_revision) && product["tasks"][&draft].is_object() {
-                    let assignments=nodes.iter().filter(|n|n.7==current_revision && !n.13)
-                        .filter_map(|n|n.9.as_deref().map(|node|(node,n.0.as_str())))
-                        .collect::<std::collections::HashMap<_,_>>();
-                    let plan=plan.as_deref().and_then(|p|serde_json::from_str(p).ok()).unwrap_or(Value::Null);
-                    let preview=worker_plan(&plan,current_revision,&assignments);
+                let plan_summary = params["planSummaryOnly"] == true;
+                let (current_revision,reopened,plan):(i64,Option<i64>,Option<String>)=db.query_row("SELECT revision,(SELECT max(json_extract(payload_json,'$.revision')) FROM runtime_events WHERE task_id=runtime_tasks.task_id AND type='TASK_REOPENED'),CASE WHEN ? THEN NULL ELSE plan_json END FROM runtime_tasks WHERE task_id=?",
+                    (workers_only || plan_summary, &task),|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+                if !workers_only && product["tasks"][&draft].is_object() {
+                    let preview = plan_view::read(db, &task, current_revision, reopened,
+                        plan.as_deref(), plan_summary, None)?;
                     if !preview.is_null() {
-                        if params["planSummaryOnly"] == true {
-                            let steps = preview["nodes"].as_array().unwrap();
-                            let done = steps.iter().filter(|step| step["workerId"].as_str().is_some_and(|id|
-                                nodes.iter().any(|n| n.0 == id && n.3 == "completed"))).count();
-                            product["tasks"][&draft]["workerPlan"] = json!({"revision":current_revision,"done":done,"total":steps.len()});
-                        } else { product["tasks"][&draft]["workerPlan"]=preview; }
+                        product["tasks"][&draft]["workerPlan"] = preview;
                     }
                 }
                 // The task timeline's own retained tool rows, grouped by call: a worker's
                 // page shows its reads, searches, skill reads and other steps from them.
-                let session:Option<String>=db.query_row("SELECT acp_session_id FROM workspace_executions WHERE execution_id=?",[&execution],|r|r.get(0)).optional()?;
                 let mut calls=std::collections::HashMap::<String,Vec<(String,i64,i64,Option<i64>)>>::new();
-                let compact_workers = !workers_only && params["workerSummaryOnly"] == true;
-                if let Some(session)=session.as_ref().filter(|_| !compact_workers) {
+                let with_edits = !workers_only && params["workerSummaryWithEdits"] == true;
+                let compact_workers = with_edits || !workers_only && params["workerSummaryOnly"] == true;
+                let summary_edits = if with_edits {
+                    let results = nodes.iter().filter(|n| n.6.is_some())
+                        .filter_map(|n| Some((n.0.as_str(), n.8.as_deref()?))).collect::<Vec<_>>();
+                    worker_edit_totals(db, &task, &results)?
+                } else {
+                    Default::default()
+                };
+                let session:Option<String>=if compact_workers {None} else {
+                    db.query_row("SELECT acp_session_id FROM workspace_executions WHERE execution_id=?",[&execution],|r|r.get(0)).optional()?
+                };
+                if let Some(session)=session.as_ref() {
+                    let updates = cortex_core::store::journal::tool_updates(db)?;
                     let mut query=db.prepare(&format!("WITH calls AS (
-                            SELECT json_extract(update_json,'$.toolCallId') AS call,min(seq) AS first,max(seq) AS last
-                            FROM host_updates WHERE session_id=?1 AND json_valid(update_json)
-                            AND json_extract(update_json,'$.toolCallId')>=?2 AND json_extract(update_json,'$.toolCallId')<?3
+                            SELECT tool_call_id AS call,min(seq) AS first,max(seq) AS last
+                            FROM {updates} WHERE session_id=?1 AND json_valid(update_json)
+                            AND tool_call_id>=?2 AND tool_call_id<?3
                             GROUP BY 1)
                         SELECT call,first,last,{} FROM calls
                         JOIN host_updates ON session_id=?1 AND seq=first ORDER BY first DESC",ms("created_at")))?;
@@ -1950,7 +1949,9 @@ impl Runtime {
                     let superseded=historical || revision<current_revision || reopened.is_some_and(|r|revision<=r);
                     let refusals = attempt.as_ref().and_then(|a| refusal_summaries.get(a)).unwrap_or(&Value::Null);
                     let (mut activity, edits, worker_messages, page_cursor) = if compact_workers {
-                        (Vec::new(), Vec::new(), Vec::new(), None)
+                        let edits = attempt.as_ref().and_then(|a| summary_edits.get(&(id.clone(), a.clone())))
+                            .cloned().unwrap_or_default();
+                        (Vec::new(), edits, Vec::new(), None)
                     } else {
                     if command_rows.is_none() {
                         command_rows=Some(worker_command_rows(db, &task)?);
@@ -2001,10 +2002,7 @@ impl Runtime {
                             }
                         } else {None};
                         *nth+=1;
-                        match edits.iter_mut().find(|e|e.0==path) {
-                            Some(e)=>{e.1+=add;e.2+=del;}
-                            None=>edits.push((path.to_owned(),add,del)),
-                        }
+                        count_edit(&mut edits, path, add, del);
                         if !listed {continue;}
                         let lines=match recorded {
                             Some((Some(diff),Some(false))) if diff_budget>0 => edit_hunk(&diff),
@@ -2391,6 +2389,53 @@ impl Runtime {
         fit_scoped_facts(&mut facts, scoped)?;
         Ok(facts)
     }
+}
+
+type WorkerEditTotals = std::collections::HashMap<(String, String), Vec<(String, u64, u64)>>;
+
+fn count_edit(edits: &mut Vec<(String, u64, u64)>, path: &str, add: u64, del: u64) {
+    match edits.iter_mut().find(|e| e.0 == path) {
+        Some(e) => {
+            e.1 += add;
+            e.2 += del;
+        }
+        None => edits.push((path.to_owned(), add, del)),
+    }
+}
+
+// Keep first-write order and the full page's assignment/attempt binding.
+// The roster needs neither the write receipts nor their individual diffs.
+fn worker_edit_totals(
+    db: &rusqlite::Connection,
+    task: &str,
+    results: &[(&str, &str)],
+) -> CoreResult<WorkerEditTotals> {
+    let mut totals = WorkerEditTotals::new();
+    if results.is_empty() {
+        return Ok(totals);
+    }
+    let mut query = db.prepare(
+        "SELECT c.assignment_id,c.attempt_id,e.payload_json
+         FROM runtime_events e JOIN trusted_channels c ON c.task_id=e.task_id
+           AND c.channel_id=json_extract(e.payload_json,'$.channel_id')
+         WHERE e.task_id=? AND e.type='NATIVE_PROJECT_WRITTEN'
+           AND (c.assignment_id,c.attempt_id) IN
+               (SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]') FROM json_each(?))
+         ORDER BY e.id",
+    )?;
+    let mut rows = query.query((task, serde_json::to_string(results)?))?;
+    while let Some(row) = rows.next()? {
+        let value: Value = serde_json::from_str(&row.get::<_, String>(2)?)?;
+        if let Some(path) = value["path"].as_str() {
+            count_edit(
+                totals.entry((row.get(0)?, row.get(1)?)).or_default(),
+                path,
+                value["add"].as_u64().unwrap_or(0),
+                value["del"].as_u64().unwrap_or(0),
+            );
+        }
+    }
+    Ok(totals)
 }
 
 fn fit_scoped_facts(facts: &mut Value, scoped: bool) -> CoreResult<()> {
@@ -2784,18 +2829,11 @@ fn verification_summaries_compact(
         run: Option<String>,
         state: &'static str,
     }
+    // The full worker view uses broker requests and unique starts to attach
+    // output to an attempt. Channel membership alone hides those commands
+    // here, so a summary needs just one pass over the command events.
     let mut query = db.prepare(&format!(
-        "WITH broker AS MATERIALIZED (
-            SELECT actor, json_extract(result_json,'$.tool_call_ref') AS ref
-            FROM runtime_requests WHERE task_id=?1 AND operation IN ('command_run','outside_command')
-                AND json_type(result_json,'$.tool_call_ref')='text'
-            GROUP BY actor,ref HAVING count(*)=1
-         ), starts AS MATERIALIZED (
-            SELECT json_extract(payload_json,'$.ref') AS ref FROM runtime_events
-            WHERE task_id=?1 AND type='NATIVE_COMMAND_STARTED'
-            GROUP BY ref HAVING count(*)=1
-         )
-         SELECT e.id,e.type,
+        "SELECT e.id,e.type,
                 CASE WHEN e.type='NATIVE_COMMAND_STARTED'
                      THEN json_extract(e.payload_json,'$.ref')
                      ELSE json_extract(e.payload_json,'$.receipt.tool_call_ref') END,
@@ -2809,8 +2847,6 @@ fn verification_summaries_compact(
          FROM runtime_events e
          LEFT JOIN trusted_channels c ON e.type='NATIVE_COMMAND_STARTED'
              AND c.task_id=e.task_id AND c.channel_id=json_extract(e.payload_json,'$.channel_id')
-         LEFT JOIN broker b ON b.actor=c.channel_id AND b.ref=json_extract(e.payload_json,'$.ref')
-         LEFT JOIN starts s ON s.ref=b.ref
          WHERE e.task_id=?1 AND e.type IN ('NATIVE_COMMAND_STARTED','NATIVE_COMMAND_FINISHED')
          ORDER BY e.id",
         stamp = ms("e.created_at")
@@ -3086,6 +3122,12 @@ mod tests {
                 lifecycle::event_tx(db, task, "NATIVE_COMMAND_STARTED", json!({"ref":"verify-a","argv":["check-a"],"verificationRun":"run-a"}))?;
                 lifecycle::event_tx(db, task, "NATIVE_COMMAND_FINISHED", json!({"receipt":{"tool_call_ref":"verify-a","argv":["check-a"],"observation":{"complete":true,"exit_code":0}}}))?;
                 lifecycle::event_tx(db, task, "NATIVE_COMMAND_STARTED", json!({"ref":"verify-b","argv":["check-b"],"verificationRun":"run-b"}))?;
+                db.execute("INSERT INTO trusted_channels(channel_id,secret_hash,task_id,principal_thread_id,role,assignment_id,attempt_id,owner_epoch,issued_at)
+                    VALUES ('old-channel','hash',?1,'thread','worker','old','old-attempt',1,'now'),
+                           ('other-channel','hash',?1,'thread','worker','old','other-attempt',1,'now')", [task])?;
+                for (channel,path,add) in [("old-channel","b",2),("old-channel","a",1),("old-channel","b",3),("other-channel","ignored",1)] {
+                    lifecycle::event_tx(db, task, "NATIVE_PROJECT_WRITTEN", json!({"channel_id":channel,"path":path,"add":add,"del":1}))?;
+                }
                 lifecycle::event_tx(db, task, "ASSIGNMENT_CREATED", json!({"assignment_ref":"old","revision":4,"node":"check"}))?;
                 lifecycle::event_tx(db, task, "NATIVE_ATTEMPT_DELIVERY", json!({"assignment_ref":"old","attempt":"old-attempt","role":"worker"}))?;
                 lifecycle::event_tx(db, task, "WORKER_FAILED", json!({"assignment_ref":"old","attempt_id":"old-attempt",
@@ -3144,6 +3186,28 @@ mod tests {
         assert_eq!(summary["runtimeAttemptId"], "old-attempt");
         assert_eq!(summary["status"], "failed");
         assert_eq!(summary["activity"], json!([]));
+        assert_eq!(summary["result"]["edits"], json!([]));
+        let native = runtime
+            .owner_facts_scoped(
+                "p",
+                product.clone(),
+                json!({"taskIds":[draft],"scoped":true,"verificationSummaryOnly":true,"workerSummaryWithEdits":true}),
+            )
+            .await
+            .unwrap();
+        let historical = native["workers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == "old")
+            .unwrap();
+        assert_eq!(historical["activityDeferred"], true);
+        assert_eq!(historical["activity"], json!([]));
+        assert_eq!(historical["result"], old["result"]);
+        assert_eq!(
+            historical["result"]["edits"],
+            json!([{"path":"b","add":5,"del":2},{"path":"a","add":1,"del":1}])
+        );
         assert!(summary.get("activityCursor").is_none());
         let task = &facts["product"]["tasks"][&draft];
         assert!(task.get("verificationCommands").is_none(), "{task}");
@@ -3269,6 +3333,31 @@ mod tests {
         let compact = verification_summaries_compact(db, "t").unwrap();
         assert_eq!(compact, full);
         compact
+    }
+
+    #[test]
+    fn compact_verification_summary_skips_broker_history_and_hides_channel_commands() {
+        let db = verification_summary_db();
+        db.execute_batch(
+            r#"INSERT INTO trusted_channels VALUES ('t','worker','a','attempt'),('t','coordinator',NULL,NULL);
+               INSERT INTO runtime_requests VALUES ('t','worker','command_run','{"tool_call_ref":"w"}');
+               INSERT INTO runtime_events VALUES
+               (1,'t','NATIVE_COMMAND_STARTED','{"ref":"w","channel_id":"worker"}','2026-01-01T00:00:01Z'),
+               (2,'t','NATIVE_COMMAND_FINISHED','{"receipt":{"tool_call_ref":"w"}}','2026-01-01T00:00:02Z'),
+               (3,'t','NATIVE_COMMAND_STARTED','{"ref":"c","channel_id":"coordinator"}','2026-01-01T00:00:03Z'),
+               (4,'t','NATIVE_COMMAND_STARTED','{"ref":"v","verificationRun":"run"}','2026-01-01T00:00:04Z');"#,
+        )
+        .unwrap();
+        let full = verification_summaries(&present_worker_commands(
+            &worker_command_rows(&db, "t").unwrap(),
+            None,
+        ));
+        assert_eq!(full.len(), 1);
+        assert_eq!(full[0]["runId"], "run");
+        assert_eq!(full[0]["count"], 1);
+        // Even preparing a query against the historical requests must fail.
+        db.execute_batch("DROP TABLE runtime_requests").unwrap();
+        assert_eq!(verification_summaries_compact(&db, "t").unwrap(), full);
     }
 
     #[test]
@@ -3587,15 +3676,11 @@ mod tests {
     #[test]
     fn worker_labels_use_recorded_plan_and_exact_delivery() {
         let plan = json!({"tasks":[
-            {"id":"ui","role":"worker-general","objective":"Build the UI","competencies":["ux","frontend"]},
+            {"id":"ui","workerId":"assigned-ui","role":"worker-general","objective":"Build the UI","competencies":["ux","frontend"]},
             {"id":"scan","role":"explorer","objective":"Inspect","competencies":["security"]},
             {"id":"base","role":"worker-general","objective":"Implement","competencies":[]}
         ]});
-        let preview = worker_plan(
-            &plan,
-            4,
-            &std::collections::HashMap::from([("ui", "assigned-ui")]),
-        );
+        let preview = worker_plan(&plan, 4);
         assert_eq!(preview["revision"], 4);
         assert_eq!(preview["nodes"][0]["workerId"], "assigned-ui");
         assert_eq!(preview["nodes"][0]["who"], "general");
@@ -3603,7 +3688,7 @@ mod tests {
         assert_eq!(preview["nodes"][1]["roleLabel"], "Security investigator");
         assert!(preview["nodes"][1]["workerId"].is_null());
         assert_eq!(preview["nodes"][2]["roleLabel"], "Developer");
-        assert!(worker_plan(&Value::Null, 0, &std::collections::HashMap::new()).is_null());
+        assert!(worker_plan(&Value::Null, 0).is_null());
 
         // The popup shows the whole objective, scope and dependencies: nothing is clipped.
         let long = format!(
@@ -3614,7 +3699,6 @@ mod tests {
             &json!({"tasks":[{"id":"q","role":"worker-general","objective":long,
                 "scope":["crates/a/**","docs/**"],"dependencies":["ui","scan"]}]}),
             2,
-            &std::collections::HashMap::new(),
         );
         assert!(long.chars().count() > 6000);
         assert_eq!(preview["nodes"][0]["title"], long.as_str());

@@ -1098,6 +1098,7 @@ async fn owner_file_lease_wait_is_visible_and_rechecks_release_and_expiry() {
 // cites the review report. A later driver error never records a second stop.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_blocking_review_is_a_continuation_and_the_driver_ends() {
+    use cortex_core::lifecycle::automatic;
     let root = std::env::temp_dir().join(format!("blocked-{}", crate::identity().unwrap()));
     std::fs::create_dir(&root).unwrap();
     // The review is bound to an observed project revision.
@@ -1174,7 +1175,17 @@ async fn a_blocking_review_is_a_continuation_and_the_driver_ends() {
     );
     let evidence = facts.4.expect("a continuation is owed");
     assert_eq!(evidence["reason"], "review_blocked");
-    assert_eq!(evidence["strategy"], "repair");
+    assert_eq!(evidence["strategy"], automatic::TECHNICAL_CONSULTATION);
+    assert_eq!(evidence["strategy_owner"], "coordinator");
+    let packet = &evidence["review_recovery"];
+    assert_eq!(packet["review"], "_review_1");
+    assert_eq!(packet["report_ref"], "r_2413b9f526b9");
+    assert_eq!(packet["verdict"], "BLOCK");
+    assert_eq!(packet["findings"][0]["fix"], "Forward the visitor address");
+    assert!(!evidence["available_recovery_strategies"]
+        .as_array()
+        .unwrap()
+        .contains(&json!(automatic::TARGETED_REPAIR)));
     assert!(evidence["reports"]
         .as_array()
         .unwrap()
@@ -1204,6 +1215,25 @@ async fn a_blocking_review_is_a_continuation_and_the_driver_ends() {
         .unwrap()
         .unwrap();
     assert_eq!(count, 1);
+    // The late driver error must leave the original decision available.
+    // Only the coordinator can now choose how to address the blocked review.
+    runtime.host.executor.write(move |db| {
+        let pending = automatic::owed(db, "t")?.expect("decision still owed");
+        assert!(automatic::resume_tx(db, "t", pending.event)?.is_none());
+        assert_eq!(db.query_row("SELECT count(*) FROM runtime_events WHERE task_id='t'
+            AND type IN ('ASSIGNMENT_CREATED','CONSULTATION_REQUIRED','AUTOMATIC_TECHNICAL_CONSULTATION_STARTED',
+                         'TARGETED_REVIEW_REPAIR_ASSIGNED','COORDINATOR_RECOVERY_STRATEGY_SELECTED')",
+            [], |r| r.get::<_, i64>(0))?, 0, "work dispatched before the coordinator chose a strategy");
+        assert_eq!(db.query_row("SELECT count(*) FROM delegation_provisioning WHERE task_id='t'",
+            [], |r| r.get::<_, i64>(0))?, 0, "a session was provisioned before the decision turn");
+        super::refill_tests::choose_review_strategy(db, &owner, "repair",
+            "Trace the visitor address across the proxy chain and verify each hop before review.")?;
+        let chosen = automatic::owed(db, "t")?.expect("coordinator decision");
+        assert_eq!(chosen.evidence["strategy"], "repair");
+        assert_eq!(db.query_row("SELECT count(*) FROM runtime_nodes WHERE task_id='t' AND node_id GLOB '_fix_*'",
+            [], |r| r.get::<_, i64>(0))?, 0);
+        Ok(())
+    }).unwrap().await.unwrap().unwrap();
     runtime.shutdown().await;
     drop(runtime);
     std::fs::remove_dir_all(root).unwrap();

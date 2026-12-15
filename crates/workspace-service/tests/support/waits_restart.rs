@@ -160,7 +160,7 @@ pub(super) async fn run(outage: bool) -> CoreResult<()> {
     };
     std::fs::write(root.join("scenario.txt"), hold)?;
     // A read-only node may only name scope that already exists.
-    std::fs::write(root.join("a.txt"), "seed")?;
+    std::fs::write(root.join("a.txt"), if outage { "" } else { "seed" })?;
     let mut log = Vec::<Value>::new();
     let service = Service::bind_native(fixture.config(), Arc::new(Routes))
         .await
@@ -301,6 +301,16 @@ pub(super) async fn run(outage: bool) -> CoreResult<()> {
     let after_waits = detail_waits(&after);
     let fallback_after = !events(&store, &task, "HANDOFF_COORDINATOR_FALLBACK").is_empty();
     if outage {
+        let decisions = events(&store, &task, "HANDOFF_COORDINATOR_FALLBACK");
+        assert_eq!(decisions.len(), 1);
+        assert_eq!(
+            decisions[0].1["reason"],
+            "outage_confirmed",
+            "failure={}, refusal={:?}",
+            decisions[0].1["failure"],
+            std::fs::read_to_string(root.join(".git/steer-fixture-refused"))
+        );
+        assert!(decisions[0].1["channel_id"].is_string());
         assert_eq!(
             after_waits, before_waits,
             "an outage wait (and its scheduled time) must survive the restart unchanged"

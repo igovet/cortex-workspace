@@ -7,7 +7,8 @@ use super::{
     locks::{self, AccessLock},
     schema,
 };
-use crate::{CoreError, CoreResult, error::refuse};
+use crate::{error::refuse, CoreError, CoreResult};
+pub(super) use relocation::rename_new;
 pub(crate) use relocation::{
     COMPLETE, INTENT, relocate12, retained_identity, verify_retained_original,
 };
@@ -48,7 +49,7 @@ fn checkpoint(_point: &str) {
         std::process::exit(97);
     }
 }
-fn create(path: &Path) -> CoreResult<File> {
+pub(super) fn create(path: &Path) -> CoreResult<File> {
     Ok(fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -57,7 +58,7 @@ fn create(path: &Path) -> CoreResult<File> {
         .custom_flags(libc::O_NOFOLLOW)
         .open(path)?)
 }
-fn digest(path: &Path) -> CoreResult<String> {
+pub(super) fn digest(path: &Path) -> CoreResult<String> {
     let mut f = locks::open_private(path, false, true)?;
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
@@ -71,7 +72,7 @@ fn digest(path: &Path) -> CoreResult<String> {
     }
     Ok(format!("{:x}", hash.finalize()))
 }
-fn verify(db: &Connection, version: i64) -> CoreResult<()> {
+pub(super) fn verify(db: &Connection, version: i64) -> CoreResult<()> {
     if schema::validate_header(db, false)? != version
         || db.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))? != "ok"
         || db.prepare("PRAGMA foreign_key_check")?.exists([])?

@@ -46,6 +46,11 @@ pub fn node_classification<'a>(role: &str, node: &'a Value) -> (&'a str, &'a str
 }
 
 /// Stable longest-remaining-chain first. Cycles/unknown dependencies fail closed.
+///
+/// The returned order is a scheduler hint only. The coordinator's plan remains
+/// authoritative for node identity, dependencies, scope and role. Runtime
+/// admission still applies capacity, ownership and write-conflict checks before
+/// any node is claimed.
 pub fn dependency_ready(nodes: &[Node], stage: &str) -> CoreResult<Vec<String>> {
     dependency_ready_with_durations(nodes, stage, &BTreeMap::new())
 }
@@ -274,13 +279,12 @@ pub fn node_duration(db: &Connection, task: &str, node: &str) -> CoreResult<Opti
 fn duration_estimates(
     db: &Connection,
     nodes: &[(Node, String)],
-    plan: Option<&str>,
+    plan: &Value,
 ) -> CoreResult<BTreeMap<String, u64>> {
-    let plan: Value = serde_json::from_str(plan.unwrap_or("{}"))?;
     let mut classes = BTreeMap::new();
     let mut estimates = BTreeMap::new();
     for (node, role) in nodes.iter().filter(|(node, _)| unfinished(node)) {
-        let routing = crate::lifecycle::plan::node_routing(&plan, &node.id);
+        let routing = crate::lifecycle::plan::node_routing(plan, &node.id);
         let (kind, complexity) = node_classification(role, &routing);
         let key = (role, kind.to_owned(), complexity.to_owned());
         let estimate = match classes.get(&key) {
@@ -353,6 +357,18 @@ pub struct ClaimBatch {
     pub measured_priority: bool,
 }
 
+/// Optional ordering hints submitted by the coordinator. A lower value has
+/// precedence. Nodes without a hint retain the scheduler's measured
+/// longest-remaining-chain order.
+fn coordinator_priorities(plan: &Value) -> BTreeMap<&str, i64> {
+    plan["tasks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|node| Some((node["id"].as_str()?, node["priority"].as_i64()?)))
+        .collect()
+}
+
 /// Claim new nodes and tell the host when their dispatch needs the measured
 /// priority instead of the legacy plan order.
 pub fn claim_ready_batch_tx(
@@ -407,13 +423,25 @@ pub fn claim_ready_batch_tx(
     if slots == 0 {
         return Ok(ClaimBatch::default());
     }
-    let estimates = duration_estimates(db, &nodes, plan.as_deref())?;
+    let plan: Value = serde_json::from_str(plan.as_deref().unwrap_or("{}"))?;
+    let estimates = duration_estimates(db, &nodes, &plan)?;
     let ReadyGraph {
         nodes,
-        ready,
+        mut ready,
         conflict_node,
         ..
     } = phase_graph(db, task, revision, stage, nodes, &estimates)?;
+    let priorities = coordinator_priorities(&plan);
+    if !priorities.is_empty() {
+        // Keep the protected review prefix. Within execution work, preserve
+        // critical-path order for tied and unhinted nodes.
+        let reviews = ready.partition_point(|id| {
+            nodes.iter().any(|entry| {
+                &entry.id == id && entry.stage == crate::lifecycle::outcome_review::STAGE
+            })
+        });
+        ready[reviews..].sort_by_key(|id| priorities.get(id.as_str()).copied().unwrap_or(i64::MAX));
+    }
     let mut claimed = Vec::new();
     for node in &ready {
         if slots == 0 {
@@ -864,5 +892,15 @@ mod tests {
             },
         );
         assert!(dependency_ready(&nodes, "execution").is_err());
+    }
+
+    #[test]
+    fn coordinator_priority_is_optional_and_stable_for_unhinted_nodes() {
+        let plan = json!({"tasks":[{"id":"late","priority":20},{"id":"first","priority":1},{"id":"legacy"}]});
+        let priorities = coordinator_priorities(&plan);
+        assert_eq!(priorities.get("first"), Some(&1));
+        assert_eq!(priorities.get("late"), Some(&20));
+        assert!(!priorities.contains_key("legacy"));
+        assert!(coordinator_priorities(&json!({})).is_empty());
     }
 }

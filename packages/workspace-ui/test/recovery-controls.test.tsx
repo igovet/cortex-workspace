@@ -139,7 +139,7 @@ describe("the file-wait display", () => {
     expect(card().filesWait).toBeUndefined();
   });
 
-  it("names the task still writing a finished worker's files instead of waiting for runtime activity", () => {
+  it("describes a transfer reservation without claiming the holder writes the files", () => {
     const s = world("running");
     const integrating = mapTask(wireTask({ ...running, taskId: "t", title: "Work",
       waitReason: "Waiting for «old description» to finish writing 2 files",
@@ -147,9 +147,10 @@ describe("the file-wait display", () => {
       warnings: ["waiting_for_files", "waiting_for_integration", "execution_activity_unconfirmed"] }), { projectId: "p" });
     s.tasks = [integrating, overlayTask(holder(), { title: "Android pairing", titleState: "user" }, "")];
     const card = buildIndex(s, 0).byId.get("t")!;
-    expect(card.fact).toMatchObject({ text: "Waiting for «Android pairing» to finish writing 2 files", icon: "hourglass" });
+    expect(card.fact).toMatchObject({ text: "Waiting for «Android pairing» to release access to 2 files", icon: "hourglass" });
     expect(card.filesWait?.paths).toEqual(["README.md", "docs/a.md"]);
-    expect(card.fact.text).not.toBe("Waiting for runtime activity");
+    s.tasks = [integrating];
+    expect(buildIndex(s, 0).byId.get("t")!.fact.text).toBe("Waiting for access to transfer 2 files");
   });
 
   it("shows the current file wait on the Working card after automatic continuation", () => {
@@ -219,7 +220,7 @@ describe("the file-wait display", () => {
     s.tasks = [waiting(), overlayTask(holder(), { title, titleState: "user" }, "")];
     const port = await mount(s);
     const notice = () => document.querySelector(".timeline .ws-waiting");
-    expect(notice()?.textContent).toContain(`The task “${title}” is using these paths. Work resumes automatically when they’re free.`);
+    expect(notice()?.textContent).toContain(`The task “${title}” has reserved access to these paths. Work resumes automatically when access is available.`);
     expect(notice()?.querySelector("summary")?.textContent).toBe("Show 3 more paths");
     expect(notice()?.querySelector("details")?.open).toBe(false);
     expect(notice()?.querySelector(".ws-file-wait-path")?.textContent).toBe("src/lib.rs");
@@ -309,7 +310,7 @@ describe("the file-wait display", () => {
       // The wait is a real one and stays readable, with its verified link, after each round trip; every visit verifies
       // the file again instead of carrying the last answer over.
       expect(link()?.textContent, String(round)).toBe("src/lib.rs");
-      expect(notice()?.textContent).toContain("Work resumes automatically when they’re free.");
+      expect(notice()?.textContent).toContain("Work resumes automatically when access is available.");
       const before = lookups;
       route("/t/holder"); await settle();
       route("/t/t"); await settle();
@@ -361,11 +362,11 @@ describe("the file-wait display", () => {
     s.tasks = [waiting(), { ...holder(), planningSprintId: "s" }];
     const port = await mount(s);
     const notice = () => document.querySelector(".timeline .ws-waiting");
-    expect(notice()?.textContent).toContain("The task “Old description” is using these paths");
+    expect(notice()?.textContent).toContain("The task “Old description” has reserved access to these paths");
     expect(notice()?.querySelector("a")).toBeNull();
     expect(notice()?.querySelector("summary")?.textContent).toBe("Show 3 more paths");
     port.emit(projection("2", { ...s, tasks: [waiting()] })); await settle();
-    expect(notice()?.textContent).toContain("Another task is using these paths");
+    expect(notice()?.textContent).toContain("Another task has reserved access to these paths");
     expect(notice()?.querySelector("summary")?.textContent).toBe("Show 3 more paths");
   });
 

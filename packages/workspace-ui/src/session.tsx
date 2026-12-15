@@ -17,7 +17,7 @@ import { Answered, QuestionForm, type Ask, type AskAnswer } from "./questions";
 import { taskDraftScope } from "./local-drafts";
 import { ChangesPanel, ResultCard, type ChangesViewState } from "./review";
 import { PreviousResult } from "./previous-result";
-import { ActionBar, Page, StatusLane, Whole, type StripItem } from "./layout";
+import { Action, ActionBar, Page, StatusLane, Whole, type StripItem } from "./layout";
 import { TaskActions, TaskWorkDetails, taskWhyId, titleBlock } from "./task-chrome";
 import { inConflict, mergeControls, repoOf, sentence, stale, taskCheckout } from "./review-model";
 import type { Route } from "./router";
@@ -38,7 +38,7 @@ import "./conversation.css";
 
 import { ResultText, resultPreview } from "./result-text";
 import { ReportReader } from "./report-dialog";
-import { ReportLink } from "./report-links";
+import { exactReportId, ReportLink } from "./report-links";
 import { ResultLink, ResultScope } from "./result-links";
 import { CopySource, MessageTools } from "./message-copy";
 import { SentMessages } from "./sent";
@@ -166,26 +166,121 @@ function Brief(props: { m: SessionModel; active: boolean }) {
 
 type PlanNodeOf = NonNullable<SessionModel["session"]["plan"]>["nodes"][number];
 const planWorker = (m: SessionModel, n: PlanNodeOf) => m.workers.find(w => w.id === n.workerId);
-/** A plan step's state in words, from the worker the runtime assigned to it. */
-function planStepFace(w: Worker | undefined): { text: string; tone: string; icon: string; spin?: boolean } {
+/** An accepted step remains done when its worker is absent from the live roster. */
+function planStepFace(n: PlanNodeOf, w: Worker | undefined): { text: string; tone: string; icon: string; spin?: boolean } {
+  if (n.completed) return { text: "Done", tone: "st-ok", icon: "check" };
   if (!w) return { text: "Pending", tone: "st-idle", icon: "hourglass" };
   const f = workerState(w);
-  return { text: w.status === "completed" && f.tone === "st-ok" ? "Done" : (w.status === "pending" || w.status === "not_started") && !w.waitLabel && !w.resourceWait ? "Pending" : w.status === "working" && f.spin ? "Running" : f.label, tone: f.tone, icon: f.icon, spin: f.spin };
+  if (w.status === "completed" && f.tone === "st-ok")
+    return n.completed === false ? { text: "Awaiting acceptance", tone: "st-idle", icon: "hourglass" } : { ...f, text: "Done" };
+  if ((w.status === "pending" || w.status === "not_started") && !w.waitLabel && !w.resourceWait) return { ...f, text: "Pending" };
+  return { ...f, text: w.status === "working" && f.spin ? "Running" : f.label };
+}
+const planProgress = (m: SessionModel) => `${m.planDone} of ${m.planTotal} done`;
+
+function PlanStepLinks(props: { plan: PlanDetail; ids: string[]; onPick: (id: string, el: Element) => void; missing?: boolean }) {
+  const steps = createMemo(() => new Map(props.plan.nodes.map((node, i) => [node.id, { number: i + 1, title: node.title }])));
+  return <ul class="ws-plan-step-list"><For each={props.ids}>{id =>
+    <Show when={steps().get(id)} fallback={props.missing ? <li><code>{id}</code></li> : undefined}>{step =>
+      <li><button type="button" class="lnk ws-plan-step-link" onClick={e => props.onPick(id, e.currentTarget)}>
+        <span class="tnum">Step {step().number}</span> · {step().title}
+      </button></li>
+    }</Show>
+  }</For></ul>;
+}
+
+type PlanHistoryProps = { plan: PlanDetail; m: SessionModel; onPick: (id: string, el: Element) => void };
+
+function PlanHistory(props: PlanHistoryProps) {
+  const identity = createMemo(() => JSON.stringify([props.m.view.id, props.m.view.task.executionId, props.plan.revision, props.plan.version]));
+  return <Show when={props.plan.history?.length}>
+    <Show when={identity()} keyed>{_identity => <PlanHistoryPages {...props} />}</Show>
+  </Show>;
+}
+
+function PlanHistoryPages(props: PlanHistoryProps) {
+  const { readTaskPlan } = useWs().store;
+  const [tail, setTail] = createSignal<Pick<PlanDetail, "history" | "historyCursor" | "historyMore">>();
+  const [loading, setLoading] = createSignal(false);
+  const [failed, setFailed] = createSignal(false);
+  const changes = createMemo(() => [...(props.plan.history ?? []), ...(tail()?.history ?? [])]);
+  const more = () => (tail() ?? props.plan).historyMore === true;
+  const cursor = () => (tail() ?? props.plan).historyCursor;
+  let disposed = false;
+  onCleanup(() => { disposed = true; });
+  const available = () => more() && Number.isSafeInteger(cursor()) && !!readTaskPlan;
+  const older = async () => {
+    const before = cursor(), { revision, version } = props.plan;
+    if (loading() || !available() || before === undefined || !readTaskPlan) return;
+    setLoading(true);
+    setFailed(false);
+    try {
+      const page = await readTaskPlan(props.m.view.id, before);
+      if (disposed) return;
+      const rows = page?.history;
+      const ordered = rows?.every(({id}, i, all) => id !== undefined && Number.isSafeInteger(id) && id > 0
+        && id < (i === 0 ? before : all[i - 1].id!));
+      const next = page?.historyCursor;
+      if (!page || page.revision !== revision || page.version !== version || !rows?.length || !ordered
+        || (page.historyMore ? next !== rows.at(-1)?.id : next !== undefined))
+        throw new Error("Plan history changed.");
+      setTail({ history: [...(tail()?.history ?? []), ...rows], historyCursor: next, historyMore: page.historyMore });
+    } catch {
+      if (!disposed) setFailed(true);
+    } finally {
+      if (!disposed) setLoading(false);
+    }
+  };
+  return <LazyDetails class="ws-plan-history" summary={<summary>Plan history <span class="tnum muted">({changes().length}{more() ? "+" : ""})</span></summary>}>
+      <ol class="ws-plan-changes"><For each={changes()}>{change => {
+        const added = () => change.added.filter(id => props.plan.nodes.some(n => n.id === id));
+        return <li>
+          <strong>{briefLine(change.reason, 180)}</strong>
+          <Show when={change.removed.length}><div class="muted">Removed pending steps</div>
+            <ul class="ws-plan-step-list"><For each={change.removed}>{title => <li>{briefLine(title, 140)}</li>}</For></ul>
+          </Show>
+          <Show when={added().length}><div class="muted">Added steps</div><PlanStepLinks plan={props.plan} ids={added()} onPick={props.onPick} /></Show>
+        </li>;
+      }}</For></ol>
+      <Show when={available() || tail()}>
+        <div class="ws-plan-history-more">
+          <Show when={failed()}><p role="alert">Older changes could not be loaded.</p></Show>
+          <ActionBar>
+            <Action type="button" class="btn-sm" why={loading() ? "Loading older changes…" : !more() ? "All changes shown" : undefined} onClick={() => void older()}>
+              Show older changes
+            </Action>
+          </ActionBar>
+        </div>
+      </Show>
+      <Show when={more() && !available()}><p class="ws-plan-note">Showing the latest {changes().length} changes</p></Show>
+  </LazyDetails>;
+}
+
+function PlanWait(props: { m: SessionModel }) {
+  const wait = () => props.m.view.waitFact;
+  return <Show when={wait()}>{fact =>
+    <p class="ws-plan-wait"><I n={fact().icon ?? "hourglass"} s={14} />{fact().text}</p>
+  }</Show>;
 }
 
 /**
  * One plan step in full: its whole objective, scope, dependencies, state and the worker's result. Nothing here is clipped; the
  * dialog body scrolls for a long objective and its text can be selected and copied.
  */
-function PlanStepReader(props: { m: SessionModel; index: number | undefined; onClose: () => void }) {
+function PlanStepReader(props: { m: SessionModel; nodeId?: string; onPick: (id: string) => void; onClose: () => void }) {
   const plan = () => props.m.session.plan;
-  const node = () => props.index === undefined ? undefined : plan()?.nodes[props.index];
+  const index = () => plan()?.nodes.findIndex(n => n.id === props.nodeId) ?? -1;
+  const node = () => plan()?.nodes[index()];
   const worker = () => { const n = node(); return n ? planWorker(props.m, n) : undefined; };
-  const face = () => planStepFace(worker());
-  const stepOf = (id: string) => { const i = plan()?.nodes.findIndex(n => n.id === id) ?? -1; return i < 0 ? undefined : { number: i + 1, title: plan()!.nodes[i].title }; };
+  const face = () => planStepFace(node()!, worker());
   const result = () => { const w = worker(); return w && isFinished(w) ? w.result?.summary?.trim() : undefined; };
+  const reportId = () => {
+    const id = node()?.reportId ?? worker()?.result?.reportId;
+    return id && exactReportId.test(id) ? id : undefined;
+  };
+  const followUps = () => plan()?.nodes.filter(n => n.repairOf?.includes(props.nodeId ?? "")).map(n => n.id) ?? [];
   return <Modal open={!!node()} onClose={props.onClose} label="Plan step" class="ws-report-reader ws-plan-step-reader">
-    <div class="dlg-h"><h2>Plan r{plan()?.revision} · Step {(props.index ?? 0) + 1}</h2><button class="ib" aria-label="Close plan step" onClick={() => props.onClose()}><I n="x" /></button></div>
+    <div class="dlg-h"><h2>Step {index() + 1}</h2><button class="ib" aria-label="Close plan step" onClick={() => props.onClose()}><I n="x" /></button></div>
     <div class="dlg-b ws-plan-step">
       <Show when={node()}>{n => <>
         <div class="ws-plan-step-meta">
@@ -197,8 +292,15 @@ function PlanStepReader(props: { m: SessionModel; index: number | undefined; onC
         <Show when={n().scope?.length}><section class="ws-plan-step-sec" aria-label="Scope"><h3 class="ws-plan-step-h">Scope</h3>
           <ul class="ws-plan-step-list"><For each={n().scope}>{path => <li><code>{path}</code></li>}</For></ul></section></Show>
         <Show when={n().dependencies?.length}><section class="ws-plan-step-sec" aria-label="Depends on"><h3 class="ws-plan-step-h">Depends on</h3>
-          <ul class="ws-plan-step-list"><For each={n().dependencies}>{id => <li><Show when={stepOf(id)} fallback={<code>{id}</code>}>{s =>
-            <><span class="tnum">Step {s().number}</span> · {s().title}</>}</Show></li>}</For></ul></section></Show>
+          <PlanStepLinks plan={plan()!} ids={n().dependencies!} onPick={props.onPick} missing /></section></Show>
+        <Show when={n().reason}>{reason => <section class="ws-plan-step-sec" aria-label="Reason"><h3 class="ws-plan-step-h">Reason</h3>
+          <ResultText breaks text={reason()} /></section>}</Show>
+        <Show when={n().repairOf?.length}><section class="ws-plan-step-sec" aria-label="Repairs"><h3 class="ws-plan-step-h">Repairs</h3>
+          <PlanStepLinks plan={plan()!} ids={n().repairOf!} onPick={props.onPick} missing /></section></Show>
+        <Show when={followUps().length}><section class="ws-plan-step-sec" aria-label="Follow-up steps"><h3 class="ws-plan-step-h">Follow-up steps</h3>
+          <PlanStepLinks plan={plan()!} ids={followUps()} onPick={props.onPick} /></section></Show>
+        <Show when={reportId()}>{id => <section class="ws-plan-step-sec" aria-label="Report"><h3 class="ws-plan-step-h">Report</h3>
+          <ReportLink id={id()} caption="Open report" /></section>}</Show>
         <Show when={result()}>{text => <section class="ws-plan-step-sec" aria-label="Result"><h3 class="ws-plan-step-h">Result</h3>
           <ResultText breaks text={text()} /></section>}</Show>
       </>}</Show>
@@ -211,11 +313,13 @@ const withPlan = (m: SessionModel, plan: PlanDetail): SessionModel => ({ ...m, s
 
 function PlanRead(props: { m: SessionModel; children: (plan: Accessor<PlanDetail>) => JSX.Element }) {
   const ws = useWs();
+  const identity = createMemo(() => JSON.stringify([props.m.view.id, props.m.view.task.executionId, props.m.planRevision]));
   return <Show when={props.m.view.task.workerPlanSummary} fallback={
     <Show when={props.m.session.plan}>{props.children}</Show>
   }>
-    <Show when={props.m.planRevision?.toString()} keyed>{revision =>
-      <RemotePlanRead taskId={props.m.view.id} revision={Number(revision)} done={props.m.planDone} workers={props.m.workers} read={ws.store.readTaskPlan}>
+    <Show when={identity()} keyed>{key =>
+      <RemotePlanRead cacheKey={key} taskId={props.m.view.id} revision={props.m.planRevision!}
+        version={props.m.view.task.workerPlanSummary?.version} done={props.m.planDone} workers={props.m.workers} read={ws.store.readTaskPlan}>
         {props.children}
       </RemotePlanRead>}
     </Show>
@@ -223,16 +327,18 @@ function PlanRead(props: { m: SessionModel; children: (plan: Accessor<PlanDetail
 }
 
 function RemotePlanRead(props: {
-  taskId: string; revision: number; done: number; workers: Worker[];
+  cacheKey: string; taskId: string; revision: number; version?: number; done: number; workers: Worker[];
   read: ((taskId: string) => Promise<PlanDetail | null>) | undefined;
   children: (plan: Accessor<PlanDetail>) => JSX.Element;
 }) {
   const assignments = createMemo(() => props.workers.filter(w => w.node && !w.stale).map(w => w.id).join("\0"));
+  const version = createMemo(() => props.version ?? `legacy:${props.done}:${assignments()}`);
   const read = createActivityRead(async () => {
     const plan = await props.read?.(props.taskId);
-    if (!plan || plan.revision !== props.revision) throw new Error("Plan revision changed.");
+    if (!plan || plan.revision !== props.revision || (props.version !== undefined && (plan.version === undefined || plan.version < props.version)))
+      throw new Error("Plan changed.");
     return plan;
-  }, () => false, () => `${props.done}:${assignments()}`, () => JSON.stringify(["plan", props.taskId, props.revision]));
+  }, () => false, version, () => `plan:${props.cacheKey}`);
   return <ActivityRead read={read} label="Loading plan…" failure="Plan could not be loaded.">{props.children}</ActivityRead>;
 }
 
@@ -241,23 +347,26 @@ function Plan(props: { m: SessionModel }) {
 }
 
 function PlanBody(props: { m: SessionModel }) {
-  const worker = (id: string | null) => props.m.workers.find(w => w.id === id);
   const plan = () => props.m.session.plan!;
-  const [detail, setDetail] = createSignal<number>();
+  const [detail, setDetail] = createSignal<string>();
   return <div class="surface">
+    <PlanWait m={props.m} />
     <Show when={plan().note}><p class="ws-plan-note">{plan().note}</p></Show>
-    <div class="ws-plan-scroll"><For each={plan().nodes}>{(n, i) => {
-      const f = () => planStepFace(worker(n.workerId));
+    <div class="ws-plan-scroll"><For each={plan().nodes}>{n => {
+      const worker = () => planWorker(props.m, n);
+      const f = () => planStepFace(n, worker());
       const long = () => n.title.length > 160;
-      return <button type="button" class="node ws-plan-node" aria-haspopup="dialog" onClick={() => setDetail(i())}>
+      return <button type="button" class="node ws-plan-node" aria-haspopup="dialog" onClick={() => setDetail(n.id)}>
         <span class="ws-plan-meta">
           <span class={`st ${f().tone}`}><I n={f().icon} s={14} class={f().spin ? "spin" : undefined} />{f().text}</span>
-          <span class="who">{workerLabel({ role: n.who, roleLabel: n.roleLabel ?? worker(n.workerId)?.roleLabel })}</span>
+          <span class="who">{workerLabel({ role: n.who, roleLabel: n.roleLabel ?? worker()?.roleLabel })}</span>
         </span>
         <span class="ws-plan-objective">{long() ? briefLine(n.title, 160) : n.title}</span>
         <Show when={long()}><span class="lnk ws-plan-toggle">Show full objective</span></Show>
       </button>;
-    }}</For></div><PlanStepReader m={props.m} index={detail()} onClose={() => setDetail(undefined)} />
+    }}</For></div>
+    <PlanHistory plan={plan()} m={props.m} onPick={id => setDetail(id)} />
+    <PlanStepReader m={props.m} nodeId={detail()} onPick={setDetail} onClose={() => setDetail(undefined)} />
   </div>;
 }
 
@@ -268,35 +377,48 @@ function PlanBody(props: { m: SessionModel }) {
  */
 function PlanMenu(props: { m: SessionModel }) {
   const menu = () => `m-plan-${props.m.view.id}`;
-  const [detail, setDetail] = createSignal<{ index: number; plan: PlanDetail }>();
+  const [detail, setDetail] = createSignal<{ nodeId: string; plan: PlanDetail }>();
   let trigger: HTMLButtonElement | undefined;
-  const summary = () => `Plan r${props.m.planRevision}, ${props.m.planDone} of ${props.m.planTotal} done`;
+  const summary = () => `Plan, ${planProgress(props.m)}`;
+  const version = () => props.m.view.task.workerPlanSummary?.version ?? props.m.session.plan?.version;
+  const current = (plan: PlanDetail) => {
+    const expected = version();
+    return plan.revision === props.m.planRevision && (expected === undefined || (plan.version !== undefined && plan.version >= expected));
+  };
   // Focus returns to the plan button, which stays in place, when the step dialog closes.
-  const open = (index: number, plan: PlanDetail, el: Element) => {
-    setDetail({ index, plan });
+  const open = (nodeId: string, plan: PlanDetail, el: Element) => {
+    if (!current(plan)) return;
+    setDetail({ nodeId, plan });
     trigger?.focus({ preventScroll: true });
     closePop(el);
   };
-  createEffect(on(() => props.m.planRevision, () => setDetail(undefined), { defer: true }));
+  createEffect(on([() => props.m.view.id, () => props.m.view.task.executionId, () => props.m.planRevision], () => setDetail(undefined), { defer: true }));
+  createEffect(() => {
+    const step = detail();
+    if (step && !current(step.plan)) setDetail(undefined);
+  });
   return <>
     <button type="button" ref={trigger} class="btn btn-sm ws-plan-fab" popovertarget={menu()} aria-haspopup="dialog" aria-label={summary()} data-tooltip={summary()}>
       <I n="list-check" s={14} /><span class="ws-plan-fab-label">Plan</span><span class="tnum ws-plan-fab-count">{props.m.planDone}/{props.m.planTotal}</span>
     </button>
     <Pop lazy id={menu()} class="pop-up ws-plan-pop" align="up" label="Task plan">
-      <div class="wt-h"><I n="list" s={14} class="faint" />Plan r{props.m.planRevision}<span class="r tnum">{props.m.planDone} of {props.m.planTotal} done</span></div>
+      <div class="wt-h"><I n="list" s={14} class="faint" />Plan<span class="r tnum">{planProgress(props.m)}</span></div>
+      <PlanWait m={props.m} />
       <PlanRead m={props.m}>{plan => <>
       <Show when={plan().note}><p class="ws-plan-pop-note">{plan().note}</p></Show>
       <ol class="ws-plan-pop-list"><For each={plan().nodes}>{(n, i) => {
-        const f = () => planStepFace(planWorker(props.m, n));
-        return <li><button type="button" class="ws-plan-pop-step" aria-haspopup="dialog" onClick={e => open(i(), plan(), e.currentTarget)}>
+        const f = () => planStepFace(n, planWorker(props.m, n));
+        return <li><button type="button" class="ws-plan-pop-step" aria-haspopup="dialog" onClick={e => open(n.id, plan(), e.currentTarget)}>
           <span class="ws-plan-pop-number tnum" aria-hidden="true">{i() + 1}</span>
           <span class="ws-plan-pop-title">{briefLine(n.title, 140)}</span>
           <span class={`st ${f().tone}`}><I n={f().icon} s={12} class={f().spin ? "spin" : undefined} />{f().text}</span>
         </button></li>;
       }}</For></ol>
+      <PlanHistory plan={plan()} m={props.m} onPick={(id, el) => open(id, plan(), el)} />
       </>}</PlanRead>
     </Pop>
-    <Show when={detail()}>{step => <PlanStepReader m={withPlan(props.m, step().plan)} index={step().index} onClose={() => setDetail(undefined)} />}</Show>
+    <Show when={detail()}>{step => <PlanStepReader m={withPlan(props.m, step().plan)} nodeId={step().nodeId}
+      onPick={nodeId => setDetail({ ...step(), nodeId })} onClose={() => setDetail(undefined)} />}</Show>
   </>;
 }
 
@@ -447,7 +569,7 @@ function TeamBar(props: { m: SessionModel; questionWaiting: boolean; now: number
     <Show when={planning()}><Pop lazy id={menu()} class="pop-up ws-team-pop" align="right" label={menuLabel()}>
       <div class="wt-h"><I n={menuIcon()} s={14} class="faint" />{hasWorkers() ? "Workers" : "Task plan"}<span class="r">{where()}<Show when={props.m.view.task.checkout.branch}>, <span class="mono">{props.m.view.task.checkout.branch}</span></Show></span></div>
       <Show when={hasPlan()}>
-        <LazyDetails class="ws-team-plan" open summary={<summary><I n="list" s={14} class="faint" />Plan r{props.m.planRevision}<span class="r">{props.m.planDone} of {props.m.planTotal} done</span></summary>}><Plan m={props.m} /></LazyDetails>
+        <LazyDetails class="ws-team-plan" open summary={<summary><I n="list" s={14} class="faint" />Plan<span class="r">{planProgress(props.m)}</span></summary>}><Plan m={props.m} /></LazyDetails>
       </Show>
       <Show when={hasWorkers()}>
         <div class="ws-team-list" role="tablist" aria-orientation="vertical" aria-label="Workers">
@@ -1032,7 +1154,7 @@ function FileWaitStatus(props: { m: SessionModel; wait: NonNullable<SessionModel
       <strong class="ws-file-wait-heading">{checkoutStage() ? checkoutStage() + " is waiting for checkout access" : "Waiting for file access"}</strong>
       <Show when={checkoutStage()} fallback={<div><Show when={wait().holderTitle} fallback="Another task">{title => <Show when={wait().link} fallback={<>The task “{title()}”</>}>
         {link => <>The task “<A class="lnk" to={{ name: "task", machine: props.m.view.machine.id, task: link().taskId }}>{title()}</A>”</>}
-      </Show>}</Show>{" is using these paths. Work resumes automatically when they’re free."}</div>}>
+      </Show>}</Show>{" has reserved access to these paths. Work resumes automatically when access is available."}</div>}>
         <div>{reason()}</div>
       </Show>
       <div class="ws-file-wait-path"><WaitPath path={paths()[0]} m={props.m} /></div>
@@ -1077,7 +1199,7 @@ export function Conversation(props: {
   }, undefined, { equals: sameItems });
   const listed = createMemo(() => {
     const facts = factsReady();
-    return groupTeams(timeline().filter(e => e.kind !== "workers" && ((e.kind !== "message" && e.kind !== "result") || facts)
+    return groupTeams(timeline().filter(e => e.kind !== "workers" && e.kind !== "plan" && ((e.kind !== "message" && e.kind !== "result") || facts)
       && (e.kind !== "fold" || !!shownFold(e, ws.panels.showAllTools()).text)));
   });
   const ids = createMemo(() => listed().shown.map(e => e.id), undefined, { equals: sameItems });
@@ -1512,8 +1634,8 @@ export function Conversation(props: {
         <Show when={runtimeVisible()}>
         <Show when={follow.reserving()}><ReserveSkeleton ref={el => (reserve = el)} /></Show>
         <Earlier m={m()} />
-        <Show when={factsReady() && (m().view.task.workerPlan || m().view.task.workerPlanSummary) && !m().session.timeline.some(entry => entry.kind === "plan")}>
-          <Fold text={`Plan r${m().planRevision}: ${m().planDone} of ${m().planTotal} done`} open={opened.is("accepted-plan")} onToggle={() => opened.toggle("accepted-plan")}>
+        <Show when={factsReady() && m().planRevision !== undefined}>
+          <Fold text={`Plan · ${planProgress(m())}`} open={opened.is("accepted-plan")} onToggle={() => opened.toggle("accepted-plan")}>
             {() => <Plan m={m()} />}
           </Fold>
         </Show>
@@ -1565,9 +1687,6 @@ export function Conversation(props: {
               </Fold>
             </Show>;
           })()}</Match>
-          <Match when={entry(id).kind === "plan" && factsReady() && m().planRevision !== undefined}>
-            <Fold text={`Plan r${m().planRevision}: ${m().planDone} of ${m().planTotal} done`} open={opened.is(id)} onToggle={() => opened.toggle(id)}>{() => <Plan m={m()} />}</Fold>
-          </Match>
           <Match when={entry(id).kind === "message"}>{(() => {
             const x = () => message((entry(id) as Extract<TimelineEntry, { kind: "message" }>).messageId);
             const notice = () => runtimeMergeNotice(x().text, x().id);

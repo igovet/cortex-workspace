@@ -524,21 +524,19 @@ pub fn accept_recorded_bindings(
     Ok(())
 }
 
-/// The exit status a cited check asserts: 0, or the worker-stated nonzero
-/// `expected_exit_code` when a nonzero exit is that check's success (for example
-/// `pgrep` exits 1 when no process is left). The runtime compares it with the
-/// recorded receipt; the statement itself never verifies anything.
+/// The exit status a cited check asserts. Omission defaults to 0. The runtime
+/// compares the expectation with the recorded receipt.
 pub fn expected_exit(check: &Value) -> i64 {
     check["expected_exit_code"]
         .as_i64()
-        .filter(|code| (1..=255).contains(code))
+        .filter(|code| (0..=255).contains(code))
         .unwrap_or(0)
 }
-/// A supplied `expected_exit_code` must be an integer from 1 to 255.
+/// A supplied `expected_exit_code` must be an integer from 0 to 255.
 fn valid_expectation(check: &Value) -> bool {
     check
         .get("expected_exit_code")
-        .is_none_or(|code| code.as_i64().is_some_and(|code| (1..=255).contains(&code)))
+        .is_none_or(|code| code.as_i64().is_some_and(|code| (0..=255).contains(&code)))
 }
 
 /// Only cited commands and their matching history need full output hashing.
@@ -2452,7 +2450,7 @@ mod tests {
             assert!(run("failure", 1, code, argv, "").presented_failure());
         }
     }
-    /// A check may state the nonzero exit that is its success; the runtime verifies
+    /// A check may state the exit status that is its success; the runtime verifies
     /// it against the receipt, and any other status (a signal included) is not a pass.
     #[test]
     fn a_stated_expected_exit_is_verified_against_the_receipt() {
@@ -2462,6 +2460,36 @@ mod tests {
             c["expected_exit_code"] = code;
             c
         };
+        let success = run("success", 1, 0, json!(["cargo", "test"]), "");
+        let claim = expecting("passed", "success", json!(0));
+        let stated = evaluate_pair(&[claim.clone()], &[success.clone()]).unwrap();
+        assert_eq!(stated[0], {
+            let mut plain =
+                evaluate_pair(&[check("passed", "success")], &[success.clone()]).unwrap();
+            plain[0]["expected_exit_code"] = json!(0);
+            plain.remove(0)
+        });
+        assert_eq!(stated[0]["outcome"], "passed");
+        assert_eq!(stated[0]["evidence_strength"], "verified");
+        let missing = evaluate_pair(&[claim.clone()], &[]).unwrap();
+        assert_eq!(missing[0]["outcome"], "unverified");
+        assert_eq!(missing[0]["evidence_gap"], "tool_call_ref_unknown");
+        let mut unverified = success.clone();
+        unverified.output_verified = false;
+        let result = evaluate_pair(&[claim.clone()], &[unverified]).unwrap();
+        assert_eq!(result[0]["outcome"], "unverified");
+        assert_eq!(result[0]["evidence_gap"], "call_incomplete");
+        let mut failure = success.clone();
+        failure.receipt["exit_code"] = json!(101);
+        let result = evaluate_pair(&[claim.clone()], &[failure.clone()]).unwrap();
+        assert_eq!(result[0]["outcome"], "failed");
+        assert_eq!(result[0]["evidence_gap"], "nonzero_exit");
+        failure.receipt["tool_call_ref"] = json!("rerun");
+        failure.order = 2;
+        let result = evaluate_pair(&[claim], &[success, failure]).unwrap();
+        assert_eq!(result[0]["outcome"], "failed");
+        assert_eq!(result[0]["evidence_gap"], "later_run_failed");
+
         // No process left: exit 1 is the asserted outcome.
         let none_left = run("none-left", 1, 1, pgrep(), "");
         let plain = evaluate_pair(&[check("passed", "none-left")], &[none_left.clone()]).unwrap();
@@ -2521,12 +2549,19 @@ mod tests {
         assert_eq!(result[0]["evidence_strength"], "verified");
 
         // An ordinary failing test stays an open failure, and an expectation outside
-        // 1..=255 is refused.
+        // 0..=255 is refused.
         let test = run("test", 1, 101, json!(["cargo", "test"]), "");
         let result = evaluate_pair(&[check("failed", "test")], &[test.clone()]).unwrap();
         assert_eq!(result[0]["outcome"], "failed");
         assert!(!resolved(&result[0]));
-        for bad in [json!(0), json!(256), json!("1"), json!(1.5)] {
+        for bad in [
+            json!(-1),
+            json!(256),
+            json!("0"),
+            json!(0.0),
+            json!(true),
+            Value::Null,
+        ] {
             assert_eq!(
                 evaluate_pair(&[expecting("passed", "test", bad)], &[test.clone()])
                     .unwrap_err()

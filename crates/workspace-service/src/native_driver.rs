@@ -125,6 +125,9 @@ pub(crate) fn assignment_brief(
         |row| row.get(0),
     )?;
     if stage == "execution" {
+        if let Some(answers) = lifecycle::waits::retired_writer_answers(db, task, revision, node)? {
+            item["owner_question_continuation"] = answers;
+        }
         // The node's own independent review requested changes: only this node runs again.
         if let Some(repair) = lifecycle::node_review::repair_context(db, task, revision, node)? {
             item["objective"] = json!(format!(
@@ -662,7 +665,7 @@ impl NativeHost {
                     }
                     let checkout = self.execution_checkout(&task, &owner).await?;
                     let root = checkout.path().to_owned();
-                    let (mut e, manifest) = native_effects::observe_manifest(root.clone()).await?;
+                    let mut e = native_effects::observe(root.clone()).await?;
                     let release_task = task.clone();
                     if let Some(policy) = recv(self.executor.read(move |db| {
                         lifecycle::project_release::policy_for(db, &release_task)
@@ -744,7 +747,7 @@ impl NativeHost {
                             for a in workers{e.workers.insert(a,ProcessObservation::ConfirmedExited);}
                             // Completion compares what the approving review bound.
                             crate::native_change_set::bind_task_files_tx(db,&root,&t,&mut e)?;
-                            let (step,synthesis) = match execution::finish_tx(store,db,&t,&o,(state,revision),&e,manifest.as_ref())? {
+                            let (step,synthesis) = match execution::finish_tx(store,db,&t,&o,(state,revision),&e)? {
                                 execution::Finish::Step(step) => return Ok(step),
                                 execution::Finish::Publish{step,synthesis} => (step,synthesis),
                             };
@@ -753,14 +756,15 @@ impl NativeHost {
                                 .query_map([&t],|r|r.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?;
                             for session in sessions {
                                 let mut seq:i64=db.query_row("SELECT coalesce(max(seq),-1)+1 FROM (
-                                    SELECT seq FROM host_transcript WHERE session_id=? UNION ALL
-                                    SELECT seq FROM host_updates WHERE session_id=?)",(&session,&session),|r|r.get(0))?;
+                                    SELECT max(seq) AS seq FROM host_transcript WHERE session_id=? UNION ALL
+                                    SELECT max(seq) FROM host_updates WHERE session_id=?)",(&session,&session),|r|r.get(0))?;
                                 let chars:Vec<_>=synthesis.chars().collect();
                                 let message_id=format!("synthesis:{session}:{seq}");
                                 for part in chars.chunks(16_000) {
                                     let text:String=part.iter().collect();
+                                    let body = cortex_core::store::journal::store_body(db, &session, seq, "text", &text)?;
                                     db.execute("INSERT INTO host_transcript(session_id,seq,kind,text,message_id,created_at) VALUES (?,?,'agent_message',?,?,?)",
-                                        (&session,seq,text,&message_id,cortex_core::now()))?;
+                                        (&session,seq,body,&message_id,cortex_core::now()))?;
                                     seq+=1;
                                 }
                             }

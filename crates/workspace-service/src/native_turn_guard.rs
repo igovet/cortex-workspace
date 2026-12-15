@@ -134,6 +134,49 @@ pub(crate) fn call_key(name: &str, arguments: &Value) -> u64 {
     hash(&(name, arguments.to_string()))
 }
 
+/// A partial batch is still a failure, but a successful project_read can
+/// advance within a long line without changing the requested offset. Count
+/// repeats at the delivered position. Member labels and receipt keys are
+/// correlation data, and a changing error, timestamp or output ID is no page.
+pub(crate) fn refusal_key(name: &str, arguments: &Value, reply: &Value, key: u64) -> u64 {
+    let batch = &reply["structuredContent"];
+    if name != "read_batch" || batch["outcome"] != "incomplete" {
+        return key;
+    }
+    let (Some(calls), Some(results)) = (arguments["calls"].as_array(), batch["results"].as_array())
+    else {
+        return key;
+    };
+    if calls.len() != results.len() {
+        return key;
+    }
+    let mut positions = Vec::new();
+    for (call, item) in calls.iter().zip(results) {
+        if call["id"] != item["id"] || call["tool"] != item["tool"] {
+            return key;
+        }
+        let args = &call["arguments"];
+        let page = &item["result"];
+        let column = if item["tool"] == "project_read"
+            && item["status"] == "ok"
+            && args["column"].is_null()
+            && page["path"] == args["path"]
+            && page["start_line"].as_u64() == Some(args["offset"].as_u64().unwrap_or(1))
+            && page["content"].as_str().is_some_and(|s| !s.is_empty())
+            && page["coverage_recorded"] != false
+        {
+            page["start_column"].as_u64().unwrap_or(1)
+        } else {
+            1
+        };
+        positions.push((
+            call_key(call["tool"].as_str().unwrap_or_default(), args),
+            column,
+        ));
+    }
+    hash(&(name, positions))
+}
+
 /// Whether a `command_status` result reports a live command (running or settling).
 fn still_running(value: &Value) -> bool {
     let state = value.get("structuredContent").unwrap_or(value);

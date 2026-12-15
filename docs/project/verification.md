@@ -26,7 +26,11 @@ checked, the final result must disclose that limitation as unverified.
 Plan a real check for every changed surface before work starts; the
 [orchestrator reference](../../skills/orchestrator/references/verification-coverage.md)
 sets out portable GUI, installation, runtime and documentation coverage using
-the target project's own policy. For this Cortex checkout, UI changes use
+the target project's own policy. Use the full documented suite when policy
+requires it or when diagnosis cannot bound the impact. A focused selection needs
+coverage for the affected behavior and dependencies and keeps all applicable
+required checks. The release readiness checks on this page still apply.
+For this Cortex checkout, UI changes use
 the type-check and applicable `npm --prefix packages/workspace-ui run test` scripts
 below; rendered checks follow the standalone desktop procedure. Installation or
 packaging changes need the documented real install in a disposable environment.
@@ -1184,13 +1188,27 @@ screen with source references; rewrite it when the webview source changes) and
 #### Paid live mode
 
 ```bash
-bash scripts/web-dev.sh run --live --approval-ref <owner-request-reference> [--project /abs/path/to/disposable/git/repo]
+bash scripts/web-dev.sh run --live --approval-ref <owner-request-reference> [--project /abs/path/to/disposable/git/repo | --luna-only]
 ```
 
 This mode can start real engines and spend the owner's quota. It refuses to
 start without a nonempty `--approval-ref` naming an explicit owner request for
 the current work (see the live rules in `AGENTS.md`); the reference is recorded
 in the run directory as `live-approval-ref`. It cannot be combined with `--seed`.
+
+When the owner explicitly requests only Codex GPT-6 Luna, `--luna-only` creates
+a fresh disposable project and restricts the private Dev copy to
+`codex-acp/gpt-6-luna` at high effort in the light tier. Luna must already be
+enabled for automatic light work at that effort. This mode skips OpenCode
+enablement and the saved profile registry, keeps one existing native Codex
+connection with its session limit, preserves the owner's ceilings, quota
+and availability rules, and selects Luna for the coordinator, workers and
+seven auxiliary jobs. The disposable copy includes Review in Luna's Preferred
+work. The launcher checks native login, then reads the private service's
+observed catalogue and confirms the effective review preference before opening
+the bridge. Mandatory review uses a fresh reviewer session on the same model.
+The bridge refuses profile and preset actions and the settings assistant in
+this mode. Verify the rendered selection before sending any paid input.
 
 - The Dev checkout service runs with private per-run `XDG_*` roots and the
   owner's real `HOME` and `PATH` (plus `GH_CONFIG_DIR`, the session bus,
@@ -1595,7 +1613,10 @@ the verdict, including the negative ones.
   with `sudo -n`. Where that route is unavailable or only supports Release,
   the launcher uses `sudo -n apt-get install -y --no-install-recommends` on the
   verified snapshot. Both routes require existing host authorization. A generic
-  `sudo -n true` probe cannot establish permission for either one. Routine
+  `sudo -n true` probe cannot establish permission for either one. A missing
+  build path or manifest and a helper path refusal with a failed apt fallback
+  produce a technical package admission result. A sudo recheck cannot fix that
+  archive input. Routine
   qualification keeps both routes noninteractive even inside a Workspace command
   with `SUDO_ASKPASS`. For a separately requested interactive installation the
   launcher accepts `install --askpass --archive PATH`. On a machine provisioned
@@ -1752,10 +1773,12 @@ stages that executable in its private Docker context and retains the copy until
 the final digest check. Replacing Cargo’s output path does not change the
 running harness. A different harness or fake engine in the image fails the
 build. The builder also checks the harness digest in the returned result.
-The harness checks the project-side anchor and the matching format-12 database
-under the disposable user's channel state root before using store rows as
-evidence. Removal and upgrade checks compare the retained anchor and database
-hashes.
+The harness checks the project-side anchor and its matching store database in
+the disposable user's channel state root before using store rows as evidence.
+It reads format-13 rows through Core's read-only projection of the committed
+generation and reads archived format-12 rows from SQLite. Removal and upgrade
+checks compare the anchor and database hashes. For format 13 they also compare
+the selected generation's head, transaction log and task segment hashes.
 
 The installed gate and the standalone bundled-engine check build without a shared
 image tag. Each invocation loads its image into the local Docker store and
@@ -2044,7 +2067,7 @@ They cover pairing, the tunnel, refusals, revoke, restart, private-file permissi
 
 - `cargo test --locked` covers the default member, the headless protocol crate. Focused service checks use `cargo test --locked -p workspace-service`; headless native bridge checks use `cargo test --locked -p cortex-workspace-desktop --no-default-features`. Full native-feature tests require the Docker builder, not host development packages.
 - `scripts/cortex-xtask.sh build-deb --test-workspace` (or the `scripts/build-dev-deb.sh` wrapper with the same option) builds the `.deb` for the dev channel in the Docker builder image and runs the locked Cargo workspace tests there. It requires Docker usable without sudo and creates artifacts under `.workspace-build/`. `--release` requires a GitHub Actions manual workflow on clean `main`; `--ci-dev` requires the same on clean `dev`. Local builds default to dev. Explicit owner-run `./scripts/build-prod-deb.sh --check-install` selects `--local-release`, accepts `local-owner-test` at the Rust and packaging guards, and produces a non-official production-channel archive under `.workspace-build/local-prod/build-*/`. Its version ends in `.local` and cannot pass the GitHub publisher's version check. The install smoke is not release-channel installed desktop acceptance; that handoff remains unqualified.
-- `scripts/cortex-xtask.sh build-deb --check-install` also runs `scripts/cortex-xtask.sh check-install --artifacts <build>/artifacts` in a clean Ubuntu 26.04 container without build tools or a checkout. It installs runtime dependencies through apt, runs the bundled unit ExecStart as a normal user, checks activation and data-preserving removal, and rehearses upgrading the former archive shape. It attempts a user manager and app-driven start; an unavailable manager and denied namespaces are explicitly unverified, never a pass. Synthetic adapter discovery stubs installation/model refresh and is not live engine qualification.
+- `scripts/cortex-xtask.sh build-deb --check-install` also runs `scripts/cortex-xtask.sh check-install --artifacts <build>/artifacts` in a clean Ubuntu 26.04 container without build tools or a checkout. It installs runtime dependencies through apt, runs the bundled unit ExecStart as a normal user, checks activation and data-preserving removal, and rehearses upgrading the former archive shape. The removal and upgrade checks compare the project anchor and store database, plus the selected generation head, transaction log and task segments for format 13. It attempts a user manager and app-driven start; an unavailable manager and denied namespaces are explicitly unverified, never a pass. Synthetic adapter discovery stubs installation/model refresh and is not live engine qualification.
 - The native fake-engine journey and visual audit run in a disposable no-network Docker container through `scripts/cortex-xtask.sh check-rendered --artifacts <build>/artifacts`, after a Docker build. `<build>/artifacts` is the build's artifact directory: it holds `cortex-workspace-dev`, `cortex-workspace-service-dev` and `native-fake-engine` (the build container emits the last beside the archive) and optionally `voice-model/` and `voice-fixture.wav`. The default `--display x11` runs the whole journey on a private Xvfb with Openbox and then a separate native Wayland frame and control stage; `--display wayland` runs the whole journey on headless GNOME Mutter instead (the `--journey-wayland yes` spelling is also accepted). `--only common|typography|conversation-workers|review-history|lifecycle|controls|wayland|terminal|voice|attachments` runs one stage, which is for iteration and is never a complete series run; `--build-image no` reuses the image and `--image` names another tag. The harness is the `cortex-xtask` binary itself, copied into the container, so the container needs no interpreter; it runs `--cap-drop=ALL` with seccomp and AppArmor unconfined and `--security-opt=systempaths=unconfined` (the worker sandbox mounts `--proc /proc`), mounts the artifacts and the checkout read-only, and has no network.
 - Inside, the harness makes a disposable account (home, config, state and runtime directories under a scratch tree, a private session bus), writes the same engine connection, defaults, routing and catalog files the installed gate writes so the no-paid peer is the only engine, starts the native service with the two-argument form (`<service> <home> <checkout>`) and launches the unmodified desktop binary with a preload compiled in the image, which adds a request file to its web view: the harness reads computed styles and rectangles from the real page while the local WebKit inspector stays closed. Keyboard and pointer input is XTEST through xdotool on X11 and Mutter's remote-desktop session on Wayland, and controls are found in the accessibility tree of the exact process group the harness spawned. The stages are: the common screens with no project in dark and light, window controls and edges (X11 pointer; Wayland through its own stage), project registration through the add-project dialog and its inertness (only `.cortex-dev/owner.json`), activation, task form and draft, a second project, task start, the coordinator question and a multi-line answer, reopening during the question, the result, requesting changes and the second result, a held worker (streaming survives a window close, queue, edit and steer), worker, command and guidance controls, the project views, a Git refusal that stays readable in its form, the offline and disconnected screens, a terminal on a real PTY (resize, theme, retained across a window close, reaped), attachments and the voice round trip. Every screen is audited against the Concept E font order for interface, prose and code. Latin and Cyrillic WebKit metrics check the named system faces before fallback. The probe records which specimens resolve to a named system face and which use a bundled face. A separate forced-font probe loads each bundled fallback from the build and measures its supported scripts. Missing or indistinguishable font evidence cannot establish that a specific system face rendered. It checks each screen against the theme surface and the title-band geometry, for unstyled native controls, box and text shadows, drop-shadow filters, dashes standing for data, clipped control text and plain icons. Any regression exits 1.
 - The focused `conversation-workers` stage uses the native service and fixture peer to record an edit and two worker deliveries. It physically opens the worker rows in retained delivery order and checks that each link, route and visible panel agree on the assignment. A primary click on the recorded file reveals the exact inline diff. A secondary click opens the file menu and its Code action opens that file.

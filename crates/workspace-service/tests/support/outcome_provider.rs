@@ -104,6 +104,7 @@ fn seed(store: &Store, root: &Path) -> CoreResult<cortex_core::ownership::OwnerE
     let owner =
         TaskMachine::new(store).create(TASK, "Close verified issues independently", "owner")?;
     let plan = json!({
+        "review_policy":{"intermediate":true},
         "outcomes": ISSUES.map(|issue| json!({"id": node(issue), "statement": format!("Close verified issue {issue}"),
             "ready_action": {"repository": REPOSITORY, "issue":issue}})),
         "tasks": ISSUES.map(|issue| json!({"id":node(issue),"delivers":[node(issue)]})),

@@ -1,11 +1,11 @@
 //! Owner-stop idleness, runtime-created node routing, review independence, a
-//! reviewer's failed-check finding and runtime-composed synthesis, on real
+//! reviewer's failed-check finding and coordinator synthesis, on real
 //! format-12 SQLite transactions.
 mod support;
 use cortex_core::{
     lifecycle::{self, completion::*, domain::*, plan, reconciliation, review, *},
     ownership::OwnerEpoch,
-    ports::CommandObservation,
+    ports::{CommandObservation, ProcessObservation},
     scheduler::{self, SchedulingPolicy},
     CoreResult, Store, TaskState,
 };
@@ -153,16 +153,28 @@ fn worker_local_handoff_preserves_sibling_progress_and_old_revision() {
 
 /// A one-node plan whose node carries explicit routing fields, already executed.
 fn executed() -> (Project, Store, EvidenceSnapshot, OwnerEpoch) {
+    executed_with_complexity("high")
+}
+fn executed_with_complexity(complexity: &str) -> (Project, Store, EvidenceSnapshot, OwnerEpoch) {
     let p = Project::new();
     let s = p.open();
     let owner = TaskMachine::new(&s).create("t", "goal", "owner").unwrap();
     let mut e = evidence();
     e.artifacts.insert("r".into(), "f".repeat(64));
-    let plan = json!({"tasks":[{"id":"n","role":"backend-dev","objective":"Work","dependencies":[],"scope":["src"],
-        "complexity":"high","work_kind":"debugging","provider":"codex-acp","model":"gpt-x","model_reason":"hard"}],
+    let mut plan = json!({"tasks":[{"id":"n","role":"backend-dev","objective":"Work","dependencies":[],"scope":["src"],
+        "complexity":complexity,"work_kind":"debugging","provider":"codex-acp","model":"gpt-x","model_reason":"hard"}],
         "verification":[["cargo","test"]]});
+    if complexity == "low" {
+        plan["outcomes"] = json!([{"id":"goal","statement":"Complete work"}]);
+        plan["tasks"][0]["delivers"] = json!(["goal"]);
+    }
     s.write(|db| {
         db.execute("UPDATE runtime_tasks SET state='PLAN_READY',revision=1,plan_json=? WHERE task_id='t'", [plan.to_string()])?;
+        if complexity == "low" {
+            let strategy = cortex_core::strategy::select_plan(db, "t", &plan)?;
+            assert_eq!(strategy["mode"], "fast");
+            event_tx(db, "t", "PLAN_ACCEPTED", json!({"revision":1,"plan":plan,"strategy":strategy}))?;
+        }
         execution_baseline_tx(db, "t", &EvidenceSnapshot { project_digest: Some("a".repeat(64)), ignored_digest: Some("i".repeat(64)), ..Default::default() })?;
         db.execute("INSERT INTO runtime_nodes VALUES ('t',1,'n','worker-backend-dev','Work','[]','[\"src\"]','execution','running','a',NULL)", [])?;
         bind(db, "n", "a", "xa", "c")?;
@@ -210,7 +222,18 @@ fn review_and_fix_nodes_are_routed_with_stored_fields_not_defaults() {
         "findings":[{"node":"n","cross_cutting":false,"files":["src/a.rs"],"fix":"Handle empty"}]}),
     )
     .unwrap();
-    s.write(|db| review::advance_tx(db, "t")).unwrap();
+    s.write(|db| {
+        release_worker(db, "a")?;
+        release_worker(db, "ar")?;
+        review::advance_tx(db, "t")?;
+        let packet = support::authorize_review_repair(db, "t")?;
+        assert_eq!(
+            packet["assignments"],
+            json!([{"node":"n","files":["src/a.rs"]}])
+        );
+        Ok(())
+    })
+    .unwrap();
     assert_eq!(
         plan::node_routing(&plan_json(&s), "_fix_1_n"),
         json!({"complexity":"high","work_kind":"debugging","provider":"codex-acp","model":"gpt-x","model_reason":"hard","competencies":["backend"],
@@ -244,6 +267,113 @@ fn review_and_fix_nodes_are_routed_with_stored_fields_not_defaults() {
 }
 
 #[test]
+fn completed_block_routes_exact_findings_without_granting_a_repair() {
+    use cortex_core::lifecycle::automatic;
+    let (_p, store, mut snapshot, _owner) = executed();
+    let finding =
+        json!({"node":"n","cross_cutting":false,"files":["src/a.rs"],"fix":"Handle empty input."});
+    submit_review(
+        &store,
+        &mut snapshot,
+        json!({
+            "report_ref":"review","summary":"A regression blocks delivery","checks":[],
+            "verdict":"BLOCK","findings":[finding]
+        }),
+    )
+    .unwrap();
+    store
+        .write(|db| {
+            release_worker(db, "a")?;
+            release_worker(db, "ar")?;
+            review::advance_tx(db, "t")?;
+            let owed = automatic::owed(db, "t")?.expect("blocked review");
+            assert_eq!(owed.evidence["reason"], "review_blocked");
+            assert_eq!(owed.evidence["strategy_owner"], "coordinator");
+            let packet = &owed.evidence["review_recovery"];
+            assert_eq!(packet["revision"], 1);
+            assert_eq!(packet["review"], "_review_1");
+            assert_eq!(packet["report_ref"], "review");
+            assert_eq!(packet["verdict"], "BLOCK");
+            assert_eq!(packet["findings"], json!([finding]));
+            assert_eq!(packet["in_place_repair"], false);
+            assert!(packet.get("digest").is_none());
+            assert!(automatic::resume_tx(db, "t", owed.event)?.is_none());
+            db.execute_batch("SAVEPOINT unauthorized_repair")?;
+            assert_eq!(
+                support::coordinator_selects_strategy(
+                    db,
+                    "t",
+                    "targeted_repair",
+                    "Attempt a direct repair despite the blocked verdict."
+                )
+                .unwrap_err()
+                .code(),
+                "technical_recovery_strategy_not_offered"
+            );
+            db.execute_batch("ROLLBACK TO unauthorized_repair; RELEASE unauthorized_repair")?;
+            support::coordinator_selects_strategy(
+                db,
+                "t",
+                "repair",
+                "Revise the empty input handling and add an independent regression check.",
+            )?;
+            assert_eq!(
+                automatic::owed(db, "t")?.unwrap().evidence["strategy"],
+                "repair"
+            );
+            assert_eq!(
+                db.query_row(
+                    "SELECT count(*) FROM runtime_nodes WHERE node_id GLOB '_fix_*'",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )?,
+                0
+            );
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn an_unassignable_review_retains_its_report_without_offering_a_blind_repair() {
+    let (_p, store, mut snapshot, _owner) = executed();
+    let finding = json!({"node":"n","files":["src/a.rs"],"fix":"a".repeat(7900)});
+    submit_review(
+        &store,
+        &mut snapshot,
+        json!({"report_ref":"review","summary":"Needs work","checks":[],
+        "verdict":"REQUEST_CHANGES","findings":[finding]}),
+    )
+    .unwrap();
+    store
+        .write(|db| {
+            release_worker(db, "a")?;
+            release_worker(db, "ar")?;
+            review::advance_tx(db, "t")?;
+            let owed = cortex_core::lifecycle::automatic::owed(db, "t")?.unwrap();
+            let packet = &owed.evidence["review_recovery"];
+            assert_eq!(packet["review"], "_review_1");
+            assert_eq!(packet["report_ref"], "review");
+            assert_eq!(packet["in_place_repair"], false);
+            assert_eq!(packet["findings"][0], finding);
+            assert!(!owed.evidence["available_recovery_strategies"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("targeted_repair")));
+            assert_eq!(
+                db.query_row(
+                    "SELECT count(*) FROM runtime_nodes WHERE node_id GLOB '_fix_*'",
+                    [],
+                    |row| row.get::<_, i64>(0)
+                )?,
+                0
+            );
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
 fn request_changes_citing_a_failed_check_starts_a_fix_cycle() {
     let (_p, s, mut e, _o) = executed();
     submit_review(&s, &mut e, json!({"report_ref":"review","summary":"The test fails","verdict":"REQUEST_CHANGES",
@@ -259,7 +389,14 @@ fn request_changes_citing_a_failed_check_starts_a_fix_cycle() {
         })
         .unwrap();
     assert_eq!(status, "completed");
-    s.write(|db| review::advance_tx(db, "t")).unwrap();
+    s.write(|db| {
+        release_worker(db, "a")?;
+        release_worker(db, "ar")?;
+        review::advance_tx(db, "t")?;
+        support::authorize_review_repair(db, "t")?;
+        Ok(())
+    })
+    .unwrap();
     assert_eq!(state(&s), "EXECUTING");
     assert!(s
         .read(|db| Ok(db.query_row(
@@ -510,11 +647,8 @@ fn the_owner_stop_blocker_continues_with_the_owner_stop_in_the_evidence() {
 }
 
 /// Executed, approved by another model, and verified: RECONCILING with a baseline manifest.
-fn reconciling(
-    summary: &str,
-    current: &[(&str, &str)],
-) -> (Project, Store, std::collections::BTreeMap<String, String>) {
-    let (p, s, mut e, o) = executed();
+fn reconciling(summary: &str) -> (Project, Store, EvidenceSnapshot, OwnerEpoch) {
+    let (p, s, mut e, o) = executed_with_complexity("low");
     s.write(|db| {
         db.execute("UPDATE runtime_nodes SET result_json=json_set(result_json,'$.summary',?) WHERE node_id='n'", [summary])?;
         let mut before = std::collections::BTreeMap::new();
@@ -536,7 +670,7 @@ fn reconciling(
             db,
             "t",
             "ar",
-            &json!({"report_ref":"review","summary":"ok","checks":[],"verdict":"APPROVE"}),
+            &json!({"report_ref":"review","summary":"ok","checks":[],"verdict":"APPROVE","goal_coverage":[{"id":"goal","delivered":true}]}),
             &e,
         )?;
         review::advance_tx(db, "t")?;
@@ -559,91 +693,166 @@ fn reconciling(
     })
     .unwrap();
     assert_eq!(state(&s), "RECONCILING");
-    let current = current
-        .iter()
-        .map(|(k, v)| (k.to_string(), v.repeat(64)))
-        .collect();
-    (p, s, current)
+    s.write(|db| {
+        release_worker(db, "a")?;
+        release_worker(db, "ar")
+    })
+    .unwrap();
+    for attempt in ["xa", "xr"] {
+        e.workers
+            .insert(attempt.into(), ProcessObservation::ConfirmedExited);
+    }
+    (p, s, e, o)
 }
 
 #[test]
-fn runtime_synthesis_quotes_execution_summaries_lists_changed_files_and_records_its_event() {
-    let (_p, s, current) = reconciling(
-        "Fixed   the *parser*\n`bug`. Live inputs were unavailable.",
-        &[("src/a.rs", "9"), ("README.md", "2"), ("src/new.rs", "3")],
-    );
-    let text = s
-        .write(|db| {
-            reconciliation::compose_runtime_synthesis_tx(
+fn clean_verification_returns_to_coordinator_and_certifies_only_its_result() {
+    use lifecycle::{
+        driver_step::{prepare_continuation_tx, Continuation, DriverStep, Purpose, Recipient},
+        execution::{finish_tx, Finish},
+    };
+    for legacy in [false, true] {
+        let (_p, s, mut evidence, owner) = reconciling("Worker wording");
+        let expected = (TaskState::Reconciling, 1);
+        s.write(|db| {
+            if legacy {
+                db.execute(
+                    "UPDATE runtime_tasks SET synthesis='Worker wording' WHERE task_id='t'",
+                    [],
+                )?;
+                event_tx(
+                    db,
+                    "t",
+                    "SYNTHESIS_RUNTIME_COMPOSED",
+                    json!({"text":"Worker wording"}),
+                )?;
+            }
+            let Finish::Step(DriverStep::Continue {
+                state: TaskState::Reconciling,
+                revision: 1,
+                coordinator: true,
+                purpose: Purpose::Reconciliation,
+                recipient: Recipient::Coordinator,
+                input: Some(input),
+            }) = finish_tx(&s, db, "t", &owner, expected, &evidence)?
+            else {
+                panic!("reconciliation requires the task coordinator");
+            };
+            assert!(db.query_row(
+                "SELECT synthesis IS NULL FROM runtime_tasks WHERE task_id='t'",
+                [],
+                |r| r.get::<_, bool>(0)
+            )?);
+            assert!(matches!(
+                prepare_continuation_tx(db, "t", &owner, expected, Some(&input))?,
+                Continuation::Prompt {
+                    state: TaskState::Reconciling,
+                    ..
+                }
+            ));
+            assert_eq!(
+                reconciliation::submit_synthesis_tx(db, "t", &json!({"text":"Coordinator result"}))
+                    .unwrap_err()
+                    .code(),
+                "final_outcomes_required"
+            );
+            reconciliation::submit_synthesis_tx(
                 db,
                 "t",
-                Some(&current),
-                Some(&"i".repeat(64)),
-            )
-        })
-        .unwrap()
-        .unwrap();
-    // Review prose is not quoted; whitespace is flattened and Markdown escaped.
-    assert!(
-        text.starts_with(
-            "- Fixed the \\*parser\\* \\`bug\\`. Live inputs were unavailable.\n\nChanged files:\n"
-        ),
-        "{text}"
-    );
-    assert!(!text.contains("\nok\n"));
-    // README.md is unchanged from the baseline; the other two files changed.
-    assert!(
-        text.contains("- `src/a.rs`")
-            && text.contains("- `src/new.rs`")
-            && !text.contains("README.md"),
-        "{text}"
-    );
-    let (composed, submitted, saved): (i64, i64, Option<String>) = s
-        .read(|db| {
-            Ok((
-                db.query_row(
-                    "SELECT count(*) FROM runtime_events WHERE type='SYNTHESIS_RUNTIME_COMPOSED'",
-                    [],
-                    |r| r.get(0),
-                )?,
-                db.query_row(
-                    "SELECT count(*) FROM runtime_events WHERE type='SYNTHESIS_SUBMITTED'",
-                    [],
-                    |r| r.get(0),
-                )?,
-                db.query_row("SELECT synthesis FROM runtime_tasks", [], |r| r.get(0))?,
-            ))
+                &json!({"text":"Coordinator result",
+                "outcomes":[{"id":"goal","status":"done","evidence":"review"}]}),
+            )?;
+            Ok(())
         })
         .unwrap();
-    assert_eq!(
-        (composed, submitted, saved.as_deref()),
-        (1, 0, Some(text.as_str()))
-    );
-    // Already composed text is never composed again.
-    assert!(s
-        .write(|db| reconciliation::compose_runtime_synthesis_tx(
-            db,
-            "t",
-            Some(&current),
-            Some(&"i".repeat(64))
-        ))
-        .unwrap()
-        .is_none());
+        let report = evidence.artifacts.remove("review").unwrap();
+        let error = s
+            .write(|db| finish_tx(&s, db, "t", &owner, expected, &evidence))
+            .err()
+            .unwrap();
+        assert_eq!(error.code(), "completion_artifact_changed_or_missing");
+        evidence.artifacts.insert("review".into(), report);
+        let result = s
+            .write(|db| finish_tx(&s, db, "t", &owner, expected, &evidence))
+            .unwrap();
+        assert!(
+            matches!(result, Finish::Publish {synthesis,..} if synthesis=="Coordinator result")
+        );
+        assert_eq!(state(&s), "COMPLETED");
+        s.read(|db| {
+            for (event, count) in [
+                ("SYNTHESIS_RUNTIME_COMPOSED", i64::from(legacy)),
+                ("SYNTHESIS_SUBMITTED", 1),
+                ("VERIFICATION_PASSED", 1),
+                ("NATIVE_COORDINATOR_CONTINUED", 1),
+            ] {
+                assert_eq!(
+                    db.query_row(
+                        "SELECT count(*) FROM runtime_events WHERE task_id='t' AND type=?",
+                        [event],
+                        |r| r.get::<_, i64>(0)
+                    )?,
+                    count,
+                    "{event}"
+                );
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
 }
 
 #[test]
-fn runtime_synthesis_uses_effective_language() {
+fn missing_answer_returns_to_a_valid_coordinator_phase() {
+    use lifecycle::{
+        driver_step::{DriverStep, Purpose},
+        execution::{finish_tx, Finish},
+    };
+    let p = Project::new();
+    let s = p.open();
+    let owner = TaskMachine::new(&s)
+        .create("t", "question", "owner")
+        .unwrap();
+    s.write(|db| {
+        db.execute(
+            "UPDATE runtime_tasks SET state='ANSWER_READY' WHERE task_id='t'",
+            [],
+        )?;
+        let step = finish_tx(
+            &s,
+            db,
+            "t",
+            &owner,
+            (TaskState::AnswerReady, 0),
+            &EvidenceSnapshot::default(),
+        )?;
+        assert!(matches!(
+            step,
+            Finish::Step(DriverStep::Continue {
+                state: TaskState::Planning,
+                purpose: Purpose::Planning,
+                coordinator: true,
+                ..
+            })
+        ));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(state(&s), "PLANNING");
+}
+
+#[test]
+fn effective_task_language_follows_settings_and_original_input() {
     for (setting, goal, expected) in [
-        (Some("en"), "Исправить проверку", false),
-        (Some("ru"), "Fix the check", true),
-        (Some("auto"), "Исправить проверку", true),
-        (Some("auto"), "Fix the check", false),
-        (None, "Исправить проверку", true),
+        (Some("en"), "Исправить проверку", "en"),
+        (Some("ru"), "Fix the check", "ru"),
+        (Some("auto"), "Исправить проверку", "ru"),
+        (Some("auto"), "Fix the check", "en"),
+        (None, "Исправить проверку", "ru"),
     ] {
-        let (_p, s, current) = reconciling(
-            "Exact worker wording",
-            &[("src/a.rs", "9"), ("README.md", "2")],
-        );
+        let p = Project::new();
+        let s = p.open();
+        TaskMachine::new(&s).create("t", goal, "owner").unwrap();
         s.write(|db| {
             lifecycle::event_tx(db, "t", "NATIVE_START_ADMITTED", json!({"goal":goal}))?;
             if let Some(language) = setting {
@@ -654,154 +863,10 @@ fn runtime_synthesis_uses_effective_language() {
                     json!({"settings":{"language":language}}),
                 )?;
             }
+            assert_eq!(task_language_tx(db, "t")?, expected);
             Ok(())
         })
         .unwrap();
-        let body = s
-            .write(|db| {
-                reconciliation::compose_runtime_synthesis_tx(
-                    db,
-                    "t",
-                    Some(&current),
-                    Some(&"i".repeat(64)),
-                )
-            })
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            body,
-            if expected {
-                "- Exact worker wording\n\nИзменённые файлы:\n- `src/a.rs`"
-            } else {
-                "- Exact worker wording\n\nChanged files:\n- `src/a.rs`"
-            },
-            "{setting:?}: {goal}",
-        );
-    }
-}
-
-#[test]
-fn runtime_synthesis_labels_follow_the_chat_language() {
-    let (_p, s, current) = reconciling("Готово", &[("src/a.rs", "9")]);
-    s.write(|db| {
-        Ok(db.execute(
-            "INSERT INTO task_language(task_id,language) VALUES ('t','ru')",
-            [],
-        )?)
-    })
-    .unwrap();
-    let text = s
-        .write(|db| {
-            reconciliation::compose_runtime_synthesis_tx(
-                db,
-                "t",
-                Some(&current),
-                Some(&"i".repeat(64)),
-            )
-        })
-        .unwrap()
-        .unwrap();
-    assert!(
-        text.starts_with("- Готово\n\nИзменённые файлы:\n"),
-        "{text}"
-    );
-}
-
-#[test]
-fn runtime_synthesis_falls_back_to_the_coordinator_when_a_bound_or_baseline_is_missing() {
-    let compose = |s: &Store, current: &std::collections::BTreeMap<String, String>| {
-        s.write(|db| {
-            reconciliation::compose_runtime_synthesis_tx(
-                db,
-                "t",
-                Some(current),
-                Some(&"i".repeat(64)),
-            )
-        })
-        .unwrap()
-    };
-    let (_p, s, c) = reconciling(&"word ".repeat(400), &[("src/a.rs", "9")]);
-    assert!(compose(&s, &c).is_none());
-    let (_p, s, c) = reconciling("  ", &[("src/a.rs", "9")]);
-    assert!(compose(&s, &c).is_none());
-    let (_p, s, c) = reconciling("Done\u{202e}gnp.exe", &[("src/a.rs", "9")]);
-    assert!(compose(&s, &c).is_none());
-    for name in [
-        "we`ird.rs",
-        "line\u{2028}break.rs",
-        "bell\u{7}.rs",
-        "zero\u{200b}width.rs",
-    ] {
-        let (_p, s, c) = reconciling("Done", &[("src/a.rs", "9"), (name, "4")]);
-        assert!(compose(&s, &c).is_none(), "{name:?}");
-    }
-    let many: Vec<(String, String)> = (0..2000)
-        .map(|i| {
-            (
-                format!("src/generated_file_with_a_long_name_{i:05}.rs"),
-                "5".into(),
-            )
-        })
-        .collect();
-    let many: Vec<(&str, &str)> = many.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
-    let (_p, s, c) = reconciling("Done", &many);
-    assert!(compose(&s, &c).is_none());
-    // No trustworthy manifest (incomplete or metadata-only observation): the coordinator.
-    let (_p, s, _c) = reconciling("Done", &[("src/a.rs", "9")]);
-    assert!(s
-        .write(|db| reconciliation::compose_runtime_synthesis_tx(
-            db,
-            "t",
-            None,
-            Some(&"i".repeat(64))
-        ))
-        .unwrap()
-        .is_none());
-    // Ignored files changed (or could not be observed): they are not deliverable, so
-    // the deliverable list stays complete and they are not listed.
-    for ignored in [Some("j".repeat(64)), None] {
-        let (_p, s, c) = reconciling("Done", &[("src/a.rs", "9")]);
-        let text = s
-            .write(|db| {
-                reconciliation::compose_runtime_synthesis_tx(db, "t", Some(&c), ignored.as_deref())
-            })
-            .unwrap()
-            .expect("the deliverable change set is complete");
-        assert!(text.contains("- `src/a.rs`"), "{text}");
-    }
-    let (_p, s, c) = reconciling("Done", &[("src/a.rs", "9")]);
-    s.write(|db| Ok(db.execute("DELETE FROM attempt_revisions", [])?))
-        .unwrap();
-    assert!(compose(&s, &c).is_none());
-    let (_p, s, c) = reconciling("Done", &[("src/a.rs", "9")]);
-    s.write(|db| Ok(db.execute("UPDATE attempt_revisions SET dirty_digest='x'", [])?))
-        .unwrap();
-    assert!(compose(&s, &c).is_none());
-}
-
-#[test]
-fn a_waived_review_or_a_repair_keeps_the_coordinator() {
-    for event in [
-        "REVIEW_NOT_REQUIRED",
-        "VERIFICATION_FAILED",
-        "REVIEW_CHANGES_REQUESTED",
-        "REPLAN_REQUEST_ACCEPTED",
-        "RETURNED_TO_COORDINATOR",
-    ] {
-        let (_p, s, c) = reconciling("Done", &[("src/a.rs", "9")]);
-        s.write(|db| Ok(event_tx(db, "t", event, json!({}))?))
-            .unwrap();
-        assert!(
-            s.write(|db| reconciliation::compose_runtime_synthesis_tx(
-                db,
-                "t",
-                Some(&c),
-                Some(&"i".repeat(64))
-            ))
-            .unwrap()
-            .is_none(),
-            "{event}"
-        );
     }
 }
 
@@ -2326,14 +2391,9 @@ fn a_file_the_previous_review_flagged_is_required_again() {
         .is_empty());
 }
 
-/// An executed plan whose workers all only read (an investigation and its review)
-/// never closes itself with a runtime-composed "work done": the coordinator keeps
-/// the turn and its capsule says to ask the owner or plan the change (owner store
-/// 2026-11-23: a task that had to agree and implement a queue closed after its
-/// read-only inspection).
 #[test]
 fn an_investigation_only_plan_keeps_the_coordinator() {
-    let (_p, s, current) = reconciling("Found the gap", &[("src/a.rs", "9")]);
+    let (_p, s, _, _) = reconciling("Found the gap");
     s.write(|db| {
         db.execute(
             "UPDATE runtime_nodes SET role='worker-explorer' WHERE task_id='t' AND stage='execution'",
@@ -2342,22 +2402,12 @@ fn an_investigation_only_plan_keeps_the_coordinator() {
         Ok(())
     })
     .unwrap();
-    let text = s
-        .write(|db| {
-            reconciliation::compose_runtime_synthesis_tx(
-                db,
-                "t",
-                Some(&current),
-                Some(&"i".repeat(64)),
-            )
-        })
-        .unwrap();
-    assert_eq!(text, None);
+
     let only = s
         .read(|db| reconciliation::investigation_only(db, "t"))
         .unwrap();
     assert!(only);
-    // A writing worker in the plan restores the clean runtime path.
+    // A writing worker changes the investigation flag in the coordinator capsule.
     s.write(|db| {
         db.execute(
             "UPDATE runtime_nodes SET role='worker-backend-dev' WHERE task_id='t' AND stage='execution'",
@@ -2404,9 +2454,12 @@ fn sixty_four_steps_complete_review_rework_rereview_and_verification() {
         bind(db, "_review_1", &review_assignment, "review-attempt-1", "review-channel-1")?;
         start_review_tx(db, "t", &review_assignment, &e)?;
         publish(db, &review_assignment, "review-1")?;
-        record_result_tx(db, "t", &review_assignment, &json!({"report_ref":"review-1","summary":"fix all","verdict":"REQUEST_CHANGES","findings":[{"node":"step0","cross_cutting":true,"files":["src"]}]}), &e)?;
+        record_result_tx(db, "t", &review_assignment, &json!({"report_ref":"review-1","summary":"fix all","verdict":"REQUEST_CHANGES","findings":[{"node":"step0","cross_cutting":true,"files":["src"],"fix":"Align all implementations"}]}), &e)?;
         release_worker(db, &review_assignment)?;
-        review::advance_tx(db, "t")
+        db.execute("UPDATE capacity_reservations SET state='released',release_observation='process_exited' WHERE assignment_ref=?", [&review_assignment])?;
+        review::advance_tx(db, "t")?;
+        support::authorize_review_repair(db, "t")?;
+        Ok(())
     }).unwrap();
     assert_eq!(state(&s), "EXECUTING");
     let mut fixed = 0;
@@ -2982,7 +3035,10 @@ fn parallel_slice_failed_member_is_order_independent_and_preserves_coverage() {
             })
             .map(|raw| serde_json::from_str(&raw).unwrap())
             .unwrap();
-        assert_eq!(merged["verdict"], "INCOMPLETE", "failed slice {failed_index}");
+        assert_eq!(
+            merged["verdict"], "INCOMPLETE",
+            "failed slice {failed_index}"
+        );
         assert_eq!(merged["review_partial_coverage"], true);
         assert_eq!(merged["not_covered"][0]["required_files"], 150);
     }

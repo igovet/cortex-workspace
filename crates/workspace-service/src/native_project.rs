@@ -812,24 +812,89 @@ pub(super) fn changed_plan_inputs(
     actor: &str,
     binding: Option<&Value>,
 ) -> CoreResult<Vec<String>> {
-    Ok(stale_plan_inputs(db, root, task, actor, binding)?
-        .into_iter()
-        .map(|(path, _)| path)
-        .collect())
+    Ok(
+        observe_plan_inputs(plan_receipts(db, task, actor)?, root, binding)?
+            .changed
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect(),
+    )
 }
 
-/// [`changed_plan_inputs`] with the reason of each stale input (`changed` for a file,
-/// the directory reason of [`plan_input_change`] for a directory).
-fn stale_plan_inputs(
+#[derive(PartialEq)]
+struct PlanReceipt {
+    row: i64,
+    actor: String,
+    key: String,
+    hash: String,
+    raw: String,
+}
+
+pub(super) struct PlanInputs {
+    receipts: Vec<PlanReceipt>,
+    entries: Vec<(String, EntryStamp)>,
+    changed: Vec<(String, &'static str)>,
+}
+
+#[derive(PartialEq)]
+enum EntryStamp {
+    Present([u64; 8]),
+    Missing,
+    Unobservable,
+}
+
+fn entry_stamp(entry: &CoreResult<fs::Metadata>) -> EntryStamp {
+    match entry {
+        Ok(meta) => EntryStamp::Present(file_identity(meta)),
+        Err(CoreError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => EntryStamp::Missing,
+        Err(_) => EntryStamp::Unobservable,
+    }
+}
+
+pub(super) async fn prepare_plan_inputs(
+    executor: &cortex_core::store::executor::StoreExecutor,
+    credential: Credential,
+    root: std::path::PathBuf,
+    binding: Option<Value>,
+    key: String,
+) -> CoreResult<Option<(Identity, PlanInputs)>> {
+    let snapshot = executor.read(move |db| {
+        let actor = &credential.channel_id;
+        let i = channels::authenticate(db, actor, credential.secret(), true)?;
+        if i.role != "coordinator" {
+            return Err(CoreError::Refused("tool_refused"));
+        }
+        let replay: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM runtime_requests WHERE task_id=? AND actor=? AND request_key=?)",
+            (&i.task, actor, key),
+            |r| r.get(0),
+        )?;
+        if replay {
+            return Ok(None);
+        }
+        let receipts = plan_receipts(db, &i.task, actor)?;
+        Ok(Some((i, receipts)))
+    })?
+    .await
+    .map_err(|_| CoreError::Refused("native_host_closed"))??;
+    let Some((identity, receipts)) = snapshot else {
+        return Ok(None);
+    };
+    tokio::task::spawn_blocking(move || {
+        let inputs = observe_plan_inputs(receipts, &root, binding.as_ref())?;
+        Ok(Some((identity, inputs)))
+    })
+    .await
+    .map_err(|_| CoreError::Refused("native_host_closed"))?
+}
+
+fn plan_receipts(
     db: &rusqlite::Connection,
-    root: &Path,
     task: &str,
     actor: &str,
-    binding: Option<&Value>,
-) -> CoreResult<Vec<(String, &'static str)>> {
-    const REHASH_BYTES: u64 = 512 * 1024 * 1024;
+) -> CoreResult<Vec<PlanReceipt>> {
     let mut query = db.prepare(
-            "SELECT r.request_key,r.digest,r.result_json FROM trusted_channels c
+            "SELECT r.request_key,r.digest,r.result_json,r.rowid,r.actor FROM trusted_channels c
              JOIN runtime_requests r ON r.task_id=c.task_id AND r.actor=c.channel_id
              WHERE c.task_id=?1 AND r.operation='native_file_read'
                AND (c.role='coordinator' OR (c.role='worker'
@@ -844,18 +909,29 @@ fn stale_plan_inputs(
                       (r.actor=?2) DESC,c.issued_at DESC,r.rowid DESC",
         )?;
     let receipts = query.query_map((task, actor), |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-        ))
+        Ok(PlanReceipt {
+            key: r.get(0)?,
+            hash: r.get(1)?,
+            raw: r.get(2)?,
+            row: r.get(3)?,
+            actor: r.get(4)?,
+        })
     })?;
+    Ok(receipts.collect::<Result<_, _>>()?)
+}
+
+fn observe_plan_inputs(
+    receipts: Vec<PlanReceipt>,
+    root: &Path,
+    binding: Option<&Value>,
+) -> CoreResult<PlanInputs> {
+    const REHASH_BYTES: u64 = 512 * 1024 * 1024;
+    let mut entries = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let mut changed = Vec::new();
     let mut remaining_bytes = REHASH_BYTES;
-    for receipt in receipts {
-        let (key, hash, raw) = receipt?;
-        let receipt: Value = serde_json::from_str(&raw)?;
+    for PlanReceipt { key, hash, raw, .. } in &receipts {
+        let receipt: Value = serde_json::from_str(raw)?;
         if receipt.get("checkout") != binding || !seen.insert(key.clone()) {
             continue;
         }
@@ -863,13 +939,16 @@ fn stale_plan_inputs(
         let Some(path) = receipt["path"].as_str() else {
             continue;
         };
-        if coverage_key(path) != key {
+        if coverage_key(path) != *key {
             continue;
         }
+        let current = plan_entry_metadata(root, path);
+        entries.push((path.to_owned(), entry_stamp(&current)));
         if let Some(reason) = plan_input_change(
             root,
             path,
-            &hash,
+            current,
+            hash,
             &receipt["file_identity"],
             &receipt["listing"],
             &mut remaining_bytes,
@@ -878,7 +957,11 @@ fn stale_plan_inputs(
         }
     }
     changed.sort();
-    Ok(changed)
+    Ok(PlanInputs {
+        receipts,
+        entries,
+        changed,
+    })
 }
 
 #[cfg(test)]
@@ -889,7 +972,16 @@ fn plan_input_matches(
     identity: &Value,
     remaining_bytes: &mut u64,
 ) -> bool {
-    plan_input_change(root, path, hash, identity, &Value::Null, remaining_bytes).is_none()
+    plan_input_change(
+        root,
+        path,
+        plan_entry_metadata(root, path),
+        hash,
+        identity,
+        &Value::Null,
+        remaining_bytes,
+    )
+    .is_none()
 }
 
 /// None while a retained planning observation still holds; otherwise why not. A file
@@ -898,6 +990,7 @@ fn plan_input_matches(
 fn plan_input_change(
     root: &Path,
     path: &str,
+    current: CoreResult<fs::Metadata>,
     hash: &str,
     identity: &Value,
     listing: &Value,
@@ -905,7 +998,9 @@ fn plan_input_change(
 ) -> Option<&'static str> {
     const FILE_REHASH_BYTES: u64 = 64 * 1024 * 1024;
     if hash == "directory" {
-        return match directory_input_change(root, path, identity, listing) {
+        return match current
+            .and_then(|meta| directory_input_change(root, path, meta, identity, listing))
+        {
             Ok(change) => change,
             Err(CoreError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
                 Some("not_a_directory")
@@ -913,8 +1008,8 @@ fn plan_input_change(
             Err(_) => Some("directory_unobservable"),
         };
     }
-    let mut read = || -> CoreResult<bool> {
-        let current = plan_entry_metadata(root, path)?;
+    let read = || -> CoreResult<bool> {
+        let current = current?;
         let current_identity = file_identity(&current);
         let retained = serde_json::from_value::<[u64; 8]>(identity.clone()).ok();
         if hash == "absent" || !current.is_file() {
@@ -978,10 +1073,10 @@ fn listing_identity(offset: usize, page: &[String], total: usize) -> CoreResult<
 fn directory_input_change(
     root: &Path,
     path: &str,
+    current: fs::Metadata,
     identity: &Value,
     listing: &Value,
 ) -> CoreResult<Option<&'static str>> {
-    let current = plan_entry_metadata(root, path)?;
     if !current.is_dir() {
         return Ok(Some("not_a_directory"));
     }
@@ -1005,6 +1100,9 @@ fn directory_input_change(
         openat(&folder, &name, libc::O_RDONLY | libc::O_DIRECTORY)?
     };
     let entries = directory_listing(&held)?;
+    if file_identity(&held.metadata()?) != file_identity(&current) {
+        return Ok(Some("directory_unobservable"));
+    }
     let start = usize::try_from(offset.max(1) - 1).unwrap_or(usize::MAX);
     let page: Vec<&String> = entries
         .iter()
@@ -1027,14 +1125,33 @@ fn plan_entry_metadata(root: &Path, path: &str) -> CoreResult<fs::Metadata> {
 
 /// Check the proposal's inputs; a stale set is retained as owed for any
 /// replacement coordinator and answered with the refusal, a fresh one settles it.
-pub(super) fn plan_inputs_refusal(
+pub(super) fn commit_plan_inputs(
     db: &rusqlite::Connection,
     root: &Path,
-    task: &str,
+    identity: &Identity,
     actor: &str,
-    binding: Option<&Value>,
+    prepared: Option<(Identity, PlanInputs)>,
 ) -> CoreResult<Option<Value>> {
-    let changed = stale_plan_inputs(db, root, task, actor, binding)?;
+    let task = &identity.task;
+    let (expected, inputs) = prepared.ok_or(CoreError::Refused("plan_inputs_snapshot_changed"))?;
+    if &expected != identity
+        || inputs.receipts != plan_receipts(db, task, actor)?
+        || inputs
+            .entries
+            .iter()
+            .any(|(path, stamp)| entry_stamp(&plan_entry_metadata(root, path)) != *stamp)
+    {
+        // Never waive a race as exhausted stale inputs or settle an outdated set.
+        return Err(CoreError::Refused("plan_inputs_snapshot_changed"));
+    }
+    settle_plan_inputs(db, task, inputs.changed)
+}
+
+fn settle_plan_inputs(
+    db: &rusqlite::Connection,
+    task: &str,
+    changed: Vec<(String, &'static str)>,
+) -> CoreResult<Option<Value>> {
     if changed.is_empty() {
         cortex_core::recovery_context::clear_owed_plan_inputs(db, task)?;
         return Ok(None);
@@ -2099,6 +2216,7 @@ fn render_text_page(
             meta["lines_returned"] = json!(lines);
             meta["total_lines"] = json!(total_lines);
             meta["start_line"] = json!(start);
+            meta["start_column"] = json!(column);
             meta["end_line"] = prior["end_line"].clone();
             meta["next_offset"] = prior["next_offset"].clone();
             meta["next_column"] = prior["next_column"].clone();
@@ -2529,6 +2647,7 @@ mod precondition_tests {
 }
 #[cfg(test)]
 mod long_line_tests {
+    mod question_scope;
     use super::*;
     use cortex_core::{
         lifecycle::{completion, TaskMachine},
@@ -2714,6 +2833,7 @@ mod long_line_tests {
         assert_eq!(again["unchanged"], true);
         assert!(again["content"].is_null());
         assert_eq!(again["lines_returned"], 10);
+        assert_eq!(again["start_column"], 1);
         assert_eq!(again["end_line"], 10);
         assert_eq!(again["next_offset"], 11);
         assert_eq!(again["total_lines"], 30);
@@ -3020,6 +3140,318 @@ mod long_line_tests {
     }
 
     #[test]
+    fn scoped_project_reads_commit_in_order_while_another_task_stream_is_locked() {
+        use cortex_core::store::executor::{LiveTarget, StoreExecutor};
+        use std::{os::unix::fs::OpenOptionsExt, sync::mpsc, time::Duration};
+        let (f, store, identity, credential) = reviewer();
+        let report = cortex_core::pipeline::sync(&store, "t", None)
+            .unwrap()
+            .unwrap();
+        let key = store.key().clone();
+        drop(store);
+        let executor = StoreExecutor::open_workspace(key.clone()).unwrap();
+        executor
+            .write(|tx| {
+                tx.execute("INSERT INTO tasks VALUES ('busy','/fixture','now')", [])?;
+                tx.execute(
+                    "INSERT INTO acp_host_sessions VALUES ('busy','/fixture','busy','{}','{}','[]','now',NULL)",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap()
+            .blocking_recv()
+            .unwrap()
+            .unwrap();
+        let dir = key.directory().join("history-jsonl");
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let lock = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(dir.join(format!("{}.jsonl", digest(b"agent_message\0busy"))))
+            .unwrap();
+        lock.lock().unwrap();
+        let (send, entered) = mpsc::channel();
+        executor
+            .write_live(
+                "busy",
+                "busy-message".into(),
+                move || {
+                    send.send(()).unwrap();
+                    "busy".into()
+                },
+                |_| {
+                    Ok(vec![LiveTarget {
+                        session: "busy".into(),
+                        seq: 0,
+                        message_id: "busy-message".into(),
+                    }])
+                },
+                |_| panic!("unexpected live fallback"),
+            )
+            .unwrap();
+        let limit = Duration::from_secs(5);
+        entered.recv_timeout(limit).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let path = "input.txt";
+        fs::write(f.0.join(path), "first\nsecond\n").unwrap();
+        let (display, ordered) = mpsc::channel();
+        executor
+            .write_display("t", move |_| {
+                display.send(()).unwrap();
+                Ok(())
+            })
+            .unwrap();
+        for (offset, batched, expected) in [(1, false, "first\n"), (2, true, "second\n")] {
+            let folder = open_project_root(&f.0).unwrap();
+            let observed = ProjectRead {
+                authority: identity.clone(),
+                root: f.0.clone(),
+                path: path.into(),
+                binding: None,
+                file: Ok(PreparedRead::capture(&f.0, &folder, path).unwrap().unwrap()),
+            };
+            let args = json!({"path":path, "offset":offset, "limit":1, "line_numbers":false});
+            let reply = executor
+                .tool_read(credential.clone(), move |store, c, i| {
+                    observed.deliver(store, i, c, &args, batched)?
+                })
+                .unwrap();
+            let result = runtime
+                .block_on(async { tokio::time::timeout(limit, reply).await })
+                .expect("project read stalled behind unrelated history")
+                .unwrap()
+                .unwrap();
+            assert_eq!(result["structuredContent"]["content"], expected);
+            if offset == 1 {
+                ordered
+                    .try_recv()
+                    .expect("task-local display was overtaken");
+            }
+        }
+        let page = executor
+            .tool_read(credential.clone(), move |store, c, i| {
+                let (_, receipt) = crate::native_documents::read_tool(
+                    store,
+                    c,
+                    i,
+                    "read_report",
+                    &json!({"report_id": report}),
+                )?;
+                Ok(receipt.unwrap())
+            })
+            .unwrap();
+        let page = runtime
+            .block_on(async { tokio::time::timeout(limit, page).await })
+            .expect("report page stalled")
+            .unwrap()
+            .unwrap();
+        assert!(!page.required());
+        // Optional reports queue the receipt without waiting. The next
+        // task-local operation must observe it even while the peer is held.
+        let recorded_page = executor
+            .write_channel_receipt(credential.clone(), move |db, c, i| page.record(db, c, i))
+            .unwrap();
+        let skill = crate::native_skill_receipts::body_metadata(
+            &json!({"skill":"fixture","body":"read fixture"}),
+        )
+        .unwrap();
+        for _ in 0..2 {
+            let copy = skill.clone();
+            let recorded = executor
+                .write_channel_receipt(credential.clone(), move |db, c, i| {
+                    let pages = db.query_row(
+                    "SELECT count(*) FROM runtime_events WHERE task_id=? AND type='REPORT_PAGE_READ'
+                     AND json_extract(payload_json,'$.channel_id')=?",
+                    (&i.task, &c.channel_id), |row| row.get::<_, i64>(0),
+                )?;
+                    assert_eq!(pages, 1);
+                    crate::native_skill_receipts::record(
+                        db,
+                        c,
+                        i,
+                        vec![crate::native_skill_receipts::Delivery::Inline(copy)],
+                    )
+                })
+                .unwrap();
+            runtime
+                .block_on(async { tokio::time::timeout(limit, recorded).await })
+                .expect("skill receipt stalled")
+                .unwrap()
+                .unwrap();
+        }
+        recorded_page.blocking_recv().unwrap().unwrap();
+        for skill in [false, true] {
+            let bytes = serde_json::to_vec(&json!({"body":"a".repeat(34_000)})).unwrap();
+            let original = bytes.clone();
+            let output = executor
+                .tool_read(credential.clone(), move |store, c, i| {
+                    crate::native_commands::retain_tool_json(store, i, c, &bytes, skill)
+                })
+                .unwrap();
+            let output = runtime
+                .block_on(async { tokio::time::timeout(limit, output).await })
+                .expect("tool output storage stalled")
+                .unwrap()
+                .unwrap();
+            let readback = executor
+                .tool_read(credential.clone(), move |store, c, i| {
+                    let args = json!({"large_output_id":output["large_output_id"]});
+                    execute_bound(
+                        store,
+                        i,
+                        c,
+                        "read_large_output",
+                        &args,
+                        false,
+                        store.key().checkout_root(),
+                        false,
+                        None,
+                    )
+                })
+                .unwrap();
+            let readback = runtime
+                .block_on(async { tokio::time::timeout(limit, readback).await })
+                .expect("tool output readback stalled")
+                .unwrap()
+                .unwrap();
+            assert_eq!(readback["structuredContent"]["integrity_verified"], true);
+            assert_eq!(
+                readback["structuredContent"]["output"]
+                    .as_str()
+                    .unwrap()
+                    .as_bytes(),
+                original
+            );
+        }
+        let progress = executor.tool_read(credential.clone(), move |store, c, i| {
+            let skills = store.read(|db| Ok(db.query_row(
+                "SELECT count(*) FROM runtime_events WHERE task_id=? AND type='NATIVE_SKILL_DELIVERED'
+                 AND json_extract(payload_json,'$.channel_id')=?",
+                (&i.task, &c.channel_id), |row| row.get::<_, i64>(0),
+            )?))?;
+            assert_eq!(skills, 1);
+            Ok(read_state(store, i, c, path, None)?.unwrap()["complete"].clone())
+        }).unwrap();
+        assert_eq!(
+            runtime
+                .block_on(async { tokio::time::timeout(limit, progress).await })
+                .expect("read progress stalled")
+                .unwrap()
+                .unwrap(),
+            true
+        );
+        let (display, ordered) = mpsc::channel();
+        executor
+            .write_display("t", move |_| {
+                display.send(()).unwrap();
+                Ok(())
+            })
+            .unwrap();
+        let receipt = executor
+            .write_channel_receipt(credential.clone(), move |db, _, i| {
+                ordered
+                    .try_recv()
+                    .expect("permission receipt overtook this task's display");
+                assert_eq!(i.session.as_deref(), Some("engine"));
+                cortex_core::permission_decisions::receipt_tx(
+                    db,
+                    &i.task,
+                    &i.attempt,
+                    "permission-request",
+                    "Read file",
+                    "reject_once",
+                )
+            })
+            .unwrap();
+        runtime
+            .block_on(async { tokio::time::timeout(limit, receipt).await })
+            .expect("permission receipt stalled behind unrelated history")
+            .unwrap()
+            .unwrap();
+        let recorded = executor.read(move |db| Ok(db.query_row(
+            "SELECT host_outcome FROM permission_receipts WHERE task_id=? AND attempt_id=? AND tool_call_ref='permission-request'",
+            (&identity.task, &identity.attempt), |row| row.get::<_, String>(0),
+        )?)).unwrap();
+        assert_eq!(
+            runtime
+                .block_on(async { tokio::time::timeout(limit, recorded).await })
+                .expect("permission receipt readback stalled")
+                .unwrap()
+                .unwrap(),
+            "reject_once"
+        );
+        drop(lock);
+        let channel = credential.channel_id.clone();
+        let revoke = executor
+            .write(move |tx| channels::revoke_tx(tx, &channel))
+            .unwrap();
+        let stale_receipt = executor
+            .write_channel_receipt(credential.clone(), |_, _, _| -> CoreResult<()> {
+                panic!("revoked channel reached permission receipt")
+            })
+            .unwrap();
+        let stale = executor
+            .tool_read(credential, |_, _, _| -> CoreResult<()> {
+                panic!("revoked channel reached delivery")
+            })
+            .unwrap();
+        revoke.blocking_recv().unwrap().unwrap();
+        assert!(stale_receipt.blocking_recv().unwrap().is_err());
+        assert!(stale.blocking_recv().unwrap().is_err());
+    }
+
+    #[test]
+    fn scoped_tool_output_drops_unpublished_body_after_revocation() {
+        let (_f, store, identity, credential) = reviewer();
+        store
+            .write(|db| channels::revoke_tx(db, &credential.channel_id))
+            .unwrap();
+        let dir = store
+            .key()
+            .directory()
+            .join(&identity.task)
+            .join(".native-output");
+        let before = fs::read_dir(&dir).map_or(0, Iterator::count);
+        let error = crate::native_commands::retain_tool_json(
+            &store,
+            &identity,
+            &credential,
+            b"expired reply",
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.code(),
+            store
+                .read(|db| channels::authenticate(
+                    db,
+                    &credential.channel_id,
+                    credential.secret(),
+                    true
+                ))
+                .unwrap_err()
+                .code()
+        );
+        assert_eq!(fs::read_dir(dir).unwrap().count(), before);
+        assert_eq!(
+            store
+                .read(|db| Ok(db.query_row(
+                    "SELECT count(*) FROM large_outputs WHERE task_id=?",
+                    [&identity.task],
+                    |r| r.get::<_, i64>(0),
+                )?))
+                .unwrap(),
+            0
+        );
+    }
+
+    #[test]
     fn staged_project_read_cannot_grant_coverage_after_revocation() {
         let (f, store, i, c) = reviewer();
         let path = "input.txt";
@@ -3033,6 +3465,69 @@ mod long_line_tests {
             .deliver(&store, &i, &c, &json!({"path":path}), false, &f.0, None)
             .is_err());
         assert!(read_state(&store, &i, &c, path, None).unwrap().is_none());
+    }
+
+    fn plan_inputs_refusal(
+        db: &rusqlite::Connection,
+        root: &Path,
+        task: &str,
+        actor: &str,
+        binding: Option<&Value>,
+    ) -> CoreResult<Option<Value>> {
+        let inputs = observe_plan_inputs(plan_receipts(db, task, actor)?, root, binding)?;
+        settle_plan_inputs(db, task, inputs.changed)
+    }
+
+    #[test]
+    fn plan_inputs_snapshot_rejects_file_directory_absence_and_receipt_races() {
+        let (f, store, i, c) = planner();
+        let file = f.0.join("file.txt");
+        let dir = f.0.join("scratch");
+        fs::create_dir(&dir).unwrap();
+        page(&store, &i, &c, json!({"path":"scratch"}));
+        fs::write(&file, "same").unwrap();
+        page(&store, &i, &c, json!({"path":"file.txt"}));
+        page(&store, &i, &c, json!({"path":"missing.txt"}));
+        fs::remove_file(&file).unwrap();
+        fs::write(&file, "same").unwrap();
+        let prepare = || {
+            let receipts = store
+                .read(|db| plan_receipts(db, &i.task, &c.channel_id))
+                .unwrap();
+            let inputs = observe_plan_inputs(receipts, &f.0, None).unwrap();
+            assert!(inputs.changed.is_empty());
+            Some((i.clone(), inputs))
+        };
+        let commit =
+            |inputs| store.write(|db| commit_plan_inputs(db, &f.0, &i, &c.channel_id, inputs));
+        assert!(commit(prepare()).unwrap().is_none());
+        let inputs = prepare();
+        fs::write(&file, "different").unwrap();
+        assert_eq!(
+            commit(inputs).unwrap_err().code(),
+            "plan_inputs_snapshot_changed"
+        );
+        fs::write(&file, "same").unwrap();
+        let inputs = prepare();
+        fs::write(f.0.join("missing.txt"), "created").unwrap();
+        assert_eq!(
+            commit(inputs).unwrap_err().code(),
+            "plan_inputs_snapshot_changed"
+        );
+        fs::remove_file(f.0.join("missing.txt")).unwrap();
+        let inputs = prepare();
+        fs::create_dir(dir.join("new")).unwrap();
+        assert_eq!(
+            commit(inputs).unwrap_err().code(),
+            "plan_inputs_snapshot_changed"
+        );
+        fs::remove_dir(dir.join("new")).unwrap();
+        let inputs = prepare();
+        page(&store, &i, &c, json!({"path":"other.txt"}));
+        assert_eq!(
+            commit(inputs).unwrap_err().code(),
+            "plan_inputs_snapshot_changed"
+        );
     }
 
     #[test]
@@ -3492,6 +3987,9 @@ mod long_line_tests {
         );
         assert!(numbered["content"].as_str().unwrap().starts_with("2\t"));
         assert_eq!(numbered["start_column"], 2001);
+        let repeated = page(&store, &i, &c, args);
+        assert_eq!(repeated["unchanged"], true);
+        assert_eq!(repeated["start_column"], 2001);
         // A column past the end of its line is refused.
         let past = read(
             &store,
@@ -3531,6 +4029,106 @@ mod long_line_tests {
             ]
         );
     }
+    #[test]
+    fn project_read_guard_distinguishes_pages_and_long_line_continuations() {
+        use crate::native_turn_guard::{
+            call_key, Outcome, TurnGuard, TurnLimits, REPEATED_RESULT_LIMIT,
+        };
+        let (f, store, i, c) = reviewer();
+        let count = REPEATED_RESULT_LIMIT + 4;
+        for (path, text, explicit) in [
+            ("lines.txt", "equal\n".repeat(count), true),
+            ("columns.txt", "a".repeat(2000 * count), true),
+            ("implicit.txt", "a".repeat(2000 * count), false),
+        ] {
+            fs::write(f.0.join(path), &text).unwrap();
+            let guard = TurnGuard::new(TurnLimits::default(), true);
+            let mut args = json!({"path":path,"offset":1,"limit":1,"line_numbers":false});
+            let mut actual = String::new();
+            let mut pages = 0;
+            loop {
+                let call = guard.enter("project_read").unwrap();
+                let reply = read(&store, &i, &c, &args, false).unwrap();
+                call.finish(
+                    "project_read",
+                    call_key("project_read", &args),
+                    Outcome::Result(&reply),
+                );
+                assert!(guard.take_trip().is_none(), "{path} page {pages}");
+                let page = &reply["structuredContent"];
+                actual.push_str(page["content"].as_str().unwrap());
+                pages += 1;
+                assert!(pages <= count * 2);
+                if page["next_offset"].is_null() {
+                    break;
+                }
+                args["offset"] = page["next_offset"].clone();
+                if explicit && page["next_column"].is_number() {
+                    args["column"] = page["next_column"].clone();
+                }
+            }
+            assert!(pages > REPEATED_RESULT_LIMIT);
+            assert_eq!(actual, text);
+        }
+    }
+
+    #[test]
+    fn partial_read_batch_guard_counts_repeats_at_the_delivered_column() {
+        use crate::native_turn_guard::{
+            call_key, refusal_key, Outcome, TurnGuard, TurnLimits, REPEATED_REFUSAL_LIMIT,
+        };
+        let (f, store, i, c) = reviewer();
+        let pages = REPEATED_REFUSAL_LIMIT + 2;
+        let text = "a".repeat(2000 * pages);
+        fs::write(f.0.join("long.txt"), &text).unwrap();
+        let tools = cortex_engine::schema::catalogue(
+            "worker",
+            Some("worker-code-reviewer"),
+            Some("review"),
+        )
+        .unwrap();
+        let schema = &tools.iter().find(|t| t["name"] == "read_batch").unwrap()["inputSchema"];
+        let guard = TurnGuard::new(TurnLimits::default(), true);
+        let mut actual = String::new();
+        for n in 0..pages + REPEATED_REFUSAL_LIMIT {
+            let id = if n < pages {
+                "page".to_owned()
+            } else {
+                format!("repeat-{n}")
+            };
+            let column = (n >= pages).then_some(1);
+            let args = json!({"calls":[
+                {"id":id,"tool":"project_read","arguments":{"path":"long.txt","offset":1,"column":column,"line_numbers":false,"force_full":n >= pages}},
+                {"id":"bad","tool":"project_read","arguments":{"path":"long.txt","offset":1,"column":1000000}}
+            ]});
+            cortex_engine::schema::validate(schema, &args).unwrap();
+            crate::native_batch::preflight(&tools, &args).unwrap();
+            let call = guard.enter("read_batch").unwrap();
+            let page = read(&store, &i, &c, &args["calls"][0]["arguments"], true).unwrap();
+            let error = read(&store, &i, &c, &args["calls"][1]["arguments"], true).unwrap_err();
+            assert_eq!(error.code(), "invalid_arguments");
+            let data = &page["structuredContent"];
+            if n < pages {
+                assert_eq!(data["start_column"], 1 + n * 2000);
+                actual.push_str(data["content"].as_str().unwrap());
+            } else {
+                // After full coverage, repeated first pages count despite new labels.
+                assert_eq!(data["start_column"], 1);
+            }
+            let reply = json!({"isError":true,"structuredContent":{"outcome":"incomplete","results":[
+                {"id":id,"tool":"project_read","status":"ok","result":data},
+                {"id":"bad","tool":"project_read","status":"error","error":{"code":error.code()}}
+            ]}});
+            let key = refusal_key("read_batch", &args, &reply, call_key("read_batch", &args));
+            call.finish("read_batch", key, Outcome::Refused("tool_error"));
+            if n + 1 < pages + REPEATED_REFUSAL_LIMIT {
+                assert!(guard.take_trip().is_none());
+            }
+        }
+        assert_eq!(actual, text);
+        assert_eq!(guard.take_trip().unwrap().rule, "tool_loop");
+    }
+
     /// Reviewers 2026-11-26 (two stores) were ended as `tool_loop` after 12 identical
     /// `project_read` results: a script followed only `next_offset`, which stays on a line
     /// longer than one page, so the same call returned the same page. Without `column`
@@ -3586,8 +4184,21 @@ mod long_line_tests {
             lines.replace("line 40\n", "line forty\n"),
         )
         .unwrap();
-        let ranges = review_line_ranges(&f.0, &base, "a.txt").unwrap();
+        let current = fs::read(f.0.join("a.txt")).unwrap();
+        let ranges =
+            review_line_ranges(&mut ReviewGit::new(), &f.0, &base, "a.txt", &current).unwrap();
         assert_eq!(ranges, vec![[37, 40]]);
+        let mut capped = ReviewGit {
+            remaining: 8,
+            ..ReviewGit::new()
+        };
+        assert!(review_line_ranges(&mut capped, &f.0, &base, "a.txt", &current).is_none());
+        assert_eq!(capped.remaining, 0);
+        let mut expired = ReviewGit {
+            deadline: std::time::Instant::now(),
+            ..ReviewGit::new()
+        };
+        assert!(review_line_ranges(&mut expired, &f.0, &base, "a.txt", &current).is_none());
         let last = page(
             &store,
             &i,
@@ -3838,6 +4449,75 @@ mod recovery_tests {
         fn drop(&mut self) {
             fs::remove_dir_all(&self.0).unwrap();
         }
+    }
+
+    #[test]
+    fn staged_write_rechecks_parent_contents_and_pending_intent() {
+        let fixture = Fixture::new();
+        let store = fixture.open();
+        let root = &fixture.0;
+        let owner = TaskMachine::new(&store)
+            .create("t", "Work", "owner")
+            .unwrap();
+        let c = store.write(|db| {
+            db.execute("UPDATE runtime_tasks SET state='EXECUTING',revision=1", [])?;
+            db.execute("INSERT INTO runtime_nodes VALUES ('t',1,'n','worker-backend-dev','Work','[]','[\"src/**\"]','execution','running','a',NULL)", [])?;
+            let c = channels::issue_tx(db, "t", &owner, channels::Principal::Worker { assignment: "a" })?;
+            channels::bind_session_tx(db, &c, "engine")?;
+            Ok(c)
+        }).unwrap();
+        let i = store
+            .read(|db| channels::authenticate(db, &c.channel_id, c.secret(), true))
+            .unwrap();
+        fs::create_dir(root.join("src")).unwrap();
+        let file = root.join("src/file");
+        let stage = |key: &str| {
+            let args = json!({"request_key":key,"path":"src/file","edits":[{"old_string":"old","new_string":"new"}]});
+            let ProjectStep::Write(plan) = begin_bound(
+                &store,
+                &i,
+                &c,
+                "project_edit",
+                &args,
+                false,
+                root,
+                false,
+                None,
+            )
+            .unwrap() else {
+                panic!("expected an edit intent");
+            };
+            plan.stage().unwrap()
+        };
+        fs::write(&file, "old").unwrap();
+        let edit = stage("replace");
+        fs::write(&file, "changed").unwrap();
+        assert_eq!(
+            edit.publish(&store).unwrap_err().code(),
+            "gateway_stale_read"
+        );
+        assert_eq!(fs::read_to_string(&file).unwrap(), "changed");
+        fs::write(&file, "old").unwrap();
+        let edit = stage("parent");
+        fs::rename(root.join("src"), root.join("prev")).unwrap();
+        fs::create_dir(root.join("src")).unwrap();
+        fs::hard_link(root.join("prev/file"), &file).unwrap();
+        assert_eq!(
+            edit.publish(&store).unwrap_err().code(),
+            "gateway_stale_read"
+        );
+        assert_eq!(fs::read_dir(root.join("prev")).unwrap().count(), 1);
+        let edit = stage("recovered");
+        recover_files(&store).unwrap();
+        assert_eq!(
+            edit.publish(&store).unwrap_err().code(),
+            "file_intent_changed"
+        );
+        assert_eq!(fs::read_to_string(&file).unwrap(), "old");
+        stage("success").publish(&store).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "new");
+        assert_eq!(fs::read_to_string(root.join("prev/file")).unwrap(), "old");
+        assert_eq!(fs::read_dir(root.join("src")).unwrap().count(), 1);
     }
     /// A writing worker's file write to a project rule file is refused with its own
     /// code unless the owner lifted it; an ancestor directory and other files stay writable.
@@ -4127,6 +4807,29 @@ pub(super) fn execute_bound(
     scoped: bool,
     wire: Option<&cortex_engine::broker::CommandRequest>,
 ) -> CoreResult<Value> {
+    match begin_bound(store, i, c, name, args, batched, root, scoped, wire)? {
+        ProjectStep::Reply(value) => Ok(value),
+        ProjectStep::Write(plan) => plan.stage()?.publish(store),
+    }
+}
+
+pub(super) enum ProjectStep {
+    Reply(Value),
+    Write(Box<WritePlan>),
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn begin_bound(
+    store: &Store,
+    i: &Identity,
+    c: &Credential,
+    name: &str,
+    args: &Value,
+    batched: bool,
+    root: &Path,
+    scoped: bool,
+    wire: Option<&cortex_engine::broker::CommandRequest>,
+) -> CoreResult<ProjectStep> {
     let binding = if scoped && root != store.key().checkout_root() {
         let value =
             checkout_binding(store, i)?.ok_or(CoreError::Refused("worktree_binding_invalid"))?;
@@ -4138,19 +4841,21 @@ pub(super) fn execute_bound(
         None
     };
     if crate::native_search::is_search(name) {
-        return crate::native_search::run(root, name, args);
+        return crate::native_search::run(root, name, args).map(ProjectStep::Reply);
     }
     if name == "project_read" {
         if args["path"].as_str().is_some_and(|p| p.starts_with('/')) {
-            return host_read(args);
+            return host_read(args).map(ProjectStep::Reply);
         }
         if scoped {
-            return read_at(store, i, c, args, batched, root, binding.as_ref());
+            return read_at(store, i, c, args, batched, root, binding.as_ref())
+                .map(ProjectStep::Reply);
         }
-        return read(store, i, c, args, batched);
+        return read(store, i, c, args, batched).map(ProjectStep::Reply);
     }
     if name == "read_large_output" {
-        return crate::native_commands::read_output(store, i, c, args, batched);
+        return crate::native_commands::read_output(store, i, c, args, batched)
+            .map(ProjectStep::Reply);
     }
     let mut failed_field: Option<String> = None;
     let result = execute_inner(
@@ -4228,7 +4933,7 @@ pub(super) fn execute_bound(
         }
     }
     match result {
-        Err(e) if failed_field.is_some() => Ok(error_reply(&e)),
+        Err(e) if failed_field.is_some() => Ok(ProjectStep::Reply(error_reply(&e))),
         Err(e)
             if matches!(
                 e.code(),
@@ -4238,7 +4943,7 @@ pub(super) fn execute_bound(
                     | "gateway_write_conflict"
             ) =>
         {
-            Ok(file_error(e.code()))
+            Ok(ProjectStep::Reply(file_error(e.code())))
         }
         other => other,
     }
@@ -4255,14 +4960,15 @@ fn execute_inner(
     scoped: bool,
     binding: Option<&Value>,
     wire: Option<&cortex_engine::broker::CommandRequest>,
-) -> CoreResult<Value> {
+) -> CoreResult<ProjectStep> {
     if name == "command_status" {
         return crate::native_command_handles::status(
             store,
             &i.task,
             &c.channel_id,
             text(args, "tool_call_ref")?,
-        );
+        )
+        .map(ProjectStep::Reply);
     }
     if name == "access_request" {
         let paths: Vec<String> = serde_json::from_value(args["paths"].clone())?;
@@ -4286,7 +4992,7 @@ fn execute_inner(
                 },
             )
         })?;
-        return Ok(crate::native_sources::reply(value));
+        return Ok(ProjectStep::Reply(crate::native_sources::reply(value)));
     }
     let path = text(args, "path")?;
     safe(path)?;
@@ -4320,7 +5026,7 @@ fn execute_inner(
             reconcile_file(store, &i.task, &c.channel_id, &key, &v)?
                 .ok_or(CoreError::Refused("file_outcome_unknown"))?
         };
-        return Ok(v["reply"].clone());
+        return Ok(ProjectStep::Reply(v["reply"].clone()));
     }
     let denied = store.write(|db| {
         authorize(db, i, c, None)?;
@@ -4361,7 +5067,7 @@ fn execute_inner(
         }
     })?;
     if let Some(denied) = denied {
-        return Ok(denied);
+        return Ok(ProjectStep::Reply(denied));
     }
     let writes_entire_file = name == "project_write"
         || args["edits"]
@@ -4381,8 +5087,12 @@ fn execute_inner(
             }
         }
     }
+    let mut original = None;
     let old = match parent(root_path, path) {
-        Ok((folder, file)) => bytes(&folder, &file)?,
+        Ok((folder, file)) => read_project_entry(&folder, &file, true)?.map(|(bytes, mode, id)| {
+            original = id;
+            (bytes, mode)
+        }),
         Err(CoreError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
             if name != "project_write" {
                 return Err(CoreError::Refused("file_missing"));
@@ -4411,7 +5121,19 @@ fn execute_inner(
         if old.is_none() {
             return Err(CoreError::Refused("file_missing"));
         }
-        // A missing or stale read does not block an edit: it applies when each
+        // A peer may have changed another part of this file while this channel
+        // yielded its scope. Even an unambiguous old_string then needs a fresh read.
+        if store.read(|db| Ok(db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=? AND actor='runtime'
+             AND ((type='WORKER_WRITE_SCOPE_RECLAIMED' AND json_extract(payload_json,'$.channel_id')=?)
+             OR (type='WORKER_QUESTION_WRITER_RETIRING' AND EXISTS (SELECT 1 FROM runtime_nodes n
+                  WHERE n.task_id=runtime_events.task_id AND n.assignment_ref=?
+                  AND n.revision=json_extract(payload_json,'$.revision')
+                  AND n.node_id=json_extract(payload_json,'$.node_id')))))",
+            (&i.task,&c.channel_id,&i.assignment), |r|r.get::<_,bool>(0))?))? {
+            require_read(read_state(store, i, c, path, binding)?.as_ref(), &old_hash, false)?;
+        }
+        // Otherwise a missing or stale read does not block an edit: it applies when each
         // old_string still matches the current bytes as required; otherwise the
         // caller returns the current page as a read.
     }
@@ -4525,9 +5247,9 @@ fn execute_inner(
         && next_bytes == old.as_ref().map(|(b, _)| b.as_slice()).unwrap_or_default()
     {
         // Every edit was already applied: nothing to write, nothing to re-read.
-        return Ok(crate::native_sources::reply(
+        return Ok(ProjectStep::Reply(crate::native_sources::reply(
             json!({"path":path,"outcome":"unchanged","sha256":old_hash,"size_bytes":previous_len,"byte_count":previous_len,"edits_applied":0,"read_coverage_complete":covered["complete"] == true}),
-        ));
+        )));
     }
     let new_hash = digest(&next_bytes);
     let (added, removed) = line_delta(&previous, &next);
@@ -4590,127 +5312,245 @@ fn execute_inner(
         )?;
         Ok(())
     })?;
-    let denied = store.write(|db| {
-        authorize(db, i, c, None)?;
-        writable_target(db, i, root_path, path, scoped)?;
+    let plan = WritePlan {
+        folder: None,
+        root: root_path.to_owned(),
+        path: path.to_owned(),
+        scoped,
+        authority: i.clone(),
+        credential: c.clone(),
+        wire: wire.cloned(),
+        key,
+        hash,
+        operation: name.to_owned(),
+        intent,
+        original,
+        mode: old.as_ref().map_or(0o644, |(_, m)| *m),
+        bytes: next_bytes,
+        complete,
+        event: json!({"channel_id":c.channel_id,"path":path,"sha256":new_hash,"encoding":encoding,"add":added,"del":removed}),
+        protected: admitted(path),
+    };
+    let folder = store.write(|db| {
         let missing = missing_parents(root_path, path, |parent| {
             writable_target(db, i, root_path, parent, scoped)
         })?;
-        if intent["revision"] != lifecycle::domain::task_tx(db, &i.task)?.1 {
+        if let Some(reply) = plan.check(db, &missing)? {
+            return Ok(Err(reply));
+        }
+        // Creating a missing parent is itself an authorized project mutation.
+        Ok(Ok(parent_for_effect(root_path, path, &missing)?.0))
+    })?;
+    match folder {
+        Ok(folder) => Ok(ProjectStep::Write(Box::new(WritePlan {
+            folder: Some(folder),
+            ..plan
+        }))),
+        Err(reply) => Ok(ProjectStep::Reply(reply)),
+    }
+}
+
+pub(super) struct WritePlan {
+    root: std::path::PathBuf,
+    path: String,
+    scoped: bool,
+    authority: Identity,
+    credential: Credential,
+    wire: Option<cortex_engine::broker::CommandRequest>,
+    key: String,
+    hash: String,
+    operation: String,
+    intent: Value,
+    original: Option<[u64; 8]>,
+    mode: u32,
+    bytes: Vec<u8>,
+    complete: bool,
+    event: Value,
+    protected: bool,
+    folder: Option<File>,
+}
+
+impl WritePlan {
+    fn check(
+        &self,
+        db: &rusqlite::Transaction<'_>,
+        missing: &[String],
+    ) -> CoreResult<Option<Value>> {
+        let (i, c) = (&self.authority, &self.credential);
+        authorize(db, i, c, None)?;
+        writable_target(db, i, &self.root, &self.path, self.scoped)?;
+        if self.intent["revision"] != lifecycle::domain::task_tx(db, &i.task)?.1 {
             return Err(CoreError::Refused("stale_project_write"));
         }
-        if let Some(code) = lifetime_refusal(wire) {
-            // Last check before the first file effect: a timed-out or cancelled
-            // request records its terminal refusal under its own key.
-            let denial = lifetime_denial(code, binding);
+        let pending: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM runtime_requests WHERE task_id=? AND actor=? AND request_key=? AND operation=? AND digest=? AND result_json=?)",
+            (&i.task, &c.channel_id, &self.key, &self.operation, &self.hash, self.intent.to_string()),
+            |row| row.get(0),
+        )?;
+        if !pending {
+            return Err(CoreError::Refused("file_intent_changed"));
+        }
+        let binding = self.intent.get("checkout");
+        let denial = match WorkerLeaseFence::new(&self.root, &self.path, missing)?.check(db) {
+            Ok(()) => {
+                lifetime_refusal(self.wire.as_ref()).map(|code| lifetime_denial(code, binding))
+            }
+            Err(CoreError::OwnerFileLeaseHeld { .. }) => Some(lease_denial(binding)),
+            Err(error) => return Err(error),
+        };
+        if let Some(denial) = denial {
             db.execute("UPDATE runtime_requests SET result_json=? WHERE task_id=? AND actor=? AND request_key=?",
-                (denial.to_string(), &i.task, &c.channel_id, &key))?;
+                (denial.to_string(), &i.task, &c.channel_id, &self.key))?;
             return Ok(Some(denial["reply"].clone()));
         }
-        let fence = WorkerLeaseFence::new(root_path, path, &missing)?;
-        match fence.check(db) {
-            Ok(()) => {}
-            Err(CoreError::OwnerFileLeaseHeld { .. }) => {
-                let denial = lease_denial(binding);
-                db.execute("UPDATE runtime_requests SET result_json=? WHERE task_id=? AND actor=? AND request_key=?",
-                    (denial.to_string(), &i.task, &c.channel_id, &key))?;
-                return Ok(Some(denial["reply"].clone()));
-            }
-            Err(error) => return Err(error),
-        }
-        let (folder, file) = parent_for_effect(root_path, path, &missing)?;
-        let temp = format!(".cortex-edit-{}", &crate::native_effects::identity()?[..16]);
-        let mut f = openat(
+        Ok(None)
+    }
+
+    pub(super) fn stage(mut self: Box<Self>) -> CoreResult<StagedWrite> {
+        let folder = self.folder.take().expect("authorized parent");
+        let name = format!(".cortex-edit-{}", &crate::native_effects::identity()?[..16]);
+        let file = openat(
             &folder,
-            &temp,
+            &name,
             libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
         )?;
-        let effect = (|| -> CoreResult<()> {
-            f.write_all(&next_bytes)?;
-            f.set_permissions(fs::Permissions::from_mode(
-                old.as_ref().map_or(0o644, |(_, m)| *m),
-            ))?;
-            f.sync_all()?;
-            if bytes(&folder, &file)?
-                .as_ref()
-                .map(|(b, _)| digest(b))
-                .unwrap_or("absent".into())
-                != old_hash
+        let mut temp = Replacement {
+            folder,
+            name,
+            file,
+            published: false,
+        };
+        temp.file.write_all(&self.bytes)?;
+        temp.file
+            .set_permissions(fs::Permissions::from_mode(self.mode))?;
+        temp.file.sync_all()?;
+        let identity = file_identity(&temp.file.metadata()?);
+        self.bytes = Vec::new();
+        Ok(StagedWrite {
+            plan: self,
+            temp,
+            identity,
+        })
+    }
+}
+
+struct Replacement {
+    folder: File,
+    name: String,
+    file: File,
+    published: bool,
+}
+
+impl Drop for Replacement {
+    fn drop(&mut self) {
+        if self.published {
+            return;
+        }
+        if let (Ok(own), Ok(current)) = (
+            self.file.metadata(),
+            openat(&self.folder, &self.name, libc::O_PATH).and_then(|f| Ok(f.metadata()?)),
+        ) {
+            if (own.dev(), own.ino()) == (current.dev(), current.ino()) {
+                let name = std::ffi::CString::new(self.name.as_str()).unwrap();
+                unsafe { libc::unlinkat(self.folder.as_raw_fd(), name.as_ptr(), 0) };
+            }
+        }
+    }
+}
+
+pub(super) struct StagedWrite {
+    plan: Box<WritePlan>,
+    temp: Replacement,
+    identity: [u64; 8],
+}
+
+impl StagedWrite {
+    pub(super) fn publish(mut self, store: &Store) -> CoreResult<Value> {
+        let plan = &mut self.plan;
+        let temp = &mut self.temp;
+        let _admitted = plan.protected.then(|| Admitted::enter(&plan.path));
+        let (i, c) = (&plan.authority, &plan.credential);
+        let binding = plan.intent.get("checkout");
+        if binding.is_some() && checkout_binding(store, i)?.as_ref() != binding {
+            return Err(CoreError::Refused("worktree_binding_invalid"));
+        }
+        let denied = store.write(|db| {
+            let (folder, file) = parent(&plan.root, &plan.path)?;
+            let pinned = temp.folder.metadata()?;
+            let current = folder.metadata()?;
+            if (pinned.dev(), pinned.ino()) != (current.dev(), current.ino()) {
+                return Err(CoreError::Refused("gateway_stale_read"));
+            }
+            if let Some(reply) = plan.check(db, &[])? {
+                return Ok(Some(reply));
+            }
+            // The initial hash covered a stable descriptor. Compare both entries
+            // against their exact snapshots without reading either body here.
+            let observed = match openat(&folder, &file, libc::O_PATH) {
+                Ok(entry) => Some(file_identity(&entry.metadata()?)),
+                Err(CoreError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e),
+            };
+            if observed != plan.original
+                || file_identity(&openat(&folder, &temp.name, libc::O_PATH)?.metadata()?)
+                    != self.identity
             {
                 return Err(CoreError::Refused("gateway_stale_read"));
             }
-            // The transaction fences state changes, but expiry is wall-clock.
-            // Recheck immediately after fsync, before publishing the replacement.
-            authorize(db, i, c, None)?;
-            fence.check(db)?;
-            let src = std::ffi::CString::new(temp.as_str()).unwrap();
+            let src = std::ffi::CString::new(temp.name.as_str()).unwrap();
             let dest = std::ffi::CString::new(file).unwrap();
+            let flags = if plan.original.is_none() {
+                libc::RENAME_NOREPLACE
+            } else {
+                0
+            };
             let rc = unsafe {
-                if old.is_none() {
-                    libc::renameat2(
-                        folder.as_raw_fd(),
-                        src.as_ptr(),
-                        folder.as_raw_fd(),
-                        dest.as_ptr(),
-                        libc::RENAME_NOREPLACE,
-                    )
-                } else {
-                    libc::renameat(
-                        folder.as_raw_fd(),
-                        src.as_ptr(),
-                        folder.as_raw_fd(),
-                        dest.as_ptr(),
-                    )
-                }
+                libc::renameat2(
+                    folder.as_raw_fd(),
+                    src.as_ptr(),
+                    folder.as_raw_fd(),
+                    dest.as_ptr(),
+                    flags,
+                )
             };
             if rc < 0 {
                 return Err(std::io::Error::last_os_error().into());
             }
-            folder.sync_all()?;
+            temp.published = true;
+            Ok(None)
+        })?;
+        if let Some(denied) = denied {
+            return Ok(denied);
+        }
+        temp.folder.sync_all()?;
+        save_coverage(
+            store,
+            i,
+            c,
+            &plan.path,
+            &json!({"sha256":plan.intent["after_sha256"],"complete":plan.complete,"lines":[]}),
+            binding,
+        )?;
+        let mut settled = json!({"complete":true,"reply":plan.intent["reply"],"revision":plan.intent["revision"]});
+        if let Some(patch) = plan.intent.get("ownerPatch") {
+            settled["ownerPatch"] = patch.clone();
+        }
+        plan.event["operation"] = json!(plan.operation);
+        plan.event["revision"] = plan.intent["revision"].clone();
+        plan.event["request_key"] = json!(plan.key);
+        if let Some(binding) = binding {
+            settled["checkout"] = binding.clone();
+            plan.event["checkout"] = binding.clone();
+        }
+        store.write(|db| {
+            let count = db.execute("UPDATE runtime_requests SET result_json=? WHERE task_id=? AND actor=? AND request_key=? AND result_json=?",
+                (settled.to_string(),&i.task,&c.channel_id,&plan.key,plan.intent.to_string()))?;
+            if count != 1 { return Err(CoreError::Refused("file_intent_changed")); }
+            lifecycle::event_tx(db,&i.task,"NATIVE_PROJECT_WRITTEN",plan.event.take())?;
             Ok(())
-        })();
-        unsafe {
-            libc::unlinkat(
-                folder.as_raw_fd(),
-                std::ffi::CString::new(temp).unwrap().as_ptr(),
-                0,
-            )
-        };
-        effect?;
-        Ok(None)
-    })?;
-    if let Some(denied) = denied {
-        return Ok(denied);
+        })?;
+        Ok(settled["reply"].take())
     }
-    save_coverage(
-        store,
-        i,
-        c,
-        path,
-        &json!({"sha256":new_hash,"complete":complete,"lines":[]}),
-        binding,
-    )?;
-    let mut settled = json!({"complete":true,"reply":v});
-    if let Some(patch) = owner_patch {
-        settled["ownerPatch"] = json!(patch);
-    }
-    let mut event = json!({"channel_id":c.channel_id,"path":path,"sha256":new_hash,"encoding":encoding,"add":added,"del":removed,"request_key":key});
-    if let Some(binding) = binding {
-        settled["checkout"] = binding.clone();
-        event["checkout"] = binding.clone();
-    }
-    store.write(|db|{
-        let (operation, revision): (String, i64) = db.query_row(
-            "SELECT operation,json_extract(result_json,'$.revision') FROM runtime_requests
-             WHERE task_id=? AND actor=? AND request_key=?", (&i.task,&c.channel_id,&key),
-            |row|Ok((row.get(0)?,row.get(1)?)))?;
-        event["operation"] = json!(operation);
-        event["revision"] = json!(revision);
-        settled["revision"] = json!(revision);
-        db.execute("UPDATE runtime_requests SET result_json=? WHERE task_id=? AND actor=? AND request_key=?",
-        (settled.to_string(),&i.task,&c.channel_id,&key))?;
-        lifecycle::event_tx(db,&i.task,"NATIVE_PROJECT_WRITTEN",event)?;Ok(())})?;
-    Ok(v)
 }
 /// Lines added and removed by one write: the common leading and trailing lines
 /// are unchanged, the lines between them are replaced. Exact for one contiguous
@@ -4739,6 +5579,85 @@ mod line_delta_tests {
     }
 }
 
+// Diff hints are optional. Never use a partial diff, or wait indefinitely
+// for a Git helper holding the pipe open. Share the deadline across a packet.
+struct ReviewGit {
+    deadline: std::time::Instant,
+    remaining: usize,
+}
+
+impl ReviewGit {
+    fn new() -> Self {
+        Self {
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(10),
+            remaining: 8 << 20,
+        }
+    }
+
+    fn run(&mut self, root: &Path, args: &[&str]) -> Option<Vec<u8>> {
+        use std::{os::unix::process::CommandExt, process::Stdio, time::Instant};
+        if self.remaining == 0 || Instant::now() >= self.deadline {
+            return None;
+        }
+        let mut child = std::process::Command::new("/usr/bin/git")
+            .args([
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+            ])
+            .args(args)
+            .current_dir(root)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .stdout(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .ok()?;
+        let result = (|| {
+            let mut pipe = child.stdout.take()?;
+            if unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } == -1 {
+                return None;
+            }
+            let mut data = Vec::new();
+            let mut buf = [0; 65536];
+            while Instant::now() < self.deadline {
+                match pipe.read(&mut buf) {
+                    Ok(0) => {
+                        if let Some(status) = child.try_wait().ok()? {
+                            return Some((status, data));
+                        }
+                    }
+                    Ok(n) => {
+                        self.remaining = self.remaining.saturating_sub(n);
+                        if self.remaining == 0 {
+                            return None;
+                        }
+                        data.extend_from_slice(&buf[..n]);
+                        continue;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(_) => return None,
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            None
+        })();
+        if result.is_none() {
+            // The leader has not been reaped. This group is private to the command.
+            unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+            let _ = child.wait();
+        }
+        let (status, data) = result?;
+        status.success().then_some(data)
+    }
+}
+
 /// Lines of a modified, Git-tracked file a reviewer must read: every line of the
 /// current file that differs from `base` (the commit checked out when the task's
 /// execution started), with three lines of context, as inclusive 1-based
@@ -4746,45 +5665,37 @@ mod line_delta_tests {
 /// any committed since, and any uncommitted change that predates the task, so it
 /// never covers less than the task changed. `None` (the whole file stays required)
 /// for a file absent from `base`, a Git failure, or ranges not smaller than the file.
-pub(crate) fn review_line_ranges(root: &Path, base: &str, path: &str) -> Option<Vec<[u64; 2]>> {
+fn review_line_ranges(
+    git: &mut ReviewGit,
+    root: &Path,
+    base: &str,
+    path: &str,
+    current: &[u8],
+) -> Option<Vec<[u64; 2]>> {
     if base.len() != 40 || !base.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     const CONTEXT: u64 = 3;
-    let run = |args: &[&str]| {
-        std::process::Command::new("git")
-            .args(["-c", "core.quotePath=false"])
-            .args(args)
-            .current_dir(root)
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_INDEX_FILE")
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-    };
     let literal = format!(":(literal){path}");
-    run(&["cat-file", "-e", &format!("{base}:{path}")])?;
-    let out = run(&[
-        "diff",
-        "--no-color",
-        "--no-ext-diff",
-        "--no-textconv",
-        "--unified=0",
-        base,
-        "--",
-        &literal,
-    ])?;
-    let text = String::from_utf8(out.stdout).ok()?;
+    git.run(root, &["cat-file", "-e", &format!("{base}:{path}")])?;
+    let out = git.run(
+        root,
+        &[
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--unified=0",
+            base,
+            "--",
+            &literal,
+        ],
+    )?;
+    let text = String::from_utf8(out).ok()?;
     // Count lines exactly as project_read does (`split_inclusive`): a final line
     // break ends the last line and starts no further one, so a range never names a
     // line past `total_lines` that no read could cover.
-    let total = fs::read(root.join(path))
-        .ok()?
-        .split_inclusive(|b| *b == b'\n')
-        .count() as u64;
+    let total = current.split_inclusive(|b| *b == b'\n').count() as u64;
     let mut ranges: Vec<[u64; 2]> = Vec::new();
     for line in text.lines().filter(|l| l.starts_with("@@ ")) {
         // @@ -a[,b] +c[,d] @@
@@ -4795,10 +5706,13 @@ pub(crate) fn review_line_ranges(root: &Path, base: &str, path: &str) -> Option<
         };
         // A pure deletion (count 0) sits after line `start`: read around it.
         let (first, last) = if count == 0 {
-            (start, start + 1)
+            (start, start.checked_add(1)?)
         } else {
-            (start, start + count - 1)
+            (start, start.checked_add(count - 1)?)
         };
+        if start > total || (count != 0 && last > total) {
+            return None;
+        }
         let range = [
             first.saturating_sub(CONTEXT).max(1),
             (last + CONTEXT).min(total.max(1)),
@@ -4841,14 +5755,19 @@ pub(crate) fn review_text(b: &[u8]) -> Option<&'static str> {
     }
     // Base64/base64url text: every non-empty line uses only that alphabet, and
     // nearly all of them are long (wrapped encoded data, not words or code).
-    let body: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
-    let alphabet = |l: &&str| {
-        l.trim_end_matches('\r')
+    let (mut count, mut long) = (0usize, 0usize);
+    for line in text.lines().filter(|line| !line.trim().is_empty()) {
+        if !line
+            .trim_end_matches('\r')
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || b"+/=-_".contains(&c))
-    };
-    let long = body.iter().filter(|l| l.len() >= 40).count();
-    (body.iter().all(alphabet) && long * 10 >= body.len() * 9).then_some("opaque")
+        {
+            return None;
+        }
+        count += 1;
+        long += usize::from(line.len() >= 40);
+    }
+    (long * 10 >= count * 9).then_some("opaque")
 }
 /// Text a review is not required to read completely: more than about eight
 /// `project_read` pages (8,000 bytes each) of required bytes. Large generated
@@ -4902,12 +5821,15 @@ fn review_read_windows(bytes: &[u8], ranges: &[[u64; 2]]) -> (usize, Vec<[u64; 2
 /// read it completely (an image directly, so that it was shown). Text whose required
 /// bytes (the `review_lines` ranges, or the whole file) exceed `BULK_BYTES` is
 /// marked `bulk` the same way.
+#[cfg(test)]
 pub(crate) fn add_review_lines(
     root: &Path,
     base: Option<&str>,
     packet: &mut Value,
 ) -> Option<usize> {
-    review_lines(root, base, packet, false).ok().flatten()
+    review_lines(root, base, packet, ReviewMode::BestEffort)
+        .ok()
+        .flatten()
 }
 
 /// Prepare line ranges only when every advertised content hash still matches.
@@ -4916,14 +5838,115 @@ pub(super) fn prepare_review_lines(
     base: Option<&str>,
     packet: &mut Value,
 ) -> Result<Option<usize>, ()> {
-    review_lines(root, base, packet, true)
+    review_lines(root, base, packet, ReviewMode::Verify)
+}
+
+pub(super) fn rebound_review_lines(
+    root: &Path,
+    base: Option<&str>,
+    packet: &mut Value,
+) -> Result<Option<usize>, ()> {
+    review_lines(root, base, packet, ReviewMode::Refresh)
+}
+
+#[derive(PartialEq)]
+enum ReviewMode {
+    #[cfg(test)]
+    BestEffort,
+    Verify,
+    Refresh,
+}
+
+// Compare the named entry without following a substituted ancestor or a
+// mount alias. A leaf symlink has its own identity, even when dangling.
+pub(super) fn review_identity(folder: &File, path: &str) -> CoreResult<Option<[u64; 8]>> {
+    match openat(folder, path, libc::O_PATH | libc::O_NOFOLLOW) {
+        Ok(file) => Ok(Some(file_identity(&file.metadata()?))),
+        Err(CoreError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(CoreError::Refused("review_revision_unavailable")),
+    }
+}
+
+struct ReviewBytes {
+    hash: String,
+    buffered: Option<Vec<u8>>,
+}
+
+// Keep the same per-file and total byte limits as native_effects' project
+// observation. Very large files still need a hash, but not a full allocation.
+fn review_bytes(root: &Path, path: &str, budget: &mut u64) -> Result<Option<ReviewBytes>, ()> {
+    let pinned = match parent(root, path).and_then(|(dir, name)| openat(&dir, &name, libc::O_PATH))
+    {
+        Ok(file) => file,
+        Err(CoreError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(CoreError::Refused("symlink_refused")) => return Ok(None),
+        Err(_) => return Err(()),
+    };
+    let before = pinned.metadata().map_err(|_| ())?;
+    if !before.is_file() {
+        return Ok(None);
+    }
+    if before.len() > *budget || before.len() > 4_u64 << 30 {
+        return Err(());
+    }
+    let file = File::open(format!("/proc/self/fd/{}", pinned.as_raw_fd())).map_err(|_| ())?;
+    let bytes = read_review_bytes(&file, before.len(), budget, 256 << 20)?;
+    if file_identity(&before) != file_identity(&file.metadata().map_err(|_| ())?) {
+        return Err(());
+    }
+    Ok(Some(bytes))
+}
+
+fn read_review_bytes(
+    file: impl Read,
+    size: u64,
+    budget: &mut u64,
+    buffer_limit: u64,
+) -> Result<ReviewBytes, ()> {
+    let mut reader = file.take(size + 1);
+    let mut hash = Sha256::new();
+    let mut buffered = (size <= buffer_limit).then(Vec::new);
+    let mut chunk = [0; 65536];
+    let mut total = 0;
+    loop {
+        let n = reader.read(&mut chunk).map_err(|_| ())?;
+        if n == 0 {
+            break;
+        }
+        *budget = budget.saturating_sub(n as u64);
+        total += n as u64;
+        hash.update(&chunk[..n]);
+        if let Some(bytes) = &mut buffered {
+            bytes.extend_from_slice(&chunk[..n]);
+        }
+    }
+    if total != size {
+        return Err(());
+    }
+    Ok(ReviewBytes {
+        hash: format!("{:x}", hash.finalize()),
+        buffered,
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn large_review_files_stream_the_exact_hash_and_charge_failed_reads() {
+    let mut budget = 32;
+    let data = b"review bytes";
+    let observed = read_review_bytes(&data[..], data.len() as u64, &mut budget, 2).unwrap();
+    assert!(observed.buffered.is_none());
+    assert_eq!(observed.hash, digest(data));
+    assert_eq!(budget, 20);
+    assert!(read_review_bytes(&data[..], 5, &mut budget, 2).is_err());
+    assert_eq!(budget, 14);
 }
 
 fn review_lines(
     root: &Path,
     base: Option<&str>,
     packet: &mut Value,
-    require_current: bool,
+    mode: ReviewMode,
 ) -> Result<Option<usize>, ()> {
     let mut observed = Some(0usize);
     if packet["changed_files"]["required"].as_u64().unwrap_or(0) == 0
@@ -4940,6 +5963,8 @@ fn review_lines(
     let mut any = false;
     let mut bulk = false;
     let mut hint_budget = 4096usize;
+    let mut budget = 8_u64 << 30;
+    let mut git = ReviewGit::new();
     for file in files {
         let task_file = file["required"] == true;
         if let Some(entry) = file.as_object_mut() {
@@ -4947,13 +5972,20 @@ fn review_lines(
             entry.remove("read_windows");
             entry.remove("review_content");
         }
+        let Some(path) = file["path"].as_str().map(str::to_owned) else {
+            continue;
+        };
+        let refreshed = if mode == ReviewMode::Refresh && file["change"] != "deleted" {
+            let current = review_bytes(root, &path, &mut budget)?;
+            file["current_sha256"] = json!(current.as_ref().map(|bytes| &bytes.hash));
+            current
+        } else {
+            None
+        };
         let Some(hash) = file["current_sha256"].as_str().map(str::to_owned) else {
             if task_file {
                 observed = None;
             }
-            continue;
-        };
-        let Some(path) = file["path"].as_str().map(str::to_owned) else {
             continue;
         };
         // Never ask a reviewer to read credential bytes. A `.env` (or other
@@ -4966,18 +5998,27 @@ fn review_lines(
             file["review_content"] = json!("sensitive_properties");
             continue;
         }
-        let current = parent(root, &path)
-            .ok()
-            .and_then(|(folder, name)| bytes(&folder, &name).ok().flatten())
-            .map(|(b, _)| b)
-            .filter(|b| digest(b) == hash);
+        let current = refreshed.or_else(|| {
+            review_bytes(root, &path, &mut budget)
+                .ok()
+                .flatten()
+                .filter(|b| b.hash == hash)
+        });
         let Some(current) = current else {
-            if require_current {
+            if matches!(mode, ReviewMode::Verify | ReviewMode::Refresh) {
                 return Err(());
             }
             if task_file {
                 observed = None;
             }
+            continue;
+        };
+        let Some(current) = current.buffered else {
+            if task_file {
+                observed = None;
+            }
+            file["review_content"] = json!("bulk");
+            bulk = true;
             continue;
         };
         if let Some(kind) = review_text(&current) {
@@ -4988,7 +6029,9 @@ fn review_lines(
             continue;
         }
         let ranges = (file["change"] == "modified")
-            .then(|| base.and_then(|base| review_line_ranges(root, base, &path)))
+            .then(|| {
+                base.and_then(|base| review_line_ranges(&mut git, root, base, &path, &current))
+            })
             .flatten();
         // What the review would have to read: the changed ranges, or the whole file.
         let (required, windows) = match &ranges {

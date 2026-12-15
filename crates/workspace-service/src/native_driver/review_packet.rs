@@ -347,7 +347,10 @@ mod early_check_tests {
         let mut packet = json!({"node_review":{}, "outcome_review":{"execution_assignment":task}});
         add_early_checks(&mut packet);
         assert_eq!(packet["early_checks"]["status"], "not_run");
-        assert_eq!(packet["early_checks"]["final_full_suite_required"], true);
+        assert_eq!(packet["early_checks"]["verification_evidence"], false);
+        assert!(packet["early_checks"]
+            .get("final_full_suite_required")
+            .is_none());
         let check: Vec<String> = ["cargo", "test", "-p", "a"].map(String::from).to_vec();
         shared().register(
             &task,

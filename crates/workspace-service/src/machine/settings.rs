@@ -45,7 +45,10 @@ fn open_lock(state: &Path, name: &str) -> Result<File> {
         .open(state.join(name))?)
 }
 fn try_flock(file: &File) -> Result<bool> {
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+    try_flock_mode(file, libc::LOCK_EX)
+}
+fn try_flock_mode(file: &File, mode: libc::c_int) -> Result<bool> {
+    if unsafe { libc::flock(file.as_raw_fd(), mode | libc::LOCK_NB) } == 0 {
         return Ok(true);
     }
     let e = std::io::Error::last_os_error();
@@ -97,10 +100,16 @@ impl Lock {
     /// this or another process, such as the maintenance worker) the waiter is
     /// refused at once with that holder's reason.
     pub fn new(state: &Path, name: &str) -> Result<Self> {
+        Self::acquire(state, name, libc::LOCK_EX)
+    }
+    pub(super) fn shared(state: &Path, name: &str) -> Result<Self> {
+        Self::acquire(state, name, libc::LOCK_SH)
+    }
+    fn acquire(state: &Path, name: &str, mode: libc::c_int) -> Result<Self> {
         let file = open_lock(state, name)?;
         let deadline = Instant::now() + Duration::from_secs(25);
         loop {
-            if try_flock(&file)? {
+            if try_flock_mode(&file, mode)? {
                 return Ok(Self(file, None));
             }
             if let Some(refusal) = long_holder(state, name) {

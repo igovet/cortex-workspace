@@ -44,7 +44,7 @@ mod typed_deliverables;
 #[path = "support/waits_restart.rs"]
 mod waits_restart;
 
-use cortex_core::{lifecycle::TaskMachine, CoreResult, OpenMode, Store};
+use cortex_core::{lifecycle::TaskMachine, store::journal, CoreResult, OpenMode, Store};
 use cortex_engine::environment::{CodexLauncher, EngineKind, LaunchSpec as EngineLaunch};
 use serde_json::{json, Value};
 use std::{
@@ -62,6 +62,28 @@ use workspace_service::{
 
 struct Routes;
 impl NativeRoutes for Routes {
+    fn alternate_coordinator_pin(
+        &self,
+        root: &Path,
+        _: &SessionRoute,
+    ) -> CoreResult<Option<Value>> {
+        // Make a switch possible so the watchdog journey can detect an
+        // unsolicited third attempt even when a qualified alternate exists.
+        Ok((std::fs::read_to_string(root.join("scenario.txt"))
+            .ok()
+            .as_deref()
+            == Some("degenerate-twice"))
+        .then(|| json!({"route_id":"watchdog-alternate","parameters":{}})))
+    }
+
+    fn pinned_route(&self, root: &Path, pin: &Value, _: Option<&str>) -> CoreResult<SessionRoute> {
+        let mut route = self.route(root, "orchestrator")?;
+        if pin["route_id"] == "watchdog-alternate" {
+            route.model = "fixture-other".into();
+        }
+        Ok(route)
+    }
+
     fn active_steering_timeout(&self, root: &Path) -> Duration {
         if root.join(".git/steer-regression-timeout").exists() {
             Duration::from_secs(2)
@@ -440,13 +462,22 @@ fn checkpoint_state(store: &Store) -> String {
 /// and the task state (`checkpoint_state`), so a failure on a loaded machine names the
 /// stage the task stopped at instead of only the query.
 async fn wait_for_checkpoint(store: &Store, sql: &str, limit: Duration) {
+    wait_for_store_checkpoint(store, sql, limit, |db| {
+        Ok(db.query_row(sql, [], |r| r.get(0))?)
+    })
+    .await;
+}
+
+async fn wait_for_store_checkpoint(
+    store: &Store,
+    name: &str,
+    limit: Duration,
+    reached: impl Fn(&rusqlite::Connection) -> CoreResult<bool>,
+) {
     let started = std::time::Instant::now();
-    let reached = tokio::time::timeout(limit, async {
+    let completed = tokio::time::timeout(limit, async {
         loop {
-            if store
-                .read(|db| Ok(db.query_row(sql, [], |r| r.get::<_, bool>(0))?))
-                .unwrap()
-            {
+            if store.read(&reached).unwrap() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -454,15 +485,43 @@ async fn wait_for_checkpoint(store: &Store, sql: &str, limit: Duration) {
     })
     .await
     .is_ok();
-    if !reached {
+    if !completed {
         panic!(
-            "checkpoint missing after {:.1}s (limit {}s): {sql}\n{}",
+            "checkpoint missing after {:.1}s (limit {}s): {name}\n{}",
             started.elapsed().as_secs_f64(),
             limit.as_secs(),
             checkpoint_state(store)
         );
     }
 }
+
+fn transcript_texts(
+    db: &rusqlite::Connection,
+    selection: &str,
+    params: impl rusqlite::Params,
+) -> CoreResult<Vec<String>> {
+    let mut statement = db.prepare(&format!(
+        "SELECT h.session_id,h.seq,h.text FROM host_transcript h {selection}"
+    ))?;
+    let rows = statement.query_map(params, |row| {
+        Ok((row.get::<_, String>(0)?, row.get(1)?, row.get(2)?))
+    })?;
+    rows.map(|row| {
+        let (session, seq, raw) = row?;
+        journal::resolve(db, &session, seq, "text", raw)
+    })
+    .collect()
+}
+
+async fn wait_for_transcript(store: &Store, selection: &str, text: &str, limit: Duration) {
+    wait_for_store_checkpoint(store, text, limit, |db| {
+        Ok(transcript_texts(db, selection, [])?
+            .iter()
+            .any(|body| body == text))
+    })
+    .await;
+}
+
 fn command(project: &str, operation: &str, target: Value, request: &str, payload: Value) -> Value {
     json!({"protocol":{"major":1,"minor":8},"projectId":project,"actorId":"forged","requestId":request,
         "operation":operation,"target":target,"expectedVersion":if operation == "tasks.create" {"0"} else {"1"},"ownerEpoch":null,"payload":payload})
@@ -479,6 +538,95 @@ async fn read_page(service: &Service, query: Value) -> Value {
     }
     panic!("native page did not stabilize");
 }
+// Each file-backed projection owns its SQL schema. Install the fault on
+// the actual service writer, never on a separate observer connection.
+async fn writer_trigger(service: &Service, id: &str, sql: &str) {
+    let sql = sql.to_owned();
+    #[cfg(any(
+        debug_assertions,
+        feature = "restart-census",
+        feature = "test-observations"
+    ))]
+    service
+        .fixture_writer(id)
+        .await
+        .write(move |db| {
+            db.execute_batch(&sql)?;
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
+    #[cfg(not(any(
+        debug_assertions,
+        feature = "restart-census",
+        feature = "test-observations"
+    )))]
+    panic!("release-mode fault injection requires --features restart-census");
+}
+
+// A restart may replace the worker waiting for an answer. Planning, the
+// completed edit, independent review and final synthesis must each occur once.
+fn assert_completed_sessions(
+    db: &rusqlite::Connection,
+    task: &str,
+    question_restart: bool,
+) -> CoreResult<()> {
+    let mut expected = vec!["orchestrator", "worker-general"];
+    if question_restart {
+        expected.extend(["orchestrator", "worker-general"]);
+    }
+    expected.extend(["worker-code-reviewer", "orchestrator"]);
+    let roles = db
+        .prepare(
+            "SELECT p.role_id FROM delegation_provisioning p WHERE p.task_id=? ORDER BY p.rowid",
+        )?
+        .query_map([task], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(roles, expected, "{task}");
+    let configured: i64 = db.query_row(
+        "SELECT count(DISTINCT p.attempt_id) FROM delegation_provisioning p
+         JOIN trusted_channels c USING(task_id,channel_id,attempt_id,owner_epoch)
+         JOIN runtime_events e ON e.task_id=p.task_id AND e.type='NATIVE_SESSION_CONFIGURED'
+             AND json_extract(e.payload_json,'$.channel_id')=p.channel_id
+         WHERE p.task_id=? AND p.status='terminated'
+           AND ((p.role_id='orchestrator' AND c.role='coordinator' AND c.assignment_id IS NULL)
+             OR (c.role='worker' AND c.assignment_id=p.idempotency_key))",
+        [task],
+        |row| row.get(0),
+    )?;
+    assert_eq!(configured as usize, expected.len(), "{task}");
+    let milestones = db
+        .prepare(
+            "SELECT CASE WHEN e.type='WORKER_COMPLETED' THEN
+             (SELECT n.stage FROM runtime_nodes n JOIN delegation_provisioning p
+              ON p.task_id=n.task_id AND p.idempotency_key=n.assignment_ref
+              WHERE n.task_id=e.task_id AND n.status='completed'
+                AND n.assignment_ref=json_extract(e.payload_json,'$.assignment_ref')
+                AND p.attempt_id=json_extract(e.payload_json,'$.attempt_id'))
+             ELSE e.type END
+         FROM runtime_events e WHERE e.task_id=? AND e.type IN
+            ('PLAN_ACCEPTED','OWNER_DECISION_COORDINATOR_STARTED','WORKER_COMPLETED',
+             'VERIFICATION_PASSED','SYNTHESIS_SUBMITTED','SYNTHESIS_RUNTIME_COMPOSED')
+         ORDER BY e.id",
+        )?
+        .query_map([task], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut expected = vec!["PLAN_ACCEPTED"];
+    if question_restart {
+        expected.push("OWNER_DECISION_COORDINATOR_STARTED");
+    }
+    expected.extend([
+        "execution",
+        "review",
+        "VERIFICATION_PASSED",
+        "SYNTHESIS_SUBMITTED",
+    ]);
+    assert_eq!(milestones, expected, "{task}");
+    Ok(())
+}
+
 async fn journey() {
     let f = Fixture::new();
     let service = Service::bind_native(f.config(), Arc::new(Routes))
@@ -574,7 +722,7 @@ async fn journey() {
     let before: i64 = store
         .read(|db| Ok(db.query_row("SELECT count(*) FROM workspace_outbox", [], |r| r.get(0))?))
         .unwrap();
-    store.write(|db| { db.execute_batch("CREATE TRIGGER fail_start BEFORE INSERT ON workspace_requests WHEN NEW.operation='tasks.start' BEGIN SELECT RAISE(ABORT,'injected'); END;")?; Ok(()) }).unwrap();
+    writer_trigger(&service, id, "CREATE TEMP TRIGGER fail_start BEFORE INSERT ON workspace_requests WHEN NEW.operation='tasks.start' BEGIN SELECT RAISE(ABORT,'injected'); END;").await;
     assert!(service.workspace(start.clone()).await.is_err());
     store
         .read(|db| {
@@ -598,12 +746,7 @@ async fn journey() {
             Ok(())
         })
         .unwrap();
-    store
-        .write(|db| {
-            db.execute_batch("DROP TRIGGER fail_start")?;
-            Ok(())
-        })
-        .unwrap();
+    writer_trigger(&service, id, "DROP TRIGGER fail_start").await;
     let receipt = service.workspace(start.clone()).await.unwrap();
     assert_eq!(receipt["outcome"], "recorded");
     assert_eq!(service.workspace(start.clone()).await.unwrap(), receipt);
@@ -634,7 +777,8 @@ async fn journey() {
     store.read(|db| {
         assert_eq!(db.query_row("SELECT count(*) FROM runtime_tasks WHERE state='COMPLETED'",[],|r|r.get::<_,i64>(0))?,1);
         assert_eq!(db.query_row("SELECT count(*) FROM runtime_nodes WHERE stage='review' AND status='completed'",[],|r|r.get::<_,i64>(0))?,1);
-        assert_eq!(db.query_row("SELECT count(*) FROM delegation_provisioning WHERE status='terminated'",[],|r|r.get::<_,i64>(0))?,3);
+        let task: String = db.query_row("SELECT task_id FROM runtime_tasks", [], |row| row.get(0))?;
+        assert_completed_sessions(db, &task, false)?;
         assert_eq!(db.query_row("SELECT count(*) FROM runtime_requests WHERE operation='native_command_output'",[],|r|r.get::<_,i64>(0))?,1);
         Ok(())
     }).unwrap();
@@ -647,10 +791,12 @@ async fn journey() {
         .await
         .unwrap();
     let visible = &facts["result"]["product"]["tasks"][created["target"].as_str().unwrap()];
-    assert!(visible["result"]["summary"]
-        .as_str()
-        .unwrap()
-        .contains("Fixture result."));
+    let synthesis: String = store.read(|db| Ok(db.query_row(
+        "SELECT json_extract(payload_json,'$.text') FROM runtime_events WHERE type='SYNTHESIS_SUBMITTED'",
+        [], |row| row.get(0),
+    )?)).unwrap();
+    assert!(!synthesis.trim().is_empty());
+    assert_eq!(visible["result"]["summary"], synthesis);
     assert_eq!(visible["result"]["digest"], visible["workspaceDigest"]);
     // Live run: after a relaunch a project-folder task created since the private overlay was
     // last written had no checkout, so it read "Ready to merge". The store owns its options.
@@ -1746,15 +1892,23 @@ async fn active_steering_regressions() {
         marker("steer-first-worker-held").exists() && marker("steer-second-held").exists()
     })
     .await;
-    store
-        .write(|db| {
-            db.execute_batch(
-                "CREATE TRIGGER fail_steering_display BEFORE INSERT ON host_transcript
-            WHEN NEW.text='Injected display failure' BEGIN SELECT RAISE(ABORT,'injected'); END;",
-            )?;
-            Ok(())
-        })
-        .unwrap();
+    let transcript_view =
+        count("SELECT count(*) FROM sqlite_schema WHERE name='host_transcript' AND type='view'");
+    let timing = if transcript_view == 1 {
+        "INSTEAD OF"
+    } else {
+        "BEFORE"
+    };
+    writer_trigger(&service, id, &format!("CREATE TEMP TRIGGER fail_steering_display {timing} INSERT ON host_transcript
+                 WHEN NEW.kind='agent_message' AND EXISTS (
+                     SELECT 1 FROM runtime_events e
+                     JOIN trusted_channels c ON c.channel_id=json_extract(e.payload_json,'$.channel_id')
+                       AND c.task_id=e.task_id
+                     JOIN acp_host_sessions s ON s.session_id=NEW.session_id AND s.task_id=e.task_id
+                     WHERE e.type='STEERING_HANDED'
+                       AND json_extract(e.payload_json,'$.request')='persistence'
+                       AND instr(NEW.message_id,c.attempt_id || ':')=1
+                 ) BEGIN SELECT RAISE(ABORT,'injected'); END;")).await;
     for (i, case) in [
         "max-tokens",
         "max-turn-requests",
@@ -1789,12 +1943,12 @@ async fn active_steering_regressions() {
             2
         );
     }
+    let rows = store.read(|db| transcript_texts(db, "", [])).unwrap();
+    assert!(!rows.iter().any(|text| text == "Injected display failure"));
     assert_eq!(
-        count("SELECT count(*) FROM host_transcript WHERE text='Injected display failure'"),
-        0
-    );
-    assert_eq!(
-        count("SELECT count(*) FROM host_transcript WHERE text='Committed owner reply'"),
+        rows.iter()
+            .filter(|text| *text == "Committed owner reply")
+            .count(),
         1
     );
     std::fs::write(marker("steer-regression-timeout"), "").unwrap();
@@ -1950,7 +2104,13 @@ async fn coordinator_stops_exact_worker_and_replans() {
         )
         .await
         .unwrap();
-    wait("SELECT count(*) FROM host_transcript WHERE text='Steering reply: Stop the first worker and replan'").await;
+    wait_for_transcript(
+        &store,
+        "",
+        "Steering reply: Stop the first worker and replan",
+        Duration::from_secs(22),
+    )
+    .await;
     assert_eq!(
         count(
             "SELECT count(*) FROM runtime_events WHERE type='WORKER_STOPPED_BY_COORDINATOR'
@@ -2169,8 +2329,13 @@ async fn active_steering_journey() {
         0
     );
     std::fs::write(project.join(".git/steer-first-release"), "").unwrap();
-    wait("SELECT count(*) FROM host_transcript WHERE kind='agent_message'
-          AND text='Steering reply: Amend pending work and guide one worker / Reply to the third owner message'").await;
+    wait_for_transcript(
+        &store,
+        "WHERE h.kind='agent_message'",
+        "Steering reply: Amend pending work and guide one worker / Reply to the third owner message",
+        Duration::from_secs(8),
+    )
+    .await;
     wait(
         "SELECT count(*) FROM runtime_events WHERE type='NATIVE_COORDINATOR_GUIDANCE_SETTLED'
           AND json_extract(payload_json,'$.outcome')='delivered'",
@@ -2276,7 +2441,13 @@ async fn active_steering_journey() {
     );
     wait("SELECT count(*)=3 FROM runtime_nodes WHERE revision=1 AND stage='execution' AND status='completed'").await;
     send("stale-amendment", "Request an amendment on a stale plan").await;
-    wait("SELECT count(*) FROM host_transcript WHERE text='Steering reply: Request an amendment on a stale plan'").await;
+    wait_for_transcript(
+        &store,
+        "",
+        "Steering reply: Request an amendment on a stale plan",
+        Duration::from_secs(8),
+    )
+    .await;
     send("burst-gate", "Hold steering before the burst").await;
     mark("steer-burst-entered").await;
     send("burst-0", "Cancel the first burst handoff").await;
@@ -3087,23 +3258,28 @@ async fn degenerate_turn_journey(scenario: &str) {
         0
     );
     // The text after the trip never reaches the conversation.
-    assert_eq!(
-        count(
-            "SELECT count(*) FROM host_transcript WHERE instr(text,'Runtime status:')>0 OR instr(text,'Further echoed')>0"
-        ),
-        0
-    );
+    let rows = store.read(|db| transcript_texts(db, "", [])).unwrap();
+    assert!(!rows
+        .iter()
+        .any(|text| text.contains("Runtime status:") || text.contains("Further echoed")));
     if twice {
         assert!(
             count(
                 "SELECT count(*) FROM runtime_events WHERE type='NATIVE_DRIVER_STOPPED' AND json_extract(payload_json,'$.reason')='native_turn_degenerate'"
             ) >= 1
         );
-        // No other model qualifies in this fixture: the stop is a continuation on an
-        // escalated rung that moves the coordinator, never an owner question or pause.
+        // After the turn retries, require a scoped choice before switching routes.
+        assert_eq!(
+            count(
+                "SELECT count(*) FROM runtime_events WHERE type='NATIVE_COORDINATOR_ESCALATED'
+                AND id < (SELECT min(id) FROM runtime_events WHERE type='NATIVE_DRIVER_STOPPED')"
+            ),
+            0
+        );
         assert!(
             count("SELECT count(*) FROM runtime_events WHERE type='AUTOMATIC_CONTINUATION' AND json_extract(payload_json,'$.reason')='native_turn_degenerate'
-                AND json_extract(payload_json,'$.strategy')='escalate_route' AND json_extract(payload_json,'$.switch_coordinator')=1")
+                AND json_extract(payload_json,'$.strategy')='technical_consultation' AND json_extract(payload_json,'$.strategy_owner')='coordinator'
+                AND json_extract(payload_json,'$.switch_coordinator')=0")
                 >= 1
         );
         assert_eq!(
@@ -3890,7 +4066,7 @@ async fn controls(scenario: &str, action: &str) {
         return;
     }
     if action == "ambiguous" {
-        store.write(|db| {db.execute_batch("CREATE TRIGGER fail_control_finish BEFORE INSERT ON runtime_requests WHEN NEW.operation='native_desktop_finished' BEGIN SELECT RAISE(ABORT,'injected'); END;")?;Ok(())}).unwrap();
+        writer_trigger(&service, id, "CREATE TEMP TRIGGER fail_control_finish BEFORE INSERT ON runtime_requests WHEN NEW.operation='native_desktop_finished' BEGIN SELECT RAISE(ABORT,'injected'); END;").await;
         let request =
             json!({"projectId":id,"executionId":execution,"requestId":"unknown","action":"pause"});
         assert!(service.control_execution(request.clone()).await.is_err());
@@ -4061,7 +4237,11 @@ async fn controls(scenario: &str, action: &str) {
             .clone();
         assert_eq!(held["status"], "pending");
         assert_eq!(held["allowedOperations"], json!([]));
-        std::fs::write(f.0.join("project/scenario.txt"), "complete").unwrap();
+        // Release the worker fixture only. The reconciliation coordinator needs
+        // its original scenario to consume the answer and finish the verified plan.
+        if scenario == "question" {
+            std::fs::write(f.0.join("project/scenario.txt"), "complete").unwrap();
+        }
         let resume = json!({"projectId":id,"executionId":execution,"requestId":"resume-keep","action":"resume","expectedVersion":paused["data"]["value"]["items"][0]["version"]});
         service.control_execution(resume).await.unwrap();
         assert_eq!(
@@ -4248,24 +4428,13 @@ async fn controls(scenario: &str, action: &str) {
             "EXECUTING:ready:1:0",
             "the message disturbed the running worker"
         );
-        tokio::time::timeout(Duration::from_secs(8), async {
-            while store
-                .read(|db| {
-                    Ok(db.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM host_transcript
-                WHERE kind='agent_message' AND text='Steering reply: Use the other output')",
-                        [],
-                        |r| r.get::<_, bool>(0),
-                    )?)
-                })
-                .unwrap()
-                == false
-            {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("the coordinator did not reply before worker release");
+        wait_for_transcript(
+            &store,
+            "WHERE h.kind='agent_message'",
+            "Steering reply: Use the other output",
+            Duration::from_secs(8),
+        )
+        .await;
         assert_eq!(
             running(&store),
             "EXECUTING:ready:1:0",
@@ -4636,7 +4805,9 @@ async fn positive_owner_control(action: &str) {
             wait_for(&store,"SELECT EXISTS(SELECT 1 FROM runtime_events WHERE type='NATIVE_GUIDANCE_SETTLED' AND json_extract(payload_json,'$.delivered')=1)").await;
             store.read(|db|{
                 assert_eq!(db.query_row("SELECT count(*) FROM delegation_provisioning WHERE role_id='worker-general'",[],|r|r.get::<_,i64>(0))?,1);
-                assert!(db.query_row("SELECT EXISTS(SELECT 1 FROM host_transcript WHERE text='Guidance observed in same worker session.')",[],|r|r.get::<_,bool>(0))?);
+                assert!(transcript_texts(db, "", [])?
+                    .iter()
+                    .any(|text| text == "Guidance observed in same worker session."));
                 Ok(())
             }).unwrap();
             let f = facts(&service, id).await;
@@ -4871,7 +5042,13 @@ async fn positive_owner_control(action: &str) {
             )
             .await
             .unwrap();
-        wait_for(&store,"SELECT EXISTS(SELECT 1 FROM host_transcript WHERE text='Подтверждены модель и язык общения.')").await;
+        wait_for_transcript(
+            &store,
+            "",
+            "Подтверждены модель и язык общения.",
+            Duration::from_secs(15),
+        )
+        .await;
     }
     let page = read_page(&service, query.clone()).await;
     let version = page["data"]["value"]["items"][0]["version"]
@@ -5088,6 +5265,8 @@ async fn coordinator_prompt_language(
             Ok(())
         })
         .unwrap();
+    // Simulate process exit: activation needs exclusive access for cutover.
+    drop(store);
     tokio::task::spawn_blocking(move || drop(host))
         .await
         .unwrap();
@@ -5196,13 +5375,10 @@ async fn worker_language() {
     let observed = || {
         store
             .read(|db| {
-                let mut q = db.prepare(
-                    "SELECT text FROM host_transcript WHERE text LIKE '%language observed:%' ORDER BY id",
-                )?;
-                let rows = q
-                    .query_map([], |r| r.get::<_, String>(0))?
-                    .collect::<Result<Vec<_>, _>>()?;
-                Ok(rows)
+                Ok(transcript_texts(db, "ORDER BY h.id", [])?
+                    .into_iter()
+                    .filter(|text| text.to_ascii_lowercase().contains("language observed:"))
+                    .collect::<Vec<_>>())
             })
             .unwrap()
     };
@@ -5354,6 +5530,150 @@ async fn worker_route() {
     service.stop().await.unwrap();
     runner.await.unwrap().unwrap();
 }
+// A service update stops the old host before the new one opens the store.
+// Exercise separate outputs and a shared write claim that must survive restart.
+async fn four_task_cutover(shared: bool) {
+    use workspace_service::native_sessions::{NativeHost, SessionRole};
+    let f = Fixture::new();
+    let project = f.0.join("project");
+    let service = Service::bind_native(f.config(), Arc::new(Routes))
+        .await
+        .unwrap();
+    let registered = service.register(&project, "Cutover").await.unwrap();
+    let id = registered["projectId"].as_str().unwrap();
+    let channel = if workspace_protocol::channel::current().is_dev() {
+        cortex_core::StoreChannel::Dev
+    } else {
+        cortex_core::StoreChannel::Release
+    };
+    let key = cortex_core::ProjectKey::new(&project, channel).unwrap();
+    let host = tokio::task::spawn_blocking(move || NativeHost::open(key))
+        .await
+        .unwrap()
+        .unwrap();
+    let tasks = ["first", "second", "third", "fourth"];
+    for task in tasks {
+        let scenario = if shared {
+            "cutover-shared".into()
+        } else {
+            format!("cutover-{task}")
+        };
+        std::fs::write(project.join("scenario.txt"), scenario).unwrap();
+        let owner = host
+            .create(task.into(), "Implement fixture".into(), "owner".into())
+            .await
+            .unwrap();
+        let coordinator = host
+            .dispatch(
+                task.into(),
+                owner.clone(),
+                SessionRole::Coordinator,
+                Routes.route(&project, "orchestrator").unwrap(),
+            )
+            .await
+            .unwrap();
+        let _ = coordinator.prompt("Implement fixture").await;
+        coordinator.shutdown().await.unwrap();
+        let step = host.advance(task.into(), owner.clone()).await.unwrap();
+        if shared && task != tasks[0] {
+            assert_eq!(step["writeConflict"], true, "{task}: {step}");
+            assert_eq!(step["assignments"], json!([]));
+            continue;
+        }
+        let assignment = &step["assignments"][0];
+        assert!(
+            assignment["assignment_ref"].is_string(),
+            "{task}: {step} {}",
+            checkpoint_state(&f.store())
+        );
+        let worker = host
+            .dispatch(
+                task.into(),
+                owner,
+                SessionRole::Worker {
+                    assignment: assignment["assignment_ref"]
+                        .as_str()
+                        .expect("worker assignment")
+                        .into(),
+                },
+                Routes
+                    .route(&project, assignment["role"].as_str().unwrap())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let _ = worker.prompt(&assignment.to_string()).await;
+        worker.shutdown().await.unwrap();
+        let file = if shared {
+            "work.txt".into()
+        } else {
+            format!("cutover-{task}.txt")
+        };
+        assert_eq!(
+            std::fs::read_to_string(project.join(file)).unwrap(),
+            "after"
+        );
+    }
+    if !shared {
+        std::fs::remove_file(project.join("scenario.txt")).unwrap();
+    }
+    tokio::task::spawn_blocking(move || drop(host))
+        .await
+        .unwrap();
+    let old = f.store();
+    let before = old.read(|db| {
+        assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?, 12);
+        Ok(db.prepare("SELECT task_id,revision FROM runtime_tasks WHERE state='EXECUTING' ORDER BY task_id")?
+            .query_map([], |r| Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?)))?
+            .collect::<Result<Vec<_>,_>>()?)
+    }).unwrap();
+    assert_eq!(before.len(), 4, "{}", checkpoint_state(&old));
+    drop(old);
+    service.activate(id).await.unwrap();
+    let store = f.store();
+    assert!(store.key().directory().join("file-state").is_dir());
+    wait_for_store_checkpoint(
+        &store,
+        "all four migrated plans complete",
+        Duration::from_secs(120),
+        |db| {
+            if let Ok(reason) = std::fs::read_to_string(project.join(".git/cutover-refused")) {
+                panic!("cutover synthesis refused: {reason}");
+            }
+            Ok(db.query_row(
+                "SELECT count(*)=4 FROM runtime_tasks WHERE state='COMPLETED'",
+                [],
+                |r| r.get(0),
+            )?)
+        },
+    )
+    .await;
+    store.read(|db| {
+        for (task, revision) in before {
+            let result: (i64,i64,i64,i64) = db.query_row(
+                "SELECT revision,(SELECT count(*) FROM runtime_events WHERE task_id=?1 AND type='TASK_CREATED'),
+                (SELECT count(*) FROM runtime_events e JOIN runtime_nodes n
+                    ON n.task_id=e.task_id AND n.assignment_ref=json_extract(e.payload_json,'$.assignment_ref')
+                    WHERE e.task_id=?1 AND e.type='WORKER_COMPLETED' AND n.node_id='work'),
+                (SELECT count(*) FROM runtime_events WHERE task_id=?1 AND type='NATIVE_PLAN_REFUSED')
+                FROM runtime_tasks WHERE task_id=?1 AND state='COMPLETED'", [&task],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+            assert_eq!(result, (revision, 1, 1, 0), "{task}");
+            // Independent reviewers also emit WORKER_COMPLETED.
+            let workers: i64 = db.query_row(
+                "SELECT count(*) FROM runtime_events WHERE task_id=? AND type='WORKER_COMPLETED'",
+                [&task], |r| r.get(0))?;
+            assert_eq!(workers, if shared && task != tasks[0] { 1 } else { 2 }, "{task}");
+            if !shared {
+                assert_completed_sessions(db, &task, false)?;
+            }
+        }
+        Ok(())
+    }).unwrap();
+    service.stop().await.unwrap();
+    println!("Four executing format-12 plans completed after one file cutover without replanning or duplicate worker completions (shared={shared})");
+}
+
 async fn checkpoint_recovery(stage: usize, legacy: bool) {
     use workspace_service::native_sessions::{NativeHost, SessionRole};
     const RESTART_ANSWER: &str = "Detailed\n\nRestart delivery proof";
@@ -5520,11 +5840,15 @@ async fn checkpoint_recovery(stage: usize, legacy: bool) {
         }).unwrap();
     }
     // The embedding disappeared at a durable, fully settled process boundary.
+    // Its fixture connection must leave with it. Activation can migrate the
+    // checkpoint under exclusive access and replace the old disk schema.
+    drop(store);
     tokio::task::spawn_blocking(move || drop(host))
         .await
         .unwrap();
     let activation = service.activate(id).await.unwrap();
     assert_eq!(activation["executionHost"], "rust");
+    let store = f.store();
     if legacy {
         store.read(|db| {
             let epoch:i64 = db.query_row("SELECT epoch FROM task_owners WHERE task_id='checkpoint'",[],|r|r.get(0))?;
@@ -5616,12 +5940,7 @@ async fn checkpoint_recovery(stage: usize, legacy: bool) {
     .await;
     store
         .read(|db| {
-            assert_eq!(
-                db.query_row("SELECT count(*) FROM delegation_provisioning", [], |r| r
-                    .get::<_, i64>(0))?,
-                // Stage 6 adds the coordinator session that disposed of the worker question.
-                if stage == 6 {5} else {3}
-            );
+            assert_completed_sessions(db, "checkpoint", stage == 6)?;
             if stage == 6 {
                 let waits = cortex_core::lifecycle::waits::projection_tx(db, "checkpoint")?;
                 let answer: String = db.query_row(
@@ -7670,7 +7989,12 @@ async fn binary_journey(scenario: &str) {
         .runtime_dir(&f.0.join("runtime"))
         .join("service.sock");
     tokio::time::timeout(Duration::from_secs(5), async {
-        while !socket.exists() {
+        // bind creates the path before Endpoint applies the private mode.
+        // Wait for that publication step without relaxing connect's checks.
+        while !socket
+            .symlink_metadata()
+            .is_ok_and(|m| m.permissions().mode() & 0o777 == 0o600)
+        {
             assert!(
                 child.try_wait().unwrap().is_none(),
                 "service exited during startup"
@@ -8885,8 +9209,8 @@ async fn binary_journey(scenario: &str) {
                     history
                 );
             }
-            // Only an explicit owner Resume continues. The runtime may finish
-            // without a second coordinator on the clean synthesis path.
+            // Only an explicit owner Resume continues. The coordinator submits
+            // the result after the recovered work passes verification.
             std::fs::write(f.0.join("project/scenario.txt"), "complete").unwrap();
             let version: i64 = store
                 .read(|db| {
@@ -9941,12 +10265,18 @@ async fn bound_worktree_journey(attachment_store: Option<&cortex_core::store::St
         deadline: Duration::from_secs(10),
     };
     let refusals = |task: &str| {
-        store.read(|db| {
-        let mut q = db.prepare("SELECT h.text FROM host_transcript h JOIN acp_host_sessions s USING(session_id)
-            WHERE s.task_id=? AND h.text LIKE 'Fixture call%'")?;
-        let rows = q.query_map([task], |r| r.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?;
-        Ok(rows)
-    }).unwrap()
+        store
+            .read(|db| {
+                Ok(transcript_texts(
+                    db,
+                    "JOIN acp_host_sessions s USING(session_id) WHERE s.task_id=?",
+                    [task],
+                )?
+                .into_iter()
+                .filter(|text| text.to_ascii_lowercase().starts_with("fixture call"))
+                .collect::<Vec<_>>())
+            })
+            .unwrap()
     };
     let mut runs = Vec::new();
     for label in ["first", "second"] {
@@ -10192,7 +10522,8 @@ async fn bound_worktree_journey(attachment_store: Option<&cortex_core::store::St
             refusals(&task)
         );
         reviewer.shutdown().await.unwrap();
-        host.advance(task.clone(), owner.clone()).await.unwrap();
+        let verified = host.advance(task.clone(), owner.clone()).await.unwrap();
+        assert_eq!(verified["state"], "RECONCILING", "{verified}");
         let receipt = store.read(|db| {
             let raw: String = db.query_row("SELECT payload_json FROM runtime_events WHERE task_id=? AND type='VERIFICATION_PASSED' ORDER BY id DESC LIMIT 1",
                 [&task], |r| r.get(0))?;
@@ -10227,6 +10558,37 @@ async fn bound_worktree_journey(attachment_store: Option<&cortex_core::store::St
                 Ok(())
             })
             .unwrap();
+        let coordinator = host
+            .dispatch(
+                task.clone(),
+                owner.clone(),
+                SessionRole::Coordinator,
+                route("worktree-fixture-peer"),
+            )
+            .await
+            .unwrap();
+        let check = receipt["checks"][0]["receipt_ref"].as_str().unwrap();
+        let synthesis = json!([{"name":"synthesis_submit","arguments":{
+            "text":format!("Updated work.txt in the {label} checkout."),
+            "outcomes":[{"id":"goal","status":"done","evidence":format!(
+                "Report {worker_report} was approved. Check {check} confirmed work.txt matches expected.txt in the {label} checkout."
+            )}]
+        }}]);
+        let turn = tokio::time::timeout(
+            Duration::from_secs(15),
+            coordinator.prompt(&synthesis.to_string()),
+        )
+        .await
+        .expect("synthesis prompt timeout");
+        coordinator.shutdown().await.unwrap();
+        let completed = host.advance(task.clone(), owner.clone()).await.unwrap();
+        assert_eq!(
+            completed["state"],
+            "COMPLETED",
+            "{label}: {completed}, turn {:?}, {:?}",
+            turn.as_ref().map(|t| &t.stop_reason),
+            refusals(&task)
+        );
         {
             // An ignored local artifact neither invalidates a deliverable check nor blocks the
             // folder removal; an untracked file that is not ignored must retain this second checkout.
@@ -10465,10 +10827,14 @@ async fn terminal_mcp_journey(scenario: &str, engine: &str) {
         assert_eq!(complete.1["blocker"], "answer_delivered");
         // The answer reached the conversation and the task never closed.
         assert_eq!(events("TASK_ANSWERED")?.len(), 1);
-        let published: i64 = db.query_row(
-            "SELECT count(*) FROM host_transcript WHERE kind='agent_message' AND message_id LIKE 'answer:%' AND text=?",
-            [answer["text"].as_str()], |row| row.get(0),
-        )?;
+        let published = transcript_texts(
+            db,
+            "WHERE h.kind='agent_message' AND h.message_id LIKE 'answer:%'",
+            [],
+        )?
+        .iter()
+        .filter(|text| Some(text.as_str()) == answer["text"].as_str())
+        .count();
         assert_eq!(published, 1);
         assert!(events("TASK_STATE_CHANGED")?.iter().all(|(_, e)| e["state"] != "COMPLETED"));
         assert!(session_id < auth_id && auth_id < result_id && result_id < answer_id && *answer_id < complete.0);
@@ -11164,6 +11530,14 @@ fn main() {
                     println!("{scenario}: one launch, idle wait, denied unrelated mutation and exact terminal continuation passed");
                 }
             }
+        });
+        return;
+    }
+    if mode == "four-task-cutover-probe" {
+        assert!(!namespace_host::assert_unavailable_view());
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            four_task_cutover(false).await;
+            four_task_cutover(true).await;
         });
         return;
     }

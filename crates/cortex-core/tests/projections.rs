@@ -25,6 +25,50 @@ fn setup() -> (Project, Store) {
     (p, s)
 }
 #[test]
+fn combined_board_publishes_its_exact_boundary_while_the_stream_advances() {
+    let (project, store) = setup();
+    let reader = reader(&project);
+    let board = Store::open(project.key(), OpenMode::LiveReadOnly).unwrap();
+    let (generation, before) = reader.stream_position().unwrap();
+    let update = |seq: i64| {
+        store.write(|db| {
+            db.execute(
+                "INSERT INTO host_updates VALUES ('session',?,?,'now')",
+                (seq, r#"{"sessionUpdate":"usage_update"}"#),
+            )?;
+            Ok(())
+        })
+    };
+    update(0).unwrap();
+    let (reply, version) = reader
+        .board_snapshot(&board, |db, _| {
+            // A later poll can deliver events while the product is built.
+            update(1)?;
+            reader.poll()?;
+            Ok(db.query_row(
+                "SELECT version FROM workspace_tasks WHERE task_id='task'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(version, 2);
+    assert_eq!(reply.generation, generation);
+    assert!(reply.high_watermark > before);
+    let QueryReply::Board(page) = reply.data else {
+        panic!("missing board");
+    };
+    assert_eq!(page.high_watermark, reply.high_watermark);
+    assert_eq!(page.items[0].version.get(), version);
+    let subscription = reader.subscribe(&generation, reply.high_watermark).unwrap();
+    let Some(StreamFrame::Delta(batch)) = subscription.next() else {
+        panic!("missing next delta");
+    };
+    assert_eq!(batch.from_sequence.get(), reply.high_watermark.get() + 1);
+    assert_eq!(batch.through_sequence, reader.stream_position().unwrap().1);
+}
+
+#[test]
 fn board_batches_more_than_a_sprint_and_keeps_one_committed_watermark() {
     let (p, s) = setup();
     s.write(|db| {

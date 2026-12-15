@@ -55,7 +55,7 @@ it.each([false, true])("loads compact plan details only while open (compact: %s)
   });
   const toggle = (newState: string) => menu.dispatchEvent(Object.assign(new Event("beforetoggle"), { newState }));
   const detailSteps = () => menu.querySelectorAll(".ws-plan-pop-step").length;
-  expect(button.getAttribute("aria-label")).toBe("Plan r1, 1 of 2 done");
+  expect(button.getAttribute("aria-label")).toBe("Plan, 1 of 2 done");
   expect(detailSteps()).toBe(0);
   expect(reads()).toHaveLength(0);
   expect(service.calls.some(c => (c.message as {params?: {planSummaryOnly?: boolean}}).params?.planSummaryOnly)).toBe(true);
@@ -93,16 +93,64 @@ it.each([false, true])("loads compact plan details only while open (compact: %s)
   expect(detailSteps()).toBe(0);
 
   service.planSummary.done = 2;
+  service.planSummary.version = ++service.plan.version;
   service.send({type: "refresh"});
-  await vi.waitFor(() => expect(button.getAttribute("aria-label")).toBe("Plan r1, 2 of 2 done"), { timeout: 5000 });
+  await vi.waitFor(() => expect(button.getAttribute("aria-label")).toBe("Plan, 2 of 2 done"), { timeout: 5000 });
   expect(reads()).toHaveLength(3);
   toggle("open"); await wait();
   expect(reads()).toHaveLength(4);
   expect(detailSteps()).toBe(2);
+  service.plan.note = "Recheck the compatibility issue";
+  service.planSummary.version = ++service.plan.version;
+  service.send({type: "refresh"});
+  await vi.waitFor(() => expect(menu.textContent).toContain("Recheck the compatibility issue"), { timeout: 5000 });
+  expect(reads()).toHaveLength(5);
   console.info("Plan fixture:", JSON.stringify({
     closedDetailNodes: 0, openDetailNodes: menu.querySelectorAll("*").length,
     initialDetailRequests: 0, detailRequestsIncludingRetry: reads().length,
   }));
+});
+
+it("loads older plan changes on demand and retains previous changes when a page overlaps", async () => {
+  const service = attemptMachine(false, true);
+  const change = (id: number, reason: string) => ({ id, reason, removed: [], added: [] });
+  service.plan.history = [change(10, "Latest change")];
+  service.plan.historyMore = true;
+  service.plan.historyCursor = 10;
+  service.planHistory.set(10, { history: [change(10, "Duplicate entry")] });
+  await mount(service);
+  const menu = document.querySelector<HTMLElement>(".ws-plan-pop")!;
+  menu.dispatchEvent(Object.assign(new Event("beforetoggle"), { newState: "open" }));
+  await wait();
+  const history = menu.querySelector<HTMLDetailsElement>(".ws-plan-history")!;
+  const olderReads = () => service.calls.flatMap(call => {
+    const cursor = (call.message as { params?: { historyCursor?: number } }).params?.historyCursor;
+    return cursor === undefined ? [] : [cursor];
+  });
+  expect(history.textContent).not.toContain("Latest change");
+  history.open = true;
+  history.dispatchEvent(new Event("toggle"));
+  await wait();
+  expect(history.textContent).toContain("Latest change");
+  expect(olderReads()).toEqual([]);
+  const load = history.querySelector<HTMLButtonElement>(".ws-plan-history-more button")!;
+  load.click(); await wait();
+  expect(history.querySelector('[role="alert"]')?.textContent).toContain("Older changes could not be loaded.");
+  expect(history.textContent).toContain("Latest change");
+  expect(history.textContent).not.toContain("Duplicate entry");
+  service.planHistory.set(10, { history: [change(8, "Earlier change")], historyMore: true, historyCursor: 8 });
+  service.planHistory.set(8, { history: [change(2, "First change")] });
+  load.click(); await wait();
+  expect(history.textContent).toContain("Earlier change");
+  expect(history.textContent).not.toContain("First change");
+  load.click(); await wait();
+  expect([...history.querySelectorAll(".ws-plan-changes strong")].map(el => el.textContent)).toEqual([
+    "Latest change", "Earlier change", "First change",
+  ]);
+  expect(load.getAttribute("aria-disabled")).toBe("true");
+  expect(history.querySelector(".l-reason")?.textContent).toBe("All changes shown");
+  load.click(); await wait();
+  expect(olderReads()).toEqual([10, 10, 8]);
 });
 
 it("keeps the dispatch order across history pages, links each retry to its own dock and reveals only its recorded evidence", async () => {

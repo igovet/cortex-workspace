@@ -353,6 +353,8 @@ function automaticStatusFact(task: Task, sprint: Sprint | null): Fact | undefine
   if (hold?.taskId === task.id && hold.kind !== "owner_integration")
     return { text: hold.kind === "continuation" ? stopReason(hold.reason) : humanStatus(hold.reason), tone: "st-warn", icon: hold.kind === "continuation" ? "pause" : "alert" };
   const continuation = task.automaticContinuation;
+  if (continuation?.lastContinuationReason === "native_exit_recheck_timeout")
+    return { text: humanStatus(continuation.lastContinuationReason), tone: "st-warn", icon: "hourglass" };
   // A continuation reason is historical evidence. Only expose it as the
   // current automatic status while the task is actually in recovery; otherwise
   // a later review/worker state would be masked by the old recovery reason.
@@ -650,7 +652,7 @@ export function buildIndex(state: WorkspaceState, now: number, orders: ReadonlyM
       && own.some(atWork);
     const activityUnconfirmed = phase !== "unknown" && phase !== "archive" && task.process === "live"
       && task.warnings?.includes("execution_activity_unconfirmed") && !sameActiveAssignment;
-    const running = activityUnconfirmed ? 0 : own.filter(w => w.status === "working" && !w.resourceWait && !w.waitLabel).length;
+    const running = activityUnconfirmed || task.warnings?.includes("stale_wait_no_active_work") ? 0 : own.filter(w => w.status === "working" && !w.resourceWait && !w.waitLabel).length;
     const target = task.targetBranch ?? (task.sprintId ? sprintById.get(task.sprintId)?.targetBranch : null) ?? project.defaultBranch;
     const unknown = phase === "unknown";
     const resourceLabel = !unknown && phase !== "archive" && task.process === "live" && task.status === "working"
@@ -661,16 +663,19 @@ export function buildIndex(state: WorkspaceState, now: number, orders: ReadonlyM
     if (!unknown && phase !== "archive" && task.process === "live"
       && (task.status === "working" || task.status === "needs_you") && (sprintQueue || task.warnings?.includes("waiting_for_files"))) {
       const context = task.filesWait?.holder;
+      const duration = task.warnings?.includes("stale_scheduling_wait") ? task.issue?.match(/ · [^·]+$/)?.[0] ?? "" : "";
       const holder = context && tasks.get(context.holderTaskId);
       if (context && holder && holder.id !== task.id && holder.projectId === task.projectId && task.warnings?.includes("waiting_for_integration")) {
-        // A finished worker's files wait to be copied in until the other task stops writing them.
-        const before = "Waiting for «", after = `» to finish writing ${context.releaseTarget}`;
+        // A reservation on a parent directory can block the transfer of untouched files.
+        const before = "Waiting for «", after = `» to release access to ${context.releaseTarget}`;
         filesWait = { text: before + holder.title + after, paths: context.paths, holderTitle: holder.title,
           ...(!holder.planningSprintId ? { link: { taskId: holder.id, title: holder.title, before, after } } : {}) };
+      } else if (context && task.warnings?.includes("waiting_for_integration")) {
+        filesWait = { text: `Waiting for access to transfer ${context.releaseTarget}`, paths: context.paths };
       } else if (context && holder && holder.id !== task.id && holder.projectId === task.projectId) {
         const before = task.warnings?.includes("review_checkout_wait") ? "Independent review is waiting for the task “"
           : task.warnings?.includes("verification_checkout_wait") ? "Verification is waiting for the task “" : "Waiting for the task “";
-        const after = sprintQueue ? "” in the sprint queue" : `” to release ${context.releaseTarget}`;
+        const after = (sprintQueue ? "” in the sprint queue" : `” to release ${context.releaseTarget}`) + duration;
         filesWait = { text: before + holder.title + after, paths: sprintQueue ? undefined : context.paths, holderTitle: holder.title,
           ...(!holder.planningSprintId ? { link: { taskId: holder.id, title: holder.title, before, after } } : {}) };
       } else {
@@ -699,7 +704,10 @@ export function buildIndex(state: WorkspaceState, now: number, orders: ReadonlyM
       : undefined;
     const authoringFact: Fact | undefined = !unknown && task.warnings?.includes("owner_question_authoring_pending")
       ? { text: "The coordinator is deciding the next step", tone: "st-warn", icon: "hourglass" } : undefined;
-    const waitingFact: Fact | undefined = authoringFact ?? dependencyFact ?? checkoutConsultation ?? resourceFact ?? capacityFact ?? (filesWait ? { text: filesWait.text, tone: "st-warn", icon: "hourglass" } : externalFact) ?? activityFact;
+    const staleWaitFact: Fact | undefined = !unknown && task.process === "live"
+      && task.warnings?.includes("stale_scheduling_wait") && task.issue
+      ? { text: humanStatus(task.issue), tone: "st-warn", icon: "hourglass" } : undefined;
+    const waitingFact: Fact | undefined = authoringFact ?? dependencyFact ?? checkoutConsultation ?? staleWaitFact ?? resourceFact ?? capacityFact ?? (filesWait ? { text: filesWait.text, tone: "st-warn", icon: "hourglass" } : externalFact) ?? activityFact;
     // A wait can belong to one assignment while another is still progressing.
     // The board observes checkout contention and concurrent work together, including for unopened tasks.
     const workContinues = (filesWait && task.filesWait?.workContinues) ?? (running > 0);

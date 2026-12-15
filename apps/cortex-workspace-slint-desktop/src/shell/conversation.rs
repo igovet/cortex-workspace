@@ -14,16 +14,17 @@ use super::{client::ClientIndex, home};
 use slint::{ModelRc, SharedString, VecModel};
 use workspace_client_core::{
     model::{
-        Acceptance, Check, CheckKind, CheckOutcome, Question, ResultRecord, TaskStatus, Worker,
-        WorkerStatus,
+        Acceptance, Check, CheckKind, CheckOutcome, Question, ResultRecord, TaskPlan, TaskStatus,
+        Worker, WorkerStatus,
     },
     store::session_model::{composer_mode, worker_label, worker_state, ComposerMode},
     views::conversation::{clock, clock_ms, conversation_feed, ConversationFeed, FeedEntry},
     views::review,
 };
 use workspace_slint_ui::{
-    CapsuleTone, ConvCheck, ConvItem, ConvItemKind, ConvOption, ConvQuestion, ConvResult,
-    ConvState, ConvTeam, ConvView, StatusKind,
+    CapsuleTone, ConvCheck, ConvItem, ConvItemKind, ConvOption, ConvPlan, ConvPlanChange,
+    ConvPlanLink, ConvPlanStep, ConvQuestion, ConvResult, ConvState, ConvTeam, ConvView,
+    StatusKind,
 };
 
 /// suggest.ts `SUGGEST_HINT`: the composer's placeholder for a live task.
@@ -369,6 +370,147 @@ fn result_card(result: &ResultRecord, held: bool, acceptance: Option<&Acceptance
     }
 }
 
+fn plan_view(plan: &TaskPlan, workers: &[&Worker], summary: &TaskPlan) -> ConvPlan {
+    if let (Some(done), Some(total)) = (plan.done, plan.total) {
+        return ConvPlan {
+            count: format!("{done}/{total}").into(),
+            progress: format!("{done} of {total} done").into(),
+            ..ConvPlan::default()
+        };
+    }
+    let numbers: std::collections::HashMap<_, _> = plan
+        .nodes
+        .iter()
+        .enumerate()
+        .map(|(index, step)| (step.id.as_str(), index + 1))
+        .collect();
+    let links = |ids: &[String], current_only: bool| {
+        let items: Vec<_> = ids
+            .iter()
+            .filter_map(|id| match numbers.get(id.as_str()) {
+                Some(number) => Some(ConvPlanLink {
+                    id: id.as_str().into(),
+                    label: format!("Step {number}").into(),
+                }),
+                None if current_only => None,
+                None => Some(ConvPlanLink {
+                    id: SharedString::new(),
+                    label: id.as_str().into(),
+                }),
+            })
+            .collect();
+        ModelRc::new(VecModel::from(items))
+    };
+    let mut followups = std::collections::HashMap::<&str, Vec<String>>::new();
+    for step in &plan.nodes {
+        for source in &step.repair_of {
+            followups.entry(source).or_default().push(step.id.clone());
+        }
+    }
+    let mut done = 0;
+    let steps: Vec<_> = plan
+        .nodes
+        .iter()
+        .enumerate()
+        .map(|(index, step)| {
+            let worker = step
+                .worker_id
+                .as_ref()
+                .and_then(|id| workers.iter().copied().find(|w| w.id == *id));
+            let result = step
+                .worker_id
+                .as_ref()
+                .and_then(|id| summary.results.get(id.as_str()))
+                .filter(|result| step.report_id.is_none() || result.report_id == step.report_id);
+            let completed = step
+                .completed
+                .unwrap_or_else(|| worker.is_some_and(|w| w.status == WorkerStatus::Completed));
+            let (status, tone) = if completed {
+                done += 1;
+                ("Done".to_owned(), StatusKind::Okay)
+            } else if let Some(worker) = worker {
+                let face = worker_state(worker);
+                let label = match (worker.status, &worker.waits_for) {
+                    (_, Some(wait)) => format!("Waiting for {wait}"),
+                    (WorkerStatus::Working, _) => "Running".to_owned(),
+                    (WorkerStatus::Pending | WorkerStatus::NotStarted, _) => "Pending".to_owned(),
+                    (WorkerStatus::Completed, _) => "Awaiting acceptance".to_owned(),
+                    _ => face.label,
+                };
+                let tone = if worker.status == WorkerStatus::Completed {
+                    StatusKind::Idle
+                } else {
+                    tone_kind(face.tone)
+                };
+                (label, tone)
+            } else {
+                ("Pending".to_owned(), StatusKind::Idle)
+            };
+            ConvPlanStep {
+                id: step.id.as_str().into(),
+                label: format!("Step {}", index + 1).into(),
+                title: step.title.as_str().into(),
+                role: step
+                    .role_label
+                    .clone()
+                    .unwrap_or_else(|| human_role(&step.who))
+                    .into(),
+                status: status.into(),
+                tone,
+                scope: step.scope.join("\n").into(),
+                dependencies: links(&step.dependencies, false),
+                repairs: links(&step.repair_of, false),
+                followups: links(
+                    followups
+                        .get(step.id.as_str())
+                        .map(Vec::as_slice)
+                        .unwrap_or_default(),
+                    true,
+                ),
+                reason: step.reason.as_deref().unwrap_or_default().into(),
+                result: result
+                    .map(|r| r.summary.as_str())
+                    .unwrap_or_default()
+                    .into(),
+                report: step
+                    .report_id
+                    .as_deref()
+                    .or_else(|| result?.report_id.as_deref())
+                    .filter(|id| {
+                        id.strip_prefix("r_").is_some_and(|hex| {
+                            hex.len() == 12
+                                && hex
+                                    .bytes()
+                                    .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+                        })
+                    })
+                    .unwrap_or_default()
+                    .into(),
+            }
+        })
+        .collect();
+    let history: Vec<_> = plan
+        .history
+        .iter()
+        .map(|change| ConvPlanChange {
+            reason: change.reason.as_str().into(),
+            removed: change.removed.join("\n").into(),
+            added: links(&change.added, true),
+        })
+        .collect();
+    let total = steps.len();
+    ConvPlan {
+        count: format!("{done}/{total}").into(),
+        progress: format!("{done} of {total} done").into(),
+        steps: ModelRc::new(VecModel::from(steps)),
+        history: ModelRc::new(VecModel::from(history)),
+        wait: SharedString::new(),
+        more: plan.history_cursor.is_some(),
+        failed: false,
+        epoch: SharedString::new(),
+    }
+}
+
 fn finished(worker: &Worker) -> bool {
     matches!(
         worker.status,
@@ -584,6 +726,19 @@ pub fn conversation(
         .iter()
         .flat_map(|session| session.workers.iter())
         .collect();
+    if let Some(plan) = session
+        .as_deref()
+        .and_then(|s| s.plan.as_ref())
+        .filter(|plan| !plan.nodes.is_empty() || plan.total.is_some())
+    {
+        view.plan = plan_view(read.plan_detail.as_ref().unwrap_or(plan), &workers, plan);
+        view.plan.failed = read.plan_failed;
+        view.plan.epoch = format!("{}:{}", execution.execution_id, read.plan_epoch).into();
+        view.plan.wait = task_view
+            .and_then(|t| t.resource_wait.as_deref())
+            .unwrap_or_default()
+            .into();
+    }
     view.state = if feed.is_empty() {
         ConvState::Empty
     } else {
@@ -631,6 +786,59 @@ mod tests {
     use crate::shell::seed;
     use slint::Model;
     use workspace_client_core::{bootstrap::Event, diff::KeyedRows, store::StoreChanges};
+
+    #[test]
+    fn continuous_plan_keeps_finished_reports_and_links_only_visible_changes() {
+        let plan: TaskPlan = serde_json::from_value(serde_json::json!({
+            "nodes": [
+                {"id":"check", "title":"Review", "who":"reviewer", "completed":true, "reportId":"r_0123456789ab"},
+                {"id":"fix", "title":"Repair", "who":"worker", "repairOf":["check"], "reason":"Finding", "workerId":"w"},
+                {"id":"again", "title":"Recheck", "who":"reviewer", "dependencies":["fix"], "workerId":"pending"}
+            ],
+            "history":[{"reason":"Finding", "removed":["Old work"], "added":["fix","gone"]}]
+        })).unwrap();
+        let working = Worker {
+            id: "w".into(),
+            role: "worker".into(),
+            status: WorkerStatus::Working,
+            goal: "Repair".into(),
+            runtime_attempt_id: None,
+            role_label: None,
+            now: None,
+            waits_for: None,
+            result: None,
+        };
+        let waiting = Worker {
+            id: "pending".into(),
+            status: WorkerStatus::Pending,
+            waits_for: Some("a prerequisite".into()),
+            ..working.clone()
+        };
+        let view = plan_view(&plan, &[&working, &waiting], &plan);
+        assert_eq!(view.progress, "1 of 3 done");
+        assert_eq!(view.steps.row_data(0).unwrap().report, "r_0123456789ab");
+        let fix = view.steps.row_data(1).unwrap();
+        assert_eq!(fix.status, "Running");
+        assert_eq!(
+            view.steps
+                .row_data(0)
+                .unwrap()
+                .followups
+                .row_data(0)
+                .unwrap()
+                .id,
+            "fix"
+        );
+        assert_eq!(fix.repairs.row_data(0).unwrap().label, "Step 1");
+        assert_eq!(fix.reason, "Finding");
+        let check = view.steps.row_data(2).unwrap();
+        assert_eq!(check.status, "Waiting for a prerequisite");
+        assert_eq!(check.dependencies.row_data(0).unwrap().id, "fix");
+        let history = view.history.row_data(0).unwrap();
+        assert_eq!(history.removed, "Old work");
+        assert_eq!(history.added.row_count(), 1);
+        assert_eq!(history.added.row_data(0).unwrap().label, "Step 2");
+    }
 
     fn client(seed: &seed::Seed) -> ClientIndex {
         let mut client = ClientIndex::new("local", None);

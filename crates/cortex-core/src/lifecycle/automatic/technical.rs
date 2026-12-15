@@ -122,7 +122,9 @@ fn exhausted_tx(
                 "instruction":super::strategy_instruction("retry_unblocked"),"switch_coordinator":false}),
         )?;
         domain::state_tx(db, task, TaskState::Recovering, Some(super::PAUSED))?;
-    } else if reason != "project_unobservable_too_many_paths" {
+    } else if reason != "project_unobservable_too_many_paths"
+        && reason != crate::lifecycle::no_progress::BLOCKER
+    {
         return super::delivery::stage_tx(
             db,
             task,
@@ -215,8 +217,7 @@ pub(in super::super) fn technical_question_tx(
         total_retries - strategy_retries
     };
     let earlier_retry = retries > 0;
-    // The no-progress guard leaves the consultation nothing to retry, and a loop whose
-    // consultation already granted its retries has no ordinary strategy left.
+    // Verification loops admit a single changed strategy before pausing.
     let coordinator_recovery = coordinator_cannot_continue(reason, &details);
     let strategy_choice = details["strategy_owner"] == "coordinator";
     // The first automatic repair (or a legacy forced consultation) already
@@ -231,7 +232,9 @@ pub(in super::super) fn technical_question_tx(
     )?;
     let total_limit =
         super::STRATEGIES.len() as i64 + CONSULTATION_RETRY_LIMIT - i64::from(!coordinator_first);
-    let retry_limit = if strategy_choice {
+    let retry_limit = if reason == crate::lifecycle::no_progress::BLOCKER {
+        1
+    } else if strategy_choice {
         total_limit
     } else {
         CONSULTATION_RETRY_LIMIT.min((total_limit - strategy_retries).max(0))
@@ -244,7 +247,7 @@ pub(in super::super) fn technical_question_tx(
         && !strategy_choice;
     if retries >= retry_limit
         || delivery_exhausted
-        || (!coordinator_recovery && details["no_progress"].is_object())
+        || (!strategy_choice && !coordinator_recovery && details["no_progress"].is_object())
     {
         return exhausted_tx(
             db,
@@ -373,7 +376,9 @@ pub fn admit_consultation_tx(
 pub fn owner_decision_required(db: &Connection, task: &str, request: &str) -> CoreResult<bool> {
     Ok(consultation_admitted(db, task, request)?
         && owed(db, task)?.is_some_and(|o| {
-            !coordinator_recovery(&o.evidence) && o.evidence["no_progress"].is_object()
+            o.evidence["strategy_owner"] != "coordinator"
+                && !coordinator_recovery(&o.evidence)
+                && o.evidence["no_progress"].is_object()
         }))
 }
 
@@ -632,6 +637,17 @@ fn settle_consultation_tx(
     let recorded_decision = recorded.as_ref().map(|(decision, _)| decision.as_str());
     let selected_strategy = crate::channels::technical_recovery_strategy(db, task, &request)?;
     let authored = crate::channels::technical_recovery_question(db, task, &request)?;
+    // A restart may settle a recorded decision without another tool call.
+    // Only an unscoped technical diagnosis permits an implicit repair.
+    let strategy_confirmed = if details["strategy_owner"] == "coordinator" {
+        selected_strategy.as_deref().is_some_and(|chosen| {
+            details["available_recovery_strategies"]
+                .as_array()
+                .is_some_and(|offered| offered.iter().any(|value| value == chosen))
+        })
+    } else {
+        selected_strategy.is_none()
+    };
     let strategy = selected_strategy.as_deref().unwrap_or("repair");
     let guidance = recorded
         .as_ref()
@@ -653,11 +669,15 @@ fn settle_consultation_tx(
             ConsultationDecision::Unavailable("consultation_decision_unconfirmed")
         }
         ConsultationDecision::Retry
-            if !coordinator_recovery && details["no_progress"].is_object() =>
+            if details["strategy_owner"] != "coordinator"
+                && !coordinator_recovery
+                && details["no_progress"].is_object() =>
         {
             ConsultationDecision::Unavailable("consultation_owner_decision_required")
         }
-        ConsultationDecision::Retry if recorded_decision != Some("retry") => {
+        ConsultationDecision::Retry
+            if recorded_decision != Some("retry") || !strategy_confirmed =>
+        {
             ConsultationDecision::Unavailable("consultation_decision_unconfirmed")
         }
         ConsultationDecision::Retry if repeated => {
@@ -696,7 +716,7 @@ fn settle_consultation_tx(
         let message = if stop["ru"] == true {
             "Cortex восстанавливает работу координатора. Сохранённые результаты и исходная задача остаются в силе; после задержки координатор получит причину остановки для нового плана."
         } else {
-            "Cortex is recovering the coordinator. The original request and retained results remain in force; after a cooldown the coordinator receives the stop evidence to make a new plan."
+            "Cortex is recovering the coordinator. The original request and retained results remain in force; after a cooldown the coordinator receives the stop evidence to revise the remaining work."
         };
         crate::workspace::record_conversation_update_tx(
             db,

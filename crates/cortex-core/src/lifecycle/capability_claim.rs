@@ -53,18 +53,19 @@ pub fn observed_failure_tx(
     attempt: &str,
     assignment: &str,
 ) -> CoreResult<bool> {
+    let updates = crate::store::journal::tool_updates(db)?;
     let channels = "SELECT channel_id FROM trusted_channels WHERE task_id=?1 AND attempt_id=?2";
     let sql = format!(
         "SELECT
-          EXISTS(SELECT 1 FROM host_updates u JOIN acp_host_sessions s ON s.session_id=u.session_id
+          EXISTS(SELECT 1 FROM {updates} u JOIN acp_host_sessions s ON s.session_id=u.session_id
             WHERE s.task_id=?1 AND json_valid(u.update_json)
-              AND json_extract(u.update_json,'$.toolCallId')>=?2||':'
-              AND json_extract(u.update_json,'$.toolCallId')<?2||';'
+              AND u.tool_call_id>=?2||':'
+              AND u.tool_call_id<?2||';'
               AND json_extract(u.update_json,'$.status')='failed'
               AND coalesce(json_extract(u.update_json,'$.rawInput.tool'),'')<>'result_submit'
               AND coalesce(json_extract(u.update_json,'$._meta.cortexToolFailure.code'),'')<>'{code}'
-              AND NOT EXISTS(SELECT 1 FROM host_updates a WHERE a.session_id=u.session_id AND json_valid(a.update_json)
-                AND json_extract(a.update_json,'$.toolCallId')=json_extract(u.update_json,'$.toolCallId')
+              AND NOT EXISTS(SELECT 1 FROM {updates} a WHERE a.session_id=u.session_id AND json_valid(a.update_json)
+                AND a.tool_call_id=u.tool_call_id
                 AND json_extract(a.update_json,'$.title') LIKE '%result_submit%'))
           OR EXISTS(SELECT 1 FROM runtime_events e WHERE e.task_id=?1
             AND e.type IN ('NATIVE_PERMISSION_CANCELLED','NATIVE_PERMISSION_AUTO_DENIED','NATIVE_COMMAND_DIAGNOSTIC','NATIVE_SESSION_START_FAILED')

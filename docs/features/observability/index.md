@@ -151,6 +151,10 @@ when the adapter provided only a failed status. The diagnostic distinguishes the
 two cases and records the producing engine and role from the bound session.
 A category is not a root-cause diagnosis. The added fields do not reveal
 additional tool output or fill in missing details in older events.
+For a failed Codex Cortex MCP call whose update omits `rawInput`, the activity
+reader uses the earlier input only when the exact same call has one unambiguous
+start with complete recorded input. It does not infer the tool arguments from a
+title, another call, a changed input or an incomplete start.
 
 A Command Wait observes a separate command. When an adapter marks the wait
 failed but supplies an explicit successful Cortex reply with a settled receipt,

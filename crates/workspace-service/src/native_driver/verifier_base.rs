@@ -1,6 +1,5 @@
-//! The one run of a failed plan-supplied verification command against the task's base
-//! revision: a command that fails identically there fails before any change of the task,
-//! so the verifier is broken, not the product.
+//! A single base comparison for command failures. The result is a diagnostic
+//! observation. Named tests go directly to QA without an automatic base replay.
 use super::verification::{self, VerificationIntent};
 use super::*;
 use cortex_core::lifecycle::verification_repair as repair;
@@ -21,12 +20,8 @@ enum Base {
 }
 
 impl NativeHost {
-    /// Runs `argv` once against the task's recorded base commit when it just failed as a
-    /// product or test failure and was not checked before in the task, and records the
-    /// outcome (`VERIFIER_BASE_CHECKED`, and `VERIFIER_BROKEN` when the failure is the
-    /// same). A task without a recorded base (no worktree checkout), a command the
-    /// runtime cannot run elsewhere, or a base run that could not start is recorded as
-    /// not checked: nothing is inferred and the normal repair route applies.
+    /// Record at most one base comparison per eligible command, including an
+    /// explicit reason when the recorded base cannot be checked.
     pub(super) async fn check_verifier_base(
         &self,
         task: &str,
@@ -37,10 +32,7 @@ impl NativeHost {
         argv: &[String],
         observation: &Value,
     ) -> CoreResult<()> {
-        if !matches!(
-            repair::classify(observation),
-            Some("product" | "test_failure")
-        ) {
+        if repair::classify(observation) != Some("command_failed") {
             return Ok(());
         }
         let (t, a) = (task.to_owned(), json!(argv));
@@ -273,11 +265,9 @@ mod tests {
             .success());
     }
 
-    /// A command committed in the project that fails the same way before and after any
-    /// change of the task is a broken verifier: its failure on the base is recorded once
-    /// (`VERIFIER_BASE_CHECKED`, `VERIFIER_BROKEN`) and the private base copy is removed.
+    /// The observed base failure adds context without deciding what to repair.
     #[tokio::test]
-    async fn a_command_failing_identically_on_the_base_commit_is_recorded_as_a_broken_verifier() {
+    async fn identical_command_failure_on_base_keeps_diagnosis_open() {
         let mut fixture = Fixture {
             root: std::env::temp_dir().join(format!(
                 "cortex-verifier-base-{}",
@@ -296,7 +286,7 @@ mod tests {
         std::fs::write(project.join(".gitignore"), "/.tmp/\n").unwrap();
         std::fs::write(
             project.join("verify-fixture"),
-            "echo 'test a::b ... FAILED'\necho \"thread 'a::b' (1) panicked at src/a.rs:1:1:\"\necho 'assertion failed: left == right'\nexit 101\n",
+            "echo 'error: src/a.rs:17: invalid input'\nexit 41\n",
         )
         .unwrap();
         git(&project, &["init", "-q"]);
@@ -386,20 +376,21 @@ mod tests {
         if unavailable {
             println!("native verification sandbox unavailable: scenario not run");
         } else {
-            assert_eq!(reruns.len(), 1, "{reruns:?}");
-            assert_eq!(reruns[0]["class"], "test_failure");
-            assert_eq!(reruns[0]["exclusive"], true);
+            assert!(reruns.is_empty(), "{reruns:?}");
             assert_eq!(checked.len(), 1, "{checked:?}");
             assert_eq!(checked[0]["verdict"], "identical", "{checked:?}");
             assert_eq!(
                 checked[0]["base"],
                 json!(checkout.worktree.as_ref().unwrap().base_sha)
             );
-            assert_eq!(broken.len(), 1);
-            assert_eq!(broken[0]["argv"], command);
+            assert!(broken.is_empty());
             assert_eq!(failed.len(), 1);
-            assert_eq!(failed[0]["failure_classes"][0]["class"], "test_failure");
-            assert_eq!(unrouted[0]["reason"], "verifier_broken", "{unrouted:?}");
+            assert_eq!(failed[0]["failure_classes"][0]["class"], "command_failed");
+            assert_eq!(
+                unrouted[0]["detail"]["matching_base_failure"], true,
+                "{unrouted:?}"
+            );
+            assert_eq!(unrouted[0]["detail"]["argv"], command);
             assert!(std::fs::read_dir(&scratch)
                 .map(|entries| entries
                     .flatten()

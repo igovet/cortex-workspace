@@ -8,6 +8,8 @@ use std::{
     path::Path,
 };
 
+mod owner_draft_load;
+
 /// A disposable fixture directory.
 struct Scratch(std::path::PathBuf);
 impl Drop for Scratch {
@@ -275,7 +277,7 @@ async fn combined_board_snapshot_confirms_saved_membership() {
         &actor(),
         reply.projection.generation,
         workspace_protocol::core::Version::new(0).unwrap(),
-        |_| -> cortex_core::CoreResult<()> { panic!("stale watermark exposed product") },
+        |_, _| -> cortex_core::CoreResult<()> { panic!("stale watermark exposed product") },
     )
     .unwrap_err();
     assert_eq!(stale.code(), "snapshot_expired");

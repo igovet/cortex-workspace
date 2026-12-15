@@ -68,6 +68,14 @@ impl Fixture {
         }
     }
     fn store(&self) -> cortex_core::Store {
+        self.open_store(cortex_core::OpenMode::Initialize)
+    }
+    // Activation owns the exclusive format upgrade. Bind the fixture to the
+    // resulting store only once the service has finished that upgrade.
+    fn active_store(&self) -> cortex_core::Store {
+        self.open_store(cortex_core::OpenMode::RuntimeValidate)
+    }
+    fn open_store(&self, mode: cortex_core::OpenMode) -> cortex_core::Store {
         cortex_core::Store::open(
             cortex_core::ProjectKey::new(
                 &self.root,
@@ -78,7 +86,7 @@ impl Fixture {
                 },
             )
             .unwrap(),
-            cortex_core::OpenMode::Initialize,
+            mode,
         )
         .unwrap()
     }
@@ -1067,10 +1075,8 @@ async fn worktree_start_requires_git_without_blocking_project_folder_tasks() {
         "op":"machine.update","projectId":f.id,"params":{"patch":{"worktreeRoot":directory}},
     })).unwrap()).await.unwrap();
     assert_eq!(settings["ok"], true, "{settings}");
-    // Initialize takes the store's access lock exclusively without waiting, so
-    // open it before the activated service starts using the store.
-    let store = f.store();
     f.service.activate(&f.id).await.unwrap();
+    let store = f.active_store();
 
     let server = tokio::spawn(f.service.clone().serve());
     let mut client = connect(f.service.socket_path()).await.unwrap();
@@ -1197,7 +1203,6 @@ async fn owner_rework_uses_the_current_target_and_reopens_sprint_membership() {
                 serde_json::from_value(json!({"op":op,"projectId":f.id,"params":params})).unwrap();
             async move { service.machine(request).await.unwrap() }
         };
-        let store = f.store();
         worktree_git(&f.root, &["init", "-b", "main"]);
         fs::write(f.root.join("tracked"), "initial").unwrap();
         worktree_git(&f.root, &["add", "tracked"]);
@@ -1211,6 +1216,7 @@ async fn owner_rework_uses_the_current_target_and_reopens_sprint_membership() {
         .await;
         assert_eq!(settings["ok"], true, "{settings}");
         f.service.activate(&f.id).await.unwrap();
+        let store = f.active_store();
         let actor = format!("uid:{}", unsafe { libc::geteuid() });
         let command =
             |operation: &str, target: &str, request: &str, expected: &str, payload: Value| {
@@ -1550,7 +1556,6 @@ async fn owner_rework_uses_the_current_target_and_reopens_sprint_membership() {
 async fn owner_rework_after_cleanup_restores_the_verified_unmerged_branch() {
     use cortex_core::workspace::{self, worktrees};
     let f = Fixture::with_routes(Some(std::sync::Arc::new(ReworkRoute))).await;
-    let store = f.store();
     worktree_git(&f.root, &["init", "-b", "main"]);
     worktree_git(&f.root, &["commit", "--allow-empty", "-m", "initial"]);
     let base = worktree_git(&f.root, &["rev-parse", "HEAD"]);
@@ -1561,6 +1566,7 @@ async fn owner_rework_after_cleanup_restores_the_verified_unmerged_branch() {
     )
     .unwrap();
     f.service.activate(&f.id).await.unwrap();
+    let store = f.active_store();
     let actor = format!("uid:{}", unsafe { libc::geteuid() });
     let command = |operation: &str, target: &str, request: &str, expected: &str, payload: Value| {
         json!({
@@ -1730,7 +1736,6 @@ async fn owner_rework_after_cleanup_restores_the_verified_unmerged_branch() {
 async fn owner_rework_can_start_a_task_that_was_closed_before_its_first_run() {
     for kind in ["main", "worktree"] {
         let f = Fixture::with_routes(Some(std::sync::Arc::new(ReworkRoute))).await;
-        let store = f.store();
         let git = kind == "worktree";
         if git {
             worktree_git(&f.root, &["init", "-b", "main"]);
@@ -1742,6 +1747,7 @@ async fn owner_rework_can_start_a_task_that_was_closed_before_its_first_run() {
         )
         .unwrap();
         f.service.activate(&f.id).await.unwrap();
+        let store = f.active_store();
         let create = f
             .service
             .workspace(json!({"protocol":{"major":1,"minor":8},
@@ -3165,8 +3171,8 @@ fn start_archivable(f: &Fixture, store: &cortex_core::Store, key: &str) -> (Stri
 #[tokio::test]
 async fn archive_stops_a_bound_run_and_keeps_a_conflict_without_certifying_it() {
     let f = Fixture::new().await;
-    let store = f.store();
     f.service.activate(&f.id).await.unwrap();
+    let store = f.active_store();
     for (key, running, previous, unconfirmed) in [
         ("live", "EXECUTING", "working", false),
         ("stopping", "RECOVERING", "stopping", true),
@@ -3265,8 +3271,8 @@ async fn archive_stops_a_bound_run_and_keeps_a_conflict_without_certifying_it() 
 #[tokio::test]
 async fn restart_does_not_resume_an_unconfirmed_archive_or_its_restored_hold() {
     let mut f = Fixture::new().await;
-    let store = f.store();
     f.service.activate(&f.id).await.unwrap();
+    let store = f.active_store();
     let (archived, a) = start_archivable(&f, &store, "archived");
     let (restored, b) = start_archivable(&f, &store, "restored");
     f.service.stop().await.unwrap();
@@ -3374,8 +3380,8 @@ async fn restart_does_not_resume_an_unconfirmed_archive_or_its_restored_hold() {
 #[tokio::test]
 async fn archive_restore_allows_explicit_rework_of_a_failed_task() {
     let f = Fixture::with_routes(Some(std::sync::Arc::new(ReworkRoute))).await;
-    let store = f.store();
     f.service.activate(&f.id).await.unwrap();
+    let store = f.active_store();
     let (draft, start) = start_archivable(&f, &store, "rework");
     let task = start["task"].as_str().unwrap();
     store
@@ -3459,8 +3465,8 @@ async fn archive_restore_resume_waits_for_short_machine_contention_without_commi
     use std::os::fd::AsRawFd;
 
     let f = Fixture::with_routes(Some(std::sync::Arc::new(ReworkRoute))).await;
-    let store = f.store();
     f.service.activate(&f.id).await.unwrap();
+    let store = f.active_store();
     let (draft, start) = start_archivable(&f, &store, "resume");
     let task = start["task"].as_str().unwrap();
     let execution = &start["receipt"]["target"];
@@ -3542,7 +3548,6 @@ async fn archive_restore_keeps_a_draft_held_until_fresh_start() {
     use workspace_service::{connect, read_frame, write_frame};
 
     let f = Fixture::with_routes(Some(std::sync::Arc::new(ReworkRoute))).await;
-    let _store = f.store();
     f.service.activate(&f.id).await.unwrap();
     let server = tokio::spawn(f.service.clone().serve());
     let mut client = connect(f.service.socket_path()).await.unwrap();
@@ -3604,8 +3609,8 @@ async fn archive_restore_keeps_a_draft_held_until_fresh_start() {
 #[tokio::test]
 async fn owner_close_with_conflicting_records_survives_service_restart_without_replay() {
     let mut f = Fixture::new().await;
-    let store = f.store();
     f.service.activate(&f.id).await.unwrap();
+    let store = f.active_store();
     store.write(|db| {
         db.execute("INSERT INTO workspace_tasks(task_id,project_id,description,execution_id,created_at)
             VALUES ('t1',?,'Build task','e1','now')", [&f.id])?;

@@ -1307,15 +1307,6 @@ impl RepairGraph {
             .map(|(parent, ..)| format!("_fix_{cycle}_{parent}"))
             .collect()
     }
-
-    pub(super) fn branch(&self, id: &str) -> CoreResult<(&str, &[String])> {
-        let (_, role, ..) = self
-            .rows
-            .iter()
-            .find(|(node, ..)| node == id)
-            .ok_or(CoreError::Refused("execution_nodes_missing"))?;
-        Ok((role, &self.scopes[id]))
-    }
 }
 
 #[test]
@@ -1613,9 +1604,8 @@ pub fn block_without_findings(result: &Value) -> bool {
         .is_some_and(|v| v.eq_ignore_ascii_case("BLOCK"))
         && result["findings"].as_array().is_none_or(Vec::is_empty)
 }
-/// Any concrete finding of an INCOMPLETE review is repaired first, a cross-cutting
-/// one included (it takes the conservative fix of every plan task); the fresh
-/// review after the fix covers the new bytes. An INCOMPLETE review with findings
+/// Concrete findings of an INCOMPLETE review reach the coordinator before a
+/// fresh review of any repair. An INCOMPLETE review with findings
 /// never reaches verification.
 fn actionable_findings(result: &Value) -> bool {
     let Some(findings) = result["findings"].as_array() else {
@@ -1632,6 +1622,9 @@ fn actionable_findings(result: &Value) -> bool {
                     .is_some_and(|files| !files.is_empty() || evidence_finding(finding))
         })
 }
+
+pub(super) const FINDINGS_DECISION: &str = "review_findings_require_coordinator";
+
 /// The first plan revision of the current task lineage: the one after the newest
 /// reopen, or the first revision when the task was never reopened. Budgets and
 /// no-progress checks that span revisions count from here, never from a plan
@@ -2159,7 +2152,7 @@ fn finding_subjects(result: &Value) -> BTreeSet<(Vec<String>, String)> {
         .collect()
 }
 /// The loop key of a review's findings set (`review_findings`).
-fn findings_key(result: &Value) -> String {
+pub(super) fn findings_key(result: &Value) -> String {
     let subject = finding_subjects(result)
         .into_iter()
         .map(|(files, fix)| format!("{}:{fix}", files.join(",")))
@@ -3658,7 +3651,7 @@ pub fn advance_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
             if plan_review && result["findings"].as_array().is_some_and(|f| !f.is_empty()) => {}
         // A BLOCK with confirmed problems goes to the coordinator to address them.
         Some("BLOCK") if result["findings"].as_array().is_some_and(|f| !f.is_empty()) => {
-            domain::stop_tx(db, task, "review_blocked")?;
+            super::automatic::blocked_review_tx(db, task, &review, &result)?;
             return Ok(());
         }
         // Concrete findings are repaired first; the review after the fix covers the
@@ -3722,42 +3715,6 @@ pub fn advance_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
                 json!({"review":review,"revision":revision,"report_ref":result["report_ref"],
                     "verdict":result["verdict"],"blocked":blocked}),
             )?;
-            // Retry only a review whose actionable blocker is access. Mixed
-            // dead ends and concrete findings still take the ordinary route.
-            if blocked.iter().all(|b| {
-                matches!(
-                    b["blocker"].as_str(),
-                    Some("missing_access" | "tool_unavailable")
-                )
-            }) {
-                if let Some(b) = blocked.iter().find(|b| b["blocker"] == "missing_access") {
-                    let assignment: Option<String> = db.query_row(
-                        "SELECT assignment_ref FROM runtime_nodes WHERE task_id=? AND revision=? AND node_id=?",
-                        (task, revision, &review), |r| r.get(0),
-                    )?;
-                    let found = super::obstacles::classify(&super::obstacles::Signals {
-                        blocker_kind: Some("missing_access".into()),
-                        blocker_detail: Some(format!(
-                            "{}: {}",
-                            b["item"].as_str().unwrap_or(""),
-                            b["reason"].as_str().unwrap_or("")
-                        )),
-                        ..Default::default()
-                    });
-                    if let Some(assignment) = assignment {
-                        if super::obstacles::park_review_access_tx(
-                            db,
-                            task,
-                            &review,
-                            &assignment,
-                            revision,
-                            found,
-                        )? {
-                            return Ok(());
-                        }
-                    }
-                }
-            }
             // An owner decision the owner already made is not asked again
             // (`decided_owner_item_tx`: the same item, also reworded, routed before
             // with an owner answer since, or a reason citing an answered question;
@@ -3943,42 +3900,6 @@ pub fn advance_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
     if plan_review {
         return super::sprint_planning::return_for_revision_tx(db, task, &review, &result);
     }
-    if let Some(mut selection) = publication {
-        let source = selection["source"].as_str().unwrap();
-        let publisher = format!("_fix_{cycle}_{source}");
-        let mut current = plan;
-        let binding = current["typed_output_bindings"]
-            .as_array_mut()
-            .and_then(|bindings| {
-                bindings
-                    .iter_mut()
-                    .find(|b| b["node"] == source && value_matches_binding(&selection["output"], b))
-            })
-            .ok_or(CoreError::Refused("deliverable_binding_changed"))?;
-        binding["node"] = json!(publisher);
-        let deps = json!([review, source, selection["repair"]]);
-        let objective = format!("Read the original and completed repair reports. Publish the corrected typed output for the reviewer's finding. Retain the completed repair checks.\n{}",
-            result["findings"][0]["fix"].as_str().unwrap_or_default());
-        db.execute("INSERT INTO runtime_nodes(task_id,revision,node_id,role,objective,dependencies_json,scope_json,stage,status)
-            VALUES (?,?,?,'worker-general',?,?,'[]','execution','pending')",
-            (task,revision,&publisher,objective,deps.to_string()))?;
-        db.execute(
-            "UPDATE runtime_tasks SET plan_json=? WHERE task_id=?",
-            (current.to_string(), task),
-        )?;
-        let routing = super::plan::node_routing(&current, source);
-        super::plan::record_node_routing_tx(db, task, &publisher, &routing)?;
-        selection["publisher"] = json!(publisher);
-        selection["revision"] = json!(revision);
-        event_tx(db, task, "TYPED_OUTPUT_REPLACEMENT_ASSIGNED", selection)?;
-        event_tx(
-            db,
-            task,
-            "REVIEW_CHANGES_REQUESTED",
-            json!({"review":review,"revision":revision,"fixes":[publisher],"targeted":true,"findings":result["findings"]}),
-        )?;
-        return domain::state_tx(db, task, TaskState::Executing, None);
-    }
     schedule_repairs_tx(db, task, revision, review, cycle, result, None)
 }
 
@@ -4037,12 +3958,6 @@ fn repair_routes<'a>(
                 });
                 break;
             };
-            if cross_cutting && owners.len() == 1 {
-                // A systemic finding that touches one branch keeps the legacy
-                // one-branch fallback stable.
-                fallback = Some("cross_cutting");
-                break;
-            }
             for (owner, assigned) in &owners {
                 let siblings = owners
                     .iter()
@@ -4146,6 +4061,65 @@ fn group_evidence<'a>(
     Ok(groups)
 }
 
+fn finding_preview(findings: &[Value]) -> CoreResult<Vec<&Value>> {
+    let mut preview = Vec::new();
+    let mut remaining = 12 * 1024;
+    for finding in findings.iter().take(16) {
+        let size = serde_json::to_vec(finding)?.len();
+        if size > remaining {
+            break;
+        }
+        remaining -= size;
+        preview.push(finding);
+    }
+    Ok(preview)
+}
+
+/// Preserve the exact report even when no in-place distribution is safe.
+/// This summary has no repair digest and cannot be used to assign work.
+pub(super) fn review_handoff(
+    db: &Connection,
+    task: &str,
+    revision: i64,
+) -> CoreResult<Option<Value>> {
+    let current: Option<(String, String)> = db
+        .query_row(
+            "SELECT node_id,result_json FROM runtime_nodes WHERE task_id=? AND revision=?
+           AND stage='review' AND status='completed' AND result_json IS NOT NULL
+           ORDER BY rowid DESC LIMIT 1",
+            (task, revision),
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((review, raw)) = current else {
+        return Ok(None);
+    };
+    let result: Value = serde_json::from_str(&raw)?;
+    handoff_packet(revision, &review, &result)
+}
+
+pub(super) fn handoff_packet(
+    revision: i64,
+    review: &str,
+    result: &Value,
+) -> CoreResult<Option<Value>> {
+    let Some(report) = result["report_ref"]
+        .as_str()
+        .filter(|s| !s.is_empty() && s.len() <= 256)
+    else {
+        return Ok(None);
+    };
+    let findings = result["findings"].as_array().map_or(&[][..], Vec::as_slice);
+    let preview = finding_preview(findings)?;
+    Ok(Some(
+        json!({"revision":revision,"review":review,"report_ref":report,
+        "report_refs":[report],"report_digest":result["report_digest"],
+        "verdict":result["verdict"],"finding_count":findings.len(),
+        "findings":preview,"findings_truncated":preview.len()!=findings.len(),
+        "in_place_repair":false}),
+    ))
+}
+
 /// Only an ordinary completed review with file owners for every finding may
 /// continue in place. The coordinator sees a bounded preview, but the decision
 /// binds the complete review, current plan and actual repair scopes.
@@ -4153,7 +4127,11 @@ pub(super) fn targeted_recovery_packet(
     db: &Connection,
     task: &str,
     revision: i64,
+    reason: &str,
 ) -> CoreResult<Option<Value>> {
+    // At a cycle limit only a correction within the existing writers is
+    // eligible. The first handoff may also request exact producer evidence.
+    let initial = reason == FINDINGS_DECISION;
     let (state, current) = domain::task_tx(db, task)?;
     if current != revision || !matches!(state, TaskState::Reviewing | TaskState::Recovering) {
         return Ok(None);
@@ -4179,10 +4157,11 @@ pub(super) fn targeted_recovery_packet(
     };
     if cycle <= 0
         || review != format!("_review_{cycle}")
-        || rerun_of_tx(db, task, revision, &review)?
+        || !initial && rerun_of_tx(db, task, revision, &review)?
         || super::sprint_planning::enabled(db, task)?
-        || crate::deliverables::runtime_contract(db, task)?.is_some()
-        || outside_plan_decision(db, task)?.is_some()
+        || !initial
+            && (crate::deliverables::runtime_contract(db, task)?.is_some()
+                || outside_plan_decision(db, task)?.is_some())
     {
         return Ok(None);
     }
@@ -4196,11 +4175,13 @@ pub(super) fn targeted_recovery_packet(
     let Some(findings) = result["findings"].as_array() else {
         return Ok(None);
     };
-    if result["verdict"] != "REQUEST_CHANGES"
+    let publication = blocked_publication(db, task, revision, &result)?;
+    if !(result["verdict"] == "REQUEST_CHANGES"
+        || initial && (result["verdict"] == "INCOMPLETE" || publication.is_some()))
         || result["review_binding"] == UNSTABLE_HANDOFF
         || !actionable_findings(&result)
         || findings.iter().any(|f| {
-            !finding_outputs(f).is_empty()
+            !initial && !finding_outputs(f).is_empty()
                 || !f["node"].is_string()
                 || f["files"]
                     .as_array()
@@ -4217,16 +4198,17 @@ pub(super) fn targeted_recovery_packet(
     // Only an outside-plan decision needs a different continuation.
     if plan["deliverable"] == super::plan::ANSWER
         || plan["private_handoff_review"].is_object()
-        || plan["typed_output_bindings"]
-            .as_array()
-            .is_some_and(|a| !a.is_empty())
+        || !initial
+            && plan["typed_output_bindings"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty())
     {
         return Ok(None);
     }
     let routes = repair_routes(db, task, revision, cycle, &result, &graph.scopes)?;
     let denied = super::steering::denials(db, task)?;
-    // Missing evidence can travel with a repair already assigned to its
-    // producer. Never reopen an independent completed node on this route.
+    // The initial decision may request missing evidence from its producer.
+    // At the cycle limit it must travel with an existing correction.
     let evidence = group_evidence(db, task, revision, findings, |node| {
         routes.grouped.contains_key(node)
     })?;
@@ -4238,13 +4220,13 @@ pub(super) fn targeted_recovery_packet(
         if !errors.references.is_empty()
             || !errors.files.is_empty()
             || errors.sprint_findings_required
-            || evidence.keys().any(|id| !routes.grouped.contains_key(id))
+            || !initial && evidence.keys().any(|id| !routes.grouped.contains_key(id))
         {
             return Ok(None);
         }
     }
     if routes.fallback.is_some()
-        || routes.grouped.is_empty()
+        || routes.grouped.is_empty() && evidence.is_empty()
         || routes.objectives.iter().any(|(node, text)| {
             let extra = evidence.get(node).map_or(0, |items| {
                 EVIDENCE_GUIDANCE.len() + evidence_requests(items).chars().count()
@@ -4296,24 +4278,33 @@ pub(super) fn targeted_recovery_packet(
         &routes.objectives,
         repeat_window_tx(db, task)?,
     ))?);
-    let mut preview = Vec::new();
-    let mut remaining = 12 * 1024;
-    for finding in findings.iter().take(16) {
-        let size = serde_json::to_vec(finding)?.len();
-        if size > remaining {
-            break;
-        }
-        remaining -= size;
-        preview.push(finding);
-    }
+    let preview = finding_preview(findings)?;
     if preview.is_empty() {
         return Ok(None);
     }
-    Ok(Some(
-        json!({"revision":revision,"cycle":cycle,"review":review,"digest":digest,
+    // The coordinator authorizes the displayed split or chooses a new plan.
+    // Bind that split to the same complete review when applying the decision.
+    let mut packet = json!({"revision":revision,"cycle":cycle,"review":review,"digest":digest,
         "report_ref":report,"findings":preview,"finding_count":findings.len(),
-        "findings_truncated":preview.len()!=findings.len(),"history":history,"report_refs":report_refs}),
-    ))
+        "findings_truncated":preview.len()!=findings.len(),"history":history,"report_refs":report_refs});
+    let assignments = routes
+        .grouped
+        .iter()
+        .map(|(node, items)| {
+            let files = items
+                .iter()
+                .flat_map(|(_, files, _)| files)
+                .collect::<BTreeSet<_>>();
+            json!({"node":node,"files":files})
+        })
+        .collect::<Vec<_>>();
+    packet["assignments"] = json!(assignments);
+    packet["evidence_nodes"] = json!(evidence.keys().collect::<Vec<_>>());
+    packet["publication"] = json!(publication);
+    if serde_json::to_vec(&packet)?.len() > 32768 {
+        return Ok(None);
+    }
+    Ok(Some(packet))
 }
 
 /// Re-read the authoritative review inside the resume transaction. No branch
@@ -4323,11 +4314,12 @@ pub(super) fn apply_targeted_recovery_tx(
     task: &str,
     revision: i64,
     packet: &Value,
+    reason: &str,
     guidance: &str,
 ) -> CoreResult<bool> {
     if guidance.trim().is_empty()
         || guidance.chars().count() > 800
-        || targeted_recovery_packet(db, task, revision)?.as_ref() != Some(packet)
+        || targeted_recovery_packet(db, task, revision, reason)?.as_ref() != Some(packet)
     {
         return Ok(false);
     }
@@ -4384,13 +4376,10 @@ fn schedule_repairs_tx(
         fallback,
         objectives,
     } = repair_routes(db, task, revision, cycle, &result, &graph.scopes)?;
-    if guidance.is_some() && (fallback.is_some() || grouped.is_empty()) {
+    if guidance.is_some() && fallback.is_some() {
         return refuse("technical_recovery_not_current");
     }
-    // A repair file that no current branch owns (its node was replanned away, or a
-    // cross-cutting contract nobody holds) has no branch to repair it. The fallback
-    // below would hand every finding to every branch, so with several branches the
-    // coordinator plans the repair instead, with the complete findings.
+    // A file without an owner requires a coordinator plan even if only one branch remains.
     let unowned: BTreeSet<&str> = findings
         .into_iter()
         .flatten()
@@ -4404,22 +4393,7 @@ fn schedule_repairs_tx(
                     .any(|scope| scope.iter().any(|allowed| matches(path, allowed)))
         })
         .collect();
-    // Each slice validated its own packet before the merge. The representative
-    // packet cannot establish ownership for another slice's findings. A local
-    // repair without a current owner always requires a new plan.
-    let local_unowned = findings.into_iter().flatten().any(|finding| {
-        !evidence_finding(finding)
-            && finding["cross_cutting"] == false
-            && finding["files"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .any(|path| unowned.contains(path))
-    });
-    if !unowned.is_empty()
-        && (rows.len() > 1 || local_unowned)
-        && domain::return_to_coordinator_tx(db, task, "review_findings_unowned")?
+    if !unowned.is_empty() && domain::return_to_coordinator_tx(db, task, "review_findings_unowned")?
     {
         let routes = finding_routes(
             db,
@@ -4432,48 +4406,77 @@ fn schedule_repairs_tx(
             db,
             task,
             "REVIEW_CHANGES_REQUESTED",
-            json!({"review":review,"revision":revision,"fixes":[],"targeted":false,
+            json!({"review":review,"revision":revision,"report_ref":result["report_ref"],"fixes":[],"targeted":false,
                 "fallback":fallback,"returned":true,"unowned_files":unowned,
                 "findings":result["findings"],"finding_routes":routes}),
         )?;
         return Ok(());
     }
     // An exhausted return budget must not give an unrelated branch the repair.
-    if local_unowned {
+    if !unowned.is_empty() {
         domain::stop_tx(db, task, "review_findings_unowned")?;
         return Ok(());
     }
-    // The files the findings for one fix name: its own findings, or every finding
-    // when the fix is not targeted.
-    let named = |id: &str| -> CoreResult<Vec<String>> {
-        if let Some(items) = grouped.get(id).filter(|_| fallback.is_none()) {
-            return Ok(items
-                .iter()
-                .flat_map(|(_, assigned, _)| assigned.iter().cloned())
-                .collect());
-        }
-        let mut files = Vec::new();
-        for item in findings.into_iter().flatten() {
-            files.extend(
-                strings(&item["files"])?
-                    .into_iter()
-                    .filter(|path| safe_finding_path(path)),
-            );
-        }
-        Ok(files)
+    let Some(guidance) = guidance else {
+        // Keep the accepted graph and review intact until a channel-bound
+        // coordinator decision authorizes this exact distribution.
+        domain::stop_tx(db, task, FINDINGS_DECISION)?;
+        return Ok(());
     };
+    if let Some(mut selection) = blocked_publication(db, task, revision, &result)? {
+        let source = selection["source"].as_str().unwrap();
+        let publisher = format!("_fix_{cycle}_{source}");
+        let mut current = plan;
+        let binding = current["typed_output_bindings"]
+            .as_array_mut()
+            .and_then(|bindings| {
+                bindings
+                    .iter_mut()
+                    .find(|b| b["node"] == source && value_matches_binding(&selection["output"], b))
+            })
+            .ok_or(CoreError::Refused("deliverable_binding_changed"))?;
+        binding["node"] = json!(publisher);
+        let deps = json!([review, source, selection["repair"]]);
+        let objective = format!("Read the original and completed repair reports. Publish the corrected typed output for the reviewer's finding. Retain the completed repair checks.\n{}{COORDINATOR_GUIDANCE}{guidance}",
+            result["findings"][0]["fix"].as_str().unwrap_or_default());
+        db.execute("INSERT INTO runtime_nodes(task_id,revision,node_id,role,objective,dependencies_json,scope_json,stage,status)
+            VALUES (?,?,?,'worker-general',?,?,'[]','execution','pending')",
+            (task,revision,&publisher,objective,deps.to_string()))?;
+        db.execute(
+            "UPDATE runtime_tasks SET plan_json=? WHERE task_id=?",
+            (current.to_string(), task),
+        )?;
+        let routing = super::plan::node_routing(&current, source);
+        super::plan::record_node_routing_tx(db, task, &publisher, &routing)?;
+        selection["publisher"] = json!(publisher);
+        selection["revision"] = json!(revision);
+        event_tx(db, task, "TYPED_OUTPUT_REPLACEMENT_ASSIGNED", selection)?;
+        event_tx(
+            db,
+            task,
+            "REVIEW_CHANGES_REQUESTED",
+            json!({"review":review,"revision":revision,"fixes":[publisher],"targeted":true,"findings":result["findings"]}),
+        )?;
+        event_tx(
+            db,
+            task,
+            "TARGETED_REVIEW_REPAIR_ASSIGNED",
+            json!({"revision":revision,"review":review,"cycle":cycle,"fixes":[publisher]}),
+        )?;
+        return domain::state_tx(db, task, TaskState::Executing, None);
+    }
+
     let mut fixes = Vec::new();
     let evidence_groups = group_evidence(
         db,
         task,
         revision,
         findings.map_or(&[], Vec::as_slice),
-        |base| grouped.contains_key(base) || (fallback.is_some() && scopes.contains_key(base)),
+        |base| grouped.contains_key(base),
     )?;
     let mut evidence_destinations: BTreeMap<&str, Vec<String>> = BTreeMap::new();
     for (destination, items) in &evidence_groups {
-        let writing = grouped.contains_key(destination)
-            || (fallback.is_some() && scopes.contains_key(destination));
+        let writing = grouped.contains_key(destination);
         let id = if writing {
             format!("_fix_{cycle}_{destination}")
         } else {
@@ -4520,13 +4523,16 @@ fn schedule_repairs_tx(
         }
     }
     for (id, role, _, _, _) in rows {
-        if fallback.is_none() && !grouped.contains_key(id) {
+        if !grouped.contains_key(id) {
             continue;
         }
         let scope = &scopes[id];
         // File classes distinguish focused documentation/testing repairs from
         // the original work's domain without introducing another worker role.
-        let files = named(id)?;
+        let files = grouped[id]
+            .iter()
+            .flat_map(|(_, assigned, _)| assigned.iter().cloned())
+            .collect::<Vec<_>>();
         let inherited = repair_routing(&plan, id, role, scope, &files, "runtime_review_repair");
         let mut deps = vec![review.clone()];
         // A typed-output correction must receive the previous accepted body
@@ -4577,31 +4583,14 @@ fn schedule_repairs_tx(
                 }
             }
         }
-        if fallback.is_some() {
-            for (parent, ..) in rows {
-                if graph.parents[id].contains(parent) {
-                    deps.push(format!("_fix_{cycle}_{parent}"));
-                }
-            }
-        } else {
-            deps.extend(graph.dependencies(id, cycle, &grouped));
-        }
-        let mut objective = if fallback.is_some() {
-            format!(
-                "Address review findings within the assigned scope: {}",
-                result["summary"].as_str().unwrap_or("")
-            )
-        } else {
-            objectives[id].clone()
-        };
+        deps.extend(graph.dependencies(id, cycle, &grouped));
+        let mut objective = objectives[id].clone();
         if let Some(evidence) = evidence_groups.get(id.as_str()) {
             objective.push_str(EVIDENCE_GUIDANCE);
             objective.push_str(&evidence_requests(evidence));
         }
-        if let Some(guidance) = guidance {
-            objective.push_str(COORDINATOR_GUIDANCE);
-            objective.push_str(guidance);
-        }
+        objective.push_str(COORDINATOR_GUIDANCE);
+        objective.push_str(guidance);
         let fix = format!("_fix_{cycle}_{id}");
         db.execute("INSERT INTO runtime_nodes(task_id,revision,node_id,role,objective,dependencies_json,scope_json,stage,status)
             VALUES (?,?,?,'worker-general',?,?,?,'execution','pending')",(task,revision,&fix,objective,json!(deps).to_string(),json!(scope).to_string()))?;
@@ -4690,34 +4679,28 @@ fn schedule_repairs_tx(
                 .unwrap_or_default());
             continue;
         }
-        let scheduled: Vec<String> = if fallback.is_none() {
-            route["current_plan_nodes"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .map(|node| format!("_fix_{cycle}_{node}"))
-                .filter(|node| fixes.contains(node))
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let scheduled: Vec<String> = route["current_plan_nodes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(|node| format!("_fix_{cycle}_{node}"))
+            .filter(|node| fixes.contains(node))
+            .collect();
         route["repair_nodes"] = json!(scheduled);
     }
     event_tx(
         db,
         task,
         "REVIEW_CHANGES_REQUESTED",
-        json!({"review":review,"revision":revision,"fixes":fixes,"targeted":fallback.is_none(),"fallback":fallback,
+        json!({"review":review,"revision":revision,"fixes":fixes,"targeted":true,"fallback":null,
             "findings":result["findings"],"finding_routes":routes}),
     )?;
-    if guidance.is_some() {
-        event_tx(
-            db,
-            task,
-            "TARGETED_REVIEW_REPAIR_ASSIGNED",
-            json!({"revision":revision,"review":review,"cycle":cycle,"fixes":fixes}),
-        )?;
-    }
+    event_tx(
+        db,
+        task,
+        "TARGETED_REVIEW_REPAIR_ASSIGNED",
+        json!({"revision":revision,"review":review,"cycle":cycle,"fixes":fixes}),
+    )?;
     domain::state_tx(db, task, TaskState::Executing, None)
 }

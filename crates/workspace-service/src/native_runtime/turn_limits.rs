@@ -3,8 +3,8 @@
 //!
 //! Every value is read from the runtime's own bounds and records: the whole-turn
 //! cutoff of the session role (or none), elapsed time, the context the runtime last
-//! observed against the session-continuation gate, and the retries and review
-//! repairs this node has left. A model cannot plan around a limit it cannot see.
+//! observed against the session-continuation gate, and the retries
+//! this node has left. A model cannot plan around a limit it cannot see.
 use super::*;
 use crate::native_sessions::ObservedContext;
 
@@ -55,8 +55,6 @@ pub(crate) struct TurnLimits {
     pub context: Option<ObservedContext>,
     /// Ordinary retries this node has left, and the cap.
     pub retries: Option<(u64, u64)>,
-    /// Review-requested re-executions this node has left, and the cap.
-    pub repairs: Option<(u64, u64)>,
     /// This decision turn is the last one before the runtime replans or asks.
     pub last_decision_turn: bool,
     /// Runtime continuation prompts left in this worker turn (on a continuation).
@@ -88,9 +86,6 @@ impl TurnLimits {
         }
         if let Some((left, cap)) = self.retries {
             out.insert("retries_left".into(), json!(format!("{left}/{cap}")));
-        }
-        if let Some((left, cap)) = self.repairs {
-            out.insert("review_repairs_left".into(), json!(format!("{left}/{cap}")));
         }
         if let Some(left) = self.continuations_left {
             out.insert("continuations_left".into(), json!(left));
@@ -132,7 +127,7 @@ pub(crate) fn attach(prompt: &str, limits: &TurnLimits) -> String {
 }
 
 /// The recorded facts of a turn's limits: task age, and for a worker node its
-/// remaining ordinary retries and review repairs in the current plan revision.
+/// remaining ordinary retries in the current plan revision.
 pub(super) fn recorded(
     db: &rusqlite::Connection,
     task: &str,
@@ -153,26 +148,20 @@ pub(super) fn recorded(
     let Some(assignment) = assignment else {
         return Ok(limits);
     };
-    let node: Option<(String, i64, String)> = db
+    let node: Option<(String, i64)> = db
         .query_row(
-            "SELECT node_id,revision,stage FROM runtime_nodes WHERE task_id=? AND assignment_ref=?",
+            "SELECT node_id,revision FROM runtime_nodes WHERE task_id=? AND assignment_ref=?",
             (task, assignment),
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    let Some((node, revision, stage)) = node else {
+    let Some((node, revision)) = node else {
         return Ok(limits);
     };
     use cortex_core::scheduler::retry::{ordinary_retries_used, ORDINARY_RETRY_CAP};
     let cap = ORDINARY_RETRY_CAP as u64;
     let used = ordinary_retries_used(db, task, &node, revision)? as u64;
     limits.retries = Some((cap.saturating_sub(used), cap));
-    if stage == "execution" {
-        use cortex_core::lifecycle::node_review::{reexecutions_used, MAX_REEXECUTIONS};
-        let cap = MAX_REEXECUTIONS.max(0) as u64;
-        let used = reexecutions_used(db, task, revision, &node)?.max(0) as u64;
-        limits.repairs = Some((cap.saturating_sub(used), cap));
-    }
     Ok(limits)
 }
 
@@ -245,7 +234,7 @@ mod tests {
     }
 
     #[test]
-    fn a_worker_section_shows_context_gate_retries_and_repairs() {
+    fn a_worker_section_shows_context_gate_retries() {
         let limits = TurnLimits {
             task_elapsed: Some(125),
             context: Some(ObservedContext {
@@ -254,7 +243,6 @@ mod tests {
                 basis: "reported",
             }),
             retries: Some((1, 2)),
-            repairs: Some((2, 2)),
             tool_calls: Some(2_000),
             ..TurnLimits::default()
         };
@@ -266,7 +254,7 @@ mod tests {
         assert_eq!(value["context"]["tokens"], 64_000);
         assert_eq!(value["context"]["next_node_fresh_above"], 120_000);
         assert_eq!(value["retries_left"], "1/2");
-        assert_eq!(value["review_repairs_left"], "2/2");
+        assert!(value.get("review_repairs_left").is_none());
         assert!(value["pace"]
             .as_str()
             .unwrap()
@@ -330,7 +318,7 @@ mod tests {
     }
 
     #[test]
-    fn recorded_limits_count_this_nodes_retries_and_repairs() {
+    fn recorded_limits_count_this_nodes_retries() {
         let db = rusqlite::Connection::open_in_memory().unwrap();
         db.execute_batch(
             "CREATE TABLE runtime_tasks(task_id TEXT,revision INTEGER,state TEXT,created_at TEXT);
@@ -370,9 +358,8 @@ mod tests {
         }
         let limits = recorded(&db, "t", Some("a2")).unwrap();
         assert_eq!(limits.retries, Some((1, 2)));
-        assert_eq!(limits.repairs, Some((1, 2)));
         assert!(limits.task_elapsed.is_some_and(|s| (89..=120).contains(&s)));
         let coordinator = recorded(&db, "t", None).unwrap();
-        assert_eq!((coordinator.retries, coordinator.repairs), (None, None));
+        assert_eq!(coordinator.retries, None);
     }
 }

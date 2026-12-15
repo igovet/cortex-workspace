@@ -154,6 +154,7 @@ impl Store {
             }
         }
         report.pages_released = self.release_free_pages(report.rows_deleted)?;
+        self.reclaim_history(started, budget.max_duration)?;
         Ok(report)
     }
 

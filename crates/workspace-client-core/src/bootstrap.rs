@@ -3,6 +3,8 @@
 //! The shell owns the handle and the event-loop dispatch. This module owns the
 //! background store, persisted data, and the lifetime of one transport session.
 
+pub use crate::client::ReportContent;
+use crate::client::ReportRead;
 use crate::{
     client::{
         ClientError, ClientEvent, ClientInbox, ClientReply, ClientRequest, RequestId, SubmitError,
@@ -76,11 +78,36 @@ pub enum Event {
     /// (`config.read`), or why it was not read. A failure here is the settings page's
     /// own and is not also reported as `RequestFailed`.
     Settings(Result<serde_json::Value, ClientError>),
+    PlanPage {
+        reader_request: u64,
+        execution: ExecutionKey,
+        cursor: Option<u64>,
+        result: Result<crate::model::TaskPlan, ClientError>,
+    },
+    ReportPage {
+        reader_request: u64,
+        execution: ExecutionKey,
+        report_id: String,
+        cursor: Option<String>,
+        result: Result<ReportContent, ClientError>,
+    },
     RequestFailed(ClientError),
     SubmitFailed(SubmitError),
     StoreRejected,
     PersistenceUnavailable,
     Address(String),
+}
+
+impl ReportRead {
+    fn finish(self, result: Result<ReportContent, ClientError>) -> Event {
+        Event::ReportPage {
+            reader_request: self.reader_request,
+            execution: self.execution,
+            report_id: self.report_id,
+            cursor: self.cursor,
+            result,
+        }
+    }
 }
 
 enum Command {
@@ -213,6 +240,21 @@ impl Bootstrap {
         self.send(Command::ReadSettings)
     }
 
+    pub fn read_report(
+        &self,
+        reader_request: u64,
+        execution: &ExecutionKey,
+        report_id: &str,
+        cursor: Option<&str>,
+    ) -> Result<(), SubmitError> {
+        self.send(Command::Read(ClientRequest::ReportPage(ReportRead {
+            reader_request,
+            execution: execution.clone(),
+            report_id: report_id.into(),
+            cursor: cursor.map(str::to_owned),
+        })))
+    }
+
     /// Open Conversation for the current execution: hydrate its settled result and
     /// workers alongside the history stream, which the desktop pulls one frame at a time.
     pub fn follow_execution(&self, execution: ExecutionKey) -> Result<(), SubmitError> {
@@ -227,6 +269,19 @@ impl Bootstrap {
         self.send(Command::Read(ClientRequest::FollowHistory {
             execution,
             request,
+        }))
+    }
+
+    pub fn read_plan(
+        &self,
+        reader_request: u64,
+        execution: ExecutionKey,
+        cursor: Option<u64>,
+    ) -> Result<(), SubmitError> {
+        self.send(Command::Read(ClientRequest::PlanFacts {
+            reader_request,
+            execution,
+            cursor,
         }))
     }
 
@@ -360,6 +415,8 @@ async fn run(
     let mut registry_read = false;
     // The settings read out now, so its answer goes to `Event::Settings`.
     let mut settings_read: Option<RequestId> = None;
+    let mut plans = std::collections::HashMap::<RequestId, (u64, ExecutionKey, Option<u64>)>::new();
+    let mut reports = std::collections::HashMap::<RequestId, ReportRead>::new();
     // The latest history follow submitted on this connection, its execution and the
     // stream it opened. Readiness of an earlier follow and frame pulls for any other
     // stream are stale: the transport keeps one stream and ends the one it replaces.
@@ -426,6 +483,12 @@ async fn run(
                         pending.clear();
                         registry_read = false;
                         settings_read = None;
+                        for (_, (reader_request, execution, cursor)) in plans.drain() {
+                            dispatch(Event::PlanPage { reader_request, execution, cursor, result: Err(ClientError::Disconnected) });
+                        }
+                        for (_, page) in reports.drain() {
+                            dispatch(page.finish(Err(ClientError::Disconnected)));
+                        }
                         follow = None;
                         frames.clear();
                         refresh = BoardRefresh::default();
@@ -446,6 +509,23 @@ async fn run(
                     }
                 }
                 Some(ClientEvent::Reply { request, read, result }) if generation == Some(read.connection_generation) => {
+                    if let Some((reader_request, execution, cursor)) = plans.remove(&request) {
+                        let result = match result {
+                            Ok(ClientReply::PlanPage(page)) => Ok(page),
+                            Ok(_) => Err(ClientError::InvalidMessage),
+                            Err(error) => Err(error),
+                        };
+                        dispatch(Event::PlanPage { reader_request, execution, cursor, result });
+                        continue;
+                    }
+                    if let Some(page) = reports.remove(&request) {
+                        dispatch(page.finish(match result {
+                            Ok(ClientReply::ReportPage(content)) => Ok(content),
+                            Ok(_) => Err(ClientError::InvalidMessage),
+                            Err(error) => Err(error),
+                        }));
+                        continue;
+                    }
                     let frame = frames.remove(&request);
                     if !frame {
                         if let ReadScope::Project(project) = &read.scope {
@@ -555,6 +635,26 @@ async fn run(
                         Ok(id) => settings_read = Some(id),
                         // The page waits for this answer: say why it was not read.
                         Err(error) => dispatch(Event::Settings(Err(not_admitted(error)))),
+                    }
+                }
+                Some(Command::Read(ClientRequest::PlanFacts { reader_request, execution, cursor })) => {
+                    if !connected {
+                        dispatch(Event::PlanPage { reader_request, execution, cursor, result: Err(ClientError::Disconnected) });
+                    } else {
+                        match session.client.try_submit(ClientRequest::PlanFacts { reader_request, execution: execution.clone(), cursor }) {
+                            Ok(id) => { plans.insert(id, (reader_request, execution, cursor)); }
+                            Err(error) => dispatch(Event::PlanPage { reader_request, execution, cursor, result: Err(not_admitted(error)) }),
+                        }
+                    }
+                }
+                Some(Command::Read(ClientRequest::ReportPage(page))) => {
+                    if !connected {
+                        dispatch(page.finish(Err(ClientError::Disconnected)));
+                    } else {
+                        match session.client.try_submit(ClientRequest::ReportPage(page.clone())) {
+                            Ok(id) => { reports.insert(id, page); }
+                            Err(error) => dispatch(page.finish(Err(not_admitted(error)))),
+                        }
                     }
                 }
                 Some(Command::Read(ClientRequest::Board { project })) => {

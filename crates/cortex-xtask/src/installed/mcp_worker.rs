@@ -75,7 +75,6 @@ FROM runtime_requests WHERE operation='external_call' LIMIT 8;
 // Match native::state's task in one read snapshot. Exclude free-form blockers,
 // failure reasons, engine session references and event bodies.
 const COMPLETION_STATUS: &str = r#"
-BEGIN;
 SELECT 'task',substr(task_id,1,128),substr(state,1,48),revision
 FROM runtime_tasks ORDER BY rowid DESC LIMIT 1;
 SELECT 'attempt',substr(assignment_id,1,128),substr(attempt_id,1,128),
@@ -94,7 +93,6 @@ FROM (
     WHERE task_id=(SELECT task_id FROM runtime_tasks ORDER BY rowid DESC LIMIT 1)
     ORDER BY id DESC LIMIT 25
 ) ORDER BY id DESC;
-COMMIT;
 "#;
 
 pub(super) fn exercise(channel: &Channel, root: &Path, adapter: &str, phase: &str) -> Res<()> {
@@ -215,7 +213,7 @@ pub(super) fn exercise(channel: &Channel, root: &Path, adapter: &str, phase: &st
                 Ok(native::state(home, root, channel)?.as_deref() == Some("COMPLETED"))
             })
             .map_err(|error| {
-                let status = native::query(&db, COMPLETION_STATUS)
+                let status = native::query_snapshot(&db, COMPLETION_STATUS)
                     .unwrap_or_else(|_| "store unavailable".into());
                 format!("{error}\n{status}")
             })?;

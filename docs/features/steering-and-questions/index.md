@@ -46,6 +46,16 @@ topics in the same order. Command waits follow their own receipt recovery path.
 An answer cannot clear an uncertain command effect. The scheduler checks the
 stopped attempt's receipts before it schedules a replacement.
 
+When another task is waiting for files held by a worker with an open owner
+question, Workspace can retire that worker after its turn ends. It checks for
+unsettled effects, revokes the channel and waits for confirmed shutdown before
+releasing the shared files. The original question stays available, including
+during shutdown. Once all answers are recorded, the scheduler checks the
+requested files again. The replacement brief includes source references for
+each question and answer, even outside the recent decisions preview. The
+worker must read the current file through its new channel before using
+`project_edit`. A stale digest requires a new read and a revised edit.
+
 An older store may still contain an open question after a replacement worker
 reported a result. Workspace shows that question as superseded and excludes it
 from pending decisions and owner waits. The scheduler cancels the obsolete
@@ -127,13 +137,13 @@ The runtime records owner questions submitted by a coordinator or worker. A revi
 
 ### Technical questions decided by the runtime
 
-The coordinator's `user_question_request` (single question or each member of a `questions` batch) accepts the optional `decision_kind: "technical"`. It marks a purely technical or process choice, such as whether to run a full test suite, retry, keep both versions of a conflicting file or re-route work, that carries the coordinator's own recommended option. The runtime applies that option without opening an owner question, records `OWNER_QUESTION_DECIDED_BY_RUNTIME` (question, options, chosen option and position, reason `technical_decision_recommended_option`, whether the task is Automatic, revision and request key) so the owner sees the decision and its reason in the task's events, and returns it to the coordinator in the same call (`outcome: decided_by_runtime`, or `decided_by_runtime` beside the batch receipt). The task keeps its state; an Automatic task therefore never stops for such a question. In a batch only the remaining members are asked, together, as one batch and one notification. A question whose text, description or options mention credentials, secrets, tokens, sudo, deletion, paid or production actions, deployment, consent or permission, or Cortex private state is never decided this way, whatever the coordinator declared: it is asked. Skill proposals, scope reductions and owner actions are never decided this way either. A second coordinator question cannot open while one is pending (the task is waiting for the owner), and an exact repeat of an answered question returns the owner's earlier answer. A worker's `ask_question` (single or each batch member) accepts the same optional `decision_kind: "technical"`. When every member is marked and carries the worker's recommended option and none trips the same safety-wording guard (one guard shared by both paths), the runtime applies the recommendations before any consultation, records one `OWNER_QUESTION_DECIDED_BY_RUNTIME` event per question (with `asked_by: worker`) and returns `status: decided_by_runtime` with the chosen answers to the worker; a retry with the same request key replays that receipt. Anything else (unmarked, a mixed batch, a member without a recommendation or with safety wording) takes the existing path: the coordinator is consulted first and only a product, scope or consent decision it cannot settle is asked of the owner. The coordinator's `decision_kind` description tells it to use the marker by default for technical choices. Checkout dispositions keep their existing coordinator consultation and automatic keep-both decision. If the continuation ladder leaves the coordinator unable to proceed, it must submit a recovery question through its scoped channel. The tool requires the offered action IDs and a recommendation. An empty or invalid turn leaves the request pending for another coordinator turn. When an older version opened a system recovery card, startup supersedes it and routes the blocker to the coordinator.
+The coordinator's `user_question_request` (single question or each member of a `questions` batch) accepts the optional `decision_kind: "technical"`. It marks a purely technical or process choice, such as whether to run a full test suite, retry, keep both versions of a conflicting file or re-route work, that carries the coordinator's own recommended option. The runtime applies that option without opening an owner question, records `OWNER_QUESTION_DECIDED_BY_RUNTIME` (question, options, chosen option and position, reason `technical_decision_recommended_option`, whether the task is Automatic, revision and request key) so the owner sees the decision and its reason in the task's events, and returns it to the coordinator in the same call (`outcome: decided_by_runtime`, or `decided_by_runtime` beside the batch receipt). The task keeps its state; an Automatic task therefore never stops for such a question. In a batch only the remaining members are asked, together, as one batch and one notification. A question whose text, description or options mention credentials, secrets, tokens, sudo, deletion, paid or production actions, deployment, consent or permission, or Cortex private state is never decided this way, whatever the coordinator declared: it is asked. Skill proposals, scope reductions and owner actions are never decided this way either. A second coordinator question cannot open while one is pending (the task is waiting for the owner), and an exact repeat of an answered question returns the owner's earlier answer. A worker's `ask_question` (single or each batch member) accepts the same optional `decision_kind: "technical"`. Every new worker question goes to the coordinator first. Its recommendation is evidence for the coordinator, who can answer directly within existing authority or explicitly forward a decision that requires the owner. A retry replays the recorded reply. The coordinator's `decision_kind` description tells it to use the marker by default for technical choices. Checkout dispositions keep their existing coordinator consultation and automatic keep-both decision. If the continuation ladder leaves the coordinator unable to proceed, it must submit a recovery question through its scoped channel. The tool requires the offered action IDs and a recommendation. An empty or invalid turn leaves the request pending for another coordinator turn. When an older version opened a system recovery card, startup supersedes it and routes the blocker to the coordinator.
 
 #### Technical question timeout
 
 An optional Defaults setting, Technical question timeout (whole minutes, 1 to 10080; empty is off and is the default), lets the runtime decide a technical question the owner has left unanswered. The value is stored in the Workspace's own `defaults.json` as `technical_question_timeout_minutes`, applies to every project of the machine and is read again every few seconds, so a change needs no restart.
 
-Today a question that is marked technical, carries a recommendation and passes the safety wording guard is decided when it is asked, so it never reaches the owner. The timeout is therefore a safety net, not a second decision route. It applies to exactly one kind of open question: one whose every member was declared technical, has a recommended option and passes the same guard, but was nonetheless opened for the owner. The runtime records that fact when a worker question opens (`OWNER_QUESTION_TECHNICAL_PENDING`); a coordinator question in the same position is decided at once and so is never open. Questions asked before this was recorded, unmarked questions, mixed batches (a member that is not technical or has no recommendation), and every question the guard refuses are never marked, so the setting never applies to them. Product and scope decisions, safety consents, permissions, credentials, deletion, sudo, Cortex private state, skill proposals, scope reductions and owner actions are never applied by it, whatever the setting.
+The timeout applies to a forwarded worker question only when every member was declared technical, has a recommendation and passes the safety guard. The runtime records that fact when a worker question opens (`OWNER_QUESTION_TECHNICAL_PENDING`); a coordinator question in the same position is decided at once and so is never open. Questions asked before this was recorded, unmarked questions, mixed batches (a member that is not technical or has no recommendation), and every question the guard refuses are never marked, so the setting never applies to them. Product and scope decisions, safety consents, permissions, credentials, deletion, sudo, Cortex private state, skill proposals, scope reductions and owner actions are never applied by it, whatever the setting.
 
 The first look after the setting is on records the deadline (`OWNER_QUESTION_TECHNICAL_DEADLINE`: minutes and an absolute time) in the task's event log, so a service restart keeps it and does not restart the wait. Changing the number of minutes records a new deadline counted from the next look; a changed or replaced question no longer matches its record and is never applied. When the deadline passes, one transaction answers every member with its recommended option through the same path as an owner answer and records `OWNER_QUESTION_DECIDED_BY_RUNTIME` with reason `owner_timeout`, the question, the chosen option and the minutes, so the owner finds the decision and its reason in the task's events and the task resumes as after an owner answer. The owner's own answer and this decision commit in the same single writer, so whichever commits first wins: an answer given first is kept and the runtime does nothing; after the runtime has decided, the question is closed. A paused or finished task is not decided for; its question stays open.
 
@@ -250,6 +260,10 @@ for the owner) is recorded once by its request id (`USER_STEERING`,
 `"delivery":"boundary"`) and interrupts nothing: running workers, their waits and
 channels, review, verification and the coordinator's current turn continue, and
 the task keeps its state. A worker's own open question stays open and answerable.
+For plain active prompts, the service commits admission and the final receipt
+alongside the message before replying. This receipt confirms storage. The
+coordinator wakes independently. Maintenance admissions can overlap while
+package installation and rollback still require exclusive access.
 The runtime applies the message at the next safe boundary of the coordinator's own
 work (`STEERING_APPLIED`, committed together with the return to planning) and
 hands it to the next coordinator turn (`STEERING_HANDED`):
@@ -380,18 +394,20 @@ same live handoff; newer input can start a separate turn without replaying the
 earlier one. A failed turn does not strand later input outside its handoff page.
 Unconfirmed input stays pending for the safe boundary. Once delivery is
 confirmed, Cortex checks each message for a recorded action. A plan amendment,
-a queued worker instruction or the reopening of a completed step counts only
+a queued worker instruction or a follow-up to a completed step counts only
 for the message that prompted it.
 
 For example, an owner may add an acceptance criterion to one issue after
 the worker has reported a fix. For an outcome with a `ready_action`, the
 coordinator can identify the expired evidence and explain why it no longer
-applies. If the producer has released its reservation and all dependent
-steps are still pending, Cortex returns the producer to the queue with the
-new requirement. Otherwise the change needs ordinary planning. The runtime
-records the earlier assignment and report in `OUTCOME_EVIDENCE_INVALIDATED`.
-This can leave the plan text unchanged. The ordinary coordinator does not
-receive the same request again just because there was no `PLAN_AMENDED` event.
+applies. Cortex keeps the completed step and adds a follow-up that depends
+on it. Only the affected outcome moves to the follow-up for fresh proof.
+Pending consumers wait for the follow-up as well. This requires a released
+producer, settled effects, no active provider action, and dependent steps
+that have never been claimed. Typed deliverables and changes that cannot
+meet those conditions need ordinary planning. The runtime records the
+earlier assignment, report, reason and follow-up in
+`OUTCOME_EVIDENCE_INVALIDATED` and publishes the updated plan digest.
 
 An accepted amendment to a pending step is stored with the execution plan.
 When the runtime recovers the execution after a service restart, it can dispatch

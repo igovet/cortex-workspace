@@ -734,6 +734,12 @@ fn a_different_failure_and_the_owners_steering_start_the_ladder_again() {
         assert_eq!(resume_and_plan(db, &task, 1)["strategy"], "repair");
         // Another failure has its own fingerprint and its own first rung.
         domain::stop_tx(db, &task, "coordinator_no_progress_limit")?;
+        support::coordinator_selects_strategy(
+            db,
+            &task,
+            "consult",
+            "Check the missing plan against the recorded worker scope.",
+        )?;
         assert_eq!(resume_and_plan(db, &task, 2)["strategy"], "consult");
         verification_failed(db, &task, 3);
         domain::stop_tx(db, &task, "verification_failed")?;
@@ -1196,7 +1202,7 @@ fn work_node(db: &Transaction<'_>, task: &str, revision: i64) {
 }
 
 #[test]
-fn an_incomplete_review_with_a_cross_cutting_finding_is_fixed_never_verified() {
+fn an_incomplete_review_with_an_unowned_finding_goes_to_the_coordinator() {
     let (_p, s, task) = start();
     s.write(|db| {
         db.execute(
@@ -1212,13 +1218,15 @@ fn an_incomplete_review_with_a_cross_cutting_finding_is_fixed_never_verified() {
             (&task, result.to_string()),
         )?;
         lifecycle::review::advance_tx(db, &task)?;
-        assert_eq!(domain::task_tx(db, &task)?.0, TaskState::Executing);
+        assert_eq!(domain::task_tx(db, &task)?.0, TaskState::Recovering);
         Ok(())
     })
     .unwrap();
     let requested = latest(&s, &task, "REVIEW_CHANGES_REQUESTED");
     assert_eq!(requested["fallback"], "cross_cutting_unassigned");
-    assert_eq!(requested["fixes"], json!(["_fix_1_work"]));
+    assert_eq!(requested["unowned_files"], json!(["docs/api.md"]));
+    assert_eq!(requested["report_ref"], "r5");
+    assert_eq!(requested["fixes"], json!([]));
     assert_eq!(count(&s, &task, "REVIEW_DEAD_END_ROUTED"), 0);
     assert_eq!(count(&s, &task, "REVIEW_LIMIT_DISCLOSED"), 0);
 }

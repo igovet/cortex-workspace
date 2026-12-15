@@ -1201,9 +1201,7 @@ describe("real port", () => {
       expect(receipt).toMatchObject({ ok: true, worktreeCleanupNotice: true, message: expect.stringContaining("Worktree folder was kept") });
     });
 
-    // Live N3/N4: on a native execution, Request changes and Close task reached the runtime
-    // but the saved card never reopened or closed, so the task stayed in review.
-    it("runs native owner mutations on the execution, then updates the saved card as Python does", async () => {
+    it("runs native owner mutations on the execution and updates the saved task card", async () => {
       const { s, p, asked, ready } = helper();
       await ready();
       s.answers["executions.prompt"] = () => ({outcome:"recorded",native:true});
@@ -1214,13 +1212,70 @@ describe("real port", () => {
       expect(asked.some(c=>c.op==="product.task")).toBe(false);
       expect(await p.command(envelope({type:"request_changes",taskId:"task-1",text:"Add a docstring"},"changes"))).toMatchObject({ok:true});
       expect(s.calls.filter(c => c.operation === "executions.prompt").at(-1)!.message).toMatchObject({executionId:"e",text:"Add a docstring"});
-      expect(asked.filter(c=>c.op==="product.task").map(c=>c.params)).toEqual([{action:"reopen",taskId:"task-1"}]);
+      await vi.waitFor(() => expect(asked.filter(c=>c.op==="product.task").map(c=>c.params)).toEqual([{action:"reopen",taskId:"task-1"}]));
       expect(await p.command(envelope({type:"close_task",taskId:"task-1",choice:"as_is",confirmed:true,now:1},"close"))).toMatchObject({ok:true});
       expect(s.calls.filter(c => c.operation === "executions.control").at(-1)!.message).toMatchObject({action:"close_task",confirmed:true});
       expect(asked.filter(c=>c.op==="product.task").at(-1)?.params).toEqual({action:"close",taskId:"task-1",choice:"as_is",confirmed:true});
       // The saved task's close is checked first, before the run records its resolution.
       expect(asked.filter(c=>c.op==="product.task").at(-2)?.params).toEqual({action:"close",taskId:"task-1",choice:"as_is",confirmed:true,preflight:true});
     });
+
+    it("acknowledges a recorded message while its attachment copy and reopen are pending", async () => {
+      const { s, p, ready } = helper();
+      await ready();
+      const updates: PortUpdate[] = [], effects: string[] = [];
+      const stop = p.subscribe(update => updates.push(update));
+      let finishCopy!: (reply: unknown) => void, finishReopen!: (reply: unknown) => void;
+      const copy = new Promise(resolve => { finishCopy = resolve; });
+      const reopen = new Promise(resolve => { finishReopen = resolve; });
+      const prompt = s.answers["executions.prompt"]!, machine = s.answers["machine.call"]!;
+      s.answers["executions.prompt"] = message => {
+        effects.push("prompt");
+        return prompt(message);
+      };
+      s.answers["machine.call"] = message => {
+        const { op, params } = message as { op: string; params?: { action: string } };
+        if (op === "product.message" && params?.action === "add") {
+          effects.push("copy");
+          return copy;
+        }
+        if (op === "product.task" && params?.action === "reopen") {
+          effects.push("reopen");
+          return reopen;
+        }
+        return machine(message);
+      };
+      try {
+        const attachments = [{ name: "notes.txt", mimeType: "text/plain", data: btoa("fixture") }];
+        const settle = vi.fn();
+        const sent = p.command(envelope({ type: "send_message", taskId: "task-1", text: "See notes", mode: "send_now", attachments }));
+        void sent.then(settle);
+        await vi.waitFor(() => expect(settle).toHaveBeenCalledWith(expect.objectContaining({ ok: true, outcome: "recorded" })));
+        expect(effects).toEqual(["prompt", "copy"]);
+        finishCopy({ ok: true, result: { done: true } });
+        await vi.waitFor(() => expect(effects).toEqual(["prompt", "copy", "reopen"]));
+        finishReopen({ ok: false, code: "busy", message: "The product state is locked." });
+        await vi.waitFor(() => expect(updates).toContainEqual({ kind: "refresh", projectId: "p" }));
+        expect(settle).toHaveBeenCalledTimes(1);
+        expect(effects).toEqual(["prompt", "copy", "reopen"]);
+      } finally {
+        finishCopy({ ok: true, result: { done: true } });
+        finishReopen({ ok: true, result: { done: true } });
+        stop();
+      }
+    });
+
+    it.each(["socket closed", "service_request_failed", "unknown_outcome",
+      "refused:The action or process exit could not be confirmed. Inspect the current state; do not repeat the action."])(
+      "keeps a prompt with %s unconfirmed without reopening the task card", async detail => {
+        const { s, p, asked, ready } = helper();
+        await ready();
+        s.answers["executions.prompt"] = () => { throw new Error(detail); };
+        expect(await p.command(envelope({ type: "request_changes", taskId: "task-1", text: "Use the other file" })))
+          .toMatchObject({ ok: false, outcome: "unknown_outcome" });
+        expect(asked.some(call => call.op === "product.task" && call.params?.action === "reopen")).toBe(false);
+      },
+    );
 
     it("closes only the displayed Workspace task when its execution records disagree", async () => {
       const { s, p, asked, ready } = helper();
@@ -1600,7 +1655,7 @@ describe("real port", () => {
         if (op === "product.task") { writes++; throw new Error("service_disconnected"); }
         if (op === "product.read") {
           reads++;
-          expect(params).toEqual({taskIds:["task-1"]});
+          expect(params).toEqual({taskIds:["task-1"],planSummaryOnly:true});
           return {ok:true,result:{tasks:{"task-1":{status:"ready_to_merge",result:{...result,sourceVersion},
             acceptance:{version:acceptedVersion,displayVersion:2,digest:acceptedDigest}}}}};
         }

@@ -147,7 +147,7 @@ export interface WorkspacePort {
   /** Folders on one machine for the text the owner typed. A newer search in the same session replaces the one before it. */
   searchDirectories?(request: { machineId: string; session: string; query: string; limit?: number }): Promise<DirectorySearch>;
   cancelDirectorySearch?(machineId: string, session: string): Promise<void>;
-  readTaskPlan?(taskId: string): Promise<NonNullable<TaskSession["plan"]> | null>;
+  readTaskPlan?(taskId: string, historyCursor?: number): Promise<NonNullable<TaskSession["plan"]> | null>;
   readWorkerAttempt?(taskId: string, workerId: string, attemptId?: string): Promise<Worker | null>;
   readVerificationRun?(taskId: string, runId: string | null, cursor?: string): Promise<{commands: Activity[]; nextCursor: string | null}>;
   readWorkerActivity?(taskId: string, workerId: string, cursor?: string, attemptId?: string): Promise<Pick<Worker, "activity" | "activityCursor" | "messages">>;

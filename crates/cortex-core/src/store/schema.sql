@@ -507,7 +507,7 @@ CREATE TABLE IF NOT EXISTS host_transcript (
  created_at TEXT NOT NULL,
  UNIQUE(session_id, seq)
 );
-CREATE INDEX IF NOT EXISTS host_transcript_by_session ON host_transcript(session_id, seq);
+-- Both history tables already index (session_id, seq) through UNIQUE.
 CREATE TABLE IF NOT EXISTS host_updates (
  session_id TEXT NOT NULL REFERENCES acp_host_sessions(session_id),
  seq INTEGER NOT NULL,
@@ -515,7 +515,6 @@ CREATE TABLE IF NOT EXISTS host_updates (
  created_at TEXT NOT NULL,
  UNIQUE(session_id, seq)
 );
-CREATE INDEX IF NOT EXISTS host_updates_by_session ON host_updates(session_id, seq);
 CREATE INDEX IF NOT EXISTS host_updates_by_call ON host_updates(session_id, json_extract(update_json,'$.toolCallId'), seq) WHERE json_valid(update_json);
 CREATE TABLE IF NOT EXISTS pending_questions (
  id TEXT PRIMARY KEY,

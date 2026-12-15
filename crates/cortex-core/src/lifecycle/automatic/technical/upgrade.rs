@@ -126,7 +126,9 @@ pub fn recover_targeted_decision_tx(db: &Transaction<'_>, task: &str) -> CoreRes
         return Ok(false);
     };
     let strategy = match reason {
-        "review_cycle_limit" if details["review_recovery"].is_object() => {
+        "review_cycle_limit" | review::FINDINGS_DECISION
+            if details["review_recovery"].is_object() =>
+        {
             automatic::TARGETED_REPAIR
         }
         "goal_not_met" => "reassign",
@@ -244,7 +246,7 @@ pub fn recover_targeted_decision_tx(db: &Transaction<'_>, task: &str) -> CoreRes
         }
         let current = match strategy {
             automatic::TARGETED_REPAIR => {
-                review::targeted_recovery_packet(db, task, revision)?.as_ref()
+                review::targeted_recovery_packet(db, task, revision, reason)?.as_ref()
                     == Some(&details["review_recovery"])
             }
             "reassign" => current_goal_review(db, task, revision, event, &details)?,

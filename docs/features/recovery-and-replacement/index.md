@@ -86,6 +86,22 @@ A task that is active but has no live driver and no recorded wait is found by th
 coordinator by the same technical stop and continuation; a restart finds it again from the
 store, and repeats are spaced by a backoff.
 
+## Reopened execution inputs
+
+At the transition from execution to review, a complete checkout manifest lets
+the runtime record a digest of the paths and file identities in each declared
+scope. On the first plan after reopening, the service compares a fresh complete
+manifest with that observation. A changed scope invalidates the corresponding
+execution report and its dependent results even if the submitted node is
+identical. Independent results remain available for fresh review. The event
+`REOPENED_EXECUTION_INPUTS_CHANGED` binds the old and new digests to the observation
+and reopening. The preflight and admission use the same observation for that submission.
+A previous comparison cannot supply a missing snapshot. If either manifest
+is missing or incomplete, omitted steps stay outside the new graph. Repeating
+an identical completed step returns `reopened_execution_inputs_unavailable`.
+The coordinator can submit a scoped follow-up. Current review and verification
+requirements still apply.
+
 ## Sequence
 
 Recovery checks the entire set of unsettled commands before resolving any
@@ -305,10 +321,14 @@ included, so a closed task can be deleted):
   provisioning row or channel names the task's current owner epoch (none names
   another). The evidence is the same process-table read as above, inside the
   transaction that settles: when no engine process works in the project or a
-  task's root, the attempt is settled with the same writes (observation
+  task's root, the service checks the attempt's exact channel. A missing
+  or conflicting channel, an unfinished command or an unknown command
+  outcome keeps the slot reserved. A receipt from another worker cannot
+  release it, even with the same request key. Once the outcomes are known,
+  the attempt is settled with the same writes (observation
   `no_engine_process`) and one `NATIVE_PROCESS_SETTLED` event with evidence
   `unconfirmed_exit_and_no_engine_process_in_project`. Nothing is signalled,
-  killed or relaunched. While a candidate process exists nothing changes and
+  killed or relaunched. While a candidate process exists the slot stays reserved and
   the re-check backs off (15 seconds, doubling to 10 minutes; a changed set of
   such attempts is checked at once). The deadline stays owed until a scan
   advances or settles it. A pass that succeeds but began before the deadline
@@ -321,6 +341,17 @@ included, so a closed task can be deleted):
   (stopped with no recorded reason, or held for an unconfirmed process exit)
   records an `AUTOMATIC_CONTINUATION` with reason `native_process_exit_settled`.
   Effects with an unknown outcome are then re-verified, never replayed.
+- **Duplicate session during dispatch.** When `session_already_provisioned`
+  stops a task, the live check also considers a bound `ready` session from
+  before the stop. Its channel, reservation, assignment, attempt and current
+  owner epoch must agree. The service waits for the task driver to finish,
+  checks the same process evidence and requires known command outcomes for
+  that channel. It revokes the channel and releases the slot together. A
+  session still starting remains fenced. For this stop and
+  `native_shutdown_unconfirmed`, the first check after 15 seconds of
+  unresolved waiting records `NATIVE_EXIT_RECHECK_TIMEOUT` once for the
+  continuation. Workspace displays the delay while the service keeps
+  checking. The deadline grants no permission to repeat commands.
 - **Never started by the retired Python host.** A `failed` or `in_progress`
   worker row with no engine session and no process record, whose capacity that
   host had already released (or, for `failed`, never reserved), is settled

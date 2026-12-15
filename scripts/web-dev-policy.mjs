@@ -12,8 +12,9 @@ const liveMachineActions = new Set(["product.task","product.sprint","settings.as
 // engine installs, OpenCode onboarding and anything that handles a token or an allow-list stay refused.
 const liveConfigActions = new Set(["profile","project_profile","apply_default_preset","apply_preset_differences","dismiss_preset_review","reset_default_preset","refresh"]);
 
-export function createPolicy(live) {
+export function createPolicy(live, lunaOnly = false) {
   function allowed(op, message) {
+    if (lunaOnly && op === "machine.call" && ["config.action", "settings.assistant"].includes(message?.op)) return false;
     if (live && op === "machine.call" && liveMachineActions.has(message?.op)) return true;
     if (live && op === "machine.call" && message?.op === "config.action" && liveConfigActions.has(message?.params?.action)) return true;
     if (live && liveDirect.has(op)) return true;
@@ -25,5 +26,17 @@ export function createPolicy(live) {
   }
   // The service socket method an allowed operation is sent as.
   function method(op) { return direct.has(op) || (live && liveDirect.has(op)) ? op : "workspace"; }
-  return { allowed, method };
+  async function dispatch(op, message, rpc) {
+    if (!allowed(op, message)) {
+      // Only a refusal before dispatch can promise that nothing was sent.
+      // The machine client understands its normal structured refusal.
+      if (op === "machine.call") return {
+        ok: false, code: "unsupported",
+        message: "This action is unavailable in Web Dev. Nothing was sent.",
+      };
+      throw Error("web_dev_operation_refused");
+    }
+    return rpc(method(op), message);
+  }
+  return { allowed, method, dispatch };
 }

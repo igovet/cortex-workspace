@@ -1,14 +1,19 @@
-# Format migration, upgrade and rollback (ACP format 12)
+# Project storage format migration and recovery
 
-> Status: rewritten for the Rust store on 2026-11-16. The former Python migration tool (`scripts/cortex_migrate.py` with its `plan`, `migrate` and `rollback` actions) and its tests were removed; the behavior below is what `crates/cortex-core/src/store/migration.rs` and its tests (`crates/cortex-core/tests/migration.rs`, `migration_parity.rs`) implement. Statements without a source path are unverified until reviewed.
-
-Each project's SQLite format migration applies to `cortex.sqlite3`, its access and connection locks, and the compatibility of the records read from that database. [Storage relocation](storage.md#where-the-database-lives-and-how-it-moves) moves eligible project-local storage to the private home state root. The older `<project>/.codex/cortex` root is detected separately.
+Project format upgrades run under the store's access and connection locks.
+[Storage relocation](storage.md#where-the-database-lives-and-how-it-moves) moves
+eligible project-local storage to the private home state root. The older
+`<project>/.codex/cortex` root is detected separately.
 
 User `routing-profiles.json` is separate from this SQLite format. Its JSON `format` is read as 1 or 2: format 1 is normalized to the format-2 shape in memory without touching the file, and the first change that writes the file keeps a private byte-identical backup of the format-1 original (`crates/workspace-service/src/config_read_model/profiles.rs`, `parse_profiles`). Any other `format` fails closed (`unsupported_profiles_format`) in the owner management API. An older runtime ignores that file but continues to read the last profile materialized into user `routing.json`. No project profile migration exists.
 
 ## Compatibility and current format
 
-Current stores use `PRAGMA user_version=12` and the application id 1129467218. Format 12 is the ACP-only storage format: source provenance (`source_turns`, `source_resets`), task reports, orchestration state, work graph, candidates, checks and the other additive ACP tables are retained; the retired Codex-plugin hook tables (`hook_events`, `hook_pending_sources`, `hook_hints`, `hook_agent_bindings` and `hook_command_sessions`) are absent.
+Active Workspace stores use `PRAGMA user_version=13` and application ID
+1129467218. Core also supports direct opens of format 12, where runtime state
+resides in SQLite. Format 12 retained source provenance (`source_turns`,
+`source_resets`), orchestration state, reports, work graph, candidates and checks
+when the five retired Codex-plugin hook tables were removed.
 
 Format 11 is accepted only as a migration input and may contain the old hook tables. **Format 10 is not accepted**: the Rust store refuses it (and any other unknown application id or version) with `unsupported_storage`; the former Python tool's `10 -> 12` path was removed with it and has no replacement. The format-11 input includes projects written by the retired Python runtime. Format 11 upgrades to 12 automatically:
 
@@ -19,18 +24,74 @@ Format 11 is accepted only as a migration input and may contain the old hook tab
 - If any step before commit fails (including schema validation), the SQLite transaction rolls back and the main database is left unchanged; the backup is **not** copied over the live database on this path. Because the backup is created and verified before the transaction starts, a refusal after that point can leave the backup behind in `.migration-backups/`. The digest is computed for the `format_history` row; comparing it with an expected digest happens only in the explicit offline restore below, where a mismatch is reported as `migration_backup_invalid`. A crash before commit leaves the live database untouched (SQLite rolls back its own uncommitted transaction on the next open); a crash after commit leaves a fully upgraded, `format_history`-recorded store. No half-applied schema is ever left live and used.
 - `OpenMode::InspectImmutable` (and `LiveReadOnly`) never migrate: on a format-11 database they report `legacy_storage_migration_required` and write nothing. There is no separate `plan` operation; the read-only inspection above is the supported way to see that a store needs the upgrade, and a normal writable open performs it.
 
-Every later ACP metadata addition remains an independent, self-healing, all-or-nothing optional table group on top of format 12:
+Format-12 additive metadata remains organized in optional table groups:
 
 - Every normal writable `OpenMode::Initialize` open runs the complete `CREATE TABLE IF NOT EXISTS ...` schema script, so a pre-existing store simply gains whichever groups it predates, with zero rows, and no version bump is ever required for this. Non-initializing inspection opens never repair schema or backfill rows; see [storage inspection](storage.md). A nonempty WAL is refused by `InspectImmutable`, not ignored. Live runtime validation (`OpenMode::RuntimeValidate`, and `LiveReadOnly`) instead shares the access lock and reads committed WAL data, allowing SQLite sidecar housekeeping but never installing schema or migrating a legacy format.
 - The optional-group layout is enumerated in `crates/cortex-core/src/store/groups.json` and `columns.json`; opening a store where a group is present only partly refuses with `partial_storage_schema`, and a table missing expected columns with `incomplete_storage_schema`.
 
 A store file that does not exist yet is created `O_EXCL` with mode 0600; Initialize never opens an existing database with a plain descriptor, because closing it would drop the process's POSIX locks, including those of live SQLite connections, and let another process delete the live WAL/SHM and corrupt the store (see `create_private_database` in `crates/cortex-core/src/store/locks.rs`).
 
+## Workspace cutover to format 13
+
+The Workspace executor converts the store before starting recovery. The
+converter in `crates/cortex-core/src/store/file_state/migrate.rs` keeps a
+mode-0600 logical backup under `.migration-backups/cortex.sqlite3.format12-<id>.bak`
+for a populated store. The SQLite backup API includes committed WAL data.
+The converter verifies the backup's schema, integrity and foreign keys, syncs
+it, and records its SHA-256 digest in the migration history.
+Retries use a single staging file. A retained backup is reused only when its
+SHA-256 matches the new verified SQLite copy. Distinct backups are preserved.
+
+Some older databases contain retired access mode, consent, instruction bundle,
+delivery and session skill path tables. Before moving conversation bodies,
+the converter checks that the remaining tables match the current projection.
+It preserves the retired tables as typed records in the private store at
+`legacy-format12-<sha256>.jsonl`, syncs the archive and verifies its digest.
+Unknown extra tables prevent the conversion. The archive is historical data
+and does not participate in live permission or session decisions.
+
+The conversion validates existing conversation journal references and verifies
+eligible conversation bodies written to journal files. A retry reuses complete
+journal records whose session, sequence, kind and body match current inline
+SQLite rows. The converter records a random generation ID in a private pending
+marker before writing and syncing the JSONL snapshot. It verifies the snapshot
+by rebuilding a separate SQLite projection and its conversation index from
+the logical rows. The disposable index requires no store-format migration.
+An exclusive SQLite commit installs the
+format-13 selector and removes the old state tables. Before this commit SQLite
+owns the live records, and a retry replaces only the unselected generation
+identified by the pending marker. After this commit the selected generation owns
+the live records. An interrupted vacuum or WAL truncation resumes on the next
+initializing open. The converter removes the pending marker after cleanup succeeds.
+
+Keep the complete private store together, including the selector, transaction
+files, journals, reports and referenced outputs. An internal SQLite migration
+backup contains references when the earlier store already kept conversation
+bodies outside SQLite. It is not a complete copy of the project history.
+A rollback to a build predating format 13 requires a complete compatible
+pre-upgrade copy. See [Workspace format 13](storage.md#workspace-format-13).
+
+Task segments extend format 13 without changing its SQLite version. The
+current runtime replays existing inline transactions and ignores unfinished
+appends beyond the published head. A pre-segment build cannot open a
+generation once its published head includes a task-segment reference. To
+return to that build, use a complete compatible copy taken before the
+upgrade. Restoring that copy also returns the history to its recorded point.
+
+Numbered activity slots also extend format 13 without changing its SQLite
+version. New generations enable them in their `head`. An initializing
+open validates an existing generation and enables slots under exclusive
+store access. Read-only opens can still read older heads. A task-history
+writer that encounters a head without slots returns `slot_upgrade_required`.
+Older builds that reject the new head field require a compatible copy from
+before slots were enabled, even if the current slot tail is empty.
+See [Workspace format 13](storage.md#workspace-format-13).
+
 ## Offline restore (library only)
 
 `migration::restore` (`crates/cortex-core/src/store/migration.rs`) is the offline rollback primitive. **No shipped command exposes it**: the former `cortex_migrate rollback` CLI was removed, and the function is called only by the crate's tests. It requires `access_stopped` and `confirm` (refusing with `migration_requires_stopped_access` or `rollback_requires_confirmation`), the caller-supplied expected SHA-256 of the backup, and an owner-private backup file in an owner-private directory. It takes the same exclusive `.access.lock` and `.connections.lock`, copies the exact backup bytes to a private temporary file and verifies that the digest matches (`migration_backup_invalid` otherwise), that the application id and format (11 or 12) are accepted (`rollback_backup_incompatible` otherwise), and that integrity and project identity checks pass. It checkpoints the current database, removes stale sidecars, atomically renames the verified copy over `cortex.sqlite3` and appends one JSON line to `rollback.log`. It never touches Markdown, drafts, engine state or accounts, and it never merges or replays work done after the backup. A crash before the rename leaves the live database untouched (a stray `.rollback-*.tmp` is removed at the start of the next attempt); the rename itself is atomic.
 
-Restoring a format-11 backup yields a project-local store that requires the
+This primitive predates format 13. Restoring a format-11 backup yields a project-local store that requires the
 upgrade again (`legacy_storage_migration_required` for a non-initializing open).
 The primitive refuses a relocated database or its checkout marker with
 `relocated_store_restore_unsupported`. Stores live only in the channel's state
@@ -40,7 +101,8 @@ root; see [project history lives only in the state root](storage.md#project-hist
 
 The Workspace service opens older projects through fenced writable store initialization:
 
-- **Format 11:** the writable `Initialize` open performs the verified upgrade above (private backup, validation before commit; a failure rolls back and leaves the main database unchanged; a migration that fails schema validation does not copy the private backup back over the main database, and the backup may remain).
+- **Format 11:** writable `Initialize` upgrades it to 12 with a verified
+  backup before the Workspace executor performs the format-13 cutover.
 - **Python-era tasks:** a project that still contains tasks last written by the Python runtime is no longer refused. It opens through the shared fenced recovery/adoption (scheduler and Core lifetime fences, a separate host-transfer event, epoch advance, old channels revoked). Unsettled effects, legacy command/check starts and claimed answer deliveries stay unknown and are **not replayed**; a terminal result remains readable. Continuing an old task is intentionally not supported (a product decision): new work starts as a new task.
 - **Project already registered under another ID:** if the project root is already registered (for example by an earlier Workspace version) under a different project ID, the service resolves that record by canonical root and the authenticated local user and reuses it; no duplicate row is created and no client-supplied ID is trusted. A record for the same root owned by a different user, or an ID collision with another root, is still refused with `project_context_conflict`.
 - **Refusals are explained.** Storage failures carry a human-readable `message` plus a stable `reason` (and `retryable`) in the error `data`; Core exposes the same pair as `CoreError::storage_diagnostic()` (`crates/cortex-core/src/store/diagnostic.rs`). An exact kernel `EROFS` or SQLite read-only failure keeps the machine reason `storage_unavailable` but explains that writable initialization cannot proceed until the filesystem is remounted read-write; permission and I/O failures remain on the generic guidance. Stable reasons: `unsupported_storage` (format 10 gets its own text: a retired Python format this release cannot open or upgrade; keep the original files and use a matching historical release on a copy or a verified backup; other unknown formats get a separate text), `legacy_storage_migration_required` (non-initializing open of format 11), `legacy_storage_root_detected`, `partial_storage_schema`, `incomplete_storage_schema`, `project_storage_mismatch` (the database belongs to a different project path) and `busy` (the only retryable one). A non-initializing open that refuses format 11, or an open that refuses an unknown format, does not migrate the store or create a migration backup. A format-11 upgrade refused by schema validation rolls back without rewriting the main database, but the backup created just before it may remain.

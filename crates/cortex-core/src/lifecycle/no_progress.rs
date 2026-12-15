@@ -1,11 +1,8 @@
 //! The no-progress guard for failed runtime verification.
 //!
-//! A failed verification normally sends the task back to planning. When the same
-//! check fails again on the very same project state, another plan cannot change the
-//! outcome (the check waits for something outside the task, or the work does not touch
-//! what it tests), and every extra cycle only spends workers, reviews and verification
-//! runs. The runtime therefore decides, from its own records and never from model
-//! prose, when to stop replanning and pause the task itself with its report:
+//! Stop ordinary replanning when a verification failure repeats. The runtime
+//! records the evidence and permits one coordinator-selected change of strategy.
+//! On exhaustion it pauses with a report, without asking for permission to retry.
 //!
 //! - `same_state`: the failing commands and failure scenarios equal those of an earlier
 //!   failed verification since the owner's last input and both runs observed the same
@@ -27,11 +24,7 @@
 //!
 //! A `failure_key` never takes part: it changes with every plan. Detection records
 //! `VERIFICATION_NO_PROGRESS` and stops the task through the `verification_no_progress`
-//! stop, which the runtime ends at once with its own pause and report
-//! (`runtime_pause`); no consultation and no owner question. The owner's Resume runs
-//! exactly one more cycle (the earlier failures stay in the window); a message is new
-//! steering and starts a new window. [`ACTIONS`] remain the answers of a guard question
-//! an earlier version left open.
+//! stop. [`ACTIONS`] remain the answers of a guard question an earlier version left open.
 use super::{domain, event_tx};
 use crate::CoreResult;
 use rusqlite::{Connection, Transaction};
@@ -48,7 +41,7 @@ pub const ACTIONS: [&str; 3] = ["pause", "retry_once", "close_as_is"];
 /// Consecutive failed verifications with the same commands and scenarios after which the
 /// runtime stops replanning, however the checkout digest moved. It is the backstop for a
 /// project state the runtime cannot compare; it leaves the strategy ladder (three direct
-/// repairs, then its first rung) its turn before the owner is asked.
+/// repairs, then its first rung) its turn before a change of strategy is required.
 pub const MAX_CYCLES: usize = 5;
 /// Failed verifications, drawn from at most [`MAX_SET_SIGNATURES`] distinct failure
 /// signatures that each repeat, after which the runtime stops replanning.
@@ -358,7 +351,7 @@ pub fn detect(db: &Connection, task: &str, current: i64) -> CoreResult<Option<Va
 
 /// Check the verification failure `failure_event` and, on a repeat, stop replanning:
 /// record `VERIFICATION_NO_PROGRESS` and raise the `verification_no_progress` stop,
-/// which asks the owner. Returns whether the guard stopped the task; the caller then
+/// which requires a changed strategy. If the guard fired the caller
 /// plans nothing.
 pub fn guard_tx(db: &Transaction<'_>, task: &str, failure_event: i64) -> CoreResult<bool> {
     let Some(evidence) = detect(db, task, failure_event)? else {

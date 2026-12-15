@@ -52,7 +52,7 @@ fn broadcast_identity(
 
 struct Entry {
     project: String,
-    reader: ProjectionReader,
+    reader: Arc<ProjectionReader>,
     subscription: cortex_core::events::Subscription,
 }
 type ReaderSlot = Arc<AsyncMutex<Option<Entry>>>;
@@ -159,6 +159,24 @@ fn key(root: &std::path::Path) -> io::Result<ProjectKey> {
 fn reader_key(key: &ProjectKey) -> (ProjectKey, PathBuf) {
     (key.clone(), key.checkout_root().to_owned())
 }
+
+fn board_store(root: &std::path::Path, reader: Option<Arc<Store>>) -> io::Result<Arc<Store>> {
+    project_guard::check(root)?;
+    let key = key(root)?;
+    if let Some(reader) = reader {
+        // The store is shared by linked checkouts, but the board is checkout-scoped.
+        if reader.key().checkout_root() != key.checkout_root() {
+            return Err(failure("project_storage_mismatch"));
+        }
+        reader.validate_live_binding(key).map_err(err)?;
+        Ok(reader)
+    } else {
+        Store::open_waiting(key, OpenMode::LiveReadOnly)
+            .map(Arc::new)
+            .map_err(err)
+    }
+}
+
 impl Registry {
     // Call under Service::state so removal invalidates even a queued initial query.
     fn registration(&self, project: &str) -> io::Result<Arc<ProjectRegistration>> {
@@ -213,7 +231,7 @@ impl Registry {
         project: String,
         registration: Arc<ProjectRegistration>,
         events: broadcast::Sender<Value>,
-        mut read: impl FnMut(&ProjectionReader) -> cortex_core::CoreResult<T>,
+        mut read: impl FnMut(&Arc<ProjectionReader>) -> cortex_core::CoreResult<T>,
     ) -> io::Result<T> {
         // Conversation pages and task facts answer the owner's screen: read at the session's
         // disk priority, not the level the service unit gives task processes (`io_priority`).
@@ -250,7 +268,8 @@ impl Registry {
                 .key()
                 .home_directory()
                 .filter(|home| home == &store.key().directory());
-            let reader = ProjectionReader::new(store, project.clone(), actor()).map_err(err)?;
+            let reader =
+                Arc::new(ProjectionReader::new(store, project.clone(), actor()).map_err(err)?);
             let reply = consistent_read(|| read(&reader)).map_err(err)?;
             let (generation, high) = reader.stream_position().map_err(err)?;
             let subscription = reader.subscribe(&generation, high).map_err(err)?;
@@ -528,6 +547,30 @@ mod poller_tests;
 #[cfg(test)]
 mod startup_reads {
     use super::*;
+
+    #[test]
+    fn board_store_reuses_bound_reader_and_opens_without_one() {
+        use cortex_core::store::executor::StoreExecutor;
+
+        let scratch = crate::tool_path::tests::Scratch::new("board-reader");
+        let root = scratch.dir("project").canonicalize().unwrap();
+        project_guard::reserve(&root).unwrap();
+        let executor = StoreExecutor::open_workspace(key(&root).unwrap()).unwrap();
+        let reader = executor.screen_reader().unwrap();
+
+        let active = board_store(&root, Some(reader.clone())).unwrap();
+        assert!(Arc::ptr_eq(&active, &reader));
+        let fallback = board_store(&root, None).unwrap();
+        assert_eq!(fallback.key().database(), reader.key().database());
+        assert!(!Arc::ptr_eq(&fallback, &reader));
+
+        let other = scratch.dir("other-project").canonicalize().unwrap();
+        assert_eq!(
+            board_store(&other, Some(reader)).err().unwrap().to_string(),
+            "project_storage_mismatch"
+        );
+    }
+
     #[test]
     fn retries_snapshot_races_but_never_hides_persistent_or_policy_failures() {
         let mut calls = 0;
@@ -613,7 +656,7 @@ impl Service {
 
     pub async fn native_board_snapshot(&self, params: Value) -> io::Result<Value> {
         use crate::machine::native::board_snapshot::{observations, release_folders, SavedProduct};
-        use cortex_core::{projections::board_snapshot, CoreError};
+        use cortex_core::CoreError;
         let request = workspace_protocol::core::decode_native_query(
             &serde_json::to_vec(&params).map_err(|_| failure("invalid_request"))?,
         )
@@ -631,14 +674,19 @@ impl Service {
             .acquire_owned()
             .await
             .map_err(|_| failure("service_stopping"))?;
+        let reader = self
+            .state
+            .lock()
+            .await
+            .native
+            .get(&project)
+            .and_then(|runtime| runtime.host.executor.screen_reader());
         let (store, folders) = {
             let root = root.clone();
             let project = project.clone();
             tokio::task::spawn_blocking(move || {
                 let _disk = cortex_core::io_priority::raised();
-                project_guard::check(&root)?;
-                let store =
-                    Store::open_waiting(key(&root)?, OpenMode::LiveReadOnly).map_err(err)?;
+                let store = board_store(&root, reader)?;
                 let folders = release_folders(&store, &project).map_err(err)?;
                 Ok::<_, io::Error>((store, folders))
             })
@@ -664,29 +712,27 @@ impl Service {
             let project = read_project;
             for _ in 0..3 {
                 let saved = SavedProduct::read(&state_directory, &project).map_err(err)?;
-                let position = |poll: bool| {
+                let current_reader = || {
                     host.projected(
                         root.clone(),
                         project.clone(),
                         registration.clone(),
                         events.clone(),
-                        |reader| {
-                            if poll {
-                                reader.poll()?;
-                            }
-                            reader.stream_position()
-                        },
+                        |reader| Ok(reader.clone()),
                     )
                 };
-                let (generation, high) = position(true)?;
-                let (reply, product) = match board_snapshot(
-                    &store,
-                    &project,
-                    &actor(),
-                    generation.clone(),
-                    high,
-                    |db| saved.project(db, &store, &state_directory, &project, &sources, &branches),
-                ) {
+                let reader = current_reader()?;
+                let (reply, product) = match reader.board_snapshot(&store, |db, pending| {
+                    saved.project(
+                        db,
+                        &store,
+                        &state_directory,
+                        &project,
+                        &sources,
+                        &branches,
+                        pending,
+                    )
+                }) {
                     Err(error) if error.code() == "snapshot_expired" => continue,
                     result => result.map_err(err)?,
                 };
@@ -694,7 +740,9 @@ impl Service {
                 product["hasGit"] = json!(has_git);
                 // Registration removal or a replaced generation while projecting
                 // invalidates the response even if its database read completed.
-                if position(false)?.0 != generation {
+                if !Arc::ptr_eq(&reader, &current_reader()?)
+                    || reader.stream_position().map_err(err)?.0 != reply.generation
+                {
                     continue;
                 }
                 return Ok(workspace_protocol::read::BoardSnapshotReply {

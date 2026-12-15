@@ -6,7 +6,6 @@ use super::{
     domain, request_tx,
 };
 use crate::{
-    error::refuse,
     ownership::{self, OwnerEpoch},
     store::executor::StoreExecutor,
     CoreResult, TaskState,
@@ -29,8 +28,6 @@ pub enum RuntimeAction {
     StartReview { assignment: String },
     RecordResult { assignment: String, result: Value },
     RecordVerification { receipt_keys: Vec<String> },
-    SubmitAnswer { text: String },
-    SubmitSynthesis { text: String },
     Complete,
 }
 pub struct RuntimeRequest {
@@ -92,18 +89,6 @@ pub fn execute_tx(db: &Transaction<'_>, r: &RuntimeRequest) -> CoreResult<Value>
                     return Ok(
                         json!({"passed":completion::record_verification_tx(db,t,receipt_keys,e)?}),
                     )
-                }
-                RuntimeAction::SubmitAnswer { text } => completion::submit_answer_tx(db, t, text)?,
-                RuntimeAction::SubmitSynthesis { text } => {
-                    if domain::task_tx(db, t)?.0 != TaskState::Reconciling || text.trim().is_empty()
-                    {
-                        return refuse("synthesis_not_expected");
-                    }
-                    db.execute(
-                        "UPDATE runtime_tasks SET synthesis=? WHERE task_id=?",
-                        (text, t),
-                    )?;
-                    super::event_tx(db, t, "SYNTHESIS_SUBMITTED", json!({"text":text}))?;
                 }
                 RuntimeAction::Complete => completion::complete_tx(db, t, e)?,
                 RuntimeAction::Pause { .. } => unreachable!(),

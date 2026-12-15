@@ -101,12 +101,16 @@ defect reaches ordinary planning with the exact reason and required path while
 independent work completes. The Core `obstacles` handoff tests also cover the
 provenance and scope of repairs created by independent review.
 
+Core's `outage_handoff_waits_for_the_failed_assignments_capacity_to_settle`
+test checks that the exact failed assignment's unreleased reservation blocks
+handoff admission while a reservation on an independent assignment does not.
+
 `native_desktop -- compacted-wait-probe` drives two no-paid worker wakes,
 one for an owner answer and one for a command receipt. The peer sends completed
 compaction metadata on each wake and requires a fresh capsule on the following
 prompt. The store records one delivery and a result from the same attempt.
 
-The runtime wait projections run through a real service restart: `native_desktop -- waits-restart-handoff-probe` (the coordinator's handoff turn stays open while the producer's branch and its dependent wait; a started handoff is not replayed after the restart and ends its wait with its one recorded fallback) and `-- waits-restart-outage-probe` (a supported host is unreachable, so the producer's branch waits for a scheduled recheck that survives the restart unchanged). Each reads the task through the service's own `tasks.get`, `tasks.page` and `tasks.board` replies before the restart, after it, and after the owner closes the task, requires the board and the task pages to carry the same waits as the detail (the window never reads the detail), and, with `CORTEX_WAITS_RESTART_EVIDENCE` naming a directory, writes the replies to `waits-restart-<variant>.json`. `packages/workspace-ui/test/orchestration-owner-view.test.tsx` reads those recorded replies through the real port and checks that future-wait cards stay absent when the same variable is set; without it those two tests are skipped, which the release record reports as not run.
+The runtime wait projections run through a real service restart: `native_desktop -- waits-restart-handoff-probe` (the coordinator's handoff turn stays open while the producer's branch and its dependent wait; an already-started handoff is not replayed after restart and ends through its recorded fallback) and `-- waits-restart-outage-probe` (a supported host is unreachable, so the producer's branch waits for a scheduled recheck that survives the restart unchanged). Each reads the task through the service's own `tasks.get`, `tasks.page` and `tasks.board` replies before the restart, after it, and after the owner closes the task, requires the board and the task pages to carry the same waits as the detail (the window never reads the detail), and, with `CORTEX_WAITS_RESTART_EVIDENCE` naming a directory, writes the replies to `waits-restart-<variant>.json`. `packages/workspace-ui/test/orchestration-owner-view.test.tsx` reads those recorded replies through the real port and checks that future-wait cards stay absent when the same variable is set; without it those two tests are skipped, which the release record reports as not run.
 
 `native_desktop -- stage-steering-restart-probe` sends “Сделай только для stage”
 once during execution. The no-paid coordinator amends only the pending stage.

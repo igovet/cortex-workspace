@@ -410,22 +410,27 @@ fn runtime_context(root: &Path, project: &str, task: &str, out: &mut String) -> 
             };
             // Newest first, the coordinator's own rows only (as its conversation page shows them).
             let mut rows = db.prepare(
-                "SELECT kind,text,message_id FROM host_transcript WHERE session_id=?
+                "SELECT kind,text,message_id,seq FROM host_transcript WHERE session_id=?
                  AND kind IN ('user_message','agent_message') AND text IS NOT NULL ORDER BY seq DESC LIMIT 200",
             )?;
-            let messages: Vec<(String, String)> = rows
+            let rows = rows
                 .query_map([&session], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?))
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, i64>(3)?))
                 })?
-                .collect::<std::result::Result<Vec<_>, _>>()?
-                .into_iter()
-                .filter(|(_, text, id)| {
-                    !text.trim().is_empty()
-                        && !id.as_deref().and_then(|i| i.split_once(':')).is_some_and(|(a, _)| workers.contains(a))
-                })
-                .take(MAX_MESSAGES)
-                .map(|(kind, text, _)| (kind, text))
-                .collect();
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let mut messages = Vec::new();
+            for (kind, text, id, seq) in rows {
+                if id.as_deref().and_then(|i| i.split_once(':')).is_some_and(|(a, _)| workers.contains(a)) {
+                    continue;
+                }
+                let text = cortex_core::store::journal::resolve(db, &session, seq, "text", text)?;
+                if !text.trim().is_empty() {
+                    messages.push((kind, text));
+                    if messages.len() == MAX_MESSAGES {
+                        break;
+                    }
+                }
+            }
             let facts = current_facts(db, &runtime, state.as_deref(), &mut capsule)?;
             let answers = cortex_core::recovery_context::owner_answers(db, &runtime)?;
             Ok((facts, capsule, messages, answers))

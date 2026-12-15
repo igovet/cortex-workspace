@@ -3,23 +3,29 @@ use super::{
     worker_history::{at, bytes, detail, dump, py_str},
     workers::{object, query, route_label, truthy},
 };
-use cortex_core::{CoreError, CoreResult};
+use cortex_core::{store::journal, CoreError, CoreResult};
 use rusqlite::Connection;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 const STEP: &str = "Workspace step: ";
-/// A call's newest retained updates up to a row, and its first one, through the store's
-/// `host_updates_by_call` index (its `json_valid` condition is what lets SQLite use it).
-/// Through the session index alone every tool row walked all earlier updates of the session,
-/// and one malformed update among them failed the whole page.
-const PRIOR_SQL: &str = "SELECT update_json FROM host_updates WHERE session_id=? AND seq<=? AND json_valid(update_json) AND json_extract(update_json,'$.toolCallId')=? ORDER BY seq DESC LIMIT 100";
-const FIRST_SQL: &str = "SELECT update_json FROM host_updates WHERE session_id=? AND seq<=? AND json_valid(update_json) AND json_extract(update_json,'$.toolCallId')=? ORDER BY seq LIMIT 1";
 fn digest(v: &Value) -> String {
     format!("{:x}", Sha256::digest(v.to_string().as_bytes()))
 }
 fn invalid<T>() -> CoreResult<T> {
     Err(CoreError::Refused("coordinator_invalid_cursor"))
+}
+fn update_body(db: &Connection, session: &str, row: &Value) -> CoreResult<String> {
+    let Some(seq) = row["seq"].as_i64() else {
+        return invalid();
+    };
+    journal::resolve(
+        db,
+        session,
+        seq,
+        "update",
+        row["update_json"].as_str().unwrap_or("").to_owned(),
+    )
 }
 fn hidden(v: &Value) -> bool {
     let name = v
@@ -205,6 +211,7 @@ fn page(
     runtime: &Value,
 ) -> CoreResult<Value> {
     let binding = digest(&json!([project, task, session, 100]))[..24].to_owned();
+    let session_id = session.as_str().unwrap_or_default();
     // The coordinator page holds only the coordinator's own rows: a row whose identity
     // (`{attempt}:…` message id or tool call id) names a worker attempt of this task is
     // that worker's, read on its own page. Unprefixed rows and older stores stay here.
@@ -229,7 +236,9 @@ fn page(
     })
     .to_string();
     let maximum: i64 = db.query_row(
-        &format!("SELECT coalesce(max(seq),-1) FROM ({sql}) WHERE {OWN}"),
+        &format!(
+            "SELECT coalesce((SELECT seq FROM ({sql}) WHERE {OWN} ORDER BY seq DESC LIMIT 1),-1)"
+        ),
         rusqlite::params![session.as_str(), session.as_str(), attempts],
         |r| r.get(0),
     )?;
@@ -280,24 +289,27 @@ fn page(
         let Some(sequence) = seq.checked_add(1).filter(|s| *s > 0) else {
             return invalid();
         };
-        if cortex_core::projections::is_legacy_language_notice(
-            row["kind"].as_str().unwrap_or_default(),
-            row["text"].as_str(),
-        ) {
+        let row_kind = row["kind"].as_str().unwrap_or_default();
+        let mut body = row["text"].as_str().map(str::to_owned);
+        if matches!(row_kind, "agent_message" | "user_message") {
+            body = body
+                .map(|text| journal::resolve(db, session_id, seq, "text", text))
+                .transpose()?;
+        }
+        if cortex_core::projections::is_legacy_language_notice(row_kind, body.as_deref()) {
             consumed = seq;
             continue;
         }
-        let mut kind = if row["kind"] == "user_message" {
+        let mut kind = if row_kind == "user_message" {
             "user"
         } else {
             "assistant"
         };
-        let mut body = row["text"].as_str().map(str::to_owned);
         let mut selected = None;
         let mut status = Value::Null;
-        if row["kind"] == "update" {
-            let mut update: Value = serde_json::from_str(row["update_json"].as_str().unwrap_or(""))
-                .unwrap_or(Value::Null);
+        if row_kind == "update" {
+            let raw = update_body(db, session_id, row)?;
+            let mut update: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
             if update.is_object() {
                 if truthy(&update["toolCallId"])
                     && matches!(
@@ -307,14 +319,13 @@ fn page(
                 {
                     let prior = query(
                         db,
-                        PRIOR_SQL,
+                        &journal::call_updates_sql(db, false)?,
                         &[session.clone(), json!(seq), update["toolCallId"].clone()],
                     )?;
                     let mut merged = json!({});
                     let mut valid = true;
                     for r in prior.iter().rev() {
-                        match serde_json::from_str::<Value>(r["update_json"].as_str().unwrap_or(""))
-                        {
+                        match serde_json::from_str::<Value>(&update_body(db, session_id, r)?) {
                             Ok(v) if v.is_object() => merge(&mut merged, &v),
                             _ => {
                                 valid = false;
@@ -325,10 +336,10 @@ fn page(
                     if prior.len() >= 100 {
                         let first = query(
                             db,
-                            FIRST_SQL,
+                            &journal::call_updates_sql(db, true)?,
                             &[session.clone(), json!(seq), update["toolCallId"].clone()],
                         )?;
-                        let mut initial = object(first[0]["update_json"].as_str().unwrap_or(""));
+                        let mut initial = object(&update_body(db, session_id, &first[0])?);
                         merge(&mut initial, &merged);
                         merged = initial;
                         merged["projection_partial"] = json!(true);
@@ -901,7 +912,8 @@ mod tests {
     fn a_coordinator_rows_call_updates_are_read_through_the_call_index() {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(cortex_core::store::schema::SQL).unwrap();
-        for sql in [PRIOR_SQL, FIRST_SQL] {
+        for first in [false, true] {
+            let sql = journal::call_updates_sql(&db, first).unwrap();
             let plan = db
                 .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
                 .unwrap()

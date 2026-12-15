@@ -86,6 +86,33 @@ impl Runtime {
             return Ok(None);
         }
         let (t, now) = (task.to_owned(), unix_seconds());
+        let (next_wait, report) = self
+            .host
+            .executor
+            .read(move |db| watchdog::wait_recheck(db, &t, now))?
+            .await
+            .map_err(|_| CoreError::Refused("native_host_closed"))??;
+        if report && !self.archive_fenced(task, true).await? {
+            let (t, o) = (task.to_owned(), owner.clone());
+            self.host
+                .executor
+                .write(move |db| {
+                    cortex_core::ownership::check_tx(db, &t, &o)?;
+                    watchdog::record_wait_tx(db, &t, now)
+                })?
+                .await
+                .map_err(|_| CoreError::Refused("native_host_closed"))??;
+        }
+        let next_schedule = self.scheduling_check(task, owner).await?;
+        Ok(next_wait.into_iter().chain(next_schedule).min())
+    }
+
+    async fn scheduling_check(
+        self: &Arc<Self>,
+        task: &str,
+        owner: &OwnerEpoch,
+    ) -> CoreResult<Option<i64>> {
+        let (t, now) = (task.to_owned(), unix_seconds());
         let check = self
             .host
             .executor

@@ -568,7 +568,15 @@ pub fn retry_lost_tx(
         retry["ending"] = failure["ending"].clone();
     }
     let mut exhaustion = None;
-    if continuing {
+    let parked_answer = failure["ending"]["cause"] == "question_writer_retiring"
+        && waits::projection_tx(db, task)?.into_iter().any(|w| {
+            w["writer_retiring"] == true
+                && w["assignment_ref"] == assignment
+                && w["attempt_id"].as_str() == observed.attempt
+                && w["revision"] == revision
+                && w["node_id"] == node
+        });
+    if continuing || parked_answer {
         retry["owner_wait_continuation"] = json!(true);
     } else if auth {
         retry["auth_retry"] = json!(true);
@@ -934,6 +942,7 @@ pub fn fail_parallel_claim_tx(
         || matches!(
             reason,
             "worker_retry_limit"
+                | "worker_reassignment_required"
                 | "visual_evidence_unavailable"
                 | "visual_evidence_engine_unavailable"
                 | "visual_evidence_scope_refused"

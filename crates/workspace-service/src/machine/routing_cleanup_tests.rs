@@ -550,7 +550,7 @@ fn routing_cleanup_first_start_honors_an_old_explicit_disable_without_inventory(
         .contains(&json!("fable")));
     assert_eq!(profile_view(&rig)["state"], "modified");
 
-    startup(&rig.config).unwrap();
+    reconcile_startup(&rig.folder).unwrap();
     assert_fable_gone_everywhere(&rig);
     // Active routing still held its own references (auto, tiers, pins, ...).
     let notices = notices(&rig.folder).unwrap();
@@ -563,11 +563,18 @@ fn routing_cleanup_first_start_honors_an_old_explicit_disable_without_inventory(
     assert_eq!(notices[0]["models"][0]["active"], json!(true));
     // The applied profile followed the same cleanup: it is not modified.
     assert_eq!(profile_view(&rig)["state"], "in_sync");
-    assert!(rig.bytes(JOURNAL).is_none());
+    // This fixture drives the same synchronous reconciliation production startup
+    // runs before it may queue the first catalogue observation. No background
+    // writer is started here, so the commit marker is observed directly;
+    // owner_lock() would recover a pending journal and hide that state.
+    assert!(
+        rig.bytes(JOURNAL).is_none(),
+        "first-start cleanup left a commit marker"
+    );
 
-    // Idempotent: a second start changes nothing and adds no notice.
+    // Idempotent: the same synchronous start changes nothing and adds no notice.
     let (routing, profiles, state) = (rig.bytes(ROUTING), rig.bytes(PROFILES), rig.bytes(STATE));
-    startup(&rig.config).unwrap();
+    reconcile_startup(&rig.folder).unwrap();
     assert_eq!(
         (rig.bytes(ROUTING), rig.bytes(PROFILES), rig.bytes(STATE)),
         (routing, profiles, state)

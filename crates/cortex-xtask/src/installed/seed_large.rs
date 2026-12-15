@@ -5,6 +5,7 @@
 use super::channel::Channel;
 use super::util::*;
 use crate::json::{parse, Res, Value};
+use cortex_core::store::{journal, OpenMode, Store};
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -162,30 +163,45 @@ pub fn store(channel: &Channel) -> Res<()> {
         .ok_or("seed without tasks")?
         .to_vec();
     require(ids.len() == 68, "seed does not hold 68 tasks")?;
-    let root = Path::new(HOME).join("large-project");
-    let db = channel.store_db(Path::new(HOME), &root)?;
+    let home = Path::new(HOME);
+    let root = home.join("large-project");
+    let db = channel.store_db(home, &root)?;
+    let file_state = super::native::query_disk(&db, "PRAGMA user_version")? == "13";
+    let store = Store::open(channel.project_key(home, &root)?, OpenMode::RuntimeValidate)
+        .map_err(|error| error.to_string())?;
+    require(
+        store.key().database() == db,
+        "fixture seed resolved a different store",
+    )?;
+    let project_root = root.to_str().ok_or("fixture project path is not UTF-8")?;
+    let session = "unrelated-fixture-history";
     let padding = "x".repeat(1000);
     let update = format!("{{\"sessionUpdate\": \"usage_update\", \"padding\": \"{padding}\"}}");
-    let sql = format!(
-        "BEGIN;\
-         INSERT INTO tasks VALUES ('large-history-runtime','{root}','2026-11-11T00:00:00Z');\
-         INSERT INTO acp_host_sessions VALUES ('unrelated-fixture-history','{root}','large-history-runtime','{{}}','{{}}','[]','2026-11-11T00:00:00Z',NULL);\
-         WITH RECURSIVE c(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM c WHERE i<99999) \
-         INSERT INTO host_updates SELECT 'unrelated-fixture-history', i, '{update}', '2026-11-11T00:00:00Z' FROM c;\
-         COMMIT;",
-        root = root.display()
-    );
-    let done = capture(
-        std::process::Command::new("sqlite3")
-            .args(["-batch", "-cmd", ".timeout 30000"])
-            .arg(&db)
-            .arg(sql),
-        Duration::from_secs(300),
-    )?;
-    require(
-        done.code == 0,
-        &format!("history rows failed: {}", tail(&done.stderr)),
-    )?;
+    // The fixture service is stopped. Use the same transaction and journal
+    // commit as Workspace so the installed binary can reopen these exact rows.
+    store.write(|tx| {
+        tx.execute(
+            "INSERT INTO tasks VALUES ('large-history-runtime',?,'2026-11-11T00:00:00Z')",
+            [project_root],
+        )?;
+        tx.execute(
+            "INSERT INTO acp_host_sessions VALUES (?,?,'large-history-runtime','{}','{}','[]','2026-11-11T00:00:00Z',NULL)",
+            (session, project_root),
+        )?;
+        let mut insert = tx.prepare(
+            "INSERT INTO host_updates VALUES (?,?,?,'2026-11-11T00:00:00Z')",
+        )?;
+        for seq in 0..100_000 {
+            let retained = if file_state {
+                journal::store_body(tx, session, seq, "update", &update)?
+            } else {
+                update.clone()
+            };
+            insert.execute((session, seq, retained))?;
+        }
+        Ok(())
+    }).map_err(|error| format!("history rows failed: {error}"))?;
+    drop(store);
     let rows = super::native::count(
         &db,
         "SELECT count(*) FROM host_updates WHERE session_id='unrelated-fixture-history'",

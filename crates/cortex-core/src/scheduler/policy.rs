@@ -23,7 +23,8 @@ pub use coordination::{
 pub use peer_yield::peer_pending_turn;
 mod peer;
 pub use peer::{
-    confirm_delivery_tx, guidance_prompt, handoff_tx, peer_coordination, PEER_COORDINATION,
+    confirm_delivery_tx, guidance_prompt, handoff_tx, peer_coordination, prepare_handoff,
+    read_peer_coordination, PEER_COORDINATION,
 };
 
 pub fn read_only(role: &str, stage: &str) -> bool {
@@ -476,6 +477,11 @@ fn holdings_tx(db: &Connection) -> CoreResult<Vec<Holding>> {
         .collect::<Result<Vec<_>,_>>()?;
     let mut out = Vec::new();
     for (task, a, scope, role, stage, revision, node) in rows {
+        if let Some(assignment) = a.as_deref() {
+            if waits::write_scope::yielded(db, &task, assignment)? {
+                continue;
+            }
+        }
         if !node_read_only(db, &task, revision, &node, &role, &stage)? {
             use crate::workspace::worktrees::assignments;
             let logical_root = root_tx(db, &task)?;
@@ -1247,13 +1253,15 @@ pub(super) fn review_snapshot_selection(
             },
         }));
     }
-    // A canonical writer of the reviewed paths: the review works in a frozen copy
-    // instead of waiting. Another blocker (an owner lease, a sprint settlement)
-    // keeps its normal admission.
+    // An exact lease allows a disjoint writer to start after this claim. Freeze
+    // the initial input before that race. An owner lease or sprint settlement
+    // still blocks admission, and retries still require observed contention.
     let eligible = if let Some(blocker) = review_writer_tx(db, task)? {
         blocker["holder_assignment"].is_string()
     } else {
-        shared_checkout_active_tx(db, task, &root)?
+        (deferrals == 0
+            && reconciliation::review_lease_files(db, task)?.is_some_and(|files| !files.is_empty()))
+            || shared_checkout_active_tx(db, task, &root)?
             || crate::lifecycle::review::external_drift_exhausted(db, task)?
     };
     Ok(eligible.then_some(if deferrals == 1 {
@@ -1518,7 +1526,7 @@ pub fn shared_file_waiters(
     Ok(out)
 }
 /// The owner's write denials in force (lifted ones excluded).
-fn denied_tx(db: &Transaction<'_>, task: &str) -> CoreResult<Vec<String>> {
+fn denied_tx(db: &Connection, task: &str) -> CoreResult<Vec<String>> {
     crate::lifecycle::steering::denials(db, task)
 }
 /// Always applied by claim_ready, even when the adapter supplies extra policy.
@@ -1904,11 +1912,7 @@ pub(crate) fn write_conflict(db: &Connection, task: &str) -> CoreResult<Option<V
 /// `held` (`holder_task`, `holder_assignment`, `holder_role`, `paths`; the holder
 /// may be an earlier step of this same task), `access_wait` (`holder_task`) or
 /// `claimable`. No ready node gives one `{"reason":"no_ready_nodes"}` item.
-pub fn claim_obstacles_tx(
-    db: &Transaction<'_>,
-    task: &str,
-    now_seconds: f64,
-) -> CoreResult<Vec<Value>> {
+pub fn claim_obstacles_tx(db: &Connection, task: &str, now_seconds: f64) -> CoreResult<Vec<Value>> {
     let Some((state, revision)): Option<(String, i64)> = db
         .query_row(
             "SELECT state,revision FROM runtime_tasks WHERE task_id=?",

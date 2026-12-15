@@ -120,6 +120,9 @@ pub fn queue_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
     if state != TaskState::Executing {
         return Ok(());
     }
+    // New plans must opt in before a ready_action is accepted. An existing
+    // action still requires its own review when the plan predates that field.
+    // Ordinary node reviews check the optional policy separately.
     for spec in outcome_readiness::specs(db, task)? {
         let Some((execution_event, execution)) = outcome_readiness::execution(db, task, &spec)?
         else {
@@ -364,7 +367,7 @@ pub fn refresh_tx(
     execution_event: i64,
 ) -> CoreResult<bool> {
     let (state, revision) = domain::task_tx(db, task)?;
-    if state != TaskState::Executing {
+    if state != TaskState::Executing || !outcome_readiness::specs(db, task)?.contains(spec) {
         return Ok(false);
     }
     let Some((source_event, paths)) = path_source(db, task, spec, execution_event)? else {

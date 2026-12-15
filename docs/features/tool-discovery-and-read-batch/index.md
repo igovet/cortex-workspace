@@ -41,6 +41,10 @@ Execution workers report objective status and cite current-attempt evidence.
 Reviewers submit a verdict with the applicable coverage, findings or blockers.
 When the same channel offers `write_report`, its guidance explains how to pass
 the returned report ID to `result_submit`.
+Write authored prose for `result_submit` in English regardless of chat language;
+preserve quotations, paths, commands and identifiers exactly. The live schema
+also carries the current role and stage requirements, so inspect it before
+submitting rather than relying on a remembered shape.
 For external tools, consult the engine's session tool list or search if offered.
 Use the name, description and schema advertised there, not the Cortex namespace
 or a tool's display title. An absent code-index tool calls for the applicable
@@ -53,7 +57,7 @@ The runtime itself applies the bundled code-memory graph, so nothing depends on 
   files from the current slice, then ranks them by their direct callers.
   Callers can come from elsewhere in the checkout. Whole-checkout bindings
   retain the wider graph.
-- A worker's capsule carries `test_impact_hint` once its writes have been quiet for the early-check debounce, and only when the graph selected a subset of tests. It is a suggestion for targeted runs; the final runtime verification is complete and unchanged.
+- A worker's capsule carries `test_impact_hint` once its writes have been quiet for the early-check debounce, when the graph selected a subset of tests with at least one test lane. The hint is advisory and marks omitted lanes with `truncated`. Confirm affected behavior and dependencies against project sources and test configuration before selecting final checks.
 - When the graph is missing, not built or times out, the section is omitted and a `NATIVE_CODE_INTEL_SKIPPED` event records the section and the reason.
 - Optional affected symbols and test hints share one graph session slot. They wait up to one second for it. A longer wait records `code_index_queue_timeout` and skips the requested sections. Time spent waiting counts toward the 60-second session budget. Review and final verification still run.
 
@@ -72,6 +76,10 @@ quoted when needed. The gateway omits the argument value and includes the field,
 reason and correction hint in the message as well as structured error data.
 Authority refusals also carry their stable code and correction hint in the
 message, so clients that display only the message can relay both.
+For Codex, an exact paired `read_batch` or `result_submit` gateway refusal with
+transport code `-32001` preserves the recognized refusal code and matching
+gateway hint in the message; tool validation guidance still comes from the
+current advertised schema.
 
 `read_batch` is offered to every role whose catalogue lists it (every
 coordinator, worker and consultant catalogue), and discovery entries mark the
@@ -106,13 +114,29 @@ read coverage just like a direct read; `project_git` retains its snapshot under
 its `request_key`. A refusal of a member, such as a private path, is that item's
 error in the standard shape.
 
+Any failed or unrun member makes the batch incomplete, even when sibling reads
+succeeded. The activity summary names each failed or unrun member and shows a
+bounded recognized error code; when causes differ, it reports
+`read_batch_multiple_failures` with the distinct safe cause codes. It does not
+include member bodies. The separate, clipped `rawOutput` may still display
+response bodies. Successful siblings remain usable results, but they do not
+complete the failed reads. A repeated incomplete batch is counted at the
+delivered read position: for a page within a long line this includes the
+returned column. Changing only member labels or nested request keys does not
+reset that guard.
+
 A page of a file that this channel already read in the same exact file state
 (same offset, column, limit and `line_numbers`) is answered without its content:
-`unchanged: true`, `unchanged_since`, the line range, `next_offset` and the
+`unchanged: true`, `unchanged_since`, the line range, `start_column`, `next_offset` and the
 coverage fields. The coverage recorded by the first read stands and nothing is
 written. Pass `force_full: true` to receive the content again, for example after
 the conversation context was reset. Any change of the file (hash, size or
 timestamps) returns the page in full.
+
+On the first direct repeat of an unchanged whole file that fits one page,
+the channel suggests reusing the earlier read while it remains current.
+The suggestion leaves required rereads in place. Unchanged pages and line
+or column continuations do not count toward the prompt to batch direct reads.
 
 To continue text paging, copy `next_offset` into `offset` and `next_column`
 into `column`. A null column starts at character one of the returned line.

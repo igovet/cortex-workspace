@@ -308,7 +308,10 @@ impl Bridge {
                 }
             }
             match error["message"].as_str() {
-                // These two steer the caller, so they stay codes.
+                Some("native_control_outcome_unknown") if method == "executions.prompt" => {
+                    return Err("unknown_outcome".into());
+                }
+                // These steer the caller, so they stay codes.
                 Some(
                     code @ ("project_folder_missing"
                     | "unknown_outcome"
@@ -1484,7 +1487,7 @@ mod tests {
             "native_worktree_unavailable",
         ];
         let serving = tokio::spawn(async move {
-            for code in codes {
+            for code in codes.into_iter().chain(["native_control_outcome_unknown"]) {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let request = crate::frames::read_frame(&mut stream).await.unwrap();
                 crate::frames::write_frame(
@@ -1512,6 +1515,13 @@ mod tests {
                 assert!(error.ends_with("Nothing was started."));
             }
         }
+        assert_eq!(
+            bridge
+                .rpc("executions.prompt", json!({}))
+                .await
+                .unwrap_err(),
+            "unknown_outcome"
+        );
         serving.await.unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }

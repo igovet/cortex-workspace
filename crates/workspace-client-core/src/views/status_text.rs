@@ -9,6 +9,8 @@ pub const STATUS_TEXT: &[(&str, &str)] = &[
     ("native_session_outcome_unknown", "The app stopped while this task ran, so how its engine session ended is not known"),
     ("native_control_outcome_unknown", "Whether your last stop, pause or message took effect is not known"),
     ("native_shutdown_unconfirmed", "The engine's exit could not be confirmed"),
+    ("session_already_provisioned", "Checking the existing engine session before continuing"),
+    ("native_exit_recheck_timeout", "Still waiting for the engine to exit or its commands to finish after 15 seconds. Cortex will keep checking"),
     ("native_answer_delivery_outcome_unknown", "Whether your answer reached the task is not known"),
     ("native_outside_outcome_unknown", "Whether an approved command or write outside the sandbox finished is not known"),
     ("native_verification_outcome_unknown", "Whether the final check finished is not known"),

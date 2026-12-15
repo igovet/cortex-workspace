@@ -194,16 +194,26 @@ pub(crate) fn record_conversation_update_tx(
     update: &Value,
     at: &str,
 ) -> CoreResult<()> {
-    db.execute(
-        "INSERT INTO host_updates(session_id,seq,update_json,created_at)
-         SELECT e.acp_session_id,1+max(
-            coalesce((SELECT max(seq) FROM host_transcript WHERE session_id=e.acp_session_id),-1),
-            coalesce((SELECT max(seq) FROM host_updates WHERE session_id=e.acp_session_id),-1)),?2,?3
-         FROM workspace_executions e JOIN workspace_tasks t USING(task_id)
-         JOIN acp_host_sessions h ON h.session_id=e.acp_session_id
-         WHERE e.runtime_task_id=?1 AND t.execution_id=e.execution_id AND h.client_info=?4",
-        (task, update.to_string(), at, r#"{"name":"cortex-native"}"#),
-    )?;
+    let target: Option<(String, i64)> = db
+        .query_row(
+            "SELECT e.acp_session_id,1+max(
+                coalesce((SELECT max(seq) FROM host_transcript WHERE session_id=e.acp_session_id),-1),
+                coalesce((SELECT max(seq) FROM host_updates WHERE session_id=e.acp_session_id),-1))
+             FROM workspace_executions e JOIN workspace_tasks t USING(task_id)
+             JOIN acp_host_sessions h ON h.session_id=e.acp_session_id
+             WHERE e.runtime_task_id=?1 AND t.execution_id=e.execution_id AND h.client_info=?2",
+            (task, r#"{"name":"cortex-native"}"#),
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    if let Some((session, seq)) = target {
+        let body =
+            crate::store::journal::store_body(db, &session, seq, "update", &update.to_string())?;
+        db.execute(
+            "INSERT INTO host_updates(session_id,seq,update_json,created_at) VALUES (?,?,?,?)",
+            (session, seq, body, at),
+        )?;
+    }
     Ok(())
 }
 
@@ -1213,11 +1223,12 @@ fn admit_native_start(
             crate::lifecycle::event_tx(db,&task,"NATIVE_TASK_SETTINGS",
                 json!({"settings":settings,"activation":"initial"}))?;
             let seq:i64=db.query_row("SELECT coalesce(max(seq),-1)+1 FROM (
-                SELECT seq FROM host_transcript WHERE session_id=? UNION ALL
-                SELECT seq FROM host_updates WHERE session_id=?)", (session,session),|r|r.get(0))?;
+                SELECT max(seq) AS seq FROM host_transcript WHERE session_id=? UNION ALL
+                SELECT max(seq) FROM host_updates WHERE session_id=?)", (session,session),|r|r.get(0))?;
             let attachments=match capture {Some(c)=>c.persist(store,db,&task,session,&goal)?,None=>json!([])};
+            let text = crate::store::journal::store_body(db, session, seq, "text", &goal)?;
             db.execute("INSERT INTO host_transcript(session_id,seq,kind,text,attachments_json,created_at) VALUES (?,?,'user_message',?,?,?)",
-                (session,seq,&goal,attachments.to_string(),crate::now()))?;
+                (session,seq,text,attachments.to_string(),crate::now()))?;
         }
         // The owner's language is recorded at task start (task_language) for its readers.
         crate::assignment_brief::record_language_tx(db,&task)?;
@@ -1260,7 +1271,13 @@ pub fn create_draft(
     actor: &str,
     command: &Value,
 ) -> CoreResult<DraftReply> {
-    create_draft_with_planner(store, project, actor, command, None)
+    admit_draft(
+        store,
+        project,
+        actor,
+        command,
+        DraftAdmission::Ordered(None),
+    )
 }
 
 /// Trusted service entry point; the marker is not a command payload field and
@@ -1273,16 +1290,97 @@ pub fn create_sprint_planning_draft(
     sprint: &str,
 ) -> CoreResult<DraftReply> {
     workspace_protocol::core::identity(sprint).map_err(CoreError::Refused)?;
-    create_draft_with_planner(store, project, actor, command, Some(sprint))
+    admit_draft(
+        store,
+        project,
+        actor,
+        command,
+        DraftAdmission::Ordered(Some(sprint)),
+    )
 }
 
-fn create_draft_with_planner(
+enum DraftAdmission<'a> {
+    Ordered(Option<&'a str>),
+    Prepare { id: &'a str },
+    Materialize { id: &'a str, created_at: &'a str },
+}
+
+/// Validate against one committed snapshot. The executor must durably reserve
+/// the request and persist the exact receipt before acknowledging a fresh entry.
+pub(crate) fn prepare_owner_draft(
     store: &Store,
     project: &str,
     actor: &str,
     command: &Value,
-    planning_sprint: Option<&str>,
+    id: &str,
 ) -> CoreResult<DraftReply> {
+    admit_draft(
+        store,
+        project,
+        actor,
+        command,
+        DraftAdmission::Prepare { id },
+    )
+}
+
+/// Both the task identity and time come from the persisted receipt. They are
+/// never fields a client can set in the wire command.
+pub(crate) fn materialize_owner_draft(
+    store: &Store,
+    project: &str,
+    actor: &str,
+    command: &Value,
+    id: &str,
+    created_at: &str,
+) -> CoreResult<DraftReply> {
+    chrono::DateTime::parse_from_rfc3339(created_at)
+        .map_err(|_| CoreError::Refused("invalid_draft_time"))?;
+    admit_draft(
+        store,
+        project,
+        actor,
+        command,
+        DraftAdmission::Materialize { id, created_at },
+    )
+}
+
+pub(crate) fn owner_draft_conflict(command: &Value, prior: &Value) -> Value {
+    receipt(
+        command,
+        "payload_conflict",
+        prior["target"]
+            .as_str()
+            .unwrap_or_else(|| command["projectId"].as_str().unwrap_or_default()),
+        prior["entityVersion"]
+            .as_str()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0),
+    )
+}
+
+fn admit_draft(
+    store: &Store,
+    project: &str,
+    actor: &str,
+    command: &Value,
+    admission: DraftAdmission<'_>,
+) -> CoreResult<DraftReply> {
+    let planning_sprint = match admission {
+        DraftAdmission::Ordered(sprint) => sprint,
+        DraftAdmission::Prepare { id } | DraftAdmission::Materialize { id, .. } => {
+            if !id
+                .strip_prefix("wt_")
+                .is_some_and(|s| s.len() == 32 && uuid::Uuid::parse_str(s).is_ok())
+                || command["payload"]
+                    .get("projectReleaseQualification")
+                    .is_some()
+                || command["payload"].get("releaseQualification").is_some()
+            {
+                return refuse("invalid_workspace_request");
+            }
+            None
+        }
+    };
     workspace_protocol::validate("Command", command)
         .map_err(|_| CoreError::Refused("invalid_workspace_request"))?;
     if command["protocol"]["major"] != 1
@@ -1327,11 +1425,20 @@ fn create_draft_with_planner(
         Some(sprint) => serde_json::to_vec(&(command, sprint))?,
         None => serde_json::to_vec(command)?,
     });
-    store.write(|db| {
-        let binding: Option<(String,String)> = db.query_row(
-            "SELECT project_root,activated_by FROM workspace_projects WHERE project_id=?",
-            [project], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
-        if binding != Some((store.key().checkout_root().to_string_lossy().into_owned(), actor.into())) {
+    let apply = |db: &rusqlite::Transaction<'_>| {
+        let binding: Option<(String, String)> = db
+            .query_row(
+                "SELECT project_root,activated_by FROM workspace_projects WHERE project_id=?",
+                [project],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if binding
+            != Some((
+                store.key().checkout_root().to_string_lossy().into_owned(),
+                actor.into(),
+            ))
+        {
             return refuse("unauthorized");
         }
         let prior: Option<(String,String)> = db.query_row(
@@ -1339,11 +1446,15 @@ fn create_draft_with_planner(
             (project,actor,request), |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
         if let Some((old_digest, encoded)) = prior {
             let old: Value = serde_json::from_str(&encoded)?;
-            let value = if old_digest == digest { old } else {
-                receipt(command,"payload_conflict",old["target"].as_str().unwrap_or(project),
-                    old["entityVersion"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0))
+            let value = if old_digest == digest {
+                old
+            } else {
+                owner_draft_conflict(command, &old)
             };
-            return Ok(DraftReply {receipt:value,fresh:false});
+            return Ok(DraftReply {
+                receipt: value,
+                fresh: false,
+            });
         }
         if let Some(declared) = command["payload"].get("projectReleaseQualification") {
             if command["payload"].get("releaseQualification").is_some() {
@@ -1352,12 +1463,41 @@ fn create_draft_with_planner(
             let designation = serde_json::from_value(declared.clone())?;
             crate::lifecycle::project_release::validate_designation(db, project, &designation)?;
         }
-        let result = if command["target"] != project || !command["ownerEpoch"].is_null() {
-            receipt(command,"invalid_request",command["target"].as_str().unwrap_or(project),0)
+        let invalid = command["target"] != project || !command["ownerEpoch"].is_null();
+        let mut result = if invalid {
+            receipt(
+                command,
+                "invalid_request",
+                command["target"].as_str().unwrap_or(project),
+                0,
+            )
         } else {
-            let id = format!("wt_{}",uuid::Uuid::new_v4().simple());
+            let id = match admission {
+                DraftAdmission::Ordered(_) => format!("wt_{}", uuid::Uuid::new_v4().simple()),
+                DraftAdmission::Prepare { id } | DraftAdmission::Materialize { id, .. } => {
+                    id.to_owned()
+                }
+            };
+            receipt(command, "recorded", &id, 1)
+        };
+        match admission {
+            DraftAdmission::Prepare { .. } => {
+                return Ok(DraftReply {
+                    receipt: result,
+                    fresh: true,
+                })
+            }
+            DraftAdmission::Materialize { created_at, .. } => {
+                result["recordedAt"] = json!(created_at)
+            }
+            DraftAdmission::Ordered(_) => {}
+        }
+        if !invalid {
+            let id = result["target"]
+                .as_str()
+                .ok_or(CoreError::Refused("invalid_workspace_request"))?;
             db.execute("INSERT INTO workspace_tasks(task_id,project_id,description,created_at) VALUES (?,?,?,?)",
-                (&id,project,description,crate::now()))?;
+                (id,project,description,result["recordedAt"].as_str()))?;
             let mut options = command["payload"].clone();
             options.as_object_mut().unwrap().remove("description");
             if let Some(title) = draft_title {
@@ -1366,18 +1506,39 @@ fn create_draft_with_planner(
             if let Some(sprint) = planning_sprint {
                 options["planningSprintId"] = json!(sprint);
             }
-            crate::workspace_task_options::write_tx(db, &id, &options)?;
-            db.execute("UPDATE workspace_projects SET version=version+1 WHERE project_id=?",[project])?;
-            append_public_tx(db,project,&id,"task",1)?;
-            receipt(command,"recorded",&id,1)
-        };
-        db.execute("INSERT INTO workspace_requests VALUES (?,?,?,?,?,?)",
-            (project,actor,request,"tasks.create",&digest,serde_json::to_string(&result)?))?;
-        let version: i64 = db.query_row("SELECT version FROM workspace_projects WHERE project_id=?",
-            [project], |r| r.get(0))?;
-        append_public_tx(db,project,project,"unknown",version)?;
-        Ok(DraftReply {receipt:result,fresh:true})
-    })
+            crate::workspace_task_options::write_tx(db, id, &options)?;
+            db.execute(
+                "UPDATE workspace_projects SET version=version+1 WHERE project_id=?",
+                [project],
+            )?;
+            append_public_tx(db, project, id, "task", 1)?;
+        }
+        db.execute(
+            "INSERT INTO workspace_requests VALUES (?,?,?,?,?,?)",
+            (
+                project,
+                actor,
+                request,
+                "tasks.create",
+                &digest,
+                serde_json::to_string(&result)?,
+            ),
+        )?;
+        let version: i64 = db.query_row(
+            "SELECT version FROM workspace_projects WHERE project_id=?",
+            [project],
+            |r| r.get(0),
+        )?;
+        append_public_tx(db, project, project, "unknown", version)?;
+        Ok(DraftReply {
+            receipt: result,
+            fresh: true,
+        })
+    };
+    match admission {
+        DraftAdmission::Prepare { .. } => store.read_transaction(apply),
+        _ => store.write(apply),
+    }
 }
 
 /// One draft of a batch the service creates for a single owner action: an identity
@@ -1551,4 +1712,77 @@ mod profile_tests {
         let settings = json!({"settings":{"model":"m","effort":"","mode":"guarded","language":"auto","profile":{"id":"profile-2"}}});
         assert!(saved_settings(&settings).unwrap().is_some());
     }
+}
+
+#[test]
+fn owner_draft_snapshot_preserves_receipt_and_options_on_replay() -> CoreResult<()> {
+    struct Scratch(std::path::PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let root = std::env::temp_dir().join(format!("owner-draft-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root)?;
+    let root = Scratch(root);
+    let store = Store::open(
+        crate::ProjectKey::new(&root.0, crate::StoreChannel::Dev)?,
+        crate::OpenMode::Initialize,
+    )?;
+    store.write(|db| {
+        db.execute(
+            "INSERT INTO workspace_projects VALUES ('project',?,'owner','now',1)",
+            [store.key().checkout_root().to_string_lossy().as_ref()],
+        )?;
+        Ok(())
+    })?;
+    let mut command = json!({
+        "protocol":{"major":1,"minor":17},"projectId":"project","actorId":"owner",
+        "requestId":"draft-snapshot","operation":"tasks.create","target":"project",
+        "expectedVersion":"0","ownerEpoch":null,
+        "payload":{"description":"Original","checkout":{"kind":"main"},"draftTitle":"  Title  "}
+    });
+    let id = format!("wt_{}", uuid::Uuid::new_v4().simple());
+    let prepare = |command: &Value| prepare_owner_draft(&store, "project", "owner", command, &id);
+    let mut invalid = command.clone();
+    invalid["payload"]["draftTitle"] = json!("  ");
+    assert!(prepare(&invalid).is_err());
+    let prepared = prepare(&command)?;
+    assert!(prepared.fresh);
+    assert_eq!(prepared.receipt["target"], id);
+    let timestamp = prepared.receipt["recordedAt"].as_str().unwrap();
+    store.read(|db| {
+        let count: i64 = db.query_row(
+            "SELECT (SELECT count(*) FROM workspace_tasks)+(SELECT count(*) FROM workspace_requests)",
+            [], |row| row.get(0),
+        )?;
+        assert_eq!(count, 0);
+        Ok(())
+    })?;
+    for fresh in [true, false] {
+        let saved = materialize_owner_draft(&store, "project", "owner", &command, &id, timestamp)?;
+        assert_eq!(saved.fresh, fresh);
+        assert_eq!(saved.receipt, prepared.receipt);
+    }
+    store.read(|db| {
+        let created: String = db.query_row(
+            "SELECT created_at FROM workspace_tasks WHERE task_id=?",
+            [&id],
+            |row| row.get(0),
+        )?;
+        assert_eq!(created, timestamp);
+        let options = crate::workspace_task_options::read(db, &id)?.unwrap();
+        assert_eq!(
+            options,
+            json!({"checkout":{"kind":"main"},"draftTitle":"Title"})
+        );
+        Ok(())
+    })?;
+    assert_eq!(prepare(&command)?.receipt, prepared.receipt);
+    command["payload"]["description"] = json!("Changed");
+    let conflict = prepare(&command)?;
+    assert!(!conflict.fresh);
+    assert_eq!(conflict.receipt["outcome"], "payload_conflict");
+    assert_eq!(conflict.receipt["target"], id);
+    Ok(())
 }

@@ -269,7 +269,13 @@ pub fn observe_tx(
     progress: bool,
     decide: impl FnOnce(&History) -> Verdict,
 ) -> CoreResult<(History, Verdict, i64)> {
-    let key = key(kind, node, subject);
+    // Review already normalized and hashed the exact finding set. Normalizing
+    // that digest as free text would merge unrelated repairs into one budget.
+    let key = if kind == "stop" && extra["stop"] == super::review::FINDINGS_DECISION {
+        crate::digest(subject.as_bytes())[..24].to_owned()
+    } else {
+        key(kind, node, subject)
+    };
     let history = history(db, task, &key, progress)?;
     let verdict = decide(&history);
     let mut payload = json!({"key":key,"kind":kind,"node":node_base(node),"count":history.count,

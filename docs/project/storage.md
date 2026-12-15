@@ -2,7 +2,7 @@
 
 ## Where the database lives and how it moves
 
-Each logical project has one live SQLite database per channel. Linked worktrees
+Each logical project has one private store per channel. Linked worktrees
 resolve to the same main project root for storage only. In Workspace, a
 registration still identifies its exact canonical checkout. Drafts, execution
 bindings and review actions are scoped to that registration; sharing history
@@ -11,7 +11,7 @@ linked checkout retain its exact path and a verified store binding in an
 additive format-12 table. An unavailable checkout does not invalidate the main
 checkout's history or move the linked tasks. Older builds that only understand
 main-root task records refuse such a populated store rather than retargeting
-its tasks. By default release uses
+its tasks. By default release keeps the store beside
 `$XDG_STATE_HOME/cortex/projects/<key>/.cortex/cortex.sqlite3`, with
 `~/.local/state` as the default XDG state root. Workspace Dev uses
 `$XDG_STATE_HOME/cortex-workspace-dev/state/cortex/projects/<key>/.cortex-dev/cortex.sqlite3`
@@ -19,7 +19,8 @@ with the default Dev service configuration. An extracted Dev run supplies its
 own isolated state root. The runtime derives `<key>` from the sanitized
 canonical project basename and the first 32 hexadecimal characters of the
 SHA-256 of the canonical project path. There is a separate directory for each
-project, and Dev opens only its own channel.
+project, and Dev opens only its own channel. The role of `cortex.sqlite3`
+depends on the [storage format](#workspace-format-13).
 
 The service tracks scheduler ownership by logical project, channel and store
 location. A linked registration cannot use another checkout's live runtime.
@@ -37,10 +38,10 @@ syncing the parent directory fails, and reports the durability error.
 
 For a home store, the project keeps a private `<project>/.cortex/cortex.sqlite3` location marker
 (or the same name under `.cortex-dev`). It is a small SQLite file that binds
-the project, channel and store identity to the home database. It carries no
+the project, channel and store identity to the home store. It carries no
 task history. The same project directories can also hold channel ownership
 files. Published Markdown, drafts, and the newest-first `pipeline.md` live in
-the home store beside its live index. Back up the channel's projects directory
+the home store beside its journals. Back up the channel's projects directory
 as well as the checkout. A checkout archive alone does not preserve task history.
 
 On local Linux filesystems, reopening a relocated project uses the existing
@@ -58,9 +59,9 @@ install locks. Back up this machine state separately to preserve read marks.
 
 | Open mode | Existing layout | Writes on open |
 | --- | --- | --- |
-| `Initialize` | Validates the home binding or handles an eligible old project-local store | Creates a fresh store or performs migration, then installs missing additive schema and indexes |
-| `RuntimeValidate`, `LiveReadOnly` | Validates the home binding or reads supported legacy layout | No relocation, migration or schema repair. Normal SQLite WAL/SHM housekeeping is allowed |
-| `InspectImmutable` | Validates the existing binding and reads a checkpointed store under the access lock | No creation, migration, checkpoints or repairs |
+| `Initialize` | Validates the home binding or handles an eligible old project-local store | Creates a fresh format-12 store or upgrades format 11 to 12, and installs missing format-12 schema and indexes. Workspace activation also converts the data to format 13. Initializing a format-13 generation enables numbered activity slots |
+| `RuntimeValidate`, `LiveReadOnly` | Validates the home binding or reads supported legacy layout | No relocation, migration or schema repair. Opens a disposable disk-backed format-13 projection or reads committed format-12 SQLite data. Normal SQLite sidecar housekeeping is allowed |
+| `InspectImmutable` | Validates the existing binding and reads a checkpointed store under the access lock | Opens a disposable format-13 projection when needed. No creation, migration, checkpoints or repairs in the durable store |
 
 An initializing open checks both locations under the project access fence.
 A home store with a matching binding can restore a missing location marker
@@ -107,9 +108,9 @@ cleanup first if you want to remove both copies. User-scope
 
 ### Project history lives only in the state root
 
-Every project database lives only in the channel's state root, on the system
-disk. Whenever the Workspace service activates a project (at service start for a
-project that was active, otherwise on first open) it opens the store for writing
+The channel's state root is the normal location for project history. Whenever
+the Workspace service activates a project (at service start for a project that
+was active, otherwise on first open) it opens the store for writing
 and, when it finds a project-local store (`<project>/.cortex/cortex.sqlite3`, or
 `.cortex-dev`, including a format-12 store that an earlier build returned to its
 project and marked with `.returned-store.json`), moves it itself. The open runs
@@ -180,21 +181,21 @@ operations read-only.
 
 Live gateway, external-tool relay, runtime startup, configuration API project reads,
 Workspace product review-action reads and owner command-control/retention callers use `OpenMode::RuntimeValidate` (or `LiveReadOnly` for projections) instead.
-This validation-only mode takes the ordinary shared access lock and reads current
-committed WAL data alongside other runtime connections. It never migrates,
+This validation-only mode takes the ordinary shared access lock and reads committed
+state alongside other runtime connections. It never migrates,
 repairs schema or backfills rows, and retains the same format-11 migration-required
 and format-10/unknown rejection rules. It permits normal SQLite WAL/SHM creation
 and checkpoint housekeeping, so it is not a non-mutating inspection surface.
 Exclusive maintenance still fences these shared opens; it is not bypassed.
 
-Local Code's **Edit** action uses the shared runtime open and an ordinary WAL write
+Local Code's **Edit** action uses the shared runtime open and an ordinary store write
 when the file-lease schema is installed. Live read snapshots can continue during
 lease acquisition. A missing store, a format-11 migration, or a wholly absent
 lease schema group still requires the exclusive initialization path. A partial
 lease schema is refused. A conflicting writer or exclusive storage operation can
 still block an edit, and reading a file never initializes storage.
 
-SQLite records task and requirement revisions, assignments, attempts,
+The store records task and requirement revisions, assignments, attempts,
 instruction delivery, candidates, check evidence, resource ownership and
 idempotency keys. Published reports are immutable Markdown files. Bounded cursor
 reads apply to both report bodies and catalogues.
@@ -216,14 +217,43 @@ starting another attempt. Old sessions cannot mutate current state. Cleanup
 removes a workspace only after exact publication or an explicit abandonment;
 conflicts, failed reads and missing copies are retained.
 
-Each project store has one FIFO writer with 128 ordinary queue slots and eight
-reserved slots for Workspace owner draft creation and live settings. Ordinary
-work cannot consume the reserve or overtake an accepted owner job, and owner jobs
-do not jump ahead of accepted ordinary jobs or their deferred display writes.
+Each project executor has one transaction writer, 128 ordinary queue slots
+and eight reserved owner slots. Display work has a queue per task. The writer
+takes up to 16 display operations in rotation and stops at an ordered barrier.
+After eight consecutive queued drafts, active prompts or acknowledged
+steering replies, the writer attempts to publish due text ranges and
+processes one eligible display batch up to the last dispatched ticket,
+stopping before the oldest waiting reply.
+This also applies while the request queue stays busy. It skips unfinished
+appends on unrelated tasks. Sprint planning, release qualification and existing-task
+transactions retain their ordering fences.
+Before enqueueing a draft, the service resolves nonempty attachment lists. It
+reads the applicable project profile and pins the draft's profile in one blocking
+operation. An explicit draft profile takes precedence. Reading the project
+profile leaves legacy attachment migration to the product reader.
 A full owner reserve is refused before enqueue (`owner_queue_busy`); ordinary
 submissions fail promptly with `busy` unless their caller explicitly uses the
 two-second ordinary admission wait. Neither rule sets a commit deadline: an
-in-flight job or SQLite lock can still delay the writer.
+in-flight job or another store writer can still delay publication.
+
+Each project admits up to eight active-task settings changes. The service
+orders them by execution and reads the request receipt and current execution
+binding together. Different executions can prepare model routes concurrently.
+Before saving a change the writer checks the owner and session again.
+
+A text-only message eligible for delivery at an active steering boundary
+can bypass the general execution-control lock. In the ordered path the
+writer publishes earlier display rows for that execution before assigning a
+transcript sequence. Within the eight-command burst limit, a prompt with
+a resolved execution can pass unrelated live appends even when all four
+append slots are occupied. It waits for the target task's own append and
+discards its cached sequence before writing. An earlier ordered control
+or an unresolved execution still requires the full display flush.
+During a qualifying writer batch the service can
+acknowledge a [pending owner command](#pending-owner-commands) before the
+writer applies it. Delivery wakes after the committed message is confirmed.
+A busy machine lock can still delay preflight by up to 500 ms before the
+service returns `machine_busy`.
 
 A separate per-project setting lane accepts at most eight requests at a time,
 including its active request. It does not wait for the general execution-control
@@ -238,50 +268,338 @@ a failed link does not erase the draft.
 Task state is durable before recovery decisions. In-memory state may accelerate
 reads but cannot be the only record of a mutation or background-task failure.
 
+## Workspace format 13
+
+The Workspace executor converts a project on writable activation. An eligible
+checkout-local store is relocated as part of opening the project. Format 11
+first upgrades to 12. Direct Core initialization still creates format 12 and
+can open an existing store of either format.
+
+The live `cortex.sqlite3` in format 13 retains the location binding, migration
+history and selected generation. Task state, runtime events, receipts, outbox
+rows and report catalogue metadata live in the selected
+`file-state/<generation>/`. The `transactions.jsonl` file holds the
+snapshot and the ordered inline or segment-backed deltas. Numbered slot files
+can extend this committed prefix in the same generation. Reports and pipeline editions
+keep their existing Markdown files. Session journals and large outputs remain
+separate files referenced by the state log.
+
+The fenced conversion creates a private verified format-12 backup for a
+populated store. It checks existing journal references, moves eligible inline
+conversation bodies to session files, and replays the new snapshot into a fresh
+projection to verify row equality and foreign keys. Only then does a SQLite
+transaction publish the generation selector and remove the old data tables.
+The cutover reclaims the old pages and truncates the WAL after that commit.
+An initializing open resumes interrupted reclamation under exclusive store
+locks.
+See [format migration](format-migration.md#workspace-cutover-to-format-13).
+
+Each generation begins with a snapshot followed by ordered transaction
+records. The ordinary writer takes exclusive `.file-state.lock`, syncs the
+transaction group, then publishes and syncs a replacement `head`. The head
+identifies the committed byte range in `transactions.jsonl`, sequence and
+SHA-256 chain digest. A head with `"slots": true` also enables a virtual tail
+of consecutive `slot-<20-digit sequence>` files in the same generation.
+Each slot contains the exact bytes of the next JSONL transaction line and
+continues the same hash chain. Readers verify the file prefix through the
+head and replay the contiguous slot tail in sequence. An incomplete append
+beyond the head's byte range is ignored and can be truncated on a later
+write. A missing or corrupt committed range fails closed.
+
+Under exclusive access, the ordinary writer appends the slot tail to
+`transactions.jsonl` byte for byte before appending new deltas. It removes
+absorbed slots after the replacement head is durable. Readers ignore slot
+names at or below the sequence recorded in the head. A reader whose pinned
+slot has meanwhile been absorbed can read the same record at its logical
+offset in `transactions.jsonl`. If directory sync fails
+after a head or slot becomes visible, reconcile the recorded outcome before
+retrying.
+
+When Core can attribute the whole delta to one runtime task, it writes the
+delta to `task-<sha256(task_id)>.jsonl` in the same generation. The global
+transaction record carries its offset, byte length and digest. For a mixed
+transaction, Core groups the final rows by task and writes each group to
+its own segment. Before a runtime binding exists, draft descriptions and
+options use the hash of `workspace-draft:<workspace_task_id>`. The shared
+record retains touched keys, sequence counters, project metadata and rows
+without an identifiable owner. Replay removes all touched keys before
+inserting task rows so unique values can move between tasks. Earlier
+inline records and the generation snapshot remain readable. One writer
+group can include several task segments. Their bytes sync before the
+shared head publishes, and all deltas in the group share that commit point.
+Replay checks each referenced range and reconstructs the committed end of
+each segment in global transaction order. A later append can discard
+unreferenced suffix bytes. Store backups must include the task segments and
+slot files.
+
+An external writer holding the file lock can delay the first competing write
+on a connection for about two seconds. If that wait expires, subsequent writes
+on the connection try the lock immediately and return `busy` before starting
+their transaction while it remains held. A successful acquisition restores
+normal waiting. This bound applies only to lock acquisition, not to an
+in-progress transaction, disk sync or migration. The lock and head protect
+global ordering across tasks. A delayed segment sync or a transactional
+history flush can still hold up other state publications.
+
+Core connections in one process share a disposable SQLite projection and its
+companion `history.index` file per store. They live under
+`$XDG_CACHE_HOME/cortex-scratch/file-state` (default
+`~/.cache/cortex-scratch/file-state`). The writer and four readers use separate
+connections with a 1 MiB page cache target each. The process rebuilds the
+projection from the transaction log on first open and applies committed
+changes as needed. The last connection releases the cache. A subsequent
+open can remove abandoned caches for the same store after a crash.
+During local publication, readers can use the previous committed projection
+while the files sync. Each SQL snapshot supplies its own history roots, so a
+reader can continue through the immutable index records after a writer
+appends new records. Subsequent snapshots pick up the new roots when the
+projection commits.
+Board, task and worker reads validate the checkout marker, store
+identity and project binding without rebuilding the history on every poll. Replay
+applies recorded row changes and preserves sequence counters without running
+application triggers a second time. Cold opening and generation replacement
+require replay from the snapshot. Replay reads the snapshot row by row with
+a 64 KiB input buffer. The first, unpublished history replay also uses up to
+128 write-combining pages of 4 KiB each. Core flushes and releases that cache
+before exposing the index to readers. Peak memory also depends on individual row sizes,
+queries, concurrent operations and pending changes. Startup time and cache
+disk space depend on the retained state. A normal writer group can serialize
+up to 128 MiB of deltas in total. The initial or replacement snapshot
+can exceed that limit. Purge can require space for both generations while
+verifying and publishing the replacement.
+
+The store files and migration backups contain plaintext private data.
+Checksums detect corruption. They cannot authenticate the store against an
+actor who can rewrite its files. Back up the complete project store with the
+service stopped, including the selector, the selected generation, referenced
+journals, pending owner commands and published files. A standalone SQLite copy
+cannot restore format-13 history.
+
+## Conversation journals
+
+Format 13 persists logical `host_transcript` and `host_updates` rows in the
+state log. Its SQL projection exposes those names as views over virtual tables
+that read `history.index`. The transient `history_roots` table selects the root
+for each view in the caller's SQL snapshot. Live edits append immutable index
+records and update the roots in the same SQL transaction as other projected
+rows. A statement or savepoint rollback restores the old roots and their
+change-capture marks, leaving any newly appended records unreachable from that
+snapshot. A cold rebuild replays the logical rows into a fresh index file.
+Roots and index offsets are local to the projection.
+
+Eligible transactional
+user and assistant messages, tool inputs and outputs, and result snapshots
+are stored in `history-jsonl/<sha256(session_id)>.jsonl`.
+Each line records the session, sequence, kind and exact body string. The index
+retains a byte range, checksum and the fields needed for tool, lifecycle and
+result lookups. A session can contain several workers. State transitions,
+permissions, task goals, runtime evidence and the outbox remain transactional
+store records. Some of those records independently contain text also shown in
+the conversation. Existing large command logs and Markdown reports keep their
+own file formats.
+
+A pending text fragment can join the preceding fragment of the same message
+even when other tasks stream in between. An intervening update in the same
+task, a different message, an ordinary write or a turn boundary ends the group.
+The native history producers use 512 shared admission permits per executor
+for streamed text and tool updates. A producer awaits a permit when all
+are in use, without blocking a thread. This is separate from the owner
+reserve. A coalesced fragment returns its spare permit, and processing an
+admitted operation releases its permit before shared commit. File I/O,
+writer ordering and commit can still delay history or owner publication.
+The coordinator page skips worker calls by their indexed identity before
+loading bodies. A read transaction reuses up to eight validated journal handles.
+
+In format 13, new coordinator-to-coordinator messages keep their bodies in
+private `history-jsonl/peer-<sha256(message_id)>.jsonl` files. The peer index
+retains the message identity and a checksummed reference. Inbox pages and
+prompt handoff read the selected bodies. Format-12 activation moves legacy
+peer bodies to those files, and older format-13 inline entries remain readable.
+Purging either endpoint removes the corresponding committed peer body after
+the index deletion is durable.
+
+The writer checks the session and sequence for an independent assistant
+message in a read snapshot. After closing that snapshot, Workspace can run up
+to four append jobs concurrently, with one active job per task. The writer
+collects completed jobs separately. A slow append keeps its own slot and
+holds later display work for that task. Other eligible text jobs can use
+the free slots, and their finished ranges can publish while the slow
+append is still running. All index commits still use the project writer.
+While a reply waits for its task's earlier append, the writer can serve a
+different task's steering reply, prompt or channel receipt, or save a
+standalone draft. Waiting requests retain their queue slots. The writer
+preserves order within each task and stops at the first shared operation,
+unresolved execution or ordered display change.
+While a reply waits, each append poll also checks for due display work
+submitted before the oldest waiting reply. A tool update can therefore
+publish even when its task sends no further requests.
+Each stream name hashes the bytes of
+`agent_message`, a zero byte and the session ID. Each complete line includes
+its message ID, timestamp and checksum. A continuation also records its byte
+offset relative to the first line. One index entry covers the complete range,
+including its LF delimiters. A range rotates at 128 records or before the
+JSON-escaped text would exceed 32 KiB. Large identifiers use single records.
+Published ranges never grow, so a saved cursor keeps its original meaning.
+
+After an idle interval the first group is due immediately. During continuous
+streaming, a group can collect index updates for up to 120 ms before the
+first publication attempt. When appends are still running, the writer
+checks for finished jobs on a 10 ms polling interval. The writer tries to publish without waiting for the format-13
+file writer lock or a format-12 SQLite transaction. If another writer has the
+lock, it retries admission after 40 ms. Meanwhile
+additional text for the same streams can sync to disk. RAM holds the checked
+targets, next positions and range digests. The scheduler lease and shared
+access lock protect reuse. After publication the writer can reuse the binding
+for 120 ms while waiting for the next group. The independent append path
+selects live text ahead of the next ordering barrier and preserves each
+task's queue. While appends are running, queued tool updates for tasks
+with no unfinished text range can commit in separate display batches,
+even when all four append slots are full. A tool update invalidates the
+cached sequence for its task. Mixed batches with ordered display work use
+the transactional path after publishing earlier live ranges. Ordered barriers and shutdown
+can wait for outstanding appends and their shared publication. A failed
+transaction after admission stops the writer. Only committed index changes
+notify history readers.
+
+Queued fragments in RAM can still be lost on a crash. With the scheduler lease
+held, opening the executor or retaking a shared lease checks the last indexed
+stream line in each existing stream file. Recovery reindexes complete,
+contiguous lines, truncates an unterminated suffix and refuses conflicting
+sequences or corrupt complete records. A missing file fails on reference read.
+A failed stream publication stops the writer until the executor reopens.
+
+Eligible worker tool updates stage their redacted display bodies in
+`history-jsonl/<sha256(session_id)>-<sha256(attempt_id)>.jsonl`.
+The producer checks the binding in a read snapshot, then releases that
+snapshot before waiting on the file lock or syncing. The ordered writer
+revalidates the binding and final display body before publishing a reference
+bound to the actual history sequence. If preparation cannot supply a matching
+record, the writer tries to append the final body in the transaction.
+An unpublished staged body can remain on disk without a visible history row.
+
+When a prepared update is available for every display session, the Workspace
+executor can route it through Core's task-scoped history writer. The callback
+runs against a read snapshot and a private temporary `host_updates` view; its
+only allowed insert is a plain history row, with at most 64 rows per capture.
+The dedicated worker history connection installs and reuses its private TEMP
+capture view. Core rolls back the capture transaction before flushing staged
+journal data and syncing the typed `task_activity` segment. After syncing the
+segment, the writer syncs a staged transaction line and atomically installs
+it in the next numbered slot without replacing an existing entry. It syncs the
+generation directory before acknowledging publication. If another task claims
+that number first, the writer verifies the winning record and advances to the
+next number in the chain. The task lock protects that task's sequence and
+segment offset. The writer takes shared `.file-state.lock` against ordinary
+exclusive writes. Eligible activity publishers compete for slots without a
+project-wide exclusive publication lock or a SQL projection transaction
+spanning the file sync. Refresh applies the resulting prefix to the SQL
+projection in order. If the service cannot prepare matching references for all display sessions, it
+uses the ordinary ordered display writer. Mixed display and state batches,
+generic store writes and ordered boundaries retain their existing fences.
+
+Format-13 replay recognizes `task_activity` as a typed record and applies it
+through the same validated history projection. Readers need support for the
+typed record even after its slot has been absorbed into `transactions.jsonl`.
+See [format-13 compatibility](format-migration.md#workspace-cutover-to-format-13).
+
+If the worker already holds the attempt file, the transaction writer uses
+one alternate journal per session and attempt. Its name keeps the session
+hash and replaces the attempt hash with SHA-256 of byte `ff`, ASCII
+`transaction`, a zero byte and the UTF-8 attempt ID. Producers hash only
+UTF-8 IDs and cannot select this journal. Only an active transaction batch
+can append to it. The format-13 writer fence or format-12 immediate
+transaction serializes these appends without a second worker lock. The
+writer still waits for the alternate journal to sync before commit. This
+avoids waiting on a busy producer file, but slow storage can delay commit.
+
+The worker reference records `stream: "transaction"` for this path.
+Readers verify the same checksum, session, sequence and attempt as for
+ordinary transactional updates. Older readers that reject unknown
+reference fields cannot read these rows. Back up the entire journal
+directory. Purge matches both files by the session hash, including files
+with unpublished lines.
+
+Dependent rows and acknowledged steering replies use the transactional
+journal. Its writer groups the lines of each
+session within a transaction. Up to four streams flush concurrently before
+the state commit. The shared writer still
+orders the index updates and waits for those flushes. The writer can read its
+own staged lines. Other connections see only committed references. On failure,
+unreferenced bytes are ignored. A torn final line is separated from the next
+append. Within a read snapshot, the cache holds up to 512 verified bodies or
+1 MiB, whichever limit is reached first. Changed file metadata invalidates a
+hit.
+
+Workspace format-13 activation moves eligible inline bodies during cutover.
+Executors that stay on format 12 can migrate bodies in the background in batches
+of up to 64 per session, saving the cursor with the replacements. Both formats
+accept a mix of inline and referenced bodies. Legacy malformed updates,
+non-object updates and records exceeding 16 MiB after JSON encoding remain inline.
+A purge removes the session files after the deletion commits. Format 13
+records their identities before switching generations so an initializing
+open can finish interrupted cleanup.
+
+Older builds that only understand inline format-12 data cannot interpret the
+new references. A compatible pre-upgrade copy includes its own journals if
+the older store already used them.
+
 ## Commit durability
 
-The writer groups commits. Ordinary write bodies (`StoreExecutor::write`) that are
-already queued run together in one `BEGIN IMMEDIATE` … `COMMIT`: at most 64 bodies,
-and no further body is taken once the group has run for 2 ms. The writer never waits
-for companions, so a lone write commits at once. Each body runs inside its own
-savepoint. A body that fails is rolled back alone and gets its own error. The other
-bodies of the group still commit. Every reply, success or failure, is sent only
-after the shared COMMIT returns, in submission order. A caller therefore never sees
-success for a write that is not durable, exactly as with one commit per write. If
-SQLite rolls back the whole transaction (for example a full disk or an I/O error),
-nothing in the group committed and every body that had succeeded gets that error.
+The writer can group up to 64 already queued ordinary write bodies
+(`StoreExecutor::write`) in one SQL transaction. It stops taking new bodies
+after 2 ms and starts a lone write without waiting for companions. Each body
+runs in its own savepoint. A failing body rolls back without rolling back
+the other bodies. Replies follow the shared commit, in submission order.
+In format 12 the SQLite commit is authoritative. In format 13 the synced
+head commits the group and the SQL commit updates the disposable projection.
+If the group commit returns an error, each otherwise successful body gets
+that error. An error after head replacement requires outcome reconciliation.
 Jobs that manage their own transactions (publications and owner jobs) are never
-grouped: they end the group and run alone, in FIFO order. The owner reserve and the
-order of deferred display writes are unchanged.
+grouped. They end the group and run alone. Ordinary jobs retain FIFO order.
+Workspace has a separate display queue per active task. A batch takes up to 16
+display operations in round-robin order. Within each task they keep submission
+order. Unscoped writes remain barriers, and a turn settlement still waits for
+preceding display operations. A new standalone draft can proceed between batches.
+Native permission requests, automatic allowances and final decision receipts
+wait for prior display operations of their own task. The writer authenticates the
+channel inside the receipt transaction and returns the decision after commit.
+An owner prompt follows its task's earlier messages and updates.
+Project-wide changes retain their submission order.
 
 Read-only document tools (`read_report`, `read_draft`, `list_reports`,
-`tools_discover`) run on the reader pool, against a WAL snapshot, and never queue
-behind the writer or its fsync. A reader-pool store refuses every write with
+`tools_discover`) run on the reader pool against committed store snapshots and
+never queue behind the writer lane. A reader-pool store refuses every write with
 `storage_read_lane`. A same-task read that needs crash reconciliation is repeated
 whole on the writer. Background report reads use the exact committed edition and
 leave publication recovery to the writer. The `REPORT_PAGE_READ` receipt of a report page is submitted to
 the writer without waiting for it, so the reply does not wait for its commit. It is
-an ordinary grouped write with `synchronous=FULL`, ordered before every later write
+an ordinary grouped write, ordered before every later write
 of the same process, including the review result that relies on it. If that write
 fails, the review gate still finds the report unread and asks for it again. An
 oversized reply still uses the writer to store its deferred body.
 
-Every commit uses `synchronous=FULL`, with one exception. A batch of deferred display
-writes (`StoreExecutor::write_deferred`, such as streamed worker message chunks) that
-commits on its own uses `synchronous=NORMAL`. The first fragment after 40 ms of
-stream inactivity is due immediately. A continuing stream batches for up to 40 ms,
-with earlier flushes at 64 fragments, before an ordered publication or owner job,
-or at shutdown. Work already on the writer lane can extend the queue wait. In
-WAL mode that commit does not wait for an fsync of the log. The connection is back
-at FULL before the next write, and a later FULL commit makes every earlier relaxed
-commit durable together with its own. The risk is limited to a power failure or an
-operating-system crash, never a process crash. It can lose the newest display rows
-committed since the last FULL commit. The database stays consistent. State
-transitions, results, receipts, owner actions and every other write commit FULL,
-and so do deferred rows that commit in the same group as such a write.
+Format 13 syncs the published transaction records for display indexes and
+authoritative writes alike. Format 12 defaults to `synchronous=FULL`. In
+format 12, standalone batches of replayable message
+indexes or generic `StoreExecutor::write_deferred` operations use
+`synchronous=NORMAL`. Batches containing transactional native display rows
+use FULL so that a later stream record cannot depend on a lost sequence.
+The first fragment after 40 ms of stream inactivity is due for file processing
+immediately. A continuing stream batches in RAM for up to 40 ms, with earlier
+flushes at 64 queued operations, before an ordered publication or an existing-task change,
+or at shutdown. The separate index interval is described under
+[conversation journals](#conversation-journals). Work already on the writer
+lane can extend the queue wait.
 
-The read-coverage receipt of a `project_read` (the `native_file_read` row of
-`runtime_requests`) also commits with `synchronous=NORMAL` (`Store::write_relaxed`)
+In format-12 WAL mode a NORMAL commit need not sync the log. The connection returns to
+FULL before the next write. A subsequent FULL commit makes every earlier
+relaxed commit durable together with its own. A power loss or operating-system
+crash can lose recent relaxed rows. Recovery restores stream indexes from
+the synced records. State transitions, results, owner actions and deferred
+rows that commit in the same group as such a write use FULL.
+
+In format 12, the read-coverage receipt of a `project_read` (the
+`native_file_read` row of `runtime_requests`) also commits with `synchronous=NORMAL` (`Store::write_relaxed`)
 instead of its own FULL commit. It is committed at once and visible to every reader,
 so each decision that relies on coverage (review completion, `result_submit`, a write
 precondition) sees it, and the next FULL commit, which each of those decisions is,
@@ -299,13 +617,64 @@ transaction validates the active assignment and prepared inputs and records
 the packet and its starting evidence together. Events for other tasks can
 commit while the packet is being built.
 
+For a reviewer's `result_submit`, a reader captures the recorded review
+binding and packet. After that snapshot closes, a separate worker hashes the
+bound files and prepares any replacement packet, including Git line ranges.
+The writer checks the recorded inputs, checkout directory and file identities
+before publication and again when recording the verdict. If those checks
+fail, it refuses the stale submission. A rebind and its refreshed packet
+commit together. The [review coverage rules](../features/orchestration/index.md#review-of-the-tasks-own-changes)
+describe the preparation limits.
+
+## Pending owner commands
+
+Eligible standalone drafts and plain steering messages can be recorded in
+private, checksummed files under `owner-commands/`. Names use
+`draft-<digest>.json` or `prompt-<digest>.json`, with the digest covering the
+project, actor, optional execution and request ID. The record also binds
+the checkout. The service syncs the
+command file and its directory before acknowledging it. A retry with the same
+identity can return the recorded receipt. Conflicting content is refused.
+
+Independent admission uses the reader pool and the reserved owner slots
+during an eligible display batch or an in-flight SQL batch once the writer
+has identified the runtime tasks it touches. If the format-13 writer lock
+blocks a task-scoped display batch before its SQL transaction starts, the
+writer retains those display rows and keeps the admission window open while
+retrying the lock. A compatible owner command can persist during the wait.
+Closing the executor ends the lock retries. When a steering message or
+acknowledged reply waits for its task's earlier text and tool rows, the
+writer reserves that task and other live streams. Independent drafts and
+messages for unrelated tasks can persist while the writer waits. The
+reply transaction authenticates the channel and checks the task again.
+An earlier queued control, a dispatched operation of unknown scope,
+unscoped or unresolved changes, or queued or in-flight work for the
+target task sends the command through the usual ordered path. Once an
+independent prompt reserves its target, writer triggers fence later
+mutations of that task in the current group. The file receipt
+acknowledges the durable intent. Publication of the task state still needs
+the project writer.
+
+When a sprint link names a pending draft, the service waits for that
+draft's committed row before taking a link slot or the machine lock.
+Other tasks can use those slots during the wait. The link still checks
+the task's current execution and checkout in its own transaction.
+
+The project writer applies pending commands for the same checkout in order
+after a successful group or at startup under the project lease. It removes each
+file after durable, idempotent materialization. A steering intent retains the original owner epoch
+and runtime binding. The writer rechecks those and the active boundary before
+committing the owner message, transcript and replay data together. It moves a
+stale steering intent to `stale-prompt-<digest>.json` without starting or
+reopening the task. Board reads can show a pending
+draft before the writer applies it.
+
 ## Rust Core storage domain
 
-The additive `crates/cortex-core` library preserves SQLite application ID
-1129467218 and format 12, WAL, foreign keys and synchronous=FULL (NORMAL only for
-deferred display batches, see [Commit durability](#commit-durability)). It is the
-store of the Rust runtime. Project/channel resolution selects only
-the selected, isolated state root. Disposable tests never migrate the owner's store.
+`crates/cortex-core` owns the Rust runtime's storage. It recognizes SQLite
+application ID 1129467218 and serves both format-12 WAL stores and
+[format-13 file-backed state](#workspace-format-13). Project/channel resolution
+selects its isolated state root. Disposable tests never migrate the owner's store.
 
 `store::documents::Publisher` combines owned file-backed drafts, immutable
 reports, one newest-first `pipeline.md` per task, edition/provenance metadata,
@@ -313,10 +682,10 @@ thread-scoped request receipts, bounded catalogue/content pages and durable
 publication-intent recovery. Templates are compiled into the Rust library.
 The draft-write receipt records a missing ID marker as a settled refusal. A replay checks the original operation and argument digest. On startup, an active task can recover the same refusal from a matching attempt’s complete retained input and the original request digest. A clipped input or an ambiguous file replacement leaves the receipt unresolved. Acknowledging an unknown replacement preserves that uncertainty. Certification can use a subsequent result once its current review and verification have passed.
 
-Report bodies stay in Markdown files, not SQL request receipts.
+Report bodies stay in Markdown files.
 `cortex_core::pipeline::sync` publishes generated editions directly under
 the `runtime` principal, with the edition, provenance and receipt in one
-SQLite transaction. It uses the same durable file intent, replacing rename
+store transaction. It uses the same durable file intent, replacing rename
 and directory synchronization as ordinary publication. Committed edition
 cleanup can be retried independently of the durable publication. Older pending
 pipeline drafts resume under their original receipt. Worker publication uses
@@ -341,7 +710,7 @@ store. A missing database is created `O_EXCL` with mode 0600 and an existing one
 is only validated (`create_private_database` in
 `crates/cortex-core/src/store/locks.rs`).
 
-Writable initialization upgrades only format 11 under the exclusive access
+Direct writable initialization upgrades format 11 to 12 under the exclusive access
 fence and retains a verified logical SQLite backup (including committed WAL
 rows) in private `.migration-backups/`. A failure before commit rolls back any
 uncommitted changes without copying the backup over the main database. The backup
@@ -363,9 +732,9 @@ connections (read-only providers detect replacement before reuse), and replaces 
 state. Cooperative locks do not exclude arbitrary same-user or old independent
 writers. Restore is not automatically performed merely because a read fails.
 
-`OpenMode::LiveReadOnly` is the native desktop projection mode. It opens an
-existing format-12 database read-only, observes committed WAL and never installs
-schema or writer hooks. Its short read transactions take the existing shared
+`OpenMode::LiveReadOnly` is the native desktop projection mode. It projects
+the committed file state in format 13 and observes committed WAL in format 12.
+It installs neither durable schema nor writer hooks. Short reads take the existing shared
 access lock, and inode replacement is detected before connection reuse. SQLite
 may perform normal WAL/SHM housekeeping; this is not strict immutable inspection.
 `InspectImmutable` remains the non-mutating, checkpoint-required inspection mode.
@@ -384,14 +753,25 @@ and the [release gates](verification.md).
 
 ## Workspace adapter tables
 
-The Cortex Workspace adapter adds an optional, additive table group to the project store: `workspace_projects`, `workspace_tasks`, `workspace_executions`, `workspace_starts`, `workspace_requests`, `workspace_outbox_state` and `workspace_outbox`. The group is installed only by a normal writable open, with the other schema groups, and the store format stays 12. A store without these tables remains valid. A partial group fails closed. Splitting a project copies only that project's adapter rows and counters. Public invalidation hooks are TEMP triggers installed per Store connection only when the adapter tables are available, not persistent dependencies on Workspace code for independent or older SQLite writers. Writable initialization removes the previous persistent outbox hooks in the schema transaction; non-initializing opens leave main unchanged, including any legacy hooks awaiting a writable repair. Legacy hooks are not duplicated by TEMP hooks. The connection-local hooks and transactional guarantees are described in [consistency and recovery](../cortex-workspace/consistency-and-recovery.md).
+The Workspace adapter group includes `workspace_projects`, `workspace_tasks`,
+`workspace_executions`, `workspace_starts`, `workspace_requests`,
+`workspace_outbox_state` and `workspace_outbox`. Format 13 projects these rows
+from the state log. In format 12 the group is optional, a writable initializing
+open installs missing tables, and a partial group fails closed. Public
+invalidation hooks are connection-local TEMP triggers. Format-13 history
+view inserts emit history invalidations and edits or deletions emit history
+resets. The history change, its outbox rows and the outbox watermark publish
+at the same state-log commit point. Replaying a record applies its stored
+outbox changes without emitting additional notifications. Format-12 writable
+initialization removes previous persistent outbox hooks, while read-only
+inspection leaves them untouched. See [consistency and recovery](../cortex-workspace/consistency-and-recovery.md).
 
 A successful Core write that recorded row changes can wake the active Workspace
 reader for the same logical project and channel in the same process. Each key
 keeps at most one pending wake, not a list of commits. A wake itself does not
 assert a new outbox row. It is separate from the SQLite hooks and
 has no effect on durable ordering or the storage format. On Linux, WAL activity
-in a verified home store can wake the reader for writes from other processes.
+in a verified format-12 home store can wake the reader for writes from other processes.
 Every reader keeps its [periodic fallback](../cortex-workspace/consistency-and-recovery.md#native-desktop-reads).
 
 ## Routing history
@@ -447,7 +827,7 @@ runs below.
 ## Runtime indexes and offloaded worker activity
 
 During ordinary desktop activation the fenced executor initializes the store
-once. An existing project-local database can require a preliminary relocation
+once and opens the format-13 writer and reader projections. An existing project-local database can require a preliminary relocation
 and cleanup pass. A transient access conflict during executor startup has a
 two-second retry budget with backoff. The scheduler ownership check remains
 exclusive. No command, task recovery or worker launch is retried by this path.
@@ -497,7 +877,30 @@ request key match. The write transaction rechecks the observed receipt before
 settling a lost launch. A newly bound supervisor keeps its receipt. A prior
 finish supplies any recorded exit code without appending another finish event.
 
-The runtime adds `runtime_events_type` on `runtime_events(type, task_id, id)` and `capacity_by_attempt` on `capacity_reservations(attempt_id)`. It also adds `runtime_events_by_tool_call_ref` on `runtime_events(task_id, json_extract(payload_json,'$.tool_call_ref'), type, id)` and the partial `runtime_events_finished_ref` on `runtime_events(task_id, json_extract(payload_json,'$.receipt.tool_call_ref'), id) WHERE type='NATIVE_COMMAND_FINISHED'`, so a tool-call or command-receipt lookup in one task no longer parses every `TOOL_COMPLETED`, `TOOL_AUTHORIZED`, `COMMAND_*` or `NATIVE_COMMAND_*` payload of that task (the first writable open builds them under the exclusive access lock; a lookup that can end on a missing reference took seconds on a large store before). The saved-engine-retry notice read in the board projection names `assignment_ref IS NULL`, so it uses `task_events_by_assignment` instead of parsing every worker-activity `progress` payload. The initializing schema also adds `task_events_by_activity_ref` on `task_events(task_id, json_extract(payload_json,'$.activity_ref'), id)` and `runtime_requests_by_operation` on `runtime_requests(task_id, actor, operation)`, and `host_updates_by_call` on `host_updates(session_id, json_extract(update_json,'$.toolCallId'), seq)` for updates whose `update_json` is valid JSON. The conversation history and coordinator pages find a tool call's earlier updates through `host_updates_by_call`; their lookups name the same `json_valid(update_json)` condition so SQLite can use the partial index. A malformed update is still stored and is never evaluated by it. Worker split-tool lookups use unary `+` on assignment and ordering expressions so SQLite chooses the activity index without `ANALYZE`. These are `CREATE INDEX IF NOT EXISTS` statements in the initializing schema. A writable `OpenMode::Initialize` open therefore installs them on an existing format-12 database, without a format change. Inspection and non-initializing opens never install them. The install runs inside that open's exclusive `.access.lock` and its `BEGIN IMMEDIATE` schema transaction, so a missing index is built once, the first time the runtime writer opens the project. Store validation checks the header, table groups and columns, never indexes. A store without one of these indexes is therefore still accepted, and its lookups are only slower. A store that has them is accepted by a binary whose schema predates them. The same install adds `host_transcript_by_message` on `host_transcript(session_id, kind, message_id)` once the `message_id` column exists, so it is also built when a format-11 store is upgraded. A worker page reads that worker's narration (agent messages whose identity starts with `{attempt}:`) as the range [`{attempt}:`, `{attempt};`) through it, instead of walking every message of the session once per worker. After the install, every initializing open runs SQLite's `PRAGMA optimize=0x10002` with `analysis_limit=1000`: it writes planner statistics (`sqlite_stat1`) for a table never analyzed or grown many times over since, sampling a bounded number of rows, so its cost does not grow with the store. It runs under the same exclusive `.access.lock` in SQLite's own transaction. Read-only and inspection opens neither build the indexes nor write statistics; they accept a store with or without them. On a private copy of a 191 MB release store, the first initializing open built the index and the statistics in 116 ms and 41 ms. No `VACUUM` runs on open: it would rewrite the whole file under the exclusive lock while every read waits, and that store had no free pages to reclaim. Task retention keeps its own `VACUUM`.
+The schema indexes runtime events by type, tool reference and completed command
+reference, and indexes reservations by attempt. Task activity and request
+lookups use their activity reference and operation indexes. Format 13 builds
+the other relational indexes in the transient SQLite projection. History views
+seek directly in `history.index` by row ID, by session and sequence, or by
+session and tool-call or message identity. A seek across message identities,
+such as the worker narration query for an `{attempt}:` prefix, returns index
+entries in identity and sequence order. When a caller asks for sequence order
+across that range, SQLite must sort the matching rows. A session and sequence
+scan can emit sequence order directly.
+
+In format 12 the conversation tables remain SQLite tables. Conversation
+readers use `host_updates_by_call` for tool updates with valid indexed JSON,
+the unique `(session_id, seq)` indexes for session ranges and
+`host_transcript_by_message` for worker narration. Fresh format-12 databases
+omit redundant session indexes. Existing databases retain them. See
+[schema installation](../../crates/cortex-core/src/store/schema.rs)
+and the [schema](../../crates/cortex-core/src/store/schema.sql).
+
+A direct format-12 initializing open adds
+missing indexes in its exclusive schema transaction and runs bounded SQLite
+`PRAGMA optimize`. Format-12 read-only opens accept older stores without the
+additive indexes or statistics. A missing index can make a lookup slower or
+leave a historical route unconfirmed until initialization.
 
 Task options keep one canonical full-options contract. Board, catalogue and
 roster reads use a hot metadata projection that removes the attachment list
@@ -534,7 +937,15 @@ durations for read and write lanes, plus counts over a fixed 25 ms slow threshol
 aggregate. It retains no SQL text, task IDs, paths or request data. Calling
 `snapshot()` does not enable telemetry, and the normal process leaves it off.
 
-A read that an owner is waiting on never fails because Cortex itself holds the exclusive access lock. A project's migration or initialization (index install, `PRAGMA optimize`, format upgrade) can hold `.access.lock` for tens of seconds on a slow disk. Owner reads therefore open the store with `Store::open_waiting` (the Workspace service's `LiveReadOnly` opens in `machine/context.rs`, the native projection reader in `core_host.rs`, and the executor's read lanes), and a store opened that way keeps the same wait on every later `read`. The wait polls the shared lock with a growing back-off (10 ms up to 250 ms) in the calling thread, so it adds no threads beyond the existing read lanes, and it ends after `READ_ACCESS_WAIT` (10 minutes). Only a holder that outlasts that still yields `busy`; Workspace clients treat `busy` (and the "project store is busy" diagnostic) on a read as a waiting state, keeping the skeleton or last confirmed view and reading again, never as an error. Ordinary `Store::open` keeps the two-second wait, and mutations, retention and every writable open still refuse `busy` at once rather than queue.
+Migration, initialization and exclusive retention can hold `.access.lock`
+while the service prepares or verifies the store. Owner reads use
+`Store::open_waiting` with a 10-minute limit on the open and each later read.
+The calling thread polls the shared lock with a growing delay of 10–250 ms.
+A read that still reports `busy` leaves the Workspace client on its skeleton or
+last confirmed view until a retry succeeds. Ordinary Store opens keep the
+two-second wait. Manual task deletion caps the store's lock wait at two seconds
+before checking eligibility and recording deletion intent. Scheduled retention
+uses nonblocking admission.
 
 New native command logs record hashes for consecutive 64 KiB blocks in the
 private `large_output_blocks` table. Cortex commits the block hashes and
@@ -567,7 +978,31 @@ The Workspace service (`crates/workspace-service/src/storage_retention.rs`) runs
 
 The same hourly pass makes a bounded diagnostic cleanup for the service-owned `engine-logs` and `agent-crashes` directories. It recognizes only the producer's `eirt_<12-hex>` engine directories and `<19-digit-timestamp>-<pid>.log` crash files; engine logs must contain the producer's private `stderr.log` and `observations.jsonl` with a `process_exited` marker. Age is the newest contained file's mtime (30 days), and one `/proc` descriptor snapshot is taken before deletion. It removes at most 128 entries and 64 MiB per pass; uncertain ownership, shape, closure, unreadable trees, unavailable liveness, symlinks or active descriptors are retained. This is best-effort evidence retention, not cleanup of arbitrary host logs.
 
-Deletion goes through the same exclusive-lock, journaled core path as manual cleanup (`crates/cortex-core/src/store/retention.rs`) and rechecks closure, age and identity there. Only a closed task with a verified linked execution in COMPLETED, FAILED or CANCELLED state qualifies; open questions, unsettled attempts, running nodes, unreleased reservations, possibly live processes, loaded sessions and busy stores protect a task. A scheduled pass never forces. Dirty worktrees are retained, unmerged work needs the existing discard authorization, and only a clean Workspace-created task worktree is removed, without force. Migration backups and qualification evidence are never expired. A scheduled purge frees pages for reuse but does not run a whole-database `VACUUM`, so the database file may not shrink immediately; manual cleanup still reports reclamation. Each hourly visit now commits at most eight purges, but only a committed purge uses that budget: archives that stay protected (unmerged work, dirty checkout, busy store) are refused cheaply, up to 48 attempts or 120 seconds per visit, so they cannot crowd out an expired archive behind them. The visit prints one counts-only line to the service's stderr (`storage retention: project=… eligible= purged= refused= unmerged= more= compacted_rows= file_mb= free_mb= released_pages= incremental_vacuum=`). After compaction it returns up to 4096 free pages to the file in one short transaction when the database was created with `auto_vacuum=INCREMENTAL`. A database created from now on is created that way; an existing store keeps `auto_vacuum=NONE` (the line then shows `incremental_vacuum=false` and its `free_mb`) until the owner's one-time `purge-unbound` run below rewrites it (`PRAGMA auto_vacuum=INCREMENTAL; VACUUM`, a header setting, not a format change). The hourly pass also hands freed heap pages back to the operating system (`malloc_trim`), and removes up to 128 diagnostic entries per pass (up to 64 MiB).
+Automatic and manual deletion share the journaled, exclusive-lock path in
+`crates/cortex-core/src/store/retention.rs`. The path rechecks closure, age and
+identity. A task qualifies only with a verified linked execution in COMPLETED,
+FAILED or CANCELLED. Open questions, unsettled attempts, running nodes,
+unreleased reservations, possibly live processes, loaded sessions and busy
+stores protect it. The scheduled pass removes only clean Workspace-created
+worktrees, and unmerged work requires existing discard authorization.
+Migration backups and qualification evidence stay on disk.
+
+A format-13 purge publishes a verified replacement snapshot of the remaining
+state and retires the previous generation. A private intent binds both
+generation IDs and the exact journal files to reclaim. If the switch was
+interrupted, an initializing open checks the durable selector and validates
+the selected snapshot, transaction digests and referenced task segments
+under exclusive locks. A committed switch resumes retirement and journal cleanup. An
+uncommitted switch discards the replacement snapshot and retains the original
+generation and journals. In format 12, scheduled deletion
+frees pages for reuse and can return up to 4096 pages if SQLite incremental
+vacuum is enabled. On format 13, SQL page counts describe the SQLite part of
+the transient projection. They exclude `history.index`, which can retain
+unreachable records until a maintenance rebuild succeeds or the projection
+closes. The hourly visit commits at
+most eight purges, with up to 48
+attempts or 120 seconds per visit, and prints counts to service stderr. The pass
+calls `malloc_trim` to return freed heap pages to the operating system.
 
 ## Closed-task activity compaction
 
@@ -578,7 +1013,20 @@ A worker streams thousands of `progress` events (`kind=worker_activity`) per att
 - **What stays.** Every other event type (delegation, assignment, worker result and question, user message, decisions), every other `progress` kind, all terminal tool states, an unfinished tool call's only state, and all rows of other tables (receipts, results, reports, state events, transcripts).
 - **Summary.** One `progress` event per task, `dedup_key` `activity_compaction`, `kind` `activity_compacted`, keeps the removed row and payload-byte counts, the policy version and the newest event id covered. A task whose marker already covers its newest event is skipped without scanning.
 - **How it runs.** Batches of 2,000 rows, each its own `BEGIN IMMEDIATE` transaction under the shared access lock (a busy store skips the pass, nothing waits), 100 ms apart, at most 200 batches or 20 s per pass, and no pass when the one-minute load average per CPU is above 0.5. It resumes at the next hourly pass. It publishes no Workspace invalidation: nothing a client shows changes for a closed task. No schema or format change; it needs no migration.
-- **Space.** Deleted pages go to the SQLite free list and are reused by later writes, so the file stops growing but does not shrink by itself: databases created so far have `auto_vacuum=NONE`. If a store was created with `auto_vacuum=INCREMENTAL`, the pass runs `PRAGMA incremental_vacuum(4000)` after deleting. Returning the space of an existing store requires a one-off `VACUUM` (offline or by the manual cleanup), and switching it to incremental vacuum requires `PRAGMA auto_vacuum=INCREMENTAL` followed by a `VACUUM`; both rewrite the whole file under the exclusive lock and are not run automatically. On a private copy of the 4.2 GB store the pass removed 439,073 of 788,224 progress rows (255 MB of payload, 589 MB of free pages with their indexes) and a following `VACUUM` brought the file to 3.49 GB.
+- **Space.** In format 13, activity compaction appends the deletion records. Earlier generations and transaction records hold the old bytes until a purge replaces the generation. In format 12, SQLite reuses freed pages or returns them incrementally if enabled. A full `VACUUM` can reclaim pages in an existing format-12 database under the exclusive lock.
+
+The format-13 maintenance pass also uses any remaining compaction budget to
+reclaim unreachable records in the disposable conversation index. It attempts
+a rebuild once the index has grown by at least 64 MiB from its compact size
+and is at least twice that size. The rebuild copies both history views from
+pinned immutable roots into a second private file and checks the flushed rows
+against the source, including row IDs and typed values. The cache alternates
+between `history.index` and `history.alternate`. The copy releases the SQL
+read transaction and access lock before walking the index. The final swap
+requires a smaller replacement, an idle store, the same committed generation
+and log position, and unchanged history roots. A busy store, changed source
+or expired budget leaves the current index in use. The swap updates only the
+disposable projection and emits no outbox event.
 
 ## Tasks without a Workspace binding
 
@@ -589,7 +1037,19 @@ cortex-owner-tools project-stores purge-unbound (--all | PROJECT_ROOT) --dry-run
 cortex-owner-tools project-stores purge-unbound (--all | PROJECT_ROOT) --confirm [--channel release|dev]
 ```
 
-`--dry-run` prints one JSON line per project with candidates by runtime state and the retained tasks with the reason, and changes nothing; it opens each store read-only and works while the service runs. A project's store is resolved as the service resolves it, so a store still in its checkout (before the activation that moves it) and a relocated home store are both found; `--all` covers every project in the channel's `projects.json` plus every relocated home store, and a project whose store cannot be opened prints `error` and `detail`. `--channel` selects the stores of the other channel from the same build. `--confirm` deletes each candidate with every dependent row and private file through the same dependency list as the archived-task purge, eight tasks per exclusive-lock acquisition, then rewrites the database once (it refuses with `insufficient_space` when the free disk is smaller than the database). A Workspace-bound task is never selected. A task is kept and reported when it was active within the last hour, has a live process of the current boot, a retained worktree record or unintegrated work (`assignment_worktree_unintegrated`, `assignment_worktree_retained_checkout`, `worktree_retained`). Git worktrees are never removed by this command.
+`--dry-run` opens stores read-only and prints one JSON line per project with
+candidate states and retention reasons. It works while the service runs.
+`--all` covers the channel's registered projects and relocated home stores.
+A refused open prints `error` and `detail`. `--channel` can select either
+channel from the same build.
+
+`--confirm` removes eligible rows and their private files under the same
+dependency rules as an archive purge, up to eight tasks per exclusive-lock
+acquisition. Format 13 publishes verified replacement generations. Format 12
+rewrites the database once if there is sufficient free space. The command keeps
+Workspace-bound tasks and tasks active within the last hour, with live
+current-boot processes, retained worktree records or unintegrated work. Git
+worktrees remain available.
 
 ## Explicit task retention
 

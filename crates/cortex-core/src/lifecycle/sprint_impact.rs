@@ -716,14 +716,15 @@ fn feed_tx(
         .collect::<Result<Vec<_>, _>>()?;
     for session in sessions {
         let seq: i64 = db.query_row(
-            "SELECT coalesce(max(seq),-1)+1 FROM (SELECT seq FROM host_transcript WHERE session_id=?1
-             UNION ALL SELECT seq FROM host_updates WHERE session_id=?1)",
+            "SELECT coalesce(max(seq),-1)+1 FROM (SELECT max(seq) AS seq FROM host_transcript WHERE session_id=?1
+             UNION ALL SELECT max(seq) FROM host_updates WHERE session_id=?1)",
             [&session],
             |r| r.get(0),
         )?;
+        let body = crate::store::journal::store_body(db, &session, seq, "text", &text)?;
         db.execute(
             "INSERT INTO host_transcript(session_id,seq,kind,text,message_id,created_at) VALUES (?,?,'agent_message',?,?,?)",
-            (&session, seq, &text, format!("sprint-impact:{session}:{seq}"), crate::now()),
+            (&session, seq, body, format!("sprint-impact:{session}:{seq}"), crate::now()),
         )?;
     }
     Ok(())

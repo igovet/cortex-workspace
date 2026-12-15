@@ -3,14 +3,14 @@
 //! is prepared/bound/stepped/finalized via SQLite's documented same-connection UDF API.
 //! No commit, rollback, hooked-table write, global pointer or escaped SQLite buffer.
 //! SQLite owns callback lifetime; Store serializes its connection on a blocking executor.
-use crate::{CoreResult, error::refuse};
-use rusqlite::{Connection, ffi, functions::FunctionFlags};
+use crate::{error::refuse, CoreResult};
+use rusqlite::{ffi, functions::FunctionFlags, Connection};
 use std::{
     ffi::CString,
     ptr,
     sync::{
-        Arc,
         atomic::{AtomicU64, Ordering},
+        Arc,
     },
 };
 
@@ -83,6 +83,9 @@ pub fn install(db: &mut Connection) -> CoreResult<()> {
         2,
         FunctionFlags::SQLITE_UTF8,
         move |ctx| {
+            if super::file_state::replaying() {
+                return Ok(0);
+            }
             let scope = ctx.get::<String>(0)?;
             let identity = ctx.get::<String>(1)?;
             // SAFETY: invoked synchronously by this exact live SQLite connection.
@@ -92,6 +95,7 @@ pub fn install(db: &mut Connection) -> CoreResult<()> {
                     &scope,
                     &identity,
                     stamp.load(Ordering::Acquire),
+                    None,
                 )
             }
             .map_err(|_| {
@@ -105,9 +109,13 @@ pub fn install(db: &mut Connection) -> CoreResult<()> {
     let existing=db.prepare("SELECT name FROM main.sqlite_master WHERE type='trigger' AND name LIKE 'workspace_outbox_%'")?
         .query_map([],|r|r.get::<_,String>(0))?.collect::<Result<std::collections::BTreeSet<_>,_>>()?;
     for (table, scope, column) in WRITERS {
-        if !tables.contains(*table) {
+        let history_view = *scope == "history" && tables.contains("history_roots");
+        if !history_view && !tables.contains(*table) {
             continue;
         }
+        // The view's mutation and this notification run in the same statement.
+        // Failure of either rolls both back, including the coalescing mark.
+        let timing = if history_view { "INSTEAD OF" } else { "AFTER" };
         let binding = if *scope == "runtime" {
             "runtime_task_id"
         } else {
@@ -145,8 +153,19 @@ pub fn install(db: &mut Connection) -> CoreResult<()> {
             } else {
                 String::new()
             };
+            // A view's TEMP notification can run before its main mutation.
+            // Enlist TEMP in the statement journal before the reentrant UDF
+            // writes a coalescing mark. Otherwise a rejected row can leave
+            // that mark behind and suppress the next valid notification.
+            let expire = if history_view {
+                format!("DELETE FROM workspace_outbox_seen WHERE scope={scope} AND identity={row}.{column}
+                         AND epoch<>cortex_workspace_epoch();")
+            } else {
+                String::new()
+            };
             db.execute_batch(&format!(
-                "CREATE TEMP TRIGGER IF NOT EXISTS {name} AFTER {action} ON main.{table} BEGIN
+                "CREATE TEMP TRIGGER IF NOT EXISTS {name} {timing} {action} ON main.{table} BEGIN
+                {expire}
                 SELECT cortex_workspace_invalidate({scope},{row}.{column}) WHERE NOT EXISTS (SELECT 1 FROM temp.workspace_outbox_seen WHERE scope=({scope}) AND identity={row}.{column} AND epoch=cortex_workspace_epoch()) AND EXISTS
                 (SELECT 1 FROM workspace_executions WHERE {binding}={row}.{column}); {old} END;"
             ))?;
@@ -240,6 +259,7 @@ unsafe fn invalidate(
     scope: &str,
     identity: &str,
     epoch: u64,
+    history: Option<(&str, &str)>,
 ) -> Result<(), ()> {
     let binding = match scope {
         "runtime" | "runtime_history" => "runtime_task_id",
@@ -288,13 +308,16 @@ unsafe fn invalidate(
             "UPDATE workspace_projects SET version=version+1 WHERE project_id=?",
             &[&project],
         )?;
-        append(db, &project, &task, "task", tv)?;
+        append(db, &project, &task, "task", tv, history)?;
         let kind = match scope {
             "history" | "runtime_history" => "execution_history",
             "history_reset" => "execution_history_reset",
             _ => "execution",
         };
-        append(db, &project, &execution, kind, ev)?;
+        append(db, &project, &execution, kind, ev, history)?;
+    }
+    if history.is_some() {
+        return Ok(());
     }
     exec(
         db,
@@ -303,12 +326,21 @@ unsafe fn invalidate(
     )?;
     Ok(())
 }
+/// The typed history record carries a unique seed and commit timestamp.
+/// Replay must allocate the same two event identities in every projection.
+pub(super) fn activity(db: &Connection, session: &str, seed: &str, at: &str) -> CoreResult<()> {
+    // SAFETY: the caller holds this connection's projection transaction and
+    // no statements escape invalidate. No connection is constructed here.
+    unsafe { invalidate(db.handle(), "history", session, 0, Some((seed, at))) }
+        .map_err(|_| crate::CoreError::Refused("outbox_append_failed"))
+}
 unsafe fn append(
     db: *mut ffi::sqlite3,
     project: &str,
     entity: &str,
     kind: &str,
     version: i64,
+    history: Option<(&str, &str)>,
 ) -> Result<(), ()> {
     if version <= 0
         || project.is_empty()
@@ -339,7 +371,15 @@ unsafe fn append(
     let payload = serde_json::json!({"projectId":project,"entityId":entity,"kind":kind,"entityVersion":version.to_string(),
         "type":"invalidated","schemaVersion":"1.0","mappingVersion":"1"});
     let digest = crate::digest(&serde_json::to_vec(&payload).map_err(|_| ())?);
-    let event = format!("wev_{}", uuid::Uuid::new_v4().simple());
+    let (event, at) = if let Some((seed, at)) = history {
+        let id = crate::digest(&serde_json::to_vec(&(seed, entity, kind)).map_err(|_| ())?);
+        (format!("wev_{}", &id[..32]), at.to_owned())
+    } else {
+        (
+            format!("wev_{}", uuid::Uuid::new_v4().simple()),
+            crate::now(),
+        )
+    };
     exec(
         db,
         "INSERT INTO workspace_outbox VALUES (?,?,?,?,?,?,?,?)",
@@ -350,7 +390,7 @@ unsafe fn append(
             entity,
             kind,
             &version.to_string(),
-            &crate::now(),
+            &at,
             &digest,
         ],
     )?;
@@ -380,7 +420,7 @@ pub fn append_tx(
     }
     // SAFETY: transaction holds Connection exclusively for the call. No rusqlite
     // statement/borrow is live while this raw statement adapter executes.
-    unsafe { append(db.handle(), project, entity, kind, version) }
+    unsafe { append(db.handle(), project, entity, kind, version, None) }
         .map_err(|_| crate::CoreError::Refused("outbox_append_failed"))
 }
 #[cfg(test)]
@@ -415,10 +455,9 @@ mod tests {
             BEGIN SELECT RAISE(ABORT,'injected'); END;",
         )
         .unwrap();
-        assert!(
-            db.execute("UPDATE runtime_tasks SET goal='must-rollback'", [])
-                .is_err()
-        );
+        assert!(db
+            .execute("UPDATE runtime_tasks SET goal='must-rollback'", [])
+            .is_err());
         assert!(db.is_autocommit());
         assert_eq!(
             db.query_row("SELECT goal FROM runtime_tasks", [], |r| r

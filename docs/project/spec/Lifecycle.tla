@@ -12,7 +12,7 @@ Regular(s) ==
       [] s = "PLAN_READY" -> {"EXECUTING"}
       [] s = "EXECUTING" -> {"REVIEWING", "VERIFYING", "WAITING_USER"}
       [] s = "REVIEWING" -> {"EXECUTING", "VERIFYING", "WAITING_USER"}
-      [] s = "VERIFYING" -> {"RECONCILING", "PLANNING", "REVIEWING", "EXECUTING"}
+      [] s = "VERIFYING" -> {"RECONCILING", "PLANNING", "REVIEWING"}
       [] s = "RECONCILING" -> {"COMPLETED", "WAITING_USER", "REVIEWING", "VERIFYING"}
       [] s = "WAITING_USER" -> {"PLANNING", "RECONCILING", "EXECUTING", "REVIEWING"}
       [] s = "RECOVERING" -> {"PLANNING", "PLAN_READY", "ANSWER_READY", "EXECUTING",
@@ -140,5 +140,8 @@ RequestFence ==
     /\ \A t \in States : Request(state,t) # "COMPLETED"
     /\ Request("EXECUTING","VERIFYING") = "REJECT"
     /\ Request("PLAN_READY","EXECUTING") = "REJECT"
+    /\ Request("VERIFYING","EXECUTING") = "REJECT"
+    /\ ~Domain("VERIFYING","EXECUTING")
+    /\ Domain("VERIFYING","PLANNING")
     /\ ~Domain(state,"COMPLETED")
 =============================================================================

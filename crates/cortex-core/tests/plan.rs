@@ -634,6 +634,52 @@ fn graph_scope_roles_and_argv_reject_unsafe_or_incomplete_plans() {
 }
 
 #[test]
+fn plan_admission_checks_structure_without_judging_relevance_to_the_goal() {
+    let project = Project::new();
+    let store = project.open();
+    TaskMachine::new(&store)
+        .create("t", "Implement stable sorting for the API results", "owner")
+        .unwrap();
+    planning(&store);
+    let mut submitted = proposal();
+    let objective = "Rewrite the example greeting in the project notes";
+    submitted["tasks"][0]["objective"] = json!(objective);
+    submitted["tasks"][0]["scope"] = json!(["notes/greeting.md"]);
+    submitted["verification"] = json!([["test", "-f", "notes/greeting.md"]]);
+
+    let mut missing_dependency = submitted.clone();
+    missing_dependency["tasks"][0]["dependencies"] = json!(["missing"]);
+    assert!(store
+        .write(|db| plan::accept_tx(db, "t", "c", "missing", &missing_dependency))
+        .is_err());
+    let mut invalid_tools = submitted.clone();
+    invalid_tools["tasks"][0]["required_tools"] = json!(["project_read", "project_read"]);
+    assert_eq!(
+        store
+            .write(|db| plan::accept_tx(db, "t", "c", "invalid-tools", &invalid_tools))
+            .unwrap_err()
+            .code(),
+        "invalid_required_tools"
+    );
+    assert_eq!(node_count(&store), 0);
+    assert_eq!(event_count(&store, "PLAN_ACCEPTED"), 0);
+    let reply = store
+        .write(|db| plan::accept_tx(db, "t", "c", "accepted", &submitted))
+        .unwrap();
+    assert_eq!(reply["state"], "PLAN_READY");
+    let recorded: String = store
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT objective FROM runtime_nodes WHERE task_id='t' AND node_id='n'",
+                [],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(recorded, objective);
+}
+
+#[test]
 fn verification_refusal_names_all_independent_entries_without_arguments() {
     let mut p = proposal();
     p["verification"] = json!([
@@ -1470,8 +1516,11 @@ fn a_small_dependency_chain_is_fused_at_acceptance_and_stays_mapped() {
     let s = p.open();
     TaskMachine::new(&s).create("t", "goal", "owner").unwrap();
     planning(&s);
+    let mut submitted = chain();
+    submitted["runtime_fusion"] = json!(true);
+    submitted["tasks"][1]["objective"] = json!("Update the polling interval in the client");
     let reply = s
-        .write(|db| plan::accept_tx(db, "t", "c", "k", &chain()))
+        .write(|db| plan::accept_tx(db, "t", "c", "k", &submitted))
         .unwrap();
     assert_eq!(
         reply["nodes_fused_by_runtime"][0]["merged_from"],
@@ -1510,15 +1559,24 @@ fn a_small_dependency_chain_is_fused_at_acceptance_and_stays_mapped() {
 #[test]
 fn isolate_and_answer_plans_are_not_fused() {
     let mut isolated = chain();
+    isolated["runtime_fusion"] = json!(true);
+    isolated["tasks"][1]["objective"] = json!("Update the polling interval in the client");
     isolated["tasks"][1]["isolate"] = json!(true);
     assert!(plan::validate(&isolated).is_ok());
     let mut bad = chain();
     bad["tasks"][1]["isolate"] = json!("yes");
-    assert_eq!(plan::validate(&bad).unwrap_err().code(), "invalid_plan_node");
+    assert_eq!(
+        plan::validate(&bad).unwrap_err().code(),
+        "invalid_plan_node"
+    );
     let mut answer = chain();
+    answer["runtime_fusion"] = json!(true);
     answer["deliverable"] = json!("answer");
     answer["verification"] = json!([]);
-    for plan in [isolated, answer] {
+    let mut ordered = chain();
+    ordered["runtime_fusion"] = json!(true);
+    ordered["tasks"][1]["priority"] = json!(1);
+    for plan in [chain(), isolated, answer, ordered] {
         let p = Project::new();
         let s = p.open();
         TaskMachine::new(&s).create("t", "goal", "owner").unwrap();
@@ -1744,96 +1802,242 @@ fn chained(scopes: [&str; 2]) -> Value {
     plan
 }
 
-/// Measured 2026-12-11: plans were chains (depth == node count) even when their steps
-/// declared disjoint file scopes, so execution ran one worker at a time. A chain is a
-/// candidate for parallel work only when the prerequisite writes, the scopes are
-/// disjoint and the dependent does not read the prerequisite's report.
 #[test]
-fn parallelism_diagnosis_names_only_chains_without_a_data_dependency() {
-    let none = std::collections::BTreeSet::new();
-    let disjoint = chained(["crates/a", "docs/b.md"]);
-    let edges = plan::parallelism_diagnosis(&disjoint, &none);
-    assert_eq!(edges.len(), 1);
-    assert_eq!(edges[0]["task"], "second");
-    assert_eq!(edges[0]["dependency"], "first");
-    assert_eq!(edges[0]["task_scope"], json!(["docs/b.md"]));
-    // Overlapping scopes are a real ordering (the same files), the whole project too.
-    for scopes in [["crates/a", "crates/a/src/x.rs"], ["crates/**", "crates/b"], [".", "docs"]] {
-        assert!(plan::parallelism_diagnosis(&chained(scopes), &none).is_empty(), "{scopes:?}");
-    }
-    // A stated data dependency: the dependent reads the prerequisite's report.
-    let mut reads = disjoint.clone();
-    reads["tasks"][1]["required_reports"] = json!([{"from_node":"first"}]);
-    assert!(plan::parallelism_diagnosis(&reads, &none).is_empty());
-    // A read-only prerequisite's report is its product.
-    let mut explorer = disjoint.clone();
-    explorer["tasks"][0]["read_only"] = json!(true);
-    assert!(plan::parallelism_diagnosis(&explorer, &none).is_empty());
-    // A prerequisite already completed and kept delays nothing.
-    let settled = std::collections::BTreeSet::from(["first".to_owned()]);
-    assert!(plan::parallelism_diagnosis(&disjoint, &settled).is_empty());
-}
-
-/// The runtime pushes back once per planning round with the exact pairs; the
-/// resubmitted plan is the coordinator's decision and is not refused again. A new
-/// round (after an accepted plan) gets its own hint.
-#[test]
-fn a_chained_plan_with_disjoint_scopes_gets_one_parallelism_hint_per_round() {
-    let p = Project::new();
-    let s = p.open();
-    TaskMachine::new(&s).create("t", "goal", "owner").unwrap();
-    planning(&s);
-    let plan = chained(["crates/a", "docs/b.md"]);
-    let hint = s
-        .write(|db| plan::parallelism_pushback_tx(db, "t", &plan))
-        .unwrap()
-        .expect("hint");
-    assert_eq!(hint["code"], "plan_parallelism_available");
-    assert_eq!(hint["recorded"], false);
-    assert_eq!(
-        hint["could_run_in_parallel"],
-        json!([{"task":"second","dependency":"first"}])
-    );
-    // Nothing of the plan was recorded, only the hint.
-    let (revision, hints): (i64, i64) = s
+fn disjoint_steps_keep_coordinator_order_on_first_submission() {
+    let project = Project::new();
+    let store = project.open();
+    TaskMachine::new(&store)
+        .create("t", "goal", "owner")
+        .unwrap();
+    planning(&store);
+    let submitted = chained(["crates/a", "docs/b.md"]);
+    let receipt = store
+        .write(|db| plan::accept_tx(db, "t", "c", "k1", &submitted))
+        .unwrap();
+    assert_eq!(receipt["state"], "PLAN_READY");
+    let dependencies: String = store
         .read(|db| {
-            Ok((
-                db.query_row("SELECT revision FROM runtime_tasks WHERE task_id='t'", [], |r| r.get(0))?,
-                db.query_row(
-                    "SELECT count(*) FROM runtime_events WHERE type=?",
-                    [plan::PARALLELISM_HINTED],
-                    |r| r.get(0),
-                )?,
-            ))
+            Ok(db.query_row(
+            "SELECT dependencies_json FROM runtime_nodes WHERE task_id='t' AND node_id='second'",
+            [],
+            |row| row.get(0),
+        )?)
         })
         .unwrap();
-    assert_eq!((revision, hints), (0, 1));
-    // The same chain again: accepted as the coordinator's decision.
-    assert!(s
-        .write(|db| plan::parallelism_pushback_tx(db, "t", &plan))
-        .unwrap()
-        .is_none());
-    s.write(|db| plan::accept_tx(db, "t", "c", "k1", &plan)).unwrap();
-    // A parallel plan never gets a hint; a later round's chain gets its own.
-    planning(&s);
-    let mut parallel = plan.clone();
-    parallel["tasks"][1]["dependencies"] = json!([]);
-    assert!(s
-        .write(|db| plan::parallelism_pushback_tx(db, "t", &parallel))
-        .unwrap()
-        .is_none());
-    // An answer plan is never refused for its order.
-    let mut answer = plan.clone();
-    answer["deliverable"] = json!("answer");
-    assert!(s
-        .write(|db| plan::parallelism_pushback_tx(db, "t", &answer))
-        .unwrap()
-        .is_none());
-    let mut renamed = plan.clone();
-    renamed["tasks"][0]["id"] = json!("base");
-    renamed["tasks"][1]["dependencies"] = json!(["base"]);
-    assert!(s
-        .write(|db| plan::parallelism_pushback_tx(db, "t", &renamed))
-        .unwrap()
-        .is_some());
+    assert_eq!(dependencies, r#"["first"]"#);
+    assert_eq!(event_count(&store, "PLAN_ACCEPTED"), 1);
+}
+
+#[test]
+fn coordinator_settings_survive_admission_amendment_and_ordered_claims() {
+    use cortex_core::{lifecycle::completion, scheduler, strategy};
+    let project = Project::new();
+    let store = project.open();
+    let owner = TaskMachine::new(&store)
+        .create("t", "goal", "owner")
+        .unwrap();
+    planning(&store);
+    let mut submitted = chain();
+    submitted["execution_mode"] = json!("fast");
+    submitted["runtime_fusion"] = json!(false);
+    submitted["review_policy"] = json!({"intermediate":false});
+    submitted["tasks"][0]["priority"] = json!(8);
+    submitted["tasks"][1]["priority"] = json!(0);
+    let mut independent = submitted["tasks"][0].clone();
+    independent["id"] = json!("guide");
+    independent["scope"] = json!(["docs/guide.md"]);
+    independent["priority"] = json!(20);
+    submitted["tasks"].as_array_mut().unwrap().push(independent);
+    store
+        .write(|db| {
+            plan::accept_tx(db, "t", "c", "plan", &submitted)?;
+            assert_eq!(strategy::current_mode(db, "t")?, Some(strategy::Mode::Fast));
+            completion::execution_baseline_tx(
+                db,
+                "t",
+                &completion::EvidenceSnapshot {
+                    project_digest: Some("a".repeat(64)),
+                    ..Default::default()
+                },
+            )
+        })
+        .unwrap();
+    let snapshot = || {
+        store
+            .read(|db| {
+                let raw: String = db.query_row(
+                    "SELECT plan_json FROM runtime_tasks WHERE task_id='t'",
+                    [],
+                    |row| row.get(0),
+                )?;
+                let editable = plan::steerable_plan(&serde_json::from_str(&raw)?)?;
+                let digest = format!("{:x}", sha2::Sha256::digest(raw.as_bytes()));
+                Ok(json!({"expected_plan":digest,"plan":editable}))
+            })
+            .unwrap()
+    };
+    let mut amendment = snapshot();
+    assert_eq!(amendment["plan"]["execution_mode"], "fast");
+    assert_eq!(amendment["plan"]["tasks"][2]["priority"], 20);
+    amendment["plan"]["review_policy"]["intermediate"] = json!(true);
+    amendment["plan"]["execution_mode"] = json!("collaborative");
+    amendment["plan"]["runtime_fusion"] = json!(true);
+    amendment["plan"]["tasks"][2]["priority"] = json!(1);
+    let mut weakened = amendment.clone();
+    weakened["plan"]["verification"] = json!([["cargo", "check"]]);
+    assert_eq!(
+        store
+            .write(|db| plan::amend_active_tx(db, "t", &weakened))
+            .unwrap_err()
+            .code(),
+        "active_plan_verification_locked"
+    );
+    store
+        .write(|db| plan::amend_active_tx(db, "t", &amendment))
+        .unwrap();
+    let mut active = snapshot();
+    assert_eq!(active["plan"], amendment["plan"]);
+    assert_eq!(
+        store.read(|db| strategy::current_mode(db, "t")).unwrap(),
+        Some(strategy::Mode::Collaborative)
+    );
+    let claims = scheduler::claim_ready(
+        &store,
+        "t",
+        &owner,
+        "native-host",
+        &scheduler::policy::NativePolicy::default(),
+    )
+    .unwrap();
+    let events = store.read(|db| {
+        let mut stmt = db.prepare("SELECT json_extract(payload_json,'$.node'),json_extract(payload_json,'$.assignment_ref') FROM runtime_events WHERE task_id='t' AND type='ASSIGNMENT_CREATED' ORDER BY id")?;
+        let rows = stmt.query_map([], |r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?.collect::<Result<Vec<_>,_>>()?;
+        Ok(rows)
+    }).unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .map(|(node, _)| node.as_str())
+            .collect::<Vec<_>>(),
+        ["guide", "pin"]
+    );
+    assert_eq!(
+        claims,
+        events.into_iter().map(|(_, id)| id).collect::<Vec<_>>()
+    );
+    active["plan"]["tasks"][2]["priority"] = json!(42);
+    assert_eq!(
+        store
+            .write(|db| plan::amend_active_tx(db, "t", &active))
+            .unwrap_err()
+            .code(),
+        "active_plan_node_already_claimed"
+    );
+}
+
+#[test]
+fn coordinator_rank_decides_which_ready_writer_claims_a_shared_scope() {
+    use cortex_core::{lifecycle::completion, scheduler};
+
+    for (pin_rank, peer_rank, winner) in [(1, 8, "pin"), (8, 1, "peer")] {
+        let project = Project::new();
+        let store = project.open();
+        let owner = TaskMachine::new(&store)
+            .create("t", "goal", "owner")
+            .unwrap();
+        planning(&store);
+        let mut submitted = chain();
+        submitted["tasks"][0]["priority"] = json!(pin_rank);
+        submitted["tasks"][1]["priority"] = json!(0);
+        let mut peer = submitted["tasks"][0].clone();
+        peer["id"] = json!("peer");
+        peer["priority"] = json!(peer_rank);
+        submitted["tasks"].as_array_mut().unwrap().push(peer);
+        store
+            .write(|db| {
+                plan::accept_tx(db, "t", "c", "plan", &submitted)?;
+                completion::execution_baseline_tx(
+                    db,
+                    "t",
+                    &completion::EvidenceSnapshot {
+                        project_digest: Some("a".repeat(64)),
+                        ..Default::default()
+                    },
+                )
+            })
+            .unwrap();
+
+        let claims = scheduler::claim_ready(
+            &store,
+            "t",
+            &owner,
+            "native-host",
+            &scheduler::policy::NativePolicy::default(),
+        )
+        .unwrap();
+        assert_eq!(claims.len(), 1);
+        assert_eq!(event_count(&store, "ASSIGNMENT_CREATED"), 1);
+        let (node, assignment): (String, String) = store
+            .read(|db| {
+                Ok(db.query_row(
+                    "SELECT node_id, assignment_ref FROM runtime_nodes
+                     WHERE task_id='t' AND status='running'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(node, winner);
+        assert_eq!(claims, [assignment]);
+    }
+}
+
+#[test]
+fn coordinator_plan_checks_types_and_enforces_risk_floor() {
+    let mut submitted = proposal();
+    for (field, invalid) in [
+        ("runtime_fusion", json!(null)),
+        ("execution_mode", json!("direct")),
+        ("review_policy", json!({"intermediate":"false"})),
+        ("review_policy", json!({"final":false})),
+    ] {
+        let mut bad = submitted.clone();
+        bad[field] = invalid;
+        assert!(plan::validate(&bad).is_err());
+    }
+    for invalid in [json!(-1), json!(1000001), json!(1.5), json!("1")] {
+        let mut bad = submitted.clone();
+        bad["tasks"][0]["priority"] = invalid;
+        assert_eq!(
+            plan::validate(&bad).unwrap_err().code(),
+            "invalid_plan_node"
+        );
+    }
+    let project = Project::new();
+    let store = project.open();
+    TaskMachine::new(&store)
+        .create("t", "goal", "owner")
+        .unwrap();
+    planning(&store);
+    submitted["execution_mode"] = json!("fast");
+    let mut early = submitted.clone();
+    early["outcomes"][0]["ready_action"] = json!({"repository":"org/repo","issue":7});
+    early["verification_outcomes_by_command"] =
+        json!([{"argv":["cargo","test"],"outcomes":["work"]}]);
+    assert_eq!(
+        plan::validate(&early).unwrap_err().code(),
+        "invalid_review_policy"
+    );
+    early["review_policy"] = json!({"intermediate":true});
+    assert!(plan::validate(&early).is_ok());
+    submitted["tasks"][0]["scope"] = json!(["src/storage/migration.rs"]);
+    store
+        .write(|db| plan::accept_tx(db, "t", "c", "risk", &submitted))
+        .unwrap();
+    assert_eq!(
+        store
+            .read(|db| cortex_core::strategy::current_mode(db, "t"))
+            .unwrap(),
+        Some(cortex_core::strategy::Mode::Deep)
+    );
 }

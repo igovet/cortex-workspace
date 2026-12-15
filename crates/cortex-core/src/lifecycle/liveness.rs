@@ -240,7 +240,7 @@ pub fn idle_seconds(db: &Connection, task: &str, now: i64) -> CoreResult<i64> {
     let newest = unix_of(
         db,
         "SELECT CAST(strftime('%s',created_at) AS INTEGER) FROM runtime_events WHERE task_id=?
-         AND type<>'TASK_SCHEDULING_WATCHDOG' ORDER BY id DESC LIMIT 1",
+         AND type NOT IN ('TASK_SCHEDULING_WATCHDOG','TASK_SCHEDULING_WAIT_STALE') ORDER BY id DESC LIMIT 1",
         task,
     )?;
     Ok(newest.map_or(0, |at| (now - at).max(0)))

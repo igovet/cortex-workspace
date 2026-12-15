@@ -187,7 +187,7 @@ pub trait NativeRoutes: Send + Sync {
     }
     /// A durable coordinator pin `{route_id, parameters}` for another qualified model
     /// than `current` (preferably another engine or account), for the no-stop policy's
-    /// change of approach (a degenerate model, the `reassign` rung, an unavailable
+    /// change of approach (a selected reassignment or an unavailable
     /// coordinator route). None: no other model qualifies.
     fn alternate_coordinator_pin(
         &self,

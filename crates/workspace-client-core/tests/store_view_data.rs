@@ -11,7 +11,7 @@ use workspace_client::{
 use workspace_client_core::{
     client::{
         ClientError, ClientEvent, ClientInbox, ClientProfile, ClientReply, ClientRequest,
-        InboxError, WorkspaceClient,
+        InboxError, ReportRead, WorkspaceClient,
     },
     diff::RowOp,
     model::*,
@@ -95,7 +95,23 @@ impl Connector for Peer {
                             "message":"The project could not be opened."
                         }),
                         "machine.call" => match params["op"].as_str() {
-                            Some("product.facts") => json!({"ok":true,"result":reads["facts"]}),
+                            Some("product.facts") => {
+                                if reads["expectCompactRoster"] == true {
+                                    let args = &params["params"];
+                                    assert_eq!(args["scoped"], true);
+                                    assert_eq!(args["taskIds"], json!(["fixture-task"]));
+                                    assert_eq!(args["workerSummaryWithEdits"], true);
+                                    assert_eq!(args["verificationSummaryOnly"], true);
+                                    assert_eq!(args["planSummaryOnly"], true);
+                                    assert!(args.get("workerSummaryOnly").is_none());
+                                }
+                                json!({"ok":true,"result":reads["facts"]})
+                            }
+                            Some("workers") if params["params"]["planDetail"] == true => {
+                                assert_eq!(params["params"]["taskId"], "fixture-task");
+                                assert_eq!(params["params"]["historyCursor"], reads["cursor"]);
+                                json!({"ok":true,"result":reads["plan"]})
+                            }
                             Some("repo.snapshot") => json!({"ok":true,"result":reads["repo"]}),
                             Some("overview") => json!({"ok":true,"result":reads["overview"]}),
                             Some("repo.list") => json!({"ok":true,"result":reads["folders"]}),
@@ -118,7 +134,13 @@ impl Connector for Peer {
                             page
                         }
                         "workspace" if params["operation"] == "reports.read" => {
-                            assert_eq!(params["limit"], 1);
+                            assert_eq!(params["target"], "r_0123456789ab");
+                            assert_eq!(params["projectId"], "fixture-project");
+                            assert_eq!(
+                                params["limit"],
+                                reads["report-limit"].as_u64().unwrap_or(1)
+                            );
+                            assert_eq!(params["cursor"], reads["report-cursor"]);
                             reads["report"].clone()
                         }
                         "service.subscribe"
@@ -254,6 +276,90 @@ fn setup(peer: &Peer) -> (RuntimeClient, ClientInbox, WorkspaceStore) {
         }
     }
     (client, inbox, store)
+}
+
+#[test]
+fn continuous_plan_reads_bounded_detail_only_on_demand_and_rejects_repeated_cursor() {
+    let peer = Peer::new();
+    peer.set(|reads| {
+        reads["plan"] = json!({"revision":3,"version":55,
+            "nodes":[{"id":"one","title":"Review","who":"reviewer","completed":true,"reportId":"r1"}],
+            "history":[{"id":12,"reason":"Scope changed","added":["one"],"removed":["Old plan"]}],
+            "historyCursor":12,"historyMore":true});
+    });
+    let (client, mut inbox, _store) = setup(&peer);
+    let intent = |cursor| ClientRequest::PlanFacts {
+        reader_request: 1,
+        execution: execution(),
+        cursor,
+    };
+    let ClientReply::PlanPage(page) = request(&client, &mut inbox, intent(None)).1.unwrap() else {
+        panic!("plan page")
+    };
+    assert_eq!(page.nodes[0].report_id.as_deref(), Some("r1"));
+    assert_eq!(page.history_cursor, Some(12));
+    peer.set(|reads| reads["cursor"] = json!(12));
+    assert!(matches!(
+        request(&client, &mut inbox, intent(Some(12))).1,
+        Err(ClientError::InvalidMessage)
+    ));
+    peer.set(|reads| {
+        reads["plan"]["historyCursor"] = Value::Null;
+        reads["plan"]["historyMore"] = json!(false);
+        reads["plan"]["history"] =
+            json!([{"id":2,"reason":"Earlier change","added":[],"removed":["Obsolete"]}]);
+    });
+    let ClientReply::PlanPage(older) = request(&client, &mut inbox, intent(Some(12))).1.unwrap()
+    else {
+        panic!("older plan page")
+    };
+    assert_eq!(older.history[0].reason, "Earlier change");
+    assert_eq!(older.history_cursor, None);
+}
+
+#[test]
+fn scoped_facts_keep_edit_paths_with_deferred_or_full_worker_activity() {
+    let peer = Peer::new();
+    peer.set(|reads| {
+        reads["expectCompactRoster"] = json!(true);
+        reads["facts"]["product"]["tasks"]["fixture-task"]["workerPlan"] = json!({"revision":1,"version":21,"done":1,"total":2});
+        reads["facts"]["product"]["tasks"]
+            .as_object_mut()
+            .unwrap()
+            .remove("another-task");
+        reads["facts"]["workers"] = json!([{
+            "id":"worker","taskId":"fixture-task","executionId":"fixture-execution",
+            "runtimeAttemptId":"attempt","role":"general","status":"completed","goal":"Edit",
+            "activityDeferred":true,"activity":[],"result":{"edits":[{"path":"src/main.rs","add":2,"del":1}]}
+        }]);
+    });
+    let (client, mut inbox, _store) = setup(&peer);
+    for full in [false, true] {
+        if full {
+            peer.set(|reads| {
+                let worker = &mut reads["facts"]["workers"][0];
+                worker.as_object_mut().unwrap().remove("activityDeferred");
+                worker["activity"] = json!([{"kind":"edit","code":"src/main.rs"}]);
+            });
+        }
+        let intent = ClientRequest::ProjectFacts {
+            scope: ReadScope::Execution(execution()),
+        };
+        let ClientReply::Store(input) = request(&client, &mut inbox, intent).1.unwrap() else {
+            panic!("expected store input")
+        };
+        let StoreInput::Facts(bundle) = *input else {
+            panic!("expected scoped facts")
+        };
+        let plan = bundle.plan.unwrap();
+        assert_eq!((plan.done, plan.total), (Some(1), Some(2)));
+        assert!(plan.nodes.is_empty());
+        assert_eq!(bundle.workers.unwrap().len(), 1);
+        assert_eq!(
+            bundle.facts.tasks[0].recorded_edit_paths.as_ref().unwrap(),
+            &std::collections::BTreeSet::from(["src/main.rs".to_owned()])
+        );
+    }
 }
 
 #[test]
@@ -602,6 +708,55 @@ fn machine_overview_preserves_fractional_disk_usage() {
         serde_json::to_value(&facts.facts).unwrap()["diskMb"],
         json!(3.7)
     );
+}
+
+#[test]
+fn report_pages_bind_execution_and_reject_inconsistent_continuations() {
+    let peer = Peer::new();
+    let (client, mut inbox, _) = setup(&peer);
+    let page = |cursor: Option<&str>| {
+        ClientRequest::ReportPage(ReportRead {
+            reader_request: 1,
+            execution: execution(),
+            report_id: "r_0123456789ab".into(),
+            cursor: cursor.map(str::to_owned),
+        })
+    };
+    peer.set(|r| r["report-limit"] = json!(4000));
+    let (read, reply) = request(&client, &mut inbox, page(None));
+    assert_eq!(read.scope, ReadScope::Execution(execution()));
+    let ClientReply::ReportPage(first) = reply.unwrap() else {
+        panic!("missing first report page")
+    };
+    assert_eq!(first.title, "Fixture result");
+    assert_eq!(first.content, "F");
+    assert_eq!(first.next_cursor.as_deref(), Some("c-next"));
+    let more = || page(first.next_cursor.as_deref());
+    peer.set(|r| r["report-cursor"] = json!("c-next"));
+    // The response still carries the cursor we just sent.
+    assert!(matches!(
+        request(&client, &mut inbox, more()).1,
+        Err(ClientError::InvalidMessage)
+    ));
+    peer.set(|r| r["report"]["nextCursor"] = Value::Null);
+    assert!(matches!(
+        request(&client, &mut inbox, more()).1,
+        Err(ClientError::InvalidMessage)
+    ));
+    peer.set(|r| {
+        r["report"]["partial"] = json!(false);
+        r["report"]["markdown"] = json!("ixture result");
+    });
+    let ClientReply::ReportPage(last) = request(&client, &mut inbox, more()).1.unwrap() else {
+        panic!("missing final report page")
+    };
+    assert_eq!(last.content, "ixture result");
+    assert_eq!(last.next_cursor, None);
+    peer.set(|r| r["report"]["reportId"] = json!("r_1123456789ab"));
+    assert!(matches!(
+        request(&client, &mut inbox, more()).1,
+        Err(ClientError::InvalidMessage)
+    ));
 }
 
 #[test]

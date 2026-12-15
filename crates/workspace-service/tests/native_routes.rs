@@ -1233,6 +1233,62 @@ fn parity_menu_has_oracle_fields_live_tiers_roles_efforts_and_conditional_prefer
 }
 use std::collections::BTreeSet;
 #[test]
+fn named_worker_retry_keeps_the_dispatched_model_or_requires_reassignment() {
+    let f = Fixture::new();
+    let mut rules = f.parity();
+    rules["models"]["codex-acp"]["policy"]["sol"]["preferred_for"] = json!(["review"]);
+    f.write("config/cortex/routing.json", &rules);
+    let store = f.task("Audit.");
+    let choose = |node: &Value| {
+        f.load().unwrap().choose(
+            "worker-security-auditor",
+            node,
+            &f.evidence(&store),
+            false,
+            None,
+        )
+    };
+    let bind = |model: &str, revision: i64| {
+        let mut node = json!({"id":"audit","model":model,"retry_route":{"model":"forged"}});
+        store
+            .read(|db| {
+                cortex_core::routing::bind_worker_retry(db, "t_fixture", &mut node, revision)
+            })
+            .unwrap();
+        node
+    };
+    let named = "codex-acp/sol";
+    let initial = bind(named, 1);
+    assert!(initial.get("retry_route").is_none());
+    let first = choose(&initial).unwrap();
+    assert_eq!(first.model(), "sol");
+    store
+        .write(|db| {
+            cortex_core::lifecycle::event_tx(
+                db,
+                "t_fixture",
+                "NATIVE_ROUTE_SELECTED",
+                json!({"node":"audit","revision":1,"route_engine":first.engine(),
+                "model":first.model(),"decision":first.decision}),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let retry = bind(named, 1);
+    assert_eq!(retry["retry_route"]["model"], "sol");
+    assert_eq!(choose(&retry).unwrap().model(), "sol");
+    f.used("cn_fixture", 100.0);
+    assert_eq!(code(choose(&retry)), "worker_reassignment_required");
+    for next in [bind("auto", 1), bind(named, 2)] {
+        assert!(next.get("retry_route").is_none());
+        assert_eq!(choose(&next).unwrap().basis, "auto:availability_failover");
+    }
+    rules["pin"] = json!({"worker-security-auditor":"claude-agent-acp/sonnet"});
+    f.write("config/cortex/routing.json", &rules);
+    assert_eq!(choose(&retry).unwrap().basis, "auto:pin");
+}
+
+#[test]
 fn parity_usage_last_tie_break_and_hot_threshold_does_not_override_cool_hint() {
     let f = Fixture::new();
     let mut r = f.parity();

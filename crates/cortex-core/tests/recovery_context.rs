@@ -75,6 +75,46 @@ fn capsule_rebuild_preserves_constraints_answers_and_exact_fences() {
     assert!(s.write(|db| delivery_tx(db, &next)).is_err());
 }
 #[test]
+fn coordinator_receives_the_current_dependency_wait_even_in_a_short_reference() {
+    let project = Project::new();
+    let store = project.open();
+    let owner = TaskMachine::new(&store)
+        .create("t", "goal", "owner")
+        .unwrap();
+    store.write(|db| {
+        db.execute_batch(
+            "UPDATE runtime_tasks SET state='EXECUTING',revision=1 WHERE task_id='t';
+             INSERT INTO runtime_nodes VALUES
+               ('t',1,'b','worker-explorer','B','[]','[]','execution','pending',NULL,NULL);",
+        )?;
+        lifecycle::event_tx(db, "t", "USER_STEERING",
+            json!({"request":"input","delivery":"boundary","text":"Check progress"}))?;
+        let channel = channels::issue_tx(db, "t", &owner, Principal::ActiveSteering)?;
+        channels::bind_session_tx(db, &channel, "wire")?;
+        generation_tx(db, &channel, "session_open", None)?;
+        let (id, body) = delivery_tx(db, &channel)?;
+        assert!(!body.contains("scheduling_wait"));
+        db.execute("UPDATE capsule_deliveries SET state='delivery_confirmed' WHERE id=?", [&id])?;
+        let mut wait = json!({"wait_id":"dep","kind":"dependency","status":"parked",
+                              "node_id":"b","revision":1});
+        lifecycle::event_tx(db, "t", "WORKER_WAIT_CHANGED", wait.clone())?;
+        db.execute(
+            "UPDATE runtime_events SET created_at=strftime('%Y-%m-%dT%H:%M:%f+00:00','now','-4 minutes')
+             WHERE task_id='t' AND type='WORKER_WAIT_CHANGED'", [],
+        )?;
+        let (reference, body) = delivery_tx(db, &channel)?;
+        assert_eq!(reference, id);
+        assert!(body.contains("scheduling_wait"));
+        assert!(body.contains("wait_seconds"));
+        assert!(body.contains("accepted result"));
+        wait["status"] = json!("continued");
+        lifecycle::event_tx(db, "t", "WORKER_WAIT_CHANGED", wait)?;
+        assert!(!delivery_tx(db, &channel)?.1.contains("scheduling_wait"));
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
 fn a_confirmed_capsule_is_not_repeated_until_the_next_context_generation() {
     let p = Project::new();
     let s = p.open();
@@ -423,7 +463,20 @@ fn maximum_size_plans_fit_and_keep_own_objective_whole() {
         .unwrap()
         .iter()
         .any(|n| n["section"] == "current_nodes"));
+    assert!(v["plan_summary"]["continuation"]
+        .as_str()
+        .unwrap()
+        .contains("include_plan"));
+    let progress = plan_progress(&v).unwrap();
+    assert_eq!(progress["clipped"], true);
+    assert!(progress.to_string().chars().count() < 8500);
+    assert_eq!(
+        progress["steps"][0]["report_ref"],
+        v["current_nodes"][0]["report_ref"]
+    );
+    assert_eq!(progress["steps"][0]["node"], v["current_nodes"][0]["node"]);
     let own = s.read(|db| snapshot_for(db, "t", Some("a7"))).unwrap();
+    assert!(own["plan_summary"].get("continuation").is_none());
     assert!(own.to_string().chars().count() < MAX_CHARACTERS);
     assert!(own.to_string().contains(&"w".repeat(7900)));
     let (_, body) = s.write(|db| delivery_tx(db, &c)).unwrap();

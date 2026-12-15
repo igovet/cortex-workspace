@@ -1280,11 +1280,11 @@ describe("messages on real data", () => {
     expect($(".queue")).toBeNull();
     expect($<HTMLTextAreaElement>('[aria-label="Message"]')?.value).toBe("With files");
     expect(document.querySelector(".dock .composer")?.textContent).toMatch(/pick.txt.*drop.txt.*paste.png/s);
-    s.answers["executions.prompt"] = () => { throw new Error("fixture lost acknowledgement"); };
+    s.answers["executions.prompt"] = () => { throw new Error("refused:The machine refused this message."); };
     button("Queue", ".mc-delivery")!.click();
     button("Send message now")!.click();
     await settled();
-    // The message that did not arrive stays on its line in the conversation, files and all, and Edit takes it back.
+    // The refused message stays in the conversation with its files and can be edited.
     expect($('.timeline [data-sent="failed"]')?.textContent).toMatch(/With files.*paste.png/s);
     expect($('.timeline .ws-sent-meta [role="alert"]')?.textContent).toMatch(/^Not sent: /);
     button("Edit", ".timeline .ws-sent-meta")!.click();
@@ -1355,6 +1355,45 @@ describe("messages on real data", () => {
     // The conversation reread carries the runtime's own record of it, which reads once, in its place.
     await vi.waitFor(() => expect($(".timeline [data-sent]")).toBeNull(), { timeout: 3000 });
     expect(all(".timeline .mine").map(m => m.textContent?.trim())).toEqual(["Mind the race"]);
+  });
+
+  it("shows Sent while reopening the saved task card is pending", async () => {
+    const s = machine();
+    const machineReply = s.answers["machine.call"]!;
+    let reopen!: (reply: unknown) => void;
+    const pending = new Promise(resolve => { reopen = resolve; });
+    s.answers["executions.prompt"] = () => ({ outcome: "recorded" });
+    s.answers["machine.call"] = message => {
+      const { op, params } = message as { op: string; params?: { action?: string } };
+      return op === "product.task" && params?.action === "reopen" ? pending : machineReply(message);
+    };
+    try {
+      await open(s, TASK);
+      type("Message", "Show the stored file");
+      button("Send message now")!.click();
+      await settled();
+      expect($('.timeline [data-sent="sent"]')?.textContent).toContain("Show the stored file");
+      reopen({ ok: false, code: "busy", message: "The product state is locked." });
+      await settled();
+      expect($('.timeline [data-sent="sent"]')?.textContent).toContain("Show the stored file");
+      expect($(".timeline .ws-sent-meta")?.textContent).toContain("Sent");
+      expect(prompts(s)).toEqual(["Show the stored file"]);
+    } finally { reopen({ ok: true, result: { done: true } }); }
+  });
+
+  it("keeps a message whose acknowledgement was lost without offering a second send", async () => {
+    const s = machine();
+    s.answers["executions.prompt"] = () => { throw new Error("socket closed"); };
+    await open(s, TASK);
+    type("Message", "Did the service receive this?");
+    button("Send message now")!.click();
+    await settled();
+    expect($('.timeline [data-sent="unconfirmed"]')?.textContent).toContain("Did the service receive this?");
+    expect($('.timeline .ws-sent-meta [role="alert"]')?.textContent).toContain("Delivery unconfirmed");
+    expect(button("Retry", ".timeline .ws-sent-meta")).toBeUndefined();
+    expect(button("Edit", ".timeline .ws-sent-meta")).toBeUndefined();
+    expect($<HTMLTextAreaElement>('[aria-label="Message"]')?.value).toBe("");
+    expect(prompts(s)).toEqual(["Did the service receive this?"]);
   });
 
   it("restores queued guidance once in its worker feed with or without a matching activity row", async () => {

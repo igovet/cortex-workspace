@@ -28,19 +28,9 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const PREFIX: &str = "_node_review_";
 pub const QUEUED: &str = "NODE_REVIEW_QUEUED";
 pub const SETTLED: &str = "NODE_REVIEW_SETTLED";
-/// Node-local rejections re-executed per node and plan revision; beyond it the
-/// findings stay with the final review.
-pub const MAX_REEXECUTIONS: i64 = 2;
 const MAX_LISTED: usize = 64;
-const MAX_FINDINGS: usize = 20;
-const MAX_TEXT: usize = 2000;
-
 pub fn is_node_review(node: &str) -> bool {
     node.starts_with(PREFIX)
-}
-
-fn clip(text: &str) -> String {
-    text.chars().take(MAX_TEXT).collect()
 }
 
 /// Queue reviews of newly accepted execution nodes and settle finished ones.
@@ -50,6 +40,12 @@ pub fn queue_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
         return Ok(());
     }
     advance_tx(db, task, revision)?;
+    // Pipelined node reviews are coordinator-selected. The final independent
+    // review remains mandatory and is queued by its own outcome path.
+    let plan = super::plan::plan_in_force(db, task)?.unwrap_or(Value::Null);
+    if !super::plan::intermediate_reviews_enabled(&plan) {
+        return Ok(());
+    }
     let first_round: bool = db.query_row(
         "SELECT coalesce(review_cycle,0)=0 FROM runtime_tasks WHERE task_id=?",
         [task],
@@ -74,6 +70,12 @@ pub fn queue_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
     {
         return Ok(());
     }
+    // A ready action has its own goal-specific review of this producer.
+    // Avoid a second worker inspecting the same report and paths.
+    let outcome_producers = super::outcome_readiness::specs(db, task)?
+        .into_iter()
+        .map(|spec| spec.node)
+        .collect::<BTreeSet<_>>();
     let nodes: Vec<(String, String, String, String, String)> = db
         .prepare(
             "SELECT node_id,objective,assignment_ref,result_json,scope_json FROM runtime_nodes
@@ -92,6 +94,9 @@ pub fn queue_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
         })?
         .collect::<Result<_, _>>()?;
     for (producer, objective, assignment, stored, scope) in nodes {
+        if outcome_producers.contains(&producer) {
+            continue;
+        }
         let result: Value = serde_json::from_str(&stored)?;
         let Some((event, completed)) = completion_event(db, task, &assignment, &result)? else {
             continue;
@@ -374,9 +379,7 @@ fn settled_before(db: &Connection, task: &str, review: &str) -> CoreResult<bool>
     )?)
 }
 
-/// Route finished node reviews: an approval is retained evidence; a node-local
-/// rejection sends only that node back to its worker with the findings; a
-/// cross-cutting, limit-exceeding or inconclusive verdict stays with the final review.
+/// Record findings for integration without invalidating accepted work.
 fn advance_tx(db: &Transaction<'_>, task: &str, revision: i64) -> CoreResult<()> {
     let reviews: Vec<(String, String)> = db
         .prepare(
@@ -415,15 +418,15 @@ fn advance_tx(db: &Transaction<'_>, task: &str, revision: i64) -> CoreResult<()>
         }
         let paths: Vec<String> =
             serde_json::from_value(queued["paths"].clone()).unwrap_or_default();
-        let current: Option<(String, Option<String>, String, String)> = db
+        let current: Option<(String, Option<String>, String)> = db
             .query_row(
-                "SELECT status,assignment_ref,scope_json,coalesce(result_json,'null') FROM runtime_nodes
+                "SELECT status,assignment_ref,scope_json FROM runtime_nodes
                  WHERE task_id=? AND revision=? AND node_id=? AND stage='execution'",
                 (task, revision, &producer),
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()?;
-        let Some((status, assignment, scope, previous)) = current else {
+        let Some((status, assignment, scope)) = current else {
             settle("deferred", Some("producer_missing"), Value::Null)?;
             continue;
         };
@@ -445,73 +448,9 @@ fn advance_tx(db: &Transaction<'_>, task: &str, revision: i64) -> CoreResult<()>
             )?;
             continue;
         }
-        let started_dependents: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM runtime_nodes n, json_each(n.dependencies_json) d
-             WHERE n.task_id=? AND n.revision=? AND d.value=? AND n.stage='execution' AND n.status!='pending')",
-            (task, revision, &producer),
-            |row| row.get(0),
-        )?;
-        if started_dependents {
-            settle("deferred", Some("dependents_started"), Value::Null)?;
-            continue;
-        }
-        if reexecutions_used(db, task, revision, &producer)? >= MAX_REEXECUTIONS {
-            settle("deferred", Some("node_review_repair_limit"), Value::Null)?;
-            continue;
-        }
-        let changed = db.execute(
-            "UPDATE runtime_nodes SET status='pending',assignment_ref=NULL,result_json=NULL
-             WHERE task_id=? AND revision=? AND node_id=? AND stage='execution'
-               AND status='completed' AND assignment_ref IS ?",
-            (task, revision, &producer, &assignment),
-        )?;
-        if changed != 1 {
-            settle("deferred", Some("producer_changed"), Value::Null)?;
-            continue;
-        }
-        let previous: Value = serde_json::from_str(&previous)?;
-        let findings: Vec<Value> = result["findings"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .take(MAX_FINDINGS)
-            .map(|f| {
-                json!({"files":f["files"],"fix":clip(f["fix"].as_str().unwrap_or_default()),
-                    "summary":clip(f["summary"].as_str().unwrap_or_default())})
-            })
-            .collect();
-        settle(
-            "reexecute",
-            None,
-            json!({"previous_assignment":assignment,"previous_report":previous["report_ref"],
-                "findings":findings}),
-        )?;
-        event_tx(
-            db,
-            task,
-            "ASSIGNMENT_RETRIED",
-            json!({"node":producer,"revision":revision,"previous_assignment":assignment,
-                "reason":"node_review_changes_requested","review":review}),
-        )?;
+        settle("deferred", Some("integration_review_required"), Value::Null)?;
     }
     Ok(())
-}
-
-/// Review-requested re-executions of `node` already used in plan `revision`
-/// (compared with [`MAX_REEXECUTIONS`]).
-pub fn reexecutions_used(
-    db: &Connection,
-    task: &str,
-    revision: i64,
-    node: &str,
-) -> CoreResult<i64> {
-    Ok(db.query_row(
-        "SELECT count(*) FROM runtime_events WHERE task_id=? AND type=? AND actor='runtime'
-         AND json_extract(payload_json,'$.revision')=? AND json_extract(payload_json,'$.node')=?
-         AND json_extract(payload_json,'$.disposition')='reexecute'",
-        (task, SETTLED, revision, node),
-        |row| row.get(0),
-    )?)
 }
 
 /// What a node re-executed after its own review needs in its assignment.
@@ -611,7 +550,9 @@ pub fn annotate_packet(
             && result["review_binding"] == "task_files"
             && result["review_digest"].is_string();
         if !approved {
-            again.push(entry("not_approved"));
+            let mut unresolved = entry("not_approved");
+            unresolved["finding_count"] = json!(result["findings"].as_array().map_or(0, Vec::len));
+            again.push(unresolved);
             continue;
         }
         let reviewed = match assignment {

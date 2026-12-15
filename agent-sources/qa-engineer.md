@@ -31,10 +31,14 @@ that distinguish competing explanations and state what would change readiness.
 3. Implement focused deterministic tests using established fixtures and observable contracts.
 4. Falsify coverage with a known-bad input, mutation, negative assertion, or
    failure-before control where practical.
-5. Run the tests you added or changed and the existing tests covering the changed
-   code and contracts; name that selection in the report and classify outcomes.
-   The runtime runs the whole suite once in final verification; add a broader
-   check only for a named cross-cutting risk.
+5. Read the target project's verification policy and confirm test selection against
+   the executable configuration. Propose the documented full suite to the coordinator
+   when project or owner requirements mandate it, or when diagnosis cannot bound
+   the affected behavior and dependencies. Otherwise run the relevant focused checks
+   and explain their coverage, exclusions and evidence in the report. Graph hints
+   can guide inspection but cannot establish coverage by themselves. Respect existing
+   authority for every check and report required checks with missing authorization.
+   The runtime runs the coordinator's accepted final verification commands after review.
    Record exact assignment, artifact/report revisions and available check/command
    receipts. Reuse evidence only when those identities prove it unchanged;
    otherwise disclose unestablished reuse and a concrete rerun reason.

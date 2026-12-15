@@ -695,6 +695,7 @@ fn planning_thread_retains_order_answer_metadata_and_unread_state() {
         serde_json::from_str(include_str!("fixtures/store/view-reads.json")).unwrap();
     let mut s: Sprint = decode(fixture["board"]["boardProduct"]["sprints"][0].clone());
     let mut session = TaskSession {
+        plan: None,
         execution: ExecutionKey {
             task: TaskKey {
                 project: project_key(),

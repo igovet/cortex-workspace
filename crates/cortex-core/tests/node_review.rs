@@ -19,6 +19,10 @@ use support::Project;
 const TASK: &str = "pipelined-review";
 
 fn accept_plan(store: &Store, nodes: &[&str]) {
+    accept_with_policy(store, nodes, Some(true))
+}
+
+fn accept_with_policy(store: &Store, nodes: &[&str], intermediate: Option<bool>) {
     TaskMachine::new(store)
         .create(
             TASK,
@@ -33,9 +37,12 @@ fn accept_plan(store: &Store, nodes: &[&str]) {
                 "dependencies":[],"scope":[format!("{id}.txt")]})
         })
         .collect();
-    let plan = support::with_goal(
+    let mut plan = support::with_goal(
         &json!({"tasks":tasks,"verification":[["/usr/bin/grep","-q","body","a.txt"]]}),
     );
+    if let Some(intermediate) = intermediate {
+        plan["review_policy"] = json!({"intermediate":intermediate});
+    }
     store
         .write(|db| {
             event_tx(
@@ -721,7 +728,7 @@ fn rejected(store: &Store, project: &Project, finding: Value) {
 }
 
 #[test]
-fn a_node_local_rejection_reexecutes_only_that_node() {
+fn a_node_local_rejection_preserves_the_producer_until_coordinator_repair() {
     let project = Project::new();
     let store = project.open();
     let nodes = ["a", "b", "c"];
@@ -741,11 +748,16 @@ fn a_node_local_rejection_reexecutes_only_that_node() {
     let b = finish(&store, &project.0, &nodes, "b");
     let b_review = review_node(&store, &project.0, &nodes, "b", 1, approve("b"));
     let retained = || {
-        store.read(|db| Ok(db.query_row(
-            "SELECT assignment_ref,result_json FROM runtime_nodes
+        store
+            .read(|db| {
+                Ok(db.query_row(
+                    "SELECT assignment_ref,result_json FROM runtime_nodes
              WHERE task_id=? AND node_id='b' AND status='completed'",
-            [TASK], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-        )?)).unwrap()
+                    [TASK],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                )?)
+            })
+            .unwrap()
     };
     let b_result = retained();
     finish(&store, &project.0, &nodes, "a");
@@ -758,7 +770,9 @@ fn a_node_local_rejection_reexecutes_only_that_node() {
         json!({"summary":"required text missing","verdict":"REQUEST_CHANGES","checks":[],
             "findings":[{"node":"a","files":["a.txt"],"cross_cutting":false,"fix":"Restore the body text"}]}),
     );
-    store.write(|db| outcome_review::queue_tx(db, TASK)).unwrap();
+    store
+        .write(|db| outcome_review::queue_tx(db, TASK))
+        .unwrap();
     let why: String = store
         .read(|db| {
             Ok(db.query_row(
@@ -769,39 +783,91 @@ fn a_node_local_rejection_reexecutes_only_that_node() {
             )?)
         })
         .unwrap();
-    assert_eq!(node_status(&store, "a"), "pending", "{why}");
+    assert_eq!(node_status(&store, "a"), "completed", "{why}");
     assert_eq!(retained(), b_result);
     assert_eq!(node_status(&store, "c"), "running");
     assert_eq!(state(&store), "EXECUTING");
-    assert_eq!(count(&store, "ASSIGNMENT_RETRIED"), 1);
-    // No full replan, no review-cycle repair node, no evidence-only continuation.
-    assert_eq!(count(&store, "PLAN_ACCEPTED"), 1);
-    assert_eq!(count(&store, "PLAN_AMENDED"), 0);
-    assert_eq!(count(&store, "REVIEW_CHANGES_REQUESTED"), 0);
-    assert_eq!(count(&store, "REVIEW_EVIDENCE_RETURNED"), 0);
-    let context = store
-        .read(|db| Ok(node_review::repair_context(db, TASK, 1, "a")?))
-        .unwrap()
-        .unwrap();
-    assert_eq!(context["findings"][0]["fix"], "Restore the body text");
-    assert!(store
-        .read(|db| Ok(node_review::repair_context(db, TASK, 1, "b")?))
-        .unwrap()
-        .is_none());
-    // Running the queue again changes nothing.
     store
         .write(|db| outcome_review::queue_tx(db, TASK))
         .unwrap();
-    assert_eq!(count(&store, "ASSIGNMENT_RETRIED"), 1);
-
-    store.write(|db| bind_attempt(db, "a", "repair-a", "worker-backend-dev")).unwrap();
+    assert_eq!(count(&store, "ASSIGNMENT_RETRIED"), 0);
+    assert_eq!(count(&store, "REVIEW_CHANGES_REQUESTED"), 0);
+    let mut snapshot = finish(&store, &project.0, &nodes, "c");
+    let final_node = begin_final(&store, &snapshot);
+    let packet = final_packet(&store, &observe(&project.0, &nodes).1);
+    assert_eq!(
+        packet["node_reviews"]["review_again"][0]["review"],
+        rejected_review
+    );
+    assert_eq!(packet["node_reviews"]["retained"][0]["review"], b_review);
+    store
+        .write(|db| {
+            event_tx(
+                db,
+                TASK,
+                "REVIEW_PACKET",
+                json!({
+                    "assignment_ref":"final-review","node":final_node,
+                    "packet":packet,"binding":packet["review_binding"]
+                }),
+            )?;
+            completion::start_review_tx(db, TASK, "final-review", &snapshot)?;
+            for (path, hash) in observe(&project.0, &nodes).1 {
+                db.execute(
+                    "INSERT INTO runtime_requests VALUES (?, ?, 'channel-final-review', 'native_file_read', 'fixture-read', ?)",
+                    (TASK, format!("file-read:{:x}", Sha256::digest(path.as_bytes())),
+                        json!({"sha256":hash,"complete":true,"content":"text"}).to_string()),
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    submit_result(
+        &store,
+        "final-review",
+        &mut snapshot,
+        json!({
+            "summary":"The body is absent", "checks":[], "verdict":"REQUEST_CHANGES",
+            "findings":[{"node":"a","files":["a.txt"],"cross_cutting":false,"fix":"Restore the body text"}]
+        }),
+    );
+    store
+        .write(|db| {
+            cortex_core::lifecycle::review::advance_tx(db, TASK)?;
+            assert_eq!(
+                db.query_row(
+                    "SELECT count(*) FROM runtime_nodes WHERE task_id=? AND status='pending'",
+                    [TASK],
+                    |r| r.get::<_, i64>(0)
+                )?,
+                0
+            );
+            let decision = support::authorize_review_repair(db, TASK)?;
+            assert_eq!(decision["review"], final_node);
+            assert_eq!(decision["findings"][0]["fix"], "Restore the body text");
+            assert_eq!(
+                decision["assignments"],
+                json!([{"node":"a","files":["a.txt"]}])
+            );
+            bind_attempt(db, "_fix_1_a", "repair-a", "worker-general")
+        })
+        .unwrap();
+    assert_eq!(count(&store, "PLAN_ACCEPTED"), 1);
+    assert_eq!(count(&store, "TARGETED_REVIEW_REPAIR_ASSIGNED"), 1);
     fs::write(project.0.join("a.txt"), "a corrected body\n").unwrap();
-    store.write(|db| {
-        event_tx(db, TASK, "NATIVE_PROJECT_WRITTEN", json!({
-            "channel_id":"channel-repair-a","path":"a.txt"
-        }))?;
-        Ok(())
-    }).unwrap();
+    store
+        .write(|db| {
+            event_tx(
+                db,
+                TASK,
+                "NATIVE_PROJECT_WRITTEN",
+                json!({
+                    "channel_id":"channel-repair-a","path":"a.txt"
+                }),
+            )?;
+            Ok(())
+        })
+        .unwrap();
     let mut repaired = observe(&project.0, &nodes).0;
     submit_result(
         &store,
@@ -809,29 +875,25 @@ fn a_node_local_rejection_reexecutes_only_that_node() {
         &mut repaired,
         json!({"summary":"Restored the required text in a.txt","checks":[]}),
     );
-    let repeated_review = review_node(&store, &project.0, &nodes, "a", 2, approve("a"));
-    assert_ne!(repeated_review, rejected_review);
-    store.write(|db| outcome_review::queue_tx(db, TASK)).unwrap();
     assert_eq!(retained(), b_result);
-    assert_eq!(observe(&project.0, &nodes).0.task_files["b.txt"], b.task_files["b.txt"]);
-    assert_eq!(count(&store, "ASSIGNMENT_RETRIED"), 1);
-
-    let mut snapshot = finish(&store, &project.0, &nodes, "c");
-    let final_node = begin_final(&store, &snapshot);
+    assert_eq!(
+        observe(&project.0, &nodes).0.task_files["b.txt"],
+        b.task_files["b.txt"]
+    );
+    let mut snapshot = repaired;
     let (_, hashes) = observe(&project.0, &nodes);
-    let packet = final_packet(&store, &hashes);
-    let reviews = packet["node_reviews"]["retained"].as_array().unwrap();
-    assert!(reviews.iter().any(|entry| entry["review"] == repeated_review));
-    assert!(reviews.iter().any(|entry| entry["review"] == b_review));
     store.write(|db| {
+        completion::add_review_tx(db, TASK, &snapshot)?;
+        bind_attempt(db, "_review_2", "rereview", "worker-code-reviewer")?;
+        let packet = reconciliation::review_packet_tx(db,TASK,"_review_2",None,None,&hashes)?;
         event_tx(db, TASK, "REVIEW_PACKET", json!({
-            "assignment_ref":"final-review","node":final_node,
+            "assignment_ref":"rereview","node":"_review_2",
             "packet":packet,"binding":packet["review_binding"]
         }))?;
-        completion::start_review_tx(db, TASK, "final-review", &snapshot)?;
+        completion::start_review_tx(db, TASK, "rereview", &snapshot)?;
         for (path, hash) in &hashes {
             db.execute(
-                "INSERT INTO runtime_requests VALUES (?, ?, 'channel-final-review', 'native_file_read', 'fixture-read', ?)",
+                "INSERT INTO runtime_requests VALUES (?, ?, 'channel-rereview', 'native_file_read', 'fixture-read', ?)",
                 (TASK, format!("file-read:{:x}", Sha256::digest(path.as_bytes())),
                     json!({"sha256":hash,"complete":true,"content":"text"}).to_string()),
             )?;
@@ -840,26 +902,45 @@ fn a_node_local_rejection_reexecutes_only_that_node() {
     }).unwrap();
     submit_result(
         &store,
-        "final-review",
+        "rereview",
         &mut snapshot,
         json!({"summary":"The repaired and retained results satisfy the goal", "checks":[],
             "verdict":"APPROVE","goal_coverage":[{"id":"goal","delivered":true}]}),
     );
-    store.write(|db| cortex_core::lifecycle::review::advance_tx(db, TASK)).unwrap();
+    store
+        .write(|db| cortex_core::lifecycle::review::advance_tx(db, TASK))
+        .unwrap();
     assert_eq!(state(&store), "VERIFYING");
     let exit_code = check();
     assert_eq!(exit_code, Some(0));
     let key = "checked-repaired-a";
-    store.write(|db| {
-        completion::retain_check_tx(
-            db, TASK, &cortex_core::ownership::OwnerEpoch { owner:"owner".into(), epoch:1 },
-            key, &argv,
-            &cortex_core::ports::CommandObservation { complete:true, exit_code, receipt_ref:key.into() },
-            &snapshot,
-        )?;
-        assert!(completion::record_verification_tx(db, TASK, &[key.into()], &snapshot)?);
-        Ok(())
-    }).unwrap();
+    store
+        .write(|db| {
+            completion::retain_check_tx(
+                db,
+                TASK,
+                &cortex_core::ownership::OwnerEpoch {
+                    owner: "owner".into(),
+                    epoch: 1,
+                },
+                key,
+                &argv,
+                &cortex_core::ports::CommandObservation {
+                    complete: true,
+                    exit_code,
+                    receipt_ref: key.into(),
+                },
+                &snapshot,
+            )?;
+            assert!(completion::record_verification_tx(
+                db,
+                TASK,
+                &[key.into()],
+                &snapshot
+            )?);
+            Ok(())
+        })
+        .unwrap();
     assert_eq!(count(&store, "VERIFICATION_PASSED"), 1);
     assert_eq!(retained(), b_result);
 }
@@ -923,4 +1004,23 @@ fn a_single_node_plan_has_exactly_one_review() {
             .unwrap(),
         1
     );
+}
+
+#[test]
+fn intermediate_reviews_are_opt_in_even_for_parallel_execution() {
+    for policy in [None, Some(false)] {
+        let project = Project::new();
+        let store = project.open();
+        let nodes = ["a", "b"];
+        accept_with_policy(&store, &nodes, policy);
+        start_nodes(&store, &project.0, &nodes);
+        finish(&store, &project.0, &nodes, "a");
+        store
+            .write(|db| outcome_review::queue_tx(db, TASK))
+            .unwrap();
+        assert!(queued_reviews(&store).is_empty());
+        let snapshot = finish(&store, &project.0, &nodes, "b");
+        begin_final(&store, &snapshot);
+        assert_eq!(state(&store), "REVIEWING");
+    }
 }

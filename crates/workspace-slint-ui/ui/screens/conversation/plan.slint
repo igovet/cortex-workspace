@@ -1,0 +1,243 @@
+import { Theme, Typography } from "../../tokens.slint";
+import { KitButton, ControlSize, StatusKind, StatusStyles } from "../../kit/controls/index.slint";
+import { KitDialog, KitDialogText } from "../../kit/overlays/index.slint";
+
+export struct ConvPlanLink { id: string, label: string }
+export struct ConvPlanStep {
+    id: string, label: string, title: string, role: string, status: string, tone: StatusKind,
+    scope: string, dependencies: [ConvPlanLink], repairs: [ConvPlanLink], followups: [ConvPlanLink],
+    reason: string, result: string, report: string,
+}
+export struct ConvPlanChange { reason: string, removed: string, added: [ConvPlanLink] }
+export struct ConvPlan {
+    count: string, progress: string, wait: string, steps: [ConvPlanStep], history: [ConvPlanChange], more: bool, failed: bool, epoch: string,
+}
+
+component PlanText inherits TextInput {
+    font-family: Typography.ui-family;
+    font-size: Typography.section-size;
+    color: Theme.text;
+    read-only: true;
+    single-line: false;
+    wrap: word-wrap;
+    accessible-role: text;
+    accessible-label: self.text;
+}
+
+component Section inherits VerticalLayout {
+    in property <string> title;
+    spacing: 4px;
+    KitDialogText { text: root.title; font-weight: 600; color: Theme.secondary; }
+    @children
+}
+
+component PlanLinks inherits VerticalLayout {
+    in property <[ConvPlanLink]> links;
+    in property <bool> touch-layout;
+    callback selected(string);
+    for link in root.links: HorizontalLayout {
+        alignment: start;
+        if link.id != "": KitButton {
+            label: link.label;
+            size: ControlSize.small;
+            touch-layout: root.touch-layout;
+            activated => { root.selected(link.id); }
+        }
+        if link.id == "": KitDialogText { text: link.label; }
+    }
+}
+
+// One window-level reader. Keep selection by step identity across live insertions.
+export component PlanReader inherits Rectangle {
+    in property <ConvPlan> plan;
+    in property <bool> touch-layout;
+    in property <int> serial;
+    in property <bool> active;
+    callback read(bool) -> bool;
+    callback report-read(string, string) -> bool;
+    private property <bool> refused;
+    private property <int> shown-serial;
+    private property <bool> needs-detail:
+        dialog.open && root.serial == root.shown-serial && root.plan.steps.length == 0 && root.active;
+    changed needs-detail => {
+        if (root.needs-detail) {
+            root.selected = "";
+            root.refused = !root.read(false);
+        }
+    }
+    private property <string> report-id;
+    private property <string> report-title;
+    private property <string> report-body;
+    private property <string> next;
+    private property <bool> reading;
+    private property <bool> report-failed;
+    function open-report(id: string) {
+        if (id != root.report-id) {
+            root.report-id = id;
+            root.report-title = "";
+            root.report-body = "";
+            root.next = "";
+        }
+        root.reading = root.report-read(id, root.next);
+        root.report-failed = !root.reading;
+    }
+    public function report-page(id: string, cursor: string, title: string, body: string, next-cursor: string, success: bool) {
+        if (root.reading && id == root.report-id && cursor == root.next) {
+            root.reading = false;
+            root.report-failed = !success;
+            if (success) {
+                root.report-title = title;
+                root.report-body = root.report-body + body;
+                root.next = next-cursor;
+            }
+        }
+    }
+    private property <string> selected;
+    private property <string> heading;
+    private property <bool> history-open;
+    private property <string> plan-epoch: root.plan.epoch;
+    changed plan-epoch => {
+        root.select-step("");
+        root.history-open = false;
+        root.refused = false;
+        if (root.needs-detail) {
+            root.refused = !root.read(false);
+        }
+    }
+    changed serial => { dialog.dismiss(); }
+    changed active => { if (!root.active) { dialog.dismiss(); } }
+    public function show-plan() {
+        root.shown-serial = root.serial;
+        root.select-step("");
+        root.refused = false;
+        root.history-open = false;
+        dialog.open = true;
+    }
+    function select-step(id: string) {
+        root.report-id = "";
+        root.report-body = "";
+        root.reading = false;
+        root.selected = id;
+    }
+    dialog := KitDialog {
+        width: root.width;
+        height: root.height;
+        title: root.selected == "" ? "Plan" : root.heading;
+        close-label: root.selected == "" ? "Close plan" : "Close plan step";
+        touch-layout: root.touch-layout;
+        dismiss-outside: true;
+        dismissed => { root.select-step(""); }
+        if dialog.open && root.selected == "": VerticalLayout {
+            spacing: 12px;
+            KitDialogText { text: root.plan.progress; }
+            if root.plan.wait != "": KitDialogText { text: root.plan.wait; color: StatusStyles.for-kind(StatusKind.warning).color; }
+            if root.refused || root.plan.failed: VerticalLayout {
+                KitDialogText { text: "Plan could not be loaded."; }
+                KitButton { label: "Retry"; touch-layout: root.touch-layout; activated => { root.refused = !root.read(root.plan.more); } }
+            }
+            if root.needs-detail && !root.refused && !root.plan.failed: KitDialogText { text: "Loading plan…"; }
+            for step in root.plan.steps: VerticalLayout {
+                spacing: 4px;
+                HorizontalLayout {
+                    spacing: 8px;
+                    KitButton {
+                        label: step.label;
+                        size: ControlSize.small;
+                        touch-layout: root.touch-layout;
+                        activated => { root.select-step(step.id); }
+                    }
+                    KitDialogText {
+                        text: step.status;
+                        color: StatusStyles.for-kind(step.tone).color;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+                }
+                PlanText { text: step.title; }
+            }
+            if root.plan.history.length > 0: KitButton {
+                label: "Plan history (" + root.plan.history.length + (root.plan.more ? "+" : "") + ")";
+                icon: root.history-open ? "▾" : "▸";
+                touch-layout: root.touch-layout;
+                accessible-expandable: true;
+                accessible-expanded: root.history-open;
+                activated => { root.history-open = !root.history-open; }
+            }
+            if root.history-open: VerticalLayout {
+                spacing: 12px;
+                for change in root.plan.history: VerticalLayout {
+                    spacing: 6px;
+                    KitDialogText { text: change.reason; }
+                    if change.removed != "": Section {
+                        title: "Removed pending steps";
+                        KitDialogText { text: change.removed; }
+                    }
+                    if change.added.length > 0: Section {
+                        title: "Added steps";
+                        PlanLinks {
+                            links: change.added;
+                            touch-layout: root.touch-layout;
+                            selected(id) => { root.select-step(id); }
+                        }
+                    }
+                }
+                if root.plan.more: KitButton {
+                    label: "Show older changes";
+                    touch-layout: root.touch-layout;
+                    activated => { root.refused = !root.read(true); }
+                }
+            }
+        }
+        if dialog.open && root.selected != "": VerticalLayout {
+            spacing: 12px;
+            KitButton {
+                label: "Back to plan";
+                touch-layout: root.touch-layout;
+                activated => { root.select-step(""); }
+            }
+            for step in root.plan.steps: VerticalLayout {
+                if step.id == root.selected: VerticalLayout {
+                    spacing: 12px;
+                    init => { root.heading = step.label; }
+                    KitDialogText { text: step.status + " · " + step.role; color: StatusStyles.for-kind(step.tone).color; }
+                    Section { title: "Objective"; PlanText { text: step.title; } }
+                    if step.reason != "": Section { title: "Reason"; PlanText { text: step.reason; } }
+                    if step.repairs.length > 0: Section {
+                        title: "Repairs";
+                        PlanLinks { links: step.repairs; touch-layout: root.touch-layout; selected(id) => { root.select-step(id); } }
+                    }
+                    if step.followups.length > 0: Section {
+                        title: "Follow-up steps";
+                        PlanLinks { links: step.followups; touch-layout: root.touch-layout; selected(id) => { root.select-step(id); } }
+                    }
+                    if step.scope != "": Section { title: "Scope"; PlanText { text: step.scope; } }
+                    if step.dependencies.length > 0: Section {
+                        title: "Depends on";
+                        PlanLinks { links: step.dependencies; touch-layout: root.touch-layout; selected(id) => { root.select-step(id); } }
+                    }
+                    if step.result != "": Section { title: "Result"; PlanText { text: step.result; } }
+                    if step.report != "": Section {
+                        title: "Report";
+                        if root.report-id != step.report: KitButton {
+                            label: "Open report";
+                            touch-layout: root.touch-layout;
+                            activated => { root.open-report(step.report); }
+                        }
+                        if root.report-id == step.report: VerticalLayout {
+                            spacing: 6px;
+                            if root.report-title != "": KitDialogText { text: root.report-title; font-weight: 600; }
+                            if root.report-body != "": PlanText { text: root.report-body; }
+                            if root.report-failed: KitDialogText { text: "Report could not be loaded."; }
+                            if root.reading: KitDialogText { text: "Loading report…"; }
+                            if !root.reading && (root.report-failed || root.next != ""): KitButton {
+                                label: root.report-failed ? "Retry" : "Show more";
+                                touch-layout: root.touch-layout;
+                                activated => { root.open-report(step.report); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

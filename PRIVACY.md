@@ -1,6 +1,12 @@
 # Privacy
 
-Cortex stores original user requests, advisory governance, task metadata, and authored Markdown locally in each project's private home state store. The release location defaults to `~/.local/state/cortex/projects/`; Workspace Dev uses its separate state root. The published documents, SQLite index and newest-first `pipeline.md` live together. The checkout holds a location marker that contains no task history. See [storage locations](docs/project/storage.md#where-the-database-lives-and-how-it-moves).
+Cortex stores original user requests, advisory governance, task metadata and
+authored Markdown in each project's private local state store. Release defaults
+to `~/.local/state/cortex/projects/`, and Workspace Dev uses a separate state
+root. Workspace keeps these records in plaintext transaction and conversation
+journals, reports and pipeline documents. Private migration backups can also
+contain this data. The checkout's location marker contains no task history.
+[Storage locations](docs/project/storage.md#where-the-database-lives-and-how-it-moves)
 
 The server temporarily creates typed report and pipeline drafts in the project's owner-private `.cortex/draft-reports/` and `.cortex/pipeline-drafts/` directories, bound to the calling native thread. Agents fill only the returned file. A successful write removes its source after the immutable task file and metadata commit; a failed write leaves it for an exact retry or explicit retention cleanup.
 

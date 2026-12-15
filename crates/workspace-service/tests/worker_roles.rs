@@ -2223,7 +2223,76 @@ async fn all_planned_roles(ledger: &mut Ledger) {
     close(h).await;
 }
 
-/// One implementation node; the reviewer answers `verdict`. Returns the state after.
+async fn authorize_review_repair(
+    ledger: &mut Ledger,
+    p: &Project,
+    h: &NativeHost,
+    owner: &OwnerEpoch,
+    task: &str,
+) {
+    use cortex_core::lifecycle::automatic::{self, ConsultationAdmission, ConsultationDecision};
+    let (event, request) = p
+        .store()
+        .write(|db| {
+            let owed = automatic::owed(db, task)?.expect("pending review decision");
+            assert_eq!(
+                owed.evidence["reason"],
+                "review_findings_require_coordinator"
+            );
+            assert_eq!(
+                owed.evidence["review_recovery"]["assignments"],
+                json!([{"node":"work","files":["area/work/out.txt"]}])
+            );
+            assert!(automatic::resume_tx(db, task, owed.event)?.is_none());
+            let ConsultationAdmission::Run(admission) =
+                automatic::admit_consultation_tx(db, task, owed.event)?
+            else {
+                panic!("review decision unavailable")
+            };
+            Ok((owed.event, format!("stop:{}:{admission}", owed.event)))
+        })
+        .unwrap();
+    let (route, home) = p.route(EngineKind::Codex, "review-repair-decision");
+    let coordinator = h
+        .dispatch(
+            task.into(),
+            owner.clone(),
+            SessionRole::TechnicalRecovery {
+                request,
+                action: "retry".into(),
+            },
+            route,
+        )
+        .await
+        .unwrap();
+    let decision = turn(&coordinator, &home, &[call(cortex_core::channels::TECHNICAL_RECOVERY_TOOL, json!({
+        "decision":"retry","strategy":"targeted_repair",
+        "reason":"The review found incorrect fixture output. Correct area/work/out.txt and compare it with the expected content."
+    }))]).await;
+    coordinator.shutdown().await.unwrap();
+    ledger.check(
+        "coordinator",
+        "authorize the scoped review repair",
+        matches!(decision.replies.as_slice(), [reply] if classify(reply).is_ok()),
+        decision
+            .replies
+            .first()
+            .map(compact)
+            .unwrap_or(decision.stop),
+    );
+    p.store()
+        .write(|db| {
+            automatic::finish_consultation_tx(db, task, event, ConsultationDecision::Retry)?;
+            let chosen = automatic::owed(db, task)?.expect("accepted review decision");
+            assert_eq!(chosen.evidence["strategy"], "targeted_repair");
+            let resumed = automatic::resume_tx(db, task, chosen.event)?.expect("authorized repair");
+            assert_eq!(resumed["resume"], "execution");
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// One implementation node; the reviewer answers `verdict`.
 async fn single_review(ledger: &mut Ledger, verdict: &str, engine: EngineKind) {
     let p = Project::new(&verdict.to_ascii_lowercase());
     let h = p.host().await;
@@ -2298,7 +2367,14 @@ async fn single_review(ledger: &mut Ledger, verdict: &str, engine: EngineKind) {
     let state = after["state"].as_str().unwrap_or("").to_owned();
     let expected_ok = match verdict {
         "REQUEST_CHANGES" => {
-            state == "EXECUTING" && assignment_of(&after).iter().any(|a| a.5 == "execution")
+            if state != "RECOVERING" || after["assignments"] != json!([]) {
+                false
+            } else {
+                authorize_review_repair(ledger, &p, &h, &o, task).await;
+                let repair = h.advance(task.into(), o.clone()).await.unwrap();
+                repair["state"] == "EXECUTING"
+                    && matches!(assignment_of(&repair).as_slice(), [a] if a.1 == "_fix_1_work" && a.5 == "execution")
+            }
         }
         // A BLOCK with findings goes back to the coordinator (RECOVERING, then planning).
         "BLOCK" => {
@@ -2307,14 +2383,10 @@ async fn single_review(ledger: &mut Ledger, verdict: &str, engine: EngineKind) {
                 || state == "PLANNING"
                 || state == "RECOVERING"
         }
-        // A review blocked only by missing access parks its review node with an
-        // owner action (`park_review_access_tx`, see failures-and-cancellation
-        // "Access on a review node"): the task stays in REVIEWING, the review node
-        // fails attributable to its assignment, and no second reviewer of the same
-        // revision is dispatched; resolving the action retries that review.
+        // The coordinator diagnoses review access before involving the owner.
         "INCOMPLETE" => {
             let s = p.store();
-            let (reviews, reruns, routed, actions, parked, failed): (i64, i64, i64, i64, i64, i64) = s
+            let (reviews, reruns, routed, actions, diagnosed, submitted): (i64, i64, i64, i64, i64, i64) = s
                 .read(|db| {
                     Ok(db.query_row(
                         "SELECT (SELECT count(*) FROM runtime_nodes WHERE task_id=?1 AND stage='review'),
@@ -2323,8 +2395,8 @@ async fn single_review(ledger: &mut Ledger, verdict: &str, engine: EngineKind) {
                             (SELECT count(*) FROM runtime_events WHERE task_id=?1 AND type='OWNER_ACTION_REQUIRED'
                                 AND json_extract(payload_json,'$.kind')='access'),
                             (SELECT count(*) FROM runtime_events WHERE task_id=?1 AND type='FAILURE_CLASSIFIED'
-                                AND json_extract(payload_json,'$.class')='access'),
-                            (SELECT count(*) FROM runtime_nodes WHERE task_id=?1 AND stage='review' AND status='failed')",
+                                AND json_extract(payload_json,'$.coordinator_required')=1),
+                            (SELECT count(*) FROM runtime_nodes WHERE task_id=?1 AND stage='review' AND status='completed')",
                         [task],
                         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
                     )?)
@@ -2338,11 +2410,11 @@ async fn single_review(ledger: &mut Ledger, verdict: &str, engine: EngineKind) {
             );
             ledger.check(
                 &role,
-                "missing access parks the review with an owner action",
-                (actions, parked, failed) == (1, 1, 1),
-                format!("owner actions {actions}, classified {parked}, failed reviews {failed}"),
+                "missing access requests diagnosis without an owner action",
+                (actions, diagnosed, submitted) == (0, 1, 1),
+                format!("owner actions {actions}, classified {diagnosed}, submitted reviews {submitted}"),
             );
-            state == "REVIEWING"
+            state == "RECOVERING"
         }
         _ => state != "REVIEWING",
     };

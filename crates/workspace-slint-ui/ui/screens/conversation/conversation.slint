@@ -14,6 +14,7 @@
 // Motion (DESIGN.md "Native app motion"): feed rows reveal through KitListItemMotion
 // when the host's MotionListModel reports them as inserted; the capsule's dot pulses
 // while something works. Reduced motion follows the kit tokens.
+import { ConvPlan } from "plan.slint";
 import { Theme, Metrics, Typography } from "../../tokens.slint";
 import { InputModality, FocusLine } from "../../focus.slint";
 import { KitButton, ControlSize, ButtonVariant, KitEmpty, KitSkeleton, SkeletonKind, KitSizing,
@@ -133,6 +134,7 @@ export struct ConvView {
     question: ConvQuestion,
     result: ConvResult,
     team: ConvTeam,
+    plan: ConvPlan,
     empty-message: string,
     placeholder: string,
     composer-note: string,
@@ -1389,6 +1391,8 @@ component PreviousResult inherits VerticalLayout {
 // control, off with why while the worker list is not in the native app.
 component StatusCapsule inherits HorizontalLayout {
     in property <ConvTeam> team;
+    in property <ConvPlan> plan;
+    callback plan-requested();
     in property <bool> touch-layout;
     in property <bool> in-view: true;
     private property <bool> pulsing: root.team.tone == CapsuleTone.working && root.in-view && !Theme.reduced-motion;
@@ -1401,7 +1405,8 @@ component StatusCapsule inherits HorizontalLayout {
     padding-left: root.touch-layout ? 4px : 12px;
     padding-right: root.touch-layout ? 4px : 12px;
     padding-bottom: 8px;
-    pill := Rectangle {
+    if root.team.present: Rectangle {
+        min-width: 0px;
         height: Typography.fit(30px);
         border-width: 1px;
         border-color: Theme.line;
@@ -1511,6 +1516,14 @@ component StatusCapsule inherits HorizontalLayout {
             }
         }
     }
+    if root.plan.count != "": KitButton {
+        label: "Plan " + root.plan.count;
+        accessible-label: "Plan, " + root.plan.progress;
+        size: ControlSize.small;
+        horizontal-stretch: 0;
+        touch-layout: root.touch-layout;
+        activated => { root.plan-requested(); }
+    }
 }
 
 // `.composer.mc.mc-chat` in `.dock`, under the status capsule: the raised card with a
@@ -1524,12 +1537,15 @@ component StatusCapsule inherits HorizontalLayout {
 // those controls stay visible and off, each with why.
 component Composer inherits VerticalLayout {
     in property <ConvView> view;
+    callback plan-requested();
     in property <bool> touch-layout;
     in property <bool> in-view: true;
     private property <length> field-size: root.touch-layout ? Typography.reading-size : Typography.content-size;
     private property <length> bar: root.touch-layout ? Metrics.touch-target : Typography.fit(32px);
-    if root.view.team.present: StatusCapsule {
+    if root.view.team.present || root.view.plan.count != "": StatusCapsule {
         team: root.view.team;
+        plan: root.view.plan;
+        plan-requested => { root.plan-requested(); }
         touch-layout: root.touch-layout;
         in-view: root.in-view;
     }
@@ -1701,6 +1717,7 @@ component Composer inherits VerticalLayout {
 // no surface until pointed at). A press opens the composer for a separate message.
 component ComposerFold inherits Rectangle {
     in property <ConvView> view;
+    callback plan-requested();
     in property <bool> touch-layout;
     in property <bool> in-view: true;
     callback opened();
@@ -1715,8 +1732,10 @@ component ComposerFold inherits Rectangle {
         padding-right: 8px;
         padding-top: 8px;
         padding-bottom: 6px;
-        if root.view.team.present: StatusCapsule {
+        if root.view.team.present || root.view.plan.count != "": StatusCapsule {
             team: root.view.team;
+            plan: root.view.plan;
+            plan-requested => { root.plan-requested(); }
             touch-layout: root.touch-layout;
             in-view: root.in-view;
         }
@@ -1767,6 +1786,7 @@ component ComposerFold inherits Rectangle {
 // The task Conversation page.
 export component ConversationScreen inherits Rectangle {
     in property <ConvView> view;
+    callback plan-requested();
     in property <[ConvItem]> items;
     in property <bool> touch-layout;
     in property <bool> in-view: true;
@@ -1953,6 +1973,7 @@ export component ConversationScreen inherits Rectangle {
             vertical-stretch: 0;
             if root.composer-folded: ComposerFold {
                 width: root.dock-width;
+                plan-requested => { root.plan-requested(); }
                 view: root.view;
                 touch-layout: root.touch-layout;
                 in-view: root.in-view;
@@ -1960,6 +1981,7 @@ export component ConversationScreen inherits Rectangle {
             }
             if !root.composer-folded: Composer {
                 width: root.dock-width;
+                plan-requested => { root.plan-requested(); }
                 view: root.view;
                 touch-layout: root.touch-layout;
                 in-view: root.in-view;

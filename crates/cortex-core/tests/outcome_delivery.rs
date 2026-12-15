@@ -76,6 +76,7 @@ fn accept_plan(store: &Store) {
         })
         .collect();
     let mut plan = json!({
+        "review_policy":{"intermediate":true},
         "outcomes": outcomes, "tasks": tasks, "verification": verification,
         "verification_outcomes_by_command": verification_outcomes,
     });
@@ -404,9 +405,11 @@ fn confirm_readback(store: &Store, provider: &IssueProvider, issue: i64, binding
     store.write(|db| {
         let spec = outcome_readiness::specs(db, TASK)?.into_iter().find(|spec| spec.id == node(issue)).unwrap();
         event_tx(db, TASK, "NATIVE_COMMAND_STARTED", json!({"ref":reference}))?;
-        let receipt = json!({"argv":spec.view_argv(),"settled":true,"complete":true,"exit_code":0,
-            "output_complete":true,"output_truncated":false,"tool_call_ref":reference,
-            "reply":{"structuredContent":{"output":provider.issue_body(issue)}}});
+        let mut receipt = json!({"argv":spec.view_argv(),"settled":true,"complete":true,"exit_code":0,
+            "output_complete":true,"output_truncated":false,"tool_call_ref":reference});
+        let mut observed = receipt.clone();
+        observed["output"] = json!(provider.issue_body(issue));
+        receipt["reply"] = json!({"isError":false,"structuredContent":observed});
         db.execute("INSERT INTO runtime_requests VALUES (?, ?, ?, 'outside_command', 'fixture-read', ?)",
             (TASK, &key, DELIVERY_CHANNEL, receipt.to_string()))?;
         let observe = || outcome_readiness::observe_provider_tx(db, TASK, &node(issue), binding, DELIVERY_CHANNEL, &key);
@@ -501,6 +504,15 @@ fn begin_review(store: &Store, snapshot: &EvidenceSnapshot, cycle: i64) -> Strin
 
 #[test]
 fn independent_issue_closure_resumes_only_the_executor_missing_a_check() {
+    exercise_issue_closure(false);
+}
+
+#[test]
+fn legacy_ready_actions_still_review_and_refresh_without_a_review_policy() {
+    exercise_issue_closure(true);
+}
+
+fn exercise_issue_closure(legacy_plan: bool) {
     let project = Project::new();
     let provider_project = Project::new();
     let provider_path = provider_project.0.join("provider.sqlite3");
@@ -512,6 +524,16 @@ fn independent_issue_closure_resumes_only_the_executor_missing_a_check() {
         assert!(provider.observed(issue).is_none());
     }
     accept_plan(&store);
+    if legacy_plan {
+        // Reopen a plan accepted before review_policy was introduced. The
+        // action, producer, checks and owner authorization stay unchanged.
+        store.write(|db| {
+            db.execute("UPDATE runtime_tasks SET plan_json=json_remove(plan_json,'$.review_policy') WHERE task_id=?", [TASK])?;
+            db.execute("UPDATE runtime_events SET payload_json=json_remove(payload_json,'$.plan.review_policy')
+                WHERE task_id=? AND type='PLAN_ACCEPTED'", [TASK])?;
+            Ok(())
+        }).unwrap();
+    }
     store
         .write(|db| completion::execution_baseline_tx(db, TASK, &observe_project(&project.0)))
         .unwrap();
@@ -636,7 +658,14 @@ fn independent_issue_closure_resumes_only_the_executor_missing_a_check() {
                 "files": [], "cross_cutting": false, "fix": "Run /usr/bin/grep -qx fixed issue-41.fixed."}],
         }),
     );
-    store.write(|db| review::advance_tx(db, TASK)).unwrap();
+    store
+        .write(|db| {
+            review::advance_tx(db, TASK)?;
+            let packet = support::authorize_review_repair(db, TASK)?;
+            assert_eq!(packet["evidence_nodes"], json!([node(41)]));
+            Ok(())
+        })
+        .unwrap();
     store
         .read(|db| {
             let continuation = review::evidence_continuation(db, TASK, 1, &node(41))?.unwrap();

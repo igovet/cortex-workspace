@@ -1,6 +1,6 @@
 mod support;
 use cortex_core::{
-    store::{documents::Publisher, locks::AccessLock},
+    store::{documents::Publisher, executor::StoreExecutor, locks::AccessLock},
     OpenMode, Store,
 };
 use serde_json::json;
@@ -74,6 +74,17 @@ fn scheduled_archive_requires_age_positive_closure_and_quiet_exact_execution() {
                     "INSERT INTO acp_host_sessions VALUES ('session',?,'t_00000000000000000000000000000001','{\"name\":\"cortex-native\"}','{}','[]','now',NULL)",
                     [p.0.to_str()],
                 )?;
+                let stored = cortex_core::store::journal::store_body(db, "session", 1, "text", "private")?;
+                db.execute("INSERT INTO host_transcript(session_id,seq,kind,text,created_at) VALUES ('session',1,'user_message',?,'now')",[stored])?;
+                let tool = json!({"sessionUpdate":"tool_call","toolCallId":"attempt-a:read"});
+                let tool = cortex_core::store::journal::DisplayUpdate::new(&tool);
+                let stored = tool.store_worker(db, "session", 3, "attempt-a")?;
+                db.execute("INSERT INTO host_updates VALUES ('session',3,?,'now')", [stored])?;
+                tool.store_worker(db, "unrelated-session", 1, "attempt-a")?;
+                let tool = json!({"sessionUpdate":"tool_call","toolCallId":"attempt-b:read"});
+                // This append has no index entry for retention to discover.
+                cortex_core::store::journal::DisplayUpdate::new(&tool)
+                    .store_worker(db, "session", 4, "attempt-b")?;
                 match case {
                     "active" | "paused" | "blocked" | "waiting" | "failed_closed" | "cancelled_closed" => {
                         let state = match case {
@@ -105,6 +116,16 @@ fn scheduled_archive_requires_age_positive_closure_and_quiet_exact_execution() {
                 }
                 Ok(())
             }).unwrap();
+            // Purge must also unlink a stream that was never published.
+            cortex_core::store::journal::stream::append(
+                &s.key().directory(),
+                "session",
+                2,
+                "reply",
+                "private",
+                "now",
+            )
+            .unwrap();
         }
         let busy = (case == "busy").then(|| {
             AccessLock::acquire(
@@ -145,6 +166,14 @@ fn scheduled_archive_requires_age_positive_closure_and_quiet_exact_execution() {
         );
         assert_eq!(count(&s, "pending_deletions"), 0, "{case}");
         assert_eq!(fs::read(backup).unwrap(), b"keep");
+        if !matches!(case, "adapter_only" | "reserved_namespace") {
+            let journals = s.key().directory().join("history-jsonl");
+            assert_eq!(
+                fs::read_dir(journals).unwrap().count(),
+                if expected { 1 } else { 5 },
+                "{case}"
+            );
+        }
         if let Some(draft) = draft {
             assert!(!draft.exists());
         }
@@ -207,6 +236,118 @@ fn draft_and_settled_runtime_purge_are_exact_and_emit_public_removal() {
         );
     }
 }
+
+#[test]
+fn transaction_worker_stream_reopens_and_purges_with_its_task() {
+    use cortex_core::store::journal::{is_reference, resolve, DisplayUpdate};
+    use sha2::{Digest, Sha256};
+    let (project, legacy) = setup(true);
+    drop(legacy);
+    let key = project.key();
+    drop(StoreExecutor::open_workspace(key.clone()).unwrap());
+    let store = project.open();
+    let dir = key.directory().join("history-jsonl");
+    let tool = json!({"sessionUpdate":"tool_call_update","toolCallId":"a:call",
+        "rawOutput":"private result"});
+    store.write(|db| {
+        db.execute("INSERT INTO acp_host_sessions VALUES ('session',?,'runtime','{}','{}','[]','now',NULL)",
+            [project.0.to_str()])?;
+        DisplayUpdate::new(&tool).store_worker(db, "session", 0, "a")?;
+        DisplayUpdate::new(&tool).store_worker(db, "other-session", 0, "a")?;
+        Ok(())
+    }).unwrap();
+    let name = |session: &str| {
+        dir.join(format!(
+            "{:x}-{:x}.jsonl",
+            Sha256::digest(session.as_bytes()),
+            Sha256::digest(b"a")
+        ))
+    };
+    let held = fs::File::open(name("session")).unwrap();
+    held.lock().unwrap();
+    for seq in 1..=2 {
+        store
+            .write(|db| {
+                let raw = DisplayUpdate::new(&tool).store_worker(db, "session", seq, "a")?;
+                assert!(is_reference("update", &raw));
+                assert!(!raw.contains("private result"));
+                db.execute(
+                    "INSERT INTO host_updates VALUES ('session',?,?, 'now')",
+                    (seq, raw),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    }
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 3);
+    drop(held);
+    drop(store);
+    let store = project.open();
+    store
+        .read(|db| {
+            for seq in 1..=2 {
+                let raw: String = db.query_row(
+                    "SELECT update_json FROM host_updates WHERE seq=?",
+                    [seq],
+                    |row| row.get(0),
+                )?;
+                assert!(resolve(db, "session", seq + 1, "update", raw.clone()).is_err());
+                assert_eq!(
+                    resolve(db, "session", seq, "update", raw)?,
+                    tool.to_string()
+                );
+            }
+            Ok(())
+        })
+        .unwrap();
+    store.purge_workspace_task("p", "draft", true).unwrap();
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+    assert!(name("other-session").exists());
+}
+
+#[test]
+fn workspace_file_store_purge_retires_old_generation_and_survives_reopen() {
+    let (project, legacy) = setup(true);
+    let draft = Publisher::new(&legacy)
+        .create_draft("runtime", "owner", "implementation", "create")
+        .unwrap()
+        .draft_path;
+    drop(legacy);
+
+    let key = project.key();
+    drop(StoreExecutor::open_workspace(key.clone()).unwrap());
+    let state_dir = key.directory().join("file-state");
+    let mut generations = fs::read_dir(&state_dir).unwrap();
+    let old_generation = generations.next().unwrap().unwrap().path();
+    assert!(generations.next().is_none());
+    let reader = Store::read_for_workspace_retention(key.clone()).unwrap();
+    assert_eq!(count(&reader, "workspace_tasks"), 2);
+
+    let writer = Store::open_for_workspace_retention(key.clone()).unwrap();
+    let result = writer.purge_workspace_task("p", "draft", true).unwrap();
+    assert_eq!(result["deleted"], true);
+    assert_eq!(result["vacuum_status"], "not_needed");
+    assert!(!draft.exists());
+    assert!(!old_generation.exists());
+    assert_eq!(fs::read_dir(state_dir).unwrap().count(), 1);
+    drop(writer);
+
+    let reopened = Store::read_for_workspace_retention(key).unwrap();
+    for store in [&reader, &reopened] {
+        store
+            .read(|db| {
+                let task: String =
+                    db.query_row("SELECT task_id FROM workspace_tasks", [], |row| row.get(0))?;
+                assert_eq!(task, "other");
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(count(store, "workspace_tasks"), 1);
+        assert_eq!(count(store, "tasks"), 0);
+        assert_eq!(count(store, "pending_deletions"), 0);
+    }
+}
+
 #[test]
 fn retention_never_removes_active_foreign_or_symlink_sources_and_replays_only_its_intent() {
     let (_p, s) = setup(true);
@@ -251,6 +392,27 @@ fn retention_never_removes_active_foreign_or_symlink_sources_and_replays_only_it
     );
     assert_eq!(fs::read_to_string(&outside).unwrap(), "keep");
 }
+#[test]
+fn owner_purge_waits_for_a_short_reader_before_checking_the_task() {
+    let (_project, store) = setup(false);
+    let reader = AccessLock::acquire(
+        &store.key().directory().join(".access.lock"),
+        false,
+        false,
+        Duration::ZERO,
+    )
+    .unwrap();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(50));
+        drop(reader);
+    });
+    let result = store.purge_workspace_task("p", "draft", false);
+    release.join().unwrap();
+    assert_eq!(result.unwrap()["deleted"], true);
+    assert_eq!(count(&store, "workspace_tasks"), 1);
+    assert_eq!(count(&store, "pending_deletions"), 0);
+}
+
 #[test]
 fn exclusive_access_and_unknown_starts_refuse_without_initializing_or_mutating() {
     let (p, s) = setup(false);

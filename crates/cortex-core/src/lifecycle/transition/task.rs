@@ -26,8 +26,8 @@ pub fn allowed(source: TaskState, target: TaskState) -> bool {
         PlanReady => target == Executing,
         Executing => matches!(target, Reviewing | Verifying | WaitingUser),
         Reviewing => matches!(target, Executing | Verifying | WaitingUser),
-        // Executing: a targeted repair of a failed verification (`verification_repair`).
-        Verifying => matches!(target, Reconciling | Planning | Reviewing | Executing),
+        // A verification failure needs a coordinator plan before execution.
+        Verifying => matches!(target, Reconciling | Planning | Reviewing),
         Reconciling => matches!(target, Completed | WaitingUser | Reviewing | Verifying),
         WaitingUser => matches!(target, Planning | Reconciling | Executing | Reviewing),
         Recovering => matches!(

@@ -496,7 +496,10 @@ fn verification_failure(db: &Connection, task: &str) -> CoreResult<Value> {
         .into_iter()
         .flatten()
         .filter(|c| !(c["complete"] == true && c["exit_code"] == 0))
-        .map(|c| json!({"argv":clipped_value(&c["argv"],300),"exit_code":c["exit_code"],"failure":c["failure"]}))
+        .map(|c| {
+            json!({"argv":clipped_value(&c["argv"],300),"complete":c["complete"],
+            "receipt_ref":c["receipt_ref"],"exit_code":c["exit_code"],"failure":c["failure"]})
+        })
         .collect();
     let diagnostics: Vec<Value> = failed["diagnostics"]
         .as_array()
@@ -509,6 +512,42 @@ fn verification_failure(db: &Connection, task: &str) -> CoreResult<Value> {
         "diagnosis_required":crate::lifecycle::diagnosis::coordinator_view(db, task)?,
         "targeted_repairs":crate::lifecycle::verification_repair::history(db, task)?,
         "note":"what the runtime's own verification found; the full verifier output is the runtime's record and not readable from a worker channel. Start from these lines instead of rerunning the whole suite."});
+    // A passing rerun in a failed suite is useful diagnostic context. Match its
+    // actual receipt, never just a test name or an argv from an earlier attempt.
+    let flaky = db.prepare(
+        "SELECT e.id,e.payload_json FROM runtime_events e JOIN json_each(?3,'$.checks') c
+           ON json_extract(c.value,'$.receipt_ref')=json_extract(e.payload_json,'$.rerun_receipt')
+          AND json_extract(c.value,'$.argv')=json_extract(e.payload_json,'$.argv')
+         WHERE e.task_id=?1 AND e.actor='runtime' AND e.type='VERIFICATION_FLAKY_TEST'
+           AND e.id<?2 AND json_extract(e.payload_json,'$.revision')=json_extract(?3,'$.revision')
+           AND e.id>coalesce((SELECT max(id) FROM runtime_events WHERE task_id=?1 AND id<?2
+             AND type IN ('VERIFICATION_FAILED','VERIFICATION_PASSED','PLAN_ACCEPTED','TASK_REOPENED')),0)
+           AND json_extract(c.value,'$.complete')=1 AND json_extract(c.value,'$.exit_code')=0
+           AND json_extract(c.value,'$.failure') IS NULL AND json_extract(c.value,'$.signal') IS NULL
+           AND json_extract(c.value,'$.output_truncated') IS NOT 1 AND json_extract(c.value,'$.truncated') IS NOT 1
+           AND json_extract(c.value,'$.revision')=json_extract(?3,'$.revision')
+           AND json_extract(c.value,'$.revision_digest')=json_extract(?3,'$.revision_digest')
+           AND json_extract(e.payload_json,'$.first_receipt')<>'' AND json_extract(c.value,'$.receipt_ref')<>''
+           AND json_extract(e.payload_json,'$.first_receipt')<>json_extract(e.payload_json,'$.rerun_receipt')
+         GROUP BY json_extract(c.value,'$.receipt_ref') HAVING count(*)=1
+         ORDER BY e.id DESC LIMIT 3",
+    )?.query_map((task, id, &raw), |row| Ok((row.get::<_,i64>(0)?,row.get::<_,String>(1)?)))?
+        .collect::<Result<Vec<_>,_>>()?;
+    let mut pairs = Vec::new();
+    for (event, payload) in flaky {
+        let pair: Value = serde_json::from_str(&payload)?;
+        pairs.push(
+            json!({"event":event,"argv":clipped_value(&pair["argv"],300),
+            "first_receipt":pair["first_receipt"],"rerun_receipt":pair["rerun_receipt"],
+            "scenarios":clipped_value(&pair["scenarios"],500)}),
+        );
+    }
+    if !pairs.is_empty() {
+        result["flaky_tests"] = json!(pairs);
+    }
+    if let Some(incomplete) = failed.get("incomplete_observations") {
+        result["incomplete_observations"] = incomplete.clone();
+    }
     if let Some(blocked) = failed.get("environment_blocker") {
         result["environment_blocker"] = json!({
             "argv":clipped_value(&blocked["argv"],300),
@@ -517,6 +556,36 @@ fn verification_failure(db: &Connection, task: &str) -> CoreResult<Value> {
     }
     Ok(result)
 }
+/// A compact reminder for later turns and deferred replies. Never truncate a
+/// node id or report reference, or mistake a clipped node list for the graph.
+pub fn plan_progress(context: &Value) -> Option<Value> {
+    let rows = context["current_nodes"].as_array()?;
+    if rows.is_empty() || context["plan_summary"].is_null() {
+        return None;
+    }
+    let mut budget = 8_000usize;
+    let mut steps = Vec::new();
+    for row in rows {
+        let mut step = json!({"node":row["node"],"status":row["status"],"stage":row["stage"]});
+        if let Some(report) = row.get("report_ref") {
+            step["report_ref"] = report.clone();
+        }
+        let Some(left) = budget.checked_sub(size(&step) + 1) else {
+            break;
+        };
+        budget = left;
+        steps.push(step);
+    }
+    let clipped = steps.len() < rows.len()
+        || context["clipping"].as_array().is_some_and(|notices| {
+            notices.iter().any(|notice| {
+                notice["section"] == "current_nodes" && notice.get("reduced_detail_level").is_none()
+            })
+        });
+    Some(json!({"steps":steps,"clipped":clipped,
+        "note":"Continue the same plan. Read current_nodes for assignment details and task_get_context with include_plan=true for the exact proposal and locked_nodes. Pending retries may already be locked."}))
+}
+
 fn plan_summary(db: &Connection, task: &str, plan: Option<&str>) -> CoreResult<Value> {
     let Some(plan) = plan else {
         return Ok(Value::Null);
@@ -529,7 +598,7 @@ fn plan_summary(db: &Connection, task: &str, plan: Option<&str>) -> CoreResult<V
     let mut summary = json!({"representation":"node objectives, scopes and results are carried once, in current_nodes",
         "node_ids":plan["tasks"].as_array().map(|t|t.iter().map(|n|n["id"].clone()).collect::<Vec<_>>()),
         "verification":commands.iter().map(|c|clipped_value(c,each)).collect::<Vec<_>>()});
-    // The goal outcomes of the plan in force, verbatim: a replacement plan must keep
+    // The goal outcomes of the plan in force, verbatim: each revision must keep
     // each with the same id and statement, so the coordinator always sees them.
     // Statements are never clipped (admission bounds them to 32 x 1,000 characters);
     // only deferral reasons are shortened when the list is unusually long.
@@ -558,7 +627,7 @@ fn plan_summary(db: &Connection, task: &str, plan: Option<&str>) -> CoreResult<V
         }
     }
     // Outcomes the independent review of the plan in force approved as delivered: a
-    // replacement plan may carry each forward (`plan.carried_outcomes`) instead of
+    // plan revision may carry each forward (`plan.carried_outcomes`) instead of
     // listing it in a task's delivers, and needs a delivering task only for new work.
     let ready_actions = crate::lifecycle::outcome_readiness::retained_summary(db, task)?;
     if !ready_actions.is_empty() {
@@ -586,7 +655,7 @@ fn plan_summary(db: &Connection, task: &str, plan: Option<&str>) -> CoreResult<V
     if !exclusions.is_empty() {
         summary["owner_scope_exclusions"] = json!(exclusions);
     }
-    // The verification commands the next plan owes, verbatim (never clipped): a plan that
+    // The verification commands the next revision owes, verbatim (never clipped): a plan that
     // leaves one out gets it appended by the runtime, so reading them is never required.
     let required = crate::lifecycle::plan::required_verification_view(db, task)?;
     if !required.is_empty() {
@@ -600,11 +669,11 @@ fn plan_summary(db: &Connection, task: &str, plan: Option<&str>) -> CoreResult<V
     }
     Ok(summary)
 }
-const CARRY_FORWARD_NOTE: &str = "outcomes the latest independent review of the plan in force approved as delivered, and outcomes the plan in force carried that no review of it reported undelivered, each with its approving review's report_ref. A replacement plan may list them in plan.carried_outcomes ([{\"id\":...,\"report_ref\":...}]) instead of a task's delivers; only new work needs a delivering task. The new plan's review and final verification still judge a carried outcome; the runtime binds each entry by outcome id (correcting a stale report_ref) and refuses an id not on this list (plan_carry_forward_unbound)";
+const CARRY_FORWARD_NOTE: &str = "outcomes the latest independent review of the plan in force approved as delivered, and outcomes the plan in force carried that no review of it reported undelivered, each with its approving review's report_ref. A revision may list them in plan.carried_outcomes ([{\"id\":...,\"report_ref\":...}]) instead of a task's delivers; only new work needs a delivering task. The revised plan's review and final verification still judge a carried outcome; the runtime binds each entry by outcome id (correcting a stale report_ref) and refuses an id not on this list (plan_carry_forward_unbound)";
 /// Size above which deferral reasons in `plan_summary.outcomes` are shortened.
 const OUTCOME_BUDGET: usize = 40_000;
-const OUTCOMES_NOTE: &str = "the goal outcomes of the plan in force, verbatim. A new plan (replan, continuation or steering amendment) keeps each with its id: repeat its exact statement or send only {\"id\":...} (plus deferred when no task delivers it). A changed statement is refused (plan_outcome_dropped). Keep repairs, prerequisites and checks under existing outcomes. Add only owner-requested results. On an ordinary changes replan without new owner input, quote a missed result verbatim from the goal, an owner message, answer or retained text attachment. deferred_by \"runtime\" marks an outcome the runtime kept after a plan dropped it: it is still owed until a final result reports it done or the owner closes the task as is";
-pub const REQUIRED_VERIFICATION_NOTE: &str = "verification commands (argv, verbatim) the next plan owes: unresolved failed checks and the never-run commands of a stage whose review reported the goal unmet. Put them in plan.verification with the same argv; if a plan leaves one out, the runtime appends it (event PLAN_VERIFICATION_KEPT, reply verification_kept_by_runtime)";
+const OUTCOMES_NOTE: &str = "the goal outcomes of the plan in force, verbatim. Every revision (replan, continuation or steering amendment) keeps each with its id: repeat its exact statement or send only {\"id\":...} (plus deferred when no task delivers it). A changed statement is refused (plan_outcome_dropped). Keep repairs, prerequisites and checks under existing outcomes. Add only owner-requested results. On an ordinary changes replan without new owner input, quote a missed result verbatim from the goal, an owner message, answer or retained text attachment. deferred_by \"runtime\" marks an outcome the runtime kept after a plan dropped it: it is still owed until a final result reports it done or the owner closes the task as is";
+pub const REQUIRED_VERIFICATION_NOTE: &str = "verification commands (argv, verbatim) the next revision owes: unresolved failed checks and the never-run commands of a stage whose review reported the goal unmet. Put them in plan.verification with the same argv; if a plan leaves one out, the runtime appends it (event PLAN_VERIFICATION_KEPT, reply verification_kept_by_runtime)";
 const RETIRED_VERIFICATION_NOTE: &str = "verification commands the owner retired by telling the runtime in chat to remove or stop using the path they run (owner_event is that message). They are no longer owed: do not put them in plan.verification; plan the owner's instruction (remove the path, use only the project's own checks) instead";
 const RULE_FILE_NOTE: &str = "project rule files have no default write protection; the runtime approves edits like any other project file. Only an explicit owner deny-write: <path> protects a path; allow-write: <path> lifts that denial. Respect owner_write_denials and do not ask the owner to permit a rule-file edit";
 /// Budget for the host facts recorded at task start.
@@ -1052,6 +1121,73 @@ pub fn trim_for_worker(context: &mut Value, own_assignment: &str) {
     }
 }
 
+fn retained_user_messages(db: &Connection, task: &str, goal: &str) -> CoreResult<Fetched> {
+    let mut messages = db.prepare(
+        "SELECT h.session_id,h.seq,h.message_id,h.text,h.attachments_json,h.created_at,
+                h.session_id LIKE 'native\\_%' ESCAPE '\\'
+         FROM host_transcript h JOIN acp_host_sessions s USING(session_id)
+         WHERE s.task_id=? AND h.kind='user_message'
+         ORDER BY h.created_at DESC,h.id DESC",
+    )?;
+    // Both histories display an owner follow-up. Count the ACP copy once when
+    // it has the same body, attachments and moment as the internal copy.
+    let mut twins = db.prepare(
+        "SELECT h.session_id,h.seq,h.text FROM host_transcript h
+         JOIN acp_host_sessions s USING(session_id)
+         WHERE s.task_id=? AND h.session_id NOT LIKE 'native\\_%' ESCAPE '\\'
+         AND h.kind='user_message' AND h.attachments_json IS ?
+         AND abs(julianday(h.created_at)-julianday(?))*86400<1.0",
+    )?;
+    let mut rows = messages.query([task])?;
+    let limit = rows_for(MESSAGE_BUDGET);
+    let mut newest_first = Vec::new();
+    while let Some(row) = rows.next()? {
+        let session: String = row.get(0)?;
+        let seq: i64 = row.get(1)?;
+        let text = crate::store::journal::resolve(db, &session, seq, "text", row.get(3)?)?;
+        if row.get::<_, bool>(6)? {
+            let attachments: Option<String> = row.get(4)?;
+            let at: String = row.get(5)?;
+            let mut candidates = twins.query((task, attachments, at))?;
+            let mut duplicate = false;
+            while let Some(candidate) = candidates.next()? {
+                let id: String = candidate.get(0)?;
+                let body = crate::store::journal::resolve(
+                    db,
+                    &id,
+                    candidate.get(1)?,
+                    "text",
+                    candidate.get(2)?,
+                )?;
+                if body == text {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if duplicate {
+                continue;
+            }
+        }
+        if newest_first.len() == limit {
+            return Ok(Fetched {
+                newest_first,
+                total: limit as i64 + 1,
+                truncated: true,
+            });
+        }
+        let message_id: Option<String> = row.get(2)?;
+        newest_first.push(
+            json!({"session":session,"sequence":seq,"message_id":message_id,
+            "text":bounded_text(&text, goal)}),
+        );
+    }
+    Ok(Fetched {
+        total: newest_first.len() as i64,
+        newest_first,
+        truncated: false,
+    })
+}
+
 /// The capsule before any role-specific reduction (the reduction's input).
 pub fn snapshot_untrimmed_for(
     db: &Connection,
@@ -1065,24 +1201,7 @@ pub fn snapshot_untrimmed_for(
     )?;
     let mut notices = Vec::new();
     let n = &mut notices;
-    // Each follow-up is written once to the internal native_* session and once to the ACP
-    // session so both histories display it. Count it once: skip an internal copy whose twin
-    // (same text and attachments, same moment) exists in an ACP session of the task.
-    let messages_from = "FROM host_transcript h JOIN acp_host_sessions s USING(session_id)
-        WHERE s.task_id=? AND h.kind='user_message' AND NOT (s.session_id LIKE 'native\\_%' ESCAPE '\\' AND EXISTS(
-        SELECT 1 FROM host_transcript h2 JOIN acp_host_sessions s2 ON s2.session_id=h2.session_id
-        WHERE s2.task_id=s.task_id AND s2.session_id<>s.session_id AND s2.session_id NOT LIKE 'native\\_%' ESCAPE '\\'
-        AND h2.kind='user_message' AND h2.text=h.text AND h2.attachments_json IS h.attachments_json
-        AND abs(julianday(h2.created_at)-julianday(h.created_at))*86400<1.0))";
-    let mut messages_f = fetch(db,
-        &format!("SELECT json_object('session',h.session_id,'sequence',h.seq,'message_id',h.message_id,'text',h.text) {messages_from}
-        ORDER BY h.created_at DESC,h.id DESC"), task, rows_for(MESSAGE_BUDGET))?;
-    for row in &mut messages_f.newest_first {
-        if let Some(t) = row["text"].as_str().map(str::to_owned) {
-            row["text"] = bounded_text(&t, &goal);
-        }
-    }
-    let mut messages = clip("retained_user_messages", messages_f, MESSAGE_BUDGET,
+    let mut messages = clip("retained_user_messages", retained_user_messages(db, task, &goal)?, MESSAGE_BUDGET,
         "owner steering is also retained in constraints; the original goal is exact; a clipped text has size_chars and sha256", n);
     let mut decisions_f = fetch_decisions(db, task, rows_for(DECISION_BUDGET))?;
     decisions_f.newest_first = decisions_f.newest_first.into_iter().map(decision).collect();
@@ -1184,6 +1303,21 @@ pub fn snapshot_untrimmed_for(
         "unresolved_commands":unresolved,"command_events_not_restated":command_events.min(COMMAND_EVENT_COUNT_LIMIT),
         "access_mode":crate::access::current(db,task)?,"clipping":notices});
     if own_assignment.is_none() {
+        if context["plan_summary"].is_object() {
+            context["plan_summary"]["continuation"] = json!("Continue this plan after review and recovery. Use task_get_context with include_plan=true for the exact proposal and locked_nodes. Only never-claimed pending steps may be edited in place. Keep completed results and link repairs to their affected steps.");
+        }
+        if let Some(mut wait) = crate::lifecycle::scheduling_watchdog::stale_wait(
+            db,
+            task,
+            chrono::Utc::now().timestamp(),
+        )? {
+            // The notice may cover an entire checkout. Keep the current
+            // holder and blocked step without repeating its path list.
+            if let Some(blocker) = wait["blocker"].as_object_mut() {
+                blocker.remove("paths");
+            }
+            context["scheduling_wait"] = wait;
+        }
         if let Some(owed) = owed_plan_inputs(db, task)? {
             context["plan_inputs_owed"] = owed;
         }
@@ -1257,8 +1391,37 @@ pub fn snapshot_untrimmed_for(
     if command_events > COMMAND_EVENT_COUNT_LIMIT {
         context["command_events_not_restated_is_lower_bound"] = json!(true);
     }
-    if context.to_string().chars().count() > MAX_CHARACTERS {
+    let used = context.to_string().chars().count();
+    if used > MAX_CHARACTERS {
         return Err(CoreError::Refused("coordinator_recovery_context_limit"));
+    }
+    // Reserve room for the field key, array and clipping notice with counts.
+    const GAP_NOTICE_CHARS: usize = 384;
+    let remaining = MAX_CHARACTERS - used;
+    if own_assignment.is_none() && state == "RECONCILING" && remaining >= GAP_NOTICE_CHARS {
+        // Use the synthesis validator's current names, including retained loop
+        // limits. Never shorten an item or let this hint exhaust the capsule.
+        let gaps = crate::lifecycle::reconciliation::gaps(db, task)?;
+        let total = gaps.len();
+        let mut budget = 2_048.min(remaining - GAP_NOTICE_CHARS);
+        let mut names = Vec::new();
+        for name in gaps.into_values() {
+            let item = Value::String(name);
+            if let Some(left) = budget.checked_sub(size(&item)) {
+                names.push(item);
+                budget = left;
+            }
+        }
+        if total > 0 {
+            if names.len() < total {
+                let notice = json!({"section":"required_not_verified","total":total,
+                    "included":names.len(),"omitted":total - names.len(),
+                    "omitted_which":"names exceeding the budget",
+                    "how_to_read":"Check retained reports and loop limits for additional unresolved checks."});
+                context["clipping"].as_array_mut().unwrap().push(notice);
+            }
+            context["required_not_verified"] = Value::Array(names);
+        }
     }
     Ok(context)
 }
@@ -1597,6 +1760,23 @@ pub fn delivery_tx(db: &Transaction<'_>, c: &Credential) -> CoreResult<(String, 
         // The coordinator never depends on a large read to replan: the goal outcomes
         // of the plan in force travel with every prompt, verbatim and compact.
         if i.role == "coordinator" {
+            if let Some(names) = context.get("required_not_verified") {
+                reference.push_str(&format!("\nrequired_not_verified: {names}"));
+                if let Some(notice) = context["clipping"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|row| row["section"] == "required_not_verified")
+                {
+                    reference.push_str(&format!("\nclipping: {notice}"));
+                }
+            }
+            if let Some(progress) = plan_progress(&context) {
+                reference.push_str(&format!("\nplan_progress: {progress}"));
+            }
+            if let Some(wait) = context.get("scheduling_wait") {
+                reference.push_str(&format!("\nscheduling_wait: {wait}"));
+            }
             if let Some(drift) = context.get("completion_drift") {
                 reference.push_str(&format!("\ncompletion_drift: {drift}"));
             }

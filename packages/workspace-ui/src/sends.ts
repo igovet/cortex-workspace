@@ -14,7 +14,7 @@ export type SendPlace =
  */
 export type Sending = {
   key: string; requestId: string; place: SendPlace; text: string; attachments?: AttachmentInput[];
-  state: "sending" | "sent" | "failed"; reason?: string; command: WorkspaceCommand;
+  state: "sending" | "sent" | "unconfirmed" | "failed"; reason?: string; command: WorkspaceCommand;
   /** What already stood in its place when it was sent: none of these is its record. */
   known: string[];
   /** A task conversation's last line when it was sent: its record reads after it. Earlier conversation read later, above
@@ -96,7 +96,8 @@ export function createSends(state: Accessor<WorkspaceState>, dispatch: (command:
         const task = e.after === undefined ? null : conversationTask(e.place, s);
         const from = task === null ? -1 : (s.sessions.find(x => x.taskId === task)?.timeline ?? []).findIndex(x => x.id === e.after);
         const free = all.filter(c => !used.has(c.id) && !e.known.includes(c.id) && (from < 0 || (c.index ?? Infinity) > from));
-        const hit = free.find(c => c.ref === e.requestId) ?? free.find(c => c.text.trim() === e.text.trim());
+        const hit = free.find(c => c.ref === e.requestId) ??
+          (e.state === "unconfirmed" ? undefined : free.find(c => c.text.trim() === e.text.trim()));
         if (hit) { used.add(hit.id); hits.set(e.key, hit.id); }
       }
     }
@@ -107,6 +108,10 @@ export function createSends(state: Accessor<WorkspaceState>, dispatch: (command:
     const hits = matched(), done = entries().filter(e => e.state !== "sending" && hits.has(e.key));
     if (!done.length) return;
     for (const e of done) {
+      if (e.state === "unconfirmed") {
+        drafts.get(e.command)?.confirm();
+        drafts.delete(e.command);
+      }
       const k = placeKey(e.place);
       claimed.set(k, new Set([...(claimed.get(k) ?? []), hits.get(e.key)!]));
       clearTimeout(timers.get(e.key)); timers.delete(e.key);
@@ -142,7 +147,11 @@ export function createSends(state: Accessor<WorkspaceState>, dispatch: (command:
     settle(requestId: string, receipt: CommandReceipt) {
       const entry = entries().find(e => e.requestId === requestId);
       if (!entry) return;
-      if (!receipt.ok) { update(entry.key, { state: "failed", reason: receipt.message || "The message was not sent." }); return; }
+      if (!receipt.ok) {
+        const state = ["unknown_outcome", "unknown"].includes(receipt.outcome) ? "unconfirmed" : "failed";
+        update(entry.key, { state, reason: receipt.message });
+        return;
+      }
       drafts.get(entry.command)?.confirm();
       drafts.delete(entry.command);
       update(entry.key, { state: "sent" });

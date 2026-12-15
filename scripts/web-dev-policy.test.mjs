@@ -5,6 +5,34 @@ import { createPolicy } from "./web-dev-policy.mjs";
 const idle = createPolicy(false), live = createPolicy(true);
 const wire = operation => ({ operation, projectId: "p" });
 
+test("Web Dev reports refused settings saves as unsupported before dispatch", async () => {
+  for (const policy of [idle, live]) {
+    for (const op of ["config.save", "project.config.save"]) {
+      const result = await policy.dispatch("machine.call", { op, params: { surface: "routing" } },
+        () => assert.fail("refused save reached the service"));
+      assert.equal(result.ok, false);
+      assert.equal(result.code, "unsupported");
+      assert.match(result.message, /Nothing was sent/);
+    }
+    await assert.rejects(policy.dispatch("service.stop", {}, () => assert.fail("unexpected dispatch")),
+      /web_dev_operation_refused/);
+  }
+});
+
+test("Web Dev preserves unknown outcomes after dispatch without retry", async () => {
+  const command = { op: "config.action", params: { action: "profile" } };
+  for (const error of [Error("service timeout"), Error("web_dev_operation_refused")]) {
+    let calls = 0;
+    await assert.rejects(live.dispatch("machine.call", command, (method, message) => {
+      calls++;
+      assert.equal(method, "machine.call");
+      assert.equal(message, command);
+      throw error;
+    }), observed => observed === error);
+    assert.equal(calls, 1);
+  }
+});
+
 test("live mode routes workspace operations the UI sends", () => {
   for (const op of ["decisions.answer", "tasks.start", "decisions.list", "history.page"]) {
     assert.equal(live.allowed(op, wire(op)), true, op);

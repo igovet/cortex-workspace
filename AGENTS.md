@@ -17,10 +17,18 @@ the product. `SECURITY.md`'s "Current Workspace service boundary" describes the 
 Treat `docs/project/index.md`, `docs/features/index.md` and `SECURITY.md` as the current product references.
 Documentation never references tasks, assignments or task reports.
 
-The runtime owns the task lifecycle, dependency graph, scheduling, engine routes,
-permissions, mandatory independent review, verification and completion. Fast
-retains the current independent-review obligation when review is required. Models
-propose plans, analyze evidence and submit reports/results. Keep tool argument
+The coordinator owns task strategy: it proposes the plan, priorities, worker
+roles, recovery choices and fixes, and decides when another model turn is needed.
+Workers resolve problems within their assignments and declared authority. The
+runtime executes and enforces the coordinator's authorized choices, retaining
+control of lifecycle state, graph and dependency validity, resource and write
+conflicts, routes, permissions, process settlement, evidence binding, required
+independent review, verification and completion. It may refuse an unsafe or
+invalid choice and report the observed obstacle; it must not silently substitute
+its own work strategy. No model may directly execute, delegate, mutate runtime
+state or bypass these runtime checks: model-originated decisions and mutations
+must use the dispatched, channel-verified tools. Fast retains the current
+independent-review obligation when review is required. Keep tool argument
 contracts in advertised schemas and property descriptions, never in skills or
 profile instructions. One narrow exception: the `codex-acp` tool cheat sheet
 (`compose` in `crates/workspace-service/src/native_instructions.rs`) may restate required

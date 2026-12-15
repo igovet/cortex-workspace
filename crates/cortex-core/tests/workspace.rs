@@ -1174,12 +1174,13 @@ fn explicit_owner_rework_is_versioned_and_keeps_the_closed_history() {
             assert_eq!(count("TASK_REOPENED")?, 1);
             assert_eq!(count("USER_STEERING")?, 1);
             assert!(!control::owner_resolution_current(db, task)?);
-            let saved: String = db.query_row(
-                "SELECT text FROM host_transcript WHERE session_id=? AND kind='user_message'
+            let (seq, raw): (i64, String) = db.query_row(
+                "SELECT seq,text FROM host_transcript WHERE session_id=? AND kind='user_message'
                 ORDER BY seq DESC LIMIT 1",
                 [&b.session],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
+            let saved = cortex_core::store::journal::resolve(db, &b.session, seq, "text", raw)?;
             assert_eq!(saved, request["text"]);
             Ok(())
         })
@@ -2030,4 +2031,168 @@ fn legacy_mediation_card_restores_the_bound_worker_question() {
             Ok(())
         })
         .unwrap();
+}
+
+#[test]
+fn active_execution_and_reports_recover_after_format13_cutover() -> cortex_core::CoreResult<()> {
+    use cortex_core::{
+        lifecycle::{domain, skill_proposals},
+        store::{
+            documents::{Publication, Publisher},
+            executor::StoreExecutor,
+            journal,
+        },
+        workspace::{control, start_native},
+        OpenMode, TaskState,
+    };
+
+    let (project, old) = setup();
+    let draft = create_draft(&old, "p", "owner", &command())?.receipt;
+    let start = start_command(draft["target"].as_str().unwrap(), "start");
+    let started = start_native(&old, "p", "owner", &start)?;
+    let task = started["task"].as_str().unwrap();
+    let execution = started["receipt"]["target"].as_str().unwrap();
+    let binding = |store: &Store| {
+        store.read(|db| control::binding(db, project.0.to_str().unwrap(), "p", "owner", execution))
+    };
+    let decisions = |store: &Store| {
+        control::decisions(
+            store,
+            "p",
+            "owner",
+            &json!({"operation":"decisions.list","target":execution}),
+        )
+    };
+    let api = Publisher::new(&old);
+    let source = api.create_draft(task, "owner", "general", "report")?;
+    let markdown = format!(
+        "Cortex draft ID: `{}`\n\n# Findings\n\nПример 🪶",
+        source.draft_id
+    );
+    api.write_draft(task, "owner", &source.draft_id, &markdown)?;
+    let report = api.publish(
+        task,
+        "owner",
+        &source.draft_id,
+        "report",
+        Publication {
+            title: "Findings",
+            summary: "First pass",
+            author: "worker",
+            source_revision: 0,
+            artifacts: json!([]),
+        },
+    )?;
+    let prefix = api.read_report(task, &report.report_id, None, 12)?;
+    let cursor = prefix.next_cursor.as_deref().unwrap();
+
+    // An older writer saved this message directly in SQLite. Keep an
+    // unanswered decision open across the change of storage authority.
+    let session = binding(&old)?.session;
+    let legacy = "Already checked the first page.";
+    let (seq, question) = old.write(|db| {
+        assert_eq!(
+            db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?,
+            12
+        );
+        let seq: i64 = db.query_row(
+            "SELECT 1+max(coalesce((SELECT max(seq) FROM host_transcript WHERE session_id=?1),-1),
+                          coalesce((SELECT max(seq) FROM host_updates WHERE session_id=?1),-1))",
+            [&session],
+            |row| row.get(0),
+        )?;
+        db.execute(
+            "INSERT INTO host_transcript(session_id,seq,kind,text,created_at)
+             VALUES (?,?,'agent_message',?,?)",
+            (&session, seq, legacy, cortex_core::now()),
+        )?;
+        let question = skill_proposals::request(
+            db,
+            &project.0,
+            task,
+            "coordinator",
+            "choose-title",
+            &json!({"question":"Choose a title","recommended":1,"options":["Short","Long"]}),
+        )?;
+        Ok((seq, question))
+    })?;
+    let previous = binding(&old)?;
+    let pending = decisions(&old)?;
+    let card = &pending["items"][0];
+    assert_eq!(card["questionId"], question["question_id"]);
+    assert_eq!(card["status"], "pending");
+    let active = old.read(|db| domain::task_tx(db, task))?;
+    assert_eq!(active.0, TaskState::WaitingUser);
+    drop(old);
+
+    // Drop the executor as well so the next open has to replay the files.
+    drop(StoreExecutor::open_workspace(project.key())?);
+    {
+        let selector = rusqlite::Connection::open_with_flags(
+            project.key().database(),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        assert_eq!(
+            selector.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?,
+            13
+        );
+        assert!(!selector.prepare(
+            "SELECT 1 FROM sqlite_schema WHERE name IN ('runtime_tasks','reports','workspace_executions')",
+        )?.exists([])?);
+    }
+    let recovered = Store::open(project.key(), OpenMode::RuntimeValidate)?;
+    let current = binding(&recovered)?;
+    assert_eq!(current.task, task);
+    assert_eq!(current.draft, previous.draft);
+    assert_eq!(current.session, session);
+    assert_eq!(current.owner, previous.owner);
+    assert_eq!(current.execution_version, previous.execution_version);
+    assert_eq!(current.version, previous.version);
+    assert_eq!(decisions(&recovered)?, pending);
+    recovered.read(|db| {
+        assert_eq!(domain::task_tx(db, task)?, active);
+        let reference: String = db.query_row(
+            "SELECT text FROM host_transcript WHERE session_id=? AND seq=?",
+            (&session, seq),
+            |row| row.get(0),
+        )?;
+        assert!(journal::is_reference("text", &reference));
+        assert_eq!(
+            journal::resolve(db, &session, seq, "text", reference)?,
+            legacy
+        );
+        Ok(())
+    })?;
+    let suffix =
+        Publisher::new(&recovered).read_report(task, &report.report_id, Some(cursor), 4000)?;
+    assert_eq!(suffix.sha256, report.sha256);
+    assert_eq!(prefix.markdown + &suffix.markdown, markdown);
+    let replay = start_native(&recovered, "p", "owner", &start)?;
+    assert_eq!(replay["fresh"], false);
+    assert_eq!(replay["receipt"], started["receipt"]);
+
+    // The pre-upgrade decision and owner epoch still authorize one answer.
+    control::answer(
+        &recovered,
+        "p",
+        "owner",
+        &json!({
+            "requestId":"answer-after-cutover","target":card["decisionId"],
+            "expectedVersion":card["version"],"ownerEpoch":card["ownerEpoch"],
+            "payload":{"executionId":execution,"acpSessionId":session,"batchId":null,"answers":[{
+                "decisionId":card["decisionId"],"questionId":card["questionId"],"expectedVersion":card["version"],
+                "optionId":card["options"][0]["optionId"],"text":""
+            }]}
+        }),
+    )?;
+    drop(recovered);
+    let reader = Store::open(project.key(), OpenMode::LiveReadOnly)?;
+    assert_eq!(
+        reader.read(|db| domain::task_tx(db, task))?.0,
+        TaskState::Planning
+    );
+    assert_eq!(decisions(&reader)?["items"][0]["answerText"], "Short");
+    assert_eq!(count(&reader, "workspace_executions"), 1);
+    assert_eq!(count(&reader, "reports"), 1);
+    Ok(())
 }

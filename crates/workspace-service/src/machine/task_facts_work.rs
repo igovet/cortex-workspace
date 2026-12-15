@@ -5,10 +5,11 @@ use super::task_facts::safe_bytes;
 use cortex_core::lifecycle::reconciliation::{
     covered_by_reviewed_verification, current_reviewed_verification,
 };
-use cortex_core::{CoreError, CoreResult, Store};
+use cortex_core::{store::database_path, CoreError, CoreResult, Store};
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::path::Path;
 
 pub(super) struct Evidence {
     pub work: bool,
@@ -459,7 +460,8 @@ fn attempt_output(
     if assignment_scoped {
         return Ok(Some(source));
     }
-    let Some(directory) = db.path().and_then(|p| std::path::Path::new(p).parent()) else {
+    let database = database_path(db);
+    let Some(directory) = database.as_deref().and_then(Path::parent) else {
         return Ok(None);
     };
     if file.is_empty()

@@ -221,6 +221,46 @@ fn checkout_drift_after_verification_reaches_the_recovery_capsule() {
 }
 
 #[test]
+fn reconciling_capsule_names_exact_synthesis_gaps_before_submission() {
+    use cortex_core::{
+        channels::{self, Principal},
+        recovery_context::{delivery_tx, generation_tx, snapshot, snapshot_for},
+    };
+    let (_p, store, owner, evidence) = setup();
+    verify(&store, &owner, &evidence, "pass", 0);
+    store.write(|db| {
+        let checks = json!([
+            {"name":"Live β","outcome":"not_run"},
+            {"name":"Already covered","outcome":"not_run","command":["true"]},
+            {"name":"Already passed","outcome":"passed"},
+            {"name":"A".repeat(2200),"outcome":"unverified"}
+        ]);
+        db.execute(
+            "UPDATE runtime_nodes SET result_json=json_set(result_json,'$.checks',json(?),'$.project_digest',?)
+             WHERE task_id='t' AND node_id='work'",
+            (checks.to_string(), &evidence.project_digest),
+        )?;
+        let capsule = snapshot(db, "t")?;
+        assert_eq!(capsule["required_not_verified"], json!(["Live β"]));
+        assert!(capsule["clipping"].as_array().unwrap().iter().any(|row|
+            row["section"] == "required_not_verified" && row["omitted"] == 1));
+        assert!(snapshot_for(db, "t", Some("a"))?.get("required_not_verified").is_none());
+        let channel = channels::issue_tx(db, "t", &owner, Principal::Coordinator)?;
+        channels::bind_session_tx(db, &channel, "wire")?;
+        generation_tx(db, &channel, "session_open", None)?;
+        let (id, body) = delivery_tx(db, &channel)?;
+        assert!(body.contains("required_not_verified"));
+        db.execute("UPDATE capsule_deliveries SET state='delivery_confirmed' WHERE id=?", [&id])?;
+        let (_, reference) = delivery_tx(db, &channel)?;
+        assert!(reference.contains(r#"required_not_verified: ["Live β"]"#));
+        assert!(reference.contains("names exceeding the budget"));
+        db.execute("UPDATE runtime_tasks SET state='PLANNING' WHERE task_id='t'", [])?;
+        assert!(snapshot(db, "t")?.get("required_not_verified").is_none());
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
 fn synthesis_disclosures_conflicts_and_certified_completion() {
     let (_p, s, o, mut e) = setup();
     e.artifacts.insert("r".into(), "f".repeat(64));
@@ -543,6 +583,24 @@ fn verification_repair_is_idempotent_preserves_review_and_dropped_failures() {
     let (_p, s, o, e) = setup();
     verify(&s, &o, &e, "failed", 1);
     let args = json!({"verification":[["true"]],"request_key":"repair"});
+    assert_eq!(
+        s.write(|db| submit_verification_tx(db, "t", "coordinator", "repair", &args))
+            .unwrap_err()
+            .code(),
+        "verification_unchanged"
+    );
+    // The failed observation remains in history. A recorded owner intervention
+    // permits one recheck without changing the existing review.
+    s.write(|db| {
+        lifecycle::event_tx(
+            db,
+            "t",
+            "USER_STEERING",
+            json!({"text":"I restored the check's prerequisite. Verify again."}),
+        )?;
+        Ok(())
+    })
+    .unwrap();
     let receipt = s
         .write(|db| submit_verification_tx(db, "t", "coordinator", "repair", &args))
         .unwrap();
@@ -737,6 +795,7 @@ fn planned_answers_require_provider_confirmation_except_for_owner_closed_unfinis
         let (p, s, o, e) = approval_for_close();
         s.write(|db| {
             let plan = json!({
+                "review_policy":{"intermediate":true},
                 "outcomes":[{"id":"fix","statement":"Close issue 7",
                     "ready_action":{"repository":"org/repo","issue":7}}],
                 "tasks":[{"id":"work","delivers":["fix"]}],
@@ -816,6 +875,20 @@ fn planned_answers_require_provider_confirmation_except_for_owner_closed_unfinis
 
 #[test]
 fn owner_close_repeats_only_changed_comparison_inputs() {
+    comparison_recheck(true, false);
+}
+
+#[test]
+fn scoped_review_rechecks_only_changed_comparison_inputs() {
+    comparison_recheck(false, false);
+}
+
+#[test]
+fn scoped_review_binds_each_comparison_to_its_committing_owner() {
+    comparison_recheck(false, true);
+}
+
+fn comparison_recheck(owner_close: bool, reacquire: bool) {
     use sha2::{Digest, Sha256};
     use std::os::unix::fs::MetadataExt;
     let file_identity = |path: &std::path::Path| {
@@ -826,7 +899,11 @@ fn owner_close_repeats_only_changed_comparison_inputs() {
         )
     };
     for changed in [false, true] {
-        let (p, s, o, mut evidence) = approval_for_close();
+        let (p, s, o, mut evidence) = if owner_close {
+            approval_for_close()
+        } else {
+            setup()
+        };
         let pairs = [["changed", "expected"], ["stable", "reference"]];
         let commands = pairs.map(|[a, b]| {
             vec![
@@ -847,6 +924,7 @@ fn owner_close_repeats_only_changed_comparison_inputs() {
         }
         let plan = json!({"verification":commands,"tasks":[]});
         let retain_comparison = |db: &rusqlite::Transaction<'_>,
+                                 owner: &OwnerEpoch,
                                  argv: &[String],
                                  key: &str,
                                  observed: &EvidenceSnapshot| {
@@ -875,7 +953,7 @@ fn owner_close_repeats_only_changed_comparison_inputs() {
             retain_check_with_inputs_tx(
                 db,
                 "t",
-                &o,
+                owner,
                 key,
                 argv,
                 &observation,
@@ -885,9 +963,27 @@ fn owner_close_repeats_only_changed_comparison_inputs() {
         };
         s.write(|db| {
             db.execute("UPDATE runtime_tasks SET plan_json=? WHERE task_id='t'", [plan.to_string()])?;
-            retain_comparison(db, &commands[0], "prior-affected", &evidence)?;
-            retain_comparison(db, &commands[1], "prior-stable", &evidence)?;
+            if !owner_close {
+                let digest = task_files_digest(&["stable".into()], &evidence)?;
+                let approval = json!({"report_ref":"review","report_digest":"e".repeat(64),
+                    "verdict":"APPROVE","review_digest":digest});
+                db.execute(
+                    "INSERT INTO runtime_nodes VALUES ('t',1,'_review_1','worker-code-reviewer','Review','[]','[]','review','completed','review-assignment',?)",
+                    [approval.to_string()],
+                )?;
+                db.execute("INSERT INTO reports VALUES ('review','t','report','review.md','now')", [])?;
+                lifecycle::event_tx(db, "t", "REVIEW_PACKET", json!({
+                    "assignment_ref":"review-assignment","binding":{"kind":"task_files","paths":["stable"]}
+                }))?;
+                lifecycle::event_tx(db, "t", "WORKER_COMPLETED",
+                    json!({"assignment_ref":"review-assignment","result":approval}))?;
+            }
+            retain_comparison(db, &o, &commands[0], "prior-affected", &evidence)?;
+            retain_comparison(db, &o, &commands[1], "prior-stable", &evidence)?;
             assert!(record_verification_tx(db, "t", &["prior-affected".into(), "prior-stable".into()], &evidence)?);
+            if !owner_close {
+                return Ok(());
+            }
             let q = skill_proposals::request(db, &p.0, "t", "coordinator", "q",
                 &json!({"question":"Close the task?","recommended":1,"options":["Close","Continue"],"request_key":"q"}))?;
             assert!(waits::answer_tx(db, "t", q["question_id"].as_str().unwrap(), "Close", "text", Some("client"))?);
@@ -903,6 +999,47 @@ fn owner_close_repeats_only_changed_comparison_inputs() {
             evidence.project_digest = Some("b".repeat(64));
         }
         s.write(|db| {
+            if !owner_close {
+                assert_eq!(refresh_sealed_verification_tx(db, "t", &evidence)?, changed);
+                if changed {
+                    assert_eq!(verification_commands(db, "t", &plan)?, vec![commands[0].clone()]);
+                    let active = if reacquire {
+                        let successor = cortex_core::ownership::acquire_tx(db, "t", "second", Some(o.epoch))?;
+                        let stale = CommandObservation {
+                            complete: true, exit_code: Some(0), receipt_ref: "old-command".into(),
+                        };
+                        assert_eq!(retain_check_tx(db, "t", &o, "old-command", &commands[0], &stale, &evidence).unwrap_err().code(), "stale_owner");
+                        successor
+                    } else {
+                        o.clone()
+                    };
+                    verification_preflight_tx(db, "t", &evidence)?;
+                    retain_comparison(db, &active, &commands[0], "affected-rerun", &evidence)?;
+                    assert!(record_verification_tx(db, "t", &["affected-rerun".into()], &evidence)?);
+                    assert!(!refresh_sealed_verification_tx(db, "t", &evidence)?);
+                }
+                if reacquire {
+                    let epoch = if changed { o.epoch + 1 } else { o.epoch };
+                    cortex_core::ownership::acquire_tx(db, "t", "third", Some(epoch))?;
+                    let (event, raw): (i64, String) = db.query_row(
+                        "SELECT id,payload_json FROM runtime_events WHERE task_id='t'
+                         AND type='VERIFICATION_PASSED' ORDER BY id DESC LIMIT 1",
+                        [], |r| Ok((r.get(0)?, r.get(1)?)),
+                    )?;
+                    let mut pass: Value = serde_json::from_str(&raw)?;
+                    assert_eq!(pass["owner_epoch"], epoch);
+                    assert!(retained_verification_pass(db, "t", event, &pass)?);
+                    assert!(!retained_verification_pass(db, "t", event + 1, &pass)?);
+                    pass["owner_epoch"] = json!(epoch + 1);
+                    assert!(!retained_verification_pass(db, "t", event, &pass)?);
+                }
+                let pass = current_reviewed_verification(db, "t")?.unwrap();
+                assert_eq!(pass["checks"][0]["receipt_ref"], if changed { "affected-rerun" } else { "prior-affected" });
+                assert_eq!(pass["checks"][1]["receipt_ref"], "prior-stable");
+                let observations: i64 = db.query_row("SELECT count(*) FROM runtime_requests WHERE actor='runtime-verifier' AND operation='verification_command'", [], |r| r.get(0))?;
+                assert_eq!(observations, if changed { 3 } else { 2 });
+                return Ok(());
+            }
             let args = json!({"text":"Finished","outcomes":[{"id":"goal","status":"done","evidence":"r"}]});
             let answer = lifecycle::reconciliation::submit_answer_tx(
                 db, "t", "coordinator", "close", &args, Some(&evidence),
@@ -910,7 +1047,7 @@ fn owner_close_repeats_only_changed_comparison_inputs() {
             assert_eq!(answer["state"], if changed { "VERIFYING" } else { "ANSWER_READY" });
             if changed {
                 assert_eq!(verification_commands(db, "t", &plan)?, vec![commands[0].clone()]);
-                retain_comparison(db, &commands[0], "affected-rerun", &evidence)?;
+                retain_comparison(db, &o, &commands[0], "affected-rerun", &evidence)?;
                 assert!(record_verification_tx(db, "t", &["affected-rerun".into()], &evidence)?);
             }
             close_answer_tx(db, "t", &evidence)?;

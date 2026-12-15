@@ -131,7 +131,10 @@ fn db_binding(dir: &Path) -> CoreResult<location::Binding> {
         }
     }
     let db = Connection::open_with_flags(&database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    if schema::validate_header(&db, false)? != schema::FORMAT {
+    if !matches!(
+        schema::validate_header(&db, false)?,
+        schema::FORMAT | super::file_state::VERSION
+    ) {
         return refuse("unsupported_storage");
     }
     let binding = location::read_binding(&db)?;

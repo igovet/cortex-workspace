@@ -811,7 +811,9 @@ impl WorkspaceStore {
                             return Ok(changes);
                         }
                     }
-                    _ if update.workers.is_some() => return Err(StoreError::InvalidScope),
+                    _ if update.workers.is_some() || update.plan.is_some() => {
+                        return Err(StoreError::InvalidScope);
+                    }
                     _ => {}
                 }
                 if let Some(installed) =
@@ -851,9 +853,10 @@ impl WorkspaceStore {
                         (&read.scope, update.workers)
                     {
                         let session = session_for_update(project, execution);
-                        if session.workers != workers {
+                        if session.workers != workers || session.plan != update.plan {
                             let mut session = session;
                             session.workers = workers;
+                            session.plan = update.plan;
                             let session = Arc::new(session);
                             project.sessions.insert(execution.clone(), session.clone());
                             changes.session = Some(session);
@@ -1746,6 +1749,7 @@ fn install_decisions(
 fn session_for_update(project: &ProjectSnapshot, key: &ExecutionKey) -> TaskSession {
     project.sessions.get(key).map_or_else(
         || TaskSession {
+            plan: None,
             execution: key.clone(),
             rows: Vec::new(),
             workers: Vec::new(),

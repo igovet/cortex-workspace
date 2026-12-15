@@ -11,7 +11,7 @@ Run from the checkout root with Bash, GNU timeout, Java 17 and the usual
 shell tools. The [runner](check.sh) downloads the
 [official TLC v1.8.0 prerelease](https://github.com/tlaplus/tlaplus/releases/tag/v1.8.0)
 to private project scratch. For offline use, set `TLA2TOOLS_JAR` to an
-absolute path. Both paths check the SHA-256 of TLC revision `5b5eae3` before
+absolute path. Both paths check the SHA-256 of TLC revision `5e4bb0c` before
 launch. A changed asset or unavailable tool fails the check.
 
 ```bash
@@ -50,7 +50,7 @@ sandbox, outside the host package driver.
 
 | Model | Initial states | Distinct reachable states | Reference rows |
 | --- | ---: | ---: | ---: |
-| [Lifecycle](Lifecycle.tla) | 1 | 498 | [1,560](Lifecycle.tsv) |
+| [Lifecycle](Lifecycle.tla) | 1 | 495 | [1,560](Lifecycle.tsv) |
 | [ReviewTransition](ReviewTransition.tla) | 128 | 384 | [256](ReviewTransition.tsv) |
 | [RestartTransition](RestartTransition.tla) | 29,952 | 123,264 | [847](RestartTransition.tsv) |
 | [ReceiptTransition](ReceiptTransition.tla) | 736 | 1,472 | [736](ReceiptTransition.tsv) |
@@ -85,7 +85,9 @@ limits the search only. The command matrix has no path-length restriction.
 
 [Safety properties](Lifecycle.cfg) constrain entry to completion, protect
 terminal phases and owner pauses, require exact resume when safe and refuse
-unqualified requests for execution, skipped review or completion. Upgrading
+unqualified requests for execution, skipped review or completion. Verification
+can return to planning for a coordinator-led repair. Both ordinary requests
+and domain writes reject a direct jump from verification to execution. Upgrading
 a pause requires a runtime origin. The model treats external authorization
 for rework, the identity of restored questions and stage-specific evidence
 for domain commands as input assumptions.

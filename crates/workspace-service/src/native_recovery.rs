@@ -1029,6 +1029,7 @@ fn settle_without_engine_tx(
         db,
         open,
         "service_gone_and_no_engine_process_in_project",
+        None,
         failures,
     )
 }
@@ -1063,6 +1064,7 @@ fn settle_without_engine_attempts_tx(
     db: &rusqlite::Transaction<'_>,
     open: Vec<(String, String)>,
     evidence: &str,
+    driven: Option<&std::collections::BTreeSet<String>>,
     failures: &mut Vec<(String, String)>,
 ) -> CoreResult<std::collections::BTreeSet<String>> {
     let mut settled_tasks = std::collections::BTreeSet::new();
@@ -1074,6 +1076,11 @@ fn settle_without_engine_attempts_tx(
         let done = isolated(db, || {
             let mut settled = Vec::new();
             for attempt in &attempts {
+                if let Some(driven) = driven {
+                    if !live_release_allowed_tx(db, &task, attempt, driven.contains(&task))? {
+                        continue;
+                    }
+                }
                 if release_attempt_tx(db, &task, attempt, "no_engine_process")? {
                     settled.push(json!({"attempt":attempt}));
                 }
@@ -1105,6 +1112,9 @@ fn settle_without_engine_attempts_tx(
 /// started or stopped), it has no process record (those are the registry rules',
 /// at startup), its task has a runtime record, and it is bound to its task's current
 /// owner epoch (a provisioning row or channel exists, and none names another epoch).
+/// A stopped task can also have an orphaned, fully bound session after a duplicate
+/// launch refusal. Only the exact channel and reservation from before that stop
+/// qualify. Starting sessions cannot be inferred dead from an empty process scan.
 fn unconfirmed_attempts(db: &rusqlite::Connection) -> CoreResult<Vec<(String, String)>> {
     Ok(db
         .prepare(
@@ -1125,10 +1135,63 @@ fn unconfirmed_attempts(db: &rusqlite::Connection) -> CoreResult<Vec<(String, St
                 AND p.owner_epoch!=w.epoch)
              AND NOT EXISTS(SELECT 1 FROM trusted_channels c WHERE c.attempt_id=o.attempt_id
                 AND c.owner_epoch!=w.epoch)
+             UNION
+             SELECT p.task_id,p.attempt_id FROM runtime_tasks t
+             JOIN task_owners w ON w.task_id=t.task_id
+             JOIN delegation_provisioning p ON p.task_id=t.task_id AND p.owner_epoch=w.epoch
+             JOIN trusted_channels c ON c.channel_id=p.channel_id AND c.task_id=t.task_id
+                AND c.attempt_id=p.attempt_id AND c.owner_epoch=w.epoch
+             JOIN capacity_reservations r ON r.task_id=t.task_id AND r.attempt_id=p.attempt_id
+                AND r.kind=c.role AND r.assignment_ref IS c.assignment_id
+             JOIN runtime_events e ON e.id=(SELECT max(id) FROM runtime_events
+                WHERE task_id=t.task_id AND type='AUTOMATIC_CONTINUATION')
+             WHERE t.state='RECOVERING' AND t.blocker='automatic_continuation_pending'
+               AND json_extract(e.payload_json,'$.reason')='session_already_provisioned'
+               AND p.step='ready' AND p.status='ready' AND length(p.engine_session_ref)>0
+               AND r.state='reserved' AND p.updated_at<=e.created_at AND r.reserved_at<=e.created_at
+               AND ((c.role='worker' AND p.idempotency_key=c.assignment_id)
+                 OR (c.role='coordinator' AND c.assignment_id IS NULL AND p.role_id='orchestrator'
+                     AND p.idempotency_key='native:'||c.channel_id))
+               AND NOT EXISTS(SELECT 1 FROM attempt_process_registry a WHERE a.attempt_id=p.attempt_id)
+               AND NOT EXISTS(SELECT 1 FROM delegation_provisioning x WHERE x.attempt_id=p.attempt_id AND x.rowid!=p.rowid)
+               AND NOT EXISTS(SELECT 1 FROM trusted_channels x WHERE x.attempt_id=p.attempt_id AND x.rowid!=c.rowid)
+               AND NOT EXISTS(SELECT 1 FROM capacity_reservations x WHERE x.attempt_id=p.attempt_id AND x.rowid!=r.rowid)
              ORDER BY 1,2",
         )?
         .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
         .collect::<Result<Vec<_>, _>>()?)
+}
+
+/// Called only after the project scan proves absence. A duplicate dispatch
+/// never authorizes sending a prompt again or assuming a command completed.
+fn live_release_allowed_tx(
+    db: &rusqlite::Transaction<'_>,
+    task: &str,
+    attempt: &str,
+    driven: bool,
+) -> CoreResult<bool> {
+    // A shutdown may have revoked the channel before the command supervisor
+    // delivered its receipt. Both records must identify the same channel.
+    let (channel, ready): (Option<String>, bool) = db.query_row(
+        "SELECT CASE WHEN count(DISTINCT channel_id)=1 THEN min(channel_id) END,
+                coalesce(max(ready),0)
+         FROM (SELECT channel_id,status='ready' AS ready FROM delegation_provisioning
+                  WHERE task_id=?1 AND attempt_id=?2
+               UNION ALL SELECT channel_id,0 FROM trusted_channels
+                  WHERE task_id=?1 AND attempt_id=?2)",
+        (task, attempt),
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let Some(channel) = channel.filter(|id| !id.is_empty()) else {
+        return Ok(false);
+    };
+    if (ready && driven) || !domain::coordinator_stop_commands_settled(db, task, &channel)? {
+        return Ok(false);
+    }
+    if ready {
+        cortex_core::channels::revoke_tx(db, &channel)?;
+    }
+    Ok(true)
 }
 
 /// Backoff of the live re-check while its evidence stays inconclusive. A changed set
@@ -1141,6 +1204,36 @@ pub(crate) struct ExitRecheck {
 }
 pub(crate) const RECHECK_FIRST: std::time::Duration = std::time::Duration::from_secs(15);
 const RECHECK_MAX: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Bound the initial wait without treating elapsed time as evidence of exit.
+/// A later positive observation still wakes the original continuation.
+fn record_exit_timeout_tx(
+    db: &rusqlite::Transaction<'_>,
+    task: &str,
+    attempt: &str,
+    now: &str,
+) -> CoreResult<()> {
+    use rusqlite::OptionalExtension;
+    let stop: Option<i64> = db.query_row(
+        "SELECT e.id FROM runtime_tasks t JOIN runtime_events e ON e.id=(
+           SELECT max(id) FROM runtime_events WHERE task_id=t.task_id AND type='AUTOMATIC_CONTINUATION')
+         WHERE t.task_id=? AND t.state='RECOVERING' AND t.blocker='automatic_continuation_pending'
+           AND json_extract(e.payload_json,'$.reason') IN ('session_already_provisioned','native_shutdown_unconfirmed')
+           AND unixepoch(?)-unixepoch(e.created_at)>=?
+           AND NOT EXISTS(SELECT 1 FROM runtime_events x WHERE x.task_id=t.task_id
+              AND x.type='NATIVE_EXIT_RECHECK_TIMEOUT' AND x.id>e.id)",
+        (task, now, RECHECK_FIRST.as_secs() as i64), |r| r.get(0),
+    ).optional()?;
+    if let Some(stop) = stop {
+        lifecycle::event_tx(
+            db,
+            task,
+            "NATIVE_EXIT_RECHECK_TIMEOUT",
+            json!({"attempt":attempt,"continuation_event":stop,"wait_seconds":RECHECK_FIRST.as_secs()}),
+        )?;
+    }
+    Ok(())
+}
 
 /// Backoff of the live re-settle of orphaned command receipts, with the same bounds
 /// as the exit re-check. A changed set of receipts is looked at at once.
@@ -2740,13 +2833,19 @@ impl Runtime {
             .executor
             .write(move |db| {
                 let open = unconfirmed_attempts(db)?;
-                let settled = if scan_exits && !open.is_empty()
+                let settled = if scan_exits
+                    && !open.is_empty()
                     && no_engine_process_tx(db, &root, &engine_proc, "recheck", &open)?
                 {
+                    let eligible = open
+                        .into_iter()
+                        .filter(|pair| attempts.binary_search(pair).is_ok())
+                        .collect();
                     settle_without_engine_attempts_tx(
                         db,
-                        open,
+                        eligible,
                         "unconfirmed_exit_and_no_engine_process_in_project",
+                        Some(&driven),
                         &mut Vec::new(),
                     )?
                 } else {
@@ -2757,7 +2856,9 @@ impl Runtime {
                 let mut question_drivers = Vec::new();
                 for task in candidates.iter().filter(|t| !driven.contains(*t)) {
                     let resumed = isolated(db, || {
-                        if let Some(owner) = resume_settled_question_tx(db, task, settled.contains(task))? {
+                        if let Some(owner) =
+                            resume_settled_question_tx(db, task, settled.contains(task))?
+                        {
                             return Ok(Some(owner));
                         }
                         if settled.contains(task) {
@@ -2774,11 +2875,12 @@ impl Runtime {
                         ),
                     }
                 }
-                Ok((
-                    unconfirmed_attempts(db)?,
-                    !settled.is_empty(),
-                    question_drivers,
-                ))
+                let remaining = unconfirmed_attempts(db)?;
+                let now = cortex_core::now();
+                for (task, attempt) in &remaining {
+                    record_exit_timeout_tx(db, task, attempt, &now)?;
+                }
+                Ok((remaining, !settled.is_empty(), question_drivers))
             })?
             .await
             .map_err(|_| CoreError::Refused("native_host_closed"))??;
@@ -3401,16 +3503,8 @@ done
         std::fs::create_dir(&root).unwrap();
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
         let key = crate::native_runtime::key(&root).unwrap();
-        let path = root.clone();
-        let runtime = Arc::new(
-            tokio::task::spawn_blocking(move || {
-                Runtime::open(&path, "project", Arc::new(RestartPeer))
-            })
-            .await
-            .unwrap()
-            .unwrap(),
-        );
-        let store = cortex_core::Store::open(key, cortex_core::OpenMode::Initialize).unwrap();
+        let store =
+            cortex_core::Store::open(key.clone(), cortex_core::OpenMode::Initialize).unwrap();
         cortex_core::lifecycle::TaskMachine::new(&store)
             .create("t", "Fixture", "owner")
             .unwrap();
@@ -3427,6 +3521,7 @@ done
                 VALUES ('old-slot','fixture','t','old-assignment','old-attempt','worker','reserved','now','now',NULL)", [])?;
             Ok(())
         }).unwrap();
+        drop(store);
         let proc_root = fixture::engine_proc(&root);
         if opaque {
             let entry = fixture::engine(&root, &root);
@@ -3440,6 +3535,16 @@ done
             unreadable_neighbor(&proc_root, 4_000_000_401);
             std::fs::write(proc_root.join(".peer-registry"), "").unwrap();
         }
+        let path = root.clone();
+        let runtime = Arc::new(
+            tokio::task::spawn_blocking(move || {
+                Runtime::open(&path, "project", Arc::new(RestartPeer))
+            })
+            .await
+            .unwrap()
+            .unwrap(),
+        );
+        let store = cortex_core::Store::open(key, cortex_core::OpenMode::LiveReadOnly).unwrap();
         runtime.recover_from(&proc_root).await.unwrap();
         if !opaque {
             tokio::time::timeout(Duration::from_secs(10), async {
@@ -3808,11 +3913,15 @@ done
             })
             .unwrap();
         drop(lease);
+        // The rejected activation leaves the legacy store untouched. Release
+        // its writer before the successful activation acquires the cutover fence.
+        drop(store);
         assert_eq!(
             service.activate_inner(id, &engine_proc).await.unwrap()["executionHost"],
             "rust"
         );
         service.stop().await.unwrap();
+        let store = Store::open(key, OpenMode::LiveReadOnly).unwrap();
         store.read(|db| {
             for (task,reason) in [("planning","native_session_outcome_unknown"),("worker","native_session_outcome_unknown"),
                 ("review","native_session_outcome_unknown"),("verification","legacy_effect_outcome_unknown"),
@@ -3938,19 +4047,15 @@ done
         std::fs::create_dir(&project).unwrap();
         crate::project_guard::reserve(&project).unwrap();
         let key = crate::native_runtime::key(&project).unwrap();
-        let store = Store::open(key, OpenMode::Initialize).unwrap();
+        let store = Store::open(key.clone(), OpenMode::Initialize).unwrap();
         TaskMachine::new(&store)
             .create("held", "Fixture", "owner")
             .unwrap();
-        let orphan = |store: &Store, key: &str| {
-            store
-                .write(|db| {
-                    db.execute("INSERT INTO runtime_requests VALUES ('held',?,'ended-channel','command_run','d',?)",
-                        (key, json!({"complete":false,"tool_call_ref":format!("native-command:{key}"),
-                            "argv":["npm","run","typecheck"]}).to_string()))?;
-                    Ok(())
-                })
-                .unwrap()
+        let orphan = |db: &rusqlite::Transaction<'_>, key: &str| -> CoreResult<()> {
+            db.execute("INSERT INTO runtime_requests VALUES ('held',?,'ended-channel','command_run','d',?)",
+                (key, json!({"complete":false,"tool_call_ref":format!("native-command:{key}"),
+                    "argv":["npm","run","typecheck"]}).to_string()))?;
+            Ok(())
         };
         let settled = |store: &Store, key: &str| {
             store
@@ -3966,10 +4071,10 @@ done
                     "UPDATE runtime_tasks SET state='PAUSED' WHERE task_id='held'",
                     [],
                 )?;
-                Ok(())
+                orphan(db, "before-restart")
             })
             .unwrap();
-        orphan(&store, "before-restart");
+        drop(store);
         let service = Service::bind_native(
             Config {
                 runtime_dir: root.join("runtime"),
@@ -3990,6 +4095,7 @@ done
             .activate_inner(id, &fixture::engine_proc(&project))
             .await
             .unwrap();
+        let store = Store::open(key, OpenMode::LiveReadOnly).unwrap();
         // Startup settles the receipt before the task's effects are judged.
         assert!(settled(&store, "before-restart"));
         let blocker: Option<String> = store
@@ -4004,9 +4110,18 @@ done
         assert_ne!(blocker.as_deref(), Some("native_outside_outcome_unknown"));
         let runtime = service.state.lock().await.native.get(id).unwrap().clone();
         // A receipt orphaned while the service runs (its call or channel ended).
-        orphan(&store, "while-running");
         let flight = crate::native_commands::Flight::new("native-command:in-flight");
-        orphan(&store, "in-flight");
+        runtime
+            .host
+            .executor
+            .write(move |db| {
+                orphan(db, "while-running")?;
+                orphan(db, "in-flight")
+            })
+            .unwrap()
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(runtime.resettle_orphaned_commands().await.unwrap(), 1);
         assert!(settled(&store, "while-running"));
         assert!(

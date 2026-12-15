@@ -39,12 +39,64 @@ fn completed_repair_review(db: &rusqlite::Transaction<'_>) -> cortex_core::CoreR
     Ok(())
 }
 
+pub(super) fn choose_review_strategy(
+    db: &rusqlite::Transaction<'_>,
+    owner: &OwnerEpoch,
+    strategy: &str,
+    guidance: &str,
+) -> CoreResult<()> {
+    use cortex_core::{
+        channels::{self, Principal},
+        lifecycle::automatic::{self, ConsultationAdmission, ConsultationDecision},
+    };
+    let stop = automatic::owed(db, "t")?.expect("review recovery decision");
+    let ConsultationAdmission::Run(admission) =
+        automatic::admit_consultation_tx(db, "t", stop.event)?
+    else {
+        panic!("expected an admitted consultation")
+    };
+    let request = format!("stop:{}:{admission}", stop.event);
+    let c = channels::issue_tx(
+        db,
+        "t",
+        owner,
+        Principal::TechnicalRecovery {
+            request: &request,
+            action: "retry",
+        },
+    )?;
+    channels::bind_session_tx(db, &c, "fixture-repair-decision")?;
+    let identity = channels::authenticate(db, &c.channel_id, c.secret(), true)?;
+    channels::record_technical_recovery_tx(
+        db,
+        &identity,
+        &c.channel_id,
+        &json!({
+            "decision":"retry","strategy":strategy,"reason":guidance
+        }),
+    )?;
+    channels::revoke_tx(db, &c.channel_id)?;
+    db.execute(
+        "UPDATE delegation_provisioning SET status='terminated' WHERE channel_id=?",
+        [&c.channel_id],
+    )?;
+    automatic::finish_consultation_tx(db, "t", stop.event, ConsultationDecision::Retry)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn review_repair_checks_pending_owner_input_before_claim() {
-    use cortex_core::lifecycle::{domain, event_tx, steering};
+    use cortex_core::lifecycle::{automatic, domain, event_tx, review, steering};
     let (runtime, owner, task, root) = fixture().await;
-    runtime.host.executor.write(|db| {
+    let coordinator = owner.clone();
+    runtime.host.executor.write(move |db| {
         completed_repair_review(db)?;
+        review::advance_tx(db,"t")?;
+        let decision = automatic::owed(db, "t")?.expect("review decision");
+        assert_eq!(decision.evidence["reason"],"review_findings_require_coordinator");
+        choose_review_strategy(db, &coordinator, automatic::TARGETED_REPAIR,
+            "Verify the deployment default before making the scoped correction.")?;
+        let selected = automatic::owed(db, "t")?.expect("authorized repair");
+        assert_eq!(automatic::resume_tx(db, "t", selected.event)?.unwrap()["resume"],"execution");
         event_tx(db, "t", "USER_STEERING",
             json!({"request":"before-fix","delivery":"boundary","text":"Check the new default first."}))?;
         Ok(())
@@ -80,11 +132,7 @@ async fn review_repair_checks_pending_owner_input_before_claim() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn targeted_repair_resumes_execution_without_a_new_coordinator_route() {
     use cortex_core::{
-        channels::{self, Principal},
-        lifecycle::{
-            automatic::{self, ConsultationAdmission, ConsultationDecision},
-            domain,
-        },
+        lifecycle::{automatic, domain},
         TaskState,
     };
 
@@ -98,38 +146,7 @@ async fn targeted_repair_resumes_execution_without_a_new_coordinator_route() {
         .write(move |db| {
             completed_repair_review(db)?;
             domain::stop_tx(db, "t", "review_cycle_limit")?;
-            let stop = automatic::owed(db, "t")?.expect("review recovery decision");
-            let ConsultationAdmission::Run(admission) =
-                automatic::admit_consultation_tx(db, "t", stop.event)?
-            else {
-                panic!("expected an admitted consultation")
-            };
-            let request = format!("stop:{}:{admission}", stop.event);
-            let c = channels::issue_tx(
-                db,
-                "t",
-                &owner,
-                Principal::TechnicalRecovery {
-                    request: &request,
-                    action: "retry",
-                },
-            )?;
-            channels::bind_session_tx(db, &c, "fixture-repair-decision")?;
-            let identity = channels::authenticate(db, &c.channel_id, c.secret(), true)?;
-            channels::record_technical_recovery_tx(
-                db,
-                &identity,
-                &c.channel_id,
-                &json!({
-                    "decision":"retry","strategy":automatic::TARGETED_REPAIR,"reason":GUIDANCE
-                }),
-            )?;
-            channels::revoke_tx(db, &c.channel_id)?;
-            db.execute(
-                "UPDATE delegation_provisioning SET status='terminated' WHERE channel_id=?",
-                [&c.channel_id],
-            )?;
-            automatic::finish_consultation_tx(db, "t", stop.event, ConsultationDecision::Retry)
+            choose_review_strategy(db, &owner, automatic::TARGETED_REPAIR, GUIDANCE)
         })
         .unwrap()
         .await
@@ -183,6 +200,10 @@ fn planning_continuation_requests_a_plan_instead_of_repeating_replan() {
     // A recovery/reconciliation boundary retains the escalation action.
     let recovery = coordinator_continuation_prompt("RECONCILING");
     assert!(recovery.contains("continue with replan_request"));
+    assert!(recovery.contains("not_run or unverified check alone"));
+    assert!(recovery.contains("only if the owner requested it"));
+    assert!(recovery.contains("requested result at real risk"));
+    assert!(recovery.contains("not_verified with its concrete blocker"));
 }
 
 async fn fixture() -> (
@@ -227,6 +248,55 @@ fn owner_cards(runtime: &Arc<Runtime>) -> crate::native_owner_actions::Place {
         executor: runtime.host.executor.clone(),
         runtime: Some(runtime.clone()),
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn coordinator_recovery_names_current_unowned_review_findings() {
+    use cortex_core::lifecycle::event_tx;
+
+    let (runtime, _, task, root) = fixture().await;
+    runtime
+        .host
+        .executor
+        .write(|db| {
+            let current = json!({
+                "revision":1,"review":"_review_2","report_ref":"r_aaaaaaaaaa02","returned":true,
+                "unowned_files":["config/defaults.toml"],
+                "findings":[{"files":["config/defaults.toml"],"fix":"Correct the default port"}],
+                "finding_routes":[{"node":"next"}],
+            });
+            let mut superseded = current.clone();
+            superseded["report_ref"] = json!("r_aaaaaaaaaa01");
+            event_tx(db, "t", "REVIEW_CHANGES_REQUESTED", superseded)?;
+            event_tx(db, "t", "PLAN_AMENDED", json!({"revision":1}))?;
+            event_tx(db, "t", "REVIEW_CHANGES_REQUESTED", current.clone())?;
+            let mut stale = current.clone();
+            stale["revision"] = json!(0);
+            stale["report_ref"] = json!("r_aaaaaaaaaa03");
+            event_tx(db, "t", "REVIEW_CHANGES_REQUESTED", stale)?;
+            let mut retained = current;
+            retained["returned"] = json!(false);
+            retained["report_ref"] = json!("r_aaaaaaaaaa04");
+            event_tx(db, "t", "REVIEW_CHANGES_REQUESTED", retained)?;
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
+    let guidance = runtime.recovery_failure_guidance(&task).await.unwrap();
+    runtime.shutdown().await;
+    drop(runtime);
+    std::fs::remove_dir_all(root).unwrap();
+
+    assert!(guidance.contains("_review_2"));
+    assert!(guidance.contains("r_aaaaaaaaaa02"));
+    assert!(guidance.contains("config/defaults.toml"));
+    assert!(guidance.contains("Correct the default port"));
+    assert!(guidance.contains("finding_routes"));
+    assert!(!guidance.contains("r_aaaaaaaaaa01"));
+    assert!(!guidance.contains("r_aaaaaaaaaa03"));
+    assert!(!guidance.contains("r_aaaaaaaaaa04"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -702,13 +772,10 @@ async fn review_packet_preparation_allows_peer_writes_and_rebuilds_stale_bytes()
     std::fs::remove_dir_all(root).unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn native_obstacle_review_retry_gets_a_fresh_binding_on_the_same_node() {
-    use crate::native_owner_actions::{act, list, Act};
-    let (runtime, owner, task, root) = fixture().await;
+async fn incomplete_access_review(runtime: &Arc<Runtime>, root: &std::path::Path) {
     assert!(std::process::Command::new("/usr/bin/git")
         .args(["init", "-q"])
-        .current_dir(&root)
+        .current_dir(root)
         .status()
         .unwrap()
         .success());
@@ -722,6 +789,62 @@ async fn native_obstacle_review_retry_gets_a_fresh_binding_on_the_same_node() {
         db.execute("INSERT INTO runtime_nodes VALUES ('t',1,'_review_1','worker-code-reviewer','Review','[\"next\"]','[\"**\"]','review','completed','old-review',?)",
             [result.to_string()])?;
         Ok(())
+    }).unwrap().await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_obstacle_review_access_returns_to_coordinator_before_owner_action() {
+    use cortex_core::lifecycle::{automatic, obstacles};
+    let (runtime, owner, task, root) = fixture().await;
+    incomplete_access_review(&runtime, &root).await;
+    let recovery = runtime.host.advance(task, owner).await.unwrap();
+    assert_eq!(recovery["state"], "RECOVERING");
+    runtime
+        .host
+        .executor
+        .read(|db| {
+            assert!(obstacles::open_actions(db, "t")?.is_empty());
+            let owed = automatic::owed(db, "t")?.expect("review diagnosis");
+            assert!(owed.waiting.is_empty());
+            assert_eq!(owed.evidence["reason"], "review_incomplete");
+            let diagnosis = &owed.evidence["classification"];
+            assert_eq!(diagnosis["coordinator_required"], true);
+            assert_eq!(diagnosis["node"], "_review_1");
+            assert_eq!(diagnosis["service"], "registry.npmjs.org");
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
+    runtime.shutdown().await;
+    drop(runtime);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_obstacle_review_retry_gets_a_fresh_binding_on_the_same_node() {
+    use crate::native_owner_actions::{act, list, Act};
+    use cortex_core::lifecycle::{event_tx, obstacles};
+    let (runtime, owner, task, root) = fixture().await;
+    incomplete_access_review(&runtime, &root).await;
+    // Restore the persisted shape from a release that parked reviews directly.
+    // The current recovery path never creates this owner action itself.
+    runtime.host.executor.write(|db| {
+        let found = obstacles::classify(&obstacles::Signals {
+            blocker_kind: Some("missing_access".into()),
+            blocker_detail: Some("HTTP 403 from https://registry.npmjs.org/".into()),
+            ..Default::default()
+        });
+        let id = obstacles::open_obstacle_tx(db, "t", &found, Some("_review_1"), 1)?
+            .expect("legacy review wait");
+        db.execute("UPDATE runtime_nodes SET status='failed' WHERE task_id='t' AND assignment_ref='old-review'", [])?;
+        let mut payload = found.to_json();
+        payload["node"] = json!("_review_1");
+        payload["assignment_ref"] = json!("old-review");
+        payload["revision"] = json!(1);
+        payload["obstacle"] = json!(id);
+        event_tx(db, "t", "FAILURE_CLASSIFIED", payload)
     }).unwrap().await.unwrap().unwrap();
     let waiting = runtime
         .host
@@ -4188,22 +4311,36 @@ async fn refill_busy_keeps_live_workers_and_claims_one_replacement() {
             vec!["after-busy", "next", "other"]
         };
         // Bind each live shell to the attempt and reservation it held at cancellation.
-        let active = runtime.host.executor.read(|db| {
-            let mut query = db.prepare(
-                "SELECT n.node_id,r.reservation_id,r.assignment_ref,r.attempt_id,p.channel_id
+        let active = runtime
+            .host
+            .executor
+            .read(|db| {
+                let mut query = db.prepare(
+                    "SELECT n.node_id,r.reservation_id,r.assignment_ref,r.attempt_id,p.channel_id
                  FROM capacity_reservations r JOIN runtime_nodes n USING(task_id,assignment_ref)
                  JOIN delegation_provisioning p ON p.task_id=r.task_id AND p.attempt_id=r.attempt_id
                    AND p.idempotency_key=r.assignment_ref
                  JOIN trusted_channels c ON c.channel_id=p.channel_id AND c.attempt_id=p.attempt_id
                  WHERE r.task_id='t' AND r.kind='worker' AND r.state='reserved'
                    AND p.status='ready' AND c.revoked_at IS NULL ORDER BY n.node_id",
-            )?;
-            let rows = query.query_map([], |r| Ok((
-                r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?, r.get::<_, String>(4)?,
-            )))?.collect::<Result<Vec<_>, _>>()?;
-            Ok(rows)
-        }).unwrap().await.unwrap().unwrap();
+                )?;
+                let rows = query
+                    .query_map([], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, String>(4)?,
+                        ))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(rows)
+            })
+            .unwrap()
+            .await
+            .unwrap()
+            .unwrap();
         let nodes: Vec<_> = active.iter().map(|row| row.0.as_str()).collect();
         assert_eq!(nodes, expected);
         let processes: Vec<_> = nodes
@@ -4883,7 +5020,9 @@ async fn run_independent_work_fixture(entry: IndependentWorkEntry) -> (Value, Ve
 
     if matches!(entry, IndependentWorkEntry::Reopened) {
         runtime.shutdown().await;
-        tokio::task::spawn_blocking(move || drop(runtime)).await.unwrap();
+        tokio::task::spawn_blocking(move || drop(runtime))
+            .await
+            .unwrap();
         runtime = open_refill_runtime(scratch.0.clone(), Arc::new(UnqualifiedRoutes)).await;
     }
 
@@ -4930,15 +5069,23 @@ async fn run_independent_work_fixture(entry: IndependentWorkEntry) -> (Value, Ve
     // Each copy runs exactly one real admission entry point. The reopened
     // runtime has its own persisted evidence and performs the next full pass.
     let assignments = match entry {
-        IndependentWorkEntry::Refill => runtime.host.refill_execution(task, owner, 1).await.unwrap(),
+        IndependentWorkEntry::Refill => {
+            runtime.host.refill_execution(task, owner, 1).await.unwrap()
+        }
         IndependentWorkEntry::Full | IndependentWorkEntry::Reopened => {
             let step = runtime.host.advance_step(task, owner, true).await.unwrap();
-            step["assignments"].as_array().expect("full pass returned assignments").clone()
+            step["assignments"]
+                .as_array()
+                .expect("full pass returned assignments")
+                .clone()
         }
     };
     assert_eq!(assignments.len(), 1);
     assert_eq!(assignments[0]["node"], "next");
-    let assignment = assignments[0]["assignment_ref"].as_str().unwrap().to_owned();
+    let assignment = assignments[0]["assignment_ref"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     runtime.host.executor.publication(move |store| store.read_transaction(|db| {
         let row = |node| db.query_row(
             "SELECT status,assignment_ref FROM runtime_nodes WHERE task_id='t' AND node_id=?",
@@ -5281,7 +5428,11 @@ async fn restarted_verification_delivers_one_coordinator_prompt() {
     crate::native_recovery::fixture::engine_proc(&root);
     std::fs::write(root.join("observe-owner-language"), "").unwrap();
     std::fs::write(root.join("input.txt"), "reviewed input\n").unwrap();
-    let digest = crate::native_effects::observe(root.clone()).await.unwrap().project_digest.unwrap();
+    let digest = crate::native_effects::observe(root.clone())
+        .await
+        .unwrap()
+        .project_digest
+        .unwrap();
     runtime.host.executor.write(move |db| {
         let publish = json!({"id":"publish","statement":"Publish the artifact",
             "deferred":"After preparation verification","after_verification":true});
@@ -5305,7 +5456,8 @@ async fn restarted_verification_delivers_one_coordinator_prompt() {
         while !root.join("entered-orchestrator").exists() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-    }).await;
+    })
+    .await;
     if entered.is_err() {
         let facts = runtime.host.executor.read(|db| {
             let state: (String, Option<String>) = db.query_row("SELECT state,blocker FROM runtime_tasks WHERE task_id='t'", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
@@ -5315,13 +5467,30 @@ async fn restarted_verification_delivers_one_coordinator_prompt() {
         panic!("recovery did not deliver the coordinator prompt: {facts:?}");
     }
     assert_eq!(starts(&root), ["orchestrator"]);
-    runtime.host.executor.read(|db| {
-        for kind in ["NATIVE_COMMAND_STARTED", "NATIVE_COMMAND_FINISHED", "VERIFICATION_PASSED", "VERIFIED_OUTCOMES_PENDING", "RETURNED_TO_COORDINATOR"] {
-            let count: i64 = db.query_row("SELECT count(*) FROM runtime_events WHERE task_id='t' AND type=?", [kind], |r| r.get(0))?;
-            assert_eq!(count, 1, "{kind}");
-        }
-        Ok(())
-    }).unwrap().await.unwrap().unwrap();
+    runtime
+        .host
+        .executor
+        .read(|db| {
+            for kind in [
+                "NATIVE_COMMAND_STARTED",
+                "NATIVE_COMMAND_FINISHED",
+                "VERIFICATION_PASSED",
+                "VERIFIED_OUTCOMES_PENDING",
+                "RETURNED_TO_COORDINATOR",
+            ] {
+                let count: i64 = db.query_row(
+                    "SELECT count(*) FROM runtime_events WHERE task_id='t' AND type=?",
+                    [kind],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(count, 1, "{kind}");
+            }
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
     runtime.shutdown().await;
     drop(runtime);
     std::fs::remove_dir_all(root).unwrap();
@@ -5333,7 +5502,11 @@ async fn verification_settlement_continues_without_manual_tick() {
     let routes = Arc::new(HeldPlanRoutes(0.into()));
     let (runtime, owner, task, root) = fixture_with_routes(routes.clone()).await;
     std::fs::write(root.join("input.txt"), "reviewed input\n").unwrap();
-    let digest = crate::native_effects::observe(root.clone()).await.unwrap().project_digest.unwrap();
+    let digest = crate::native_effects::observe(root.clone())
+        .await
+        .unwrap()
+        .project_digest
+        .unwrap();
     runtime.host.executor.write(move |db| {
         let publish = json!({"id":"publish","statement":"Publish the artifact",
             "deferred":"After preparation verification","after_verification":true});
@@ -5351,7 +5524,12 @@ async fn verification_settlement_continues_without_manual_tick() {
     }).unwrap().await.unwrap().unwrap();
     // Start the service driver once; no advance, wake, or tick follows settlement.
     let (_cancel, cancelled) = tokio::sync::watch::channel(false);
-    let result = tokio::time::timeout(Duration::from_secs(30), runtime.progress(&task, &owner, cancelled)).await.unwrap();
+    let result = tokio::time::timeout(
+        Duration::from_secs(30),
+        runtime.progress(&task, &owner, cancelled),
+    )
+    .await
+    .unwrap();
     assert_eq!(result.unwrap_err().code(), "fixture_planning_resumed");
     assert_eq!(routes.0.load(std::sync::atomic::Ordering::SeqCst), 1);
     runtime.host.executor.read(|db| {

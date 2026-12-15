@@ -206,7 +206,7 @@ export type Task = {
   releaseQualification?: ReleaseQualification;
   /** Current accepted plan for the bound execution, when supplied by the service. */
   workerPlan?: TaskSession["plan"];
-  workerPlanSummary?: { revision: number; done: number; total: number };
+  workerPlanSummary?: { revision: number; version?: number; done: number; total: number };
   id: string; projectId: string; sprintId: string | null; description: string;
   /** Present when the board omits the saved text; the preview is never editable. */
   descriptionPreview?: string;
@@ -537,7 +537,13 @@ export type Message = {
   attachments?: AttachmentInput[]; mock?: true;
 };
 /** One accepted plan step. `title` is the node's whole objective; `scope` and `dependencies` (node ids) arrive with a live plan. */
-export type PlanNode = { id: string; title: string; who: string; roleLabel?: string; competencies?: string[]; scope?: string[]; dependencies?: string[]; workerId: string | null };
+export type PlanNode = {
+  id: string; title: string; who: string; roleLabel?: string; competencies?: string[];
+  scope?: string[]; dependencies?: string[]; workerId: string | null;
+  completed?: boolean; reportId?: string; reason?: string; repairOf?: string[];
+  stage?: "execution" | "review";
+};
+export type PlanChange = { id?: number; reason: string; removed: string[]; added: string[] };
 /** What the runtime's stop question names that the desktop can open: the task holding the files, the review report, the denied path. */
 export type DecisionTarget = { kind: "task"; taskId: string; title: string } | { kind: "report"; reportId: string; role: string } | { kind: "rule"; path: string };
 /** What an irreversible discard of a worker checkout deletes: shown to the owner, who must confirm it. `files` lists the first paths; `fileCount` counts them all. */
@@ -597,7 +603,7 @@ export type VerificationRunSummary = { runId: string | null; count: number; at: 
 
 export type TaskSession = {
   taskId: string; createdAt: number | null; base: { branch: string; commit: string } | null;
-  plan: { revision: number; note: string; nodes: PlanNode[] } | null;
+  plan: { revision: number; version?: number; note: string; nodes: PlanNode[]; history?: PlanChange[]; historyMore?: boolean; historyCursor?: number } | null;
   timeline: TimelineEntry[]; decisions: Decision[];
   /** Whether the retained conversation behind `timeline` has been read. Absent: it has, and `timeline` holds all of it.
    *  `loading`: the first read is under way, so an empty timeline says nothing yet. `failed`: the last read did not complete;

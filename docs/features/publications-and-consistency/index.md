@@ -3,12 +3,14 @@
 > Status: migrated from the former ACP reference. Statements were not re-verified line by line against source in this pass; claims without a source path are unverified until reviewed. The former Python runtime was removed on 2026-11-16: references to its modules and tests were dropped, and statements that cited them describe behavior carried from that implementation that has not been re-verified against the Rust runtime.
 
 
-Each logical project has one SQLite metadata index per channel. Published
-Markdown bodies live alongside it in the [private home store](../../project/storage.md#where-the-database-lives-and-how-it-moves). Each task has one real
+Each logical project and channel has a private home store. Active Workspace
+projects keep publication metadata in the format-13 transaction log. Published
+Markdown bodies live alongside it. Each task has one real
 `pipeline.md`, newest edition first, with older editions below. The runtime alone
 publishes generated pipeline editions, binding the durable file installation to
-its SQLite edition and receipt. Worker reports are immutable independent Markdown
-files, selected using bounded catalogue and content cursors.
+its committed edition and receipt. Worker reports are immutable independent
+Markdown files, selected using bounded catalogue and content cursors.
+[Storage locations](../../project/storage.md#where-the-database-lives-and-how-it-moves)
 
 A whole required report is delivered at dispatch as a runtime digest (at most
 1 500 characters, built from the report edition, the producing node's recorded result
@@ -187,9 +189,9 @@ approving review, complete passing runtime verification on the same project revi
 synthesis, and observed absence of all worker engines. File drift, truncated output,
 missing publication or unknown process liveness blocks completion.
 
-Format-11 migration under the exclusive lock retains a private backup; inspection
-opens do not mutate. Live runtime validation uses shared access and reads committed
-WAL data without migration or schema repair; normal SQLite sidecar housekeeping
-is allowed. See [storage modes](../../project/storage.md). Historical storage
+Workspace activation converts populated format-12 stores under exclusive locks
+and retains a private backup. Live runtime validation reads committed state
+under shared access and performs no migration or schema repair. Format-12 live
+reads permit normal SQLite sidecar housekeeping. See [storage modes](../../project/storage.md). Historical storage
 relations can be inspected but do not reactivate model-owned delegation,
 integration or acceptance routes.

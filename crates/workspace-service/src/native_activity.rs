@@ -1,10 +1,17 @@
 //! Display-only native ACP activity. Never tool authority or engine context.
-use cortex_core::{channels::Credential, store::executor::StoreExecutor, CoreError, CoreResult};
+use cortex_core::{
+    channels::Credential,
+    store::{
+        executor::{LiveTarget, StoreExecutor},
+        journal,
+    },
+    CoreError, CoreResult,
+};
 use cortex_engine::gateway::{invalid_field_message, VALIDATION_HINT};
 use rusqlite::OptionalExtension;
 use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     sync::{Arc, Mutex, MutexGuard, OnceLock},
 };
 
@@ -75,8 +82,9 @@ fn arguments(raw: &Value) -> Value {
     }
     let out = value(raw, None, 0);
     // A whole input past the display bound is kept as its clipped text, never dropped.
-    if out.to_string().len() > 4 * TEXT_LIMIT {
-        return json!({"input": redacted(&out.to_string(), TEXT_LIMIT)});
+    let encoded = out.to_string();
+    if encoded.len() > 4 * TEXT_LIMIT {
+        return json!({"input": redacted(&encoded, TEXT_LIMIT)});
     }
     out
 }
@@ -158,7 +166,7 @@ fn extract_output(v: &Value, depth: usize, captured_empty: &mut bool) -> Option<
     None
 }
 /// The call's result as display text: bounded and credential-redacted like an input.
-fn result_text(update: &Value, command: bool) -> Option<String> {
+fn result_text(update: &Value, command: Option<bool>) -> Option<String> {
     let raw = &update["rawOutput"];
     let mut captured_empty = false;
     let text = extract_output(raw, 0, &mut captured_empty)
@@ -167,8 +175,9 @@ fn result_text(update: &Value, command: bool) -> Option<String> {
             extract_output(&update["content"], 0, &mut captured_empty).filter(|t| !t.is_empty())
         })
         .or_else(|| {
-            // A terminal handle or exit status alone is not captured command text.
-            if command {
+            // Only the writer knows whether an untitled update belongs to
+            // a command. Defer the fallback until its announcement is bound.
+            if command? {
                 for key in ["stderr", "message"] {
                     if let Some(text) = raw[key].as_str().filter(|s| !s.is_empty()) {
                         return Some(text.to_owned());
@@ -369,9 +378,9 @@ fn failure_detail(update: &Value, prior: &Value, cortex: bool) -> Value {
     json!({"code":code,"reason":reason,"exit_code":exit})
 }
 
-// In Codex ACP 2.6.0 the reserved server's MCP start is typed and the
-// matching completion repeats the server and tool, but carries the MCP result
-// and transport error in separate slots. Never decode a wrapper in result text.
+// Codex ACP 2.6.0 types MCP starts. ToolCallReports.withoutUnchangedFields
+// drops the repeated rawInput on completion. The result and the transport
+// error remain separate. Never decode a wrapper in result text.
 fn codex_cortex_tool(update: &Value) -> Option<&str> {
     let input = &update["rawInput"];
     let tool = input["tool"].as_str()?;
@@ -390,7 +399,7 @@ fn validated_rpc_field(
     arguments: &Value,
     role: &str,
     stage: Option<&str>,
-) -> Option<Option<String>> {
+) -> Option<(Option<String>, &'static str)> {
     let wrapped = if let Some(message) = error["message"]
         .as_str()
         .filter(|_| error.as_object().is_some_and(|object| object.len() == 1))
@@ -446,7 +455,35 @@ fn validated_rpc_field(
             .split(['.', '[', ']'])
             .any(crate::machine::secret_name)
         && redacted(&field, 128) == field;
-    Some(safe_field.then_some(field))
+    Some((safe_field.then_some(field), reason))
+}
+
+/// Codex wraps JSON-RPC refusals as a single transport error message.
+/// Require the full gateway message and data, including the static hint.
+fn wrapped_refusal<'a>(error: &'a Value, tool: &str) -> Option<&'a str> {
+    if !matches!(tool, "result_submit" | "read_batch") || error.as_object()?.len() != 1 {
+        return None;
+    }
+    let message = error["message"].as_str().filter(|s| s.len() <= 2048)?;
+    let body = message.strip_prefix(&format!(
+        "tool call error: tool call failed for `cortex/{tool}`\n\nCaused by:\n    Mcp error: -32001: authority_refused: "
+    ))?;
+    let (code, rest) = body.split_once(": ")?;
+    if crate::machine::secret_name(code)
+        || !(crate::native_tool_errors::authority(code)
+            || crate::native_tool_errors::known_hint(code).is_some()
+            || matches!(
+                code,
+                "invalid_result_intent"
+                    | "required_report_unavailable"
+                    | "review_revision_unavailable"
+            ))
+    {
+        return None;
+    }
+    let hint = cortex_engine::gateway::refusal_hint(code);
+    let data = json!({"code":code,"retryable":false,"hint":hint});
+    (rest == format!("{hint}({data})")).then_some(code)
 }
 
 fn project_codex_mcp_failure(
@@ -456,7 +493,17 @@ fn project_codex_mcp_failure(
     role: &str,
     stage: Option<&str>,
 ) {
-    let Some(tool) = codex_cortex_tool(update) else {
+    // Only an absent input can be a delta. Never substitute prior fields
+    // for an explicit null, a changed server, or a malformed completion.
+    let source = if update.get("rawInput").is_none()
+        && update["sessionUpdate"] == "tool_call_update"
+        && prior["cortexMcpInputComplete"] == true
+    {
+        prior
+    } else {
+        update
+    };
+    let Some(tool) = codex_cortex_tool(source) else {
         return;
     };
     // Write only our whitelist-checked identity, not engine-supplied activity
@@ -468,6 +515,9 @@ fn project_codex_mcp_failure(
         && update["title"] == format!("mcp.cortex.{tool}")
     {
         safe["_meta"]["cortexMcpTool"] = json!(tool);
+        if safe["rawInput"] == update["rawInput"] {
+            safe["_meta"]["cortexMcpInputComplete"] = json!(true);
+        }
         return;
     }
     if update["sessionUpdate"] != "tool_call_update"
@@ -478,7 +528,7 @@ fn project_codex_mcp_failure(
     }
     // The static credential refusal is only meaningful for the same metadata
     // read that was announced. Reject changed arguments and clipped inputs.
-    let arguments = &update["rawInput"]["arguments"];
+    let arguments = &source["rawInput"]["arguments"];
     if tool == "project_read"
         && (arguments["metadata_only"] == true
             || prior["rawInput"]["arguments"]["metadata_only"] == true)
@@ -490,22 +540,51 @@ fn project_codex_mcp_failure(
     let direct = raw
         .as_str()
         .and_then(|_| crate::native_tool_errors::registered_activity_refusal(tool, arguments, raw));
-    if !raw
-        .as_object()
-        .is_some_and(|o| o.len() == 2 && o.contains_key("result") && o.contains_key("error"))
-        && direct.is_none()
-    {
-        return;
+    if direct.is_none() {
+        let Some(output) = raw.as_object() else {
+            return;
+        };
+        // The adapter serializes {result:item.result,error:item.error}.
+        // An undefined result is omitted by JSON.stringify. Accept only the
+        // isolated transport slot, with an exact matching announcement.
+        let error_only = output.len() == 1
+            && output.contains_key("error")
+            && output["error"].is_object()
+            && prior["rawInput"]["arguments"] == *arguments
+            && update.get("content").is_none();
+        if !error_only
+            && !(output.len() == 2 && output.contains_key("result") && output.contains_key("error"))
+        {
+            return;
+        }
     }
     let (code, field) = if let Some(code) = direct {
         (code, None)
+    } else if let Some(code) = wrapped_refusal(&raw["error"], tool) {
+        if !raw["result"].is_null() || prior["rawInput"]["arguments"] != *arguments {
+            return;
+        }
+        safe["failure"] = json!(format!(
+            "{code}: {}",
+            cortex_engine::gateway::refusal_hint(code)
+        ));
+        safe.as_object_mut()
+            .expect("display tool update")
+            .remove("rawOutput");
+        (code, None)
     } else if raw["result"].is_null() {
-        let Some(field) = validated_rpc_field(&raw["error"], tool, arguments, role, stage) else {
+        let Some((field, reason)) =
+            validated_rpc_field(&raw["error"], tool, arguments, role, stage)
+        else {
             return;
         };
         // Do not retain the adapter wrapper or a caller-provided unexpected
         // field in the new diagnostic. Existing display redaction is unchanged.
-        safe["failure"] = json!(VALIDATION_HINT);
+        safe["_meta"]["cortexToolFailure"]["validation_reason"] = json!(reason);
+        safe["failure"] = match &field {
+            Some(field) => json!(invalid_field_message(field, reason)),
+            None => json!(VALIDATION_HINT),
+        };
         safe.as_object_mut()
             .expect("display tool update")
             .remove("rawOutput");
@@ -581,6 +660,7 @@ fn batch_display(update: &Value, safe: &mut Value) -> bool {
     let (mut paged, mut deferred, mut images, mut errors, mut unrun) =
         (0, 0, 0, Vec::new(), Vec::new());
     let mut members = Vec::with_capacity(items.len());
+    let mut causes = Vec::new();
     for item in items {
         let (Some(id), Some(tool)) = (item["id"].as_str(), item["tool"].as_str()) else {
             return false;
@@ -612,12 +692,26 @@ fn batch_display(update: &Value, safe: &mut Value) -> bool {
                 "deferred"
             }
             Some("error") => {
-                let code = item["error"]["code"].as_str().unwrap_or("tool_error");
+                let code = item["error"]["code"]
+                    .as_str()
+                    .filter(|code| {
+                        code.len() <= 64
+                            && !crate::machine::secret_name(code)
+                            && (crate::native_tool_errors::known_hint(code).is_some()
+                                || *code == "result_too_large")
+                    })
+                    .unwrap_or("read_batch_member_failed");
+                causes.push(code);
                 errors.push(format!("{id} ({tool}: {code})"));
                 "error"
             }
             Some("not_run") => {
-                let reason = item["reason"].as_str().unwrap_or("not_run");
+                let reason = if item["reason"] == "batch_budget_exhausted" {
+                    "batch_budget_exhausted"
+                } else {
+                    "read_batch_member_not_run"
+                };
+                causes.push(reason);
                 unrun.push(format!("{id} ({tool}: {reason})"));
                 "not_run"
             }
@@ -657,6 +751,18 @@ fn batch_display(update: &Value, safe: &mut Value) -> bool {
             && raw["result"]["isError"] != true;
     }
     safe["failure"] = json!(redacted(&problems.join(" "), 1000));
+    if safe["status"] == "failed" && envelope["outcome"] == "incomplete" {
+        causes.sort_unstable();
+        causes.dedup();
+        let code = match causes.as_slice() {
+            [code] => *code,
+            _ => "read_batch_multiple_failures",
+        };
+        safe["_meta"]["cortexToolFailure"] = json!({
+            "code":code,"reason":"read_batch_incomplete","tool":"read_batch",
+            "causes":causes,"exit_code":null
+        });
+    }
     true
 }
 
@@ -733,27 +839,30 @@ fn codebase_index_abort(update: &Value, title: Option<&str>) -> Option<Value> {
     Some(failure)
 }
 
-/// What a row shows of one tool update: its kind, its input, its result, file
-/// locations and the engine's own diff blocks. Every text is bounded and
-/// credential-redacted; no call is hidden as a whole.
-/// `prior` is the title and kind of the call's retained announcement: an engine
-/// (claude-agent-acp) sends the input and result in later untitled updates.
-fn selected(update: &Value, safe: &mut Value, prior: &Value, role: &str) {
-    let own = update["kind"].as_str().filter(|k| KINDS.contains(k));
-    if let Some(kind) = own {
-        safe["kind"] = json!(kind);
+/// The attempt and role always come from the writer's bound channel. An
+/// untitled update may depend on the announcement in an earlier savepoint.
+fn bind_update(update: &Value, safe: &mut Value, attempt: &str, prior: &Value, role: &str) {
+    let call = safe["toolCallId"].as_str().expect("selected display id");
+    safe["toolCallId"] = json!(format!("{attempt}:{call}"));
+    if safe["sessionUpdate"] == "compaction_update" {
+        return;
     }
+    if let Some(title) = safe["title"].as_str() {
+        safe["title"] = json!(format!("{role}: {title}"));
+    }
+    let own = update["kind"].as_str().filter(|k| KINDS.contains(k));
     let title = update["title"].as_str().or_else(|| prior["title"].as_str());
     let cortex = title.is_some_and(|t| t.contains("mcp__cortex__") || t.contains("mcp.cortex."));
-    let batch = title.is_some_and(|t| {
-        t.ends_with("mcp__cortex__read_batch") || t.ends_with("mcp.cortex.read_batch")
-    });
     let tool = update["title"].as_str().or_else(|| {
         prior["title"]
             .as_str()?
             .strip_prefix(role)?
             .strip_prefix(": ")
     });
+    let batch = matches!(
+        tool.or(title),
+        Some("mcp__cortex__read_batch" | "mcp.cortex.read_batch")
+    );
     if safe["status"] == "failed" && observed_command_wait(update, tool) {
         safe["status"] = json!("completed");
     } else if !(batch && batch_display(update, safe)) {
@@ -764,7 +873,9 @@ fn selected(update: &Value, safe: &mut Value, prior: &Value, role: &str) {
     if let Some(failure) = codebase_index_abort(update, tool) {
         safe["_meta"]["cortexToolFailure"] = failure;
     } else if safe["status"] == "failed" {
-        safe["_meta"]["cortexToolFailure"] = failure_detail(update, prior, cortex);
+        if safe["_meta"]["cortexToolFailure"].is_null() {
+            safe["_meta"]["cortexToolFailure"] = failure_detail(update, prior, cortex);
+        }
         if matches!(
             tool,
             Some("mcp.cortex.command_wait" | "mcp__cortex__command_wait")
@@ -782,12 +893,10 @@ fn selected(update: &Value, safe: &mut Value, prior: &Value, role: &str) {
             });
         }
     }
-    if let Some(raw) = update
-        .get("rawInput")
-        .and_then(input)
-        .or_else(|| prior.get("rawInput").cloned())
-    {
-        safe["rawInput"] = raw;
+    if safe.get("rawInput").is_none() {
+        if let Some(raw) = prior.get("rawInput") {
+            safe["rawInput"] = raw.clone();
+        }
     }
     // Codex also labels ordinary MCP tools as execute.
     let command = matches!(
@@ -801,10 +910,33 @@ fn selected(update: &Value, safe: &mut Value, prior: &Value, role: &str) {
     ) || (own.or_else(|| prior["kind"].as_str()) == Some("execute")
         && !tool.is_some_and(|t| t.starts_with("mcp.") || t.starts_with("mcp__"))
         && update["_meta"]["is_mcp_tool_call"] != true);
-    if let Some(text) =
-        result_text(update, command).or_else(|| prior["rawOutput"].as_str().map(str::to_owned))
+    if safe.get("rawOutput").is_none() {
+        if let Some(text) = result_text(update, Some(command))
+            .or_else(|| prior["rawOutput"].as_str().map(str::to_owned))
+        {
+            safe["rawOutput"] = Value::String(text);
+        }
+    }
+    if let Some(failure) = safe
+        .get_mut("_meta")
+        .and_then(|meta| meta.get_mut("cortexToolFailure"))
+        .and_then(Value::as_object_mut)
     {
-        safe["rawOutput"] = json!(text);
+        failure.insert("role".into(), json!(role));
+    }
+}
+
+// Redact the potentially large fields once on the submitting session. The
+// writer still resolves split calls, overrides and producer identity in order.
+fn select_fields(update: &Value, safe: &mut Value) {
+    if let Some(kind) = update["kind"].as_str().filter(|k| KINDS.contains(k)) {
+        safe["kind"] = json!(kind);
+    }
+    if let Some(raw) = update.get("rawInput").and_then(input) {
+        safe["rawInput"] = raw;
+    }
+    if let Some(text) = result_text(update, None) {
+        safe["rawOutput"] = Value::String(text);
     }
     if let Some(a) = update["locations"].as_array() {
         let locations = a
@@ -850,13 +982,7 @@ enum Display {
     Message(String, Option<String>),
     Update(Value),
 }
-fn display(
-    params: &Value,
-    session: &str,
-    attempt: &str,
-    role: &str,
-    prior: &Value,
-) -> CoreResult<Option<Display>> {
+fn prepare_display(params: &Value, session: &str) -> CoreResult<Option<Display>> {
     if params["sessionId"] != session {
         return Err(CoreError::Refused("native_activity_session_mismatch"));
     }
@@ -878,10 +1004,10 @@ fn display(
             else {
                 return Ok(None);
             };
-            let mut safe = json!({"sessionUpdate":kind,"toolCallId":format!("{attempt}:{call}")});
+            let mut safe = json!({"sessionUpdate":kind,"toolCallId":call});
             if let Some(title) = update["title"].as_str() {
                 // A shell call's title is its command line: redact it like the command.
-                safe["title"] = json!(format!("{role}: {}", redacted(title, 1000)));
+                safe["title"] = Value::String(redacted(title, 1000));
             }
             if let Some(status) = update["status"]
                 .as_str()
@@ -889,20 +1015,9 @@ fn display(
             {
                 safe["status"] = json!(status);
             }
-            // A row names what the call worked on: a bounded, redacted selection
-            // of its input, its locations and an edit's diff. Outputs, thoughts,
-            // permission envelopes, read bodies and private report/draft bodies
-            // are deliberately not copied into display history.
-            selected(update, &mut safe, prior, role);
+            select_fields(update, &mut safe);
             if let Some(notice) = update["_meta"].get("cortexMcpServerStatus") {
                 safe["_meta"]["cortexMcpServerStatus"] = notice.clone();
-            }
-            if let Some(failure) = safe
-                .get_mut("_meta")
-                .and_then(|meta| meta.get_mut("cortexToolFailure"))
-                .and_then(Value::as_object_mut)
-            {
-                failure.insert("role".into(), json!(role));
             }
             Some(Display::Update(safe))
         }
@@ -914,7 +1029,7 @@ fn display(
             .filter(|s| !s.is_empty() && s.len() <= 512)
             .map(|id| {
                 Display::Update(json!({"sessionUpdate":"compaction_update",
-                    "toolCallId":format!("{attempt}:compaction:{id}"),"status":"completed"}))
+                    "toolCallId":format!("compaction:{id}"),"status":"completed"}))
             }),
         _ => None,
     })
@@ -927,14 +1042,7 @@ fn prior_call(
     attempt: &str,
     update: &Value,
 ) -> CoreResult<Value> {
-    let call = update["toolCallId"]
-        .as_str()
-        .filter(|s| !s.is_empty() && s.len() <= 512);
-    let (true, Some(call), None) = (
-        update["sessionUpdate"] == "tool_call_update",
-        call,
-        update.get("title"),
-    ) else {
+    let Some(call) = split_tool_call(update) else {
         return Ok(json!({}));
     };
     // The call's announcement (`tool_call`) carries its title and kind. It is recent, so each
@@ -944,37 +1052,67 @@ fn prior_call(
         .query_map([task], |r| r.get::<_, String>(0))?
         .collect::<Result<Vec<_>, _>>()?;
     let id = format!("{attempt}:{call}");
-    let mut found: Option<String> = None;
+    let updates = journal::tool_updates(db)?;
     for session in &sessions {
-        found = db.query_row(
-            "SELECT update_json FROM host_updates WHERE session_id=? AND json_valid(update_json)
-               AND json_extract(update_json,'$.toolCallId')=? AND json_extract(update_json,'$.sessionUpdate')='tool_call'
-               AND json_type(update_json,'$.title')='text' ORDER BY seq DESC LIMIT 1",
-            (session, &id), |r| r.get(0)).optional()?;
-        if found.is_some() {
-            break;
+        let row: Option<(i64, String)> = db
+            .prepare(&format!(
+                "SELECT seq,update_json FROM {updates} WHERE session_id=?
+               AND tool_call_id=? AND json_extract(update_json,'$.sessionUpdate')='tool_call'
+               AND json_type(update_json,'$.title')='text' ORDER BY seq DESC LIMIT 1"
+            ))?
+            .query_row((session, &id), |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        if let Some((seq, raw)) = row {
+            let raw = journal::resolve(db, session, seq, "update", raw)?;
+            let mut prior = prior_fields(&serde_json::from_str(&raw).unwrap_or(Value::Null));
+            if update["status"] == "failed"
+                && update.get("rawInput").is_none()
+                && prior["cortexMcpInputComplete"] == true
+            {
+                // A second start, changed input or earlier completion makes
+                // an omitted input ambiguous. The writer rechecks this even
+                // when a producer prepared a line from a pending start.
+                let other: bool = db.query_row(
+                    &format!("SELECT EXISTS(SELECT 1 FROM {updates}
+                        WHERE session_id=? AND tool_call_id=? AND seq<>?)"),
+                    (session, &id, seq),
+                    |row| row.get(0),
+                )?;
+                if other {
+                    prior["cortexMcpInputComplete"] = Value::Bool(false);
+                }
+            }
+            return Ok(prior);
         }
     }
-    let v: Value = found
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or(json!({}));
+    Ok(prior_fields(&Value::Null))
+}
+
+fn split_tool_call(update: &Value) -> Option<&str> {
+    if update["sessionUpdate"] == "tool_call_update" && update.get("title").is_none() {
+        return update["toolCallId"]
+            .as_str()
+            .filter(|s| !s.is_empty() && s.len() <= 512);
+    }
+    None
+}
+
+fn prior_fields(v: &Value) -> Value {
     let mut prior = json!({"title":v["title"],"kind":v["kind"]});
     if let Some(raw) = v.get("rawInput").and_then(input) {
         prior["rawInput"] = raw;
     }
     if let Some(tool) = v["_meta"]["cortexMcpTool"].as_str() {
         prior["cortexMcpTool"] = json!(tool);
+        if v["_meta"]["cortexMcpInputComplete"] == true && prior["rawInput"] == v["rawInput"] {
+            prior["cortexMcpInputComplete"] = json!(true);
+        }
     }
-    Ok(prior)
+    prior
 }
-/// Records one engine update in display history. Neither a message chunk nor a tool update is
-/// committed on its own: its row is a deferred writer job ([`StoreExecutor::write_deferred`]) that
-/// commits within the executor's defer window in one transaction with the other pending display rows, and
-/// always before any later ordinary write (a tool update, the turn's settle event, an
-/// owner message). Each chunk still runs the same statement in the same order, so seq
-/// allocation, message identities and the turn boundary are decided exactly as for a
-/// chunk committed at once. Only display text is at risk: a process killed before the
-/// commit loses at most that window's streamed chunks, never authority or lifecycle state.
+/// Records one engine update in display history. Pending message chunks can share a
+/// durable stream line. Its history index and deferred tool updates publish before
+/// later ordinary writes such as a turn's settle event or an owner message.
 pub(crate) async fn record(
     executor: &Arc<StoreExecutor>,
     credential: &Credential,
@@ -1105,13 +1243,58 @@ fn pending_chunks() -> &'static Mutex<HashMap<PendingKey, PendingChunk>> {
     PENDING.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+type AnnouncementKey = (String, String, String);
+fn pending_announcements() -> &'static Mutex<VecDeque<(AnnouncementKey, Value)>> {
+    static PENDING: OnceLock<Mutex<VecDeque<(AnnouncementKey, Value)>>> = OnceLock::new();
+    PENDING.get_or_init(|| Mutex::new(VecDeque::new()))
+}
+
+fn announcement_key(credential: &Credential, session: &str, call: &str) -> AnnouncementKey {
+    (
+        credential.channel_id.clone(),
+        session.to_owned(),
+        call.to_owned(),
+    )
+}
+
+fn remember_announcement(key: AnnouncementKey, prior: Value) {
+    const LIMIT: usize = 512;
+    let mut pending = held(pending_announcements());
+    pending.retain(|(existing, _)| existing != &key);
+    if pending.len() == LIMIT {
+        pending.pop_front();
+    }
+    pending.push_back((key, prior));
+}
+
+fn producer_prior(
+    db: &rusqlite::Connection,
+    binding: &DisplayBinding,
+    credential: &Credential,
+    session: &str,
+    update: &Value,
+) -> CoreResult<Option<Value>> {
+    let Some(call) = split_tool_call(update) else {
+        return Ok(Some(json!({})));
+    };
+    let committed = prior_call(db, &binding.task, &binding.attempt, update)?;
+    let key = announcement_key(credential, session, call);
+    let mut pending = held(pending_announcements());
+    let candidate = pending.iter().find(|(existing, _)| existing == &key);
+    if committed["title"].is_string() {
+        // Drop the input from memory as soon as the same announcement is visible.
+        if candidate.is_some_and(|(_, prior)| *prior == committed) {
+            pending.retain(|(existing, _)| existing != &key);
+        }
+        return Ok(Some(committed));
+    }
+    Ok(candidate.map(|(_, prior)| prior.clone()))
+}
+
 /// Queues one streamed message chunk. A chunk that directly follows a chunk of the same
-/// message (same stream, engine message id and reply turn) whose write has not started and
-/// that nothing else was submitted after joins that write: the two would have become
-/// adjacent rows with the same message id, and the history reader joins adjacent rows of
-/// one message anyway. Any other submission to the writer lane (a tool update, a settle
-/// event, another stream's chunk) ends the run, so seq order, message identity and the
-/// turn boundary are decided exactly as for separate rows.
+/// message can join its pending row across activity from other tasks. An update
+/// in this task, an ordinary write, a different message or a turn boundary
+/// always ends that run. Each task has its own display sequence.
 fn coalesced_chunk(
     executor: &Arc<StoreExecutor>,
     credential: &Credential,
@@ -1119,6 +1302,7 @@ fn coalesced_chunk(
     text: String,
     engine_id: Option<String>,
     reply_turn: Option<String>,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
 ) -> CoreResult<()> {
     let key = (credential.channel_id.clone(), engine_session.to_owned());
     let mut pending = held(pending_chunks());
@@ -1126,37 +1310,74 @@ fn coalesced_chunk(
     if let Some(open) = pending.get(&key) {
         if open.executor.ptr_eq(&Arc::downgrade(executor))
             && open.epoch == now
-            && open.ticket == executor.submitted()
             && open.engine_id == engine_id
             && open.reply_turn == reply_turn
-        {
-            let mut shared = held(&open.shared);
-            if !shared.taken && shared.text.len() + text.len() <= COALESCE_BYTES {
+            && executor.extend_display(credential.display_task(), open.ticket, || {
+                let mut shared = held(&open.shared);
+                if shared.taken || shared.text.len() + text.len() > COALESCE_BYTES {
+                    return false;
+                }
                 shared.text.push_str(&text);
-                return Ok(());
-            }
+                true
+            })
+        {
+            drop(permit);
+            return Ok(());
         }
     }
     let shared = Arc::new(Mutex::new(PendingText { text, taken: false }));
-    let job = shared.clone();
-    let (credential_for_job, session_for_job) = (credential.clone(), engine_session.to_owned());
-    let (id_for_job, turn_for_job) = (engine_id.clone(), reply_turn.clone());
-    let ticket = executor.write_deferred(move |db| {
-        let text = {
-            let mut shared = held(&job);
+    let take_text = {
+        let shared = Arc::clone(&shared);
+        move || {
+            let mut shared = held(&shared);
             shared.taken = true;
             std::mem::take(&mut shared.text)
-        };
-        record_tx(
-            db,
-            &credential_for_job,
-            &session_for_job,
-            &Value::Null,
-            Some((text, id_for_job, turn_for_job)),
-            None,
-        )
-        .map(|_| ())
-    })?;
+        }
+    };
+    let take_for_fallback = take_text.clone();
+    let source = (
+        credential.clone(),
+        engine_session.to_owned(),
+        engine_id.clone(),
+        reply_turn.clone(),
+    );
+    let bind_source = source.clone();
+    let live_key = json!((
+        &credential.channel_id,
+        engine_session,
+        &engine_id,
+        &reply_turn,
+        now
+    ))
+    .to_string();
+    let ticket = executor.write_live(
+        credential.display_task(),
+        live_key,
+        take_text,
+        move |db| {
+            let (credential, engine_session, engine_id, reply_turn) = bind_source;
+            bind_chunk(
+                db,
+                &credential,
+                &engine_session,
+                engine_id.as_deref(),
+                reply_turn.as_deref(),
+            )
+        },
+        move |db| {
+            let _permit = permit;
+            let (credential, engine_session, engine_id, reply_turn) = source;
+            record_message_tx(
+                db,
+                &credential,
+                &engine_session,
+                &take_for_fallback(),
+                engine_id.as_deref(),
+                reply_turn.as_deref(),
+            )
+            .map(|_| ())
+        },
+    )?;
     if pending.len() >= 256 {
         pending.retain(|_, open| !held(&open.shared).taken);
     }
@@ -1179,16 +1400,17 @@ pub(crate) async fn record_in_turn(
     credential: &Credential,
     engine_session: &str,
     engine: cortex_engine::environment::EngineKind,
-    params: Value,
+    mut params: Value,
     reply_turn: Option<&str>,
 ) -> CoreResult<()> {
     let credential = credential.clone();
     let engine_session = engine_session.to_owned();
     // Classification needs no store: an update with no display row writes nothing.
-    match display(&params, &engine_session, "", "", &json!({}))? {
+    match prepare_display(&params, &engine_session)? {
         None => Ok(()),
         Some(Display::Message(text, engine_id)) => {
             let reply_turn = reply_turn.map(str::to_owned);
+            let permit = executor.acquire_history_permit().await?;
             coalesced_chunk(
                 executor,
                 &credential,
@@ -1196,27 +1418,123 @@ pub(crate) async fn record_in_turn(
                 text,
                 engine_id,
                 reply_turn,
+                Some(permit),
             )
         }
-        // A tool/progress update is observational like a message chunk: it joins the
-        // deferred batch (one transaction, <= DEFER_WINDOW). Its announcement is committed
-        // before a later update of the same call reads it (batch order is submission order).
-        Some(Display::Update(_)) => {
+        // A tool update is observational. The executor orders it with text and
+        // preceding announcements for this task, including across turn settlement.
+        Some(Display::Update(safe)) => {
+            // The late diagnostic checks still need the exact result. Only
+            // Codex MCP validation also compares the original arguments.
+            let mut update = params["update"].take();
+            if let Some(fields) = update.as_object_mut() {
+                fields.remove("locations");
+                if engine != cortex_engine::environment::EngineKind::Codex {
+                    fields.remove("rawInput");
+                }
+            }
             bump_epoch(&credential.channel_id);
-            executor.write_deferred(move |db| {
-                record_tx(
+            let task = credential.display_task().to_owned();
+            // Wait for this worker's file on its own producer, outside the project
+            // transaction. The ordered publisher rechecks binding and split calls.
+            let reader = executor
+                .screen_reader()
+                .filter(|_| safe["sessionUpdate"] != "compaction_update");
+            let (credential, engine_session, update, safe, (prepared, announcement)) =
+                if let Some(reader) = reader {
+                    tokio::task::spawn_blocking(move || -> CoreResult<_> {
+                        let staged = stage_tool_update(
+                            &reader,
+                            &credential,
+                            &engine_session,
+                            &update,
+                            &safe,
+                            engine,
+                        )?;
+                        Ok((credential, engine_session, update, safe, staged))
+                    })
+                    .await
+                    .map_err(|_| CoreError::Refused("history_stream_failed"))??
+                } else {
+                    (credential, engine_session, update, safe, (Vec::new(), None))
+                };
+            let announcement = announcement.and_then(|prior| {
+                let call = update["toolCallId"].as_str()?;
+                let key = announcement_key(&credential, &engine_session, call);
+                Some((key, prior))
+            });
+            // Staged rows share one task, including its optional display mirror.
+            // Publish them atomically. Both routes recheck the binding, positions
+            // and prior in the write transaction, even for a pending announcement.
+            let independent = !prepared.is_empty();
+            let publish = move |db: &rusqlite::Transaction<'_>| {
+                record_update_tx(
+                    &prepared,
                     db,
                     &credential,
                     &engine_session,
-                    &params,
-                    None,
-                    Some(engine),
+                    &update,
+                    safe,
+                    engine,
                 )
-                .map(|_| ())
-            })?;
+            };
+            if independent {
+                executor.write_task_display_async(&task, publish).await?;
+            } else {
+                executor.write_display_async(&task, publish).await?;
+            }
+            if let Some((key, prior)) = announcement {
+                remember_announcement(key, prior);
+            }
             Ok(())
         }
     }
+}
+
+fn stage_tool_update(
+    reader: &cortex_core::Store,
+    credential: &Credential,
+    engine_session: &str,
+    update: &Value,
+    safe: &Value,
+    engine: cortex_engine::environment::EngineKind,
+) -> CoreResult<(Vec<journal::PreparedUpdate>, Option<Value>)> {
+    let observed = reader.read(|db| {
+        let binding = display_binding(db, credential, engine_session)?;
+        let Some(prior) = producer_prior(db, &binding, credential, engine_session, update)? else {
+            // The writer's preceding jobs may supply a prior we cannot see.
+            return Ok((Vec::new(), None));
+        };
+        let mut value = safe.clone();
+        finish_display(&binding, update, &mut value, &prior, engine);
+        let announcement = (value["sessionUpdate"] == "tool_call" && value["title"].is_string())
+            .then(|| prior_fields(&value));
+        let mut pending = Vec::new();
+        for position in display_positions(db, &binding.task)? {
+            let Some(row) = journal::PendingWorkerUpdate::open(
+                db,
+                &position.session,
+                &binding.attempt,
+                &value,
+            )?
+            else {
+                // One missing target sends the entire update to the ordered writer.
+                return Ok((Vec::new(), announcement));
+            };
+            pending.push(row);
+        }
+        Ok((pending, announcement))
+    });
+    let (pending, announcement) = match observed {
+        Ok(observed) => observed,
+        Err(CoreError::Refused("native_activity_binding_invalid")) => (Vec::new(), None),
+        Err(error) => return Err(error),
+    };
+    let prepared = pending
+        .into_iter()
+        .map(journal::PendingWorkerUpdate::append)
+        .collect::<CoreResult<Vec<_>>>()?;
+    Ok((prepared, announcement))
 }
 /// Only an acknowledged transcript write can attest to a live steering reply.
 /// Blank and non-message updates still follow the ordinary display path.
@@ -1228,9 +1546,7 @@ pub(crate) async fn record_steering_reply(
     params: &Value,
     reply_turn: Option<&str>,
 ) -> CoreResult<Option<i64>> {
-    let Some(Display::Message(text, engine_id)) =
-        display(params, engine_session, "", "", &json!({}))?
-    else {
+    let Some(Display::Message(text, engine_id)) = prepare_display(params, engine_session)? else {
         return Ok(None);
     };
     if text.trim().is_empty() {
@@ -1239,10 +1555,13 @@ pub(crate) async fn record_steering_reply(
     let credential = credential.clone();
     let engine_session = engine_session.to_owned();
     let reply_turn = reply_turn.map(str::to_owned);
-    executor.write(move |db| {
+    executor.write_steering_reply(credential.display_task().to_owned(), move |db| {
         let identity = cortex_core::channels::authenticate(db, &credential.channel_id, credential.secret(), true)?;
-        let Some((session, seq)) = record_tx(
-            db, &credential, &engine_session, &Value::Null, Some((text, engine_id, reply_turn)), None,
+        if identity.task != credential.display_task() {
+            return Err(CoreError::Refused("native_activity_binding_invalid"));
+        }
+        let Some((session, seq)) = record_message_tx(
+            db, &credential, &engine_session, &text, engine_id.as_deref(), reply_turn.as_deref(),
         )? else {
             return Ok(None);
         };
@@ -1254,34 +1573,59 @@ pub(crate) async fn record_steering_reply(
 
 /// Append the Workspace-only display boundary in the same writer transaction as turn settlement.
 pub(crate) fn close_reply_tx(db: &rusqlite::Connection, task: &str, turn: &str) -> CoreResult<()> {
-    db.execute(
-        "INSERT INTO host_updates(session_id,seq,update_json,created_at)
-         SELECT s.session_id,
+    record_workspace_update_tx(
+        db,
+        task,
+        &json!({"sessionUpdate":"workspace_reply_closed","replyTurn":turn,
+            "toolCallId":format!("workspace-reply-closed:{turn}")}),
+    )
+}
+
+/// Append a runtime-authored update to every native display session in the transaction.
+pub(crate) fn record_workspace_update_tx(
+    db: &rusqlite::Connection,
+    task: &str,
+    update: &Value,
+) -> CoreResult<()> {
+    let sessions = db
+        .prepare(
+            "SELECT s.session_id,
                 max(coalesce((SELECT max(seq) FROM host_transcript WHERE session_id=s.session_id),-1),
-                    coalesce((SELECT max(seq) FROM host_updates WHERE session_id=s.session_id),-1))+1,
-                ?2, ?3
-         FROM acp_host_sessions s WHERE s.task_id=?1 AND s.client_info=?4",
-        (task, json!({"sessionUpdate":"workspace_reply_closed","replyTurn":turn,
-            "toolCallId":format!("workspace-reply-closed:{turn}")}).to_string(),
-            cortex_core::now(), r#"{"name":"cortex-native"}"#),
-    )?;
+                    coalesce((SELECT max(seq) FROM host_updates WHERE session_id=s.session_id),-1))+1
+             FROM acp_host_sessions s WHERE s.task_id=?1 AND s.client_info=?2",
+        )?
+        .query_map((task, r#"{"name":"cortex-native"}"#), |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let update = journal::DisplayUpdate::new(update);
+    let at = cortex_core::now();
+    for (session, seq) in sessions {
+        let body = update.store(db, &session, seq)?;
+        db.execute(
+            "INSERT INTO host_updates(session_id,seq,update_json,created_at) VALUES (?,?,?,?)",
+            (session, seq, body, &at),
+        )?;
+    }
     Ok(())
 }
 
-/// One display row in every display session of the bound task: `message` is a
-/// streamed message's text and engine identity; otherwise `params` is the update.
-fn record_tx(
-    db: &rusqlite::Transaction<'_>,
+struct DisplayBinding {
+    task: String,
+    attempt: String,
+    role: String,
+    stage: Option<String>,
+}
+
+fn display_binding(
+    db: &rusqlite::Connection,
     credential: &Credential,
     engine_session: &str,
-    params: &Value,
-    message: Option<(String, Option<String>, Option<String>)>,
-    engine: Option<cortex_engine::environment::EngineKind>,
-) -> CoreResult<Option<(String, i64)>> {
+) -> CoreResult<DisplayBinding> {
     // Final updates may arrive after result_submit revoked the channel. Bind
     // them to the persisted exact attempt/session/current epoch, not readiness
     // or task state. An old owner can never append into a replacement session.
-    let rows = db
+    let mut rows = db
         .prepare(
             "SELECT c.task_id,c.attempt_id,p.role_id,
                 (SELECT n.stage FROM runtime_nodes n
@@ -1290,123 +1634,240 @@ fn record_tx(
                 JOIN task_owners o ON o.task_id=c.task_id AND o.epoch=c.owner_epoch
                 JOIN delegation_provisioning p ON p.channel_id=c.channel_id AND p.task_id=c.task_id
                     AND p.attempt_id=c.attempt_id AND p.owner_epoch=c.owner_epoch
-                WHERE c.channel_id=? AND p.engine_session_ref=?",
+                WHERE c.channel_id=? AND p.engine_session_ref=? AND c.task_id=?",
         )?
-        .query_map((&credential.channel_id, &engine_session), |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, Option<String>>(3)?,
-            ))
+        .query_map(
+            (
+                &credential.channel_id,
+                engine_session,
+                credential.display_task(),
+            ),
+            |r| {
+                Ok(DisplayBinding {
+                    task: r.get(0)?,
+                    attempt: r.get(1)?,
+                    role: r.get(2)?,
+                    stage: r.get(3)?,
+                })
+            },
+        )?
+        .collect::<Result<Vec<_>, _>>()?;
+    match rows.len() {
+        1 => Ok(rows.remove(0)),
+        _ => Err(CoreError::Refused("native_activity_binding_invalid")),
+    }
+}
+
+struct DisplayPosition {
+    session: String,
+    seq: i64,
+    workspace: bool,
+}
+
+fn display_positions(db: &rusqlite::Connection, task: &str) -> CoreResult<Vec<DisplayPosition>> {
+    // Chunks continue in both display sessions after a coordinator question commits.
+    // Earlier callbacks in this task's batch may have advanced either session.
+    // Keep the committed maximum indexed rather than scanning the UNION view.
+    let staged = if db.table_exists(Some("temp"), "activity_rows")? {
+        ",coalesce((SELECT max(seq) FROM temp.activity_rows WHERE session_id=s.session_id),-1)"
+    } else {
+        ""
+    };
+    let positions = db
+        .prepare(&format!(
+            "SELECT s.session_id,
+                max(coalesce((SELECT max(seq) FROM main.host_transcript WHERE session_id=s.session_id),-1),
+                    coalesce((SELECT max(seq) FROM main.host_updates WHERE session_id=s.session_id),-1){staged})+1,
+                s.client_info=?2
+             FROM acp_host_sessions s
+             WHERE s.task_id=?1 AND (s.client_info=?2 OR json_extract(s.client_info,'$.name')='cortex-rust-acp')",
+        ))?
+        .query_map((task, r#"{"name":"cortex-native"}"#), |r| {
+            Ok(DisplayPosition {
+                session: r.get(0)?,
+                seq: r.get(1)?,
+                workspace: r.get(2)?,
+            })
         })?
         .collect::<Result<Vec<_>, _>>()?;
-    if rows.len() != 1 {
-        return Err(CoreError::Refused("native_activity_binding_invalid"));
-    }
-    let (task, attempt, role, stage) = &rows[0];
-    let reply_turn = message.as_ref().and_then(|(_, _, turn)| turn.clone());
-    let item = match message {
-        Some((text, engine_id, _)) => Display::Message(text, engine_id),
-        None => {
-            let prior = prior_call(db, task, attempt, &params["update"])?;
-            let Some(mut item) = display(params, engine_session, attempt, role, &prior)? else {
-                return Ok(None);
-            };
-            if let (Display::Update(update), Some(engine)) = (&mut item, engine) {
-                if engine == cortex_engine::environment::EngineKind::OpenCode
-                    && params["update"]["title"].as_str().map(str::trim) == Some("execute")
-                {
-                    update["cortexProjectReadRows"] = json!(true);
-                }
-                if engine == cortex_engine::environment::EngineKind::Codex {
-                    project_codex_mcp_failure(
-                        &params["update"],
-                        &prior,
-                        update,
-                        role,
-                        stage.as_deref(),
-                    );
-                }
-                if let Some(failure) = update
-                    .get_mut("_meta")
-                    .and_then(|meta| meta.get_mut("cortexToolFailure"))
-                    .and_then(Value::as_object_mut)
-                {
-                    failure.insert("engine".into(), json!(engine.name()));
-                }
-            }
-            item
-        }
-    };
-    // Every chunk the engine emits is recorded in every display session (the
-    // Workspace `cortex-native` and the incoming ACP `cortex-rust-acp`), also
-    // after the coordinator's question commit: a message is never cut short.
-    let sessions = db.prepare("SELECT s.session_id,s.client_info=?2 FROM acp_host_sessions s
-            WHERE s.task_id=?1 AND (s.client_info=?2 OR json_extract(s.client_info,'$.name')='cortex-rust-acp')")?
-            .query_map((task,r#"{"name":"cortex-native"}"#),|r| Ok((r.get::<_,String>(0)?, r.get::<_,bool>(1)?)))?
-            .collect::<Result<Vec<_>,_>>()?;
-    if sessions.len() > 2 {
+    if positions.len() > 2 {
         return Err(CoreError::Refused("native_activity_binding_ambiguous"));
     }
-    // The compaction divider is not an ACP v1 session update: incoming ACP sessions
-    // replay their stored updates to the client verbatim, so only the Workspace
-    // session keeps it.
-    let workspace_only =
-        matches!(&item, Display::Update(u) if u["sessionUpdate"] == "compaction_update");
-    let mut receipt = None;
-    for (session, is_workspace) in &sessions {
-        if workspace_only && !*is_workspace {
-            continue;
-        }
-        let seq: i64 = db.query_row(
-            "SELECT max(coalesce((SELECT max(seq) FROM host_transcript WHERE session_id=?1),-1),
-                coalesce((SELECT max(seq) FROM host_updates WHERE session_id=?1),-1))+1",
-            (session,),
+    Ok(positions)
+}
+
+fn message_id(
+    db: &rusqlite::Connection,
+    binding: &DisplayBinding,
+    channel: &str,
+    position: &DisplayPosition,
+    engine_id: Option<&str>,
+    reply_turn: Option<&str>,
+) -> CoreResult<String> {
+    use cortex_core::projections::WORKSPACE_REPLY_PREFIX;
+
+    let DisplayPosition {
+        session,
+        seq,
+        workspace,
+    } = position;
+    let mut own = format!("{}:", binding.attempt);
+    if let Some(turn) = reply_turn.filter(|_| *workspace) {
+        own.push_str(WORKSPACE_REPLY_PREFIX);
+        own.push_str(turn);
+        own.push(':');
+    }
+    // A settled turn between adjacent chunks ends the message, even when the
+    // engine omits a message ID and the transcript has no intervening row.
+    let previous: Option<Option<String>> = db
+        .query_row(
+            PREVIOUS_MESSAGE_SQL,
+            (session, seq - 1, &binding.task, channel),
             |r| r.get(0),
-        )?;
-        match &item {
-            Display::Message(text, engine_id) => {
-                // One streamed message is one identity: chunks that follow each
-                // other directly in this attempt share the first chunk's id.
-                let mut own = format!("{attempt}:");
-                if let Some(turn) = reply_turn.as_ref().filter(|_| *is_workspace) {
-                    use cortex_core::projections::WORKSPACE_REPLY_PREFIX;
-                    own.push_str(WORKSPACE_REPLY_PREFIX);
-                    own.push_str(turn);
-                    own.push(':');
-                }
-                // A chunk continues the previous message only within the same engine
-                // turn: a turn this channel settled after that chunk starts a new one.
-                let previous: Option<Option<String>> = db
-                    .query_row(
-                        PREVIOUS_MESSAGE_SQL,
-                        (session, seq - 1, task, &credential.channel_id),
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                let engine_id = engine_id
-                    .as_ref()
-                    .filter(|id| !id.starts_with(cortex_core::projections::WORKSPACE_REPLY_PREFIX));
-                let message_id = match (engine_id, previous.flatten()) {
-                    (Some(id), _) => format!("{own}{id}"),
-                    (None, Some(id)) if id.starts_with(&own) => id,
-                    _ => format!("{own}{session}:{seq}"),
-                };
-                if db.execute("INSERT INTO host_transcript(session_id,seq,kind,text,message_id,created_at) VALUES (?,?,'agent_message',?,?,?)",
-                    (session,seq,text,message_id,cortex_core::now()))? == 1 && receipt.is_none() {
-                    receipt = Some((session.clone(), seq));
-                }
-            }
-            Display::Update(update) => {
-                db.execute(
-                    "INSERT INTO host_updates VALUES (?,?,?,?)",
-                    (session, seq, update.to_string(), cortex_core::now()),
-                )?;
-            }
+        )
+        .optional()?;
+    let engine_id = engine_id.filter(|id| !id.starts_with(WORKSPACE_REPLY_PREFIX));
+    Ok(match (engine_id, previous.flatten()) {
+        (Some(id), _) => format!("{own}{id}"),
+        (None, Some(id)) if id.starts_with(&own) => id,
+        _ => format!("{own}{session}:{seq}"),
+    })
+}
+
+fn bind_chunk(
+    db: &rusqlite::Connection,
+    credential: &Credential,
+    engine_session: &str,
+    engine_id: Option<&str>,
+    reply_turn: Option<&str>,
+) -> CoreResult<Vec<LiveTarget>> {
+    let binding = display_binding(db, credential, engine_session)?;
+    display_positions(db, &binding.task)?
+        .into_iter()
+        .map(|position| {
+            let message_id = message_id(
+                db,
+                &binding,
+                &credential.channel_id,
+                &position,
+                engine_id,
+                reply_turn,
+            )?;
+            Ok(LiveTarget {
+                session: position.session,
+                seq: position.seq,
+                message_id,
+            })
+        })
+        .collect()
+}
+
+fn record_message_tx(
+    db: &rusqlite::Transaction<'_>,
+    credential: &Credential,
+    engine_session: &str,
+    text: &str,
+    engine_id: Option<&str>,
+    reply_turn: Option<&str>,
+) -> CoreResult<Option<(String, i64)>> {
+    let mut receipt = None;
+    for target in bind_chunk(db, credential, engine_session, engine_id, reply_turn)? {
+        let LiveTarget {
+            session,
+            seq,
+            message_id,
+        } = target;
+        let body = journal::store_body(db, &session, seq, "text", text)?;
+        let inserted = db
+            .query_one(
+                "INSERT INTO host_transcript(session_id,seq,kind,text,message_id,created_at)
+                 VALUES (?,?,'agent_message',?,?,?) RETURNING seq",
+                (&session, seq, body, message_id, cortex_core::now()),
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?;
+        if inserted == Some(seq) && receipt.is_none() {
+            receipt = Some((session, seq));
         }
     }
     Ok(receipt)
+}
+
+fn finish_display(
+    binding: &DisplayBinding,
+    update: &Value,
+    safe: &mut Value,
+    prior: &Value,
+    engine: cortex_engine::environment::EngineKind,
+) {
+    let DisplayBinding {
+        attempt,
+        role,
+        stage,
+        ..
+    } = binding;
+    bind_update(update, safe, attempt, prior, role);
+    if engine == cortex_engine::environment::EngineKind::OpenCode
+        && update["title"].as_str().map(str::trim) == Some("execute")
+    {
+        safe["cortexProjectReadRows"] = json!(true);
+    }
+    if engine == cortex_engine::environment::EngineKind::Codex {
+        project_codex_mcp_failure(update, prior, safe, role, stage.as_deref());
+    }
+    if let Some(failure) = safe
+        .get_mut("_meta")
+        .and_then(|meta| meta.get_mut("cortexToolFailure"))
+        .and_then(Value::as_object_mut)
+    {
+        failure.insert("engine".into(), json!(engine.name()));
+    }
+}
+
+fn record_update_tx(
+    prepared: &[journal::PreparedUpdate],
+    db: &rusqlite::Transaction<'_>,
+    credential: &Credential,
+    engine_session: &str,
+    update: &Value,
+    mut safe: Value,
+    engine: cortex_engine::environment::EngineKind,
+) -> CoreResult<()> {
+    let binding = display_binding(db, credential, engine_session)?;
+    let DisplayBinding { task, attempt, .. } = &binding;
+    let prior = prior_call(db, task, attempt, update)?;
+    finish_display(&binding, update, &mut safe, &prior, engine);
+    // Incoming ACP sessions replay verbatim. Keep the compaction divider
+    // in the Workspace session only.
+    let workspace_only = safe["sessionUpdate"] == "compaction_update";
+    let row = journal::DisplayUpdate::new(&safe);
+    let mut insert = db.prepare("INSERT INTO host_updates VALUES (?,?,?,?)")?;
+    for position in display_positions(db, task)? {
+        if workspace_only && !position.workspace {
+            continue;
+        }
+        let (session, seq) = (&position.session, position.seq);
+        let body = if workspace_only {
+            row.store(db, session, seq)?
+        } else {
+            let mut reference = None;
+            for staged in prepared {
+                reference = staged.publish(db, session, seq, attempt, &row)?;
+                if reference.is_some() {
+                    break;
+                }
+            }
+            match reference {
+                Some(reference) => reference,
+                // A late split can require a different body from the staged
+                // line. The transaction has its own stream if the producer
+                // still holds this attempt's journal.
+                None => row.store_worker(db, session, seq, attempt)?,
+            }
+        };
+        insert.execute((session, seq, body, cortex_core::now()))?;
+    }
+    Ok(())
 }
 
 const PREVIOUS_MESSAGE_SQL: &str =
@@ -1418,6 +1879,47 @@ const PREVIOUS_MESSAGE_SQL: &str =
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn display(
+        params: &Value,
+        session: &str,
+        attempt: &str,
+        role: &str,
+        prior: &Value,
+    ) -> CoreResult<Option<Display>> {
+        let mut item = prepare_display(params, session)?;
+        if let Some(Display::Update(safe)) = &mut item {
+            bind_update(&params["update"], safe, attempt, prior, role);
+        }
+        Ok(item)
+    }
+
+    #[test]
+    fn prepared_fields_are_redacted_before_admission_and_bound_to_the_actual_call() {
+        let params = json!({"sessionId":"wire","update":{
+            "sessionUpdate":"tool_call_update","toolCallId":"c","status":"completed",
+            "rawInput":{"path":"файл","secret":"must-hide"},
+            "rawOutput":{"exit_code":0},
+            "content":[{"type":"diff","path":"файл","newText":"updated"}]
+        }});
+        let Some(Display::Update(mut safe)) = prepare_display(&params, "wire").unwrap() else {
+            panic!("missing prepared tool result");
+        };
+        assert_eq!(safe["toolCallId"], "c");
+        assert_eq!(safe["rawInput"]["secret"], "[REDACTED]");
+        assert_eq!(safe["content"][0]["newText"], "updated");
+        assert!(safe.get("rawOutput").is_none());
+        let mut ordinary = safe.clone();
+        bind_update(&params["update"], &mut ordinary, "a", &json!({}), "worker");
+        assert_eq!(ordinary["toolCallId"], "a:c");
+        assert_eq!(ordinary["rawOutput"], r#"{"exit_code":0}"#);
+
+        let prior = json!({"title":"worker: Bash","kind":"execute","rawInput":{"path":"old"}});
+        bind_update(&params["update"], &mut safe, "b", &prior, "worker");
+        assert_eq!(safe["toolCallId"], "b:c");
+        assert_eq!(safe["rawInput"]["path"], "файл");
+        assert!(safe.get("rawOutput").is_none());
+    }
 
     #[test]
     fn indexed_settled_turn_maximum_matches_exists_with_or_without_index() {
@@ -1526,8 +2028,713 @@ mod tests {
         executor: Option<Arc<StoreExecutor>>,
         credential: Credential,
     }
+
+    #[test]
+    fn four_interleaved_tasks_share_one_pending_write_per_message() {
+        let s = Streaming::new();
+        let ex = s.executor();
+        let credentials = s.additional_credentials();
+        // The old global tail ticket could never join two chunks in this
+        // round-robin workload. Measure both queues once a busy writer resumes.
+        for inline in [false, true] {
+            let (release, gate) = std::sync::mpsc::channel();
+            let barrier = ex
+                .publication(move |_| {
+                    gate.recv_timeout(std::time::Duration::from_secs(5))
+                        .unwrap();
+                    Ok(())
+                })
+                .unwrap();
+            let before = ex.submitted();
+            for _ in 0..128 {
+                for (credential, session) in std::iter::once((&s.credential, "wire"))
+                    .chain(credentials.iter().map(|(c, name)| (c, *name)))
+                {
+                    if inline {
+                        let credential = credential.clone();
+                        ex.write_deferred(move |db| {
+                            let binding = display_binding(db, &credential, session)?;
+                            for position in display_positions(db, &binding.task)? {
+                                let id = message_id(db, &binding, &credential.channel_id, &position, None, None)?;
+                                db.execute(
+                                    "INSERT INTO host_transcript(session_id,seq,kind,text,message_id,created_at)
+                                     VALUES (?,?,'agent_message','x',?,?)",
+                                    (&position.session, position.seq, id, cortex_core::now()),
+                                )?;
+                            }
+                            Ok(())
+                        }).unwrap();
+                    } else {
+                        coalesced_chunk(ex, credential, session, "x".into(), None, None, None)
+                            .unwrap();
+                    }
+                }
+            }
+            let admitted = ex.submitted() - before;
+            let committed = ex.write(|_| Ok(())).unwrap();
+            let start = std::time::Instant::now();
+            release.send(()).unwrap();
+            barrier.blocking_recv().unwrap().unwrap();
+            committed.blocking_recv().unwrap().unwrap();
+            eprintln!(
+                "four interleaved streams inline={inline} jobs={admitted} drain={:?}",
+                start.elapsed()
+            );
+            assert_eq!(admitted, if inline { 512 } else { 4 });
+            ex.write(move |db| {
+                for session in ["display", "fourth", "second", "third"] {
+                    let mut stmt = db.prepare(
+                        "SELECT seq,text FROM host_transcript WHERE session_id=? ORDER BY seq",
+                    )?;
+                    let mut rows = stmt.query([session])?;
+                    let first = rows.next()?.expect("stream row");
+                    assert_eq!(first.get::<_, i64>(0)?, 0);
+                    let raw: String = first.get(1)?;
+                    assert!(raw.starts_with(journal::stream::PREFIX));
+                    assert_eq!(
+                        journal::resolve(db, session, 0, "text", raw)?,
+                        "x".repeat(128)
+                    );
+                    if inline {
+                        for seq in 1..=128 {
+                            let row = rows.next()?.expect("inline row");
+                            assert_eq!(row.get::<_, i64>(0)?, seq);
+                            assert_eq!(row.get::<_, String>(1)?, "x");
+                        }
+                    }
+                    assert!(rows.next()?.is_none());
+                }
+                Ok(())
+            })
+            .unwrap()
+            .blocking_recv()
+            .unwrap()
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn four_live_streams_keep_appending_while_sqlite_cannot_publish() {
+        exercise_live_streams_under_sqlite_lock(Streaming::new(), false);
+    }
+
+    #[test]
+    fn four_workspace_live_streams_publish_while_disk_sqlite_is_locked() {
+        exercise_live_streams_under_sqlite_lock(
+            Streaming::with_executor(StoreExecutor::open_workspace),
+            true,
+        );
+    }
+
+    #[test]
+    fn workspace_batch_uses_prior_announcement_and_position_before_publication() {
+        use cortex_engine::environment::EngineKind;
+        let s = Streaming::with_executor(StoreExecutor::open_workspace);
+        for id in ["first", "second"] {
+            let credential = s.credential.clone();
+            s.executor()
+                .write_task_history("t", move |db| {
+                    for update in [
+                        json!({"sessionUpdate":"tool_call","toolCallId":id,"title":"Read",
+                            "status":"pending","kind":"read","rawInput":{"path":id}}),
+                        json!({"sessionUpdate":"tool_call_update","toolCallId":id,
+                            "status":"completed","rawOutput":"done"}),
+                    ] {
+                        let params = json!({"sessionId":"wire","update":update});
+                        let Some(Display::Update(safe)) = prepare_display(&params, "wire")? else {
+                            panic!("expected display update");
+                        };
+                        record_update_tx(
+                            &[],
+                            db,
+                            &credential,
+                            "wire",
+                            &update,
+                            safe,
+                            EngineKind::Claude,
+                        )?;
+                    }
+                    Ok(())
+                })
+                .unwrap()
+                .blocking_recv()
+                .unwrap()
+                .unwrap();
+        }
+        let rows = s
+            .executor()
+            .read(|db| display_updates(db, None))
+            .unwrap()
+            .blocking_recv()
+            .unwrap()
+            .unwrap();
+        assert_eq!(rows.len(), 4);
+        for (pair, id) in rows.chunks_exact(2).zip(["first", "second"]) {
+            assert_eq!(pair[0]["status"], "pending");
+            assert_eq!(pair[1]["status"], "completed");
+            assert_eq!(pair[1]["toolCallId"], pair[0]["toolCallId"]);
+            assert_eq!(pair[1]["rawInput"], json!({"path":id}));
+        }
+    }
+
+    #[test]
+    fn workspace_task_history_preserves_text_and_divider_order_on_shutdown() {
+        use cortex_engine::environment::EngineKind;
+        let mut s = Streaming::with_executor(StoreExecutor::open_workspace);
+        let root = s.root.to_string_lossy().into_owned();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let attempt = s
+            .executor()
+            .write(move |db| {
+                db.execute(
+                    "INSERT INTO acp_host_sessions VALUES ('client',?,'t',?,'{}','[]','now',NULL)",
+                    (root, r#"{"name":"cortex-rust-acp"}"#),
+                )?;
+                Ok(
+                    db.query_row("SELECT attempt_id FROM trusted_channels", [], |row| {
+                        row.get::<_, String>(0)
+                    })?,
+                )
+            })
+            .unwrap()
+            .blocking_recv()
+            .unwrap()
+            .unwrap();
+        runtime.block_on(async {
+            s.chunk("before").await;
+            s.tool("first").await;
+            let send = |params| {
+                record(
+                    s.executor(),
+                    &s.credential,
+                    "wire",
+                    EngineKind::Claude,
+                    params,
+                )
+            };
+            let wrong = json!({"sessionId":"other","update":{
+                "sessionUpdate":"tool_call","toolCallId":"foreign","title":"Read"}});
+            assert!(matches!(
+                send(wrong).await,
+                Err(CoreError::Refused("native_activity_session_mismatch"))
+            ));
+            s.chunk("middle").await;
+            send(
+                json!({"sessionId":"wire","update":{"sessionUpdate":"compaction_update",
+                "compactionId":"marker","status":"completed"}}),
+            )
+            .await
+            .unwrap();
+            s.chunk("after").await;
+            s.tool("last").await;
+        });
+        // No flush or ordinary write between admission and close.
+        drop(s.executor.take());
+        s.executor = Some(Arc::new(
+            StoreExecutor::open_workspace(s.key.clone()).unwrap(),
+        ));
+        assert_eq!(
+            runtime.block_on(s.rows()),
+            vec![
+                (0, "before".into(), Some(format!("{attempt}:display:0"))),
+                (1, format!("{attempt}:first"), None),
+                (2, "middle".into(), Some(format!("{attempt}:display:2"))),
+                (3, format!("{attempt}:compaction:marker"), None),
+                (4, "after".into(), Some(format!("{attempt}:display:4"))),
+                (5, format!("{attempt}:last"), None),
+            ]
+        );
+        s.executor()
+            .read(move |db| {
+                // The divider is Workspace-only. The second tool has a
+                // different position in each of the two session journals.
+                for (session, last) in [("display", 5_i64), ("client", 4)] {
+                    for (seq, call) in [(1_i64, "first"), (last, "last")] {
+                        let raw: String = db.query_row(
+                            "SELECT update_json FROM host_updates WHERE session_id=? AND seq=?",
+                            (session, seq),
+                            |row| row.get(0),
+                        )?;
+                        let pointer: Value = serde_json::from_str(&raw)?;
+                        assert!(pointer["_cortexHistoryV1"]["position"].is_string());
+                        let body = journal::resolve(db, session, seq, "update", raw)?;
+                        let row: Value = serde_json::from_str(&body)?;
+                        assert_eq!(row["toolCallId"], format!("{attempt}:{call}"));
+                    }
+                }
+                Ok(())
+            })
+            .unwrap()
+            .blocking_recv()
+            .unwrap()
+            .unwrap();
+    }
+
+    #[test]
+    fn busy_split_worker_file_preserves_update_and_peer_receipt() {
+        use cortex_engine::environment::EngineKind;
+        use sha2::{Digest, Sha256};
+        use std::{fs, time::Duration};
+        use tokio::time::timeout;
+
+        let mut fixture = Streaming::with_executor(StoreExecutor::open_workspace);
+        let peers = fixture.additional_credentials();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let output = "untitled split result\nwith exact Unicode β";
+        let attempt = runtime.block_on(async {
+            let executor = fixture.executor();
+            let update = |value: Value| {
+                record(
+                    executor,
+                    &fixture.credential,
+                    "wire",
+                    EngineKind::Claude,
+                    json!({"sessionId":"wire","update":value}),
+                )
+            };
+            update(json!({"sessionUpdate":"tool_call","toolCallId":"known",
+                "title":"Read","kind":"read","status":"pending"}))
+            .await
+            .unwrap();
+            let attempt = executor
+                .write(|db| {
+                    Ok(db.query_row(
+                        "SELECT attempt_id FROM trusted_channels WHERE task_id='t'",
+                        [],
+                        |row| row.get::<_, String>(0),
+                    )?)
+                })
+                .unwrap()
+                .await
+                .unwrap()
+                .unwrap();
+            let file = fixture.key.directory().join("history-jsonl").join(format!(
+                "{:x}-{:x}.jsonl",
+                Sha256::digest(b"display"),
+                Sha256::digest(attempt.as_bytes())
+            ));
+            let held = fs::File::open(&file).unwrap();
+            held.lock().unwrap();
+            let length = held.metadata().unwrap().len();
+            let limit = Duration::from_secs(5);
+
+            // No preceding title for this call. The ordered writer must bind
+            // the final body itself while the producer file is unavailable.
+            timeout(limit, async {
+                update(
+                    json!({"sessionUpdate":"tool_call_update","toolCallId":"split",
+                    "status":"completed","rawOutput":output}),
+                )
+                .await
+                .unwrap();
+                let peer = executor
+                    .write_channel_receipt(peers[0].0.clone(), |db, _, identity| {
+                        assert_eq!(identity.task, "second");
+                        lifecycle::request_tx(
+                            db,
+                            &identity.task,
+                            &identity.principal,
+                            "split-peer",
+                            "read_status",
+                            &json!({}),
+                            || Ok(json!({"recorded":true})),
+                        )
+                    })
+                    .unwrap();
+                assert_eq!(peer.await.unwrap().unwrap(), json!({"recorded":true}));
+                executor
+                    .write(|db| {
+                        assert_eq!(
+                            db.query_row(
+                                "SELECT count(*) FROM host_updates WHERE session_id='display'",
+                                [],
+                                |row| row.get::<_, i64>(0)
+                            )?,
+                            2
+                        );
+                        Ok(())
+                    })
+                    .unwrap()
+                    .await
+                    .unwrap()
+                    .unwrap();
+            })
+            .await
+            .expect("a locked worker journal blocked the project writer");
+            assert_eq!(held.metadata().unwrap().len(), length);
+            drop(held);
+            update(
+                json!({"sessionUpdate":"tool_call_update","toolCallId":"known",
+                "status":"completed","rawOutput":"after unlock"}),
+            )
+            .await
+            .unwrap();
+            executor.write(|_| Ok(())).unwrap().await.unwrap().unwrap();
+            attempt
+        });
+        drop(fixture.executor.take());
+        let reopened = StoreExecutor::open_workspace(fixture.key.clone()).unwrap();
+        reopened.read(move |db| {
+            let sql = "SELECT update_json FROM host_updates WHERE session_id='display' AND seq=?";
+            for seq in 0..=2 {
+                let raw: String = db.query_row(sql, [seq], |row| row.get(0))?;
+                assert!(journal::is_reference("update", &raw));
+                assert!(!raw.contains(output));
+                let pointer: Value = serde_json::from_str(&raw)?;
+                assert_eq!(pointer["_cortexHistoryV1"]["stream"] == "transaction", seq == 1);
+                let value: Value = serde_json::from_str(&journal::resolve(db, "display", seq, "update", raw)?)?;
+                if seq == 1 {
+                    assert_eq!(value, json!({"sessionUpdate":"tool_call_update",
+                        "toolCallId":format!("{attempt}:split"),"status":"completed","rawOutput":output}));
+                }
+            }
+            assert_eq!(db.query_row("SELECT count(*) FROM runtime_requests WHERE task_id='second' AND request_key='split-peer'",
+                [], |row| row.get::<_, i64>(0))?, 1);
+            Ok(())
+        }).unwrap().blocking_recv().unwrap().unwrap();
+    }
+
+    #[test]
+    fn four_workspace_tool_bursts_persist_in_order_while_disk_sqlite_is_locked() {
+        use std::{
+            sync::Barrier,
+            time::{Duration, Instant},
+        };
+
+        const CALLS: usize = 32;
+        const SESSIONS: [&str; 4] = ["display", "second", "third", "fourth"];
+
+        fn payload(session: &str, index: usize) -> (String, Value, String) {
+            let call = format!("{session}-tool-{index}");
+            let input = json!({
+                "path": format!("notes/{call}.md"),
+                "note": format!("input {call}\n"),
+            });
+            let output = format!(
+                "result for {call}\n{}end {call}",
+                "  line with \"quotes\" and café\n".repeat(40)
+            );
+            (call, input, output)
+        }
+
+        fn check_history(db: &rusqlite::Connection) -> CoreResult<()> {
+            for session in SESSIONS {
+                let attempt: String = db.query_row(
+                    "SELECT c.attempt_id FROM trusted_channels c
+                     JOIN acp_host_sessions s ON s.task_id=c.task_id WHERE s.session_id=?",
+                    [session],
+                    |row| row.get(0),
+                )?;
+                let mut stmt = db.prepare(
+                    "SELECT seq,update_json FROM host_updates WHERE session_id=? ORDER BY seq",
+                )?;
+                let mut rows = stmt.query([session])?;
+                for index in 0..CALLS {
+                    let (call, input, output) = payload(session, index);
+                    let id = format!("{attempt}:{call}");
+                    let expected = [
+                        json!({"sessionUpdate":"tool_call","toolCallId":id,"status":"pending",
+                            "title":format!("orchestrator: Read {call}"),"kind":"read","rawInput":input}),
+                        json!({"sessionUpdate":"tool_call_update","toolCallId":id,"status":"completed",
+                            "rawInput":input,"rawOutput":output}),
+                    ];
+                    for (offset, expected) in expected.into_iter().enumerate() {
+                        let seq = (2 * index + offset) as i64;
+                        let row = rows.next()?.expect("tool activity row");
+                        assert_eq!(row.get::<_, i64>(0)?, seq, "{session}");
+                        let raw: String = row.get(1)?;
+                        assert!(journal::is_reference("update", &raw), "{session}/{seq}");
+                        let body = journal::resolve(db, session, seq, "update", raw)?;
+                        assert_eq!(
+                            serde_json::from_str::<Value>(&body)?,
+                            expected,
+                            "{session}/{seq}"
+                        );
+                    }
+                }
+                assert!(rows.next()?.is_none(), "unexpected row in {session}");
+            }
+            Ok(())
+        }
+
+        let mut s = Streaming::with_executor(StoreExecutor::open_workspace);
+        let ex = s.executor();
+        let credentials = s.additional_credentials();
+        let producers = std::iter::once((&s.credential, "wire", "display")).chain(
+            credentials
+                .iter()
+                .map(|(credential, wire)| (credential, *wire, *wire)),
+        );
+        let mut connection = rusqlite::Connection::open(s.key.database()).unwrap();
+        assert_eq!(
+            connection
+                .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                .unwrap(),
+            13
+        );
+        let blocker = connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        let start = Instant::now();
+        let gate = Barrier::new(SESSIONS.len());
+        std::thread::scope(|scope| {
+            for (credential, wire, session) in producers {
+                let gate = &gate;
+                scope.spawn(move || {
+                    gate.wait();
+                    tokio::runtime::Builder::new_current_thread()
+                        .build()
+                        .unwrap()
+                        .block_on(async {
+                            for index in 0..CALLS {
+                                let (call, input, output) = payload(session, index);
+                                for update in [
+                                    json!({"sessionUpdate":"tool_call","toolCallId":call,"status":"pending",
+                                        "title":format!("Read {call}"),"kind":"read","rawInput":input}),
+                                    json!({"sessionUpdate":"tool_call_update","toolCallId":call,"status":"completed",
+                                        "rawOutput":output}),
+                                ] {
+                                    record(
+                                        ex,
+                                        credential,
+                                        wire,
+                                        cortex_engine::environment::EngineKind::Claude,
+                                        json!({"sessionId":wire,"update":update}),
+                                    )
+                                    .await
+                                    .unwrap();
+                                }
+                            }
+                        });
+                });
+            }
+        });
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(8), async {
+                ex.write(|_| Ok(())).unwrap().await.unwrap().unwrap();
+                let elapsed = start.elapsed();
+                ex.read(check_history).unwrap().await.unwrap().unwrap();
+                eprintln!(
+                    "{} concurrent tool updates committed in {:?}",
+                    CALLS * 2 * SESSIONS.len(),
+                    elapsed
+                );
+            })
+            .await
+            .expect("tool history did not commit and read back with disk SQLite locked");
+        });
+        blocker.rollback().unwrap();
+        drop(connection);
+
+        drop(s.executor.take());
+        let reopened = StoreExecutor::open_workspace(s.key.clone()).unwrap();
+        runtime.block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(8),
+                reopened.read(check_history).unwrap(),
+            )
+            .await
+            .expect("reopened tool history read timed out")
+            .unwrap()
+            .unwrap();
+        });
+    }
+
+    fn exercise_live_streams_under_sqlite_lock(s: Streaming, file_backed: bool) {
+        use sha2::{Digest, Sha256};
+        use std::time::{Duration, Instant};
+
+        const WAVES: usize = 8;
+        const SESSIONS: [&str; 4] = ["display", "second", "third", "fourth"];
+        const USER_TEXT: &str = "  owner message under the disk lock\n";
+        let ex = s.executor();
+        let credentials = s.additional_credentials();
+        let peers = std::iter::once((&s.credential, "wire")).chain(
+            credentials
+                .iter()
+                .map(|(credential, wire)| (credential, *wire)),
+        );
+        let paths = SESSIONS.map(|session| {
+            let hash = Sha256::digest(format!("agent_message\0{session}").as_bytes());
+            s.key
+                .directory()
+                .join("history-jsonl")
+                .join(format!("{hash:x}.jsonl"))
+        });
+        let mut connection = rusqlite::Connection::open(s.key.database()).unwrap();
+        let version = connection
+            .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+            .unwrap();
+        assert_eq!(version, if file_backed { 13 } else { 12 });
+        let blocker = connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+
+        let mut expected = SESSIONS.map(|_| String::new());
+        for wave in 0..WAVES {
+            for (index, (credential, wire)) in peers.clone().enumerate() {
+                let chunk = format!(" {}:{wave}\n", SESSIONS[index]);
+                expected[index].push_str(&chunk);
+                coalesced_chunk(ex, credential, wire, chunk, None, None, None).unwrap();
+            }
+            if wave + 1 < WAVES {
+                std::thread::sleep(Duration::from_millis(55));
+            }
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let streams = paths.each_ref().map(|path| {
+                let bytes = match std::fs::read(path) {
+                    Ok(bytes) => bytes,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                    Err(error) => panic!("{}: {error}", path.display()),
+                };
+                let mut count = 0;
+                let mut text = String::new();
+                for line in bytes.split_inclusive(|&byte| byte == b'\n') {
+                    if !line.ends_with(b"\n") {
+                        break;
+                    }
+                    let record: Value = serde_json::from_slice(line).unwrap();
+                    text.push_str(record["body"].as_str().unwrap());
+                    count += 1;
+                }
+                (count, text)
+            });
+            if streams
+                .iter()
+                .zip(&expected)
+                .all(|((count, text), expected)| *count >= 2 && text == expected)
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "incomplete file streams under the SQLite lock: {streams:?}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let blocker = if file_backed {
+            Some(blocker)
+        } else {
+            let count = ex
+                .read(|db| {
+                    Ok(
+                        db.query_row("SELECT count(*) FROM host_transcript", [], |row| {
+                            row.get::<_, i64>(0)
+                        })?,
+                    )
+                })
+                .unwrap()
+                .blocking_recv()
+                .unwrap()
+                .unwrap();
+            assert_eq!(count, 0);
+            blocker.rollback().unwrap();
+            None
+        };
+
+        let check_streams = move |db: &rusqlite::Connection| -> CoreResult<()> {
+            for (session, expected) in SESSIONS.into_iter().zip(&expected) {
+                let mut stmt = db.prepare(
+                    "SELECT seq,text FROM host_transcript
+                     WHERE session_id=? AND kind='agent_message' ORDER BY seq",
+                )?;
+                let rows = stmt
+                    .query_map([session], |row| {
+                        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                assert!(
+                    !rows.is_empty() && (file_backed || rows.len() <= 2),
+                    "{session}: {} rows",
+                    rows.len()
+                );
+                let mut actual = String::new();
+                for (index, (seq, raw)) in rows.into_iter().enumerate() {
+                    assert_eq!(seq, index as i64, "{session}");
+                    assert!(raw.starts_with(journal::stream::PREFIX), "{session}/{seq}");
+                    actual.push_str(&journal::resolve(db, session, seq, "text", raw)?);
+                }
+                assert_eq!(&actual, expected, "{session}");
+            }
+            Ok(())
+        };
+        let check_on_writer = check_streams.clone();
+        let written = ex
+            .write(move |db| {
+                check_on_writer(db)?;
+                if file_backed {
+                    let seq = db.query_row(
+                        "SELECT max(seq)+1 FROM host_transcript WHERE session_id='display'",
+                        [],
+                        |row| row.get(0),
+                    )?;
+                    let body = journal::store_body(db, "display", seq, "text", USER_TEXT)?;
+                    db.execute(
+                        "INSERT INTO host_transcript(session_id,seq,kind,text,created_at)
+                         VALUES ('display',?,'user_message',?,?)",
+                        (seq, body, cortex_core::now()),
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(async {
+                tokio::time::timeout(Duration::from_secs(3), written)
+                    .await
+                    .expect("writer fence timed out")
+                    .unwrap()
+                    .unwrap();
+                if file_backed {
+                    let read = ex
+                        .read(move |db| {
+                            check_streams(db)?;
+                            let (seq, raw) = db.query_row(
+                                "SELECT seq,text FROM host_transcript
+                                 WHERE session_id='display' AND kind='user_message'",
+                                [],
+                                |row| Ok((row.get(0)?, row.get(1)?)),
+                            )?;
+                            journal::resolve(db, "display", seq, "text", raw)
+                        })
+                        .unwrap();
+                    assert_eq!(
+                        tokio::time::timeout(Duration::from_secs(3), read)
+                            .await
+                            .expect("reader timed out with the disk SQLite lock held")
+                            .unwrap()
+                            .unwrap(),
+                        USER_TEXT
+                    );
+                }
+            });
+        if let Some(blocker) = blocker {
+            blocker.rollback().unwrap();
+        }
+    }
+
     impl Streaming {
         fn new() -> Self {
+            Self::with_executor(StoreExecutor::open)
+        }
+
+        fn with_executor(open: fn(ProjectKey) -> CoreResult<StoreExecutor>) -> Self {
             use std::os::unix::fs::PermissionsExt;
             let root = std::env::temp_dir().join(format!(
                 "activity-stream-{}",
@@ -1551,7 +2758,7 @@ mod tests {
                 })
                 .unwrap();
             drop(store);
-            let executor = Some(Arc::new(StoreExecutor::open(key.clone()).unwrap()));
+            let executor = Some(Arc::new(open(key.clone()).unwrap()));
             Self {
                 root,
                 key,
@@ -1561,6 +2768,36 @@ mod tests {
         }
         fn executor(&self) -> &Arc<StoreExecutor> {
             self.executor.as_ref().unwrap()
+        }
+        fn additional_credentials(&self) -> Vec<(Credential, &'static str)> {
+            self.executor()
+                .publication(|store| {
+                    ["second", "third", "fourth"]
+                        .into_iter()
+                        .map(|task| {
+                            let owner = TaskMachine::new(store).create(task, "stream", "owner")?;
+                            let credential = store.write(|db| {
+                                db.execute(
+                                    "UPDATE runtime_tasks SET state='PLANNING' WHERE task_id=?",
+                                    [task],
+                                )?;
+                                let credential =
+                                    channels::issue_tx(db, task, &owner, Principal::Coordinator)?;
+                                channels::bind_session_tx(db, &credential, task)?;
+                                db.execute(
+                                    "INSERT INTO acp_host_sessions VALUES (?,?,?,?,'{}','[]','now',NULL)",
+                                    (task, store.key().root().to_str(), task, r#"{"name":"cortex-native"}"#),
+                                )?;
+                                Ok(credential)
+                            })?;
+                            Ok((credential, task))
+                        })
+                        .collect()
+                })
+                .unwrap()
+                .blocking_recv()
+                .unwrap()
+                .unwrap()
         }
         async fn chunk(&self, text: &str) {
             let update = json!({"sessionId":"wire","update":{"sessionUpdate":"agent_message_chunk",
@@ -1594,14 +2831,30 @@ mod tests {
                 .write(|db| {
                     let rows = db
                         .prepare(
-                            "SELECT seq,coalesce(text,update_json),message_id FROM (
-                        SELECT seq,text,NULL AS update_json,message_id FROM host_transcript WHERE session_id='display'
-                        UNION ALL SELECT seq,NULL,json_extract(update_json,'$.toolCallId'),NULL FROM host_updates WHERE session_id='display')
-                        ORDER BY seq",
+                            "SELECT seq,'text',text,message_id FROM host_transcript WHERE session_id='display'
+                             UNION ALL
+                             SELECT seq,'update',update_json,NULL FROM host_updates WHERE session_id='display'
+                             ORDER BY seq",
                         )?
-                        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                        .query_map([], |r| {
+                            Ok((r.get(0)?, r.get::<_, String>(1)?, r.get(2)?, r.get(3)?))
+                        })?
                         .collect::<Result<Vec<_>, _>>()?;
-                    Ok(rows)
+                    rows.into_iter()
+                        .map(|(seq, kind, raw, message_id)| {
+                            let body = journal::resolve(db, "display", seq, &kind, raw)?;
+                            let text = if kind == "update" {
+                                let update: Value = serde_json::from_str(&body)?;
+                                update["toolCallId"]
+                                    .as_str()
+                                    .expect("tool call ID")
+                                    .to_owned()
+                            } else {
+                                body
+                            };
+                            Ok((seq, text, message_id))
+                        })
+                        .collect()
                 })
                 .unwrap()
                 .await
@@ -1757,22 +3010,20 @@ mod tests {
             "{texts:?}"
         );
     }
-    /// Display rows still pending when the process is lost are simply absent after a
-    /// restart: the store opens, task state and the committed rows are untouched, and
-    /// the stream continues with a fresh message.
+    /// A complete stream line survives a lost index commit. Recovery must
+    /// restore the line before assigning the next sequence.
     #[tokio::test]
-    async fn display_rows_lost_with_a_killed_executor_are_harmless() {
+    async fn restart_recovers_stream_before_assigning_the_next_sequence() {
         let mut s = Streaming::new();
         s.chunk("committed ").await;
         let before = s.rows().await;
         assert_eq!(before.len(), 1);
-        s.chunk("pending-a ").await;
-        s.chunk("pending-b").await;
+        s.chunk("pending-a pending-b").await;
         let executor = s.executor.take().unwrap();
         tokio::task::spawn_blocking(move || drop(executor))
             .await
             .unwrap();
-        // The kill never reaches the shutdown flush: the pending rows are not there.
+        // Simulate loss of the newest WAL entry after the JSONL sync.
         let key = s.key.clone();
         let store = Store::open(key.clone(), OpenMode::Initialize).unwrap();
         store
@@ -1800,9 +3051,11 @@ mod tests {
         s.executor = Some(Arc::new(StoreExecutor::open(key).unwrap()));
         s.chunk("after restart").await;
         let rows = s.rows().await;
-        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!(rows.len(), 3, "{rows:?}");
         assert_eq!((rows[0].0, rows[0].1.as_str()), (0, "committed "));
-        assert_eq!((rows[1].0, rows[1].1.as_str()), (1, "after restart"));
+        assert_eq!((rows[1].0, rows[1].1.as_str()), (1, "pending-a pending-b"));
+        assert_eq!((rows[2].0, rows[2].1.as_str()), (2, "after restart"));
+        assert_eq!(rows[0].2, rows[1].2);
     }
     /// The settle event of a turn is an ordinary write: the turn's streamed text commits
     /// before it, so the next turn's first chunk starts a new message.
@@ -1830,6 +3083,13 @@ mod tests {
             let rows = db.prepare("SELECT session_id,seq,message_id,text FROM host_transcript ORDER BY session_id,seq")?
                 .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)))?
                 .collect::<Result<Vec<_>, _>>()?;
+            let rows = rows
+                .into_iter()
+                .map(|(session, seq, message_id, raw)| {
+                    let text = journal::resolve(db, &session, seq, "text", raw)?;
+                    Ok((session, seq, message_id, text))
+                })
+                .collect::<CoreResult<Vec<_>>>()?;
             // The two chunks may share one row or be two: the text and identities are the same.
             let of = |session: &str| rows.iter().filter(|r| r.0 == session).collect::<Vec<_>>();
             let (display, client) = (of("display"), of("client"));
@@ -1837,11 +3097,16 @@ mod tests {
             assert_eq!(client.iter().map(|r| r.3.as_str()).collect::<String>(), "Hello world.");
             assert!(client.iter().all(|r| !r.2.contains(turn)));
             assert!(display.iter().all(|r| r.2.contains(turn) && r.2 == display[0].2));
-            let marker: (String, i64, String) = db.query_row(
-                "SELECT session_id,seq,json_extract(update_json,'$.replyTurn') FROM host_updates
+            let (session, seq, raw): (String, i64, String) = db.query_row(
+                "SELECT session_id,seq,update_json FROM host_updates
                  WHERE json_extract(update_json,'$.sessionUpdate')='workspace_reply_closed'",
                 [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
-            assert_eq!(marker, ("display".into(), display.len() as i64, turn.into()));
+            let marker: Value =
+                serde_json::from_str(&journal::resolve(db, &session, seq, "update", raw)?)?;
+            assert_eq!(
+                (session.as_str(), seq, marker["replyTurn"].as_str()),
+                ("display", display.len() as i64, Some(turn))
+            );
             Ok(())
         }).unwrap().await.unwrap().unwrap();
     }
@@ -1861,11 +3126,7 @@ mod tests {
                     json!({"channel_id":channel,"stop_reason":"end_turn"}),
                 )?;
                 // Committed in this very transaction's view: the turn's text came first.
-                Ok(db.query_row(
-                    "SELECT group_concat(text,'') FROM (SELECT text FROM host_transcript WHERE session_id='display' ORDER BY seq)",
-                    [],
-                    |r| r.get::<_, String>(0),
-                )?)
+                Ok(transcript_texts(db, Some("display"))?.concat())
             })
             .unwrap()
             .await
@@ -1931,7 +3192,8 @@ mod tests {
                     [],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )?;
-                let update: Value = serde_json::from_str(&raw)?;
+                let body = journal::resolve(db, "display", seq, "update", raw.clone())?;
+                let update: Value = serde_json::from_str(&body)?;
                 assert_eq!(update["sessionUpdate"], "tool_call");
                 assert_eq!(
                     update["_meta"]["cortexMcpServerStatus"],
@@ -2067,25 +3329,30 @@ mod tests {
             .unwrap();
         }
         settle(&f).await;
-        f.executor().read(|db| {
-            let rows: Vec<String> = db.prepare("SELECT update_json FROM host_updates
-                WHERE session_id='display' AND json_extract(update_json,'$.status')='failed' ORDER BY seq")?
-                .query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
-            assert_eq!(rows.len(), 2);
-            for (row, (code, reason)) in rows.iter().zip([
-                ("native_edit_failed", "engine_reported_failure_without_code"),
-                ("unknown_command_ref", "tool_reported_code"),
-            ]) {
-                let row: Value = serde_json::from_str(row)?;
-                assert_eq!(row["_meta"]["cortexToolFailure"], json!({"code":code,"reason":reason,
-                    "role":"orchestrator","engine":EngineKind::Claude.name(),"exit_code":null}));
-            }
-            Ok(())
-        }).unwrap().await.unwrap().unwrap();
+        f.executor()
+            .read(|db| {
+                let rows = display_updates(db, Some("failed"))?;
+                assert_eq!(rows.len(), 2);
+                for (row, (code, reason)) in rows.iter().zip([
+                    ("native_edit_failed", "engine_reported_failure_without_code"),
+                    ("unknown_command_ref", "tool_reported_code"),
+                ]) {
+                    assert_eq!(
+                        row["_meta"]["cortexToolFailure"],
+                        json!({"code":code,"reason":reason,
+                    "role":"orchestrator","engine":EngineKind::Claude.name(),"exit_code":null})
+                    );
+                }
+                Ok(())
+            })
+            .unwrap()
+            .await
+            .unwrap()
+            .unwrap();
     }
 
-    // The pinned Codex ACP reporter emits item/started as a marked tool_call,
-    // and item/completed as an untitled tool_call_update with opaqueResult.
+    // The pinned Codex ACP reporter emits item/started as a marked tool_call.
+    // ToolCallReports drops unchanged fields from the completed report.
     fn codex_mcp_item(id: &str, server: &str, tool: &str, args: &Value) -> Value {
         json!({"sessionUpdate":"tool_call","toolCallId":id,"kind":"execute","status":"in_progress",
             "title":format!("mcp.{server}.{tool}"),"_meta":{"is_mcp_tool_call":true},
@@ -2119,16 +3386,27 @@ mod tests {
             .unwrap()
             .unwrap();
     }
+    fn display_updates(db: &rusqlite::Connection, status: Option<&str>) -> CoreResult<Vec<Value>> {
+        let rows = db
+            .prepare(
+                "SELECT seq,update_json FROM host_updates
+                 WHERE session_id='display' AND (?1 IS NULL OR json_extract(update_json,'$.status')=?1)
+                 ORDER BY seq",
+            )?
+            .query_map([status], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows.into_iter()
+            .map(|(seq, raw)| {
+                let body = journal::resolve(db, "display", seq, "update", raw)?;
+                Ok(serde_json::from_str(&body)?)
+            })
+            .collect()
+    }
+
     async fn recorded_mcp_rows(f: &Streaming) -> Vec<Value> {
         settle(f).await;
         f.executor()
-            .read(|db| {
-                let rows = db
-                    .prepare("SELECT update_json FROM host_updates WHERE session_id='display' ORDER BY seq")?
-                    .query_map([], |r| r.get::<_, String>(0))?
-                    .collect::<Result<Vec<_>, _>>()?;
-                Ok(rows.into_iter().map(|row| serde_json::from_str(&row).unwrap()).collect())
-            })
+            .read(|db| display_updates(db, None))
             .unwrap()
             .await
             .unwrap()
@@ -2288,6 +3566,87 @@ mod tests {
     }
 
     #[test]
+    fn codex_worker_submission_requires_exact_validation_and_transport_binding() {
+        let binding = DisplayBinding {
+            task: "task".into(),
+            attempt: "worker".into(),
+            role: "worker-general".into(),
+            stage: Some("execution".into()),
+        };
+        let project = |update: &Value, prior: &Value| {
+            let Some(Display::Update(mut safe)) =
+                prepare_display(&json!({"sessionId":"wire","update":update}), "wire").unwrap()
+            else {
+                panic!("expected display update")
+            };
+            finish_display(
+                &binding,
+                update,
+                &mut safe,
+                prior,
+                cortex_engine::environment::EngineKind::Codex,
+            );
+            safe
+        };
+        let tool = "result_submit";
+        let mut args = json!({"report":"Report","summary":"Summary","request_key":"fixture",
+            "objective_status":"complete","checks":[{"name":"test","outcome":"passed",
+                "expected_exit_code":256}]});
+        for (field, reason, bytes) in [
+            (
+                "arguments.checks[0].expected_exit_code",
+                "number_out_of_bounds",
+                442,
+            ),
+            ("arguments.checks", "missing_required_field", 402),
+        ] {
+            let start = codex_mcp_item("check", "cortex", tool, &args);
+            let prior = prior_fields(&project(&start, &json!({})));
+            let message = invalid_field_message(field, reason);
+            let error = wrapped_validation_message(
+                tool,
+                &message,
+                &json!({
+                    "code":"invalid_arguments","field":field,"hint":VALIDATION_HINT,"reason":reason
+                }),
+            );
+            assert_eq!(error["message"].as_str().unwrap().len(), bytes);
+            let mut end = codex_mcp_end(&start, "failed", Value::Null, error);
+            let mut delta = end.clone();
+            delta.as_object_mut().unwrap().remove("rawInput");
+            let row = project(&delta, &prior);
+            assert_eq!(row["_meta"]["cortexToolFailure"]["field"], field);
+            for omitted in [false, true] {
+                if omitted {
+                    end["rawOutput"].as_object_mut().unwrap().remove("result");
+                }
+                let row = project(&end, &prior);
+                let failure = &row["_meta"]["cortexToolFailure"];
+                assert_eq!(failure["code"], "invalid_arguments");
+                assert_eq!(failure["field"], field);
+                assert_eq!(failure["validation_reason"], reason);
+                assert_eq!(row["failure"], message);
+                assert!(row.get("rawOutput").is_none());
+            }
+            for case in ["changed", "content", "extra", "wrong"] {
+                let mut bad = end.clone();
+                match case {
+                    "changed" => bad["rawInput"]["arguments"]["summary"] = json!("changed"),
+                    "content" => bad["content"] = json!([{"type":"text","text":"other"}]),
+                    "extra" => bad["rawOutput"]["extra"] = json!(true),
+                    _ => bad["rawOutput"]["error"]["message"] = json!(message),
+                }
+                let row = project(&bad, &prior);
+                assert_eq!(
+                    row["_meta"]["cortexToolFailure"]["code"],
+                    "cortex_tool_failed"
+                );
+            }
+            args.as_object_mut().unwrap().remove("checks");
+        }
+    }
+
+    #[test]
     fn validation_activity_requires_the_exact_message_and_data_in_both_formats() {
         let args = json!({"path":"README.md","limit":2001});
         let data = json!({"code":"invalid_arguments","field":"arguments.limit",
@@ -2308,7 +3667,7 @@ mod tests {
             ] {
                 assert_eq!(
                     parse(&error),
-                    valid.then(|| Some("arguments.limit".to_owned()))
+                    valid.then(|| (Some("arguments.limit".to_owned()), "number_out_of_bounds"))
                 );
             }
         }
@@ -2362,6 +3721,61 @@ mod tests {
                 );
                 Ok(json!({"isError":false,"content":[{"type":"text","text":"fixture success"}]}))
             })
+        }
+    }
+
+    #[tokio::test]
+    async fn codex_activity_resolves_an_unchanged_input_only_from_one_complete_start() {
+        let f = Streaming::new();
+        let tool = "plan_submit";
+        let tools = cortex_engine::schema::catalogue("coordinator", None, None).unwrap();
+        let plan = tools.iter().find(|t| t["name"] == tool).unwrap();
+        let mut args = plan["inputSchema"]["examples"][0].clone();
+        args["plan"]["tasks"][0]["role"] = json!("technical-writer");
+        let field = "arguments.plan.tasks[0].role";
+        let reason = "invalid_enum";
+        let error = wrapped_validation_message(
+            tool,
+            &invalid_field_message(field, reason),
+            &json!({"code":"invalid_arguments","field":field,"hint":VALIDATION_HINT,"reason":reason}),
+        );
+        for id in ["bound", "duplicate", "changed", "redacted", "null"] {
+            let mut start = codex_mcp_item(id, "cortex", tool, &args);
+            if id == "redacted" {
+                start["rawInput"]["arguments"]["plan"]["tasks"][0]["objective"] =
+                    json!("OPENAI_API_KEY=sk-qa0123456789abcdefghijklmnop");
+            }
+            record_codex_mcp(&f, start.clone()).await;
+            if id == "duplicate" {
+                record_codex_mcp(&f, start.clone()).await;
+            }
+            if id == "changed" {
+                let mut progress = codex_mcp_end(&start, "in_progress", Value::Null, Value::Null);
+                progress["rawInput"]["arguments"]["request_key"] = json!("changed");
+                record_codex_mcp(&f, progress).await;
+            }
+            let mut end = codex_mcp_end(&start, "failed", Value::Null, error.clone());
+            end.as_object_mut().unwrap().remove("rawInput");
+            if id == "null" {
+                end["rawInput"] = Value::Null;
+            }
+            record_codex_mcp(&f, end).await;
+        }
+        let rows = recorded_mcp_rows(&f).await;
+        let failed: Vec<_> = rows
+            .iter()
+            .filter(|row| row["status"] == "failed")
+            .collect();
+        assert_eq!(failed.len(), 5);
+        let meta = &failed[0]["_meta"]["cortexToolFailure"];
+        assert_eq!(meta["code"], "invalid_arguments");
+        assert_eq!(meta["field"], field);
+        assert_eq!(meta["validation_reason"], reason);
+        for row in &failed[1..] {
+            assert_eq!(
+                row["_meta"]["cortexToolFailure"]["code"],
+                "cortex_tool_failed"
+            );
         }
     }
 
@@ -2466,16 +3880,67 @@ mod tests {
             assert_eq!(failure["tool"], tool);
             if reason == "unexpected_property" {
                 assert!(failure.get("field").is_none());
+                assert_eq!(row["failure"], VALIDATION_HINT);
             } else {
                 assert_eq!(failure["field"], field);
+                assert_eq!(row["failure"], invalid_field_message(field, reason));
             }
-            assert_eq!(row["failure"], VALIDATION_HINT);
+            assert_eq!(failure["validation_reason"], reason);
             assert!(row.get("rawOutput").is_none());
         }
         let success = rows.last().unwrap();
         assert_eq!(success["status"], "completed");
         assert!(success["_meta"]["cortexToolFailure"].is_null());
         assert_eq!(success["rawOutput"], "fixture success");
+    }
+
+    #[tokio::test]
+    async fn codex_activity_binds_gateway_refusals_only_to_their_transport_error() {
+        let f = Streaming::new();
+        let tool = "result_submit";
+        let error = |code: &str| {
+            let hint = cortex_engine::gateway::refusal_hint(code);
+            let data = json!({"code":code,"retryable":false,"hint":hint});
+            json!({"message": format!(
+                "tool call error: tool call failed for `cortex/{tool}`\n\nCaused by:\n    Mcp error: -32001: authority_refused: {code}: {hint}({data})"
+            )})
+        };
+        let code = "publication_language_mismatch";
+        for id in [
+            "bound",
+            "unknown",
+            "changed",
+            "content",
+            "extra",
+            "sensitive",
+        ] {
+            let start = codex_mcp_item(id, "cortex", tool, &json!({"request_key":"original"}));
+            record_codex_mcp(&f, start.clone()).await;
+            let mut end = codex_mcp_end(&start, "failed", Value::Null, error(code));
+            match id {
+                "unknown" => end["rawOutput"]["error"] = error("unknown_fixture"),
+                "changed" => end["rawInput"]["arguments"]["request_key"] = json!("changed"),
+                "content" => {
+                    end["rawOutput"] = json!({"error":null,
+                        "result":{"content":[{"type":"text","text":error(code)["message"]}]}});
+                }
+                "extra" => end["rawOutput"]["error"]["extra"] = json!(true),
+                "sensitive" => end["rawOutput"]["error"] = error("credential_in_publication"),
+                _ => {}
+            }
+            record_codex_mcp(&f, end).await;
+        }
+        let rows = recorded_mcp_rows(&f).await;
+        assert_eq!(rows.len(), 12);
+        assert_eq!(rows[1]["_meta"]["cortexToolFailure"]["code"], code);
+        assert_eq!(rows[1]["_meta"]["cortexToolFailure"]["tool"], tool);
+        assert!(rows[1].get("rawOutput").is_none());
+        for row in rows.iter().skip(3).step_by(2) {
+            assert_eq!(
+                row["_meta"]["cortexToolFailure"]["code"],
+                "cortex_tool_failed"
+            );
+        }
     }
 
     #[tokio::test]
@@ -2725,19 +4190,27 @@ mod tests {
             }
         }
         settle(&f).await;
-        f.executor().read(|db| {
-            let rows: Vec<String> = db.prepare("SELECT update_json FROM host_updates
-                WHERE session_id='display' AND json_extract(update_json,'$.status')='failed' ORDER BY seq")?
-                .query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
-            assert_eq!(rows.len(), 3);
-            for (row, code) in rows.iter().zip(["review_file_coverage_required",
-                "review_file_coverage_required", "gateway_edit_not_found"]) {
-                let row: Value = serde_json::from_str(row)?;
-                assert_eq!(row["_meta"]["cortexToolFailure"]["code"], code);
-                assert_eq!(row["_meta"]["cortexToolFailure"]["reason"], "tool_reported_code");
-            }
-            Ok(())
-        }).unwrap().await.unwrap().unwrap();
+        f.executor()
+            .read(|db| {
+                let rows = display_updates(db, Some("failed"))?;
+                assert_eq!(rows.len(), 3);
+                for (row, code) in rows.iter().zip([
+                    "review_file_coverage_required",
+                    "review_file_coverage_required",
+                    "gateway_edit_not_found",
+                ]) {
+                    assert_eq!(row["_meta"]["cortexToolFailure"]["code"], code);
+                    assert_eq!(
+                        row["_meta"]["cortexToolFailure"]["reason"],
+                        "tool_reported_code"
+                    );
+                }
+                Ok(())
+            })
+            .unwrap()
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]
@@ -2763,16 +4236,29 @@ mod tests {
             .await
             .unwrap();
         let store = Store::open(s.key.clone(), OpenMode::Initialize).unwrap();
-        let texts: Vec<String> = store
-            .read(|db| {
-                Ok(db
-                    .prepare("SELECT text FROM host_transcript ORDER BY seq")?
-                    .query_map([], |r| r.get(0))?
-                    .collect::<Result<_, _>>()?)
-            })
-            .unwrap();
+        let texts = store.read(|db| transcript_texts(db, None)).unwrap();
         assert_eq!(texts, ["windowed", "at shutdown"]);
     }
+
+    fn transcript_texts(
+        db: &rusqlite::Connection,
+        session: Option<&str>,
+    ) -> CoreResult<Vec<String>> {
+        let rows = db
+            .prepare(
+                "SELECT session_id,seq,text FROM host_transcript
+                 WHERE ?1 IS NULL OR session_id=?1
+                 ORDER BY seq",
+            )?
+            .query_map([session], |r| {
+                Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows.into_iter()
+            .map(|(session, seq, raw)| journal::resolve(db, &session, seq, "text", raw))
+            .collect()
+    }
+
     #[test]
     fn only_a_completed_compaction_marker_becomes_a_divider_update() {
         let wrap = |u| json!({"sessionId":"s","update":u});
@@ -3180,6 +4666,31 @@ mod tests {
     }
 
     #[test]
+    fn incomplete_batch_diagnostics_only_include_registered_member_causes() {
+        for (observed, expected) in [
+            ("file_missing", "file_missing"),
+            ("unknown_fixture", "read_batch_member_failed"),
+            ("credential_in_publication", "read_batch_member_failed"),
+        ] {
+            let batch = json!({"outcome":"incomplete","results":[
+                {"id":"one","tool":"project_read","status":"ok","result":{"code":"not_found"}},
+                {"id":"two","tool":"project_read","status":"error","error":{"code":observed}},
+                {"id":"three","tool":"project_read","status":"error","error":{"code":observed}}
+            ]});
+            let row = displayed_after(
+                json!({"sessionUpdate":"tool_call_update","toolCallId":"mixed","status":"failed",
+                    "rawOutput":{"result":{"structuredContent":batch},"error":null}}),
+                &json!({"title":"orchestrator: mcp.cortex.read_batch"}),
+            );
+            let failure = &row["_meta"]["cortexToolFailure"];
+            assert_eq!(failure["code"], expected);
+            assert_eq!(failure["causes"], json!([expected]));
+            assert_eq!(failure["tool"], "read_batch");
+            assert!(row["failure"].as_str().unwrap().contains(expected));
+        }
+    }
+
+    #[test]
     fn batch_timeline_distinguishes_pages_deferred_items_and_errors_before_clipping() {
         let title = json!({"title":"mcp.cortex.read_batch"});
         let mut complete = json!({"outcome":"complete","executed_count":2,"returned_count":1,"deferred_count":1,
@@ -3227,6 +4738,12 @@ mod tests {
             "More pages to read (1). Results retained for a separate read (1)."
         );
         assert_eq!(shown["failure"], "Failed: missing (read_report: not_found). Did not run: unrun (list_reports: batch_budget_exhausted).");
+        let failure = &shown["_meta"]["cortexToolFailure"];
+        assert_eq!(failure["code"], "read_batch_multiple_failures");
+        assert_eq!(
+            failure["causes"],
+            json!(["batch_budget_exhausted", "not_found"])
+        );
         assert!(shown["rawOutput"]
             .as_str()
             .unwrap()

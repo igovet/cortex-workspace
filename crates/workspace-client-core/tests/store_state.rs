@@ -286,6 +286,7 @@ fn current_worker_evidence_overrides_a_same_version_or_history_only_activity_war
         .apply_session(
             &read(ReadScope::Execution(execution.clone()), 2),
             TaskSession {
+                plan: None,
                 execution,
                 rows: Vec::new(),
                 workers: vec![Worker {
@@ -358,9 +359,13 @@ fn current_worker_evidence_overrides_a_same_version_or_history_only_activity_war
         task: task_key(),
         execution_id: "run".into(),
     };
-    assert!(store.snapshot().projects[&key()].session(&execution).is_some());
+    assert!(store.snapshot().projects[&key()]
+        .session(&execution)
+        .is_some());
     assert!(store.set_connection_generation(&key().machine_id, 2));
-    assert!(store.snapshot().projects[&key()].session(&execution).is_none());
+    assert!(store.snapshot().projects[&key()]
+        .session(&execution)
+        .is_none());
 }
 
 #[test]
@@ -382,6 +387,7 @@ fn a_superseded_execution_worker_cannot_override_the_current_activity_wait() {
         .apply_session(
             &read(ReadScope::Execution(old_execution.clone()), 2),
             TaskSession {
+                plan: None,
                 execution: old_execution,
                 rows: Vec::new(),
                 workers: vec![Worker {
@@ -1105,6 +1111,7 @@ fn older_board_preserves_a_newer_scoped_acceptance() {
     };
     store
         .apply(StoreInput::Facts(ScopedProjectFacts {
+            plan: None,
             read: read(ReadScope::Task(task_key()), 5),
             workers: None,
             facts: ProjectFacts {
@@ -1168,6 +1175,7 @@ fn scoped_workers_preserve_history_and_decisions_but_never_cross_executions() {
 
     let facts = |execution: &ExecutionKey, order, id: &str| {
         StoreInput::Facts(ScopedProjectFacts {
+            plan: None,
             read: read(ReadScope::Execution(execution.clone()), order),
             facts: ProjectFacts {
                 repository: ReadState::Unread,
@@ -1193,6 +1201,19 @@ fn scoped_workers_preserve_history_and_decisions_but_never_cross_executions() {
     let session = installed.session.unwrap();
     assert_eq!(session.decisions, [decision]);
     assert_eq!(session.workers[0].id.as_str(), "finished");
+    let StoreInput::Facts(mut changed) = facts(&first, 5, "finished") else {
+        unreachable!()
+    };
+    changed.plan = Some(serde_json::from_value(json!({"nodes":[
+        {"id":"original", "who":"general", "title":"Inspect", "completed":true, "reportId":"report"},
+        {"id":"repair", "who":"general", "title":"Fix", "repairOf":["original"]}
+    ]})).unwrap());
+    let changed = store.apply(StoreInput::Facts(changed)).unwrap();
+    let changed = changed.session.unwrap();
+    let plan = changed.plan.as_ref().unwrap();
+    assert_eq!(plan.nodes[0].report_id.as_deref(), Some("report"));
+    assert_eq!(plan.nodes[1].repair_of, ["original"]);
+    assert_eq!(changed.decisions, session.decisions);
     let held = &store.snapshot().projects[&key()];
     assert_eq!(held.history(&first).unwrap().rows.rows().len(), 1);
     assert!(!store

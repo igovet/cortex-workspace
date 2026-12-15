@@ -862,3 +862,71 @@ async fn bench_writer_lane() {
         "bench read behind 100 queued writes: reader {reader:?}, writer-queued {behind_writer:?}"
     );
 }
+
+#[test]
+fn workspace_files_reopen_across_lanes_and_rollback_without_sqlite_history() {
+    let project = Project::new();
+    let key = project.key();
+    let path = key.root().to_str().unwrap().to_owned();
+    let executor = StoreExecutor::open_workspace(key.clone()).unwrap();
+    let db = rusqlite::Connection::open(key.database()).unwrap();
+    assert_eq!(
+        db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        13
+    );
+    assert_eq!(db.query_row("SELECT count(*) FROM sqlite_schema WHERE name IN ('host_transcript','host_updates','tasks','runtime_events','reports','editions','host_transcript_by_message')",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let written=executor.write(move |tx|{
+        tx.execute("INSERT INTO tasks VALUES ('a',?,'now')",[&path])?;
+        tx.execute("INSERT INTO acp_host_sessions VALUES ('s',?,'a','{}','{}','[]','now',NULL)",[&path])?;
+        let body=cortex_core::store::journal::store_body(tx,"s",0,"text","answer")?;
+        tx.execute("INSERT INTO host_transcript(session_id,seq,kind,text,created_at) VALUES ('s',0,'agent_message',?,'now')",[body])?;
+        Ok(())
+    }).unwrap();
+    written.blocking_recv().unwrap().unwrap();
+    let rejected = executor
+        .write(|tx| {
+            tx.execute("DELETE FROM host_transcript", [])?;
+            Err::<(), _>(cortex_core::CoreError::Refused("test_rollback"))
+        })
+        .unwrap();
+    assert_eq!(
+        rejected.blocking_recv().unwrap().unwrap_err().code(),
+        "test_rollback"
+    );
+    let read = |db: &rusqlite::Connection| {
+        let p = db.query_row(
+            "SELECT text FROM host_transcript WHERE session_id='s'",
+            [],
+            |r| r.get(0),
+        )?;
+        cortex_core::store::journal::resolve(db, "s", 0, "text", p)
+    };
+    for _ in 0..4 {
+        assert_eq!(
+            executor
+                .read(read)
+                .unwrap()
+                .blocking_recv()
+                .unwrap()
+                .unwrap(),
+            "answer"
+        );
+    }
+    db.execute_batch("ROLLBACK").unwrap();
+    drop(db);
+    drop(executor);
+    let reopened = StoreExecutor::open_workspace(key.clone()).unwrap();
+    assert_eq!(
+        reopened
+            .read(read)
+            .unwrap()
+            .blocking_recv()
+            .unwrap()
+            .unwrap(),
+        "answer"
+    );
+    let readonly = cortex_core::Store::open(key, cortex_core::OpenMode::LiveReadOnly).unwrap();
+    assert_eq!(readonly.read(read).unwrap(), "answer");
+}

@@ -13,17 +13,19 @@
 //! progress in between are spaced by a doubling gap up to [`MAX_GAP_SECS`].
 use super::{domain, event_tx, liveness, obstacles};
 use crate::{CoreResult, TaskState};
-use rusqlite::{Connection, Transaction};
+use rusqlite::{Connection, OptionalExtension, Transaction};
 use serde_json::{json, Value};
 
 /// The event recorded each time the watchdog re-runs a task's scheduling decision.
 pub const EVENT: &str = "TASK_SCHEDULING_WATCHDOG";
+pub const STALE_WAIT_EVENT: &str = "TASK_SCHEDULING_WAIT_STALE";
+const WAIT_RECHECK_SECS: i64 = 30;
 /// Seconds without any recorded progress before an unmoving task is looked at.
 pub const IDLE_SECS: i64 = 180;
 /// The longest gap between two firings for the same task without progress in between.
 pub const MAX_GAP_SECS: i64 = 30 * 60;
 /// Events that are the watchdog's own action, never progress of the task.
-const OWN: &str = "'TASK_SCHEDULING_WATCHDOG','NATIVE_TASK_CONTINUED'";
+const OWN: &str = "'TASK_SCHEDULING_WATCHDOG','TASK_SCHEDULING_WAIT_STALE','NATIVE_TASK_CONTINUED'";
 /// Worker wait statuses that name who wakes them (the runtime resumes a `ready` or
 /// `resuming` wait itself, so those are work owed, not a wait).
 const WAITING: &[&str] = &["open", "checkpoint", "watching"];
@@ -50,12 +52,139 @@ pub fn gap_after(attempts: i64) -> i64 {
 fn newest(db: &Connection, task: &str, own: bool) -> CoreResult<Option<(i64, i64)>> {
     let sql = format!(
         "SELECT id,CAST(strftime('%s',created_at) AS INTEGER) FROM runtime_events
-         WHERE task_id=? AND type {} IN ({OWN}) ORDER BY id DESC LIMIT 1",
-        if own { "" } else { "NOT" }
+         WHERE task_id=? AND {} ORDER BY id DESC LIMIT 1",
+        if own {
+            format!("type='{EVENT}'")
+        } else {
+            format!("type NOT IN ({OWN})")
+        }
     );
     Ok(db
         .query_row(&sql, [task], |r| Ok((r.get(0)?, r.get(1)?)))
         .ok())
+}
+
+/// The latest open driver's write notice. A notice proves the start of a wait;
+/// only admission can confirm whether its holder is still blocking the step.
+pub(crate) fn write_wait(db: &Connection, task: &str) -> CoreResult<Option<(i64, i64, Value)>> {
+    let notice: Option<(i64, i64, String)> = db.query_row(
+        "SELECT id,CAST(strftime('%s',created_at) AS INTEGER),payload_json
+         FROM runtime_events WHERE task_id=?1 AND type='NATIVE_WRITE_CONFLICT_WAITING'
+         AND id>coalesce((SELECT max(id) FROM runtime_events WHERE task_id=?1 AND type IN
+             ('PLAN_ACCEPTED','USER_STEERING','USER_ANSWER_RECEIVED','ASSIGNMENT_CREATED','NATIVE_WRITE_CONFLICT_WAIT_ENDED')),0)
+         ORDER BY id DESC LIMIT 1",
+        [task],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    ).optional()?;
+    notice
+        .map(|(id, at, payload)| Ok((id, at, serde_json::from_str(&payload)?)))
+        .transpose()
+}
+
+pub(crate) fn same_write_holder(a: &Value, b: &Value) -> bool {
+    [
+        "node",
+        "holder_task",
+        "holder_node",
+        "holder_assignment",
+        "reason",
+        "paths",
+        "access_request",
+        "sprint_settlement",
+    ]
+    .iter()
+    .all(|key| a[*key] == b[*key])
+}
+
+fn monitored_wait(db: &Connection, task: &str) -> CoreResult<Option<(i64, i64, Value)>> {
+    let (state, revision) = domain::task_tx(db, task)?;
+    if !matches!(
+        state,
+        TaskState::Executing | TaskState::Reviewing | TaskState::Verifying
+    ) {
+        return Ok(None);
+    }
+    if let Some((id, at, notice)) = write_wait(db, task)? {
+        if let Some(current) = super::admission::write_blocker_tx(db, task)?
+            .filter(|current| same_write_holder(&notice, current))
+        {
+            return Ok(Some((
+                id,
+                at,
+                json!({"kind": "write_lease", "blocker": current}),
+            )));
+        }
+    }
+    if state == TaskState::Executing {
+        if let Some(wait) = super::waits::dependency::without_executor(db, task, revision)? {
+            if let Some(id) = wait["event_id"].as_i64() {
+                let at = db.query_row(
+                    "SELECT CAST(strftime('%s',created_at) AS INTEGER) FROM runtime_events WHERE id=?",
+                    [id],
+                    |r| r.get(0),
+                )?;
+                return Ok(Some((
+                    id,
+                    at,
+                    json!({"kind": "dependency", "blocker": {
+                        "node": wait["node_id"], "producer": wait["producer"],
+                        "producer_status": wait["producer_status"], "wait_id": wait["wait_id"],
+                    }}),
+                )));
+            }
+        }
+    }
+    Ok(None)
+}
+
+pub(crate) fn stale_wait(db: &Connection, task: &str, now: i64) -> CoreResult<Option<Value>> {
+    let Some((id, at, mut wait)) = monitored_wait(db, task)? else {
+        return Ok(None);
+    };
+    let age = now.saturating_sub(at);
+    if age < IDLE_SECS {
+        return Ok(None);
+    }
+    wait["next_step"] = json!(if wait["kind"] == "write_lease" {
+        "Continue independent work. The runtime rechecks write availability after the holder releases its reservation."
+    } else {
+        "Identify a producer or a check of the current state. The dependent step requires an accepted result."
+    });
+    wait["source_event"] = json!(id);
+    wait["wait_seconds"] = json!(age);
+    Ok(Some(wait))
+}
+
+/// When to recheck a blocker that has not released. A report is advisory and
+/// does not contend with the driver's ordinary admission and dependency decisions.
+pub fn wait_recheck(db: &Connection, task: &str, now: i64) -> CoreResult<(Option<i64>, bool)> {
+    let Some((id, at, _)) = monitored_wait(db, task)? else {
+        return Ok((None, false));
+    };
+    let remaining = at.saturating_add(IDLE_SECS).saturating_sub(now);
+    let reported: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=? AND type=?
+           AND json_extract(payload_json,'$.source_event')=?)",
+        (task, STALE_WAIT_EVENT, id),
+        |r| r.get(0),
+    )?;
+    Ok((
+        Some(if remaining > 0 {
+            remaining.min(WAIT_RECHECK_SECS)
+        } else {
+            WAIT_RECHECK_SECS
+        }),
+        remaining <= 0 && !reported,
+    ))
+}
+
+pub fn record_wait_tx(db: &Transaction<'_>, task: &str, now: i64) -> CoreResult<()> {
+    if wait_recheck(db, task, now)?.1 {
+        if let Some(wait) = stale_wait(db, task, now)? {
+            event_tx(db, task, STALE_WAIT_EVENT, wait)?;
+        }
+    }
+    Ok(())
 }
 
 /// The registered wait that keeps the task quiet, if any.
@@ -100,16 +229,12 @@ pub fn registered_wait(db: &Connection, task: &str) -> CoreResult<Option<&'stati
     {
         return Ok(Some("worker_wait"));
     }
-    let write_wait: bool = db.query_row(
-        "SELECT coalesce((SELECT type='NATIVE_WRITE_CONFLICT_WAITING' FROM runtime_events
-           WHERE task_id=? AND type IN ('PLAN_ACCEPTED','USER_STEERING','USER_ANSWER_RECEIVED',
-             'ASSIGNMENT_CREATED','NATIVE_WRITE_CONFLICT_WAIT_ENDED','NATIVE_WRITE_CONFLICT_WAITING')
-           ORDER BY id DESC LIMIT 1),0)",
-        [task],
-        |r| r.get(0),
-    )?;
-    if write_wait {
-        return Ok(Some("write_lease"));
+    if let Some((_, _, notice)) = write_wait(db, task)? {
+        if super::admission::write_blocker_tx(db, task)?
+            .is_some_and(|current| same_write_holder(&notice, &current))
+        {
+            return Ok(Some("write_lease"));
+        }
     }
     // A completed copy whose files wait for a named, still-active holder: the holder's
     // release wakes the driver, which retries the transfer.
@@ -117,6 +242,22 @@ pub fn registered_wait(db: &Connection, task: &str) -> CoreResult<Option<&'stati
         return Ok(Some("integration_wait"));
     }
     Ok(None)
+}
+
+fn released_dependency(db: &Connection, task: &str) -> CoreResult<bool> {
+    let source: Option<i64> = db
+        .query_row(
+            "SELECT json_extract(payload_json,'$.source_event') FROM runtime_events
+         WHERE task_id=?1 AND type=?2 AND json_extract(payload_json,'$.kind')='dependency'
+         ORDER BY id DESC LIMIT 1",
+            (task, STALE_WAIT_EVENT),
+            |row| row.get(0),
+        )
+        .optional()?;
+    match source {
+        Some(id) => super::waits::dependency::ready_after_report(db, task, id),
+        None => Ok(false),
+    }
 }
 
 /// Whether the task is due for the watchdog, from stored facts only.
@@ -148,7 +289,17 @@ pub fn check(db: &Connection, task: &str, now: i64) -> CoreResult<Check> {
         return Ok(Check::Quiet("no_events"));
     };
     let idle = (now - progress_at).max(0);
-    if idle < IDLE_SECS {
+    // A driver may have missed the holder's release. Do not spend the ordinary
+    // idle grace once the admission read confirms the retained notice is obsolete.
+    let changed_write_holder = if let Some((_, _, notice)) = write_wait(db, task)? {
+        super::admission::write_blocker_tx(db, task)?
+            .is_none_or(|current| !same_write_holder(&notice, &current))
+    } else {
+        false
+    };
+    let released_dependency =
+        idle < IDLE_SECS && state == TaskState::Executing && released_dependency(db, task)?;
+    if idle < IDLE_SECS && !changed_write_holder && !released_dependency {
         return Ok(Check::NotBefore(IDLE_SECS - idle));
     }
     let attempts: i64 = db.query_row(

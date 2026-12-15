@@ -373,7 +373,9 @@ fn protected(path: &Path, state: &Path) -> bool {
         .any(|p| path.starts_with(Path::new(&p)))
 }
 pub(crate) fn admission(state: &Path) -> Result<Lock> {
-    let guard = Lock::new(state, "maintenance.lock")?;
+    // Admissions only inspect update state. A package change still requires
+    // exclusive access until every in-flight admission has finished.
+    let guard = Lock::shared(state, "maintenance.lock")?;
     let base = state.join("maintenance");
     if base.try_exists()? {
         for (n, entry) in fs::read_dir(base)?.enumerate() {
@@ -1100,7 +1102,13 @@ mod tests {
             "done"
         );
         assert!(destination.join(".git").is_dir());
-        assert!(admission(&state).is_ok());
+        let one = admission(&state).unwrap();
+        let two = admission(&state).unwrap();
+        assert!(Lock::try_new(&state, "maintenance.lock").unwrap().is_none());
+        drop(one);
+        assert!(Lock::try_new(&state, "maintenance.lock").unwrap().is_none());
+        drop(two);
+        assert!(Lock::try_new(&state, "maintenance.lock").unwrap().is_some());
         let install = folder(&state, &"a".repeat(32)).unwrap();
         save(&install, json!({"kind":"install","phase":"unknown"})).unwrap();
         assert_eq!(admission(&state).err().unwrap().code, "maintenance_busy");

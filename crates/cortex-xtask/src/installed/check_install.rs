@@ -6,6 +6,8 @@ use super::seed_large::rpc;
 use super::util::*;
 use super::Cli;
 use crate::json::{Res, Value};
+use std::collections::BTreeMap;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
@@ -27,6 +29,119 @@ fn package_channel(package: &str) -> Res<Channel> {
         "cortex-workspace-dev" => Channel::new("dev"),
         _ => Err("unsupported installed package".into()),
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct StoreFingerprint {
+    anchor: String,
+    database: String,
+    generation_files: BTreeMap<PathBuf, String>,
+}
+
+fn store_fingerprint(anchor: &Path, database: &Path) -> Res<StoreFingerprint> {
+    let uid = database
+        .symlink_metadata()
+        .map_err(|e| e.to_string())?
+        .uid();
+    let generation_files =
+        match super::native::query_disk(database, "PRAGMA user_version;")?.as_str() {
+            "12" => BTreeMap::new(),
+            "13" => {
+                let generation = super::native::query_disk(
+                    database,
+                    "SELECT generation FROM file_state_marker WHERE singleton=1;",
+                )?;
+                generation_fingerprint(
+                    database.parent().ok_or("missing fixture store directory")?,
+                    &generation,
+                    uid,
+                )?
+            }
+            _ => return Err("unsupported fixture store format".into()),
+        };
+    Ok(StoreFingerprint {
+        anchor: sha_file(anchor)?,
+        database: sha_file(database)?,
+        generation_files,
+    })
+}
+
+fn is_hex_id(value: &str, length: usize) -> bool {
+    value.len() == length
+        && value
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn generation_fingerprint(
+    store: &Path,
+    generation: &str,
+    uid: u32,
+) -> Res<BTreeMap<PathBuf, String>> {
+    require(
+        is_hex_id(generation, 32),
+        "invalid fixture store generation",
+    )?;
+    let base = store.join("file-state");
+    let directory = base.join(generation);
+    for path in [&base, &directory] {
+        let metadata = path.symlink_metadata().map_err(|e| e.to_string())?;
+        require(
+            metadata.is_dir() && metadata.uid() == uid && metadata.mode() & 0o077 == 0,
+            "unsafe fixture file-state directory",
+        )?;
+    }
+
+    // The smoke user has already opened the bound store. Compare the exact
+    // selected generation, including every segment, after package operations.
+    let mut files = vec![directory.join("head"), directory.join("transactions.jsonl")];
+    for entry in directory.read_dir().map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let file_name = entry.file_name();
+        let name = file_name.to_str();
+        if name.is_some_and(|name| {
+            name.strip_prefix("task-")
+                .and_then(|id| id.strip_suffix(".jsonl"))
+                .is_some_and(|id| is_hex_id(id, 64))
+        }) {
+            files.push(entry.path());
+        } else if let Some(name) = name {
+            if name.starts_with("slot-") {
+                // In-flight slot writes are disposable. Only the exact durable
+                // sequence form is part of the selected generation snapshot.
+                if name.strip_prefix("slot-").is_some_and(|seq| {
+                    seq.len() == 20
+                        && seq.bytes().all(|b| b.is_ascii_digit())
+                        && seq != "00000000000000000000"
+                }) {
+                    files.push(entry.path());
+                } else if name
+                    .strip_prefix("slot-")
+                    .and_then(|tail| tail.strip_suffix(".next"))
+                    .is_some_and(|task| is_hex_id(task, 64))
+                {
+                    // Private temporary slot for an in-progress task.
+                } else {
+                    return Err("invalid fixture file-state slot name".into());
+                }
+            }
+        }
+    }
+    files
+        .into_iter()
+        .map(|path| {
+            let metadata = path.symlink_metadata().map_err(|e| e.to_string())?;
+            require(
+                metadata.is_file()
+                    && metadata.uid() == uid
+                    && metadata.nlink() == 1
+                    && metadata.mode() & 0o077 == 0,
+                "unsafe fixture file-state file",
+            )?;
+            let digest = sha_file(&path)?;
+            Ok((path, digest))
+        })
+        .collect()
 }
 
 /// Host: only archives and this reviewed tool enter the container. No checkout, user home,
@@ -389,11 +504,11 @@ pub fn container(package: &str) -> Res<()> {
         let project = home.join("project");
         let anchor = channel.store_anchor(&project);
         let store = channel.store_db(home, &project)?;
-        let before = (sha_file(&anchor)?, sha_file(&store)?);
+        let before = store_fingerprint(&anchor, &store)?;
         long(&["apt-get", "remove", "-y", package])?;
         require(
             channel.store_db(home, &project)? == store
-                && (sha_file(&anchor)?, sha_file(&store)?) == before,
+                && store_fingerprint(&anchor, &store)? == before,
             "removal changed the user store",
         )?;
         require(
@@ -425,7 +540,7 @@ pub fn container(package: &str) -> Res<()> {
         )?;
         require(
             channel.store_db(home, &project)? == store
-                && (sha_file(&anchor)?, sha_file(&store)?) == before,
+                && store_fingerprint(&anchor, &store)? == before,
             "upgrade changed the user store",
         )?;
         outcome("upgrade_to_bundled_shape", "passed", vec![]);
@@ -441,4 +556,85 @@ pub fn container(package: &str) -> Res<()> {
     })();
     stop(&mut manager);
     steps
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, os::unix::fs::symlink};
+
+    #[test]
+    fn preservation_fingerprint_covers_the_selected_generation_files() {
+        let scratch = crate::proc::TempDir::new("installed-preservation-").unwrap();
+        let generation = "abcd".repeat(8);
+        let base = scratch.0.join("file-state");
+        let directory = base.join(&generation);
+        fs::create_dir_all(&directory).unwrap();
+        for path in [&base, &directory] {
+            chmod(path, 0o700).unwrap();
+        }
+        let uid = directory.metadata().unwrap().uid();
+        let log = directory.join("transactions.jsonl");
+        let head = directory.join("head");
+        let segment = directory.join(format!("task-{}.jsonl", "abcd".repeat(16)));
+        let slot = directory.join(format!("slot-{:020}", 7));
+        let temporary = directory.join(format!("slot-{}.next", "ef".repeat(32)));
+        let files = [&log, &head, &segment, &slot];
+        for path in files {
+            let contents = if *path == head {
+                "{\"sequence\":1,\"offset\":0,\"digest\":[]}\n"
+            } else {
+                "original"
+            };
+            fs::write(path, contents).unwrap();
+            chmod(path, 0o600).unwrap();
+        }
+        fs::write(&temporary, "temporary").unwrap();
+        chmod(&temporary, 0o600).unwrap();
+
+        let baseline = generation_fingerprint(&scratch.0, &generation, uid).unwrap();
+        assert_eq!(baseline.len(), files.len());
+        fs::write(&head, "{\"sequence\":1,\"offset\":0,\"digest\":[],\"slots\":true}\n")
+            .unwrap();
+        assert_ne!(
+            generation_fingerprint(&scratch.0, &generation, uid).unwrap(),
+            baseline,
+            "adding slots:true to head must change the exact fingerprint"
+        );
+        fs::write(&head, "{\"sequence\":1,\"offset\":0,\"digest\":[]}\n").unwrap();
+        fs::write(&temporary, "different temporary bytes").unwrap();
+        assert_eq!(
+            generation_fingerprint(&scratch.0, &generation, uid).unwrap(),
+            baseline
+        );
+        for path in files {
+            let changed = if *path == head {
+                "{\"sequence\":2,\"offset\":0,\"digest\":[]}\n"
+            } else {
+                "changed"
+            };
+            fs::write(path, changed).unwrap();
+            assert_ne!(
+                generation_fingerprint(&scratch.0, &generation, uid).unwrap(),
+                baseline
+            );
+            let original = if *path == head {
+                "{\"sequence\":1,\"offset\":0,\"digest\":[]}\n"
+            } else {
+                "original"
+            };
+            fs::write(path, original).unwrap();
+        }
+        fs::remove_file(&segment).unwrap();
+        assert_ne!(
+            generation_fingerprint(&scratch.0, &generation, uid).unwrap(),
+            baseline
+        );
+        symlink(&log, &segment).unwrap();
+        assert!(generation_fingerprint(&scratch.0, &generation, uid).is_err());
+        fs::remove_file(&segment).unwrap();
+        fs::remove_file(&head).unwrap();
+        assert!(generation_fingerprint(&scratch.0, &generation, uid).is_err());
+        assert!(generation_fingerprint(&scratch.0, "../other", uid).is_err());
+    }
 }

@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeSet;
 mod outcome_source;
 pub(crate) mod recovery_execution;
+pub use recovery_execution::{record_execution_inputs_tx, reopened_execution, ReopenedManifest};
 mod service_order;
 const CONSULTATION: &str = "_consultation";
 const RESERVED_ROLES: [&str; 3] = ["code-reviewer", "build-verification", "senior-consultant"];
@@ -294,6 +295,17 @@ pub const ROUTING_FIELDS: [&str; 5] = [
     "model",
     "model_reason",
 ];
+
+/// Whether the coordinator explicitly requested pipelined reviews of completed
+/// execution nodes while sibling nodes are still running. Final independent
+/// review is always required and does not consult this switch.
+pub fn intermediate_reviews_enabled(plan: &Value) -> bool {
+    plan.get("review_policy")
+        .and_then(Value::as_object)
+        .and_then(|policy| policy.get("intermediate"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
 /// Routing view of a node: a planned node's own entry, or the routing recorded for
 /// a runtime-created node (fix, review). Unknown nodes route with defaults.
 pub fn node_routing(plan: &Value, node: &str) -> Value {
@@ -1104,6 +1116,19 @@ fn require_verification_order(
 
 #[cfg(test)]
 #[test]
+fn intermediate_reviews_are_explicitly_coordinator_selected() {
+    assert!(!intermediate_reviews_enabled(
+        &serde_json::json!({"tasks": []})
+    ));
+    assert!(!intermediate_reviews_enabled(
+        &serde_json::json!({"review_policy": {"intermediate": false}})
+    ));
+    assert!(intermediate_reviews_enabled(
+        &serde_json::json!({"review_policy": {"intermediate": true}})
+    ));
+}
+
+#[test]
 fn legacy_verification_order_inherits_accepted_provenance_across_unmarked_amendments() {
     let db = Connection::open_in_memory().unwrap();
     db.execute_batch("CREATE TABLE runtime_events(id INTEGER PRIMARY KEY, task_id TEXT, actor TEXT, type TEXT, payload_json TEXT);").unwrap();
@@ -1159,6 +1184,21 @@ fn review_complexity_preserves_highest_plan_task() {
         "normal"
     );
     assert_eq!(review_complexity(&json!([])), "normal");
+}
+
+#[test]
+fn steerable_plan_retains_coordinator_execution_controls() {
+    let stored = json!({
+        "tasks": [],
+        "verification": [],
+        "execution_mode": "collaborative",
+        "runtime_fusion": false,
+        "review_policy": {"intermediate": true}
+    });
+    let editable = steerable_plan(&stored).unwrap();
+    assert_eq!(editable["execution_mode"], "collaborative");
+    assert_eq!(editable["runtime_fusion"], false);
+    assert_eq!(editable["review_policy"]["intermediate"], true);
 }
 /// The ids of `plan`'s outcome entries that carry no statement and name no outcome
 /// of the plan in force (`plan_outcome_statement_required`).
@@ -1509,11 +1549,39 @@ pub fn validate(plan: &Value) -> CoreResult<Value> {
 /// Check the exact worker scopes the runtime will accept, including any
 /// authenticated Finish handoff. Admission repeats the check in the writer.
 pub fn validate_submission(db: &Connection, task: &str, plan: &Value) -> CoreResult<Value> {
-    let mut carried = carried_plan(db, task, plan)?;
+    validate_observed_submission(db, task, plan, None)
+}
+
+pub fn validate_observed_submission(
+    db: &Connection,
+    task: &str,
+    plan: &Value,
+    manifest: Option<&ReopenedManifest>,
+) -> CoreResult<Value> {
+    let inputs = recovery_execution::compare(db, task, manifest)?;
+    validate_compared_submission(db, task, plan, &inputs)
+}
+
+fn validate_compared_submission(
+    db: &Connection,
+    task: &str,
+    plan: &Value,
+    inputs: &recovery_execution::Comparison,
+) -> CoreResult<Value> {
+    let previous = plan_in_force(db, task)?;
+    let mut carried = carry_outcomes(previous.as_ref(), plan)?;
     let finish = service_order::restore(db, task, &mut carried)?;
-    super::sprint_planning::validate_plan(db, task, &carried, |p| {
+    if let Some(previous) = previous.as_ref() {
+        recovery_execution::restore(db, task, previous, &mut carried, inputs)?;
+    }
+    let canonical = super::sprint_planning::validate_plan(db, task, &carried, |p| {
         validate_inner(p, false, None, finish)
-    })
+    })?;
+    if let Some(previous) = previous.as_ref().filter(|_| !inputs.unknown.is_empty()) {
+        let (_, revision) = domain::task_tx(db, task)?;
+        recovery_execution::require_comparable(db, task, revision, previous, &canonical, inputs)?;
+    }
+    Ok(canonical)
 }
 
 /// A tool requirement narrows who can do the work. It never grants access.
@@ -1617,6 +1685,19 @@ fn validate_inner(
             return refuse("invalid_plan_missing_piece");
         }
     }
+    if obj
+        .get("runtime_fusion")
+        .is_some_and(|value| !value.is_boolean())
+    {
+        return refuse("invalid_plan_fields");
+    }
+    if obj.get("execution_mode").is_some_and(|value| {
+        value
+            .as_str()
+            .is_none_or(|mode| !matches!(mode, "fast" | "collaborative" | "deep"))
+    }) {
+        return refuse("invalid_plan_fields");
+    }
     if !obj.contains_key("tasks")
         || (!obj.contains_key("verification") && !answer)
         || obj.keys().any(|k| {
@@ -1627,14 +1708,32 @@ fn validate_inner(
                 "missing_piece",
                 "outcomes",
                 "verification_requires_outcomes",
+                "review_policy",
                 super::scope_reduction::CHECK_BINDINGS,
                 "private_handoff_review",
                 CARRIED,
+                // Explicit coordinator opt-in for the legacy runtime node
+                // fusion optimisation.  The runtime must preserve the graph
+                // submitted by the coordinator by default.
+                "runtime_fusion",
+                "execution_mode",
             ]
             .contains(&k.as_str())
         })
     {
         return refuse("invalid_plan_fields");
+    }
+    if let Some(policy) = obj.get("review_policy") {
+        let Some(policy) = policy.as_object() else {
+            return refuse("invalid_review_policy");
+        };
+        if policy.keys().any(|key| key != "intermediate")
+            || policy
+                .get("intermediate")
+                .is_some_and(|value| !value.is_boolean())
+        {
+            return refuse("invalid_review_policy");
+        }
     }
     super::review::private_handoff::validate_plan(plan)?;
     // Preserve the existing refusal precedence (syntax, compound, trivial), while
@@ -1721,12 +1820,20 @@ fn validate_inner(
                 "test_first_baseline",
                 "isolate",
                 "context",
+                // Optional coordinator ordering hint. Lower values run first.
+                "priority",
             ]
             .contains(&k.as_str())
         }) {
             return refuse("invalid_plan_node");
         }
         if n.get("read_only").is_some_and(|v| !v.is_boolean()) {
+            return refuse("invalid_plan_node");
+        }
+        if n.get("priority").is_some_and(|v| {
+            v.as_i64()
+                .is_none_or(|priority| !(0..=1_000_000).contains(&priority))
+        }) {
             return refuse("invalid_plan_node");
         }
         // Additive coordinator marker that keeps this node out of runtime node fusion.
@@ -1865,6 +1972,15 @@ fn validate_inner(
     let ids = validate_outcomes(plan, allow_legacy_verification, finish_handoff)?;
     super::scope_reduction::validate_bindings(plan, &ids)?;
     super::outcome_readiness::validate_plan(plan)?;
+    if !intermediate_reviews_enabled(plan)
+        && plan["outcomes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|o| o.get("ready_action").is_some())
+    {
+        return refuse("invalid_review_policy");
+    }
     // Prerequisites form a set. Reordering their IDs preserves the plan digest
     // and the locked verification contract during a later amendment.
     if let Some(inputs) = normalized
@@ -1925,7 +2041,13 @@ pub fn steerable_plan(stored: &Value) -> CoreResult<Value> {
         tasks.push(node);
     }
     let mut editable = json!({"tasks":tasks,"verification":stored["verification"]});
-    for key in ["deliverable", "missing_piece"] {
+    for key in [
+        "deliverable",
+        "missing_piece",
+        "runtime_fusion",
+        "execution_mode",
+        "review_policy",
+    ] {
         if let Some(value) = stored.get(key) {
             editable[key] = value.clone();
         }
@@ -2007,14 +2129,15 @@ pub fn locked_execution_nodes(
 }
 
 /// Validate the actual scheduler graph, including runtime-created fixes and
-/// review nodes absent from the editable plan.
-fn validate_amended_graph(
+/// review nodes absent from the editable plan. Overlay proposed edits before
+/// writing them, or read the transaction's current rows after a runtime amendment.
+pub(super) fn validate_amended_graph(
     db: &Transaction<'_>,
     task: &str,
     revision: i64,
-    prior: &[Value],
-    supplied: &[Value],
+    proposal: Option<(&[Value], &[Value])>,
 ) -> CoreResult<()> {
+    let (prior, supplied) = proposal.unwrap_or((&[], &[]));
     let mut graph: Vec<_> = scheduler::revision_nodes(db, task, revision)?
         .into_iter()
         .map(|(node, _)| node)
@@ -2159,6 +2282,19 @@ pub fn amend_active_tx(db: &Transaction<'_>, task: &str, args: &Value) -> CoreRe
     } else {
         args["plan"].clone()
     };
+    if !proposal.is_object() {
+        return refuse("invalid_plan_fields");
+    }
+    // Amendments keep the coordinator's declared execution boundary unless the
+    // coordinator explicitly changes it. Runtime inference must not silently
+    // change depth or re-enable node fusion during a partial edit.
+    for key in ["execution_mode", "runtime_fusion", "review_policy"] {
+        if proposal.get(key).is_none() {
+            if let Some(value) = old.get(key) {
+                proposal[key] = value.clone();
+            }
+        }
+    }
     // A full replacement that says nothing about carried outcomes keeps those of the
     // plan in force; an explicit empty list (or a task now delivering one) releases them.
     if proposal.is_object() && proposal.get(CARRIED).is_none() {
@@ -2312,8 +2448,13 @@ pub fn amend_active_tx(db: &Transaction<'_>, task: &str, args: &Value) -> CoreRe
             return refuse("active_plan_node_already_claimed");
         }
     }
-    validate_amended_graph(db, task, revision, prior, supplied)?;
-    let changes = json!({"added":added,"changed":changed,"cancelled":cancelled});
+    validate_amended_graph(db, task, revision, Some((prior, supplied)))?;
+    super::worker_retry::require_changed_route(
+        db,
+        task,
+        supplied.iter().filter(|node| !prior.contains(node)),
+    )?;
+    let mut changes = json!({"added":added,"changed":changed,"cancelled":cancelled});
     for id in cancelled {
         db.execute(
             "DELETE FROM runtime_nodes WHERE task_id=? AND revision=? AND node_id=?",
@@ -2386,6 +2527,11 @@ pub fn amend_active_tx(db: &Transaction<'_>, task: &str, args: &Value) -> CoreRe
             old[super::scope_reduction::CHECK_BINDINGS] = bindings.clone();
         }
     }
+    for key in ["execution_mode", "runtime_fusion", "review_policy"] {
+        if let Some(value) = next.get(key) {
+            old[key] = value.clone();
+        }
+    }
     old["tasks"] = next["tasks"].take();
     old["outcomes"] = next["outcomes"].take();
     if kept_carried.is_empty() {
@@ -2401,6 +2547,15 @@ pub fn amend_active_tx(db: &Transaction<'_>, task: &str, args: &Value) -> CoreRe
     if let Some(bindings) = next.get("typed_output_bindings") {
         old["typed_output_bindings"] = bindings.clone();
     }
+    super::outcome_readiness::invalidate_tx(
+        db,
+        task,
+        &original_plan,
+        args["source_request"].as_str().unwrap_or_default(),
+        &args["invalidate_outcomes"],
+        &mut old,
+        &mut changes,
+    )?;
     let updated = old.to_string();
     let digest = crate::digest(updated.as_bytes());
     if updated != raw {
@@ -2420,13 +2575,6 @@ pub fn amend_active_tx(db: &Transaction<'_>, task: &str, args: &Value) -> CoreRe
             event_tx(db, task, super::scope_reduction::APPLIED, scope)?;
         }
     }
-    super::outcome_readiness::invalidate_tx(
-        db,
-        task,
-        &original_plan,
-        args["source_request"].as_str().unwrap_or_default(),
-        &args["invalidate_outcomes"],
-    )?;
     let warnings = policy::plan_scope_warnings(db, task, &old)?;
     Ok(
         json!({"accepted":true,"revision":revision,"plan_digest":digest,"changed":updated!=raw,"nodes":changes,"scope_warnings":warnings}),
@@ -2590,12 +2738,25 @@ pub fn accept_routed_tx(
     plan: &Value,
     model_hints: &Value,
 ) -> CoreResult<Value> {
+    accept_observed_tx(db, task, actor, key, plan, model_hints, None)
+}
+
+pub fn accept_observed_tx(
+    db: &Transaction<'_>,
+    task: &str,
+    actor: &str,
+    key: &str,
+    plan: &Value,
+    model_hints: &Value,
+    manifest: Option<&ReopenedManifest>,
+) -> CoreResult<Value> {
     // A read-only sprint planning task's study names no commands: the runtime
     // verifies its deliverable, the submitted plan (see `sprint_planning`).
     // An id-only outcome entry keeps that outcome of the plan in force with its recorded
     // statement; the receipt still binds the plan exactly as submitted.
     request_tx(db, task, actor, key, "plan_submit", plan, || {
-        let mut canonical = validate_submission(db, task, plan)?;
+        let inputs = recovery_execution::compare(db, task, manifest)?;
+        let mut canonical = validate_compared_submission(db, task, plan, &inputs)?;
         let (state, revision) = domain::task_tx(db, task)?;
         if state != TaskState::Planning {
             return refuse("plan_not_expected");
@@ -2654,7 +2815,7 @@ pub fn accept_routed_tx(
         }
         // Required verification commands (failed checks, an approved stage that missed the
         // goal) are runtime-owned: a plan that leaves one out gets it appended, never refused.
-        // Step size belongs to the runtime: fold tiny same-role steps into coherent
+        // Only on coordinator opt-in, fold tiny same-role steps into coherent
         // deliverables before ownership binding. Nodes of the plan in force stay as
         // submitted so retained work keeps its node.
         let submitted_tasks = canonical["tasks"].clone();
@@ -2663,7 +2824,7 @@ pub fn accept_routed_tx(
         let ordinary_changes = canonical["deliverable"] != ANSWER
             && !super::sprint_planning::enabled(db, task)?
             && crate::deliverables::runtime_contract(db, task)?.is_none();
-        let merges = if ordinary_changes {
+        let merges = if ordinary_changes && canonical["runtime_fusion"] == true {
             let keep: BTreeSet<String> = plan_in_force(db, task)?
                 .iter()
                 .flat_map(|p| p["tasks"].as_array().cloned().unwrap_or_default())
@@ -2724,12 +2885,35 @@ pub fn accept_routed_tx(
         }
         let revision = revision + 1;
         let mut proposed = canonical["tasks"].as_array().unwrap().clone();
+        let retained = match &previous {
+            Some(previous) => {
+                recovery_execution::select(db, task, revision - 1, previous, &canonical, &inputs)?
+            }
+            None => Default::default(),
+        };
+        let pending = |node: &Value| {
+            node["id"]
+                .as_str()
+                .is_none_or(|id| !retained.contains_key(id))
+        };
+        // A step restored for its report must never turn into an unrequested
+        // dispatch if binding or normalization changed its eligibility.
+        if proposed.iter().any(|node| {
+            pending(node)
+                && !plan["tasks"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|n| n["id"] == node["id"])
+        }) {
+            return refuse("retained_execution_unbound");
+        }
         // A scenario that failed verification again owes a diagnosis before another fix
         // is chosen: a runtime-owned read-only diagnostic worker runs first and every task
         // of the plan waits on it (`diagnosis`). It never replaces the coordinator's tasks.
         let diagnosis = super::diagnosis::open(db, task)?;
         if let Some(open) = &diagnosis {
-            for n in &mut proposed {
+            for n in proposed.iter_mut().filter(|n| pending(n)) {
                 n["dependencies"]
                     .as_array_mut()
                     .unwrap()
@@ -2788,7 +2972,7 @@ pub fn accept_routed_tx(
                 packet.push(if let Some((sha,sequence))=metadata { json!({"report_id":report,"sha256":sha,"artifact_revision":sequence,"availability":"recorded"}) }
                         else { json!({"report_id":report,"availability":"unavailable"}) });
             }
-            for n in &mut proposed {
+            for n in proposed.iter_mut().filter(|n| pending(n)) {
                 n["dependencies"]
                     .as_array_mut()
                     .unwrap()
@@ -2806,17 +2990,15 @@ pub fn accept_routed_tx(
         // were inserted, including a runtime-added `_consultation` node.
         let mut stored = canonical.clone();
         stored["tasks"] = json!(proposed);
-        let retained = match previous {
-            Some(previous)
-                if previous["deliverable"] == ANSWER && stored["deliverable"] != ANSWER =>
-            {
-                Default::default()
-            }
-            Some(previous) => {
-                recovery_execution::select(db, task, revision - 1, &previous, &stored)?
-            }
-            None => Default::default(),
-        };
+        super::worker_retry::require_changed_route(
+            db,
+            task,
+            stored["tasks"].as_array().unwrap().iter().filter(|node| {
+                node["id"]
+                    .as_str()
+                    .is_some_and(|id| !retained.contains_key(id))
+            }),
+        )?;
         if !retained.is_empty() {
             stored[recovery_execution::KEY] = json!(retained
                 .iter()
@@ -2870,6 +3052,18 @@ pub fn accept_routed_tx(
         }
         let warnings = policy::plan_scope_warnings(db, task, &stored)?;
         let mut accepted = json!({"revision":revision,"plan":stored,"strategy":strategy,"outcome_order_contract":1});
+        if let Some(previous) = previous {
+            accepted["nodes"] = recovery_execution::changes(
+                db,
+                task,
+                revision - 1,
+                &previous,
+                &stored,
+                &retained,
+                &inputs,
+            )?;
+            inputs.record(db, task, revision - 1)?;
+        }
         if crate::deliverables::runtime_contract(db, task)?.is_some_and(|contract| {
             contract["consumes"]
                 .as_array()
@@ -2930,122 +3124,4 @@ pub fn accept_routed_tx(
         }
         Ok(reply)
     })
-}
-
-/// Recorded when the runtime pointed the coordinator at chained plan steps that
-/// could run in parallel (`plan_parallelism_available`). One hint per planning
-/// round: a resubmission that keeps the chain is accepted as the coordinator's
-/// decision.
-pub const PARALLELISM_HINTED: &str = "PLAN_PARALLELISM_HINTED";
-
-/// The dependency edges of a plan that serialize steps without a stated data
-/// dependency: the dependent and its writing prerequisite declare disjoint scopes
-/// (no path of one overlaps a path of the other) and the dependent does not read
-/// the prerequisite's report (`required_reports[].from_node`). A read-only
-/// prerequisite's report is its product, so an edge to it is always a data
-/// dependency. Edges to a step in `settled` (already completed and kept) delay
-/// nothing. Each entry is `{task, dependency, task_scope, dependency_scope}`.
-pub fn parallelism_diagnosis(plan: &Value, settled: &BTreeSet<String>) -> Vec<Value> {
-    let nodes: Vec<&Value> = plan["tasks"].as_array().into_iter().flatten().collect();
-    let scope = |node: &Value| -> Vec<String> {
-        node["scope"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .map(policy::canonical)
-            .collect()
-    };
-    let mut edges = Vec::new();
-    for node in &nodes {
-        let Some(id) = node["id"].as_str() else {
-            continue;
-        };
-        let reads: BTreeSet<&str> = node["required_reports"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|entry| entry["from_node"].as_str())
-            .collect();
-        for dependency in node["dependencies"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-        {
-            if settled.contains(dependency) || reads.contains(dependency) {
-                continue;
-            }
-            let Some(before) = nodes.iter().find(|n| n["id"] == dependency) else {
-                continue;
-            };
-            if policy::plan_node_read_only(before) {
-                continue;
-            }
-            let (theirs, ours) = (scope(before), scope(node));
-            if theirs.is_empty()
-                || ours.is_empty()
-                || theirs
-                    .iter()
-                    .any(|a| ours.iter().any(|b| policy::overlaps(a, b)))
-            {
-                continue;
-            }
-            edges.push(json!({"task":id,"dependency":dependency,
-                "task_scope":ours,"dependency_scope":theirs}));
-        }
-    }
-    edges
-}
-
-/// Push back once per planning round on a submitted plan that chains steps the
-/// runtime could run at the same time ([`parallelism_diagnosis`]). Returns the
-/// correctable refusal (nothing of the plan is recorded) after recording
-/// [`PARALLELISM_HINTED`]; `None` when the plan has no such edge, the round already
-/// had its hint, the task is not planning, or the plan is an answer plan.
-pub fn parallelism_pushback_tx(
-    db: &Transaction<'_>,
-    task: &str,
-    plan: &Value,
-) -> CoreResult<Option<Value>> {
-    let (state, revision) = domain::task_tx(db, task)?;
-    if state != TaskState::Planning || plan["deliverable"] == ANSWER {
-        return Ok(None);
-    }
-    let hinted: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=?1 AND type=?2
-           AND id>coalesce((SELECT max(id) FROM runtime_events
-               WHERE task_id=?1 AND type='PLAN_ACCEPTED'),0))",
-        (task, PARALLELISM_HINTED),
-        |r| r.get(0),
-    )?;
-    if hinted {
-        return Ok(None);
-    }
-    let settled: BTreeSet<String> = db
-        .prepare(
-            "SELECT node_id FROM runtime_nodes WHERE task_id=? AND revision=?
-               AND stage='execution' AND status='completed'",
-        )?
-        .query_map((task, revision), |r| r.get::<_, String>(0))?
-        .collect::<Result<_, _>>()?;
-    let edges = parallelism_diagnosis(plan, &settled);
-    if edges.is_empty() {
-        return Ok(None);
-    }
-    let pairs: Vec<Value> = edges
-        .iter()
-        .map(|e| json!({"task":e["task"],"dependency":e["dependency"]}))
-        .collect();
-    event_tx(
-        db,
-        task,
-        PARALLELISM_HINTED,
-        json!({"revision":revision,"edges":pairs}),
-    )?;
-    Ok(Some(json!({
-        "code":"plan_parallelism_available","recorded":false,"field":"plan.tasks.dependencies",
-        "could_run_in_parallel":pairs,"unexplained_dependencies":edges,
-        "message":"Nothing was recorded. Each listed task waits for a dependency that writes only paths outside the task's own scope, and the task does not read that dependency's report, so the two could run at the same time. Remove each dependency that is only an ordering preference so the steps run in parallel; keep a real input by naming the dependency's report in that task's required_reports (from_node), or keep the chain as it is. Submit the plan again now: this hint is given once, and the resubmitted plan is accepted with whatever dependencies it keeps."
-    })))
 }

@@ -1071,14 +1071,18 @@ impl crate::Service {
                     // Worker rows alone: the saved overlay, its Git facts, the folder
                     // observation and the result reviews are product facts a worker read
                     // never returns. The project/store binding is still enforced first.
-                    let bound = root.clone();
-                    // An owner read: it waits for the disk however long that takes.
-                    let check = tokio::task::spawn_blocking(move || {
-                        let _disk = cortex_core::io_priority::raised();
-                        let _waits = context::owner_read();
-                        task_facts::materialized(&bound, "").map_err(|e| failure(e.code))
-                    });
-                    check.await.map_err(|_| failure("machine_tool_failed"))??;
+                    // Reuse a live reader for the binding check. Opening another
+                    // projection here would replay every task on each worker poll.
+                    runtime
+                        .host
+                        .executor
+                        .read_store(move |store| {
+                            store.validate_live_binding(crate::native_runtime::key(&root)?)
+                        })
+                        .map_err(|e| failure(e.code()))?
+                        .await
+                        .map_err(|_| failure("machine_tool_failed"))?
+                        .map_err(|e| failure(e.code()))?;
                     if call.params["planDetail"] == true {
                         let plan = runtime
                             .owner_plan(call.project_id.as_deref().unwrap(), call.params)
@@ -1141,6 +1145,7 @@ impl crate::Service {
                     .then(|| tokio::spawn(task_facts::recent_observation(root.clone())));
                 let config = self.config.clone();
                 let scope = selected.clone();
+                let reader = runtime.host.executor.screen_reader();
                 let read = tokio::task::spawn_blocking(move || -> io::Result<Value> {
                     let _slot = slot;
                     // The owner's read runs at the session's disk priority, not the
@@ -1151,13 +1156,14 @@ impl crate::Service {
                         .enable_all()
                         .build()?;
                     runtime
-                        .block_on(task_facts::native_presented(
+                        .block_on(task_facts::native_presented_with_reader(
                             &root,
                             &config.state_dir,
                             &project,
                             &mut git::Git::for_service(&config).owner_read(),
                             defer,
                             scope.as_deref(),
+                            reader,
                         ))
                         .map_err(|e| failure(e.code))
                 });
@@ -1212,7 +1218,7 @@ impl crate::Service {
         // A server drafted in a project's editor is discovered against that project's registry.
         let scoped = PROJECT_OPERATIONS.contains(&call.op.as_str())
             || (call.op == "config.mcp.discover" && call.project_id.is_some());
-        let (root, projects, archive_runtime) = {
+        let (root, projects, archive_runtime, board_reader) = {
             let state = self.state.lock().await;
             let root = if scoped {
                 let id = call
@@ -1245,7 +1251,13 @@ impl crate::Service {
             } else {
                 None
             };
-            (root, projects, archive_runtime)
+            let board_reader = call
+                .project_id
+                .as_ref()
+                .filter(|_| call.op == "product.board")
+                .and_then(|id| state.native.get(id))
+                .and_then(|runtime| runtime.host.executor.screen_reader());
+            (root, projects, archive_runtime, board_reader)
         };
         if let Some(root) = &root {
             crate::project_guard::check(root)?;
@@ -1289,6 +1301,28 @@ impl crate::Service {
         };
         let background_fetch = call.op == "git" && call.params["action"] == "fetch_background";
         let sprint_link = call.op == "product.task" && call.params["action"] == "sprint";
+        // A newly saved draft can be on the board before its SQL row exists.
+        // Wait only for that draft, outside the machine lock and link slots.
+        // The link still validates editability in its own transaction.
+        if sprint_link {
+            if let (Some(project), Some(task)) =
+                (call.project_id.as_ref(), call.params["taskId"].as_str())
+            {
+                let executor = self
+                    .state
+                    .lock()
+                    .await
+                    .native
+                    .get(project)
+                    .map(|runtime| runtime.host.executor.clone());
+                if let Some(executor) = executor {
+                    tokio::time::timeout_at(deadline, executor.wait_draft_projection(task))
+                        .await
+                        .map_err(|_| failure("machine_busy"))?
+                        .map_err(|error| failure(error.code()))?;
+                }
+            }
+        }
         let slot = if background_fetch {
             match slots.try_acquire_owned() {
                 Ok(slot) => slot,
@@ -1368,6 +1402,8 @@ impl crate::Service {
                             } else if call.op == "product.task" && call.params["action"] == "archive" {
                                 let root = root.as_deref().ok_or_else(|| native::refuse("project_required", "Unknown project."))?;
                                 task_actions::run_archive(root, project, &state, &call.params, archive_runtime.as_ref()).await
+                            } else if call.op == "product.board" {
+                                native::board(root.as_deref(), project, &state, &config, board_reader).await
                             } else if probe {
                                 probes.probe(&config, call.project_id.is_some(), &call.params, deadline.into_std()).await
                             } else if call.op == "config.mcp.marketplace.install" {

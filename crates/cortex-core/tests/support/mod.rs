@@ -367,3 +367,38 @@ pub fn answer_delivery_input(
     assert!(!waits::answer_tx(db, task, &id, "Duplicate", "text", None)?);
     Ok(())
 }
+
+/// Drive the same authenticated decision and resume as the native coordinator.
+#[allow(dead_code)]
+pub fn authorize_review_repair(
+    db: &rusqlite::Transaction<'_>,
+    task: &str,
+) -> cortex_core::CoreResult<serde_json::Value> {
+    use cortex_core::lifecycle::automatic;
+    let pending = automatic::owed(db, task)?.expect("review decision");
+    assert_eq!(
+        pending.evidence["reason"],
+        "review_findings_require_coordinator"
+    );
+    let packet = &pending.evidence["review_recovery"];
+    assert!(
+        packet["report_ref"].is_string(),
+        "missing scoped review packet {packet}"
+    );
+    assert!(automatic::resume_tx(db, task, pending.event)?.is_none());
+    coordinator_selects_strategy(
+        db,
+        task,
+        "targeted_repair",
+        &format!(
+            "Assign the listed owners to verify this correction against the affected behavior. {}",
+            packet["findings"][0]["fix"].as_str().unwrap_or_default()
+        ),
+    )?;
+    let selected = automatic::owed(db, task)?.expect("selected repair");
+    assert_eq!(selected.evidence["strategy"], "targeted_repair");
+    let resumed = automatic::resume_tx(db, task, selected.event)?.expect("repair resumed");
+    assert_eq!(resumed["resume"], "execution");
+    assert!(automatic::resume_tx(db, task, selected.event)?.is_none());
+    Ok(packet.clone())
+}

@@ -3,7 +3,7 @@
 use super::journey::{outcome_pairs, J};
 use super::session::{outcome, stop, Stack};
 use crate::installed::util::*;
-use crate::json::{parse, Res};
+use crate::json::{canonical, parse, Res, Value};
 use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
@@ -333,6 +333,25 @@ pub(super) fn fixture_store(j: &J, project: &Path) -> Res<PathBuf> {
     }
 }
 
+const PEER_TEXT: &str = "Post-question coordinator text";
+const HISTORY_PREFIX: &str = "cortex-history-v1:";
+const STREAM_PREFIX: &str = "cortex-stream-v1:";
+const PEER_ROWS: usize = 4096;
+
+fn peer_body_matches(db: &Path, binding: &Value, raw: &str) -> Res<bool> {
+    let session = binding
+        .req("displaySessionId")?
+        .as_str()
+        .ok_or("invalid fixture display session")?;
+    let sequence = binding
+        .req("sourceSequence")?
+        .as_i64()
+        .ok_or("invalid fixture source sequence")?;
+    let body =
+        crate::installed::native::read_history(db, session, sequence, "text", raw.to_owned())?;
+    Ok(body.ends_with(PEER_TEXT))
+}
+
 fn peer_binding(j: &mut J, db: &Path) -> Res<String> {
     let route = j.path()?;
     let task = route.rsplit('/').next().unwrap_or_default();
@@ -342,25 +361,52 @@ fn peer_binding(j: &mut J, db: &Path) -> Res<String> {
             && task[3..].bytes().all(|b| b.is_ascii_hexdigit()),
         "invalid fixture task binding",
     )?;
-    // Query only the disposable project, read-only, after the real question appeared.
-    let binding = crate::installed::native::query(
+    // Keep this evidence independent of the desktop reply and measured service
+    // traffic. Query only the disposable project after the question appeared.
+    let candidates = crate::installed::native::query(
         db,
         &format!(
-            "SELECT json_group_array(json_object('taskId', w.task_id, 'projectId', w.project_id, 'executionId', e.execution_id,
+            "SELECT json_group_array(json(candidate)) FROM (SELECT json_object(
+            'binding',json_object('taskId', w.task_id, 'projectId', w.project_id, 'executionId', e.execution_id,
             'runtimeTaskId', e.runtime_task_id, 'attemptId', d.attempt_id,
             'sessionId', d.engine_session_ref, 'displaySessionId', h.session_id,
-            'sourceSequence', h.seq))
+            'sourceSequence', h.seq),
+            'storedText',CASE WHEN h.text GLOB char(30)||'{HISTORY_PREFIX}*'
+                    OR h.text GLOB char(30)||'{STREAM_PREFIX}*'
+              THEN substr(h.text,1,257) ELSE substr(h.text,-length('{PEER_TEXT}')) END
+            ) AS candidate
          FROM workspace_tasks w JOIN workspace_executions e ON e.execution_id=w.execution_id
          JOIN delegation_provisioning d ON d.task_id=e.runtime_task_id
          JOIN host_transcript h ON h.session_id=e.acp_session_id AND h.kind='agent_message'
-           AND h.text LIKE '%Post-question coordinator text'
+           AND (h.text LIKE '%{PEER_TEXT}' OR h.text GLOB char(30)||'{HISTORY_PREFIX}*'
+             OR h.text GLOB char(30)||'{STREAM_PREFIX}*')
            AND substr(h.message_id, 1, length(d.attempt_id)+1)=d.attempt_id||':'
          WHERE w.task_id='{task}' AND d.role_id='orchestrator'
            AND (SELECT count(*) FROM workspace_executions)=1
-           AND (SELECT count(*) FROM runtime_tasks)=1"
+           AND (SELECT count(*) FROM runtime_tasks)=1 LIMIT {})",
+            PEER_ROWS + 1,
         ),
     )?;
-    Ok(binding)
+    let candidates = parse(&candidates)?;
+    let candidates = candidates
+        .as_arr()
+        .ok_or("invalid fixture history candidates")?;
+    require(
+        candidates.len() <= PEER_ROWS,
+        "too many fixture history candidates",
+    )?;
+    let mut bindings = Vec::new();
+    for candidate in candidates {
+        let binding = candidate.req("binding")?;
+        let raw = candidate
+            .req("storedText")?
+            .as_str()
+            .ok_or("invalid fixture history row")?;
+        if peer_body_matches(db, binding, raw)? {
+            bindings.push(binding.clone());
+        }
+    }
+    canonical(&arr(bindings))
 }
 
 pub(super) fn finish(j: &mut J, baseline_db: Option<&Path>) -> Res<()> {
@@ -410,4 +456,220 @@ pub(super) fn finish(j: &mut J, baseline_db: Option<&Path>) -> Res<()> {
         outcome_pairs(&evidence),
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        fs,
+        os::unix::fs::{DirBuilderExt, PermissionsExt},
+    };
+
+    #[test]
+    fn peer_marker_matches_the_verified_transcript_body() {
+        let scratch = crate::proc::TempDir::new("peer-history").unwrap();
+        fs::set_permissions(&scratch.0, fs::Permissions::from_mode(0o700)).unwrap();
+        let database = scratch.0.join("cortex.sqlite3");
+        drop(rusqlite::Connection::open(&database).unwrap());
+        let journal = scratch.0.join("history-jsonl");
+        fs::DirBuilder::new().mode(0o700).create(&journal).unwrap();
+        let session = "display";
+        let binding = obj(vec![
+            ("displaySessionId", s(session)),
+            ("sourceSequence", n(3)),
+        ]);
+        assert!(peer_body_matches(&database, &binding, PEER_TEXT).unwrap());
+        assert!(!peer_body_matches(&database, &binding, "Different text.").unwrap());
+        let stream = journal.join(format!("{}.jsonl", sha_bytes(session.as_bytes())));
+        let record = format!(
+            "{}\n",
+            canonical(&obj(vec![
+                ("session", s(session)),
+                ("seq", n(3)),
+                ("kind", s("text")),
+                ("body", s(PEER_TEXT)),
+            ]))
+            .unwrap()
+        );
+        let older_line = "{}\n";
+        let pointer = format!(
+            "\u{1e}{HISTORY_PREFIX}[{},{},\"{}\"]",
+            older_line.len(),
+            record.len(),
+            sha_bytes(record.as_bytes())
+        );
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&stream)
+            .unwrap();
+        file.write_all(older_line.as_bytes()).unwrap();
+        file.write_all(record.as_bytes()).unwrap();
+        assert!(peer_body_matches(&database, &binding, &pointer).unwrap());
+
+        let mut rebound = binding.clone();
+        rebound.set("sourceSequence", n(4));
+        assert!(peer_body_matches(&database, &rebound, &pointer).is_err());
+        fs::write(
+            &stream,
+            format!(
+                "{older_line}{}",
+                record.replace("coordinator", "Coordinator")
+            ),
+        )
+        .unwrap();
+        assert!(peer_body_matches(&database, &binding, &pointer).is_err());
+
+        let stream_session = "live-display";
+        let stream_binding = obj(vec![
+            ("displaySessionId", s(stream_session)),
+            ("sourceSequence", n(8)),
+        ]);
+        let stream_path = journal.join(format!(
+            "{}.jsonl",
+            sha_bytes(&[b"agent_message\0".as_slice(), stream_session.as_bytes()].concat())
+        ));
+        let stream_id = "attempt:message-8";
+        let stream_time = "2026-12-15T12:00:00Z";
+        let stream_checksum = sha_bytes(
+            canonical(&Value::Arr(vec![
+                s(stream_session),
+                n(8),
+                s("agent_message"),
+                s(stream_id),
+                s(stream_time),
+                s(PEER_TEXT),
+            ]))
+            .unwrap()
+            .as_bytes(),
+        );
+        let stream_record = format!(
+            "{}\n",
+            canonical(&obj(vec![
+                ("session", s(stream_session)),
+                ("seq", n(8)),
+                ("kind", s("agent_message")),
+                ("message_id", s(stream_id)),
+                ("created_at", s(stream_time)),
+                ("body", s(PEER_TEXT)),
+                ("checksum", s(&stream_checksum)),
+            ]))
+            .unwrap()
+        );
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&stream_path)
+            .unwrap()
+            .write_all(stream_record.as_bytes())
+            .unwrap();
+        let stream_pointer = format!(
+            "\u{1e}{STREAM_PREFIX}[0,{},\"{}\"]",
+            stream_record.len(),
+            sha_bytes(stream_record.as_bytes())
+        );
+        assert!(peer_body_matches(&database, &stream_binding, &stream_pointer).unwrap());
+
+        let mut rebound_stream = stream_binding.clone();
+        rebound_stream.set("sourceSequence", n(9));
+        assert!(peer_body_matches(&database, &rebound_stream, &stream_pointer).is_err());
+
+        let chunk_session = "chunked-display";
+        let chunk_binding = obj(vec![
+            ("displaySessionId", s(chunk_session)),
+            ("sourceSequence", n(11)),
+        ]);
+        let chunk_path = journal.join(format!(
+            "{}.jsonl",
+            sha_bytes(&[b"agent_message\0".as_slice(), chunk_session.as_bytes()].concat())
+        ));
+        let chunk_id = "attempt:message-11";
+        let chunk_time = "2026-12-15T12:01:00Z";
+        let first_body = "Post-question ";
+        let first_checksum = sha_bytes(
+            canonical(&Value::Arr(vec![
+                s(chunk_session),
+                n(11),
+                s("agent_message"),
+                s(chunk_id),
+                s(chunk_time),
+                s(first_body),
+            ]))
+            .unwrap()
+            .as_bytes(),
+        );
+        let first = format!(
+            "{}\n",
+            canonical(&obj(vec![
+                ("session", s(chunk_session)),
+                ("seq", n(11)),
+                ("kind", s("agent_message")),
+                ("message_id", s(chunk_id)),
+                ("created_at", s(chunk_time)),
+                ("body", s(first_body)),
+                ("checksum", s(&first_checksum)),
+            ]))
+            .unwrap()
+        );
+        let continuation_body = "coordinator text";
+        let continuation_offset = first.len() as i64;
+        let continuation_checksum = sha_bytes(
+            canonical(&Value::Arr(vec![
+                s(chunk_session),
+                n(11),
+                s("agent_message"),
+                s(chunk_id),
+                s(chunk_time),
+                s(continuation_body),
+                n(continuation_offset),
+            ]))
+            .unwrap()
+            .as_bytes(),
+        );
+        let continuation = format!(
+            "{}\n",
+            canonical(&obj(vec![
+                ("session", s(chunk_session)),
+                ("seq", n(11)),
+                ("kind", s("agent_message")),
+                ("message_id", s(chunk_id)),
+                ("created_at", s(chunk_time)),
+                ("body", s(continuation_body)),
+                ("continuation_offset", n(continuation_offset)),
+                ("checksum", s(&continuation_checksum)),
+            ]))
+            .unwrap()
+        );
+        let chunk_range = format!("{first}{continuation}");
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&chunk_path)
+            .unwrap()
+            .write_all(chunk_range.as_bytes())
+            .unwrap();
+        let chunk_pointer = format!(
+            "\u{1e}{STREAM_PREFIX}[0,{},\"{}\"]",
+            chunk_range.len(),
+            sha_bytes(chunk_range.as_bytes())
+        );
+        assert!(peer_body_matches(&database, &chunk_binding, &chunk_pointer).unwrap());
+
+        let bad_continuation = continuation.replace(
+            &format!("\"continuation_offset\":{continuation_offset}"),
+            &format!("\"continuation_offset\":{}", continuation_offset + 1),
+        );
+        let bad_range = format!("{first}{bad_continuation}");
+        fs::write(&chunk_path, &bad_range).unwrap();
+        let bad_pointer = format!(
+            "\u{1e}{STREAM_PREFIX}[0,{},\"{}\"]",
+            bad_range.len(),
+            sha_bytes(bad_range.as_bytes())
+        );
+        assert!(peer_body_matches(&database, &chunk_binding, &bad_pointer).is_err());
+    }
 }

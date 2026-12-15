@@ -221,6 +221,89 @@ async fn result_submit_rejects_extra_fields_without_echoing_values() {
 }
 
 #[test]
+fn synthesis_submit_excludes_request_keys_and_names_the_gap_feedback_fields() {
+    let tools = schema::catalogue("coordinator", None, None).unwrap();
+    let tool = tools
+        .iter()
+        .find(|t| t["name"] == "synthesis_submit")
+        .unwrap();
+    let input = &tool["inputSchema"];
+    assert!(tool["description"]
+        .as_str()
+        .unwrap()
+        .contains("Omit request_key"));
+    let item = &input["properties"]["not_verified"]["items"]["properties"]["item"];
+    let detail = item["description"].as_str().unwrap();
+    assert!(detail.contains("required_not_verified"));
+    assert!(detail.contains("unrecognized_not_verified"));
+    let mut args = json!({
+        "text":"The change is ready.",
+        "outcomes":[{"id":"change","status":"done","evidence":"Updated file"}],
+        "not_verified":[{"item":"Device check","description":"Device check","blocker":"No device available"}]
+    });
+    schema::validate(input, &args).unwrap();
+    args["request_key"] = json!("invalid");
+    assert!(matches!(
+        schema::validate(input, &args),
+        Err(Error::InvalidField {field, reason:"unexpected_property"}) if field == "arguments.request_key"
+    ));
+}
+
+#[test]
+fn result_submit_accepts_explicit_zero_and_requires_the_checks_array() {
+    for (profile, stage) in [
+        ("worker-general", "execution"),
+        ("worker-code-reviewer", "review"),
+    ] {
+        let tools = schema::catalogue("worker", Some(profile), Some(stage)).unwrap();
+        let tool = tools.iter().find(|t| t["name"] == "result_submit").unwrap();
+        assert!(tool["description"]
+            .as_str()
+            .unwrap()
+            .contains("Always include checks"));
+        let schema = &tool["inputSchema"];
+        let mut args = json!({"report":"# Report","summary":"Summary","request_key":"r"});
+        if stage == "execution" {
+            args["objective_status"] = json!("complete");
+        } else {
+            args["verdict"] = json!("APPROVE");
+        }
+        assert!(matches!(
+            schema::validate(schema, &args),
+            Err(Error::InvalidField {field, reason:"missing_required_field"}) if field == "arguments.checks"
+        ));
+        args["checks"] = Value::Null;
+        assert!(matches!(
+            schema::validate(schema, &args),
+            Err(Error::InvalidField {field, reason:"wrong_type"}) if field == "arguments.checks"
+        ));
+        args["checks"] = json!([]);
+        schema::validate(schema, &args).unwrap();
+        args["checks"] =
+            json!([{"name":"tests","outcome":"passed","tool_call_ref":"native-command:tests"}]);
+        schema::validate(schema, &args).unwrap();
+        for code in [0, 1, 255] {
+            args["checks"][0]["expected_exit_code"] = json!(code);
+            schema::validate(schema, &args).unwrap();
+        }
+        for (code, expected) in [
+            (json!(-1), "number_out_of_bounds"),
+            (json!(256), "number_out_of_bounds"),
+            (json!("0"), "wrong_type"),
+            (json!(0.5), "wrong_type"),
+            (Value::Null, "wrong_type"),
+        ] {
+            args["checks"][0]["expected_exit_code"] = code;
+            assert!(matches!(
+                schema::validate(schema, &args),
+                Err(Error::InvalidField {field, reason})
+                    if field == "arguments.checks[0].expected_exit_code" && reason == expected
+            ));
+        }
+    }
+}
+
+#[test]
 fn result_submit_advertises_rejection_and_verbatim_receipts_for_each_variant() {
     for (profile, stage, has_receipts) in [
         ("worker-backend-dev", "execution", true),

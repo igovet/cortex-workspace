@@ -32,6 +32,8 @@ const MEMORY: usize = 512;
 
 pub(crate) const READ_TIP: &str =
     "Use read_batch for up to 8 independent reads of files or optional reports. Read required reports and sections directly with read_report, including continuation pages.";
+const REUSE_TIP: &str =
+    "Keep earlier reads in order and reuse them while current. Finish required pages and reread when the task requires it, a file may have changed or context is missing.";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -44,6 +46,7 @@ struct State {
     kind: Option<Kind>,
     run: usize,
     hinted_read: bool,
+    hinted_reuse: bool,
     hinted_command: bool,
     reports: HashMap<String, String>,
     commands: HashMap<String, (String, String)>,
@@ -214,6 +217,35 @@ impl RoundTrips {
         }
         if name == "read_batch" {
             state.hinted_read = true;
+        }
+        // A continuation depends on its preceding page. An unchanged page
+        // already has a receipt. Neither is evidence of independent work to
+        // batch. Only suggest reuse for a complete, single-page repeat.
+        if name == "project_read" {
+            let page = &reply["structuredContent"];
+            let continuation = arguments["offset"].as_u64().unwrap_or(1) > 1
+                || arguments["column"].as_u64().unwrap_or(1) > 1
+                || page["start_column"].as_u64().unwrap_or(1) > 1;
+            if continuation || page["unchanged"] == true {
+                state.kind = None;
+                state.run = 0;
+                if !continuation
+                    && !state.hinted_reuse
+                    && page["start_line"] == 1
+                    && page["start_column"] == 1
+                    && page["next_offset"].is_null()
+                    && page["next_column"].is_null()
+                    && page["read_coverage_complete"] == true
+                    && page["full_content_sha256"].is_string()
+                    && page["full_content_sha256"] == page["sha256"]
+                {
+                    if let Some(content) = reply["content"].as_array_mut() {
+                        content.push(json!({"type":"text","text":REUSE_TIP}));
+                        state.hinted_reuse = true;
+                    }
+                }
+                return;
+            }
         }
         match kind(name) {
             None => {
@@ -426,6 +458,41 @@ mod tests {
         }
         assert!(READ_TIP.contains("optional reports"));
         assert!(READ_TIP.contains("continuation pages"));
+    }
+
+    #[test]
+    fn completed_repeats_get_one_reuse_tip_and_continuations_never_suggest_batching() {
+        let rt = RoundTrips::default();
+        let whole = json!({"unchanged":true,"start_line":1,"start_column":1,"next_offset":null,"next_column":null,
+            "read_coverage_complete":true,"full_content_sha256":"same","sha256":"same"});
+        let mut partial = whole.clone();
+        partial["next_column"] = json!(2001);
+        partial["next_offset"] = json!(1);
+        for n in 0..=READ_RUN {
+            for (args, page) in [
+                (json!({"path":"a"}), partial.clone()),
+                (json!({"path":"a","offset":1,"column":2001}), whole.clone()),
+                (json!({"path":"a","offset":2}), json!({"content":"line 2"})),
+                (
+                    json!({"path":"a"}),
+                    json!({"content":"changed","sha256":"new"}),
+                ),
+            ] {
+                let mut reply = crate::native_sources::reply(page.clone());
+                rt.annotate("project_read", &args, &mut reply, None, "T");
+                assert_eq!(tips(&reply), 0, "round {n}");
+                assert_eq!(reply["structuredContent"], page);
+            }
+        }
+        for n in 0..=READ_RUN {
+            let mut reply = crate::native_sources::reply(whole.clone());
+            rt.annotate("project_read", &json!({"path":"a"}), &mut reply, None, "T");
+            assert_eq!(reply["structuredContent"], whole);
+            assert_eq!(tips(&reply), usize::from(n == 0));
+            if n == 0 {
+                assert_eq!(reply["content"][1]["text"], REUSE_TIP);
+            }
+        }
     }
 
     #[test]

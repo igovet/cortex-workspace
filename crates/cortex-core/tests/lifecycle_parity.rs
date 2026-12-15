@@ -175,7 +175,11 @@ fn review_finding_scope_requires_a_real_node_and_accepts_a_corrected_reference()
     .unwrap();
 }
 fn bind(db: &Transaction<'_>, node: &str, a: &str, attempt: &str, channel: &str) -> CoreResult<()> {
-    db.execute("UPDATE runtime_nodes SET status='running',assignment_ref=? WHERE task_id='t' AND node_id=?",(a,node))?;
+    db.execute(
+        "UPDATE runtime_nodes SET status='running',assignment_ref=? WHERE task_id='t' AND node_id=?
+        AND revision=(SELECT revision FROM runtime_tasks WHERE task_id='t')",
+        (a, node),
+    )?;
     db.execute("INSERT INTO delegation_provisioning(idempotency_key,task_id,attempt_id,role_id,step,status,channel_id,engine_session_ref,owner_epoch,created_at,updated_at)
         VALUES (?,'t',?,'worker-backend-dev','ready','ready',?,?,1,'now','now')",
         (a,attempt,channel,format!("es-{attempt}")))?;
@@ -233,9 +237,13 @@ fn published_assignment_report(
 }
 
 fn record_execution(store: &Store, node: &str, failed: bool) {
-    let assignment = format!("assignment-{node}");
-    let channel = format!("channel-{node}");
-    let attempt = format!("attempt-{node}");
+    record_execution_attempt(store, node, node, failed);
+}
+
+fn record_execution_attempt(store: &Store, node: &str, name: &str, failed: bool) {
+    let assignment = format!("assignment-{name}");
+    let channel = format!("channel-{name}");
+    let attempt = format!("attempt-{name}");
     store
         .write(|db| bind(db, node, &assignment, &attempt, &channel))
         .unwrap();
@@ -263,7 +271,7 @@ fn record_execution(store: &Store, node: &str, failed: bool) {
     store.write(|db| {
         db.execute("INSERT INTO task_events(task_id,event_type,assignment_ref,dedup_key,payload_json,origin,created_at)
             VALUES ('t','worker_result',?,?,?,'runtime','now')",
-            (&assignment,format!("report:{node}"),json!({"report_ref":report.report_id}).to_string()))?;
+            (&assignment,format!("report:{name}"),json!({"report_ref":report.report_id}).to_string()))?;
         record_result_tx(db, "t", &assignment, &result, &observed)
     }).unwrap();
 }
@@ -319,6 +327,90 @@ fn failed_worker_replan() -> (Project, Store, Value) {
         })
         .unwrap();
     (project, store, replacement)
+}
+
+#[test]
+fn repeated_worker_blocker_limits_replans_and_keeps_independent_execution() {
+    let (_project, store, mut replacement) = failed_worker_replan();
+    replacement["tasks"][13]["id"] = json!("blocked");
+    let baseline = evidence('a');
+    for attempt in 2..=3 {
+        replacement["tasks"][13]["objective"] =
+            json!(format!("Repair the final part, attempt {attempt}"));
+        store
+            .write(|db| {
+                let reply = plan::accept_tx(
+                    db,
+                    "t",
+                    "coordinator",
+                    &format!("retry-{attempt}"),
+                    &replacement,
+                )?;
+                assert_eq!(reply["retained_execution"].as_array().unwrap().len(), 13);
+                execution_baseline_tx(db, "t", &baseline)
+            })
+            .unwrap();
+        record_execution_attempt(&store, "blocked", &format!("blocked-{attempt}"), true);
+        store
+            .write(|db| {
+                assert!(return_to_coordinator_tx(db, "t", "worker_failed")?);
+                settle_recovery_tx(db, "t", TaskState::Planning)
+            })
+            .unwrap();
+    }
+
+    let error = store
+        .write(|db| plan::accept_tx(db, "t", "coordinator", "same-failed-route", &replacement))
+        .unwrap_err();
+    let cortex_core::CoreError::WorkerRetryLimit(blocked) = error else {
+        panic!("expected retry limit, got {error}");
+    };
+    assert_eq!(blocked["node"], "blocked");
+    assert_eq!(blocked["limit"], 3);
+    assert_eq!(blocked["blocker"]["capability"], "Fixture operation");
+    assert_eq!(state(&store), "PLANNING");
+
+    replacement["tasks"][13]["role"] = json!("retired-worker");
+    let unavailable = store
+        .write(|db| plan::accept_tx(db, "t", "coordinator", "unavailable-role", &replacement))
+        .unwrap_err();
+    assert_eq!(unavailable.code(), "unknown_worker_role");
+
+    replacement["tasks"][13]["role"] = json!("explorer");
+    replacement["tasks"][13]["required_tools"] = json!(["project_edit"]);
+    let read_only = store
+        .write(|db| plan::accept_tx(db, "t", "coordinator", "role-cannot-edit", &replacement))
+        .unwrap_err();
+    assert_eq!(read_only.code(), "worker_requires_write_access");
+    assert_eq!(state(&store), "PLANNING");
+
+    replacement["tasks"][13]["role"] = json!("backend-dev");
+    store
+        .write(|db| {
+            let reply = plan::accept_tx(db, "t", "coordinator", "different-role", &replacement)?;
+            assert_eq!(reply["retained_execution"].as_array().unwrap().len(), 13);
+            let pending: (String, String) = db.query_row(
+                "SELECT node_id,role FROM runtime_nodes JOIN runtime_tasks USING(task_id,revision)
+             WHERE task_id='t' AND status='pending'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            assert_eq!(pending, ("blocked".into(), "worker-backend-dev".into()));
+            let reused: i64 = db.query_row(
+                "SELECT count(*) FROM runtime_nodes current
+             JOIN runtime_tasks t ON t.task_id=current.task_id AND t.revision=current.revision
+             JOIN runtime_nodes original ON original.task_id=current.task_id
+               AND original.node_id=current.node_id AND original.revision=1
+             WHERE current.task_id='t' AND current.status='completed'
+               AND current.assignment_ref IS NULL
+               AND current.result_json=original.result_json",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(reused, 13);
+            Ok(())
+        })
+        .unwrap();
 }
 
 #[test]
@@ -2122,12 +2214,21 @@ fn replans_and_coordinator_returns_are_durable_and_user_bounded() {
 
 #[test]
 fn redundant_replan_after_confirmed_coordinator_continuation_is_refused() {
-    let (_p, s, _) = setup();
+    let project = Project::new();
+    let s = project.open();
+    let machine = TaskMachine::new(&s);
+    let owner = machine.create("t", "goal", "owner").unwrap();
+    machine
+        .transition(
+            "t",
+            &owner,
+            "start",
+            TaskState::Planning,
+            None,
+            &FoundationGuards,
+        )
+        .unwrap();
     s.write(|db| {
-        db.execute(
-            "UPDATE runtime_tasks SET state='PLANNING' WHERE task_id='t'",
-            [],
-        )?;
         propose_replan_tx(
             db,
             "t",
@@ -2136,10 +2237,7 @@ fn redundant_replan_after_confirmed_coordinator_continuation_is_refused() {
             "replan_request",
             &json!({"reason":"change approach"}),
         )?;
-        db.execute(
-            "UPDATE runtime_tasks SET state='PLANNING' WHERE task_id='t'",
-            [],
-        )?;
+        settle_recovery_tx(db, "t", TaskState::Planning)?;
         event_tx(
             db,
             "t",
@@ -2163,12 +2261,27 @@ fn redundant_replan_after_confirmed_coordinator_continuation_is_refused() {
 
 #[test]
 fn redundant_replan_after_recovery_returns_to_planning_is_refused() {
-    let (_p, s, _) = setup();
+    let project = Project::new();
+    let s = project.open();
+    let machine = TaskMachine::new(&s);
+    let owner = machine.create("t", "goal", "owner").unwrap();
+    machine
+        .transition(
+            "t",
+            &owner,
+            "start",
+            TaskState::Planning,
+            None,
+            &FoundationGuards,
+        )
+        .unwrap();
     s.write(|db| {
-        db.execute(
-            "UPDATE runtime_tasks SET state='PLANNING' WHERE task_id='t'",
-            [],
-        )?;
+        // A plan exists, but no worker has claimed its first step.
+        let initial = with_goal(&json!({"tasks":[{"id":"base","role":"general",
+            "scope":["src"],"dependencies":[],"objective":"Implement the feature"}],
+            "verification":[["cargo","test"]]}));
+        plan::accept_tx(db, "t", "runtime", "plan", &initial)?;
+        execution_baseline_tx(db, "t", &evidence('a'))?;
         propose_replan_tx(
             db,
             "t",
@@ -2177,10 +2290,7 @@ fn redundant_replan_after_recovery_returns_to_planning_is_refused() {
             "replan_request",
             &json!({"reason":"change approach"}),
         )?;
-        db.execute(
-            "UPDATE runtime_tasks SET state='PLANNING' WHERE task_id='t'",
-            [],
-        )?;
+        settle_recovery_tx(db, "t", TaskState::Planning)?;
         event_tx(
             db,
             "t",
@@ -2457,6 +2567,22 @@ fn an_unstable_review_rebinds_once_the_project_is_stable_again() {
     // The next submission on the same state passes the preflight.
     assert_eq!(submit("k6", 'g'), None);
 }
+/// Older parity fixtures seed execution rows directly. Supply their missing
+/// planned owners and settle the fixture processes before coordinator admission.
+fn settle_review_fixture(db: &Transaction<'_>) -> CoreResult<()> {
+    db.execute(
+        "UPDATE delegation_provisioning SET status='terminated' WHERE task_id='t'",
+        [],
+    )?;
+    db.execute("UPDATE runtime_tasks SET plan_json=json_set(plan_json,'$.tasks',json((
+        SELECT json_group_array(json_patch(json_object('id',node_id,'role',role,'scope',json(scope_json)),
+            coalesce(json_extract(runtime_tasks.plan_json,'$.routing.'||node_id),'{}')))
+        FROM runtime_nodes WHERE task_id='t' AND revision=1 AND stage='execution')))
+        WHERE task_id='t' AND json_type(plan_json,'$.tasks') IS NULL", [])?;
+    assert!(db.query_row("SELECT json_type(plan_json,'$.tasks')='array' AND json_array_length(plan_json,'$.tasks')>0 FROM runtime_tasks WHERE task_id='t'",[],|row|row.get::<_,bool>(0))?);
+    Ok(())
+}
+
 // Mirrors tests/test_targeted_review_fixes.py::test_a_local_finding_creates_a_single_fix_with_only_its_findings.
 #[test]
 fn targeted_review_fix_retains_effective_scope_and_only_local_findings() {
@@ -2476,7 +2602,9 @@ fn targeted_review_fix_retains_effective_scope_and_only_local_findings() {
                 "findings":[
                 {"node":"force_cancel_runs","cross_cutting":false,"files":["extra/file.rs"],"fix":"Check the empty value"},
                 {"node":"clone","cross_cutting":false,"files":["extra/sibling.rs"],"fix":"Clean up the clone"}]}).to_string()])?;
+        settle_review_fixture(db)?;
         cortex_core::lifecycle::review::advance_tx(db,"t")?;
+        support::authorize_review_repair(db, "t")?;
         let (scope,objective):(String,String)=db.query_row("SELECT scope_json,objective FROM runtime_nodes WHERE node_id='_fix_1_n'",[],|r|Ok((r.get(0)?,r.get(1)?)))?;
         assert!(scope.contains("extra"));assert!(objective.contains("Check the empty value"));assert!(!objective.contains("shared summary"));
         assert!(objective.contains("review report: review"));
@@ -2601,6 +2729,8 @@ fn review_diagnostic_failure_retries_only_the_review_once_on_the_same_revision()
 
 #[test]
 fn cross_cutting_review_finding_schedules_only_the_affected_branches() {
+    use cortex_core::lifecycle::{automatic, domain};
+
     let (_p, s, _) = setup();
     let mut e = evidence('b');
     finish_execution(&s, &mut e);
@@ -2620,7 +2750,36 @@ fn cross_cutting_review_finding_schedules_only_the_affected_branches() {
                 {"node":"n","cross_cutting":true,"files":["src/lib.rs","docs/api.md"],"fix":"Keep implementation and docs aligned"}
             ]}).to_string()],
         )?;
+        settle_review_fixture(db)?;
         cortex_core::lifecycle::review::advance_tx(db, "t")?;
+        let pending = automatic::owed(db, "t")?.expect("cross-cutting review decision");
+        assert_eq!(domain::task_tx(db, "t")?.0, TaskState::Recovering);
+        assert!(automatic::resume_tx(db, "t", pending.event)?.is_none());
+        let repair_count = || db.query_row(
+            "SELECT count(*) FROM runtime_nodes WHERE task_id='t' AND node_id GLOB '_fix_*'",
+            [],
+            |r| r.get::<_, i64>(0),
+        );
+        assert_eq!(repair_count()?, 0);
+
+        db.execute_batch("SAVEPOINT alternative_repair")?;
+        support::coordinator_selects_strategy(
+            db, "t", "repair",
+            "Plan one shared contract check covering the implementation and documentation together.",
+        )?;
+        let chosen = automatic::owed(db, "t")?.expect("coordinator's repair strategy");
+        automatic::resume_tx(db, "t", chosen.event)?.expect("return to planning");
+        assert_eq!(domain::task_tx(db, "t")?.0, TaskState::Planning);
+        assert_eq!(repair_count()?, 0);
+        db.execute_batch("ROLLBACK TO alternative_repair; RELEASE alternative_repair")?;
+
+        let packet = support::authorize_review_repair(db, "t")?;
+        assert_eq!(packet["review"], "_review_1");
+        assert_eq!(packet["report_ref"], "review");
+        assert_eq!(packet["findings"][0]["fix"], "Keep implementation and docs aligned");
+        assert_eq!(packet["assignments"], json!([
+            {"node":"b","files":["docs/api.md"]}, {"node":"n","files":["src/lib.rs"]}
+        ]));
         Ok(())
     }).unwrap();
     let fixes: Vec<String> = s.read(|db| Ok(db.prepare(
@@ -2649,7 +2808,9 @@ fn a_finding_naming_a_sibling_file_is_split_to_the_branch_that_owns_each_file() 
                         "fix":"Keep the preset and its documentation aligned"}
                 ]}).to_string()],
             )?;
+            settle_review_fixture(db)?;
             cortex_core::lifecycle::review::advance_tx(db, "t")?;
+            support::authorize_review_repair(db, "t")?;
             Ok(())
         })
         .unwrap();
@@ -2753,7 +2914,9 @@ fn historical_repair_for_replan_requires_local_evidence_and_respects_current_own
         assert!(unique.files.is_empty() && unique.references.is_empty());
         db.execute("UPDATE runtime_nodes SET status='completed',result_json=? WHERE task_id='t' AND node_id='_review_1'",
             [json!({"verdict":"REQUEST_CHANGES","report_ref":"review-report","summary":"Correct the guide","findings":[finding]}).to_string()])?;
+        settle_review_fixture(db)?;
         review::advance_tx(db, "t")?;
+        support::authorize_review_repair(db, "t")?;
         Ok(())
     }).unwrap();
     assert_eq!(state(&store), "EXECUTING");
@@ -3483,22 +3646,51 @@ fn descriptive_check_command_never_blocks_a_verified_pass_at_completion() {
 
 #[test]
 fn expected_nonzero_worker_check_completes_after_reverification() {
+    expected_worker_check_completes_after_reverification(1);
+}
+
+#[test]
+fn explicit_zero_worker_check_completes_after_reverification() {
+    expected_worker_check_completes_after_reverification(0);
+}
+
+fn expected_worker_check_completes_after_reverification(exit_code: i64) {
     use cortex_core::lifecycle::worker_checks;
     let (_p, s, o) = setup();
     let mut e = evidence('a');
-    let argv = json!(["test", "-e", "marker-that-must-not-exist"]);
+    let marker = if exit_code == 0 {
+        "marker-that-must-exist"
+    } else {
+        "marker-that-must-not-exist"
+    };
+    let argv = json!(["test", "-e", marker]);
     let receipt = json!({"tool_call_ref":"expected","argv":argv,"cwd":"/fixture","profile":"development",
-        "complete":true,"exit_code":1,"failure":null,"revision_digest":"a".repeat(64),
+        "complete":true,"exit_code":exit_code,"failure":null,"revision_digest":"a".repeat(64),
         "large_output_id":"expected","output":"","byte_count":0});
     s.write(|db| {
         db.execute("INSERT INTO runtime_requests VALUES ('t','expected','c','command_run','bound',?)", [receipt.to_string()])?;
-        db.execute("INSERT INTO large_outputs VALUES ('expected','t','c','terminal',?,'fixture',0,0,1,NULL,NULL,'now')",
-            ["b".repeat(64)])?;
+        db.execute("INSERT INTO large_outputs VALUES ('expected','t','c','terminal',?,'fixture',0,0,?,NULL,NULL,'now')",
+            ("b".repeat(64), exit_code))?;
         Ok(())
     }).unwrap();
     e.artifacts.insert("expected".into(), "b".repeat(64));
-    let check = json!({"name":"marker absent","outcome":"passed","tool_call_ref":"expected",
-        "expected_exit_code":1});
+    let check = json!({"name":"marker state","outcome":"passed","tool_call_ref":"expected",
+        "expected_exit_code":exit_code});
+    s.write(|db| {
+        db.execute("UPDATE large_outputs SET exit_code=2 WHERE id='expected'", [])?;
+        let mut runs = worker_checks::load_runs(db, "t", "c")?;
+        worker_checks::observe_outputs(db, "t", &mut runs, &e.artifacts)?;
+        let checks =
+            worker_checks::evaluate(&[check.clone()], &runs, e.project_digest.as_deref())?;
+        assert_eq!(checks[0]["outcome"], "unverified");
+        assert_eq!(checks[0]["evidence_gap"], "call_incomplete");
+        db.execute(
+            "UPDATE large_outputs SET exit_code=? WHERE id='expected'",
+            [exit_code],
+        )?;
+        Ok(())
+    })
+    .unwrap();
     let checks = s
         .read(|db| {
             let mut runs = worker_checks::load_runs(db, "t", "c")?;
@@ -3638,7 +3830,7 @@ fn new_review_fixes_use_general_with_domain_competencies() {
         let mut e = evidence('b');
         finish_execution(&s, &mut e);
         s.write(|db| {
-            db.execute("UPDATE runtime_nodes SET role=? WHERE node_id='n'", [original])?;
+            db.execute("UPDATE runtime_nodes SET role=?,scope_json=? WHERE node_id='n'", (original,finding["files"].to_string()))?;
             if original == "worker-general" {
                 cortex_core::lifecycle::plan::record_node_routing_tx(db, "t", "n",
                     &json!({"competencies":["testing"],"work_kind":"testing"}))?;
@@ -3649,7 +3841,9 @@ fn new_review_fixes_use_general_with_domain_competencies() {
             finding["cross_cutting"] = json!(true);
             db.execute("UPDATE runtime_nodes SET status='completed',result_json=? WHERE node_id='_review_1'",
                 [json!({"verdict":"REQUEST_CHANGES","summary":"s","report_ref":"review","findings":[finding]}).to_string()])?;
+            settle_review_fixture(db)?;
             cortex_core::lifecycle::review::advance_tx(db, "t")?;
+            support::authorize_review_repair(db, "t")?;
             let own: String = db.query_row("SELECT role FROM runtime_nodes WHERE node_id='n'", [], |r| r.get(0))?;
             let fixed: String = db.query_row("SELECT role FROM runtime_nodes WHERE node_id='_fix_1_n'", [], |r| r.get(0))?;
             let plan: String = db.query_row("SELECT plan_json FROM runtime_tasks WHERE task_id='t'", [], |r| r.get(0))?;
@@ -4308,7 +4502,9 @@ fn reviewed_outside_plan_decision(answer_during_repair: bool) {
                 {"id":"remote","delivered":false,"note":"Searches remain queued"},
                 {"id":"publish","delivered":false,"note":"After checks"}],
             "findings":[{"node":"n","files":["src/file.rs"],"fix":"Correct the local analysis"}]}), &snapshot)?;
+        settle_review_fixture(db)?;
         review::advance_tx(db,"t")?;
+        support::authorize_review_repair(db, "t")?;
         let trigger = obstacles::decision_trigger(db,"t",None)?.unwrap();
         assert!(trigger.review_outcomes);
         let data: Value = serde_json::from_str(&trigger.detail)?;

@@ -69,8 +69,61 @@ fn names(s: &Store, refs: &[String]) -> Vec<String> {
 
 #[test]
 fn peer_messages_bind_both_tasks_and_reply_without_owner_steering() {
-    use cortex_core::channels::Identity;
     let (_p, store, _) = setup();
+    check_peer_messages(&store, "text");
+}
+
+#[test]
+fn peer_file_bodies_round_trip_in_inbox_and_prompt() {
+    let project = Project::new();
+    let key = project.key();
+    drop(cortex_core::store::executor::StoreExecutor::open_workspace(key.clone()).unwrap());
+    let store = Store::open_for_workspace_retention(key.clone()).unwrap();
+    TaskMachine::new(&store)
+        .create("t", "goal", "owner")
+        .unwrap();
+    check_peer_messages(&store, "blob");
+    let files = std::fs::read_dir(store.key().directory().join("history-jsonl"))
+        .unwrap()
+        .filter(|entry| {
+            entry
+                .as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("peer-")
+        })
+        .count();
+    assert_eq!(files, 2);
+    drop(store);
+    let store = Store::open_for_workspace_retention(key).unwrap();
+    let recipient = cortex_core::channels::Identity {
+        task: "t".into(),
+        attempt: "attempt-t".into(),
+        principal: "thread-t".into(),
+        epoch: 1,
+        role: "coordinator".into(),
+        profile: None,
+        stage: Some("planning".into()),
+        read_only: false,
+        assignment: None,
+        session: Some("reopened".into()),
+    };
+    let inbox = store
+        .read(|db| read_peer_coordination(db, &recipient, &json!({"action":"inbox"})))
+        .unwrap();
+    assert_eq!(inbox["messages"][0]["body"], "Ready.");
+    let prepared = store
+        .read(|db| prepare_handoff(db, &recipient, "channel-t"))
+        .unwrap();
+    let pending = store
+        .write(|db| handoff_tx(db, &recipient, "channel-t", prepared))
+        .unwrap();
+    assert_eq!(pending[0]["body"], "Ready.");
+}
+
+fn check_peer_messages(store: &Store, storage_type: &str) {
+    use cortex_core::channels::Identity;
     for task in ["b", "c", "outside"] {
         TaskMachine::new(&store)
             .create(task, &format!("Objective of {task}"), "owner")
@@ -89,13 +142,15 @@ fn peer_messages_bind_both_tasks_and_reply_without_owner_steering() {
             db.execute("INSERT INTO workspace_executions(execution_id,task_id,runtime_task_id,acp_session_id,owner_epoch,bound_at)
                         VALUES (?1,?2,?3,?1,1,'now')",(&execution,&workspace,task))?;
         }
-        let call = |task: &str, args: serde_json::Value| {
-            let identity = Identity {
+        let coordinator = |task: &str| {
+            Identity {
                 task: task.into(), attempt:format!("attempt-{task}"), principal:format!("thread-{task}"),
                 epoch:1, role:"coordinator".into(), profile:None, stage:Some("planning".into()),
                 read_only:false, assignment:None, session:None,
-            };
-            peer_coordination(db,&identity,&format!("channel-{task}"),&args)
+            }
+        };
+        let call = |task: &str, args: serde_json::Value| {
+            peer_coordination(db,&coordinator(task),&format!("channel-{task}"),&args)
         };
         let discover=call("t",json!({"action":"discover","limit":1}))?;
         assert_eq!(discover["tasks"][0]["task_id"],"wt_b");
@@ -118,7 +173,8 @@ fn peer_messages_bind_both_tasks_and_reply_without_owner_steering() {
             assert_eq!(call("t",json!({"action":"context","target_task_id":id})).unwrap_err().code(),"peer_target_self");
         }
         assert_eq!(call("t",json!({"action":"context","target_task_id":"unknown"})).unwrap_err().code(),"peer_target_outside_project");
-        let message=json!({"action":"send","request_key":"ask","target_task_id":"wt_b","body":"Ready?"});
+        let body = "Готово?\n\"Phase 1\"";
+        let message=json!({"action":"send","request_key":"ask","target_task_id":"wt_b","body":body});
         let sent=call("t",message.clone())?;
         assert_eq!(sent,call("t",message.clone())?);
         let mut changed=message.clone();
@@ -127,6 +183,11 @@ fn peer_messages_bind_both_tasks_and_reply_without_owner_steering() {
         let inbox=call("b",json!({"action":"inbox"}))?;
         assert_eq!(inbox["messages"][0]["source_task_id"],"t");
         assert_eq!(inbox["messages"][0]["in_reply_to"],serde_json::Value::Null);
+        assert_eq!(inbox["messages"][0]["body"], body);
+        let recipient = coordinator("b");
+        let prepared = prepare_handoff(db, &recipient, "channel-b")?;
+        let prompt_messages = handoff_tx(db, &recipient, "channel-b", prepared)?;
+        assert_eq!(prompt_messages[0]["body"], body);
         let reply=json!({"action":"reply","message_id":sent["message_id"],"request_key":"reply","body":"Ready."});
         assert_eq!(call("c",reply.clone()).unwrap_err().code(),"peer_message_not_found");
         let answered=call("b",reply.clone())?;
@@ -134,10 +195,12 @@ fn peer_messages_bind_both_tasks_and_reply_without_owner_steering() {
         let response=call("t",json!({"action":"inbox"}))?;
         assert_eq!(response["messages"][0]["source_task_id"],"b");
         assert_eq!(response["messages"][0]["in_reply_to"],sent["message_id"]);
+        assert_eq!(response["messages"][0]["body"],"Ready.");
         for action in ["context","send"] {
             assert_eq!(call("t",json!({"action":action,"target_task_id":"wt_outside","body":"x","request_key":"outside"})).unwrap_err().code(),"peer_target_outside_project");
         }
         assert_eq!(db.query_row("SELECT count(*) FROM peer_messages",[],|r|r.get::<_,i64>(0))?, 2);
+        assert_eq!(db.query_row("SELECT count(*) FROM peer_messages WHERE typeof(body)=?", [storage_type], |r|r.get::<_,i64>(0))?, 2);
         db.execute("UPDATE task_owners SET owner_ref='different-owner' WHERE task_id='c'",[])?;
         assert_eq!(call("t",json!({"action":"context","target_task_id":"wt_c"})).unwrap_err().code(),"peer_target_outside_project");
         let same_owner=call("t",json!({"action":"discover"}))?;
@@ -166,16 +229,42 @@ fn peer_delivery_is_attempt_bound_and_reclaims_after_session_restart() {
     };
     store.write(|db| {
         db.execute("INSERT INTO peer_messages(message_id,request_key,source_task_id,source_attempt_id,source_channel_id,source_owner_epoch,target_task_id,kind,body,state,created_at) VALUES ('pm-restart','key','source','attempt-source','channel-source',1,'t','inform','hello','pending','now')", [])?;
-        let first = cortex_core::scheduler::policy::handoff_tx(db, &coordinator("session-1"), "channel-t")?;
-        assert_eq!(first.len(), 1);
-        // A duplicate read in the same live session does not create another turn.
-        assert!(cortex_core::scheduler::policy::handoff_tx(db, &coordinator("session-1"), "channel-t")?.is_empty());
+        Ok(())
+    }).unwrap();
+    let first_session = coordinator("session-1");
+    let prepared = store
+        .read(|db| prepare_handoff(db, &first_session, "channel-t"))
+        .unwrap();
+    let raced = store
+        .read(|db| prepare_handoff(db, &first_session, "channel-t"))
+        .unwrap();
+    let first = store
+        .write(|db| handoff_tx(db, &first_session, "channel-t", prepared))
+        .unwrap();
+    assert_eq!(first.len(), 1);
+    // A competing snapshot cannot claim a message the same session already handed.
+    let stale = store
+        .write(|db| handoff_tx(db, &first_session, "channel-t", raced))
+        .unwrap_err();
+    assert_eq!(stale.code(), "peer_handoff_changed");
+    let refreshed = store
+        .read(|db| prepare_handoff(db, &first_session, "channel-t"))
+        .unwrap();
+    assert!(store
+        .write(|db| handoff_tx(db, &first_session, "channel-t", refreshed))
+        .unwrap()
+        .is_empty());
+    let restarted = coordinator("session-2");
+    let prepared = store
+        .read(|db| prepare_handoff(db, &restarted, "channel-t"))
+        .unwrap();
+    store.write(|db| {
         // A socket/process failure before transmission leaves the message pending;
         // a restarted session can safely reclaim it.
         assert_eq!(db.query_row("SELECT state FROM peer_messages WHERE message_id='pm-restart'", [], |r| r.get::<_, String>(0))?, "pending");
-        let reclaimed = cortex_core::scheduler::policy::handoff_tx(db, &coordinator("session-2"), "channel-t")?;
+        let reclaimed = handoff_tx(db, &restarted, "channel-t", prepared)?;
         assert_eq!(reclaimed.len(), 1);
-        cortex_core::scheduler::policy::confirm_delivery_tx(db, &coordinator("session-2"), "channel-t", &reclaimed)?;
+        confirm_delivery_tx(db, &restarted, "channel-t", &reclaimed)?;
         assert_eq!(db.query_row("SELECT state FROM peer_messages WHERE message_id='pm-restart'", [], |r| r.get::<_, String>(0))?, "read");
         assert_eq!(db.query_row("SELECT count(*) FROM runtime_events WHERE task_id='t' AND type='PEER_MESSAGE_DELIVERED'", [], |r| r.get::<_, i64>(0))?, 1);
         Ok(())

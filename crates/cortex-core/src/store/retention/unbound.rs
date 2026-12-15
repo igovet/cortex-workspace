@@ -20,6 +20,8 @@ pub struct UnboundReport {
     pub bound_untouched: usize,
     /// More deletable tasks remain than one batch handled.
     pub more: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cleanup_error: Option<String>,
 }
 
 fn boot_id() -> String {
@@ -76,11 +78,7 @@ impl Store {
     /// Read-only count of what a purge would do: needs no exclusive lock and works on a
     /// live read-only open, so it is safe while the service runs.
     pub fn count_unbound_tasks(&self, idle: Duration) -> CoreResult<UnboundReport> {
-        let db = self
-            .connection
-            .lock()
-            .map_err(|_| CoreError::Refused("storage_unavailable"))?;
-        Ok(self.select_unbound(&db, idle)?.0)
+        self.read(|db| Ok(self.select_unbound(db, idle)?.0))
     }
 
     fn select_unbound(
@@ -172,6 +170,7 @@ impl Store {
             .connection
             .lock()
             .map_err(|_| CoreError::Refused("storage_unavailable"))?;
+        let _file = self.file_write_guard(&mut db, false)?;
         let (mut report, deletable, newer_than) = self.select_unbound(&db, idle)?;
         report.more = deletable.len() > limit;
         for runtime in deletable.into_iter().take(limit) {
@@ -194,7 +193,8 @@ impl Store {
             if !still_unbound {
                 continue;
             }
-            let tables = schema::tables(&tx)?;
+            let tables = purge_relations(self, &tx)?;
+            let jsonl_paths = task_jsonl_paths(self, &tx, &tables, &runtime)?;
             // The append-only history tables refuse a delete unless the task is marked for deletion,
             // exactly as the archived-task purge marks it; DELETIONS removes the mark last.
             if tables.contains("pending_deletions") {
@@ -203,6 +203,7 @@ impl Store {
                     [&runtime],
                 )?;
             }
+            super::super::owner_commands::purge_task(self, None, Some(&runtime))?;
             for sql in DELETIONS {
                 let table = sql.split_whitespace().nth(2).unwrap();
                 if !tables.contains(table) {
@@ -214,8 +215,13 @@ impl Store {
                     tx.execute(sql, [&runtime])?;
                 }
             }
-            tx.commit()?;
+            let cleanup = self.commit_purge(tx, &jsonl_paths)?;
             report.deleted += 1;
+            if let Some(error) = cleanup {
+                report.cleanup_error = Some(error.code().to_owned());
+                report.more = report.deleted < report.candidates;
+                break;
+            }
         }
         if report.deleted > 0 {
             self.key.notify_committed();
@@ -237,6 +243,10 @@ impl Store {
             true,
             Duration::ZERO,
         )?;
+        // File-backed deletion checkpoints its state as part of the commit.
+        if self.file_state.is_some() {
+            return Ok((0, 0));
+        }
         let db = self
             .connection
             .lock()
@@ -328,11 +338,5 @@ fn remove_task_files(store: &Store, db: &Connection, runtime: &str) -> CoreResul
             .ok_or(CoreError::Refused("unsafe_storage"))?;
         remove_tree(store, parent, "candidates")?;
     }
-    let dir = store.key.directory().join(runtime);
-    if dir.symlink_metadata().is_ok() {
-        locks::private_directory(&dir, false)?;
-        fs::remove_dir_all(&dir)?;
-        locks::sync_directory(&store.key.directory())?;
-    }
-    Ok(())
+    remove_task_directory(store, runtime)
 }

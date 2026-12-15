@@ -603,14 +603,66 @@ pub fn refresh_sealed_verification_tx(
     {
         return Ok(false);
     }
-    let Some((event, verification)) = latest(db, task, "VERIFICATION_PASSED")? else {
+    let Some((event, mut verification)) = latest(db, task, "VERIFICATION_PASSED")? else {
         return Ok(false);
     };
-    let source = &verification["source_evidence"];
-    if verification["revision"] != revision
-        || source["kind"] != "immutable_snapshot"
-        || immutable_source_matches(snapshot, source)
+    if verification["revision"] != revision {
+        return Ok(false);
+    }
+    let origins = verification.get("retained_comparisons").cloned();
+    expand_comparisons(db, task, event, &mut verification)?;
+    // A comparison can depend on a reference outside the reviewed files.
+    // Keep the approval when those files still match. Only independently
+    // witnessed comparisons can survive this change of verification input.
+    if verification["reviewed_task_files"].is_object()
+        && verification["checks"].as_array().is_some_and(|checks| {
+            checks.iter().any(|check| {
+                check["comparison_inputs"].is_object() && !reused_comparison(check, snapshot, &[])
+            })
+        })
+        && current_reviewed_pass(db, task)?.is_some_and(|(id, _)| id == event)
     {
+        let peer = super::peer_verification::outstanding(db, task)?;
+        let mut reused = Vec::new();
+        let mut links = Vec::new();
+        let mut invalidated = Vec::new();
+        let same_review = verification["revision_digest"] == bound_digest_tx(db, task, snapshot)?;
+        for (index, check) in verification["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .enumerate()
+        {
+            if same_review && reused_comparison(check, snapshot, &peer) {
+                reused.push(index);
+                let source = origins
+                    .as_ref()
+                    .and_then(Value::as_array)
+                    .and_then(|links| links.iter().find(|link| link["index"] == index))
+                    .and_then(|link| link["source_event"].as_i64())
+                    .unwrap_or(event);
+                links.push(
+                    json!({"index":index,"receipt_ref":check["receipt_ref"],"source_event":source}),
+                );
+            } else {
+                invalidated.push(check["receipt_ref"].clone());
+            }
+        }
+        event_tx(
+            db,
+            task,
+            "VERIFICATION_REVISION_CHANGED",
+            json!({
+                "revision":revision,"reason":"comparison_input_changed",
+                "previous_verification_event":event,"review_event":verification["review_event"],
+                "invalidated_receipts":invalidated,"reused_check_indices":reused,"retained_comparisons":links,
+            }),
+        )?;
+        domain::state_tx(db, task, TaskState::Verifying, None)?;
+        return Ok(true);
+    }
+    let source = &verification["source_evidence"];
+    if source["kind"] != "immutable_snapshot" || immutable_source_matches(snapshot, source) {
         return Ok(false);
     }
     require_checkout(db, task, snapshot)?;
@@ -1745,7 +1797,20 @@ pub fn review_changed_checkout_tx(
     }
     let review_event = binding.review;
     if reviewed == current {
-        return refuse("verification_revision_unchanged");
+        match require_reused_comparisons(db, task, snapshot) {
+            Err(CoreError::CompletionRevisionDrift(_)) => {
+                // A second edit invalidated the subset during the rerun.
+                event_tx(
+                    db,
+                    task,
+                    "VERIFICATION_REVISION_CHANGED",
+                    json!({"review_event":review_event,"reason":"retained_comparison_changed"}),
+                )?;
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+            Ok(()) => return refuse("verification_revision_unchanged"),
+        }
     }
     // Name what the review bound, so an owner can tell a change to the task's own
     // files from a whole-checkout binding that another actor's change invalidated.
@@ -4783,6 +4848,14 @@ fn settle_recorded_result_tx(
         if failed { "failed" } else { "reported" },
         if failed { Some("worker_failed") } else { None },
     )?;
+    let mut event = json!({"assignment_ref":assignment,"attempt_id":attempt,"result":result});
+    if failed && stage == "execution" {
+        if let Some(subject) =
+            super::worker_retry::failure_subject(db, task, assignment, &result["blocker"])?
+        {
+            event["retry_subject"] = subject;
+        }
+    }
     event_tx(
         db,
         task,
@@ -4791,7 +4864,7 @@ fn settle_recorded_result_tx(
         } else {
             "WORKER_COMPLETED"
         },
-        json!({"assignment_ref":assignment,"attempt_id":attempt,"result":result}),
+        event,
     )?;
     crate::workspace::record_worker_conversation_outcome_tx(db, task, assignment, attempt)?;
     if failed && stage == "execution" {
@@ -4943,15 +5016,37 @@ pub(super) fn reused_comparison(
         && !peer_commands.contains(&check["argv"])
 }
 
-/// Keep the accepted plan intact. The close receipt selects a subset only for
-/// this particular recheck. Every other verification runs the full plan.
+fn comparison_selection(db: &Connection, task: &str) -> CoreResult<Option<Value>> {
+    if let Some((_, close)) = owner_close_binding_tx(db, task)? {
+        return Ok(Some(close));
+    }
+    if domain::task_tx(db, task)?.0 != TaskState::Verifying {
+        return Ok(None);
+    }
+    let raw: Option<String> = db
+        .query_row(
+            "SELECT payload_json FROM runtime_events WHERE task_id=?1 AND actor='runtime'
+          AND type='VERIFICATION_REVISION_CHANGED'
+          AND json_extract(payload_json,'$.reason')='comparison_input_changed'
+          AND id=(SELECT max(id) FROM runtime_events WHERE task_id=?1 AND type IN
+            ('VERIFICATION_REVISION_CHANGED','VERIFICATION_PASSED','VERIFICATION_FAILED',
+             'VERIFICATION_REVISED','VERIFICATION_ENVIRONMENT_WAIT','PLAN_ACCEPTED','PLAN_AMENDED',
+             'TASK_REOPENED','ASSIGNMENT_CREATED','REVIEW_STARTED','WORKER_COMPLETED'))",
+            [task],
+            |row| row.get(0),
+        )
+        .optional()?;
+    raw.map(|s| Ok(serde_json::from_str(&s)?)).transpose()
+}
+
+/// Keep the accepted plan intact. A recorded subset applies only to its recheck.
 pub fn verification_commands(
     db: &Connection,
     task: &str,
     plan: &Value,
 ) -> CoreResult<Vec<Vec<String>>> {
     let commands = plan::verification(&plan["verification"])?;
-    let Some((_, close)) = owner_close_binding_tx(db, task)? else {
+    let Some(close) = comparison_selection(db, task)? else {
         return Ok(commands);
     };
     let Some(reused) = close["reused_check_indices"].as_array() else {
@@ -4969,7 +5064,7 @@ fn require_reused_comparisons(
     task: &str,
     snapshot: &EvidenceSnapshot,
 ) -> CoreResult<()> {
-    let Some((_, close)) = owner_close_binding_tx(db, task)? else {
+    let Some(close) = comparison_selection(db, task)? else {
         return Ok(());
     };
     let Some(indices) = close["reused_check_indices"]
@@ -4985,10 +5080,11 @@ fn require_reused_comparisons(
         "SELECT payload_json FROM runtime_events WHERE task_id=? AND id=? AND actor='runtime' AND type='VERIFICATION_PASSED'",
         (task, pass), |r| r.get(0),
     ).optional()?.ok_or(CoreError::Refused("completion_verification_missing"))?;
-    let prior: Value = serde_json::from_str(&raw)?;
+    let mut prior: Value = serde_json::from_str(&raw)?;
     if !retained_verification_pass(db, task, pass, &prior)? {
         return refuse("completion_verification_missing");
     }
+    expand_comparisons(db, task, pass, &mut prior)?;
     let peer = super::peer_verification::outstanding(db, task)?;
     for index in indices {
         let prior = index
@@ -5080,11 +5176,65 @@ pub(super) fn current_reviewed_pass(
     if kind != "VERIFICATION_PASSED" || actor != "runtime" {
         return Ok(None);
     }
-    let pass: Value = serde_json::from_str(&raw)?;
+    let mut pass: Value = serde_json::from_str(&raw)?;
     if !pass["owner_close_event"].is_null() || !retained_verification_pass(db, task, id, &pass)? {
         return Ok(None);
     }
+    expand_comparisons(db, task, id, &mut pass)?;
     Ok(Some((id, pass)))
+}
+
+/// Resolve explicit references without publishing a receipt a second time.
+/// Each reference points directly to its original observation, never a chain.
+pub(super) fn expand_comparisons(
+    db: &Connection,
+    task: &str,
+    event: i64,
+    pass: &mut Value,
+) -> CoreResult<()> {
+    let Some(links) = pass.get("retained_comparisons").cloned() else {
+        return Ok(());
+    };
+    let missing = || CoreError::Refused("completion_verification_missing");
+    let checks = pass["checks"].as_array_mut().ok_or_else(missing)?;
+    let mut last = None;
+    for link in links.as_array().ok_or_else(missing)? {
+        let index = link["index"]
+            .as_u64()
+            .and_then(|i| usize::try_from(i).ok())
+            .ok_or_else(missing)?;
+        if index > checks.len() || last.is_some_and(|prior| index <= prior) {
+            return Err(missing());
+        }
+        let reference = link["receipt_ref"].as_str().ok_or_else(missing)?;
+        let source = link["source_event"]
+            .as_i64()
+            .filter(|id| *id < event)
+            .ok_or_else(missing)?;
+        let raw: String = db
+            .query_row(
+                "SELECT c.value FROM runtime_events e, json_each(e.payload_json,'$.checks') c
+             WHERE e.task_id=? AND e.id=? AND e.actor='runtime' AND e.type='VERIFICATION_PASSED'
+               AND json_extract(c.value,'$.receipt_ref')=?
+               AND json_extract(c.value,'$.owner_epoch') BETWEEN 1 AND
+                  (SELECT epoch FROM task_owners WHERE task_id=e.task_id)
+               AND json_extract(c.value,'$.owner_epoch')=coalesce(
+                  json_extract(e.payload_json,'$.owner_epoch'),
+                  (SELECT epoch FROM task_owners WHERE task_id=e.task_id))",
+                (task, source, reference),
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(missing)?;
+        let check: Value = serde_json::from_str(&raw)?;
+        if !check["comparison_inputs"].is_object() {
+            return Err(missing());
+        }
+        checks.insert(index, check);
+        last = Some(index);
+    }
+    pass.as_object_mut().unwrap().remove("retained_comparisons");
+    Ok(())
 }
 
 #[test]
@@ -5143,6 +5293,49 @@ pub fn retained_verification_pass(
     )?;
     let Some(plan) = plan else { return Ok(false) };
     let plan: Value = serde_json::from_str(&plan)?;
+    // A settled pass survives owner reacquisition. Bind the supplied payload
+    // to the exact runtime decision before using its recorded authority.
+    // Legacy decisions without that stamp still need the current owner.
+    let committed: Option<String> = db
+        .query_row(
+            "SELECT payload_json FROM runtime_events WHERE task_id=? AND id=?
+             AND actor='runtime' AND type='VERIFICATION_PASSED'",
+            (task, event),
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(raw) = committed else {
+        return Ok(false);
+    };
+    if serde_json::from_str::<Value>(&raw)? != *payload {
+        return Ok(false);
+    }
+    let decision_epoch = match payload.get("owner_epoch") {
+        None => epoch,
+        Some(stamp) => {
+            let Some(stamp) = stamp.as_i64().filter(|n| (1..=epoch).contains(n)) else {
+                return Ok(false);
+            };
+            stamp
+        }
+    };
+    // Direct observations belong to this pass. expand_comparisons checks
+    // linked observations against the epoch of their own source event.
+    if payload["checks"].as_array().is_none_or(|checks| {
+        checks
+            .iter()
+            .any(|check| check["owner_epoch"] != decision_epoch)
+    }) {
+        return Ok(false);
+    }
+    let mut expanded;
+    let payload = if payload.get("retained_comparisons").is_some() {
+        expanded = payload.clone();
+        expand_comparisons(db, task, event, &mut expanded)?;
+        &expanded
+    } else {
+        payload
+    };
     let (Some(commands), Some(checks)) = (
         plan["verification"].as_array(),
         payload["checks"].as_array(),
@@ -5165,7 +5358,6 @@ pub fn retained_verification_pass(
             || check["exit_code"] != 0
             || !check["failure"].is_null()
             || !check["signal"].is_null()
-            || check["owner_epoch"] != epoch
             || check["revision"] != revision
             || check["revision_digest"] != digest
             || check["review_event"] != review
@@ -5429,7 +5621,7 @@ pub fn verifier_environment(observation: &Value, worker_passed: bool) -> Option<
     }
     if observation["output_truncated"] != true
         && verifier_setup_permission_diagnostic(observation).is_some()
-        && super::verification_repair::classify(observation) != Some("test_failure")
+        && super::verification_repair::classify(observation) != Some("named_test")
     {
         return Some("verification_setup_permission_denied");
     }
@@ -7331,6 +7523,7 @@ fn record_verification(
     let mut passed = commands.len() == receipt_keys.len();
     let mut unresolved = Vec::new();
     let mut complete_receipts = passed;
+    let mut unconfirmed = Vec::new();
     let mut observed_failure = false;
     let mut verified_handoff_receipts = Vec::new();
     // Receipts name their commands in plan order; after a targeted verification repair
@@ -7339,6 +7532,11 @@ fn record_verification(
     // Only every command, each with its own passing receipt, is a pass.
     let mut matched = vec![false; commands.len()];
     let mut last_slot: Option<usize> = None;
+    let epoch: i64 = db.query_row(
+        "SELECT epoch FROM task_owners WHERE task_id=?",
+        [task],
+        |r| r.get(0),
+    )?;
     for key in receipt_keys {
         let s:Option<String>=db.query_row("SELECT result_json FROM runtime_requests WHERE task_id=? AND actor='runtime-verifier'
             AND request_key=? AND operation='verification_command'",(task,key),|r|r.get(0)).optional()?;
@@ -7360,11 +7558,6 @@ fn record_verification(
         if reused {
             return refuse("verification_receipt_replayed");
         }
-        let epoch: i64 = db.query_row(
-            "SELECT epoch FROM task_owners WHERE task_id=?",
-            [task],
-            |r| r.get(0),
-        )?;
         let sealed = v["argv"][0] == "cortex-verify-container";
         let slot = commands
             .iter()
@@ -7401,9 +7594,12 @@ fn record_verification(
             && v["exit_code"]
                 .as_i64()
                 .is_some_and(|code| (0..126).contains(&code));
-        let mut valid = bound_receipt
-            && v["exit_code"] == 0
-            && (binding.owner_close.is_none() && !ordered_verification || untruncated);
+        if !bound_receipt || !untruncated {
+            unconfirmed.push(json!({"argv":v["argv"],"receipt_ref":receipt,
+                "bound":bound_receipt,"complete":v["complete"],"exit_code":v["exit_code"],
+                "failure":v["failure"],"signal":v["signal"],"output_truncated":!untruncated}));
+        }
+        let mut valid = bound_receipt && untruncated && v["exit_code"] == 0;
         if peer_commands.contains(&v["argv"]) {
             valid = valid && super::peer_verification::retained_peer_pass(db, task, &v)?;
             if valid {
@@ -7431,6 +7627,16 @@ fn record_verification(
     }
     if passed && binding.owner_close.is_none() {
         verification["reviewed_task_files"] = verified_task_files(db, task, snapshot)?;
+        if let Some(selection) = comparison_selection(db, task)? {
+            if selection["retained_comparisons"]
+                .as_array()
+                .is_some_and(|links| !links.is_empty())
+            {
+                verification["retained_comparisons"] = selection["retained_comparisons"].clone();
+                verification["previous_verification_event"] =
+                    selection["previous_verification_event"].clone();
+            }
+        }
     }
     if !checks.is_empty()
         && checks
@@ -7440,6 +7646,7 @@ fn record_verification(
         verification["source_evidence"] = json!({"kind":"live_checkout"});
     }
     if passed {
+        verification["owner_epoch"] = json!(epoch);
         if !verified_handoff_receipts.is_empty() {
             verification["verified_handoff_receipts"] = json!(verified_handoff_receipts);
         }
@@ -7479,6 +7686,13 @@ fn record_verification(
         }
     }
     if !passed {
+        if !unconfirmed.is_empty() || (!observed_failure && matched.contains(&false)) {
+            verification["incomplete_observations"] = json!({
+                "observations":unconfirmed,
+                "commands":commands.iter().enumerate().filter(|(index, _)| !matched[*index])
+                    .map(|(_, argv)| argv).collect::<Vec<_>>(),
+            });
+        }
         unresolved.extend(
             commands
                 .iter()
@@ -7503,8 +7717,7 @@ fn record_verification(
         if !scenarios.is_empty() {
             verification["failure_scenarios"] = json!(scenarios);
         }
-        // What kind of failure each command showed (timeout, memory_pressure,
-        // test_failure, product), kept with its diagnostics.
+        // Observed resource signals and command output shapes.
         let classes = super::verification_repair::failure_classes(db, task, &checks)?;
         let mut pressure = Vec::new();
         for (check, class) in checks
@@ -7549,7 +7762,7 @@ fn record_verification(
         verification.clone(),
     )?;
     if passed {
-        if ordered_verification
+        if (ordered_verification || verification.get("retained_comparisons").is_some())
             && !retained_verification_pass(db, task, verification_event, &verification)?
         {
             return refuse("verification_receipt_missing");
@@ -7654,21 +7867,19 @@ fn record_verification(
                 [task],
             )?;
         }
-        // A product failure in files a current node owns goes back to that node as a
-        // targeted repair of this revision (`verification_repair`), not a new plan.
-        // Failures no node owns, and a command past its repair limit, take the
-        // coordinator route below with the failure history.
-        if ((binding.owner_close.is_none() && !ordered_verification)
-            || verification["memory_pressure_reruns"].is_array())
-            && super::verification_repair::route_tx(
+        // File locations are diagnostic hints. The coordinator chooses any
+        // follow-up work through the existing plan and assignment gates.
+        if binding.owner_close.is_none()
+            || verification.get("incomplete_observations").is_some()
+            || verification["memory_pressure_reruns"].is_array()
+        {
+            super::verification_repair::record_diagnosis_tx(
                 db,
                 task,
                 revision,
                 verification_event,
                 &verification,
-            )?
-        {
-            return Ok(false);
+            )?;
         }
         // A scenario that fails a second time owes a diagnosis before another fix is
         // chosen: the next accepted plan starts with a read-only diagnostic worker
@@ -7676,7 +7887,7 @@ fn record_verification(
         let diagnosis_owed =
             super::diagnosis::record_required_tx(db, task, revision, verification_event)?;
         // The same check failing again on the same project state cannot be fixed by
-        // another plan: stop replanning and ask the owner (`no_progress`). A diagnosis
+        // another identical plan. Request a changed strategy (`no_progress`). A diagnosis
         // that this failure just made owed gets its own cycle first; the guard stays
         // armed for the next failure.
         if binding.owner_close.is_none()
@@ -8255,9 +8466,9 @@ pub fn complete_tx(
     // The original goal decides completion, not only the stage the plan reached:
     // the final result reports every goal outcome done (or, on the answer path, not
     // done by the owner's own close-as-is decision).
-    let source: Option<String> = db
+    let source: Option<(String, String)> = db
         .query_row(
-            "SELECT payload_json FROM runtime_events WHERE task_id=?1 AND type IN (?2,?3)
+            "SELECT type,payload_json FROM runtime_events WHERE task_id=?1 AND type IN (?2,?3)
              AND id>coalesce((SELECT max(id) FROM runtime_events WHERE task_id=?1
                AND type IN ('PLAN_ACCEPTED','TASK_REOPENED')),0) ORDER BY id DESC LIMIT 1",
             if state == TaskState::AnswerReady {
@@ -8265,7 +8476,7 @@ pub fn complete_tx(
             } else {
                 (task, "SYNTHESIS_SUBMITTED", "SYNTHESIS_RUNTIME_COMPOSED")
             },
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
     let (blocker, synthesis): (Option<String>, Option<String>) = db.query_row(
@@ -8276,7 +8487,10 @@ pub fn complete_tx(
     if blocker.is_some() || synthesis.as_deref().is_none_or(|s| s.trim().is_empty()) {
         return refuse("completion_synthesis_or_blocker");
     }
-    if let Some(source) = source {
+    if let Some((kind, source)) = source {
+        if kind == "SYNTHESIS_RUNTIME_COMPOSED" {
+            return refuse("coordinator_synthesis_required");
+        }
         let payload: Value = serde_json::from_str(&source)?;
         if payload["text"].as_str() != synthesis.as_deref()
             || !super::reconciliation::goal_met(db, task, &payload)?
@@ -8379,8 +8593,16 @@ pub fn complete_tx(
             }
         }
         let mut reviewed_replacement = false;
-        for (_, r, assignment, _, stage) in nodes {
+        let accepted = plan::plan_in_force(db, task)?.unwrap_or(Value::Null);
+        for (_, r, mut assignment, node, stage) in nodes {
             let v: Value = serde_json::from_str(&r.unwrap())?;
+            // A retained report has no new worker. Re-authenticate its original
+            // completion before reading the receipts of that exact assignment.
+            if assignment.is_none() && stage == "execution" {
+                assignment = plan::recovery_execution::original_assignment(
+                    db, task, revision, &accepted, &node,
+                )?;
+            }
             if let Some(checks) = v["checks"].as_array() {
                 let mut runs = assignment_runs(db, task, assignment.as_deref(), snapshot)?;
                 super::worker_checks::accept_recorded_bindings(db, task, checks, &mut runs)?;
@@ -8637,6 +8859,36 @@ pub fn complete_tx(
         }
         require_observed_binding_tx(db, task, snapshot, expected_digest, basis, id, &v)?;
         require_reused_comparisons(db, task, snapshot)?;
+        if kind == "VERIFICATION_PASSED"
+            && (v.get("retained_comparisons").is_some()
+                || v["checks"].as_array().is_some_and(|checks| {
+                    checks.iter().any(|c| c["comparison_inputs"].is_object())
+                }))
+        {
+            if v.get("retained_comparisons").is_some()
+                && !retained_verification_pass(db, task, id, &v)?
+            {
+                return refuse("completion_verification_missing");
+            }
+            let mut observed = v.clone();
+            expand_comparisons(db, task, id, &mut observed)?;
+            for (index, check) in observed["checks"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .enumerate()
+            {
+                if check["comparison_inputs"].is_object()
+                    && !reused_comparison(check, snapshot, &[])
+                {
+                    return Err(CoreError::CompletionRevisionDrift(json!({
+                        "comparison":"verification_comparison_inputs","scope":"check_inputs",
+                        "verification_event":id,"check_index":index,
+                        "inputs":drift_paths(&check["comparison_inputs"],Some(&snapshot.task_files))
+                    })));
+                }
+            }
+        }
         for (index, check) in v["checks"].as_array().into_iter().flatten().enumerate() {
             let source = &check["source_evidence"];
             if check["complete"] == true
