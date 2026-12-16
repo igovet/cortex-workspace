@@ -1,3 +1,59 @@
-target/
-dist/
-.cache/
+# --- Rust / Cargo ---
+/target/
+**/*.rs.bk
+*.pdb
+# Cargo.lock is tracked on purpose: this workspace ships binaries.
+
+# Coverage / profiling
+*.profraw
+*.profdata
+/coverage/
+lcov.info
+tarpaulin-report.html
+perf.data*
+flamegraph.svg
+
+# --- Packaging (scripts/build-deb.sh) ---
+# Built .deb files and staging trees
+/dist/
+*.deb
+# Downloaded engines + npm cache used for offline builds
+/.cache/
+node_modules/
+
+# --- Local runtime data (the app keeps its state in ~/.cortex-workspace, never here) ---
+/.cortex-workspace/
+
+# --- Secrets / local env ---
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# --- Logs / temp ---
+*.log
+*.tmp
+*.bak
+*.orig
+*.rej
+
+# --- Editors / IDEs ---
+.idea/
+*.iml
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+*.swp
+*.swo
+*~
+.\#*
+\#*\#
+
+# --- OS ---
+.DS_Store
+Thumbs.db
+.directory
+
+# --- Claude Code local (per-user) settings ---
+.claude/settings.local.json
