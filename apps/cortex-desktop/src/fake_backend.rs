@@ -173,12 +173,13 @@ impl FakeBackend {
         // Task 3: failed.
         st.tasks.push(TaskView {
             id: "t_3".into(),
-            title: "Миграция форматов настроек".into(),
+            title: "Миграция форматов настроек из устаревших конфигурационных файлов в новую схему версии 2".into(),
             state: TaskState::Failed,
             feed: vec![
                 FeedItem::Owner { id: "m1".into(), text: "Перенеси настройки в новый формат.".into() },
                 FeedItem::Coordinator { id: "m2".into(), text: "Не удалось получить доступ к исходным настройкам.".into() },
-                FeedItem::Note { id: "n1".into(), text: "Задача завершилась с ошибкой".into() },
+                FeedItem::Note { id: "n1".into(), text: "node n_a: no alternative route; reusing an avoided one".into() },
+                FeedItem::Failure { id: "f1".into(), text: "no usable coordinator route".into() },
             ],
             plan: None,
             question: None,
@@ -313,7 +314,7 @@ impl Backend for FakeBackend {
                 })
             })
             .collect();
-        items.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        items.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
         Ok(items)
     }
 

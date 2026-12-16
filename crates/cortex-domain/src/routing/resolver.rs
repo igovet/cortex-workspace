@@ -209,8 +209,20 @@ impl<'a> RouteResolver<'a> {
         Err(RouteError::NoRoute { tier: want.to_string(), work_kind: req.work_kind.unwrap_or("-").to_string() })
     }
 
-    /// The configured default coordinator when usable; else the first usable `coordinator_models` entry.
+    /// The first coordinator candidate (see `coordinator_candidates`).
     pub fn coordinator(&self, defaults: &Defaults) -> Result<Route, RouteError> {
+        self.coordinator_candidates(defaults).into_iter().next().ok_or(RouteError::NoCoordinator)
+    }
+
+    /// Ordered coordinator candidates: the default first, then `coordinator_models` in order; unusable
+    /// (not enabled, denied, no connection) and duplicate entries are skipped.
+    pub fn coordinator_candidates(&self, defaults: &Defaults) -> Vec<Route> {
+        let mut out: Vec<Route> = vec![];
+        let mut push = |r: Route| {
+            if !out.iter().any(|o| o.engine() == r.engine() && o.model() == r.model()) {
+                out.push(r);
+            }
+        };
         if let Some(d) = defaults.coordinator() {
             if self.usable(&d.engine, &d.model) {
                 let policy = self.routing.models.get(&d.engine).and_then(|m| m.policy.get(&d.model));
@@ -219,7 +231,9 @@ impl<'a> RouteResolver<'a> {
                     Some(e) => self.clamp(&c, e),
                     None => self.effort_for(&c, Tier::Flagship, Complexity::Normal),
                 };
-                return Route::new(&d.engine, &d.model, effort).map_err(|_| RouteError::NoCoordinator);
+                if let Ok(r) = Route::new(&d.engine, &d.model, effort) {
+                    push(r);
+                }
             }
         }
         for cm in &self.routing.coordinator_models {
@@ -229,9 +243,11 @@ impl<'a> RouteResolver<'a> {
             let min = cm.tiers.values().next().and_then(|r| r.min.parse::<Effort>().ok()).unwrap_or(Effort::Medium);
             let policy = self.routing.models.get(&cm.engine).and_then(|m| m.policy.get(&cm.model));
             let c = Candidate { engine: &cm.engine, model: &cm.model, policy };
-            return Route::new(&cm.engine, &cm.model, self.clamp(&c, min)).map_err(|_| RouteError::NoCoordinator);
+            if let Ok(r) = Route::new(&cm.engine, &cm.model, self.clamp(&c, min)) {
+                push(r);
+            }
         }
-        Err(RouteError::NoCoordinator)
+        out
     }
 
     fn clamp(&self, c: &Candidate, e: Effort) -> Effort {
@@ -285,6 +301,52 @@ mod tests {
         assert_eq!(coordinator_route(&r, &c2, &d).unwrap().effort(), Effort::Xhigh);
         c.connections.clear();
         assert_eq!(coordinator_route(&r, &c, &d), Err(RouteError::NoCoordinator));
+    }
+
+    fn ids(v: &[Route]) -> Vec<(String, String)> {
+        v.iter().map(|r| (r.engine().to_string(), r.model().to_string())).collect()
+    }
+    fn pair(e: &str, m: &str) -> (String, String) {
+        (e.into(), m.into())
+    }
+
+    #[test]
+    fn coordinator_candidates_are_default_first_then_coordinator_models_in_order_without_duplicates() {
+        let (r, c, d) = setup();
+        let list = RouteResolver::new(&r, &c).coordinator_candidates(&d);
+        // opencode/nexum/... is not a usable provider/model in the fixture and must be skipped
+        assert_eq!(
+            ids(&list),
+            vec![pair("claude-agent-acp", "opus"), pair("codex-acp", "gpt-6.2-astra"), pair("codex-acp", "gpt-6.2-sol"), pair("claude-agent-acp", "sonnet")]
+        );
+        assert_eq!(list[0].effort(), Effort::Medium, "default coordinator keeps its configured effort");
+    }
+
+    #[test]
+    fn coordinator_candidates_skip_unconnected_and_denied_models() {
+        let (mut r, mut c, d) = setup();
+        r.deny.push("codex-acp/gpt-6.2-astra".into());
+        c.connections.retain(|_, v| v.engine != "claude-agent-acp");
+        let list = RouteResolver::new(&r, &c).coordinator_candidates(&d);
+        assert_eq!(ids(&list), vec![pair("codex-acp", "gpt-6.2-sol")]);
+        c.connections.clear();
+        assert!(RouteResolver::new(&r, &c).coordinator_candidates(&d).is_empty());
+    }
+
+    #[test]
+    fn coordinator_candidates_lead_with_the_default_even_when_it_is_not_in_coordinator_models() {
+        let (r, c, mut d) = setup();
+        d.defaults.coordinator.as_mut().unwrap().model = "haiku".into();
+        let list = RouteResolver::new(&r, &c).coordinator_candidates(&d);
+        assert_eq!(ids(&list)[0], pair("claude-agent-acp", "haiku"));
+        assert_eq!(list.len(), 5);
+    }
+
+    #[test]
+    fn coordinator_is_the_first_candidate() {
+        let (r, c, d) = setup();
+        let res = RouteResolver::new(&r, &c);
+        assert_eq!(res.coordinator(&d).unwrap(), res.coordinator_candidates(&d)[0]);
     }
 
     #[test]

@@ -112,6 +112,13 @@ IDs: `p_<uuidv7-simple>`, `t_<...>`, `n_<plan id>`, `r_<...>`, `ch_<12hex>`.
   `ChannelRepo`, `RequestReceipts`, `TranscriptLog`, `SettingsRepo` (traits; cortex-store implements).
 
 ## Orchestration (cortex-app::orchestrator)
+Modules by phase: `mod.rs` (driver loop, config, cancel), `sessions`, `planning`, `execution`, `review`,
+`verification`, `reconciliation`. Plan nodes are created ONLY by the `plan_submit` tool through the domain
+service `planning::reconcile_nodes` (first plan / replan / supersede; reserved review/repair nodes untouched);
+the orchestrator only reads them (a plan without nodes fails the task). Reserved node ids and the active
+node set are domain rules (`Node::review_id/repair_id`, `active_nodes`). `App::subscribe` callbacks are
+coalesced (leading + trailing, 150 ms). End-to-end tests: `crates/cortex-app/tests/e2e.rs` (real store,
+ACP runtime, `fake-engine`, `cortex-tools-mcp`).
 Per task, one async driver (tokio):
 1. **Planning** — launch coordinator ACP session (profile `orchestrator`, route = coordinator).
    Prompt = goal + language directive + pending inbox. After the turn ends, read task:

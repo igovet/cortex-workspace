@@ -210,6 +210,10 @@ impl Task {
     pub fn can_replan(&self) -> bool {
         self.replans < MAX_REPLANS
     }
+    /// The review cycle the next review of this revision belongs to (cycles start at 1).
+    pub fn next_review_cycle(&self) -> u32 {
+        self.review_cycle + 1
+    }
     pub fn can_repair(&self) -> bool {
         self.review_cycle < MAX_REVIEW_CYCLES
     }

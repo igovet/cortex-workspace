@@ -163,9 +163,50 @@ async fn model_and_effort_applied_via_config_options() {
     assert_eq!(cur("effort"), "high");
     assert!(matches!(
         h.client.set_config_option(&sid, "model", "bogus").await,
-        Err(AcpError::Unsupported(_))
+        Err(AcpError::NotOffered { .. })
     ));
     h.client.shutdown().await;
+}
+
+#[tokio::test]
+async fn advertised_models_come_from_fake_engine_models_env() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_script(dir.path(), json!({}));
+    let spec = LaunchSpec::new(EngineKind::ClaudeAgentAcp, vec![env!("CARGO_BIN_EXE_fake-engine").into()], dir.path(), None)
+        .with_env("FAKE_ENGINE_SCRIPT", &script)
+        .with_env("FAKE_ENGINE_MODELS", "opus, sonnet,haiku");
+    let (client, _rx) = AcpClient::launch(spec).await.unwrap();
+    client.initialize().await.unwrap();
+    let mut c = SessionConfig::new(dir.path(), "SYS", dir.path().join("instr"));
+    c.model = Some("sonnet".into());
+    let sid = client.new_session(&c).await.unwrap();
+    let opts = client.config_options(&sid);
+    let model = opts.as_array().unwrap().iter().find(|o| o["id"] == "model").unwrap().clone();
+    assert_eq!(model["currentValue"], "sonnet");
+    let values: Vec<&str> = model["options"].as_array().unwrap().iter().map(|o| o["value"].as_str().unwrap()).collect();
+    assert_eq!(values, ["opus", "sonnet", "haiku"], "trimmed, in order");
+    assert!(matches!(client.set_config_option(&sid, "model", "fake-model").await, Err(AcpError::NotOffered { .. })));
+    client.shutdown().await;
+}
+
+/// Real claude-agent-acp advertises `opus[1m]` (not `opus`) and `default`; routing names the family `opus`.
+#[tokio::test]
+async fn model_family_name_resolves_to_the_advertised_variant() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_script(dir.path(), json!({}));
+    let spec = LaunchSpec::new(EngineKind::ClaudeAgentAcp, vec![env!("CARGO_BIN_EXE_fake-engine").into()], dir.path(), None)
+        .with_env("FAKE_ENGINE_SCRIPT", &script)
+        .with_env("FAKE_ENGINE_MODELS", "default,opus[1m],sonnet,haiku");
+    let (client, _rx) = AcpClient::launch(spec).await.unwrap();
+    client.initialize().await.unwrap();
+    let mut c = SessionConfig::new(dir.path(), "SYS", dir.path().join("instr"));
+    c.model = Some("opus".into());
+    let sid = client.new_session(&c).await.unwrap();
+    let opts = client.config_options(&sid);
+    let model = opts.as_array().unwrap().iter().find(|o| o["id"] == "model").unwrap().clone();
+    assert_eq!(model["currentValue"], "opus[1m]");
+    assert!(matches!(client.set_config_option(&sid, "model", "opu").await, Err(AcpError::NotOffered { .. })), "no fuzzy prefix matching");
+    client.shutdown().await;
 }
 
 #[tokio::test]

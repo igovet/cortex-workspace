@@ -136,4 +136,38 @@ mod tests {
         i.owner_notes = vec!["use postgres".into()];
         assert_eq!(build_brief(&i)["owner_notes"], json!(["use postgres"]));
     }
+
+    // ---- characterization tests (coverage audit)
+
+    #[test]
+    fn characterizes_read_only_review_brief_has_no_deliverable_and_its_role_name() {
+        let n: PlanNode = serde_json::from_value(json!({"id":"rv","role":"explorer","objective":"Review it","scope":["src/**"],"read_only":true})).unwrap();
+        let id = NodeId::from_plan("rv").unwrap();
+        let mut i = input(&id, &n);
+        i.profile = "worker-code-reviewer";
+        i.stage = "review";
+        i.deliverable = None;
+        i.report_template = "review";
+        let b = build_brief(&i);
+        assert_eq!((b["role"].as_str(), b["stage"].as_str(), b["read_only"].as_bool()), (Some("code-reviewer"), Some("review"), Some(true)));
+        assert!(b["coordinator_context"]["deliverable"].is_null());
+        assert_eq!(b["required_reports"][0], json!({"template":"review","publish_before":"result_submit"}));
+        assert_eq!(b["coordinator_context"]["outcomes"], json!(["o1: works"]));
+        assert_eq!(b["coordinator_context"]["revision"], 1);
+    }
+
+    #[test]
+    fn characterizes_predecessor_reports_flatten_in_digest_order() {
+        let (id, n) = (NodeId::from_plan("impl").unwrap(), node());
+        let mut i = input(&id, &n);
+        i.predecessors = vec![
+            Predecessor { node: "a".into(), role: "explorer".into(), summary: "sa".into(), report_ids: vec!["r_1".into(), "r_2".into()] },
+            Predecessor { node: "b".into(), role: "general".into(), summary: "sb".into(), report_ids: vec![] },
+            Predecessor { node: "c".into(), role: "general".into(), summary: "sc".into(), report_ids: vec!["r_3".into()] },
+        ];
+        let b = build_brief(&i);
+        assert_eq!(b["predecessor_reports"], json!(["r_1", "r_2", "r_3"]));
+        assert_eq!(b["predecessor_digest"].as_array().unwrap().len(), 3);
+        assert_eq!(b["predecessor_digest"][1]["report_ids"], json!([]));
+    }
 }

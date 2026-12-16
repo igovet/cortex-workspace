@@ -3,7 +3,7 @@ use crate::error::{AcpError, Result};
 use crate::events::{AcpEvent, StopReason};
 use crate::launch::{EngineKind, LaunchSpec};
 use crate::permission;
-use crate::protocol::{self, advertised_option, supports, Incoming};
+use crate::protocol::{self, advertised_option, Incoming};
 use crate::session::{new_session_params, SessionConfig, SessionId};
 use crate::wire::{read_frame, write_frame, MAX_FRAME};
 use serde_json::{json, Value};
@@ -228,9 +228,8 @@ impl AcpClient {
         let observed = self.config_options(session);
         let id = advertised_option(&observed, option)
             .ok_or_else(|| AcpError::Unsupported(format!("option {option} not advertised")))?;
-        if !supports(&observed, &id, value) {
-            return Err(AcpError::Unsupported(format!("{id}={value} not offered")));
-        }
+        let value = &protocol::resolve_value(&observed, &id, value)
+            .ok_or_else(|| AcpError::NotOffered { option: id.clone(), value: value.to_string() })?;
         let r = self
             .call(
                 "session/set_config_option",

@@ -30,7 +30,20 @@ impl Ctx<'_> {
     pub fn task(&self) -> Task {
         TaskRepo::get(&**self.store, &self.at).unwrap().unwrap()
     }
+    /// What the `plan_submit` tool does: accept the plan and let the domain reconcile the stored nodes.
     pub fn plan(&self, plan: Value) {
+        let p = Plan::from_value(&plan).unwrap();
+        let changes = reconcile_nodes(&NodeRepo::list(&**self.store, &self.at).unwrap(), &p).unwrap();
+        for n in &changes.put {
+            NodeRepo::put(&**self.store, &self.at, n).unwrap();
+        }
+        for id in &changes.supersede {
+            NodeRepo::update(&**self.store, &self.at, id, &mut |n| n.fail(SUPERSEDED).map(|_| ())).unwrap();
+        }
+        TaskRepo::update(&**self.store, &self.at, &mut |t| t.accept_plan(p.clone()).map(|_| ())).unwrap();
+    }
+    /// A broken tool: the plan is accepted but no node is written.
+    pub fn plan_without_nodes(&self, plan: Value) {
         let p = Plan::from_value(&plan).unwrap();
         TaskRepo::update(&**self.store, &self.at, &mut |t| t.accept_plan(p.clone()).map(|_| ())).unwrap();
     }
@@ -64,17 +77,31 @@ impl Ctx<'_> {
 }
 
 pub type Handler = Arc<dyn Fn(&Ctx) + Send + Sync>;
+/// Decides whether opening a session fails with `RouteUnavailable` (returns the reason).
+pub type Reject = Box<dyn Fn(&SessionRequest) -> Option<String> + Send + Sync>;
+
+impl ScriptedRuntime {
+    /// Opening a session fails with `RouteUnavailable` whenever `f` returns a reason.
+    pub fn reject_when(&self, f: impl Fn(&SessionRequest) -> Option<String> + Send + Sync + 'static) {
+        *self.reject.lock().unwrap() = Some(Box::new(f));
+    }
+}
 
 pub struct ScriptedRuntime {
     store: Arc<dyn Store>,
     handler: Handler,
     pub opened: Mutex<Vec<SessionRequest>>,
+    /// Every `open_session` call, including the rejected ones.
+    pub attempted: Mutex<Vec<SessionRequest>>,
+    pub reject: Mutex<Option<Reject>>,
     pub prompts: Mutex<Vec<(String, String)>>,
     pub cancels: AtomicUsize,
     pub closed: AtomicUsize,
     active: AtomicUsize,
     pub max_active_workers: AtomicUsize,
     pub delay: Mutex<Duration>,
+    /// Delay of coordinator turns (cancellable).
+    pub coordinator_delay: Mutex<Duration>,
 }
 
 impl ScriptedRuntime {
@@ -83,12 +110,15 @@ impl ScriptedRuntime {
             store,
             handler: Arc::new(handler),
             opened: Mutex::new(vec![]),
+            attempted: Mutex::new(vec![]),
+            reject: Mutex::new(None),
             prompts: Mutex::new(vec![]),
             cancels: AtomicUsize::new(0),
             closed: AtomicUsize::new(0),
             active: AtomicUsize::new(0),
             max_active_workers: AtomicUsize::new(0),
             delay: Mutex::new(Duration::from_millis(0)),
+            coordinator_delay: Mutex::new(Duration::from_millis(0)),
         })
     }
 }
@@ -96,6 +126,11 @@ impl ScriptedRuntime {
 impl AgentRuntime for Arc<ScriptedRuntime> {
     fn open_session(&self, req: SessionRequest) -> BoxFuture<'_, Result<Box<dyn AgentSession>, RuntimeError>> {
         Box::pin(async move {
+            self.attempted.lock().unwrap().push(req.clone());
+            let rejected = self.reject.lock().unwrap().as_ref().and_then(|f| f(&req));
+            if let Some(reason) = rejected {
+                return Err(RuntimeError::route_unavailable(req.route.clone(), reason));
+            }
             self.opened.lock().unwrap().push(req.clone());
             Ok(Box::new(ScriptedSession { rt: self.clone(), req, turns: AtomicUsize::new(0), cancelled: Notify::new() }) as Box<dyn AgentSession>)
         })
@@ -124,9 +159,9 @@ impl AgentSession for ScriptedSession {
             }
             self.rt.prompts.lock().unwrap().push((self.req.session_id.clone(), text.to_string()));
             on_event(json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"working"}}));
-            let delay = *self.rt.delay.lock().unwrap();
+            let delay = if worker { *self.rt.delay.lock().unwrap() } else { *self.rt.coordinator_delay.lock().unwrap() };
             let mut stop = StopReason::EndTurn;
-            if !delay.is_zero() && worker {
+            if !delay.is_zero() {
                 tokio::select! {
                     _ = tokio::time::sleep(delay) => {}
                     _ = self.cancelled.notified() => stop = StopReason::Cancelled,

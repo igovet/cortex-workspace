@@ -8,6 +8,7 @@ publish = false
 cortex-domain.workspace = true
 cortex-store.workspace = true
 cortex-acp.workspace = true
+cortex-tools.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

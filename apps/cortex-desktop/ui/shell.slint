@@ -100,12 +100,10 @@ export component Sidebar inherits Rectangle {
                 for p in root.projects: VerticalLayout {
                     spacing: 2px;
                     SidebarProject { item: p; clicked => { root.select-project(p.id); } }
-                    if p.selected && root.tasks.length == 0: Text {
-                        text: T.no-tasks;
-                        color: Theme.muted;
-                        font-size: Typography.cap-size;
+                    if p.selected && root.tasks.length == 0: HorizontalLayout {
+                        padding-left: 45px;
                         height: 28px;
-                        vertical-alignment: center;
+                        Text { text: T.no-tasks; color: Theme.muted; font-size: Typography.cap-size; vertical-alignment: center; }
                     }
                     for t in (p.selected ? root.tasks : []): SidebarTask { item: t; clicked => { root.open-task(t.id); } }
                 }

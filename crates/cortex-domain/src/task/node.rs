@@ -95,9 +95,19 @@ impl Node {
         Self::from_plan(plan, order)
     }
 
+    /// Id of the reserved review node of `revision`/`cycle` (cycles start at 1).
+    pub fn review_id(revision: u32, cycle: u32) -> Result<NodeId, DomainError> {
+        NodeId::from_plan(&format!("review_r{revision}_c{cycle}"))
+    }
+
+    /// Id of the reserved repair node of `revision`/`cycle` (cycles start at 1).
+    pub fn repair_id(revision: u32, cycle: u32) -> Result<NodeId, DomainError> {
+        NodeId::from_plan(&format!("repair_r{revision}_c{cycle}"))
+    }
+
     /// The runtime-reserved review of `revision`/`cycle`: read-only, deep tier.
     pub fn review(revision: u32, cycle: u32, order: u32, objective: String, scope: Vec<String>) -> Result<Self, DomainError> {
-        Self::reserved("review", format!("review_r{revision}_c{cycle}"), order, objective, scope, serde_json::json!({}))
+        Self::reserved("review", Self::review_id(revision, cycle)?.plan_id().to_string(), order, objective, scope, serde_json::json!({}))
     }
 
     /// A repair assignment for review findings: a `general` writer over the reviewed scope.
@@ -111,7 +121,7 @@ impl Node {
     ) -> Result<Self, DomainError> {
         Self::reserved(
             "repair",
-            format!("repair_r{revision}_c{cycle}"),
+            Self::repair_id(revision, cycle)?.plan_id().to_string(),
             order,
             objective,
             scope,
@@ -206,6 +216,17 @@ impl Node {
         Ok(DomainEvent::NodeFailed { node_id: self.id.clone(), error, at: now })
     }
 
+    /// Running -> Running on another route because the previous one could not even open a session.
+    /// Not an attempt: `attempts` is unchanged (it is the budget for "ran but gave no result").
+    pub fn reroute(&mut self, route: Route) -> Result<DomainEvent, DomainError> {
+        if self.status != NodeStatus::Running {
+            return self.illegal("reroute");
+        }
+        self.tried_routes.push(route.clone());
+        self.route = Some(route.clone());
+        Ok(DomainEvent::NodeStarted { node_id: self.id.clone(), route, attempt: self.attempts, at: Utc::now() })
+    }
+
     /// Failed | Running (interrupted) -> Pending for a retry; keeps `tried_routes`.
     pub fn reset_for_retry(&mut self) -> Result<(), DomainError> {
         if !matches!(self.status, NodeStatus::Failed | NodeStatus::Running) {
@@ -254,6 +275,20 @@ mod tests {
     }
 
     #[test]
+    fn reroute_swaps_the_route_without_consuming_an_attempt() {
+        let mut n = node();
+        assert!(n.reroute(route("m0")).is_err(), "only a running node can be rerouted");
+        n.start(route("m1")).unwrap();
+        let ev = n.reroute(route("m2")).unwrap();
+        assert!(matches!(ev, DomainEvent::NodeStarted { attempt: 1, .. }));
+        assert_eq!((n.status(), n.attempts()), (NodeStatus::Running, 1));
+        assert_eq!(n.route(), Some(&route("m2")));
+        assert_eq!(n.tried_routes(), &[route("m1"), route("m2")]);
+        n.complete(result()).unwrap();
+        assert!(n.reroute(route("m3")).is_err());
+    }
+
+    #[test]
     fn illegal_transitions() {
         let mut n = node();
         assert!(n.complete(result()).is_err(), "pending cannot complete");
@@ -284,6 +319,8 @@ mod tests {
         assert_eq!(r.plan().work_kind(), Some("review"));
         let w = Node::repair(0, 1, 9, "fix".into(), vec!["src/**".into()], vec![]).unwrap();
         assert_eq!(w.id().as_str(), "n_repair_r0_c1");
+        assert_eq!(Node::review_id(1, 2).unwrap().as_str(), "n_review_r1_c2");
+        assert_eq!(Node::repair_id(0, 1).unwrap(), *w.id());
         assert_eq!(w.kind(), NodeKind::Repair);
         assert!(!w.plan().is_read_only());
         assert_eq!(node().kind(), NodeKind::Execution);

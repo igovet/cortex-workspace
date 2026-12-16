@@ -12,14 +12,14 @@ export component Button inherits Rectangle {
     callback clicked();
     height: button-height;
     border-radius: Metrics.control-radius;
-    background: !enabled ? Theme.input-surface.with-alpha(0.5)
+    background: !enabled ? Theme.input-surface
         : primary ? (ta.has-hover ? Theme.accent.brighter(0.1) : Theme.accent)
         : ta.pressed ? Theme.hover-surface
         : ta.has-hover ? Theme.hover-surface
         : ghost ? transparent : Theme.input-surface;
     border-width: (primary || ghost) ? 0px : 1px;
     border-color: danger ? Theme.danger.with-alpha(0.5) : Theme.strong-line;
-    opacity: enabled ? 1 : 0.55;
+    opacity: enabled ? 1 : 0.7;
     animate background { duration: Motion.fast; }
     accessible-role: button;
     accessible-label: root.text;
@@ -36,7 +36,7 @@ export component Button inherits Rectangle {
             text: root.text;
             font-size: Typography.ui-size;
             font-weight: Typography.control-weight;
-            color: root.primary ? Theme.accent-text : root.danger ? Theme.danger : Theme.text;
+            color: !root.enabled ? Theme.muted : root.primary ? Theme.accent-text : root.danger ? Theme.danger : Theme.text;
             vertical-alignment: center;
             horizontal-alignment: center;
         }

@@ -103,7 +103,7 @@ pub fn resolve_launch(engine: &str, conns: &Connections, manifest: &Path, path_v
             return Ok(LaunchResolution { argv, credential_dir: cred, source: LaunchSource::Path });
         }
     }
-    Err(RuntimeError(format!("no launch command for engine `{engine}`: no usable connection, manifest entry or PATH binary")))
+    Err(RuntimeError::Failed(format!("no launch command for engine `{engine}`: no usable connection, manifest entry or PATH binary")))
 }
 
 // ---------------------------------------------------------------- Codex launcher
@@ -229,14 +229,19 @@ impl AcpRuntime {
     }
 
     fn rt_err(e: impl std::fmt::Display) -> RuntimeError {
-        RuntimeError(e.to_string())
+        RuntimeError::Failed(e.to_string())
     }
 
+    /// Opens the session; every failure up to and including `session/new` (+ model/effort selection) means the
+    /// route cannot be used, which callers answer with another route.
     async fn open(&self, req: SessionRequest) -> Result<Box<dyn AgentSession>, RuntimeError> {
+        let route = req.route.clone();
+        let unavailable = |reason: String| RuntimeError::route_unavailable(route.clone(), reason);
         let engine_name = req.route.engine().to_string();
-        let kind = engine_kind(&engine_name).ok_or_else(|| RuntimeError(format!("unsupported engine `{engine_name}`")))?;
+        let kind = engine_kind(&engine_name).ok_or_else(|| unavailable(format!("unsupported engine `{engine_name}`")))?;
         let conns = self.settings.connections().map_err(Self::rt_err)?;
-        let launch = resolve_launch(&engine_name, &conns, &self.cfg.manifest_path, self.cfg.path_var.as_deref())?;
+        let launch = resolve_launch(&engine_name, &conns, &self.cfg.manifest_path, self.cfg.path_var.as_deref())
+            .map_err(|e| unavailable(e.to_string()))?;
         let safe: String = req.session_id.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
         let dir = self.cfg.sessions_root.join(safe);
         std::fs::create_dir_all(&dir).map_err(Self::rt_err)?;
@@ -255,18 +260,19 @@ impl AcpRuntime {
         sc.model = Some(req.route.model().to_string());
         if kind == EngineKind::CodexAcp {
             let real = find_real_codex(&launch.argv, self.cfg.path_var.as_deref())
-                .ok_or_else(|| RuntimeError("codex binary not found for the private launcher".into()))?;
+                .ok_or_else(|| unavailable("codex binary not found for the private launcher".into()))?;
             let launcher = write_codex_launcher(&dir, &real).map_err(Self::rt_err)?;
             spec = spec.with_env("CODEX_PATH", &launcher.to_string_lossy());
         }
         spec.apply_session(&sc).map_err(Self::rt_err)?;
 
-        let (mut client, rx) = AcpClient::launch(spec).await.map_err(Self::rt_err)?;
+        let (mut client, rx) = AcpClient::launch(spec).await.map_err(|e| unavailable(e.to_string()))?;
         client.set_request_timeout(self.cfg.request_timeout);
         let opened = async {
             client.initialize().await?;
             let sid = client.new_session(&sc).await?;
-            // Effort is best effort: engines that do not advertise it keep their default.
+            // An engine that does not advertise an effort option keeps its default; an advertised option
+            // that lacks the requested value makes the route unusable.
             if let Err(e) = client.set_config_option(&sid, "effort", req.route.effort().as_str()).await {
                 if !matches!(e, cortex_acp::AcpError::Unsupported(_)) {
                     return Err(e);
@@ -280,7 +286,7 @@ impl AcpRuntime {
             Err(e) => {
                 let tail = client.stderr_tail().join(" | ");
                 client.shutdown().await;
-                Err(RuntimeError(format!("{e}{}", if tail.is_empty() { String::new() } else { format!(" (engine stderr: {tail})") })))
+                Err(unavailable(format!("{e}{}", if tail.is_empty() { String::new() } else { format!(" (engine stderr: {tail})") })))
             }
         }
     }
@@ -326,7 +332,7 @@ impl AgentSession for AcpSession {
             }
             result.map(map_stop).map_err(|e| {
                 let tail = self.client.stderr_tail().last().cloned().unwrap_or_default();
-                RuntimeError(if tail.is_empty() { e.to_string() } else { format!("{e} (engine stderr: {tail})") })
+                RuntimeError::Failed(if tail.is_empty() { e.to_string() } else { format!("{e} (engine stderr: {tail})") })
             })
         })
     }
@@ -430,7 +436,7 @@ mod tests {
     #[test]
     fn unresolvable_engine_is_an_error() {
         let e = resolve_launch("claude-agent-acp", &Connections::default(), Path::new("/nope"), Some(OsStr::new("/nonexistent"))).unwrap_err();
-        assert!(e.0.contains("claude-agent-acp"));
+        assert!(e.to_string().contains("claude-agent-acp"));
         assert!(resolve_launch("mystery", &Connections::default(), Path::new("/nope"), None).is_err());
     }
 
@@ -476,5 +482,81 @@ mod tests {
         let argv = vec!["/usr/bin/node".to_string(), nm.join("@agentclientprotocol/codex-acp/dist/index.js").to_string_lossy().into_owned()];
         assert_eq!(find_real_codex(&argv, Some(OsStr::new(""))), Some(codex));
         assert_eq!(find_real_codex(&["x".into()], Some(OsStr::new(""))), None);
+    }
+
+    // ---- characterization tests (coverage audit): launch-command resolution order
+
+    #[test]
+    fn characterizes_only_the_first_connection_with_a_launch_command_is_tried() {
+        let d = tempfile::tempdir().unwrap();
+        let (m, b) = (exe(d.path(), "m"), exe(d.path(), "b"));
+        let manifest = d.path().join("m.json");
+        std::fs::write(&manifest, json!({"codex-acp":[m]}).to_string()).unwrap();
+        let c = conns(json!({
+            "a": conn("codex-acp", json!(["/does/not/exist"]), "/ca"),
+            "b": conn("codex-acp", json!([b]), "/cb"),
+        }));
+        let r = resolve_launch("codex-acp", &c, &manifest, Some(OsStr::new(""))).unwrap();
+        assert_eq!(r.source, LaunchSource::Manifest, "an unusable first connection falls through to the manifest, not to the next connection");
+        assert_eq!(r.credential_dir, Some(PathBuf::from("/ca")), "credentials still come from the first connection with one");
+    }
+
+    #[test]
+    fn characterizes_connections_of_other_engines_are_ignored() {
+        let d = tempfile::tempdir().unwrap();
+        let other = exe(d.path(), "other");
+        let c = conns(json!({"x": conn("codex-acp", json!([other]), "/c")}));
+        let e = resolve_launch("claude-agent-acp", &c, Path::new("/nope"), Some(OsStr::new(""))).unwrap_err();
+        assert!(e.to_string().contains("claude-agent-acp"));
+    }
+
+    #[test]
+    fn characterizes_malformed_or_unusable_manifest_entries_fall_through_to_path() {
+        let d = tempfile::tempdir().unwrap();
+        let on_path = exe(d.path(), "bin/codex-acp");
+        let path = std::env::join_paths([d.path().join("bin")]).unwrap();
+        let manifest = d.path().join("m.json");
+        for body in ["not json", "{\"codex-acp\":[\"/does/not/exist\"]}", "{\"codex-acp\":[]}", "{\"codex-acp\":\"str\"}"] {
+            std::fs::write(&manifest, body).unwrap();
+            let r = resolve_launch("codex-acp", &Connections::default(), &manifest, Some(&path)).unwrap();
+            assert_eq!((r.source, r.argv), (LaunchSource::Path, vec![on_path.to_string_lossy().to_string()]), "{body}");
+        }
+    }
+
+    #[test]
+    fn characterizes_non_executable_files_are_not_usable_launch_commands() {
+        let d = tempfile::tempdir().unwrap();
+        let plain = d.path().join("plain");
+        std::fs::write(&plain, "x").unwrap();
+        assert!(!exe_exists(plain.to_str().unwrap(), None));
+        assert!(!exe_exists(d.path().to_str().unwrap(), None), "directories are not executables");
+        assert!(exe_exists(exe(d.path(), "run").to_str().unwrap(), None));
+        let c = conns(json!({"a": conn("opencode", json!([plain]), "/c")}));
+        assert!(resolve_launch("opencode", &c, Path::new("/nope"), Some(OsStr::new(""))).is_err());
+    }
+
+    #[test]
+    fn characterizes_engine_kind_mapping() {
+        assert_eq!(engine_kind("claude-agent-acp"), Some(EngineKind::ClaudeAgentAcp));
+        assert_eq!(engine_kind("codex-acp"), Some(EngineKind::CodexAcp));
+        assert_eq!(engine_kind("opencode"), Some(EngineKind::OpenCode));
+        assert_eq!(engine_kind("claude"), None, "route engines use the full ACP names");
+    }
+
+    #[test]
+    fn characterizes_stop_reason_mapping() {
+        use cortex_acp::StopReason as S;
+        assert_eq!(map_stop(S::EndTurn), StopReason::EndTurn);
+        assert_eq!(map_stop(S::Cancelled), StopReason::Cancelled);
+        assert_eq!(map_stop(S::Refusal), StopReason::Refusal);
+        assert_eq!(map_stop(S::MaxTokens), StopReason::MaxTokens);
+        assert_eq!(map_stop(S::MaxTurnRequests), StopReason::Other("max_turn_requests".into()));
+        assert_eq!(map_stop(S::Other("x".into())), StopReason::Other("x".into()));
+    }
+
+    #[test]
+    fn characterizes_events_are_mapped_for_the_transcript() {
+        let ev = event_value(AcpEvent::Closed { reason: "bye".into() }).unwrap();
+        assert_eq!(ev, json!({"sessionUpdate":"closed","reason":"bye"}));
     }
 }

@@ -1,5 +1,6 @@
 //! Domain service (pure): which pending nodes may start now.
-use super::node::{Node, NodeStatus};
+use super::aggregate::Task;
+use super::node::{Node, NodeKind, NodeStatus};
 use crate::kernel::NodeId;
 use std::collections::HashMap;
 
@@ -39,6 +40,21 @@ pub fn ready_nodes(nodes: &[Node], max_parallel: usize) -> Vec<NodeId> {
         out.push(c.id().clone());
     }
     out
+}
+
+/// The nodes that make up the current execution stage of `task`: the nodes of its plan plus the repair
+/// node of the current review cycle. Reviews, repairs of other cycles and nodes dropped by a replan are history.
+pub fn active_nodes(task: &Task, nodes: Vec<Node>) -> Vec<Node> {
+    let Some(plan) = task.plan() else { return vec![] };
+    let repair = Node::repair_id(task.revision(), task.review_cycle()).ok();
+    nodes
+        .into_iter()
+        .filter(|n| match n.kind() {
+            NodeKind::Execution => plan.node(n.plan().id()).is_some(),
+            NodeKind::Repair => Some(n.id()) == repair.as_ref(),
+            NodeKind::Review => false,
+        })
+        .collect()
 }
 
 /// Pending nodes that can never run because a dependency failed.
@@ -136,6 +152,34 @@ mod tests {
         ];
         assert_eq!(ids(ready_nodes(&nodes, 5)), vec!["w1", "w3"]);
     }
+    #[test]
+    fn active_nodes_are_plan_nodes_plus_the_current_repair() {
+        use crate::planning::Plan;
+        use crate::kernel::ProjectId;
+        use crate::task::{Task, TaskOptions};
+        let plan = Plan::from_value(&json!({"tasks":[{"id":"a","role":"general","objective":"o","scope":["a/"]}]})).unwrap();
+        let (mut t, _) = Task::create(ProjectId::parse("p_1").unwrap(), "t", "g", TaskOptions::default()).unwrap();
+        let all = |t: &Task| {
+            let nodes = vec![
+                n("a", &[], &["a/"], 0, "general", Completed, 0),
+                n("old", &[], &["o/"], 0, "general", Failed, 1),
+                Node::review(0, 1, 2, "r".into(), vec!["a/".into()]).unwrap(),
+                Node::repair(0, 1, 3, "fix".into(), vec!["a/".into()], vec![]).unwrap(),
+                Node::repair(0, 2, 4, "fix2".into(), vec!["a/".into()], vec![]).unwrap(),
+            ];
+            active_nodes(t, nodes).iter().map(|n| n.id().to_string()).collect::<Vec<_>>()
+        };
+        assert!(all(&t).is_empty(), "no plan, no active nodes");
+        t.start_planning().unwrap();
+        t.accept_plan(plan).unwrap();
+        assert_eq!(all(&t), ["n_a"], "cycle 0 has no repair; reviews and dropped nodes are history");
+        t.begin_review().unwrap();
+        t.review_rejected().unwrap();
+        assert_eq!(t.review_cycle(), 1);
+        assert_eq!(all(&t), ["n_a", "n_repair_r0_c1"]);
+        assert_eq!(t.next_review_cycle(), 2);
+    }
+
     #[test]
     fn blocked() {
         let nodes = vec![

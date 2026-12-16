@@ -39,8 +39,27 @@ pub struct SessionRequest {
 }
 
 #[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
-#[error("{0}")]
-pub struct RuntimeError(pub String);
+pub enum RuntimeError {
+    /// Any other failure (engine crash, cancelled turn, ...).
+    #[error("{0}")]
+    Failed(String),
+    /// The route itself cannot be used: model/effort not offered by the engine, the engine fails to
+    /// launch/initialize/open a session, or authentication fails. Another route may still work.
+    #[error("route {route} unavailable: {reason}")]
+    RouteUnavailable { route: Route, reason: String },
+}
+
+impl RuntimeError {
+    pub fn failed(msg: impl Into<String>) -> Self {
+        RuntimeError::Failed(msg.into())
+    }
+    pub fn route_unavailable(route: Route, reason: impl Into<String>) -> Self {
+        RuntimeError::RouteUnavailable { route, reason: reason.into() }
+    }
+    pub fn is_route_unavailable(&self) -> bool {
+        matches!(self, RuntimeError::RouteUnavailable { .. })
+    }
+}
 
 pub trait AgentRuntime: Send + Sync {
     fn open_session(&self, req: SessionRequest) -> BoxFuture<'_, Result<Box<dyn AgentSession>, RuntimeError>>;

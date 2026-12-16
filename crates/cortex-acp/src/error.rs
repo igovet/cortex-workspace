@@ -26,6 +26,9 @@ pub enum AcpError {
     Timeout,
     #[error("unsupported configuration: {0}")]
     Unsupported(String),
+    /// The option exists but the engine does not offer this value (e.g. a model or effort).
+    #[error("{option}={value} not offered")]
+    NotOffered { option: String, value: String },
     #[error("invalid argument: {0}")]
     Invalid(String),
 }

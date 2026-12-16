@@ -35,8 +35,8 @@ component TaskListRow inherits Rectangle {
         padding-right: 16px;
         spacing: 16px;
         Text { text: item.title; font-size: Typography.content-size; font-weight: Typography.control-weight; color: Theme.text; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
-        StatusLabel { kind: item.status; label: item.status-label; width: 130px; }
-        Text { text: item.updated; font-size: Typography.cap-size; color: Theme.muted; vertical-alignment: center; horizontal-alignment: right; width: 100px; }
+        StatusLabel { kind: item.status; label: item.status-label; min-width: 112px; max-width: 112px; }
+        Text { text: item.updated; font-size: Typography.cap-size; color: Theme.muted; vertical-alignment: center; horizontal-alignment: right; min-width: 96px; max-width: 96px; }
     }
 }
 
@@ -55,6 +55,7 @@ export component ProjectPage inherits Rectangle {
                 alignment: center;
                 VerticalLayout {
                     max-width: Metrics.reading-width;
+                    preferred-width: Metrics.reading-width;
                     horizontal-stretch: 1;
                     spacing: 6px;
                     HorizontalLayout {
@@ -83,6 +84,7 @@ export component ProjectPage inherits Rectangle {
 
 export component NewTaskPage inherits Rectangle {
     in property <string> project-name;
+    in property <bool> busy;
     callback create(string);
     callback back();
     in-out property <string> goal <=> area.text;
@@ -94,7 +96,9 @@ export component NewTaskPage inherits Rectangle {
                 alignment: center;
                 VerticalLayout {
                     max-width: Metrics.reading-width;
+                    preferred-width: Metrics.reading-width;
                     horizontal-stretch: 1;
+                    alignment: start;
                     spacing: 10px;
                     HorizontalLayout { alignment: start; Button { text: T.back; ghost: true; clicked => { root.back(); } } }
                     Text { text: T.new-task-title; font-size: Typography.page-title-size; font-weight: Typography.group-weight; color: Theme.text; }
@@ -118,9 +122,9 @@ export component NewTaskPage inherits Rectangle {
                             HorizontalLayout {
                                 alignment: end;
                                 Button {
-                                    text: T.start;
+                                    text: root.busy ? T.starting : T.start;
                                     primary: true;
-                                    enabled: area.text != "";
+                                    enabled: area.text != "" && !root.busy;
                                     clicked => { root.create(area.text); }
                                 }
                             }

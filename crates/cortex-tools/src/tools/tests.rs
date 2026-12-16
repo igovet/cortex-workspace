@@ -128,6 +128,21 @@ fn replan_supersedes_unfinished_nodes_missing_from_the_new_plan() {
 }
 
 #[test]
+fn replan_leaves_reserved_review_and_repair_nodes_untouched() {
+    let k = Kit::executing();
+    let review = Node::review(0, 1, 9, "check".into(), vec!["src/".into()]).unwrap();
+    let repair = Node::repair(0, 1, 10, "fix".into(), vec!["src/".into()], vec![]).unwrap();
+    for n in [&review, &repair] {
+        NodeRepo::put(&*k.store, &k.at, n).unwrap();
+    }
+    ok(k.coordinator().call("replan_request", json!({"reason":"r","request_key":"rp"})));
+    ok(k.coordinator().call("plan_submit", json!({"request_key":"p2","plan":plan_json()})));
+    for id in ["n_review_r0_c1", "n_repair_r0_c1"] {
+        assert_eq!(k.node(id).status(), NodeStatus::Pending, "{id} is runtime-owned");
+    }
+}
+
+#[test]
 fn answer_submit_completes_only_from_planning() {
     let k = Kit::new();
     let c = k.coordinator();

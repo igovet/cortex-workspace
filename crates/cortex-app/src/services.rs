@@ -332,14 +332,23 @@ impl SettingsService {
         Ok(RouteResolver::new(&routing, &conns).coordinator(&defaults)?)
     }
 
+    /// Ordered coordinator candidates (default first, then `coordinator_models`); see `RouteResolver`.
+    pub fn coordinator_candidates(&self) -> AppResult<Vec<Route>> {
+        let (routing, conns, defaults) =
+            (SettingsRepo::routing(&*self.store)?, SettingsRepo::connections(&*self.store)?, SettingsRepo::defaults(&*self.store)?);
+        Ok(RouteResolver::new(&routing, &conns).coordinator_candidates(&defaults))
+    }
+
     /// Worker route for a plan node; tries `avoid` first and, when that leaves no route, repeats without it
-    /// (the boolean tells whether the avoided routes had to be reused).
-    pub fn node_route(&self, node: &PlanNode, avoid: Vec<Route>, goal: &str) -> AppResult<(Route, bool)> {
+    /// (the boolean tells whether the avoided routes had to be reused). `blocked` routes (known to be
+    /// unusable) are never returned.
+    pub fn node_route(&self, node: &PlanNode, avoid: Vec<Route>, blocked: Vec<Route>, goal: &str) -> AppResult<(Route, bool)> {
         let (routing, conns) = (SettingsRepo::routing(&*self.store)?, SettingsRepo::connections(&*self.store)?);
         let resolver = RouteResolver::new(&routing, &conns);
-        match resolver.resolve(&RouteRequest::for_node(node, avoid.clone(), Some(goal))) {
+        let both: Vec<Route> = avoid.iter().chain(blocked.iter()).cloned().collect();
+        match resolver.resolve(&RouteRequest::for_node(node, both, Some(goal))) {
             Ok(r) => Ok((r, false)),
-            Err(_) if !avoid.is_empty() => Ok((resolver.resolve(&RouteRequest::for_node(node, vec![], Some(goal)))?, true)),
+            Err(_) if !avoid.is_empty() => Ok((resolver.resolve(&RouteRequest::for_node(node, blocked, Some(goal)))?, true)),
             Err(e) => Err(e.into()),
         }
     }
@@ -543,12 +552,181 @@ mod tests {
         let c = s.coordinator_route().unwrap();
         assert_eq!((c.engine(), c.model()), ("claude-agent-acp", "opus"));
         let node: PlanNode = serde_json::from_value(json!({"id":"a","role":"general","objective":"o","scope":["x"]})).unwrap();
-        let (r1, reused) = s.node_route(&node, vec![], "g").unwrap();
+        let (r1, reused) = s.node_route(&node, vec![], vec![], "g").unwrap();
         assert!(!reused);
-        let (r2, _) = s.node_route(&node, vec![r1.clone()], "g").unwrap();
+        let (r2, _) = s.node_route(&node, vec![r1.clone()], vec![], "g").unwrap();
         assert_ne!((r1.engine(), r1.model()), (r2.engine(), r2.model()));
         let empty = SettingsService::new(Arc::new(InMemoryStore::new()));
         assert_eq!(empty.language().unwrap(), "en");
         assert!(empty.coordinator_route().is_err());
+    }
+
+    // ---- characterization tests: written after the services, pinning the behavior found by the coverage audit.
+
+    #[test]
+    fn characterizes_seed_never_touches_any_existing_file_and_leaves_no_temp_files() {
+        let d = tempfile::tempdir().unwrap();
+        let cfg = d.path().join("config");
+        std::fs::create_dir_all(&cfg).unwrap();
+        for f in ["connections.json", "defaults.json", "routing-profiles.json"] {
+            std::fs::write(cfg.join(f), format!("{{\"mine\":\"{f}\"}}")).unwrap();
+        }
+        let w = SettingsService::seed_defaults(&cfg, &repo(), Path::new("/h"), &d.path().join("none.json"), Some(std::ffi::OsStr::new(""))).unwrap();
+        let mut w2 = w.clone();
+        w2.sort();
+        assert_eq!(w2, ["auxiliary-models.json", "model-availability.json", "routing.json"], "only the missing files are written");
+        for f in ["connections.json", "defaults.json", "routing-profiles.json"] {
+            assert_eq!(std::fs::read_to_string(cfg.join(f)).unwrap(), format!("{{\"mine\":\"{f}\"}}"));
+        }
+        let leftovers: Vec<_> = std::fs::read_dir(&cfg).unwrap().filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().ends_with(".tmp")).collect();
+        assert!(leftovers.is_empty());
+    }
+
+    #[test]
+    fn characterizes_seeded_files_load_through_the_typed_settings_views() {
+        let d = tempfile::tempdir().unwrap();
+        let cfg = d.path().join("config");
+        SettingsService::seed_defaults(&cfg, &repo(), Path::new("/h"), &d.path().join("none.json"), Some(std::ffi::OsStr::new(""))).unwrap();
+        let read = |f: &str| std::fs::read_to_string(cfg.join(f)).unwrap();
+        serde_json::from_str::<Routing>(&read("routing.json")).unwrap();
+        serde_json::from_str::<RoutingProfiles>(&read("routing-profiles.json")).unwrap();
+        serde_json::from_str::<Defaults>(&read("defaults.json")).unwrap();
+        // without a manifest and without binaries on PATH the launch command is the bare engine name
+        let c: Connections = serde_json::from_str(&read("connections.json")).unwrap();
+        assert_eq!(c.for_engine("claude-agent-acp").unwrap().launch_command, vec!["claude-agent-acp"]);
+        assert_eq!(c.for_engine("codex-acp").unwrap().launch_command, vec!["codex-acp"]);
+    }
+
+    #[test]
+    fn characterizes_blank_goal_is_rejected_and_nothing_is_stored() {
+        let fx = Fixture::new();
+        let svc = TaskService::new(fx.store.clone());
+        assert!(svc.create_and_start(fx.project.id(), "  \n ").is_err());
+        assert!(svc.list(fx.project.id()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn characterizes_message_to_a_failed_task_starts_a_new_revision() {
+        let fx = Fixture::new();
+        let svc = TaskService::new(fx.store.clone());
+        let at = svc.create_and_start(fx.project.id(), "g").unwrap();
+        svc.transition(&at, &mut |t| t.fail("boom")).unwrap();
+        assert_eq!(svc.send_message(&at, "try again").unwrap(), SendOutcome::Restarted);
+        let t = svc.get(&at).unwrap();
+        assert_eq!((t.state(), t.revision(), t.failure()), (TaskState::Planning, 1, None));
+        let inbox = EventLog::take_inbox(&*fx.store, &at).unwrap();
+        assert_eq!(inbox[0].text, "try again", "the follow-up reaches the coordinator through the inbox");
+    }
+
+    #[test]
+    fn characterizes_message_to_a_cancelled_task_is_rejected_without_side_effects() {
+        let fx = Fixture::new();
+        let svc = TaskService::new(fx.store.clone());
+        let at = svc.create_and_start(fx.project.id(), "g").unwrap();
+        svc.stop(&at).unwrap();
+        let events_before = EventLog::read(&*fx.store, &at).unwrap().len();
+        assert!(svc.send_message(&at, "again").is_err());
+        assert_eq!(svc.get(&at).unwrap().state(), TaskState::Cancelled);
+        assert_eq!(EventLog::read(&*fx.store, &at).unwrap().len(), events_before, "nothing logged");
+        assert!(EventLog::take_inbox(&*fx.store, &at).unwrap().is_empty(), "nothing queued");
+    }
+
+    #[test]
+    fn characterizes_stop_is_rejected_for_a_completed_task() {
+        let fx = Fixture::new();
+        let svc = TaskService::new(fx.store.clone());
+        let at = svc.create_and_start(fx.project.id(), "g").unwrap();
+        svc.transition(&at, &mut |t| t.complete_with_answer("a")).unwrap();
+        assert!(svc.stop(&at).is_err());
+        assert_eq!(svc.get(&at).unwrap().state(), TaskState::Completed);
+    }
+
+    #[test]
+    fn characterizes_blank_or_unknown_answers_are_rejected_and_the_question_stays_pending() {
+        let fx = Fixture::new();
+        let svc = TaskService::new(fx.store.clone());
+        let at = svc.create_and_start(fx.project.id(), "g").unwrap();
+        let (q, _) = Question::ask(QuestionSource::Coordinator, "which?", vec![], None).unwrap();
+        QuestionRepo::create(&*fx.store, &at, &q).unwrap();
+        svc.transition(&at, &mut |t| t.wait_for_user()).unwrap();
+        assert!(svc.answer_question(&at, q.id(), "   ").is_err());
+        assert!(svc.answer_question(&at, &QuestionId::parse("q_unknown").unwrap(), "x").is_err());
+        assert_eq!(svc.get(&at).unwrap().state(), TaskState::WaitingUser);
+        assert!(svc.view(&at).unwrap().pending_question.is_some());
+        assert!(EventLog::take_inbox(&*fx.store, &at).unwrap().is_empty());
+    }
+
+    #[test]
+    fn characterizes_answers_are_trimmed_and_forwarded_verbatim_to_the_coordinator() {
+        let fx = Fixture::new();
+        let svc = TaskService::new(fx.store.clone());
+        let at = svc.create_and_start(fx.project.id(), "g").unwrap();
+        let (q, _) = Question::ask(QuestionSource::Coordinator, "which?", vec![], None).unwrap();
+        QuestionRepo::create(&*fx.store, &at, &q).unwrap();
+        svc.transition(&at, &mut |t| t.wait_for_user()).unwrap();
+        svc.answer_question(&at, q.id(), "  sqlite \n").unwrap();
+        let stored = QuestionRepo::get(&*fx.store, &at, q.id()).unwrap().unwrap();
+        assert_eq!(stored.answer_text(), Some("sqlite"));
+        let inbox = EventLog::take_inbox(&*fx.store, &at).unwrap();
+        assert_eq!(inbox[0].text, "Owner answer to your question \"which?\": sqlite");
+    }
+
+    #[test]
+    fn characterizes_message_while_waiting_for_a_worker_question_answers_that_question() {
+        let fx = Fixture::new();
+        let svc = TaskService::new(fx.store.clone());
+        let at = svc.create_and_start(fx.project.id(), "g").unwrap();
+        let (q, _) = Question::ask(QuestionSource::Node(NodeId::parse("n_a").unwrap()), "port?", vec![], None).unwrap();
+        QuestionRepo::create(&*fx.store, &at, &q).unwrap();
+        svc.transition(&at, &mut |t| t.wait_for_user()).unwrap();
+        assert_eq!(svc.send_message(&at, "8080").unwrap(), SendOutcome::Answered(q.id().clone()));
+        assert!(EventLog::take_inbox(&*fx.store, &at).unwrap().is_empty(), "worker answers do not go to the coordinator inbox");
+        assert!(EventLog::read(&*fx.store, &at).unwrap().iter().any(|e| matches!(e, DomainEvent::OwnerMessage { text, .. } if text == "8080")));
+    }
+
+    #[test]
+    fn characterizes_project_root_is_canonicalized() {
+        let fx = Fixture::new();
+        let link = fx.dir.path().join("link");
+        std::os::unix::fs::symlink(fx.dir.path(), &link).unwrap();
+        let p = ProjectService::new(fx.store.clone()).create("via link", &link).unwrap();
+        assert_eq!(p.root(), std::fs::canonicalize(fx.dir.path()).unwrap());
+    }
+
+    #[test]
+    fn characterizes_view_maps_worker_results_verdicts_and_owner_messages() {
+        let fx = Fixture::new();
+        let svc = TaskService::new(fx.store.clone());
+        let at = svc.create_and_start(fx.project.id(), "g").unwrap();
+        svc.send_message(&at, "second thought").unwrap();
+        let mut review = Node::review(0, 1, 0, "check".into(), vec!["a/".into()]).unwrap();
+        review.start(Route::new("claude-agent-acp", "opus", Effort::Low).unwrap()).unwrap();
+        review.complete(WorkerResult::from_value(&json!({"summary":"looks fine","report":"r","verdict":"APPROVE","findings":[]})).unwrap()).unwrap();
+        NodeRepo::put(&*fx.store, &at, &review).unwrap();
+        let v = svc.view(&at).unwrap();
+        let w = &v.workers[0];
+        assert_eq!((w.kind.as_str(), w.status.as_str(), w.verdict.as_deref(), w.summary.as_deref()), ("review", "completed", Some("APPROVE"), Some("looks fine")));
+        assert_eq!(w.route.as_deref(), Some("claude-agent-acp/opus:low"));
+        let owners: Vec<&str> = v.messages.iter().filter(|m| m.role == "owner").map(|m| m.text.as_str()).collect();
+        assert_eq!(owners, ["g", "second thought"], "goal first, then follow-ups in order");
+        assert_eq!((v.revision, v.state.as_str()), (0, "planning"));
+    }
+
+    #[test]
+    fn characterizes_node_route_reports_when_avoided_routes_had_to_be_reused() {
+        let fx = Fixture::new();
+        let s = SettingsService::new(fx.store.clone());
+        let node: PlanNode = serde_json::from_value(json!({"id":"a","role":"general","objective":"o","scope":["x"]})).unwrap();
+        let mut avoid = vec![];
+        let mut reused_at = None;
+        for i in 0..30 {
+            let (r, reused) = s.node_route(&node, avoid.clone(), vec![], "g").unwrap();
+            if reused {
+                reused_at = Some(i);
+                break;
+            }
+            avoid.push(r);
+        }
+        assert!(reused_at.is_some_and(|i| i >= 2), "several distinct routes exist before one has to be reused: {reused_at:?}");
     }
 }

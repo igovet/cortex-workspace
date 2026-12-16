@@ -13,10 +13,12 @@ export enum Page { empty, project, new-task, task }
 
 component NewProjectDialog inherits Modal {
     callback create(string, string);
-    callback browse() -> string;
+    callback browse();
+    in property <bool> busy;
     in-out property <string> name <=> name-field.text;
     in-out property <string> root-path <=> root-field.text;
     in property <string> error;
+    in property <string> error-detail;
     Text { text: T.dialog-title; font-size: Typography.subheading-size; font-weight: Typography.group-weight; color: Theme.text; }
     VerticalLayout {
         spacing: 4px;
@@ -32,30 +34,31 @@ component NewProjectDialog inherits Modal {
             Button {
                 text: T.browse;
                 button-height: Metrics.control-dialog;
-                clicked => {
-                    let picked = root.browse();
-                    if (picked != "") { root-field.text = picked; }
-                }
+                clicked => { root.browse(); }
             }
         }
     }
-    if root.error != "": Text { text: root.error; color: Theme.danger; font-size: Typography.cap-size; wrap: word-wrap; }
+    if root.error != "": VerticalLayout {
+        spacing: 2px;
+        Text { text: root.error; color: Theme.danger; font-size: Typography.cap-size; wrap: word-wrap; }
+        if root.error-detail != "": Text { text: root.error-detail; color: Theme.muted; font-size: Typography.small-size; font-family: Typography.mono-family; wrap: word-wrap; }
+    }
     HorizontalLayout {
         spacing: 8px;
         alignment: end;
         Button { text: T.cancel; button-height: Metrics.control-dialog; clicked => { root.dismissed(); } }
         Button {
-            text: T.create;
+            text: root.busy ? T.creating : T.create;
             primary: true;
             button-height: Metrics.control-dialog;
-            enabled: name-field.text != "" && root-field.text != "";
+            enabled: name-field.text != "" && root-field.text != "" && !root.busy;
             clicked => { root.create(name-field.text, root-field.text); }
         }
     }
 }
 
 export component MainWindow inherits Window {
-    title: "Cortex Workspace";
+    title: "Cortex Workspace Next";
     icon: @image-url("icon.png");
     preferred-width: 1200px;
     preferred-height: 780px;
@@ -76,6 +79,7 @@ export component MainWindow inherits Window {
     in property <StatusKind> task-status;
     in property <string> task-status-label;
     in property <bool> task-active;
+    in property <bool> task-stop-visible: true;
     in property <[FeedRow]> feed;
     in property <bool> question-visible;
     in property <string> question-id;
@@ -87,14 +91,24 @@ export component MainWindow inherits Window {
     in property <[CheckRow]> result-checks;
     in property <int> task-reset-key: 0;
     in-out property <bool> dialog-open: false;
+    in-out property <string> dialog-name;
+    in-out property <string> dialog-root;
     in property <string> dialog-error;
+    in property <string> dialog-error-detail;
+    // A backend call is in flight: action buttons show a pending state.
+    in property <bool> busy: false;
+    in-out property <string> error-text;
+    in-out property <string> error-detail;
 
     callback select-project(string);
     callback open-task(string);
     callback open-new-task();
     callback back-to-project();
     callback create-project(string, string);
-    callback browse-folder() -> string;
+    callback browse-folder();
+    callback dismiss-error();
+    // Internal: replies from the backend worker are ready to be applied.
+    callback replies-ready();
     callback create-task(string);
     callback send-message(string);
     callback answer-question(string, string);
@@ -124,6 +138,7 @@ export component MainWindow inherits Window {
             }
             if root.page == Page.new-task: NewTaskPage {
                 project-name: root.project-name;
+                busy: root.busy;
                 back => { root.back-to-project(); }
                 create(goal) => { root.create-task(goal); }
             }
@@ -133,6 +148,7 @@ export component MainWindow inherits Window {
                 status: root.task-status;
                 status-label: root.task-status-label;
                 active: root.task-active;
+                stop-visible: root.task-stop-visible;
                 feed: root.feed;
                 question-visible: root.question-visible;
                 question-id: root.question-id;
@@ -143,10 +159,36 @@ export component MainWindow inherits Window {
                 result-text: root.result-text;
                 result-checks: root.result-checks;
                 reset-key: root.task-reset-key;
+                busy: root.busy;
                 back => { root.back-to-project(); }
                 stop => { root.stop-task(); }
                 send(t) => { root.send-message(t); }
                 answer(q, a) => { root.answer-question(q, a); }
+            }
+            if root.error-text != "": Rectangle {
+                y: 12px;
+                x: (parent.width - self.width) / 2;
+                width: min(parent.width - 40px, Metrics.reading-width);
+                height: banner.preferred-height;
+                border-radius: Metrics.card-radius;
+                background: Theme.raised;
+                border-width: 1px;
+                border-color: Theme.danger.with-alpha(0.6);
+                accessible-role: text;
+                accessible-label: root.error-text;
+                banner := HorizontalLayout {
+                    padding: 10px;
+                    padding-left: 14px;
+                    spacing: 10px;
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        alignment: center;
+                        spacing: 2px;
+                        Text { text: root.error-text; wrap: word-wrap; color: Theme.danger; font-size: Typography.ui-size; }
+                        if root.error-detail != "": Text { text: root.error-detail; wrap: word-wrap; color: Theme.muted; font-size: Typography.cap-size; font-family: Typography.mono-family; }
+                    }
+                    VerticalLayout { alignment: start; Button { text: "✕"; ghost: true; button-height: 26px; accessible-label: T.dismiss; clicked => { root.dismiss-error(); } } }
+                }
             }
         }
     }
@@ -157,8 +199,12 @@ export component MainWindow inherits Window {
         width: root.width;
         height: root.height;
         error: root.dialog-error;
+        error-detail: root.dialog-error-detail;
+        busy: root.busy;
+        name <=> root.dialog-name;
+        root-path <=> root.dialog-root;
         dismissed => { root.dialog-open = false; }
         create(n, r) => { root.create-project(n, r); }
-        browse => { return root.browse-folder(); }
+        browse => { root.browse-folder(); }
     }
 }

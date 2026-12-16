@@ -9,6 +9,7 @@
 //! Otherwise `default` runs. Actions: `{"say":t}`, `{"tool":name,"args":{},"server":optional}`,
 //! `{"sleep_ms":n}`, `{"request_permission":{"tool":"mcp__cortex__x","title":"..."}}`,
 //! `{"stop_reason":"refusal"}`, `{"fail":"message"}`.
+//! `FAKE_ENGINE_MODELS` (optional, comma separated) sets the advertised model options (default `fake-model,fake-model-2`).
 //! `FAKE_ENGINE_LOG` (optional path) receives JSONL records of what the engine saw.
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -104,10 +105,22 @@ fn out(v: &Value) {
     let _ = o.flush();
 }
 
+/// Advertised models: `FAKE_ENGINE_MODELS` (comma separated, first = default) or the two built-in fakes.
+fn models() -> Vec<String> {
+    let listed: Vec<String> = std::env::var("FAKE_ENGINE_MODELS")
+        .unwrap_or_default()
+        .split(',')
+        .map(|m| m.trim().to_owned())
+        .filter(|m| !m.is_empty())
+        .collect();
+    if listed.is_empty() { vec!["fake-model".into(), "fake-model-2".into()] } else { listed }
+}
+
 fn config_options(model: &str, effort: &str) -> Vec<Value> {
+    let options: Vec<Value> = models().iter().map(|m| json!({"value":m,"name":m})).collect();
     vec![
         json!({"id":"model","name":"Model","type":"select","category":"model","currentValue":model,
-            "options":[{"value":"fake-model","name":"Fake"},{"value":"fake-model-2","name":"Fake 2"}]}),
+            "options":options}),
         json!({"id":"effort","name":"Effort","type":"select","category":"thought_level","currentValue":effort,
             "options":[{"value":"low","name":"Low"},{"value":"medium","name":"Medium"},{"value":"high","name":"High"}]}),
     ]
@@ -139,7 +152,7 @@ impl Engine {
                 let servers = p["mcpServers"].as_array().cloned().unwrap_or_default();
                 let system = p["_meta"]["systemPrompt"].as_str().unwrap_or("").to_owned();
                 self.log(json!({"event":"session_new","sessionId":sid,"cwd":p["cwd"],"mcpServers":servers,"meta":p["_meta"]}));
-                let config = config_options("fake-model", "medium");
+                let config = config_options(&models()[0], "medium");
                 reply(json!({"sessionId":sid,"configOptions":config}));
                 self.sessions.insert(sid, Session { servers, system, turns: 0, mcp: HashMap::new(), config });
             }

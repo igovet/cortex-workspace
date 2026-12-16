@@ -4,27 +4,22 @@ use super::*;
 impl<S: Ports> CortexTools<S> {
     pub(super) fn plan_submit(&self, a: &Value) -> R {
         let plan = Plan::from_value(a.get("plan").unwrap_or(&Value::Null)).map_err(dom)?;
-        let nodes = nodes_from_plan(&plan).map_err(dom)?;
         // Dry run on a copy: refuse (e.g. not Planning) before any node is written.
         self.task()?.accept_plan(plan.clone()).map_err(dom)?;
-        let existing = self.nodes()?;
-        let keep = |id: &NodeId| existing.iter().any(|e| e.id() == id && e.status() == NodeStatus::Completed);
-        for n in nodes.iter().filter(|n| !keep(n.id())) {
+        // The single owner of node creation: the domain decides what to write, this use case persists it.
+        let changes = reconcile_nodes(&self.nodes()?, &plan).map_err(dom)?;
+        for n in &changes.put {
             NodeRepo::put(&*self.store, self.at(), n).map_err(port)?;
         }
-        // A replan supersedes unfinished nodes that the new plan dropped.
-        for e in existing.iter().filter(|e| e.status() != NodeStatus::Completed && !nodes.iter().any(|n| n.id() == e.id())) {
-            if e.status() != NodeStatus::Failed {
-                let (_, ev) = self.update_node(e.id(), |n| n.fail("superseded by replan"))?;
-                let _ = ev;
-            }
+        for id in &changes.supersede {
+            self.update_node(id, |n| n.fail(SUPERSEDED))?;
         }
         let (task, _) = self.update_task(|t| t.accept_plan(plan.clone()))?;
-        self.log(&DomainEvent::PlanAccepted { task_id: task.id().clone(), nodes: nodes.len() as u32, at: Utc::now() })?;
-        let ids: Vec<&str> = nodes.iter().map(|n| n.id().as_str()).collect();
+        self.log(&DomainEvent::PlanAccepted { task_id: task.id().clone(), nodes: plan.tasks().len() as u32, at: Utc::now() })?;
+        let ids: Vec<String> = plan.tasks().iter().map(|n| format!("n_{}", n.id())).collect();
         Ok(ToolOutput::text(format!(
             "Plan accepted: {} task(s). The task is now {}. End your turn; the runtime schedules the workers.",
-            nodes.len(),
+            plan.tasks().len(),
             task.state().as_str()
         ))
         .with_structured(json!({"state": task.state().as_str(), "nodes": ids})))

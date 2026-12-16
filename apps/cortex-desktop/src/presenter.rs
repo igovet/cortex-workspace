@@ -1,6 +1,7 @@
 //! Pure presentation logic: view model -> display rows. No Slint types, no IO, no clock
 //! (callers pass `now`). `ui_bridge` converts these rows into Slint structs.
 
+use crate::error_text::{humanize_error, humanize_note, Humanized};
 use crate::strings::*;
 use crate::view_model::*;
 
@@ -99,6 +100,8 @@ pub struct TaskPageData {
     pub status: UiStatus,
     pub status_label: String,
     pub active: bool,
+    /// "Остановить" is shown (active, waiting or paused tasks only).
+    pub stop_visible: bool,
     pub feed: Vec<FeedRowData>,
     pub question: Option<QuestionData>,
     pub result: Option<ResultData>,
@@ -115,6 +118,23 @@ pub fn task_state_status(state: TaskState) -> UiStatus {
         TaskState::WaitingUser => UiStatus::Warning,
         TaskState::Completed => UiStatus::Okay,
         TaskState::Failed => UiStatus::Danger,
+    }
+}
+
+/// The stop button makes sense only while the task is not finished: active, waiting or paused.
+pub fn stop_visible(state: TaskState) -> bool {
+    state.is_active() || state == TaskState::Paused
+}
+
+/// Banner text for a failed user action: `<prefix>: <Russian reason>`, raw reason as detail.
+pub fn action_error(prefix: &str, raw: &str) -> Humanized {
+    let h = humanize_error(raw);
+    match h.detail {
+        Some(_) => Humanized { text: format!("{prefix}: {}", h.text), detail: h.detail },
+        None => {
+            let core = h.text.strip_prefix("Ошибка: ").unwrap_or(&h.text).to_string();
+            Humanized { text: format!("{prefix}: {core}"), detail: None }
+        }
     }
 }
 
@@ -255,7 +275,15 @@ pub fn feed_rows(feed: &[FeedItem], plan: Option<&PlanView>) -> Vec<FeedRowData>
             FeedItem::Worker(w) => out.push(worker_row(w)),
             FeedItem::Note { id, text } => {
                 let mut r = FeedRowData::base(id.clone(), FeedKindData::Note);
-                r.text = text.clone();
+                r.text = humanize_note(text).text;
+                out.push(r);
+            }
+            FeedItem::Failure { id, text } => {
+                let h = humanize_error(text);
+                let mut r = FeedRowData::base(id.clone(), FeedKindData::Note);
+                r.text = h.text;
+                r.detail = h.detail.unwrap_or_default();
+                r.status = UiStatus::Danger;
                 out.push(r);
             }
         }
@@ -274,6 +302,7 @@ pub fn task_page(view: &TaskView) -> TaskPageData {
         status: task_state_status(view.state),
         status_label: task_state_label(view.state).into(),
         active: view.state.is_active(),
+        stop_visible: stop_visible(view.state),
         feed: feed_rows(&view.feed, view.plan.as_ref()),
         question: view.question.as_ref().map(|q| QuestionData {
             id: q.id.clone(),
@@ -422,6 +451,58 @@ mod tests {
         let mut done = v.clone();
         done.state = TaskState::Completed;
         assert!(!task_page(&done).active);
+    }
+
+    #[test]
+    fn failure_is_a_danger_note_row() {
+        let feed = vec![FeedItem::Failure { id: "f".into(), text: "Ошибка: x".into() }, FeedItem::Note { id: "n".into(), text: "ок".into() }];
+        let rows = feed_rows(&feed, None);
+        assert_eq!((rows[0].kind, rows[0].status), (FeedKindData::Note, UiStatus::Danger));
+        assert_eq!((rows[1].kind, rows[1].status), (FeedKindData::Note, UiStatus::Idle));
+    }
+
+    #[test]
+    fn stop_is_visible_only_for_active_waiting_or_paused_tasks() {
+        use TaskState::*;
+        for st in [Planning, Executing, Reviewing, Verifying, Reconciling, WaitingUser, Paused] {
+            assert!(stop_visible(st), "{st:?}");
+        }
+        for st in [Draft, Completed, Failed, Cancelled] {
+            assert!(!stop_visible(st), "{st:?}");
+        }
+        let v = TaskView { id: "t".into(), title: "T".into(), state: Failed, feed: vec![], plan: None, question: None, result: None };
+        assert!(!task_page(&v).stop_visible);
+        let mut v2 = v.clone();
+        v2.state = Executing;
+        assert!(task_page(&v2).stop_visible);
+    }
+
+    #[test]
+    fn failure_row_is_russian_with_raw_detail_underneath() {
+        let feed = vec![FeedItem::Failure { id: "f".into(), text: "no usable coordinator route".into() }];
+        let r = &feed_rows(&feed, None)[0];
+        assert_eq!(r.status, UiStatus::Danger);
+        assert!(r.text.starts_with("Не найден доступный маршрут для координатора"));
+        assert_eq!(r.detail, "no usable coordinator route");
+        let unknown = feed_rows(&[FeedItem::Failure { id: "f".into(), text: "weird".into() }], None);
+        assert_eq!((unknown[0].text.as_str(), unknown[0].detail.as_str()), ("Ошибка: weird", ""));
+    }
+
+    #[test]
+    fn domain_notes_are_shown_as_muted_russian_system_notes() {
+        let feed = vec![FeedItem::Note { id: "n".into(), text: "node n1: no alternative route; reusing an avoided one".into() }];
+        let r = &feed_rows(&feed, None)[0];
+        assert_eq!((r.kind, r.status), (FeedKindData::Note, UiStatus::Idle));
+        assert_eq!(r.text, "Для задачи n1 нет другого маршрута, использован прежний");
+    }
+
+    #[test]
+    fn action_errors_get_a_prefix_and_keep_raw_detail() {
+        let e = action_error("Не удалось создать задачу", "invalid: project root `/x` does not exist");
+        assert_eq!(e.text, "Не удалось создать задачу: Папка проекта не существует");
+        assert_eq!(e.detail.as_deref(), Some("project root `/x` does not exist"));
+        let u = action_error("Не удалось отправить ответ", "диск недоступен");
+        assert_eq!((u.text.as_str(), u.detail), ("Не удалось отправить ответ: диск недоступен".to_string().as_str(), None));
     }
 
     #[test]

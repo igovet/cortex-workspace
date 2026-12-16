@@ -85,6 +85,8 @@ pub enum FeedItem {
     Worker(WorkerView),
     /// Small system note ("Задача остановлена").
     Note { id: String, text: String },
+    /// Why the task failed; rendered as a danger-colored note.
+    Failure { id: String, text: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

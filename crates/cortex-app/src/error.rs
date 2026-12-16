@@ -1,4 +1,4 @@
-use cortex_domain::{DomainError, PortError, RouteError};
+use cortex_domain::{DomainError, PortError, Route, RouteError};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -9,6 +9,9 @@ pub enum AppError {
     Port(#[from] PortError),
     #[error(transparent)]
     Route(#[from] RouteError),
+    /// The engine cannot use this route (model/effort not offered, engine broken); another may work.
+    #[error("route {route} unavailable: {reason}")]
+    RouteUnavailable { route: Route, reason: String },
     #[error("runtime: {0}")]
     Runtime(String),
     #[error("not found: {0}")]

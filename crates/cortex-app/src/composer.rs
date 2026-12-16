@@ -229,4 +229,62 @@ mod tests {
             assert!(t.len() > 500, "{p}");
         }
     }
+
+    // ---- characterization tests (coverage audit)
+
+    #[test]
+    fn characterizes_every_engine_gets_its_own_tool_naming_paragraph_for_the_coordinator() {
+        let (_d, r) = fixture();
+        let claude = compose(&r, "orchestrator", "planning", Engine::Claude, &[], "en").unwrap();
+        let codex = compose(&r, "orchestrator", "planning", Engine::Codex, &[], "en").unwrap();
+        let opencode = compose(&r, "orchestrator", "planning", Engine::OpenCode, &[], "en").unwrap();
+        assert!(claude.contains("mcp__cortex__<name>") && !claude.contains("In Codex") && !claude.contains("In OpenCode"));
+        assert!(codex.contains("In Codex") && !codex.contains("mcp__cortex__<name>`, for example"));
+        assert!(opencode.contains("In OpenCode") && opencode.contains("cortex_<name>"));
+        for t in [&claude, &codex, &opencode] {
+            assert!(!t.contains("Output rule"), "the coordinator is never silenced");
+            assert!(t.contains("Owner-selected response language: en. Use English"));
+        }
+    }
+
+    #[test]
+    fn characterizes_tool_calls_only_applies_to_claude_workers_in_execution_and_review_only() {
+        let (_d, r) = fixture();
+        let silent = |profile: &str, stage: &str, e: Engine| compose(&r, profile, stage, e, &[], "en").unwrap().contains("Output rule: tool calls only");
+        assert!(silent("worker-general", "execution", Engine::Claude));
+        assert!(silent("worker-general", "review", Engine::Claude));
+        assert!(!silent("worker-general", "planning", Engine::Claude), "other stages talk");
+        assert!(!silent("worker-general", "execution", Engine::Codex));
+        assert!(!silent("worker-general", "execution", Engine::OpenCode));
+        assert!(!silent("worker-senior-consultant", "execution", Engine::Claude), "the consultant answers in prose");
+    }
+
+    #[test]
+    fn characterizes_language_directive_is_russian_only_for_ru() {
+        assert!(coordinator_language_directive("ru").contains("Use Russian only"));
+        assert!(coordinator_language_directive("en").contains("Use English only"));
+        assert!(coordinator_language_directive("de").contains("Use English only"), "unknown languages fall back to English");
+        assert!(coordinator_language_directive("ru").contains("Owner-selected response language: ru"));
+    }
+
+    #[test]
+    fn characterizes_engine_aliases_and_empty_skill_bodies() {
+        assert_eq!(Engine::from_name("claude"), Some(Engine::Claude));
+        assert_eq!(Engine::from_name("codex"), Some(Engine::Codex));
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("skills/worker-general/SKILL.md");
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, "---\nname: x\n---\n   \n").unwrap();
+        let r = Resources::from_dirs(vec![d.path().to_path_buf()]);
+        assert_eq!(compose(&r, "worker-general", "execution", Engine::Claude, &[], "en"), Err(ComposeError::Unavailable("worker-general".into())));
+    }
+
+    #[test]
+    fn characterizes_competencies_are_appended_after_the_language_section_and_before_the_closing_rule() {
+        let (_d, r) = fixture();
+        let t = compose(&r, "worker-general", "execution", Engine::Claude, &["testing".into()], "en").unwrap();
+        let (lang, comp, again) = (t.find("## Language").unwrap(), t.find("## Competency: testing").unwrap(), t.rfind("Output rule: tool calls only (repeated)").unwrap());
+        assert!(lang < comp && comp < again);
+        assert!(t.contains("# GENERAL BODY") && t.find("# GENERAL BODY").unwrap() < lang);
+    }
 }

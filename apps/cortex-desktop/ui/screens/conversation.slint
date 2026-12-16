@@ -4,21 +4,24 @@ import { Button, ScrollArea, Card, AreaField, LineField } from "../kit.slint";
 import { T } from "../strings.slint";
 import { FeedRow, FeedKind, CheckRow } from "../data.slint";
 
-// Owner message: right-aligned bubble on the input surface.
-component OwnerBubble inherits HorizontalLayout {
+// Owner message: right-aligned bubble on the input surface, max 80% of the column or 544px,
+// shrinking to short texts.
+component OwnerBubble inherits Rectangle {
     in property <string> text;
-    alignment: end;
-    padding-top: 10px;
-    Rectangle {
-        max-width: 560px;
+    height: bubble.height + 10px;
+    bubble := Rectangle {
+        y: 10px;
+        width: min(parent.width * 0.8, 544px, probe.preferred-width + 32px);
+        x: parent.width - self.width;
+        height: pad.preferred-height;
         border-radius: Metrics.bubble-radius;
         background: Theme.input-surface;
-        HorizontalLayout {
+        pad := HorizontalLayout {
             padding-left: 16px;
             padding-right: 16px;
             padding-top: 10px;
             padding-bottom: 10px;
-            Text { text: root.text; wrap: word-wrap; font-size: Typography.content-size; color: Theme.text; }
+            probe := Text { text: root.text; wrap: word-wrap; font-size: Typography.content-size; color: Theme.text; }
         }
     }
 }
@@ -101,9 +104,9 @@ component PlanNode inherits Rectangle {
         padding-top: 5px;
         padding-bottom: 5px;
         spacing: 12px;
-        StatusLabel { kind: root.item.status; label: root.item.status-label; width: 118px; }
-        Text { text: root.item.title; font-size: Typography.cap-size; font-family: Typography.mono-family; color: Theme.muted; width: 200px; overflow: elide; vertical-alignment: center; }
-        Text { text: root.item.text; wrap: word-wrap; horizontal-stretch: 1; font-size: Typography.ui-size; color: Theme.text; }
+        StatusLabel { kind: root.item.status; label: root.item.status-label; min-width: 100px; max-width: 100px; }
+        Text { text: root.item.title; font-size: Typography.cap-size; font-family: Typography.mono-family; color: Theme.muted; min-width: 170px; max-width: 170px; overflow: elide; vertical-alignment: center; }
+        Text { text: root.item.text; wrap: word-wrap; horizontal-stretch: 1; min-width: 120px; font-size: Typography.ui-size; color: Theme.text; }
     }
 }
 
@@ -117,7 +120,12 @@ component FeedItemView inherits Rectangle {
         if root.item.kind == FeedKind.worker: WorkerRow { item: root.item; }
         if root.item.kind == FeedKind.plan-head: PlanHead { title: root.item.title; }
         if root.item.kind == FeedKind.plan-node: PlanNode { item: root.item; }
-        if root.item.kind == FeedKind.note: Text { text: root.item.text; wrap: word-wrap; font-size: Typography.cap-size; color: Theme.muted; horizontal-alignment: center; }
+        if root.item.kind == FeedKind.note: VerticalLayout {
+            spacing: 2px;
+            padding-top: 4px;
+            Text { text: root.item.text; wrap: word-wrap; font-size: root.item.status == StatusKind.danger ? Typography.ui-size : Typography.cap-size; color: root.item.status == StatusKind.danger ? Theme.danger : Theme.muted; }
+            if root.item.detail != "": Text { text: root.item.detail; wrap: word-wrap; font-size: Typography.cap-size; font-family: Typography.mono-family; color: Theme.muted; }
+        }
     }
 }
 
@@ -126,6 +134,7 @@ component QuestionCard inherits Rectangle {
     in property <string> from;
     in property <string> text;
     in property <[string]> options;
+    in property <bool> busy;
     callback answer(string, string);
     border-radius: Metrics.card-radius;
     background: Theme.accent-tint;
@@ -145,7 +154,7 @@ component QuestionCard inherits Rectangle {
         HorizontalLayout {
             spacing: 8px;
             alignment: start;
-            for o in root.options: Button { text: o; clicked => { root.answer(root.question-id, o); } }
+            for o in root.options: Button { text: o; enabled: !root.busy; clicked => { root.answer(root.question-id, o); } }
         }
         HorizontalLayout {
             spacing: 8px;
@@ -155,9 +164,9 @@ component QuestionCard inherits Rectangle {
                 accepted(t) => { if (t != "") { root.answer(root.question-id, t); self.text = ""; } }
             }
             Button {
-                text: T.answer;
+                text: root.busy ? T.sending : T.answer;
                 primary: true;
-                enabled: free.text != "";
+                enabled: free.text != "" && !root.busy;
                 button-height: Metrics.control-dialog;
                 clicked => { root.answer(root.question-id, free.text); free.text = ""; }
             }
@@ -184,7 +193,7 @@ component ResultCard inherits Rectangle {
             Text { text: T.checks; font-size: Typography.cap-size; font-weight: Typography.group-weight; color: Theme.muted; }
             for c in root.checks: HorizontalLayout {
                 spacing: 10px;
-                StatusLabel { kind: c.status; label: c.label; width: 110px; }
+                StatusLabel { kind: c.status; label: c.label; min-width: 100px; max-width: 100px; }
                 Text { text: c.name; font-family: Typography.mono-family; font-size: Typography.cap-size; color: Theme.secondary; vertical-alignment: center; overflow: elide; }
             }
         }
@@ -192,6 +201,7 @@ component ResultCard inherits Rectangle {
 }
 
 component Composer inherits Rectangle {
+    in property <bool> busy;
     callback send(string);
     border-radius: Metrics.composer-radius;
     background: Theme.raised;
@@ -214,9 +224,9 @@ component Composer inherits Rectangle {
             alignment: end;
             padding-bottom: 4px;
             Button {
-                text: T.send;
+                text: root.busy ? T.sending : T.send;
                 primary: true;
-                enabled: input.text != "";
+                enabled: input.text != "" && !root.busy;
                 button-height: Metrics.control-dialog;
                 clicked => { root.send(input.text); input.text = ""; }
             }
@@ -230,6 +240,8 @@ export component TaskPage inherits Rectangle {
     in property <StatusKind> status;
     in property <string> status-label;
     in property <bool> active;
+    in property <bool> stop-visible: true;
+    in property <bool> busy;
     in property <[FeedRow]> feed;
     in property <bool> question-visible;
     in property <string> question-id;
@@ -263,7 +275,7 @@ export component TaskPage inherits Rectangle {
                     Text { text: root.title; font-size: Typography.subheading-size; font-weight: Typography.group-weight; color: Theme.text; overflow: elide; }
                     StatusLabel { kind: root.status; label: root.status-label; }
                 }
-                VerticalLayout { alignment: center; Button { text: T.stop; danger: true; enabled: root.active; clicked => { root.stop(); } } }
+                if root.stop-visible: VerticalLayout { alignment: center; Button { text: T.stop; danger: true; enabled: root.active && !root.busy; clicked => { root.stop(); } } }
             }
         }
         scroller := ScrollArea {
@@ -278,6 +290,7 @@ export component TaskPage inherits Rectangle {
                     alignment: center;
                     VerticalLayout {
                         max-width: Metrics.reading-width;
+                        preferred-width: Metrics.reading-width;
                         horizontal-stretch: 1;
                         spacing: 10px;
                         for item in root.feed: FeedItemView { item: item; }
@@ -286,6 +299,7 @@ export component TaskPage inherits Rectangle {
                             from: root.question-from;
                             text: root.question-text;
                             options: root.question-options;
+                            busy: root.busy;
                             answer(q, a) => { root.answer(q, a); }
                         }
                         if root.result-visible: ResultCard { text: root.result-text; checks: root.result-checks; }
@@ -300,6 +314,7 @@ export component TaskPage inherits Rectangle {
                 y: 6px;
                 width: min(parent.width - 40px, Metrics.reading-width);
                 x: (parent.width - self.width) / 2;
+                busy: root.busy;
                 send(t) => { root.send(t); }
             }
         }

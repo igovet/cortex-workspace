@@ -885,6 +885,7 @@ dependencies = [
  "cortex-acp",
  "cortex-domain",
  "cortex-store",
+ "cortex-tools",
  "hex",
  "libc",
  "serde",
@@ -899,12 +900,18 @@ dependencies = [
 name = "cortex-desktop"
 version = "0.1.0"
 dependencies = [
+ "cortex-app",
+ "cortex-domain",
+ "cortex-store",
+ "cortex-tools",
  "fontique",
  "i-slint-backend-testing",
  "png",
  "rfd",
+ "serde_json",
  "slint",
  "slint-build",
+ "tempfile",
 ]
 
 [[package]]

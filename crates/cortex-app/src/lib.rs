@@ -11,6 +11,7 @@ pub mod orchestrator;
 pub mod runtime;
 pub mod services;
 pub mod store;
+pub mod unusable;
 pub mod view;
 
 #[cfg(test)]
@@ -25,4 +26,5 @@ pub use orchestrator::{Orchestrator, OrchestratorConfig};
 pub use runtime::{AgentRuntime, AgentSession, SessionRequest, SessionRole, StopReason};
 pub use services::{ProjectService, SendOutcome, SettingsService, TaskService};
 pub use store::Store;
+pub use unusable::UnusableRoutes;
 pub use view::TaskView;

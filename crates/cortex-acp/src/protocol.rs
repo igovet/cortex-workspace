@@ -111,6 +111,21 @@ pub fn supports(options: &Value, option: &str, value: &str) -> bool {
     })
 }
 
+/// The advertised value to send for a requested `value`: the exact value, else the single advertised
+/// variant of that family (`opus` -> `opus[1m]`, as claude-agent-acp names its models).
+pub fn resolve_value(options: &Value, option: &str, value: &str) -> Option<String> {
+    if supports(options, option, value) {
+        return Some(value.to_owned());
+    }
+    let prefix = format!("{value}[");
+    let o = options.as_array()?.iter().find(|o| o["id"] == option)?;
+    let mut found = o["options"].as_array()?.iter().filter_map(|v| v["value"].as_str()).filter(|v| v.starts_with(&prefix));
+    match (found.next(), found.next()) {
+        (Some(v), None) => Some(v.to_owned()),
+        _ => None,
+    }
+}
+
 /// An incoming frame from the engine, classified.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Incoming {

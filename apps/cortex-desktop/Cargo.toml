@@ -35,9 +35,15 @@ slint = { workspace = true, features = [
 fontique = { version = "0.12", default-features = false, features = ["fontconfig-dlopen"] }
 png = { workspace = true }
 rfd = { workspace = true, optional = true }
+cortex-app = { workspace = true }
+cortex-domain = { workspace = true }
+cortex-store = { workspace = true }
+cortex-tools = { workspace = true }
+serde_json = { workspace = true }
 
 [build-dependencies]
 slint-build = { workspace = true }
 
 [dev-dependencies]
 i-slint-backend-testing = { workspace = true }
+tempfile = { workspace = true }
