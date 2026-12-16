@@ -2665,7 +2665,7 @@ fn disclose_review_limits_tx(
         json!({"review":review,"revision":revision,"report_ref":result["report_ref"],"limits":limits,
             "owner_authorized":true}),
     )?;
-    domain::state_tx(db, task, TaskState::Verifying, None)
+    super::completion::verification_ready_tx(db, task, revision)
 }
 /// The verification commands of the plan whose approved stage missed the goal
 /// (`REVIEW_GOAL_NOT_MET` after the latest accepted plan): they never ran, so they
@@ -2731,7 +2731,6 @@ fn coverage_chunk_tx(
     task: &str,
     revision: i64,
     review: &str,
-    result: &Value,
     gaps: &[Value],
 ) -> CoreResult<bool> {
     let gap: i64 = gaps
@@ -2765,17 +2764,14 @@ fn coverage_chunk_tx(
             index,
             size,
         });
-        if !narrow_review_tx(
+        schedule_coverage_slice_tx(
             db,
             task,
             revision,
             review,
-            result,
             gaps,
-            Some((gap, rows.len() as i64 + 1 + index, group)),
-        )? {
-            return Ok(index > 0);
-        }
+            (gap, rows.len() as i64 + 1 + index, group),
+        )?;
     }
     Ok(true)
 }
@@ -3015,28 +3011,20 @@ pub fn effective_review_objective(
     Ok(objective.to_owned())
 }
 
-/// One follow-up review of the same revision, narrowed to the parts the previous
-/// review's tools could not reach, on another route and with another approach
-/// (`REVIEW_RERUN`). Files the earlier review read in their current bytes stay
-/// read (`reviewed_before`). False when the review budget of the revision is used.
-fn narrow_review_tx(
+/// Schedule only the next page of a runtime-measured coverage gap.
+fn schedule_coverage_slice_tx(
     db: &Transaction<'_>,
     task: &str,
     revision: i64,
     review: &str,
-    result: &Value,
     blocked: &[Value],
-    chunk: Option<(i64, i64, Option<SliceGroup>)>,
-) -> CoreResult<bool> {
+    (gap, slice, group): (i64, i64, Option<SliceGroup>),
+) -> CoreResult<()> {
     let mut cycle: i64 = db.query_row(
         "SELECT review_cycle+1 FROM runtime_tasks WHERE task_id=?",
         [task],
         |r| r.get(0),
     )?;
-    if chunk.is_none() && cycle - review_cycle_base(db, task, revision)? > MAX_REVIEW_CYCLES as i64
-    {
-        return Ok(false);
-    }
     while db.query_row(
         "SELECT EXISTS(SELECT 1 FROM runtime_nodes WHERE task_id=? AND revision=? AND node_id=?)",
         (task, revision, format!("_review_{cycle}")),
@@ -3051,32 +3039,7 @@ fn narrow_review_tx(
     )?;
     let mut deps: Vec<String> = serde_json::from_str(&deps)?;
     deps.push(review.to_owned());
-    let mut objective = if let Some((_, slice, group)) = &chunk {
-        slice_objective(*slice, group.as_ref().map(|g| (g.index, g.size)))
-    } else {
-        format!(
-            "Follow-up review of {review} (report {}). {CURRENT_COVERAGE} Try a different approach for these previously blocked parts.\n",
-            result["report_ref"].as_str().unwrap_or("")
-        )
-    };
-    for b in blocked.iter().filter(|b| !coverage_item(b)) {
-        objective.push_str(&format!(
-            "- {} ({})\n",
-            b["item"]
-                .as_str()
-                .unwrap_or("unnamed part")
-                .chars()
-                .take(300)
-                .collect::<String>(),
-            b["reason"]
-                .as_str()
-                .unwrap_or("tool unavailable")
-                .chars()
-                .take(400)
-                .collect::<String>()
-        ));
-    }
-    let objective: String = objective.chars().take(8000).collect();
+    let objective = slice_objective(slice, group.as_ref().map(|g| (g.index, g.size)));
     let node = format!("_review_{cycle}");
     db.execute("INSERT INTO runtime_nodes(task_id,revision,node_id,role,objective,dependencies_json,scope_json,stage,status)
         VALUES (?,?,?,'worker-code-reviewer',?,?,'[\"**\"]','review','pending')",
@@ -3094,34 +3057,23 @@ fn narrow_review_tx(
         (cycle, task),
     )?;
     let mut rerun = json!({"review":review,"rerun":node,"revision":revision,
-        "reason":"The previous review's tools could not reach some parts of the change; a follow-up review covers them with another approach.",
+        "coverage_chunk":true,"required_gap":gap,"slice":slice,
+        "reason":"The review left required changed files uncovered. The next slice covers them.",
         "items":blocked.iter().map(|b| b["item"].clone()).collect::<Vec<_>>()});
-    if let Some((gap, slice, group)) = &chunk {
-        rerun["coverage_chunk"] = json!(true);
-        rerun["required_gap"] = json!(gap);
-        rerun["slice"] = json!(slice);
-        rerun["reason"] = json!(
-            "The review left required changed files uncovered; another review slice covers them."
-        );
-        if let Some(group) = group {
-            rerun["slice_group"] = json!(group.id);
-            rerun["group_index"] = json!(group.index);
-            rerun["group_size"] = json!(group.size);
-            rerun["reason"] = json!("The review left more required changed files uncovered than one review packet lists; parallel review slices cover disjoint shares of them.");
-        }
+    if let Some(group) = group {
+        rerun["slice_group"] = json!(group.id);
+        rerun["group_index"] = json!(group.index);
+        rerun["group_size"] = json!(group.size);
+        rerun["reason"] = json!("The review left more required changed files uncovered than one review packet lists. Parallel review slices cover disjoint shares of them.");
     }
     event_tx(db, task, "REVIEW_RERUN", rerun)?;
-    if chunk.is_some() {
-        // A slice is not a repeated review of the same problem: it never uses the
-        // revision's review-cycle budget.
-        event_tx(
-            db,
-            task,
-            "REVIEW_CYCLE_RESET",
-            json!({"review":review,"revision":revision,"base":cycle,"reason":"coverage_chunk"}),
-        )?;
-    }
-    Ok(true)
+    event_tx(
+        db,
+        task,
+        "REVIEW_CYCLE_RESET",
+        json!({"review":review,"revision":revision,"base":cycle,"reason":"coverage_chunk"}),
+    )?;
+    Ok(())
 }
 /// A completed repair was refused exactly the output its own predecessor published.
 /// Only an independent finding naming that predecessor's exact report selects the
@@ -3644,7 +3596,7 @@ pub fn advance_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
                 "TASK_PROGRESS",
                 json!({"kind":"review_passed","node":review,"revision":revision}),
             )?;
-            return domain::state_tx(db, task, TaskState::Verifying, None);
+            return super::completion::verification_ready_tx(db, task, revision);
         }
         Some("BLOCK") if publication.is_some() => {}
         Some("BLOCK")
@@ -3662,17 +3614,9 @@ pub fn advance_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
         // A reviewer finishes its own review: result_submit refuses a part it can still
         // cover. What remains is a dead end it named with its blocker. Another reviewer
         // of the same bytes would meet the same dead end, so none is scheduled.
-        // Items its tools cannot reach (`tool_unavailable`) and nothing else: the
-        // runtime records them as disclosed unverified limits of the review and the
-        // task continues to verification; the final result must disclose them. Any
-        // other dead end (access, another role's work, a decision) is a continuation
-        // that changes approach (no-stop policy), never a stop for the owner. A legacy
-        // result without blockers, or a BLOCK naming no problem, takes the same route.
+        // Access and tool gaps need a coordinator decision. Only a runtime
+        // coverage page with a shrinking remainder can continue by itself.
         Some("INCOMPLETE" | "BLOCK") => {
-            // A follow-up review that again could not reach the same kind of part:
-            // no further review can, so the owner decides (close it as is, or how
-            // to make it reviewable). The item is routed as an owner decision.
-            let narrowed = rerun_of_tx(db, task, revision, &review)?;
             let excluded = if result["verdict"] == "INCOMPLETE"
                 && uncovered(&result).iter().any(private_handoff::is_check)
             {
@@ -3693,13 +3637,12 @@ pub fn advance_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
             let blocked: Vec<Value> = uncovered(&result)
                 .into_iter()
                 .map(|gap| {
-                    if let Some(binding) = excluded.as_ref().filter(|_| private_handoff::is_check(&gap)) {
+                    if let Some(binding) = excluded
+                        .as_ref()
+                        .filter(|_| private_handoff::is_check(&gap))
+                    {
                         json!({"item":gap["item"],"blocker":gap["blocker"],"reason":gap["reason"],
                             "private_handoff_excluded":binding})
-                    } else if narrowed && gap["blocker"] == "tool_unavailable" && !coverage_item(&gap) {
-                        json!({"item":gap["item"],"blocker":"owner_decision","reason":format!(
-                            "{}. A follow-up review with another approach could not reach it either; the owner decides whether to close it as is, without review, or how to make it reviewable",
-                            gap["reason"].as_str().unwrap_or("The reviewer's tools could not reach it").trim_end_matches('.'))})
                     } else if coverage_item(&gap) {
                         json!({"item":gap["item"],"blocker":gap["blocker"],"reason":gap["reason"],
                             "required_files":gap["required_files"]})
@@ -3770,37 +3713,15 @@ pub fn advance_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
                 }
                 return disclose_review_limits_tx(db, task, revision, &review, &result, &blocked);
             }
-            // Parts only the reviewer's tools could not reach get one follow-up review
-            // narrowed to them, on another route and with another approach. Parts the
-            // owner already decided about are not reviewed again.
-            let unreachable: Vec<Value> = blocked
-                .iter()
-                .filter(|b| {
-                    b.get("private_handoff_excluded").is_none()
-                        && !decided.iter().any(|(d, _)| d == *b)
-                })
-                .cloned()
-                .collect();
             if !plan_review
-                && result["verdict"] == "INCOMPLETE"
-                && !unreachable.is_empty()
-                && unreachable
+                && result["review_partial_coverage"] == true
+                && coverage_only(&result)
+                && blocked
                     .iter()
-                    .all(|b| b["blocker"] == "tool_unavailable")
+                    .all(|gap| gap["blocker"] == "tool_unavailable")
+                && coverage_chunk_tx(db, task, revision, &review, &blocked)?
             {
-                // Required files the review could not cover are a process matter, never
-                // an owner question: the runtime reviews them in further slices while
-                // each slice covers more of them (`coverage_chunk_tx`).
-                if unreachable.iter().all(coverage_item)
-                    && coverage_chunk_tx(db, task, revision, &review, &result, &unreachable)?
-                {
-                    return Ok(());
-                }
-                if !narrowed
-                    && narrow_review_tx(db, task, revision, &review, &result, &unreachable, None)?
-                {
-                    return Ok(());
-                }
+                return Ok(());
             }
             domain::stop_tx(db, task, "review_incomplete")?;
             return Ok(());
@@ -4018,10 +3939,6 @@ fn repair_routes<'a>(
                     }
                 }
             }
-            if objective.chars().count() > 8000 {
-                fallback = Some("findings_too_long");
-                break;
-            }
             objectives.insert(node.clone(), objective);
         }
     }
@@ -4227,12 +4144,6 @@ pub(super) fn targeted_recovery_packet(
     }
     if routes.fallback.is_some()
         || routes.grouped.is_empty() && evidence.is_empty()
-        || routes.objectives.iter().any(|(node, text)| {
-            let extra = evidence.get(node).map_or(0, |items| {
-                EVIDENCE_GUIDANCE.len() + evidence_requests(items).chars().count()
-            });
-            text.chars().count() + extra + COORDINATOR_GUIDANCE.len() + 800 > 8000
-        })
         || routes.grouped.keys().any(|id| {
             id.starts_with('_')
                 || !nodes.iter().any(|n| {
@@ -4318,7 +4229,6 @@ pub(super) fn apply_targeted_recovery_tx(
     guidance: &str,
 ) -> CoreResult<bool> {
     if guidance.trim().is_empty()
-        || guidance.chars().count() > 800
         || targeted_recovery_packet(db, task, revision, reason)?.as_ref() != Some(packet)
     {
         return Ok(false);

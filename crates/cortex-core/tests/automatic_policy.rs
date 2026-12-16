@@ -143,6 +143,20 @@ fn a_review_with_open_items_is_refused_and_named_dead_ends_go_to_automatic_recov
         assert!(completion::outstanding_tx(db, &task, "w", "execution", &failed)?.is_some());
         failed["blocker"] = json!({"kind":"owner_decision","detail":"Which API version to keep is the owner's choice."});
         assert_eq!(completion::outstanding_tx(db, &task, "w", "execution", &failed)?, None);
+        db.execute(
+            "INSERT INTO trusted_channels
+                (channel_id,secret_hash,task_id,principal_thread_id,role,assignment_id,attempt_id,owner_epoch,issued_at,revoked_at)
+             VALUES ('review-channel','fixture',?,'thread','worker','first','attempt',1,'now','later')",
+            [&task],
+        )?;
+        lifecycle::event_tx(db, &task, "NATIVE_ACCESS_MODE_CONFIRMED",
+            json!({"channel_id":"review-channel","access":"guarded"}))?;
+        lifecycle::event_tx(db, &task, "NATIVE_SESSION_CONFIGURED",
+            json!({"channel_id":"review-channel","assignment":"first","engine":"codex-acp",
+                "model":"configured-reviewer","profile":"worker-code-reviewer",
+                "review_gateway_tools":["project_read","read_report"]}))?;
+        lifecycle::event_tx(db, &task, "NATIVE_SESSION_CONFIGURED",
+            json!({"channel_id":"different-channel","assignment":"first","model":"unrelated"}))?;
         // The finished review with only named dead ends goes the Automatic way: the
         // coordinator first, never a second reviewer for the same bytes.
         result["project_digest"] = json!("a".repeat(64));
@@ -176,6 +190,16 @@ fn a_review_with_open_items_is_refused_and_named_dead_ends_go_to_automatic_recov
         true
     );
     assert_eq!(owed.evidence["classification"]["service"], "github");
+    let gap = &owed.evidence["review_evidence_gap"];
+    assert_eq!(gap["gaps"][1]["item"], "docs/install.md");
+    assert_eq!(gap["observed_route"]["model"], "configured-reviewer");
+    assert_eq!(gap["observed_route"]["access_mode"], "guarded");
+    assert_eq!(
+        gap["observed_route"]["gateway_tools"],
+        json!(["project_read", "read_report"])
+    );
+    assert_eq!(gap["target_access"], "unconfirmed");
+    assert_eq!(owed.evidence["strategy"], automatic::TECHNICAL_CONSULTATION);
 }
 
 #[test]
@@ -194,7 +218,11 @@ fn failed_review_access_allows_an_explicit_coordinator_question_after_diagnosis(
         assert!(obstacles::open_actions(db, &task)?.is_empty());
         let owed = automatic::owed(db, &task)?.unwrap();
         assert_eq!(owed.evidence["classification"]["rule"], "access_requires_diagnosis");
-        automatic::resume_tx(db, &task, owed.event)?.unwrap();
+        assert_eq!(owed.evidence["strategy"], automatic::TECHNICAL_CONSULTATION);
+        assert_eq!(owed.evidence["review_evidence_gap"]["target_access"], "unconfirmed");
+        choose_strategy(db, &task, "consult", "Determine whether the private pull request can be inspected through an authorized existing route.")?;
+        let selected = automatic::owed(db, &task)?.unwrap();
+        automatic::resume_tx(db, &task, selected.event)?.unwrap();
         let owner = db.query_row("SELECT owner_ref,epoch FROM task_owners WHERE task_id=?", [&task],
             |r| Ok(OwnerEpoch { owner: r.get(0)?, epoch: r.get(1)? }))?;
         let channel = channels::issue_tx(db, &task, &owner, Principal::Coordinator)?;
@@ -356,9 +384,13 @@ fn blocked_review_and_failed_verification_continue_every_task_without_asking() {
         let owed = s.read(|db| automatic::owed(db, &task)).unwrap().unwrap();
         assert_eq!(owed.evidence["reason"], "verification_failed");
         assert_eq!(owed.evidence["events"][0]["type"], "VERIFICATION_FAILED");
-        s.write(|db| automatic::resume_tx(db, &task, owed.event))
-            .unwrap()
-            .unwrap();
+        s.write(|db| {
+            assert!(automatic::resume_tx(db, &task, owed.event)?.is_none());
+            choose_strategy(db, &task, "repair", "Correct the check input and retain the original failing command.")?;
+            let selected = automatic::owed(db, &task)?.unwrap();
+            assert!(automatic::resume_tx(db, &task, selected.event)?.is_some());
+            Ok(())
+        }).unwrap();
         let mut replacement = test_plan();
         replacement["verification"] = json!([["cargo", "check"]]);
         // A failed check is never dropped from the repair plan: the runtime appends it.
@@ -414,8 +446,14 @@ fn blocked_review_and_failed_verification_continue_every_task_without_asking() {
             )
         })
         .unwrap();
-        // The resumed rung gets its own direct repairs again before the next change of
-        // approach: one more failed check returns to planning, not to a continuation.
+        // The consultation and the selected strategy are separate records.
+        // A later failure within the resumed planning allowance adds neither.
+        let continuations = event_count(&s, &task, "AUTOMATIC_CONTINUATION");
+        assert_eq!(continuations, 2);
+        assert_eq!(
+            event_count(&s, &task, "COORDINATOR_RECOVERY_STRATEGY_SELECTED"),
+            1
+        );
         review_case(&s, &task, "APPROVE");
         s.write(|db| {
             lifecycle::event_tx(db, &task, "USER_STEERING", json!({"text":"after the rung"}))?;
@@ -437,7 +475,11 @@ fn blocked_review_and_failed_verification_continue_every_task_without_asking() {
             Ok(())
         })
         .unwrap();
-        assert_eq!(event_count(&s, &task, "AUTOMATIC_CONTINUATION"), 1);
+        assert_eq!(event_count(&s, &task, "AUTOMATIC_CONTINUATION"), continuations);
+        assert_eq!(
+            event_count(&s, &task, "COORDINATOR_RECOVERY_STRATEGY_SELECTED"),
+            1
+        );
     }
 }
 
@@ -513,7 +555,7 @@ fn coordinator_strategies_replace_the_fixed_ladder_without_removing_the_budget()
         exhaust_strategy_choices(&s, &task);
         assert_eq!(
             event_count(&s, &task, "COORDINATOR_RECOVERY_STRATEGY_SELECTED"),
-            5
+            6
         );
         assert_eq!(
             event_count(&s, &task, "OWNER_ROUTING_QUESTION_REQUESTED"),
@@ -532,7 +574,7 @@ fn coordinator_strategies_replace_the_fixed_ladder_without_removing_the_budget()
             domain::stop_tx(db, &task, "worker_failed")?;
             assert_eq!(
                 automatic::owed(db, &task)?.unwrap().evidence["strategy"],
-                "repair"
+                automatic::TECHNICAL_CONSULTATION
             );
             Ok(())
         })
@@ -678,12 +720,11 @@ fn recovery_keeps_changed_inputs_and_rejects_replayed_guidance() {
         .into_iter()
         .enumerate()
         {
-            resume_after_repair(db, &task, &format!("choice-{index}"))?;
             choose_strategy(db, &task, "repair", reason)?;
             let owed = automatic::owed(db, &task)?.unwrap();
             assert_eq!(owed.evidence["consultation_guidance"], reason);
+            resume_after_repair(db, &task, &format!("choice-{index}"))?;
         }
-        resume_after_repair(db, &task, "replay")?;
         choose_strategy(
             db,
             &task,
@@ -713,7 +754,6 @@ fn legacy_recovery_digests_use_the_retained_decision_to_distinguish_new_inputs()
         let (_p, s, task, _) = start(false);
         s.write(|db| {
             domain::stop_tx(db, &task, "worker_failed")?;
-            resume_after_repair(db, &task, "first")?;
             let original = "Read /src/first instead";
             choose_strategy(db, &task, "repair", original)?;
             // Recreate both historical encodings on an authenticated decision.
@@ -763,9 +803,25 @@ fn exhaust_strategy_choices(s: &Store, task: &str) {
     {
         s.write(|db| {
             domain::stop_tx(db, task, "worker_failed")?;
-            if n > 0 {
-                choose_strategy(db, task, strategy, basis)?;
+            let pending = automatic::owed(db, task)?.unwrap();
+            assert_eq!(pending.evidence["strategy"], automatic::TECHNICAL_CONSULTATION);
+            assert_eq!(pending.evidence["strategy_owner"], "coordinator");
+            assert_eq!(pending.evidence["switch_coordinator"], false);
+            assert!(automatic::resume_tx(db, task, pending.event)?.is_none());
+            if n < 2 {
+                assert!(pending.evidence["available_recovery_strategies"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("repair")));
+                assert!(!automatic::escalated(db, task)?);
+                let unsolicited: i64 = db.query_row(
+                    "SELECT count(*) FROM runtime_events WHERE task_id=? AND type='AUTOMATIC_CONSULTATION_REQUESTED'",
+                    [task],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(unsolicited, 0);
             }
+            choose_strategy(db, task, strategy, basis)?;
             let owed = automatic::owed(db, task)?.unwrap();
             assert_eq!(owed.evidence["strategy"], *strategy);
             automatic::resume_tx(db, task, owed.event)?.unwrap();
@@ -832,6 +888,70 @@ fn an_answered_delivery_question_still_waits_for_live_workers() {
 }
 
 #[test]
+fn coordinator_budget_renews_on_new_evidence_and_input_without_counting_duplicates() {
+    let (_p, store, task, _) = start(true);
+    store
+        .write(|db| {
+            let record = |kind, payload| lifecycle::event_tx(db, &task, kind, payload);
+            let turn = || record("NATIVE_COORDINATOR_CONTINUED", json!({"state":"PLANNING"}));
+            let turns = || automatic::coordinator_continuations(db, &task);
+            let check = |receipt: &str, digest: &str| {
+                record("VERIFICATION_FAILED", json!({"observed_checkout_digest":digest,
+                    "checks":[{"argv":["cargo","test"],"exit_code":1,"complete":true,
+                        "receipt_ref":receipt}]}))
+            };
+            check("receipt-one", "checkout-one")?;
+            turn()?;
+            check("receipt-duplicate", "checkout-one")?;
+            record("REPLAN_REQUEST_ACCEPTED", json!({"proposal":{"reason":"Repeat"}}))?;
+            assert_eq!(turns()?, 1);
+            check("receipt-two", "checkout-two")?;
+            assert_eq!(turns()?, 0);
+
+            let settings =
+                |mode| record("NATIVE_TASK_SETTINGS", json!({"settings":{"mode":mode}}));
+            settings("development")?;
+            turn()?;
+            settings("development")?;
+            assert_eq!(turns()?, 1);
+            settings("guarded")?;
+            assert_eq!(turns()?, 0);
+
+            turn()?;
+            let report = |assignment: &str| record("WORKER_COMPLETED", json!({
+                "assignment_ref":assignment,"result":{"report_digest":"retained-file-digest"}
+            }));
+            report("first-assignment")?;
+            assert_eq!(turns()?, 0);
+            for _ in 0..3 {
+                turn()?;
+            }
+            report("replacement-assignment")?;
+            assert_eq!(turns()?, 3);
+            let owner = db.query_row(
+                "SELECT owner_ref,epoch FROM task_owners WHERE task_id=?",
+                [&task],
+                |row| Ok(OwnerEpoch { owner:row.get(0)?, epoch:row.get(1)? }),
+            )?;
+            assert!(matches!(
+                lifecycle::driver_step::prepare_continuation_tx(
+                    db, &task, &owner, (TaskState::Planning, 0), None,
+                )?,
+                lifecycle::driver_step::Continuation::Stop
+            ));
+            assert_eq!(domain::task_tx(db, &task)?.0, TaskState::Recovering);
+            let progress = &automatic::owed(db, &task)?.unwrap().evidence["coordinator_progress"];
+            assert_eq!(progress["continuations"], 3);
+            assert_eq!(progress["boundaries"].as_array().unwrap().len(), 3);
+
+            record("USER_STEERING", json!({"text":"Use the corrected acceptance example."}))?;
+            assert_eq!(turns()?, 0);
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
 fn a_silent_coordinator_chooses_recovery_before_bounded_technical_diagnosis() {
     let (_p, s, task, _) = start(true);
     for (n, strategy) in [(1i64, "reassign"), (2, "repair")] {
@@ -850,7 +970,7 @@ fn a_silent_coordinator_chooses_recovery_before_bounded_technical_diagnosis() {
             )?;
             let owed = automatic::owed(db, &task)?.unwrap();
             assert_eq!(owed.evidence["strategy"], strategy, "sighting {n}");
-            assert_eq!(owed.evidence["switch_coordinator"], strategy == "reassign");
+            assert_eq!(owed.evidence["switch_coordinator"], false);
             automatic::resume_tx(db, &task, owed.event)?.unwrap();
             plan::accept_tx(
                 db,
@@ -935,7 +1055,7 @@ fn a_degenerate_turn_requires_a_changed_strategy_before_any_switch() {
         )?;
         assert_eq!(
             automatic::owed(db, &task)?.unwrap().evidence["switch_coordinator"],
-            true
+            false
         );
         Ok(())
     })
@@ -946,7 +1066,7 @@ fn a_degenerate_turn_requires_a_changed_strategy_before_any_switch() {
 
 /// A pause an earlier version recorded for the owner is resumed by the runtime itself.
 #[test]
-fn a_retired_owner_pause_is_owed_and_resumes_on_an_escalated_rung() {
+fn a_retired_owner_pause_is_owed_without_selecting_a_strategy() {
     for kind in ["continuation_cap", "owner_blocker", "outcome_unknown"] {
         let (_p, s, task, _) = start(true);
         s.write(|db| {
@@ -962,7 +1082,7 @@ fn a_retired_owner_pause_is_owed_and_resumes_on_an_escalated_rung() {
             )?;
             let owed = automatic::owed(db, &task)?.unwrap();
             assert!(!owed.external, "{kind}");
-            assert_eq!(owed.evidence["strategy"], "escalate_route");
+            assert_eq!(owed.evidence["strategy"], "resume_current");
             assert!(automatic::resume_tx(db, &task, owed.event)?.is_some());
             assert_eq!(domain::task_tx(db, &task)?.0, TaskState::Planning);
             Ok(())
@@ -1291,6 +1411,54 @@ fn an_unknown_effect_continues_with_recorded_uncertainty_and_no_owner_hold() {
 }
 
 #[test]
+fn a_technical_stop_waits_for_an_independent_worker_and_keeps_its_result() {
+    let (_p, store, task, _) = start(true);
+    store.write(|db| {
+        db.execute(
+            "UPDATE runtime_tasks SET state='EXECUTING',revision=1,plan_json=? WHERE task_id=?",
+            (test_plan().to_string(), &task),
+        )?;
+        db.execute(
+            "INSERT INTO runtime_nodes VALUES
+                (?,1,'work','worker-general','Blocked work','[]','[]','execution','failed','blocked',NULL),
+                (?,1,'peer','worker-general','Independent result','[]','[]','execution','running','peer-assignment',NULL),
+                (?,1,'pending','worker-general','Other work','[]','[]','execution','pending',NULL,NULL)",
+            (&task, &task, &task),
+        )?;
+        db.execute(
+            "INSERT INTO capacity_reservations VALUES ('peer-reservation','connection',?,NULL,'peer-assignment','worker','reserved','0','0',NULL)",
+            [&task],
+        )?;
+        let node_state = |node| db.query_row(
+            "SELECT status FROM runtime_nodes WHERE task_id=? AND node_id=?",
+            (&task, node),
+            |row| row.get::<_, String>(0),
+        );
+        for _ in 0..2 {
+            assert_eq!(domain::stop_tx(db, &task, "worker_failed")?, TaskState::Executing);
+            assert!(automatic::deferred_technical_stop(db, &task)?);
+            assert!(!automatic::resume_deferred_stop_tx(db, &task)?);
+            assert!(automatic::owed(db, &task)?.is_none());
+            assert_eq!(node_state("peer")?, "running");
+        }
+        db.execute("UPDATE runtime_nodes SET status='completed',result_json='{}' WHERE task_id=? AND node_id='peer'", [&task])?;
+        db.execute("UPDATE capacity_reservations SET state='released' WHERE task_id=? AND reservation_id='peer-reservation'", [&task])?;
+        assert!(automatic::resume_deferred_stop_tx(db, &task)?);
+        assert!(!automatic::resume_deferred_stop_tx(db, &task)?);
+        assert_eq!(node_state("peer")?, "completed");
+        assert_eq!(node_state("pending")?, "pending");
+        let pending = automatic::owed(db, &task)?.unwrap();
+        assert_eq!(pending.evidence["reason"], "worker_failed");
+        assert_eq!(pending.evidence["strategy_owner"], "coordinator");
+        assert!(automatic::resume_tx(db, &task, pending.event)?.is_none());
+        Ok(())
+    }).unwrap();
+    assert_eq!(event_count(&store, &task, "TECHNICAL_STOP_DEFERRED"), 1);
+    assert_eq!(event_count(&store, &task, "LIVE_ASSIGNMENTS_CANCELLED"), 0);
+    assert_eq!(event_count(&store, &task, "COORDINATOR_RECOVERY_STRATEGY_SELECTED"), 0);
+}
+
+#[test]
 fn worker_retry_limit_recovers_past_terminated_command_delivery() {
     let (_project, store, task, _) = start(true);
     store.write(|db| {
@@ -1335,8 +1503,11 @@ fn worker_retry_limit_recovers_past_terminated_command_delivery() {
         assert!(!automatic::retry_limit_waiting(db, &task)?);
         assert_eq!(lifecycle::waits::projection_tx(db, &task)?[0]["status"], "orphaned");
         let owed = automatic::owed(db, &task)?.unwrap();
-        assert_eq!(automatic::resume_tx(db, &task, owed.event).unwrap_err().code(),
-            "native_command_outcome_pending");
+        assert!(automatic::resume_tx(db, &task, owed.event)?.is_none());
+        assert!(matches!(
+            automatic::admit_consultation_tx(db, &task, owed.event)?,
+            automatic::ConsultationAdmission::Waiting
+        ));
         assert_eq!(db.query_row(
             "SELECT result_json FROM runtime_requests WHERE task_id=? AND request_key='cmd'",
             [&task], |row| row.get::<_, String>(0))?, pending);
@@ -1519,10 +1690,12 @@ fn identical_findings_or_unchanged_files_stop_the_fix_review_ping_pong() {
                 .read(|db| automatic::projection(db, &task))
                 .unwrap()
                 .unwrap();
-            assert_eq!(status["lastContinuationReason"], "review_no_progress");
+            assert_eq!(status["lastContinuationReason"], "technical_consultation_pending");
             assert_eq!(support::count(&s, "pending_questions"), 0);
             assert_eq!(event_count(&s, &task, "ASK_USER_REQUIRED"), 0);
-            assert!(s.read(|db| automatic::owed(db, &task)).unwrap().is_some());
+            let owed = s.read(|db| automatic::owed(db, &task)).unwrap().unwrap();
+            assert_eq!(owed.evidence["reason"], "review_no_progress");
+            assert_eq!(owed.evidence["strategy_owner"], "coordinator");
         }
     }
 }
@@ -1575,10 +1748,9 @@ fn a_repeated_unreachable_review_item_takes_the_reassign_rung() {
     assert_eq!(owed.evidence["review_dead_end"]["count"], 2);
 }
 
-/// A review whose only gaps are items its tools cannot reach, with nothing to repair,
-/// gets one follow-up review narrowed to them; it never continues to verification.
+/// An absent tool is missing evidence. Only a coordinator can change the approach.
 #[test]
-fn a_tool_unavailable_review_dead_end_gets_a_narrow_follow_up_review_not_verification() {
+fn a_tool_unavailable_review_dead_end_requires_a_coordinator_decision() {
     for enabled in [false, true] {
         let (_p, s, task, _) = start(enabled);
         s.write(|db| {
@@ -1590,30 +1762,29 @@ fn a_tool_unavailable_review_dead_end_gets_a_narrow_follow_up_review_not_verific
             db.execute("INSERT INTO runtime_nodes VALUES (?,1,'review','worker-code-reviewer','Review','[]','[]','review','completed','r',?)",
                 (&task, result.to_string()))?;
             review::advance_tx(db, &task)?;
-            // Never verification from an INCOMPLETE review: one follow-up review on
-            // another route covers the unreachable part.
-            assert_eq!(domain::task_tx(db, &task)?.0, TaskState::Reviewing);
-            let pending: String = db.query_row(
-                "SELECT objective FROM runtime_nodes WHERE task_id=? AND stage='review' AND status='pending'",
-                [&task],
-                |r| r.get(0),
-            )?;
-            assert!(pending.contains("assets/font.woff2"), "{pending}");
+            assert_eq!(domain::task_tx(db, &task)?.0, TaskState::Recovering);
+            let owed = automatic::owed(db, &task)?.unwrap();
+            assert_eq!(owed.evidence["strategy"], automatic::TECHNICAL_CONSULTATION);
+            assert_eq!(owed.evidence["strategy_owner"], "coordinator");
+            let gap = &owed.evidence["review_evidence_gap"];
+            assert_eq!(gap["gaps"], result["not_covered"]);
+            assert_eq!(gap["report_ref"], "r");
+            assert!(gap["observed_route"].is_null());
+            assert_eq!(gap["target_access"], "unconfirmed");
+            assert_eq!(gap["independent_review_required"], true);
+            assert!(owed.evidence["review_recovery"].is_null());
             Ok(())
         })
         .unwrap();
         assert_eq!(event_count(&s, &task, "REVIEW_LIMIT_DISCLOSED"), 0);
-        assert_eq!(event_count(&s, &task, "REVIEW_RERUN"), 1);
-        assert_eq!(event_count(&s, &task, "AUTOMATIC_CONTINUATION"), 0);
+        assert_eq!(event_count(&s, &task, "REVIEW_RERUN"), 0);
+        assert_eq!(event_count(&s, &task, "AUTOMATIC_CONTINUATION"), 1);
         assert_eq!(support::count(&s, "pending_questions"), 0);
     }
 }
 
-/// Owner 2026-11-21: once the ladder escalated, every later worker of a long task
-/// ran on the senior models, and an infrastructure retry (a lost session) escalated
-/// too. Only the work that fell short escalates now.
 #[test]
-fn only_work_that_fell_short_routes_escalated() {
+fn only_a_coordinator_decision_escalates_the_failed_work() {
     let (_p, s, task, _) = start(true);
     let esc = |node: &str, revision: i64| {
         s.read(|db| automatic::node_escalated(db, &task, node, revision))
@@ -1643,7 +1814,7 @@ fn only_work_that_fell_short_routes_escalated() {
         json!({"assignment_ref":"r2","result":{"assignment_outcome":"failed","blocker":{"kind":"other_role_work","detail":"d"}}}),
     );
     // A model's claim alone is not evidence: nothing bound it to another role's work.
-    assert!(esc("qa", 3));
+    assert!(!esc("qa", 3));
     // The claim counts once the runtime verified it as a coordinator handoff.
     event(
         "HANDOFF_COORDINATOR_REQUIRED",
@@ -1664,8 +1835,7 @@ fn only_work_that_fell_short_routes_escalated() {
         "HANDOFF_COORDINATOR_REQUIRED",
         json!({"revision":3,"node":"lint","assignment_ref":"r2b"}),
     );
-    assert!(esc("lint", 3));
-    // Its own failure escalates the node and its first review fix, nothing else.
+    assert!(!esc("lint", 3));
     event(
         "ASSIGNMENT_CREATED",
         json!({"assignment_ref":"r3","node":"api","revision":3}),
@@ -1674,28 +1844,30 @@ fn only_work_that_fell_short_routes_escalated() {
         "WORKER_FAILED",
         json!({"assignment_ref":"r3","result":{"assignment_outcome":"failed","blocker":{"kind":"tool_unavailable","detail":"d"}}}),
     );
-    assert!(esc("api", 3));
-    assert!(esc("_fix_1_api", 3));
+    assert!(!esc("api", 3));
+    assert!(!esc("_fix_1_api", 3));
     assert!(!esc("docs", 3));
     assert!(!esc("_fix_1_docs", 3));
-    // A second review cycle's fix escalates.
-    assert!(esc("_fix_2_docs", 3));
-    // A quality retry (no infrastructure class) escalates its node in its revision.
+    assert!(!esc("_fix_2_docs", 3));
     event(
         "ASSIGNMENT_RETRIED",
         json!({"node":"ui","failure_class":"indeterminate","revision":3}),
     );
-    assert!(esc("ui", 3));
+    assert!(!esc("ui", 3));
     assert!(!esc("ui", 4));
-    // An escalating rung escalates only the next plan revision.
+    // An implicit pre-upgrade rung no longer selects a worker model.
     event(
         "AUTOMATIC_CONTINUATION",
         json!({"strategy":"escalate_route","count":1}),
     );
     event("EXECUTION_BASELINE", json!({"revision":4}));
-    assert!(esc("docs", 4));
-    event("EXECUTION_BASELINE", json!({"revision":5}));
-    assert!(!esc("docs", 5));
+    assert!(!esc("docs", 4));
+    event("AUTOMATIC_RESUMED", json!({"evidence":{"strategy":"escalate_route",
+        "strategy_owner":"coordinator"}}));
+    event("PLAN_ACCEPTED", json!({"revision":5,"plan":test_plan()}));
+    assert!(esc("api", 5));
+    assert!(!esc("qa", 5));
+    assert!(!esc("docs", 6));
 }
 
 #[test]
@@ -1704,14 +1876,13 @@ fn review_limit_counts_the_first_decision_in_the_six_attempt_budget() {
     for attempt in 1..=6 {
         s.write(|db| {
             domain::stop_tx(db, &task, "review_cycle_limit")?;
-            choose_strategy(
-                db,
-                &task,
-                "repair",
-                &format!("Isolate failing input {attempt}"),
-            )?;
+            let decision = automatic::owed(db, &task)?.unwrap();
+            assert_eq!(decision.evidence["strategy_owner"], "coordinator");
+            let guidance = format!("Isolate failing input {attempt}");
+            choose_strategy(db, &task, "repair", &guidance)?;
             let owed = automatic::owed(db, &task)?.unwrap();
             assert_eq!(owed.evidence["strategy"], "repair");
+            assert_eq!(owed.evidence["consultation_guidance"], guidance);
             automatic::resume_tx(db, &task, owed.event)?.unwrap();
             plan::accept_tx(
                 db,
@@ -1734,43 +1905,41 @@ fn review_limit_counts_the_first_decision_in_the_six_attempt_budget() {
         event_count(&s, &task, "COORDINATOR_RECOVERY_STRATEGY_SELECTED"),
         6
     );
-}
-
-#[test]
-fn review_limit_allows_a_different_plan_without_forcing_a_consultant() {
-    let (_p, s, task, _) = start(true);
-    s.write(|db| {
-        domain::stop_tx(db, &task, "review_cycle_limit")?;
-        let decision = automatic::owed(db, &task)?.unwrap();
-        assert_eq!(decision.evidence["strategy_owner"], "coordinator");
-        choose_strategy(
-            db,
-            &task,
-            "repair",
-            "Split the failed parser checks by grammar",
-        )?;
-        let owed = automatic::owed(db, &task)?.unwrap();
-        assert_eq!(owed.evidence["strategy"], "repair");
-        assert_eq!(
-            owed.evidence["consultation_guidance"],
-            "Split the failed parser checks by grammar"
-        );
-        automatic::resume_tx(db, &task, owed.event)?.unwrap();
-        plan::accept_tx(
-            db,
-            &task,
-            "coordinator",
-            "changed-plan",
-            &support::with_goal(&test_plan()),
-        )?;
-        Ok(())
-    })
-    .unwrap();
     assert_eq!(
         event_count(&s, &task, "AUTOMATIC_CONSULTATION_REQUESTED"),
         0
     );
     assert_eq!(event_count(&s, &task, "CONSULTATION_REQUIRED"), 0);
+}
+
+#[test]
+fn legacy_automatic_consultation_without_a_coordinator_choice_adds_no_worker() {
+    let (_p, store, task, _) = start(true);
+    store
+        .write(|db| {
+            let continuation = lifecycle::event_tx(
+                db,
+                &task,
+                "AUTOMATIC_CONTINUATION",
+                json!({"revision":0,"strategy":"consult","reason":"legacy runtime decision"}),
+            )?;
+            lifecycle::event_tx(
+                db,
+                &task,
+                "AUTOMATIC_CONSULTATION_REQUESTED",
+                json!({"revision":0,"continuation_event":continuation}),
+            )?;
+            plan::accept_tx(
+                db,
+                &task,
+                "coordinator",
+                "next-plan",
+                &support::with_goal(&test_plan()),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(event_count(&store, &task, "CONSULTATION_REQUIRED"), 0);
 }
 
 #[test]
@@ -1910,7 +2079,8 @@ fn supplemental_review_can_start_its_first_repair_on_unchanged_files() {
             (test_plan().to_string(), &task))?;
         db.execute("INSERT INTO runtime_nodes VALUES (?,1,'work','worker-backend-dev','Work','[]','[\"src\"]','execution','completed','w1','{}')", [&task])?;
         let first = json!({"verdict":"INCOMPLETE","report_ref":"r1","project_digest":"a".repeat(64),
-            "not_covered":[{"item":"src/lib.rs","blocker":"tool_unavailable","reason":"read limit"}]});
+            "review_partial_coverage":true,"reviewer_verdict":"APPROVE",
+            "not_covered":[{"item":"src/lib.rs","blocker":"tool_unavailable","required_files":1,"reason":"read limit"}]});
         db.execute("INSERT INTO runtime_nodes VALUES (?,1,'_review_1','worker-code-reviewer','Review','[\"work\"]','[\"**\"]','review','completed','rv1',?)",
             (&task, first.to_string()))?;
         review::advance_tx(db, &task)?;
@@ -2146,13 +2316,21 @@ fn private_handoff_review_honors_only_the_selected_option_for_these_materials() 
         store.write(|db| {
             assert_eq!(domain::task_tx(db, &task)?.0, TaskState::Reviewing);
             review::advance_tx(db, &task)?;
-            let rerun: String = db.query_row(
-                "SELECT payload_json FROM runtime_events WHERE task_id=? AND type='REVIEW_RERUN'",
-                [&task], |row| row.get(0))?;
-            let rerun: Value = serde_json::from_str(&rerun)?;
-            assert!(rerun["items"].as_array().unwrap().contains(&json!("out/README.md")), "{case}");
-            assert_eq!(rerun["items"].as_array().unwrap().len(),
+            let owed = automatic::owed(db, &task)?.unwrap();
+            let gap = &owed.evidence["review_evidence_gap"];
+            assert_eq!(owed.evidence["strategy"], automatic::TECHNICAL_CONSULTATION);
+            assert!(gap["gaps"].as_array().unwrap().iter().any(|g| g["item"]=="out/README.md"), "{case}");
+            assert_eq!(gap["gaps"].as_array().unwrap().len(),
                 if selected == Some(1) { 1 } else { 2 }, "{case}");
+            assert_eq!(db.query_row("SELECT count(*) FROM runtime_events WHERE task_id=? AND type='REVIEW_RERUN'",
+                [&task], |row| row.get::<_,i64>(0))?, 0);
+            choose_strategy(db, &task, "reassign", "Collect independent read evidence for the outstanding handoff items on a permitted route.")?;
+            let selected_strategy = automatic::owed(db, &task)?.unwrap();
+            automatic::resume_tx(db, &task, selected_strategy.event)?.unwrap();
+            // The later independent review is a separate fixture for checking
+            // the owner's decision binding after recovery.
+            db.execute("UPDATE runtime_tasks SET state='REVIEWING',review_cycle=2 WHERE task_id=?", [&task])?;
+            db.execute("INSERT INTO runtime_nodes VALUES (?,1,'_review_2','worker-code-reviewer','Review','[]','[\"**\"]','review','pending',NULL,NULL)", [&task])?;
 
             let approval_digest = if case == "other_snapshot" { "b".repeat(64) } else { digest.clone() };
             let packet = if case == "other_purpose" {
@@ -2206,52 +2384,12 @@ fn private_handoff_review_honors_only_the_selected_option_for_these_materials() 
 }
 
 #[test]
-fn a_repeated_work_failure_defers_strategy_to_the_coordinator() {
-    let (_p, s, task, _) = start(true);
-    s.write(|db| {
-        domain::stop_tx(db, &task, "worker_failed")?;
-        let first = automatic::owed(db, &task)?.unwrap();
-        assert_eq!(first.evidence["strategy"], "repair");
-        automatic::resume_tx(db, &task, first.event)?.unwrap();
-        plan::accept_tx(
-            db,
-            &task,
-            "coordinator",
-            "first-repair",
-            &support::with_goal(&test_plan()),
-        )?;
-        domain::stop_tx(db, &task, "worker_failed")?;
-        let next = automatic::owed(db, &task)?.unwrap();
-        assert_eq!(next.evidence["strategy"], automatic::TECHNICAL_CONSULTATION);
-        assert_eq!(next.evidence["strategy_owner"], "coordinator");
-        assert!(next.evidence["available_recovery_strategies"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("repair")));
-        assert_eq!(next.evidence["switch_coordinator"], false);
-        assert!(automatic::resume_tx(db, &task, next.event)?.is_none());
-        assert!(!automatic::escalated(db, &task)?);
-        Ok(())
-    })
-    .unwrap();
-    assert_eq!(
-        event_count(&s, &task, "AUTOMATIC_CONSULTATION_REQUESTED"),
-        0
-    );
-    assert_eq!(support::count(&s, "pending_questions"), 0);
-}
-
-#[test]
 fn a_coordinator_strategy_is_authenticated_current_and_applied_without_a_fixed_order() {
     use automatic::{ConsultationAdmission, ConsultationDecision};
     use cortex_core::channels::{self, Principal};
     for chosen in ["repair", "consult", "reassign", "escalate_route"] {
         let (_p, s, task, _) = start(true);
         s.write(|db| {
-            domain::stop_tx(db,&task,"worker_failed")?;
-            let first=automatic::owed(db,&task)?.unwrap();
-            automatic::resume_tx(db,&task,first.event)?.unwrap();
-            plan::accept_tx(db,&task,"coordinator","first-repair",&support::with_goal(&test_plan()))?;
             domain::stop_tx(db,&task,"worker_failed")?;
             let next=automatic::owed(db,&task)?.unwrap();
             let ConsultationAdmission::Run(admission)=automatic::admit_consultation_tx(db,&task,next.event)? else { panic!("no decision admission") };
@@ -2274,7 +2412,7 @@ fn a_coordinator_strategy_is_authenticated_current_and_applied_without_a_fixed_o
             automatic::finish_consultation_tx(db,&task,next.event,ConsultationDecision::Retry)?;
             let selected=automatic::owed(db,&task)?.unwrap();
             assert_eq!(selected.evidence["strategy"],chosen);
-            assert_eq!(selected.evidence["switch_coordinator"],chosen=="reassign");
+            assert_eq!(selected.evidence["switch_coordinator"],false);
             assert_eq!(selected.evidence["strategy_owner"],"coordinator");
             assert!(selected.evidence["consultation_guidance"].as_str().unwrap().contains("prerequisite"));
             lifecycle::event_tx(db,&task,"ASSIGNMENT_CREATED",json!({"assignment_ref":"previous-failure","node":"work","revision":1}))?;
@@ -2303,10 +2441,6 @@ fn current_command_uncertainty_reconciles_once_without_a_second_consultation() {
     use lifecycle::effects::{assess, Purpose, Verdict};
     let (_p, store, task, _) = start(true);
     let stop = store.write(|db| {
-        domain::stop_tx(db,&task,"worker_failed")?;
-        let first = automatic::owed(db,&task)?.unwrap();
-        automatic::resume_tx(db,&task,first.event)?.unwrap();
-        plan::accept_tx(db,&task,"coordinator","first-repair",&support::with_goal(&test_plan()))?;
         domain::stop_tx(db,&task,"worker_failed")?;
         let stop = automatic::owed(db,&task)?.unwrap();
         db.execute("INSERT INTO runtime_requests VALUES (?,'key','agent','command_run','-',?)",

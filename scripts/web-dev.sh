@@ -62,6 +62,13 @@ CORTEX_WORKSPACE_CHANNEL=dev CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-2} timeout --k
   "$root/scripts/with-build-storage.sh" "$HOME/.cargo/bin/cargo" build --locked --offline -p workspace-service --bin workspace-service
 service="${CARGO_TARGET_DIR:-$root/target}/debug/workspace-service"
 [[ -x $service ]] || { echo "Service binary not found: $service" >&2; exit 1; }
+if ((seed)); then
+  # The seed writes format-14 history through the Core store (cortex-xtask webdev-sql).
+  CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-2} timeout --kill-after=5 600 \
+    "$root/scripts/with-build-storage.sh" "$HOME/.cargo/bin/cargo" build --locked --offline -p cortex-xtask
+  export WEBDEV_XTASK="${CARGO_TARGET_DIR:-$root/target}/debug/cortex-xtask"
+  [[ -x $WEBDEV_XTASK ]] || { echo "cortex-xtask binary not found: $WEBDEV_XTASK" >&2; exit 1; }
+fi
 # The disposable service roots must lie outside every checkout (the owner-root guards refuse
 # storage under a project) and keep the service socket path short: a `wd.` directory in the
 # caller's TMPDIR when that is outside Git, else in the user's cache. Never the system /tmp.

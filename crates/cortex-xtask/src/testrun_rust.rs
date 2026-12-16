@@ -1,4 +1,5 @@
 //! Bounded Rust test diagnostics derived from Cargo and libtest summaries.
+use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::process::{Command, ExitStatus, Stdio};
@@ -18,6 +19,54 @@ pub(super) struct Diagnostics {
     failed: Vec<String>,
     cargo_test_failed: bool,
     pub(super) witnesses: Witnesses,
+    pub(super) lifecycle: LifecyclePasses,
+}
+
+const RESTART_JOURNEYS: [&str; 5] = [
+    "question",
+    "question-batch",
+    "question-term",
+    "question-delayed-exit",
+    "question-fence",
+];
+
+#[derive(Default)]
+pub(super) struct LifecyclePasses(BTreeMap<String, u8>);
+
+impl LifecyclePasses {
+    fn observe(&mut self, line: &str) {
+        let test = line
+            .strip_prefix("test ")
+            .and_then(|line| line.strip_suffix(" ... ok"))
+            .filter(|name| valid_name(name));
+        let journey = line
+            .strip_prefix("restart journey ")
+            .and_then(|line| line.split_once(": "))
+            .filter(|(name, witness)| {
+                RESTART_JOURNEYS.contains(name)
+                    && witness
+                        .strip_suffix(" recovery decision(s), all from the journey's peer registry")
+                        .and_then(|count| count.parse::<u64>().ok())
+                        .is_some_and(|count| count > 0)
+            })
+            .map(|(name, _)| name);
+        let key = test
+            .map(|name| format!("test {name}"))
+            .or_else(|| journey.map(|name| format!("journey {name}")));
+        if let Some(key) = key {
+            if self.0.len() < 8192 || self.0.contains_key(&key) {
+                let count = self.0.entry(key).or_default();
+                *count = count.saturating_add(1);
+            }
+        }
+    }
+
+    pub(super) fn confirmed(&self) -> impl Iterator<Item = &str> {
+        self.0
+            .iter()
+            .filter(|(_, count)| **count == 1)
+            .map(|(key, _)| key.as_str())
+    }
 }
 
 fn valid_name(s: &str) -> bool {
@@ -125,6 +174,9 @@ impl Diagnostics {
             line
         };
         self.witnesses.observe(line);
+        if !from_stderr {
+            self.lifecycle.observe(line);
+        }
         if from_stderr {
             if line.starts_with("error: test failed, to rerun pass ") {
                 self.cargo_test_failed = true;
@@ -366,6 +418,31 @@ pub(super) fn run(command: &mut Command) -> io::Result<(ExitStatus, Diagnostics)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lifecycle_reuse_requires_unique_complete_success_lines_on_stdout() {
+        let mut diagnostics = Diagnostics::default();
+        for line in [
+            "test passed ... ok",
+            "test failed ... FAILED",
+            "test skipped ... ignored",
+            "test partial ... ok followed by noise",
+            "test duplicated ... ok",
+            "test duplicated ... ok",
+            "restart journey question: 1 recovery decision(s), all from the journey's peer registry",
+            "restart journey question-batch: 0 recovery decision(s), all from the journey's peer registry",
+            "restart journey question-fence: 2 recovery decision(s), all from the journey's peer registry",
+            "restart journey question-fence: 2 recovery decision(s), all from the journey's peer registry",
+            "worker question restart journeys passed: question, question-batch",
+        ] {
+            diagnostics.line(false, line);
+        }
+        diagnostics.line(true, "test stderr ... ok");
+        assert_eq!(
+            diagnostics.lifecycle.confirmed().collect::<Vec<_>>(),
+            ["journey question", "test passed"],
+        );
+    }
 
     #[test]
     fn extracts_names_only_from_standard_failure_summary() {

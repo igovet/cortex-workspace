@@ -20,6 +20,7 @@ mod result_scope;
 
 pub(super) enum TurnInput<'a> {
     Prompt(Cow<'a, str>),
+    Continuation(&'a str, &'a str),
     Guidance(Value),
     Settled(Turn),
 }
@@ -226,10 +227,6 @@ fn validate(r: &Value) -> CoreResult<()> {
 }
 /// Owner guidance is always framed as guidance, never as authority to expand scope.
 pub(super) fn guidance_prompt(message: &Value) -> String {
-    // A runtime note (an early check failure) is not owner guidance.
-    if message["runtime_note"] == true {
-        return message["text"].as_str().unwrap_or_default().to_owned();
-    }
     format!(
         "Owner guidance (not authority to expand scope): {}",
         message["text"].as_str().unwrap_or_default()
@@ -332,7 +329,7 @@ impl Runtime {
         execution_worker: bool,
     ) -> CoreResult<()> {
         loop {
-            let (prompt, delivery) = match input {
+            let (prompt, delivery, suffix) = match input {
                 TurnInput::Settled(turn) => {
                     if driver.worker_refused() {
                         return Ok(());
@@ -348,10 +345,14 @@ impl Runtime {
                     input = TurnInput::Prompt(prompt.into());
                     continue;
                 }
-                TurnInput::Prompt(prompt) => (prompt, None),
-                TurnInput::Guidance(message) => (guidance_prompt(&message).into(), Some(message)),
+                TurnInput::Prompt(prompt) => (prompt, None, None),
+                TurnInput::Continuation(text, suffix) => (text.into(), None, Some(suffix)),
+                TurnInput::Guidance(message) => (guidance_prompt(&message).into(), Some(message), None),
             };
             let pending = async {
+                if let Some(suffix) = suffix {
+                    return driver.prompt_continuation(&prompt, suffix).await;
+                }
                 match &delivery {
                     Some(_) => driver.prompt_owner_guidance(&prompt).await,
                     None => driver.prompt(&prompt).await,
@@ -1193,6 +1194,105 @@ pub(crate) fn project_board_owner_fields_on(
     Ok(())
 }
 
+pub(crate) fn project_board_owner_fields_file(
+    rows: &[Value],
+    facts: &cortex_core::projections::FileCardFacts,
+    product: &mut Value,
+) -> CoreResult<()> {
+    let mut ordinals = Vec::new();
+    for row in rows {
+        let draft = row["task_id"]
+            .as_str()
+            .ok_or(CoreError::Refused("unsupported_storage"))?;
+        let options = &row["draft_options"];
+        let runtime = row["runtime_task_id"].as_str();
+        let runtime_events = || {
+            runtime
+                .into_iter()
+                .flat_map(|task| facts.rows("runtime_events", task))
+        };
+        let settings = runtime_events()
+            .filter(|event| event["type"] == "NATIVE_TASK_SETTINGS")
+            .max_by_key(|event| event["id"].as_i64())
+            .map(board_event_payload)
+            .transpose()?
+            .map(|mut payload| payload["settings"].take())
+            .or_else(|| {
+                (options["settingsPresent"] == true).then(|| options["settings"].clone())
+            });
+        let title = options["title"].as_str();
+        if !options["title"].is_null() && title.is_none() {
+            return Err(CoreError::Refused("unsupported_storage"));
+        }
+        let record = &mut product["tasks"][draft];
+        if runtime.is_some() || settings.is_some() || title.is_some() {
+            if !record.is_object() {
+                *record = json!({});
+            }
+            if let Some(settings) = settings {
+                record["settings"] = settings;
+            }
+            if runtime.is_some() {
+                let access = runtime_events()
+                    .filter(|event| {
+                        matches!(
+                            event["type"].as_str(),
+                            Some("NATIVE_ACCESS_INITIALIZED" | "NATIVE_ACCESS_SWITCHED")
+                        )
+                    })
+                    .max_by_key(|event| event["id"].as_i64())
+                    .map(board_event_payload)
+                    .transpose()?;
+                let mode = access
+                    .as_ref()
+                    .and_then(|event| event["mode"].as_str())
+                    .unwrap_or_default();
+                if !record["settings"].is_object() {
+                    record["settings"] = json!({"language":"auto"});
+                }
+                record["settings"]["mode"] = json!(cortex_core::access::normalize(mode));
+            }
+            if let Some(settings) = record["settings"].as_object_mut() {
+                settings.entry("model").or_insert_with(|| json!(""));
+                settings.entry("effort").or_insert_with(|| json!(""));
+            }
+            if let Some(title) = title {
+                record["title"] = json!(title);
+                record["titleState"] = json!("user");
+            }
+        }
+        let version = &record["acceptance"]["version"];
+        if let Some(version) = version
+            .as_str()
+            .and_then(|value| value.parse::<i64>().ok())
+            .or_else(|| version.as_i64())
+            .filter(|_| runtime.is_some())
+        {
+            let mut count = 0u64;
+            for event in runtime_events().filter(|event| {
+                event["type"] == "TASK_STATE_CHANGED"
+                    && event["id"].as_i64().is_some_and(|id| id <= version)
+            }) {
+                let payload = board_event_payload(event)?;
+                if payload["state"] == "COMPLETED" && payload["previous"] != "COMPLETED" {
+                    count += 1;
+                }
+            }
+            ordinals.push((draft.to_owned(), count.max(1)));
+        }
+    }
+    apply_accepted_result_numbers(product, ordinals);
+    Ok(())
+}
+
+fn board_event_payload(event: &Value) -> CoreResult<Value> {
+    Ok(serde_json::from_str(
+        event["payload_json"]
+            .as_str()
+            .ok_or(CoreError::Refused("unsupported_storage"))?,
+    )?)
+}
+
 fn project_owner_fields_on(
     db: &rusqlite::Connection,
     project: &str,
@@ -1487,6 +1587,33 @@ fn at_dependency_checkpoint(
 ) -> bool {
     shown == "unknown" && !historical && parked.contains(id)
 }
+/// Bind owner interruption to the retired attempt. A later pause of another
+/// attempt, or a separately recorded worker result, cannot replace its outcome.
+fn worker_paused_by_owner(
+    db: &rusqlite::Connection,
+    task: &str,
+    assignment: &str,
+    attempt: &str,
+) -> CoreResult<bool> {
+    Ok(db.query_row(
+        "SELECT count(*)=1
+           AND min(json_extract(payload_json,'$.failure_class'))='owner_paused'
+         FROM runtime_events
+         WHERE task_id=?1 AND actor='runtime' AND json_valid(payload_json)
+           AND json_extract(payload_json,'$.assignment_ref')=?2
+           AND type='ATTEMPT_ENDED' AND json_extract(payload_json,'$.attempt')=?3
+           AND NOT EXISTS (
+               SELECT 1 FROM runtime_events result WHERE result.task_id=?1 AND result.actor='runtime'
+                 AND result.type IN ('WORKER_FAILED','WORKER_COMPLETED') AND json_valid(result.payload_json)
+                 AND json_extract(result.payload_json,'$.assignment_ref')=?2
+                 AND json_extract(result.payload_json,'$.attempt_id')=?3
+                 AND (result.type='WORKER_COMPLETED'
+                      OR json_extract(result.payload_json,'$.failure_class') IS NOT 'owner_paused'))",
+        (task, assignment, attempt),
+        |row| row.get::<_, Option<bool>>(0),
+    )?.unwrap_or(false))
+}
+
 pub(super) fn worker_status(node: &str, process: &str, task_state: &str) -> &'static str {
     match (node, process) {
         ("running", "ready" | "starting") => "working",
@@ -1509,9 +1636,6 @@ pub(super) fn worker_status(node: &str, process: &str, task_state: &str) -> &'st
 /// A finished result's identity is its Python-parity review identity (Python
 /// `result_projection`: version = the task's latest event), which Accept, owner
 /// reruns and the presented result share. Without one, the check identity stays.
-/// How long a deferring presentation read (`defer`) waits for the folder observation
-/// before it answers with pending review facts (`pending_reviews`).
-pub(crate) const OBSERVATION_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
 /// Why Accept is off while the folder observation of a deferring read is still running.
 pub(crate) const CHECKING_REASON: &str = "Checking the result against the project\u{2026}";
 /// The completed results of a deferring read whose folder observation has not finished:
@@ -1661,7 +1785,12 @@ impl Runtime {
         Ok(facts["workers"].clone())
     }
     /// Read the current plan of exactly one task in this registered project.
-    pub(crate) async fn owner_plan(&self, project: &str, params: Value) -> CoreResult<Value> {
+    pub(crate) async fn owner_plan(
+        &self,
+        project: &str,
+        registered_root: std::path::PathBuf,
+        params: Value,
+    ) -> CoreResult<Value> {
         let before = params
             .get("historyCursor")
             .filter(|cursor| !cursor.is_null())
@@ -1675,7 +1804,8 @@ impl Runtime {
         let task_id = text(&params, "taskId")?.to_owned();
         let project = project.to_owned();
         let root = self.host.root.clone();
-        recv(self.host.executor.read(move |db| {
+        recv(self.host.executor.read_store(move |store| {
+            store.read_live_bound(crate::native_runtime::key(&registered_root)?, |db| {
             let task: Option<String> = db.query_row(
                 "SELECT e.runtime_task_id FROM workspace_tasks t
                  JOIN workspace_projects p ON p.project_id=t.project_id
@@ -1688,6 +1818,7 @@ impl Runtime {
                 "SELECT revision,(SELECT max(json_extract(payload_json,'$.revision')) FROM runtime_events WHERE task_id=runtime_tasks.task_id AND type='TASK_REOPENED'),plan_json FROM runtime_tasks WHERE task_id=?",
                 [&task], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
             plan_view::read(db, &task, revision, reopened, plan.as_deref(), false, before)
+            })
         })?).await
     }
 
@@ -1938,9 +2069,14 @@ impl Runtime {
                 // for the coordinator to resolve the prerequisite. That is a wait, not an unconfirmed state.
                 let parked: std::collections::HashSet<String> = cortex_core::lifecycle::waits::projection_tx(db, &task)?
                     .into_iter()
-                    .filter(|w| w["kind"] == "dependency" && w["status"] == "parked")
+                    .filter(|w| w["kind"] == "dependency" && w["status"] == "parked" && w["revision"] == current_revision)
                     .filter_map(|w| w["assignment_ref"].as_str().map(str::to_owned))
                     .collect();
+                let confirmed_workers = if parked.is_empty() {
+                    None
+                } else {
+                    Some(cortex_core::projections::dependency_wait_workers(db, &task, &state, current_revision)?)
+                };
                 let roster = nodes.iter().filter_map(|n| Some((n.0.as_str(), n.8.as_deref()?))).collect::<Vec<_>>();
                 let refusal_summaries = worker_refusal_summaries(db, &task, &roster)?;
                 let routes = worker_routes(db, &task, &roster)?;
@@ -2171,14 +2307,22 @@ impl Runtime {
                         if info.is_empty() { Value::Null } else { Value::Object(info) }
                     } else { Value::Null };
                     let route = attempt.as_ref().and_then(|a| routes.get(&(id.clone(), a.clone())));
-                    let live = matches!(process.as_str(), "ready" | "starting");
+                    let owner_paused = matches!(status.as_str(), "cancelled" | "failed")
+                        && attempt.as_deref().map(|attempt| worker_paused_by_owner(db, &task, &id, attempt))
+                            .transpose()?.unwrap_or(false);
+                    let status = if owner_paused { "cancelled" } else { status.as_str() };
+                    let mut shown = worker_status(status,&process,&state);
+                    let at_checkpoint = at_dependency_checkpoint(shown, historical, &parked, &id);
+                    if at_checkpoint {
+                        shown = "pending";
+                    } else if shown == "working" && confirmed_workers.as_ref().is_some_and(|ids| !ids.contains(&id)) {
+                        shown = "unknown";
+                    }
+                    let process_live = matches!(process.as_str(), "ready" | "starting");
                     let (elapsed, running_since) = crate::notifier::progress::attempt_elapsed(
-                        started, if live {None} else {updated}, live);
+                        started, if process_live {None} else {updated}, process_live && shown == "working");
                     let tokens = attempt.as_ref().and_then(|a| usage.get(a)).copied()
                         .and_then(crate::notifier::progress::visible_tokens);
-                    let mut shown = worker_status(&status,&process,&state);
-                    let at_checkpoint = at_dependency_checkpoint(shown, historical, &parked, &id);
-                    if at_checkpoint {shown = "pending";}
                     workers.push(json!({"id":id,"taskId":draft,"executionId":execution,"role":role.trim_start_matches("worker-"),
                         "status":shown,
                         "lane":if role.contains("review"){"review"}else{"execution"},"goal":goal,"now":null,
@@ -2210,7 +2354,7 @@ impl Runtime {
                              AND json_extract(payload_json,'$.assignment_ref')=? ORDER BY id DESC LIMIT 1",
                             (&task, &id), |r| r.get(0),
                         ).optional()?;
-                        let ended=if let Some(reason) = coordinator_reason {
+                        let ended=if owner_paused {Some("stopped_by_owner")} else if let Some(reason) = coordinator_reason {
                             worker["stopReason"]=json!(reason);
                             if process=="ambiguous" {worker["stopUnconfirmed"]=json!(true);}
                             Some("stopped_by_coordinator")
@@ -2267,20 +2411,13 @@ impl Runtime {
                 })
             });
             let current = match observation {
-                // A deferring read waits for the folder observation only briefly. A result's
-                // own record (summary, version, runtime checks) is shown at once; what
-                // depends on the folder (Accept, staleness, the review notes) is pending
-                // until the read that follows, never computed from a missing observation.
-                Some(mut started) if defer => {
-                    match tokio::time::timeout(OBSERVATION_WAIT, &mut started).await {
-                        Ok(observed) => observed.ok().and_then(|observed| observed.ok()),
-                        Err(_) => {
-                            drop(started);
-                            pending_reviews(&mut facts, &completed);
-                            fit_scoped_facts(&mut facts, scoped)?;
-                            return Ok(facts);
-                        }
-                    }
+                // A first read uses an observation only if it is already ready.
+                // The settling read still checks the folder before offering Accept.
+                Some(started) if defer && !started.is_finished() => {
+                    drop(started);
+                    pending_reviews(&mut facts, &completed);
+                    fit_scoped_facts(&mut facts, scoped)?;
+                    return Ok(facts);
                 }
                 Some(started) => started.await.ok().and_then(|observed| observed.ok()),
                 None => native_effects::observe_digest(self.host.root.clone())
@@ -3292,6 +3429,28 @@ mod tests {
     }
 
     #[test]
+    fn owner_pause_does_not_replace_a_different_attempt_or_a_worker_result() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            r#"CREATE TABLE runtime_events(task_id,type,actor,payload_json);
+            INSERT INTO runtime_events VALUES
+              ('task','ATTEMPT_ENDED','runtime','{"assignment_ref":"worker","attempt":"paused","failure_class":"owner_paused"}'),
+              ('task','WORKER_FAILED','runtime','{"assignment_ref":"worker","attempt_id":"paused","failure_class":"owner_paused"}'),
+              ('task','ATTEMPT_ENDED','runtime','{"assignment_ref":"worker","attempt":"failed","failure_class":"worker_lost"}');"#,
+        )
+        .unwrap();
+        assert!(worker_paused_by_owner(&db, "task", "worker", "paused").unwrap());
+        assert!(!worker_paused_by_owner(&db, "task", "worker", "failed").unwrap());
+        assert!(!worker_paused_by_owner(&db, "task", "other", "paused").unwrap());
+        db.execute_batch(
+            r#"INSERT INTO runtime_events VALUES
+              ('task','WORKER_FAILED','runtime','{"assignment_ref":"worker","attempt_id":"paused","result":{}}');"#,
+        )
+        .unwrap();
+        assert!(!worker_paused_by_owner(&db, "task", "worker", "paused").unwrap());
+    }
+
+    #[test]
     fn verification_run_pages_are_scoped_and_bounded() {
         let mut commands: Vec<Value> = (1..=51)
             .map(|n| {
@@ -4215,7 +4374,8 @@ impl NativeHost {
         verification::check_shutdown()?;
         let intent = run.as_ref().map(|(intent, _)| intent.clone());
         let shared = crate::native_shared_verification::selection(argv)?;
-        let live_checkout = shared.is_none();
+        let isolated_inputs = intent.as_ref().and_then(|i| i.isolated_inputs.as_ref());
+        let live_checkout = shared.is_none() && isolated_inputs.is_none();
         let checkout = self.execution_checkout(task, owner).await?;
         if let Some(intent) = &intent {
             intent.check_checkout(&checkout, owner.epoch)?;
@@ -4340,7 +4500,9 @@ impl NativeHost {
                 return Err(error);
             }
         };
-        let result = if let Some(spec) = shared {
+        let result = if let Some(inputs) = isolated_inputs {
+            verification::isolated::verify(&root, argv, inputs, receiver).await
+        } else if let Some(spec) = shared {
             let expected = intent.as_ref().map_or(before.as_deref(), |intent| {
                 intent.checkout_digest.as_deref()
             });
@@ -4443,13 +4605,30 @@ impl NativeHost {
                 if current.path() == root
                     && current.evidence(owner.epoch) == checkout.evidence(owner.epoch) =>
             {
-                native_effects::observe(root).await
+                native_effects::observe(root.clone()).await
             }
             Ok(_) => Err(CoreError::Refused("worktree_binding_invalid")),
             Err(e) => Err(e),
         };
         match fresh {
-            Ok(fresh) => {
+            Ok(mut fresh) => {
+                // The copy records its input, not a whole-checkout source digest.
+                // Bind the owner receipt only after witnessing that input again.
+                let isolated_matches = isolated_inputs.is_some()
+                    && receipt["observation"]["output_truncated"] == false
+                    && crate::native_change_set::bind_task_files(
+                        &self.executor,
+                        &root,
+                        task,
+                        &mut fresh,
+                    )
+                    .await
+                    .is_ok()
+                    && lifecycle::completion::isolated_file_matches(
+                        argv,
+                        &fresh,
+                        &receipt["source_evidence"],
+                    );
                 let observed = (!fresh.incomplete && !fresh.metadata_only && !fresh.cap_reached)
                     .then_some(fresh.project_digest)
                     .flatten();
@@ -4476,7 +4655,9 @@ impl NativeHost {
                 if before.is_some()
                     && before == observed
                     && (live_checkout
-                        || receipt["source_evidence"]["source_digest"] == json!(observed))
+                        || isolated_matches
+                        || (isolated_inputs.is_none()
+                            && receipt["source_evidence"]["source_digest"] == json!(observed)))
                 {
                     receipt["rerun_checkout_digest"] = json!(observed);
                 }

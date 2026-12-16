@@ -14,7 +14,8 @@ use crate::{
     },
     CoreError, CoreResult, TaskState,
 };
-use rusqlite::Transaction;
+use rusqlite::{Connection, OptionalExtension, Transaction};
+use serde_json::Value;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum RetryBatch {
@@ -124,4 +125,34 @@ pub fn retry_stopped_workers_tx(
         preserved_wait,
         restart_question,
     })
+}
+
+/// The failure record must still identify the exact current failed node.
+pub(super) fn coordinator_recovery(
+    db: &Connection,
+    task: &str,
+    revision: i64,
+    stage: &str,
+) -> CoreResult<Option<Value>> {
+    let payload: Option<String> = db.query_row(
+        "SELECT e.payload_json FROM runtime_events e JOIN runtime_nodes n ON n.task_id=e.task_id
+           AND n.assignment_ref=json_extract(e.payload_json,'$.assignment_ref')
+         WHERE e.task_id=? AND n.revision=? AND n.stage=? AND n.status='failed'
+           AND e.type='WORKER_FAILED' AND e.actor='runtime'
+           AND json_extract(e.payload_json,'$.coordinator_recovery')=1
+         ORDER BY e.id DESC LIMIT 1",
+        (task, revision, stage),
+        |row| row.get(0),
+    ).optional()?;
+    let Some(raw) = payload else { return Ok(None) };
+    let mut failure: Value = serde_json::from_str(&raw)?;
+    if failure["cause"] == "native_task_interrupted" && failure["failure_class"] == "runtime_restart" {
+        if let (Some(assignment), Some(attempt)) = (failure["assignment_ref"].as_str(), failure["attempt_id"].as_str()) {
+            if let Some(evidence) = retry::interrupted_by_owner(db, task, assignment, attempt)? {
+                retry::apply_owner_pause(&mut failure, evidence);
+                failure["reason"] = Value::from("owner_paused");
+            }
+        }
+    }
+    Ok(Some(failure))
 }

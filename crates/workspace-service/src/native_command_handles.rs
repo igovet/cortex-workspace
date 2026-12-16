@@ -8,7 +8,7 @@ use cortex_core::{
     access,
     channels::{self, Credential, Identity},
     lifecycle,
-    store::executor::StoreExecutor,
+    store::{executor::StoreExecutor, CommandObservationEvent, FileRecordedExit},
     CoreError, CoreResult, Store,
 };
 use serde_json::{json, Value};
@@ -531,6 +531,23 @@ pub(super) fn settle(
     changes: Option<Value>,
     work_set: Option<(&str, &[String], &str, &str)>,
 ) -> CoreResult<Value> {
+    settle_observed(
+        store, task, actor, key, h, status, revision, changes, work_set, false,
+    )
+}
+
+fn settle_observed(
+    store: &Store,
+    task: &str,
+    actor: &str,
+    key: &str,
+    h: &Value,
+    status: &Value,
+    revision: Option<String>,
+    changes: Option<Value>,
+    work_set: Option<(&str, &[String], &str, &str)>,
+    live: bool,
+) -> CoreResult<Value> {
     let settle_started = std::time::Instant::now();
     let dir = directory(store, task);
     let filename = leaf(h, "output")?;
@@ -649,7 +666,69 @@ pub(super) fn settle(
     }
     let prepared_ms = settle_started.elapsed().as_millis() as u64;
     let write_requested = std::time::Instant::now();
-    let result = store.write(|db|{
+    let observe_finish = |commit_wait_ms| {
+        let mut observation = value.clone();
+        observation.as_object_mut().unwrap().remove("output");
+        // Diagnosis only (kept out of the reply): how long the payload ran, in ms.
+        if let Some(ms) = status["process_ms"].as_u64() {
+            observation["timings"] = json!({"process_ms":ms});
+        }
+        // Per-call phase timers (ms): admission, permission, supervisor start, process
+        // wait, change listing, store queue and commit wait. Numbers under fixed names
+        // only, at most `PHASE_LIMIT`, kept on the event for diagnosing stalls.
+        let mut phase_ms = phase_timings(&status["phase_ms"]);
+        phase_ms.insert("settle_prepare_ms".into(), json!(prepared_ms));
+        phase_ms.insert("commit_wait_ms".into(), json!(commit_wait_ms));
+        if !observation["timings"].is_object() {
+            observation["timings"] = json!({});
+        }
+        for (k, v) in phase_ms {
+            observation["timings"][k] = v;
+        }
+        // Which deliverable paths changed while it ran (`native_change_set`). A run
+        // settled without its listings (recovered after a restart) has no record
+        // unless it was read-only.
+        let changes = changes.clone().unwrap_or_else(|| {
+            if h["profile"] == "read_only"
+                || h["profile"] == crate::native_command_sandbox::CODEX_SCRATCH
+                || h["profile"] == crate::native_command_sandbox::WORKTREE_READ_ONLY
+            {
+                crate::native_change_set::unchanged("read_only")
+            } else {
+                crate::native_change_set::incomplete("settled_without_listing")
+            }
+        });
+        crate::native_change_set::add(&mut observation, &changes);
+        observation
+    };
+    let direct = live
+        && h["profile"] == "read_only"
+        && h["checkout"].is_null()
+        && h["work_set"].is_null()
+        && current
+        && work_set.is_none()
+        && status["work_set_observation"].is_null()
+        && !outside
+        && late.is_none()
+        && value["complete"] == true
+        && signal.is_none()
+        && store.commit_exited_command_receipt(cortex_core::store::ExitedReceipt {
+            task,
+            channel: actor,
+            request: key,
+            handle: h,
+            receipt: &value,
+            observation: &observe_finish(write_requested.elapsed().as_millis() as u64),
+            sha256: &fingerprints.sha256,
+            size,
+            blocks: fingerprints.blocks(),
+            created_at: &cortex_core::now(),
+        })?;
+    let result = if direct {
+        value.clone()
+    } else {
+        store.write(|db|{
+
         let commit_wait_ms = write_requested.elapsed().as_millis() as u64;
         let raw:String=db.query_row("SELECT result_json FROM runtime_requests WHERE task_id=? AND actor=? AND request_key=?",
             (task,actor,key),|r|r.get(0))?;
@@ -685,23 +764,7 @@ pub(super) fn settle(
         }
         db.execute("UPDATE runtime_requests SET result_json=? WHERE task_id=? AND actor=? AND request_key=?",
             (receipt.to_string(),task,actor,key))?;
-        let mut observation=value.clone();observation.as_object_mut().unwrap().remove("output");
-        // Diagnosis only (kept out of the reply): how long the payload ran, in ms.
-        if let Some(ms)=status["process_ms"].as_u64() {observation["timings"]=json!({"process_ms":ms});}
-        // Per-call phase timers (ms): admission, permission, supervisor start, process
-        // wait, change listing, store queue and commit wait. Numbers under fixed names
-        // only, at most `PHASE_LIMIT`, kept on the event for diagnosing stalls.
-        let mut phase_ms=phase_timings(&status["phase_ms"]);
-        phase_ms.insert("settle_prepare_ms".into(),json!(prepared_ms));
-        phase_ms.insert("commit_wait_ms".into(),json!(commit_wait_ms));
-        if !observation["timings"].is_object() {observation["timings"]=json!({});}
-        for (k,v) in phase_ms {observation["timings"][k]=v;}
-        // Which deliverable paths changed while it ran (`native_change_set`). A run
-        // settled without its listings (recovered after a restart) has no record
-        // unless it was read-only.
-        let changes=changes.clone().unwrap_or_else(|| if h["profile"]=="read_only" || h["profile"]==crate::native_command_sandbox::CODEX_SCRATCH || h["profile"]==crate::native_command_sandbox::WORKTREE_READ_ONLY {crate::native_change_set::unchanged("read_only")}
-            else {crate::native_change_set::incomplete("settled_without_listing")});
-        crate::native_change_set::add(&mut observation,&changes);
+        let observation = observe_finish(commit_wait_ms);
         lifecycle::event_tx(db,task,"NATIVE_COMMAND_FINISHED",json!({"receipt":{
             "channel_id":actor,"request_key":key,
             "tool_call_ref":h["reference"],"argv":value["argv"],"observation":observation}}))?;
@@ -730,8 +793,9 @@ pub(super) fn settle(
         }
         crate::owner_command_output::coordinator_marker(db, task, actor, reference,
             if value["complete"] == true && code == Some(0) {"completed"} else {"failed"})?;
-        Ok(value)
-    })?;
+        Ok(value.clone())
+    })?
+    };
     if outside && late.is_none() {
         let _ = std::fs::remove_file(dir.join(leaf(h, "late")?));
     }
@@ -759,6 +823,11 @@ pub(super) fn phase_timings(raw: &Value) -> serde_json::Map<String, Value> {
     out
 }
 fn unknown(store: &Store, task: &str, h: &Value) -> CoreResult<()> {
+    if let Some(reference) = h["reference"].as_str() {
+        if store.record_unknown_command(task, reference, &h["identity"])? {
+            return Ok(());
+        }
+    }
     store.write(|db| {
         let seen: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=?
@@ -827,6 +896,7 @@ pub(super) async fn execute(
     mut permit: crate::native_resources::Permit,
     fence: Option<crate::native_resources::CommandFence>,
     wire_cancel: Option<cortex_engine::broker::CommandRequest>,
+    park: Option<Arc<native_commands::Park>>,
     mut phases: serde_json::Map<String, Value>,
 ) -> CoreResult<Value> {
     let launch = crate::native_change_set::Launch::default();
@@ -1042,9 +1112,13 @@ pub(super) async fn execute(
             let launch_fence = fence.clone();
             if let Some(fence) = &fence {
                 permit = crate::native_resources::command_channel(
-                    &ex, &i, &argv, &placement, child.id(), wire_cancel.clone(), None,
+                    &ex, &i, &argv, &placement, child.id(), wire_cancel.clone(),
+                    park.as_ref().map(|p| (p.cancel.subscribe(), p.origin.clone())),
                     || fence.check(&ex, &c),
                 ).await?;
+            }
+            if let Some(park) = &park {
+                park.admitted().await?;
             }
             recv(ex.publication(move |store| {
                 if let Some(binding) = &launch_checkout {
@@ -1064,7 +1138,7 @@ pub(super) async fn execute(
                     authority.check(db, &current)?;
                 }
                 // A receipt the runtime already settled (its call was lost) never launches.
-                let bound = db.execute("UPDATE runtime_requests SET result_json=json_set(result_json,'$.handle',json(?))
+                let bound = db.execute("UPDATE runtime_requests SET result_json=json_set(json_remove(result_json,'$.launch_phase'),'$.handle',json(?))
                     WHERE task_id=? AND actor=? AND request_key=? AND operation=?
                     AND json_extract(result_json,'$.tool_call_ref')=?
                     AND json_extract(result_json,'$.settled') IS NOT 1",
@@ -1082,8 +1156,13 @@ pub(super) async fn execute(
             // The payload may run from here on: a "before" observation still running is
             // checked against this instant.
             crate::native_resources::check_wire_launch(wire_cancel.as_ref())?;
+            if let Some(park) = &park {
+                if *park.cancel.borrow() {
+                    return Err(CoreError::Refused(requested_stop(&park.origin).code()));
+                }
+            }
             launch.released();
-            input.write_all(b"go\n").await?;
+            input.write_all(supervisor::release_message(wire_cancel.as_ref()).as_bytes()).await?;
             permit.released();
             break observed_work_set;
         }
@@ -1167,9 +1246,17 @@ pub(super) async fn execute(
         handle: h.clone(),
     };
     let unknown_task = i.task.clone();
-    let (cancel, mut cancelled) = watch::channel(false);
+    let (cancel, stop_origin) = park.as_ref().map_or_else(
+        || {
+            (
+                watch::channel(false).0,
+                crate::native_owner_controls::StopOrigin::default(),
+            )
+        },
+        |park| (park.cancel.clone(), park.origin.clone()),
+    );
+    let mut cancelled = cancel.subscribe();
     let (done, finished) = watch::channel(false);
-    let stop_origin = crate::native_owner_controls::StopOrigin::default();
     running.lock().await.insert(
         reference.clone(),
         crate::native_owner_controls::RunningCommand {
@@ -1318,7 +1405,7 @@ pub(super) async fn execute(
             recv(ex.publication(move |s| {
                 let mut status = status;
                 status["phase_ms"]["settle_queue_ms"] = json!(queued.elapsed().as_millis() as u64);
-                settle(
+                settle_observed(
                     s,
                     &task,
                     &actor,
@@ -1330,6 +1417,7 @@ pub(super) async fn execute(
                     work_set
                         .as_ref()
                         .map(|(a, p, s, e)| (a.as_str(), p.as_slice(), s.as_str(), e.as_str())),
+                    true,
                 )
             })?)
             .await
@@ -1377,11 +1465,15 @@ pub(super) async fn execute(
                 let identity =
                     store.read(|db| channels::authenticate(db, &c.channel_id, c.secret(), true))?;
                 let mut response = status(store, &identity.task, &c.channel_id, &pending_reference)?;
-                if identity.assignment.is_some() && response["structuredContent"]["settled"] == false {
+                if !wire_cancel.as_ref().is_some_and(|request| request.parked())
+                    && identity.assignment.is_some() && response["structuredContent"]["settled"] == false {
                     // A command can finish before the worker ends its turn. Remember
                     // which worker actually received a pending reply in this turn.
-                    store.write(|db| lifecycle::event_tx(db, &identity.task, "NATIVE_COMMAND_PENDING_REPLY",
-                        json!({"ref":pending_reference,"channel_id":c.channel_id,"attempt":identity.attempt})))?;
+                    store.append_command_observation(
+                        &identity.task,
+                        CommandObservationEvent::PendingReply,
+                        json!({"ref":pending_reference,"channel_id":c.channel_id,"attempt":identity.attempt}),
+                    )?;
                     if suggest_wait && operation == "command_run" {
                         native_commands::suggest_wait(&mut response["structuredContent"], &pending_reference)?;
                         response["content"][0]["text"] = json!(response["structuredContent"].to_string());
@@ -1394,6 +1486,17 @@ pub(super) async fn execute(
     }
 }
 pub(super) fn public_status(store: &Store, task: &str, record: &Value) -> CoreResult<Value> {
+    public_status_with_recovery(store, task, record, |reference| {
+        store.command_recovered_unknown(task, reference)
+    })
+}
+
+fn public_status_with_recovery(
+    store: &Store,
+    task: &str,
+    record: &Value,
+    recovered: impl FnOnce(&str) -> CoreResult<bool>,
+) -> CoreResult<Value> {
     if record["settled"] == true {
         let mut value = record.clone();
         value
@@ -1410,10 +1513,13 @@ pub(super) fn public_status(store: &Store, task: &str, record: &Value) -> CoreRe
             "complete":false,"settled":false,"launched":false,"queued_for":"launch_admission"}),
         );
     }
-    if !h.is_object() || h["reference"] != record["tool_call_ref"] {
+    let Some(reference) = h["reference"]
+        .as_str()
+        .filter(|reference| h.is_object() && record["tool_call_ref"] == *reference)
+    else {
         return Err(CoreError::Refused("command_outcome_unknown"));
-    }
-    if store.read(|db| Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=? AND type='NATIVE_COMMAND_RECOVERED' AND json_extract(payload_json,'$.ref')=? AND json_extract(payload_json,'$.handle_state')='unknown')",(task,h["reference"].as_str()),|r| r.get::<_,bool>(0))?))? {
+    };
+    if recovered(reference)? {
         return Err(CoreError::Refused("command_outcome_unknown"));
     }
     let status = observe(&directory(store, task), h)
@@ -1430,9 +1536,9 @@ pub(super) fn status(
     channel: &str,
     reference: &str,
 ) -> CoreResult<Value> {
-    let row = store
-        .read(|db| lifecycle::waits::command_receipt(db, task, channel, reference))?
-        .filter(|row| {
+    let (row, recovery) = store
+        .read_command_status(task, channel, reference)?
+        .filter(|(row, _)| {
             row.operation != "outside_command"
                 || row.record["settled"] == true
                 || row.record["wait_supported"] == true
@@ -1445,9 +1551,7 @@ pub(super) fn status(
         return Ok(receipt["reply"].clone());
     }
     if receipt["wait_supported"] == true && receipt["settled"] != true {
-        if let Some(unknown) = store.read(|db| {
-            lifecycle::waits::recovered_command_outcome(db, task, reference, &row.operation)
-        })? {
+        if let Some(unknown) = recovery {
             return Ok(crate::native_sources::reply(unknown));
         }
         // The host monitor owns the process; a PID or an absent in-memory entry
@@ -1457,18 +1561,14 @@ pub(super) fn status(
             "complete":false,"settled":false,"wait_supported":true}),
         ));
     }
-    public_status(store, task, &receipt).map(crate::native_sources::reply)
+    public_status_with_recovery(store, task, &receipt, |_| Ok(recovery.is_some()))
+        .map(crate::native_sources::reply)
 }
 
 pub(super) async fn recover(runtime: &crate::native_runtime::Runtime) -> CoreResult<()> {
     let ex = runtime.host.executor.clone();
     let running = runtime.host.commands.clone();
-    let rows=recv(ex.publication(|s|s.read(|db|Ok(db.prepare(
-        "SELECT task_id,actor,request_key,result_json FROM runtime_requests
-         WHERE operation IN ('command_run','outside_command','project_git') AND (operation!='project_git' OR json_type(result_json,'$.checkout')='object')
-         AND json_extract(result_json,'$.settled') IS NOT 1 AND json_type(result_json,'$.handle')='object'")?
-        .query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?)))?
-        .collect::<Result<Vec<_>,_>>()?)))?).await?;
+    let rows = recv(ex.publication(Store::pending_command_handles)?).await?;
     for (task, actor, key, raw) in rows {
         let intent: Value = serde_json::from_str(&raw)?;
         let h = intent["handle"].clone();
@@ -1514,6 +1614,7 @@ pub(super) async fn recover(runtime: &crate::native_runtime::Runtime) -> CoreRes
         runtime.spawn_recovery(async move {
             let mut confirmed=false;
             let mut recorded: Option<Option<Value>> = None;
+            let policy = Arc::new(std::sync::Mutex::new(cortex_core::store::CommandPolicyWatch::default()));
             loop {
                 let t=task.clone();let handle=h.clone();let a=actor.clone();let k=key.clone();
                 let requested = if *cancelled.borrow() {
@@ -1534,6 +1635,7 @@ pub(super) async fn recover(runtime: &crate::native_runtime::Runtime) -> CoreRes
                     }
                 }
                 let changes=recorded.clone().flatten();
+                let policy = policy.clone();
                 let receiver=ex.publication(move|s|{
                     let dir=directory(s,&t);
                     match observe(&dir,&handle) {
@@ -1543,13 +1645,11 @@ pub(super) async fn recover(runtime: &crate::native_runtime::Runtime) -> CoreRes
                             Ok(Some(confirmed))
                         },
                         Ok(_) => {
-                            let state:String=s.read(|db|Ok(db.query_row("SELECT state FROM runtime_tasks WHERE task_id=?",[&t],|r|r.get(0))?))?;
-                            let policy_changed=s.read(|db|Ok(access::current(db,&t)?!=handle["mode"].as_str().unwrap_or("")
-                                || json!(native_commands::denials(db,&t)?)!=handle["denied"]))?;
-                            let coordinator_stopped: bool = s.read(|db| Ok(db.query_row(
-                                "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=? AND type='WORKER_STOPPED_BY_COORDINATOR'
-                                 AND json_extract(payload_json,'$.worker_channel')=?)", (&t, &a), |r| r.get(0),
-                            )?))?;
+                            let (state,mode,denied,coordinator_stopped) = policy.lock()
+                                .map_err(|_|CoreError::Refused("storage_unavailable"))?.read(s,&t,&a)?;
+                            for path in &denied { crate::native_project::safe(path)?; }
+                            let policy_changed=mode!=handle["mode"].as_str().unwrap_or("")
+                                || json!(denied)!=handle["denied"];
                             let reason = requested.or_else(|| {
                                 if coordinator_stopped || matches!(state.as_str(),"PAUSED"|"CANCELLED"|"FAILED"|"COMPLETED") {
                                     Some(StopReason::RuntimeStopped)
@@ -1589,20 +1689,18 @@ pub(super) async fn conclude_after_monitor_loss(
     key: &str,
 ) -> CoreResult<bool> {
     let (t, a, k) = (task.to_owned(), actor.to_owned(), key.to_owned());
-    let Some(handle) = recv(ex.read(move |db| {
-        use rusqlite::OptionalExtension;
-        let raw: Option<String> = db
-            .query_row(
-                "SELECT result_json FROM runtime_requests WHERE task_id=? AND actor=? AND request_key=?
-                 AND operation='outside_command'",
-                (&t, &a, &k),
-                |r| r.get(0),
-            )
-            .optional()?;
-        let Some(raw) = raw else { return Ok(None) };
+    let Some(handle) = recv(ex.read_store(move |store| {
+        let Some((operation, raw)) = store.command_by_request(&t, &a, &k)? else {
+            return Ok(None);
+        };
+        if operation != "outside_command" {
+            return Ok(None);
+        }
         let receipt: Value = serde_json::from_str(&raw)?;
-        Ok((receipt["settled"] != true && receipt["handle"].is_object())
-            .then(|| receipt["handle"].clone()))
+        Ok(
+            (receipt["settled"] != true && receipt["handle"].is_object())
+                .then(|| receipt["handle"].clone()),
+        )
     })?)
     .await?
     else {
@@ -1726,6 +1824,17 @@ pub(crate) fn unsettled_commands(
 
 /// The recorded process identity (`NATIVE_COMMAND_PROCESS`) of an unsupervised
 /// launch: the direct child, which leads its own process group.
+fn committed_process_record(
+    store: &Store,
+    task: &str,
+    reference: &str,
+) -> CoreResult<Option<Value>> {
+    match store.file_command_process(task, reference)? {
+        Some(identity) => Ok(identity),
+        None => store.read(|db| process_record(db, task, reference)),
+    }
+}
+
 fn process_record(
     db: &rusqlite::Connection,
     task: &str,
@@ -1798,10 +1907,7 @@ pub(super) fn resettle_row_with_boot(
     startup: bool,
     known_local_boot: impl Fn(&str) -> bool,
 ) -> CoreResult<Resettled> {
-    use rusqlite::OptionalExtension;
-    let row: Option<(String, String)> = store.read(|db| Ok(db.query_row("SELECT operation,result_json FROM runtime_requests
-        WHERE task_id=? AND actor=? AND request_key=? AND operation IN ('command_run','outside_command','project_git') AND (operation!='project_git' OR json_type(result_json,'$.checkout')='object')",
-        (task, actor, key), |r| Ok((r.get(0)?, r.get(1)?))).optional()?))?;
+    let row = store.command_by_request(task, actor, key)?;
     let Some((operation, raw)) = row else {
         return Ok(Resettled::Left);
     };
@@ -1879,7 +1985,7 @@ pub(super) fn resettle_row_with_boot(
                     }
                 }
             } else if let Some(reference) = reference.as_deref() {
-                match store.read(|db| process_record(db, task, reference))? {
+                match committed_process_record(store, task, reference)? {
                     Some(identity) => match inline_gone(&identity, boot.as_deref()) {
                         Some(e) => Some(("outcome_not_recorded", None, e)),
                         None => None,
@@ -1898,33 +2004,40 @@ pub(super) fn resettle_row_with_boot(
                 {
                     Some(("command_not_started", None, "payload_never_released"))
                 }
-                Some(reference) => match store
-                    .read(|db| native_commands::recorded_exit_tx(db, task, actor, key, reference))?
-                {
-                    Some(code) => Some(("outcome_not_recorded", code, "finished_receipt")),
-                    None => match store.read(|db| process_record(db, task, reference))? {
-                        Some(identity) => inline_gone(&identity, boot.as_deref())
-                            .map(|e| ("outcome_not_recorded", None, e)),
-                        None if v["handle"].is_null()
-                            && v["wait_supported"] == false
-                            && !native_commands::in_flight(reference) =>
-                        {
-                            if let Some(current) = boot.as_deref() {
-                                legacy_boot = store
-                                    .read(|db| {
-                                        legacy_command_boot::previous_bridge_boot(
-                                            db, task, actor, key, reference, current,
-                                        )
-                                    })?
-                                    .filter(|candidate| known_local_boot(candidate));
+                Some(reference) => {
+                    let exit = match store.file_recorded_exit(task, actor, key, reference)? {
+                        FileRecordedExit::Legacy => store.read(|db| {
+                            native_commands::recorded_exit_tx(db, task, actor, key, reference)
+                        })?,
+                        FileRecordedExit::Missing => None,
+                        FileRecordedExit::Finished(code) => Some(code),
+                    };
+                    match exit {
+                        Some(code) => Some(("outcome_not_recorded", code, "finished_receipt")),
+                        None => match committed_process_record(store, task, reference)? {
+                            Some(identity) => inline_gone(&identity, boot.as_deref())
+                                .map(|e| ("outcome_not_recorded", None, e)),
+                            None if v["handle"].is_null()
+                                && v["wait_supported"] == false
+                                && !native_commands::in_flight(reference) =>
+                            {
+                                if let Some(current) = boot.as_deref() {
+                                    legacy_boot = store
+                                        .read(|db| {
+                                            legacy_command_boot::previous_bridge_boot(
+                                                db, task, actor, key, reference, current,
+                                            )
+                                        })?
+                                        .filter(|candidate| known_local_boot(candidate));
+                                }
+                                legacy_boot.as_ref().map(|_| {
+                                    ("outcome_not_recorded", None, "previous_boot_same_bridge")
+                                })
                             }
-                            legacy_boot.as_ref().map(|_| {
-                                ("outcome_not_recorded", None, "previous_boot_same_bridge")
-                            })
-                        }
-                        None => None,
-                    },
-                },
+                            None => None,
+                        },
+                    }
+                }
             }
         };
     let Some((failure, code, evidence)) = decision else {
@@ -2015,7 +2128,7 @@ pub(super) fn import_finished(
     reference: &str,
 ) -> CoreResult<()> {
     let Some(row) = store
-        .read(|db| lifecycle::waits::command_receipt(db, task, actor, reference))?
+        .read_command_receipt(task, actor, reference)?
         .filter(|row| row.operation != "project_git")
     else {
         return Ok(());
@@ -2034,20 +2147,6 @@ pub(super) fn import_finished(
     Ok(())
 }
 
-/// Unsettled, incomplete command receipts: (task, actor, request key, command reference).
-pub(super) fn orphans(
-    db: &rusqlite::Connection,
-) -> CoreResult<Vec<(String, String, String, Option<String>)>> {
-    Ok(db
-        .prepare(
-            "SELECT task_id,actor,request_key,json_extract(result_json,'$.tool_call_ref') FROM runtime_requests
-            WHERE operation IN ('command_run','outside_command','project_git') AND (operation!='project_git' OR json_type(result_json,'$.checkout')='object') AND json_extract(result_json,'$.settled') IS NOT 1
-            AND json_extract(result_json,'$.complete') IS NOT 1 ORDER BY rowid",
-        )?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
-        .collect::<Result<Vec<_>, _>>()?)
-}
-
 /// A supervisor that reported `finished` this long ago has delivered everything its
 /// observer needs; an observer that has still not settled the receipt is hung.
 const HUNG_AFTER_FINISHED: Duration = Duration::from_secs(120);
@@ -2055,16 +2154,7 @@ const HUNG_AFTER_FINISHED: Duration = Duration::from_secs(120);
 /// while the receipt is still unsettled (the watchdog case: the observing call is
 /// stuck, so nothing else would ever settle it).
 fn hung_after_finish(store: &Store, task: &str, actor: &str, key: &str) -> bool {
-    let Ok(Some(raw)) = store.read(|db| {
-        use rusqlite::OptionalExtension;
-        Ok(db
-            .query_row(
-                "SELECT result_json FROM runtime_requests WHERE task_id=? AND actor=? AND request_key=?",
-                (task, actor, key),
-                |r| r.get::<_, String>(0),
-            )
-            .optional()?)
-    }) else {
+    let Ok(Some((_, raw))) = store.command_by_request(task, actor, key) else {
         return false;
     };
     let Ok(v) = serde_json::from_str::<Value>(&raw) else {
@@ -2107,7 +2197,7 @@ pub(super) fn resettle(
 ) -> CoreResult<(usize, Vec<String>)> {
     let mut settled = 0;
     let mut left = Vec::new();
-    for (task, actor, key, reference) in store.read(orphans)? {
+    for (task, actor, key, reference) in store.orphan_commands()? {
         if !eligible_for_resettle(store, busy, &task, &actor, &key, reference.as_deref()) {
             continue;
         }

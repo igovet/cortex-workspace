@@ -55,7 +55,7 @@ struct Entry {
     reader: Arc<ProjectionReader>,
     subscription: cortex_core::events::Subscription,
 }
-type ReaderSlot = Arc<AsyncMutex<Option<Entry>>>;
+type ReaderSlot = Arc<AsyncMutex<Option<Arc<Entry>>>>;
 
 #[derive(Default)]
 pub(crate) struct Registry {
@@ -89,7 +89,10 @@ impl ProjectRegistration {
 struct Slot {
     // The poller owns the reusable reader. Retiring a slot under the registry
     // lock cannot close SQLite or drop a blocked read's access guard there.
-    entry: Weak<AsyncMutex<Option<Entry>>>,
+    entry: Weak<AsyncMutex<Option<Arc<Entry>>>>,
+    // Only the locked slot owns the entry. A history read retains the reader
+    // alone, so invalidating the entry is visible even while that read runs.
+    history: Weak<Entry>,
     running: Option<Running>,
 }
 
@@ -225,6 +228,51 @@ impl Registry {
         }
     }
 
+    fn history<T>(
+        &self,
+        root: PathBuf,
+        project: String,
+        registration: Arc<ProjectRegistration>,
+        events: broadcast::Sender<Value>,
+        mut read: impl FnMut(&Arc<ProjectionReader>) -> cortex_core::CoreResult<T>,
+    ) -> io::Result<T> {
+        let _disk = cortex_core::io_priority::raised();
+        project_guard::check(&root)?;
+        let slot_key = reader_key(&key(&root)?);
+        let current = {
+            let readers = self.readers.lock().unwrap();
+            readers.check(&project, &registration)?;
+            readers.slots.get(&slot_key).and_then(|slot| {
+                slot.history.upgrade().map(|entry| {
+                    (
+                        entry.project.clone(),
+                        entry.reader.clone(),
+                        slot.history.clone(),
+                    )
+                })
+            })
+        };
+        let Some((owner, reader, generation)) = current else {
+            // The very first read still has to install the poller and its
+            // subscription atomically, including after a forced resync.
+            return self.projected(root, project, registration, events, read);
+        };
+        if owner != project {
+            return Err(failure("project_context_conflict"));
+        }
+        let reply = consistent_read(|| read(&reader)).map_err(err)?;
+        let readers = self.readers.lock().unwrap();
+        readers.check(&project, &registration)?;
+        if !readers
+            .slots
+            .get(&slot_key)
+            .is_some_and(|slot| slot.history.ptr_eq(&generation) && generation.strong_count() != 0)
+        {
+            return Err(failure("snapshot_expired"));
+        }
+        Ok(reply)
+    }
+
     fn projected<T>(
         &self,
         root: PathBuf,
@@ -314,11 +362,13 @@ impl Registry {
                 }
                 .start(),
             );
-            *entry = Some(Entry {
+            let current = Arc::new(Entry {
                 project,
                 reader,
                 subscription,
             });
+            readers.slots.get_mut(&slot_key).unwrap().history = Arc::downgrade(&current);
+            *entry = Some(current);
             Ok(reply)
         })();
         // A failed initial read leaves no subscriber. Last concurrent request prunes the slot.
@@ -358,7 +408,12 @@ impl Poller {
 
     fn start_with<F>(self, read_once: F) -> Running
     where
-        F: Fn(&std::path::Path, &ProjectKey, &str, &mut Option<Entry>) -> io::Result<Vec<Value>>
+        F: Fn(
+                &std::path::Path,
+                &ProjectKey,
+                &str,
+                &mut Option<Arc<Entry>>,
+            ) -> io::Result<Vec<Value>>
             + Clone
             + Send
             + 'static,
@@ -375,7 +430,12 @@ impl Poller {
 
     async fn run<F>(self, mut stop: watch::Receiver<bool>, read_once: F)
     where
-        F: Fn(&std::path::Path, &ProjectKey, &str, &mut Option<Entry>) -> io::Result<Vec<Value>>
+        F: Fn(
+                &std::path::Path,
+                &ProjectKey,
+                &str,
+                &mut Option<Arc<Entry>>,
+            ) -> io::Result<Vec<Value>>
             + Clone
             + Send
             + 'static,
@@ -475,12 +535,12 @@ fn poll(
     root: &std::path::Path,
     expected: &ProjectKey,
     project: &str,
-    entry: &mut Option<Entry>,
+    entry: &mut Option<Arc<Entry>>,
 ) -> io::Result<Vec<Value>> {
     let Some(current) = entry.as_ref().filter(|entry| entry.project == project) else {
         return Ok(Vec::new());
     };
-    // A stalled poll holds this project's reader, which the next page read waits for.
+    // Board and stream publication still share this connection.
     let _disk = cortex_core::io_priority::raised();
     project_guard::check(root)?;
     if &key(root)? != expected {
@@ -646,7 +706,7 @@ impl Service {
         let host = self.core.clone();
         let events = self.events.clone();
         tokio::task::spawn_blocking(move || {
-            host.projected(root, project, registration, events, |reader| {
+            host.history(root, project, registration, events, |reader| {
                 reader.follow_history(&request, previous_decision.as_deref())
             })
         })
@@ -655,8 +715,6 @@ impl Service {
     }
 
     pub async fn native_board_snapshot(&self, params: Value) -> io::Result<Value> {
-        use crate::machine::native::board_snapshot::{observations, release_folders, SavedProduct};
-        use cortex_core::CoreError;
         let request = workspace_protocol::core::decode_native_query(
             &serde_json::to_vec(&params).map_err(|_| failure("invalid_request"))?,
         )
@@ -668,35 +726,27 @@ impl Service {
             workspace_protocol::core::CoreQuery::TasksBoard(target) if target.id == project => (),
             _ => return Err(failure("invalid_project")),
         }
+        self.board_snapshot_for_project(project).await
+    }
+
+    async fn board_snapshot_for_project(&self, project: String) -> io::Result<Value> {
+        use crate::machine::native::board_snapshot::{observations, release_folders, SavedProduct};
+        use cortex_core::CoreError;
         let (root, registration) = self.projection_registration(&project).await?;
         // Bound board reads separately from live conversation delivery.
         let _slot = crate::machine::project_read_slots(&project)
             .acquire_owned()
             .await
             .map_err(|_| failure("service_stopping"))?;
-        let reader = self
+        let screen_store = self
             .state
             .lock()
             .await
             .native
             .get(&project)
             .and_then(|runtime| runtime.host.executor.screen_reader());
-        let (store, folders) = {
-            let root = root.clone();
-            let project = project.clone();
-            tokio::task::spawn_blocking(move || {
-                let _disk = cortex_core::io_priority::raised();
-                let store = board_store(&root, reader)?;
-                let folders = release_folders(&store, &project).map_err(err)?;
-                Ok::<_, io::Error>((store, folders))
-            })
-            .await
-            .map_err(|_| failure("storage_unavailable"))??
-        };
-        let (sources, branches) = tokio::join!(
-            observations(folders),
-            crate::machine::task_branches::observe_for_service(&root, &self.config),
-        );
+        let branches =
+            crate::machine::task_branches::observe_for_service(&root, &self.config).await;
         // Bind the authoritative repository fact to this board read. The
         // product projection alone has no filesystem authority, and probing
         // per task would make the board internally inconsistent.
@@ -722,17 +772,50 @@ impl Service {
                     )
                 };
                 let reader = current_reader()?;
-                let (reply, product) = match reader.board_snapshot(&store, |db, pending| {
-                    saved.project(
-                        db,
-                        &store,
-                        &state_directory,
-                        &project,
-                        &sources,
-                        &branches,
-                        pending,
-                    )
-                }) {
+                let result = reader.draft_board_snapshot(key(&root)?, |rows, pending| {
+                    saved.drafts(rows, pending, &root, &state_directory, &project, &branches)
+                });
+                let result = match result {
+                    Ok(None) => {
+                        let saved = SavedProduct::read(&state_directory, &project).map_err(err)?;
+                        reader.file_board_snapshot(key(&root)?, |rows, pending, facts| {
+                            saved.check_current()?;
+                            saved.file(
+                                rows,
+                                pending,
+                                facts,
+                                &root,
+                                &state_directory,
+                                &project,
+                                &branches,
+                            )
+                        })
+                    }
+                    result => result,
+                };
+                let result = match result {
+                    Ok(Some(pair)) => Ok(pair),
+                    Ok(None) => {
+                        let store = board_store(&root, screen_store.clone())?;
+                        let folders = release_folders(&store, &project).map_err(err)?;
+                        let sources =
+                            tokio::runtime::Handle::current().block_on(observations(folders));
+                        let saved = SavedProduct::read(&state_directory, &project).map_err(err)?;
+                        reader.board_snapshot(&store, |db, pending| {
+                            saved.project(
+                                db,
+                                &store,
+                                &state_directory,
+                                &project,
+                                &sources,
+                                &branches,
+                                pending,
+                            )
+                        })
+                    }
+                    Err(error) => Err(error),
+                };
+                let (reply, product) = match result {
                     Err(error) if error.code() == "snapshot_expired" => continue,
                     result => result.map_err(err)?,
                 };
@@ -768,6 +851,52 @@ impl Service {
         Ok(reply)
     }
 
+    pub(crate) async fn product_board_for_project(&self, project: &str) -> io::Result<Option<Value>> {
+        use crate::machine::native::board_snapshot::SavedProduct;
+
+        let (root, registration) = self.projection_registration(project).await?;
+        let slot = crate::machine::project_read_slots(project)
+            .acquire_owned()
+            .await
+            .map_err(|_| failure("service_stopping"))?;
+        let branches = crate::machine::task_branches::observe_for_service(&root, &self.config).await;
+        let has_git = crate::machine::project_has_git(&root).await.map_err(|e| failure(e.code))?;
+        let host = self.core.clone();
+        let state = self.config.state_dir.clone();
+        let read_project = project.to_owned();
+        let product = tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            let _disk = cortex_core::io_priority::raised();
+            project_guard::check(&root)?;
+            let store = Store::open_waiting(key(&root)?, OpenMode::LiveReadOnly).map_err(err)?;
+            let mut product = consistent_read(|| {
+                let saved = SavedProduct::read(&state, &read_project)?;
+                let Some((rows, pending, facts)) = cortex_core::projections::file_product_board(
+                    &store,
+                    &read_project,
+                    &actor(),
+                    || saved.check_current(),
+                )? else {
+                    return Ok(None);
+                };
+                saved.file(&rows, &pending, &facts, &root, &state, &read_project, &branches)
+            }).map_err(err)?;
+            host.readers.lock().unwrap().check(&read_project, &registration)?;
+            if let Some(product) = product.as_mut() {
+                product["hasGit"] = json!(has_git);
+            }
+            Ok::<_, io::Error>(product)
+        }).await.map_err(|_| failure("storage_unavailable"))??;
+        if let Some(ref product) = product {
+            if serde_json::to_vec(product).map_err(|_| failure("invalid_reply"))?.len()
+                > crate::machine::native::FRAME_BUDGET
+            {
+                return Err(failure("page_too_large"));
+            }
+        }
+        Ok(product)
+    }
+
     pub async fn native_query(&self, params: Value) -> io::Result<Value> {
         let request = workspace_protocol::core::decode_native_query(
             &serde_json::to_vec(&params).map_err(|_| failure("invalid_request"))?,
@@ -781,6 +910,19 @@ impl Service {
         let host = self.core.clone();
         let events = self.events.clone();
         let reply = tokio::task::spawn_blocking(move || {
+            use workspace_protocol::core::CoreQuery;
+            if matches!(
+                request.body,
+                CoreQuery::History(_)
+                    | CoreQuery::HistoryPageCompact(_)
+                    | CoreQuery::HistoryEarlier(_)
+                    | CoreQuery::HistoryTail(_)
+                    | CoreQuery::HistoryTailCompact(_)
+            ) {
+                return host.history(root, project, registration, events, |reader| {
+                    reader.history_query(request.body.clone())
+                });
+            }
             host.projected(root, project, registration, events, |reader| {
                 reader.query(request.body.clone())
             })

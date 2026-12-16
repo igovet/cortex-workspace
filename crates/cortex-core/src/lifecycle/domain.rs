@@ -1573,19 +1573,33 @@ fn coordinator_return_tx(
     if state.terminal() || state == TaskState::Paused {
         return refuse("task_not_resumable");
     }
+    // An owner interruption is not an autonomous repair. Deliver its exact
+    // ending once even if earlier repairs exhausted the automatic budget.
+    let paused = reason == "owner_paused"
+        && extra["worker_ending"]["failure_class"] == "owner_paused"
+        && extra["worker_ending"]["attempt_id"].is_string();
+    if paused && db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=? AND type='RETURNED_TO_COORDINATOR'
+         AND json_extract(payload_json,'$.worker_ending.attempt_id')=?)",
+        (task, extra["worker_ending"]["attempt_id"].as_str()), |r| r.get::<_, bool>(0),
+    )? {
+        return Ok(false);
+    }
     let returned:i64=db.query_row("SELECT count(*) FROM runtime_events WHERE task_id=? AND type='RETURNED_TO_COORDINATOR'
+        AND json_extract(payload_json,'$.worker_ending.failure_class') IS NOT 'owner_paused'
         AND id>coalesce((SELECT max(e.id) FROM runtime_events e WHERE e.task_id=? AND (e.type IN ('PLAN_ACCEPTED','USER_ANSWER_RECEIVED','USER_STEERING')
             OR (e.type='OWNER_TASK_RESUMED' AND json_extract(e.payload_json,'$.runtime_pause') IS NOT NULL))),0)",
         (task,task),|r|r.get(0))?;
     // Review grants at most one separate progress handoff per owner window.
     // Keep every ordinary slot available and charge both paths to the plan cap.
     let autonomous:i64=db.query_row("SELECT count(*) FROM runtime_events WHERE task_id=? AND type='RETURNED_TO_COORDINATOR'
+        AND json_extract(payload_json,'$.worker_ending.failure_class') IS NOT 'owner_paused'
         AND json_type(payload_json,'$.verified_delivery') IS NOT 'object'
         AND id>coalesce((SELECT max(e.id) FROM runtime_events e WHERE e.task_id=? AND (e.type IN ('USER_STEERING','USER_ANSWER_RECEIVED','WORKER_USER_ANSWER_RECEIVED')
             OR (e.type='OWNER_TASK_RESUMED' AND json_extract(e.payload_json,'$.runtime_pause') IS NOT NULL))),0)",
         (task,task),|r|r.get(0))?;
-    if returned >= MAX_COORDINATOR_RETURNS as i64
-        || (delivery.is_none() && autonomous >= MAX_AUTONOMOUS_COORDINATOR_RETURNS as i64)
+    if !paused && (returned >= MAX_COORDINATOR_RETURNS as i64
+        || (delivery.is_none() && autonomous >= MAX_AUTONOMOUS_COORDINATOR_RETURNS as i64))
     {
         // A refusal is not an ordinary failure that can take another
         // automatic strategy or model rung when the handoff budget is spent.
@@ -1603,14 +1617,21 @@ fn coordinator_return_tx(
     // role, objective, last report and the worker's exact blocker are already
     // durable facts on the node and let it choose a repair, consultation, or
     // owner question without blindly dispatching the same specialist again.
+    let assignment = extra["worker_ending"]["assignment_ref"].as_str();
+    let stage = if assignment.is_some() && state == TaskState::Reviewing {
+        "review"
+    } else {
+        "execution"
+    };
     let handoff: Option<Value> = db
         .query_row(
             "SELECT role,objective,assignment_ref,result_json,status
              FROM runtime_nodes
-             WHERE task_id=? AND revision=? AND stage='execution' AND (?3 IS NULL OR node_id=?3)
+             WHERE task_id=? AND revision=? AND stage=?4 AND (?3 IS NULL OR node_id=?3)
+               AND (?5 IS NULL OR assignment_ref=?5)
              ORDER BY CASE status WHEN 'failed' THEN 0 WHEN 'cancelled' THEN 1 ELSE 2 END,
                       rowid DESC LIMIT 1",
-            rusqlite::params![task, revision, node],
+            rusqlite::params![task, revision, node, stage, assignment],
             |r| {
                 let role: String = r.get(0)?;
                 let objective: String = r.get(1)?;

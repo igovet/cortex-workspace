@@ -72,10 +72,8 @@ fn a_ready_node_without_assignment_is_a_violation_after_the_grace() {
             assert_eq!(recovered["reason"], "ready_node_unassigned");
             assert_eq!(recovered["attempt"], 1);
             assert_eq!(recovered["graph"]["ready_unassigned"], json!(["b"]));
-            // The ordinary technical stop: the task is owed a coordinator continuation
-            // that names the reason.
-            let owed = automatic::owed(db, "t")?.expect("a continuation is owed");
-            assert_eq!(owed.evidence["reason"], "liveness_ready_node_unassigned");
+            assert_eq!(recovered["action"], "resume_driver");
+            assert!(automatic::owed(db, "t")?.is_none());
             let shown = liveness::exposed(db, "t")?.expect("the owner can read the reason");
             assert_eq!(shown["owner"], false);
             assert!(shown["text"].as_str().unwrap().contains("coordinator"));

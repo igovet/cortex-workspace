@@ -178,7 +178,7 @@ pub(crate) async fn with_text_capacity<T>(
 
 /// One prompt on `launch` with `model` and `parameters`. The answer text, or the
 /// reason there is none: `codex_hardening_unavailable`, `no_private_directory`,
-/// `short_text_capacity_timeout`, `engine_start_busy`, `waiting_for_memory`,
+/// `short_text_capacity_timeout`, `engine_start_busy`, `waiting_for_memory`, `waiting_for_cpu`,
 /// `resource_admission_unavailable`,
 /// `engine_unavailable`, `engine_initialize_failed`, `engine_session_failed`,
 /// `engine_configuration_failed`, `engine_failed`, `no_read_only_mode`, `timeout`,

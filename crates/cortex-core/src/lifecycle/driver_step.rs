@@ -352,7 +352,8 @@ impl DriverStep {
              AND type IN ('TASK_STATE_CHANGED','STEERING_APPLIED','USER_STEERING',
                 'USER_ANSWER_RECEIVED','RETURNED_TO_COORDINATOR','ANSWER_NOT_CERTIFIED',
                 'COMPLETION_INPUT_PENDING','VERIFICATION_PASSED','VERIFICATION_FAILED',
-                'WORKER_FAILED','REVIEW_CHANGES_REQUESTED','PLAN_ACCEPTED','PLAN_AMENDED')
+                'WORKER_FAILED','REVIEW_CHANGES_REQUESTED','PLAN_ACCEPTED','PLAN_AMENDED',
+                'TECHNICAL_STOP_RECHECKED','AUTOMATIC_RESUMED')
              ORDER BY id DESC LIMIT 1",
                 [task],
                 |row| {
@@ -470,8 +471,16 @@ pub fn prepare_continuation_tx(
     {
         return Ok(Continuation::Stop);
     }
-    if automatic::coordinator_continuations(db, task)? >= 3 {
-        return Err(CoreError::Refused("coordinator_no_progress_limit"));
+    if automatic::coordinator_continuations(db, task)? >= automatic::COORDINATOR_NO_PROGRESS_LIMIT {
+        // Commit the stop with the same view that observed the limit. A result
+        // settling between two transactions must not inherit a stale stop.
+        super::completion::record_driver_stop_tx(
+            db,
+            task,
+            &CoreError::Refused(automatic::COORDINATOR_NO_PROGRESS),
+        )?;
+        automatic::stop_tx(db, task, automatic::COORDINATOR_NO_PROGRESS)?;
+        return Ok(Continuation::Stop);
     }
     steering::apply_pending_tx(db, task)?;
     let state = domain::task_tx(db, task)?.0;

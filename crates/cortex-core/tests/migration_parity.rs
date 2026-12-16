@@ -19,6 +19,7 @@ fn legacy(p: &Project) {
     let s = p.open();
     TaskMachine::new(&s).create("t", "goal", "owner").unwrap();
     drop(s);
+    make_format12(&p.key().database());
     let db = Connection::open(p.key().database()).unwrap();
     db.execute_batch("PRAGMA user_version=11; CREATE TABLE hook_events(id TEXT); INSERT INTO hook_events VALUES ('retired');
         CREATE TABLE hook_pending_sources(id TEXT); CREATE TABLE hook_hints(id TEXT); CREATE TABLE hook_agent_bindings(id TEXT); CREATE TABLE hook_command_sessions(id TEXT);").unwrap();
@@ -46,7 +47,7 @@ fn store_open_automatically_migrates_format11_and_keeps_verified_backup() {
     legacy(&p);
     let (path, sha) = backup(&p);
     assert_eq!(digest(&path), sha);
-    assert_eq!(version(&p), 12);
+    assert_eq!(version(&p), 14);
     assert_eq!(
         std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
         0o600
@@ -135,7 +136,7 @@ fn migration_backup_includes_committed_wal_rows() {
         .unwrap(),
         1
     );
-    assert_eq!(version(&p), 12);
+    assert_eq!(version(&p), 14);
     drop(db);
 }
 #[test] // Python test_automatic_migration_failure_leaves_format11_for_retry
@@ -163,7 +164,7 @@ fn automatic_migration_failure_leaves_format11_for_retry() {
     db.execute_batch("DROP TRIGGER fail_migration;").unwrap();
     drop(db);
     drop(p.open());
-    assert_eq!(version(&p), 12);
+    assert_eq!(version(&p), 14);
 }
 #[test] // Python test_rollback_restores_verified_backup_byte_for_byte
 fn rollback_restores_verified_backup_byte_for_byte() {
@@ -234,7 +235,7 @@ fn second_mutating_migration_is_refused_while_first_holds_lock() {
     );
     drop(lock);
     drop(p.open());
-    assert_eq!(version(&p), 12);
+    assert_eq!(version(&p), 14);
 }
 #[test] // Python test_rollback_refuses_corrupt_backup + test_rollback_refuses_backup_from_a_foreign_application + test_rollback_refuses_an_unknown_newer_format
 fn rollback_refuses_corrupt_foreign_and_unknown_backup() {
@@ -337,6 +338,7 @@ fn migration_and_restore_preserve_markdown_drafts_and_unrelated_state() {
     let other = p.key().directory().join("unrelated");
     std::fs::write(&other, b"untouched").unwrap();
     drop(s);
+    make_format12(&p.key().database());
     let db = Connection::open(p.key().database()).unwrap();
     db.execute_batch("PRAGMA user_version=11").unwrap();
     drop(db);

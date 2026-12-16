@@ -50,7 +50,7 @@ sandbox, outside the host package driver.
 
 | Model | Initial states | Distinct reachable states | Reference rows |
 | --- | ---: | ---: | ---: |
-| [Lifecycle](Lifecycle.tla) | 1 | 495 | [1,560](Lifecycle.tsv) |
+| [Lifecycle](Lifecycle.tla) | 1 | 498 | [1,575](Lifecycle.tsv) |
 | [ReviewTransition](ReviewTransition.tla) | 128 | 384 | [256](ReviewTransition.tsv) |
 | [RestartTransition](RestartTransition.tla) | 29,952 | 123,264 | [847](RestartTransition.tsv) |
 | [ReceiptTransition](ReceiptTransition.tla) | 736 | 1,472 | [736](ReceiptTransition.tsv) |
@@ -60,7 +60,7 @@ sandbox, outside the host package driver.
 The [phase policy](../../../crates/cortex-core/src/lifecycle/transition/task.rs)
 distinguishes a graph edge from a command admitted after domain checks.
 The [phase comparison](../../../crates/cortex-core/tests/lifecycle_differential.rs)
-evaluates all 15 source phases against 104 actions per phase.
+evaluates all 15 source phases against 105 actions per phase.
 Each row holds the source, action and resulting phase or `REJECT`. An
 unchanged phase can represent a valid no-op. The six target families each
 include all 15 phases, including invalid saved phases.
@@ -71,10 +71,11 @@ include all 15 phases, including invalid saved phases.
   A blocked request uses the technical failure `worker_failed`.
 * `RESUME_`, `RESUME_UNKNOWN_` and `RESTORE_QUESTION_` check saved phases.
   An unresolved effect forces recovery on resume.
-* The remaining 14 commands cover start, pause, interruption, cancellation,
+* The remaining 15 commands cover start, pause, interruption, cancellation,
   reopening with and without a closed result, explicit rework, certification
   with and without evidence, a recovery barrier, asking a question, returning
-  to planning and upgrading an eligible runtime pause.
+  to planning, starting authorized verification and upgrading an eligible
+  runtime pause.
 
 The temporal search starts at creation. Its normal route proceeds through
 planning, execution, independent review, verification and reconciliation.
@@ -86,7 +87,10 @@ limits the search only. The command matrix has no path-length restriction.
 [Safety properties](Lifecycle.cfg) constrain entry to completion, protect
 terminal phases and owner pauses, require exact resume when safe and refuse
 unqualified requests for execution, skipped review or completion. Verification
-can return to planning for a coordinator-led repair. Both ordinary requests
+can return to planning for a coordinator-led repair. From `PLAN_READY` only
+`START_AUTHORIZED_VERIFICATION` can enter `VERIFYING`. This command assumes
+that the runtime has checked the coordinator decision and the review binding.
+Both ordinary requests
 and domain writes reject a direct jump from verification to execution. Upgrading
 a pause requires a runtime origin. The model treats external authorization
 for rework, the identity of restored questions and stage-specific evidence

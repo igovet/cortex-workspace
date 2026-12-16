@@ -7,6 +7,18 @@ validates the plan, reserves ready nodes, selects the configured role route,
 provisions each engine session, delivers a bounded assignment and schedules review.
 There is no public model-controlled spawn, effort selection or acceptance API. A coordinator plan requires a constrained `model` recommendation and may include `model_reason`; `list_route_options` provides a read-only live menu. Runtime policy makes the final route and effort decision. See [automatic routing](../routing-and-fallback/index.md#automatic-worker-routing-tiers-model-hints-and-ranking).
 
+For work that requires an external MCP tool, the coordinator checks the project’s
+current server grants through `list_route_options`. The menu lists eligible tool
+names and engines for each plannable profile in ordinary execution and in linked
+or read-only assignments. Shared-file proposal sessions receive no external
+servers. The worker’s prompt identifies its assignment access, attached servers
+and any recorded startup refusals. It checks its engine’s advertised tools and
+reports missing capabilities. The coordinator can consult the 16 most recent
+worker MCP startup refusals in this task, with assignment and attempt identities,
+when deciding what to do next. An assignment can request work within its role and
+authorized scope. It cannot grant an external tool that the registry or runtime
+withholds.
+
 Critical rules require an exact qualified instruction-delivery channel.
 Claude 0.88.0 now has its own inspected registration; dispatch supplies the
 same native-tool restriction metadata as the earlier registered releases.

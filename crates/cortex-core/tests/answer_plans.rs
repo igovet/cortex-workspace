@@ -117,7 +117,13 @@ fn events(s: &Store, kind: &str) -> i64 {
 #[test]
 fn an_answer_plan_needs_no_verification_and_its_workers_are_read_only() {
     let (_p, s) = task();
-    accept(&s, "k1", &answer_plan()).unwrap();
+    let accepted = accept(&s, "k1", &answer_plan()).unwrap();
+    assert_eq!(accepted["state"], "PLAN_READY");
+    assert_eq!(
+        accepted["next_action"],
+        "End this turn now. Cortex schedules the accepted assignments."
+    );
+    assert_eq!(accept(&s, "k1", &answer_plan()).unwrap(), accepted);
     s.read(|db| {
         let stored = stored_plan(db);
         assert_eq!(stored["deliverable"], "answer");
@@ -332,17 +338,14 @@ fn a_second_answer_plan_needs_a_missing_piece_and_a_third_is_refused() {
         "answer_plan_missing_piece_required"
     );
     let mut second = answer_plan();
-    for invalid in [
-        json!(" \t\n"),
-        json!("x".repeat(plan::MISSING_PIECE_MAX + 1)),
-    ] {
+    for invalid in [json!(" \t\n"), json!(42)] {
         second["missing_piece"] = invalid;
         assert_eq!(
             accept(&s, "invalid-gap", &second).unwrap_err().code(),
             "invalid_plan_missing_piece"
         );
     }
-    second["missing_piece"] = json!("The deployed build id on the stage server");
+    second["missing_piece"] = json!("я".repeat(1001));
     accept(&s, "k3", &second).unwrap();
     finish_workers(&s);
     resume_planning(&s);

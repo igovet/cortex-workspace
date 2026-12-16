@@ -40,7 +40,7 @@ Request(s,t) ==
 
 Simple == {"START", "PAUSE", "INTERRUPT", "CANCEL", "REOPEN", "REOPEN_CLOSED",
            "COMPLETE_EMPTY", "CERTIFY_ANSWER", "REWORK", "BARRIER", "CERTIFY",
-           "ASK", "TECHNICAL_PLANNING", "UPGRADE_PAUSE"}
+           "ASK", "TECHNICAL_PLANNING", "START_AUTHORIZED_VERIFICATION", "UPGRADE_PAUSE"}
 Only(cond,t) == IF cond THEN t ELSE "REJECT"
 Control(s,a) ==
     CASE a = "START" -> Only(s = "CREATED", "PLANNING")
@@ -56,6 +56,8 @@ Control(s,a) ==
       [] a = "CERTIFY" -> Only(s \in {"ANSWER_READY","RECONCILING"}, "COMPLETED")
       [] a = "ASK" -> Only(s \in Active \ {"WAITING_USER"}, "WAITING_USER")
       [] a = "TECHNICAL_PLANNING" -> Only(s \in Active \ {"WAITING_USER"}, "PLANNING")
+      \* The caller has validated the phase decision and the bound review.
+      [] a = "START_AUTHORIZED_VERIFICATION" -> Only(s = "PLAN_READY", "VERIFYING")
       [] a = "UPGRADE_PAUSE" -> Only(s = "PAUSED", "PLANNING")
 
 Resume(s,previous,unknown) ==
@@ -140,6 +142,9 @@ RequestFence ==
     /\ \A t \in States : Request(state,t) # "COMPLETED"
     /\ Request("EXECUTING","VERIFYING") = "REJECT"
     /\ Request("PLAN_READY","EXECUTING") = "REJECT"
+    /\ Request("PLAN_READY","VERIFYING") = "REJECT"
+    /\ ~Domain("PLAN_READY","VERIFYING")
+    /\ (last = "START_AUTHORIZED_VERIFICATION" => source = "PLAN_READY" /\ state = "VERIFYING")
     /\ Request("VERIFYING","EXECUTING") = "REJECT"
     /\ ~Domain("VERIFYING","EXECUTING")
     /\ Domain("VERIFYING","PLANNING")

@@ -1,5 +1,16 @@
 # Security policy
 
+Coordinator session recovery checks the active channel, task, engine connection,
+checkout and access before loading saved history. Replayed history cannot
+dispatch tools. A missing-session response must identify the requested session
+before the service treats it as lost. A generic RPC error is insufficient.
+
+A report delivery grants authority only over its recorded scope. Only an
+authenticated ordinary coordinator can authorize a pending review or
+verification phase. The service verifies the current revision, graph and
+readiness event, and binds verification to the recorded review. An engine
+response alone cannot waive a mandatory check or establish a successful result.
+
 Desktop activation retries a short store access conflict only before the
 executor starts work. A conflicting scheduler owner still blocks activation.
 Displaying unverified and unrun checks separately does not change acceptance.
@@ -32,6 +43,37 @@ in recovery context grant no access to the verifier's output and cannot
 clear a failed check. A coordinator replan alone cannot
 authorize another run of an unresolved check that has no complete observation
 or file owner. [Verification failure routing](docs/features/orchestration/index.md#failed-verification-routed-by-what-failed)
+
+The coordinator proposes execution order, worker roles, a concurrency limit and
+intermediate review scope over the authenticated channel. The scheduler checks
+dependencies, policy and current resources at dispatch. A failed worker cannot
+authorize its own replacement. The coordinator receives the retained failure
+and chooses the next action. Completion checks current per-outcome evidence,
+independent review and the specific recorded verification commands. Details of
+missing checks in a refusal do not satisfy those checks.
+
+The coordinator starts a pending review or verification phase with
+`start_review` or `start_verification`, passing only `request_key`; the runtime
+validates the phase shown in current context and its readiness before acting.
+`plan_submit` accepts a plan and may carry top-level `next_phase` to preauthorize
+one immediately matching next phase. The runtime validates it at transition,
+and invalidates it on plan change or phase failure. An unchanged duplicate
+proposal returns `recommended_call` without creating a plan revision.
+
+Prompt guidance recommends keeping worker context concise, often around 12
+facts, 8 decisions and 8 avoid items. These suggestions do not impose entry
+count or character limits on facts, decisions, avoid items or their `why`
+explanations, and they grant no additional authority. The context remains
+subject to technical transport bounds; workers can page larger source context
+with `read_source`. The file list retains its documented count bound.
+
+Codex receives the route model through process-local configuration. A session must confirm its selection before receiving work. For typed adapter notices the turn record keeps diagnostic categories only. No configuration paths or notice bodies enter the conversation.
+
+After dispatch takes over an accepted plan, the original planning turn loses
+mutation authority. An isolated verification copy under the project's private
+`.tmp` separates working files from the check. Processes running as the same
+user can still access that directory. Acceptance requires a matching input
+digest and verification receipt.
 
 Before retrying a lost worker, the scheduler checks the recorded actions
 on that attempt's channels. Delivery of a host reply alone cannot settle a
@@ -73,6 +115,12 @@ review report, missing outcomes, verification and owner input window.
 Recovery preserves owner pauses and the consultation budget. A current
 command's recorded uncertainty stays in force until the same channel,
 request, operation and command reference show a consistent settled exit.
+
+Attribution of a pre-prompt interruption to the owner requires a recorded
+configuration for the same worker assignment, channel and attempt. The owner's
+pause must fall between that configuration and the recorded attempt ending.
+Historical events remain intact. Reclassifying the interruption grants no
+authority to repeat a command.
 
 For a running read-only command with no additional scoped authority, the
 service authenticates the channel on a fresh database snapshot. This keeps
@@ -194,8 +242,8 @@ with a separate prefix in the digest input for streamed agent text and an
 attempt digest for staged worker tool activity. The writer rechecks the
 display binding before assigning a staged body its committed history position.
 When every display session has a prepared worker update, Core's typed
-task-history callback can capture only bounded `host_updates` inserts in a
-private temporary view; other mutation SQL is denied. Capture rolls back before
+task-history callback can capture bounded `host_updates` inserts or streamed
+`host_transcript` references in private temporary views. Capture rolls back before
 staged journal data and task-segment sync. The writer publishes the reference
 in the next available numbered slot after validating the preceding hash
 chain. Replay applies the contiguous committed prefix to the SQL projection
@@ -217,12 +265,11 @@ inserts display rows and never recreates task state, permissions or receipts.
 Transactional journals have no replay path. An interrupted append can leave unreachable
 bytes, and a crash after a purge commits can leave a file without an index entry.
 
-Format-13 task segments are private files in the selected store generation.
-A segment supplies committed state only through a range referenced by the
-published transaction prefix, which includes the validated contiguous slot
-tail. Replay checks the expected segment offset, length and digest before
-applying the delta. Keep the slots, segment files and pending owner commands
-with the rest of the private store during backup.
+The format-14 history file `history.index` is a private append-only file beside
+`cortex.sqlite3`. A committed SQL root references only index bytes already
+fsynced in the commit hook; bytes from a rolled-back transaction are unreachable.
+Keep it, with pending owner commands, alongside the rest of the private store
+during backup.
 
 An eligible owner command can return a receipt once its private intent is
 durable. Steering materialization rechecks the original project, task,
@@ -230,6 +277,10 @@ execution, session, owner epoch and active boundary. Its message and replay
 receipt commit together. Stale intents cannot reopen a task or carry over to a
 new owner epoch. Sprint membership still requires a transactional check of
 the saved task and its checkout after draft publication.
+The board's pending flag is display-only. The Dev draft reader pins the
+command directory, validates the selected log and checkout bindings, and
+checks the exact task and any matching creation receipt before reporting a
+saved draft. A settled request cannot resurrect a removed draft.
 See [pending owner commands](docs/project/storage.md#pending-owner-commands).
 
 A task waiting for an earlier transcript append retains its queue slot.
@@ -629,6 +680,10 @@ selected route and recheck task ownership before committing. A sprint link
 checks the saved task and sprint under the existing machine-state lock; an
 already recorded link can be acknowledged without editing a started task.
 The draft receipt alone does not confirm membership.
+File-backed draft reads check the project, actor and checkout before
+returning a pending card. A saved request for a purged task cannot recreate
+that card. Prompt scheduling can resolve an execution from file metadata.
+The writer still authenticates the prompt against the current owner epoch.
 
 During a running catalogue refresh, Settings reads use the existing shared configuration
 lock to avoid observing partially installed cleanup records. Readers never replay the
@@ -991,6 +1046,12 @@ replacement receipts never replay an ambiguous file effect. Schema discovery
 exposes only the effective Cortex channel catalogue with channel-bound cursors.
 External MCP tools are advertised separately by the engine under their own
 server names. Discovery and prompt guidance do not add tools or change grants.
+For restricted execution sessions, only the packaged, contained Playwright
+server can use the browser exception. Its tool list excludes arbitrary code,
+page evaluation and file uploads. The server ignores roots, blocks service
+workers and filters origins to local addresses. Origin filters do not provide
+network isolation or guarantee containment of redirects. Browser interaction
+can affect local services. Checkout write authority remains unchanged.
 Oversized authorized JSON replies are retained
 whole for bounded output paging and marked incomplete until read. Native input
 redaction is unavailable, so the document tools no longer advertise
@@ -1295,26 +1356,28 @@ writers. Inspection does not reconcile, migrate, checkpoint or create files in
 the durable store.
 See [Rust Core storage](docs/project/storage.md#rust-core-storage-domain).
 
-Workspace activation converts populated format-12 stores after taking exclusive
-access and connection locks and retaining a verified private backup. The
-format-13 SQLite file holds the store binding, migration history and generation
-selector. An atomic, synced head publishes a checksummed prefix of the JSONL
-transaction file. The Core opens it through checked private descriptors and
-verifies sequence, digest and committed bounds. Each process rebuilds a
-private SQLite projection and its companion `history.index` under the user's
-local cache directory. Both can contain plaintext private data. The history
-views resolve immutable index roots from their own SQL snapshot. The
-transaction log commits logical history changes with their outbox records and
-supplies the data for rebuilding the index. Maintenance can reclaim
-unreachable index records by verifying a private replacement and swapping it
-when the store is idle and the source still matches. Directory locks protect live
-caches from cleanup. The last connection releases the cache, and a later open of the
-same project can remove abandoned files. The format-13 files, reports, conversation
-journals, retired table archives and retained backups can include plaintext
-private data. The retired table archive preserves historical consent and
-access records without granting permissions to live sessions. The checksum
-chain detects corruption. An actor who can rewrite the store can also rewrite
-its checksums. [Workspace format 13](docs/project/storage.md#workspace-format-13)
+Workspace activation converts populated format-12 stores to format 14 after taking
+exclusive access and connection locks and retaining a verified private backup.
+The durable private `cortex.sqlite3` holds the store binding, migration history
+and compact relational state; the append-only `history.index` beside it holds the
+conversation history rows. Appends happen only under SQLite's write lock, and
+each connection re-reads the file end before it writes or reads. A display
+update that needs a prior tool announcement resolves it against the same SQL
+snapshot and checks the worker attempt and call identity. Direct worker
+permission decisions check the channel and assignment against committed rows.
+The worker read path checks the owner epoch, session, role, assignment, task
+revision, stop state, expiry and revocation. A cached identity alone
+cannot authorize a write. A stale input cannot publish its receipt. Report
+publication also checks the draft owner, source revision and the preceding
+pipeline digest before committing an edition. The history views resolve
+immutable index roots from their own SQL snapshot. No projection or cache copy
+of the store is created. The index file, reports, conversation journals, retired
+table archives and retained backups can include plaintext private data. The
+retired table archive preserves historical consent and access records without
+granting permissions to live sessions. Checksums detect corruption. An actor who
+can rewrite the store can also rewrite its checksums. `history.index` is not
+compacted yet, so deleted history keeps its bytes until a future compaction.
+[Workspace format 14](docs/project/storage.md#workspace-format-14)
 
 If a worker's attempt journal is locked when the writer needs to save a
 revised tool update, only the transaction writer may append to the alternate
@@ -1324,13 +1387,14 @@ Readers verify the referenced bytes, session, attempt and sequence. A
 reference can select only the two derived names. File validation and I/O
 errors do not select the alternate journal.
 
-Peer message bodies in format 13 use private per-message journals. Reads
+Peer message bodies in format 14 use private per-message journals. Reads
 validate the selected range's checksum and message identity after the runtime
 has scoped the peer index to the recipient.
 
 Workspace native desktop reads use a service-owned, project/channel-scoped Rust
-Core reader. Format 13 reads the published file-state prefix; format 12 reads
-committed WAL through a read-only SQLite connection. The reader performs no
+Core reader. Reads use a read-only SQLite connection over committed WAL data and the
+history file. Task cards, board pages and task deltas bind their runtime rows
+to a verified snapshot and the authorized checkout. The reader performs no
 initialization, repair, migration, writer-hook installation or scheduler
 startup. Strict immutable inspection refuses an uncheckpointed WAL. The service binds
 registered project and same-user actor before querying; client payloads cannot
@@ -1359,8 +1423,8 @@ capability and the tunnel rejects the method.
 Deferred display fragments use a 40 ms batching window while the stream stays
 active. The first fragment after idle is due immediately. The writer can group
 the synced ranges for another 120 ms before trying to publish their index.
-Readers only receive committed ranges. Format 13 syncs the published transaction
-records. In format 12, replayable display indexes can commit at SQLite NORMAL,
+Readers only receive committed ranges. Format 14 syncs the appended history index bytes before the new root commits.
+Replayable display indexes can commit at SQLite NORMAL,
 while transactional display rows and authoritative mutations commit at FULL.
 A confirmed draft rename returns its committed version for the next Start;
 older in-flight reads cannot replace that command version. This does not bypass
@@ -1478,18 +1542,18 @@ this is not qualification of full legacy routing, installed clients or live acco
 Service teardown joins its cancelled supervision and event tasks before the server
 returns. The same-user endpoint lock stays held until its actual owners are gone;
 requesting task cancellation alone is not evidence of released ownership.
-Projects whose stores were last written by the former Python runtime are adopted automatically on Workspace activation through fenced Rust recovery. A format-11 store upgrades to 12 with a verified private backup before the format-13 cutover. Recovery acquires a new ownership epoch, records a host-transfer event preserving creation provenance, revokes prior channels and holds unsettled effects without replaying them. Old incoming ACP chats remain read-only history and new work starts in a new chat. Unsupported creation-time settings and unqualified worktree routes refuse.
+Projects whose stores were last written by the former Python runtime are adopted automatically on Workspace activation through fenced Rust recovery. A format-11 store upgrades to 12 with a verified private backup before the conversion to 14. Recovery acquires a new ownership epoch, records a host-transfer event preserving creation provenance, revokes prior channels and holds unsettled effects without replaying them. Old incoming ACP chats remain read-only history and new work starts in a new chat. Unsupported creation-time settings and unqualified worktree routes refuse.
 
-The format-13 converter uses a private, synced marker to identify its pending
-generation. Before the selector commits, a retry reclaims only that generation
-under exclusive store locks. After the selector commits, the same marker lets
-an initializing open resume SQLite page reclamation and WAL truncation.
+The format-13 to 14 migration stages `cortex.sqlite3.format14` and
+`history.index.format14`, validates them with `PRAGMA quick_check` and project
+binding checks, and under the exclusive access lock keeps the old selector and
+`file-state/` directory in private `.migration-backups/` before atomically
+renaming the new files into place. A failure before the renames leaves the old
+store unchanged.
 
-Format-13 task purge records its old and replacement generations and the
-identity of each journal file before switching. Interrupted cleanup uses the
-durable selector under the exclusive access lock and verifies the selected
-generation's committed records and segment references before deleting files.
-Cleanup preserves journal entries whose file identity has changed.
+Task purge records the identity of each journal file before deleting rows.
+Interrupted cleanup runs under the exclusive access lock on the next initializing
+open and preserves journal entries whose file identity has changed.
 Native-owned send/steer, Stop/Pause/Resume, question answers, Retry and confirmed
 owner resolution use the Rust host, not the retained mutation adapter. Each
 control rechecks the activated project/actor, exact execution/session, persisted
@@ -2639,7 +2703,7 @@ bootstrap does not withhold the server. Only a channel authenticated as an
 execution worker with write access starts the early-check watcher. Each scan
 that finds changes rechecks the channel and its effective write scope before
 scheduling corrective checks. Scope membership alone cannot attribute an edit
-to a particular writer. Required verification runs
+to a particular writer. Early feedback can wait for the next worker turn without interrupting the current turn. Required verification runs
 independently. The bundled indexer uses private Git
 discovery excludes for protected inputs without changing the checkout or owner
 Git settings. The excludes do not grant reads: if an override includes a
@@ -3286,10 +3350,10 @@ end. Accepted results revoke that attempt's worker MCP channels in the same
 transaction; capacity is not released until process exit is confirmed. Native
 edits are not intercepted by channel revocation: late project changes still
 invalidate the digest-bound review, verification or completion gate.
-A failed local review diagnostic can prompt one new independent review of the
-same plan. The runtime binds the failed observation to its original assignment
-and reviewed inputs. The replacement uses the current review packet and must
-meet the ordinary coverage and access checks. The old failure remains recorded.
+A failed local review diagnostic returns for coordinator recovery. Its
+observation stays bound to the original assignment and reviewed inputs. Any
+replacement must independently review the current packet and meet the coverage
+and access checks.
 Reviewer recovery is bound to the active task, assignment and attempt. Its
 capsule identifies the current recorded packet edition; missing or stale
 packets provide no review evidence. Reading a packet grants neither source
@@ -3830,7 +3894,7 @@ The Cortex Workspace desktop slice has a user-level machine service that owns th
 - The Rust test runner emits at most 32 diagnostic identifiers per failed step. It emits no assertion text or executable paths and reserves the machine marker prefix against output from subprocesses.
 - [Standalone desktop qualification](docs/project/verification.md#standalone-cortex-workspace-desktop) runs a trusted, locally built Dev archive extracted without installation (`dpkg-deb -x`, no maintainer scripts) as the owner, in the owner's real environment: real HOME, session bus/keyring, native Codex/Claude and GitHub CLI logins (`GH_CONFIG_DIR` points at the owner's existing gh configuration; nothing is copied). Its five XDG roots and service socket are private to the run, so the persistent release and Dev installations, their settings, registrations and stores, the owner's projects are not used; the extracted app cannot fall back to either installed unit, and the launcher unsets inherited `CORTEX_ROUTING`. There is no nested namespace lab: this is the product's own channel separation, not a boundary for hostile same-user code. Smoke may use the owner's display. Drive requires a private, authenticated Xvfb (per-run X authority cookie, own Xvfb process) and refuses missing private display tools before archive handling. Before any program from the archive is extracted or run with the owner's HOME, gh configuration and session bus, the launcher requires the build's own manifest to be a regular, non-symlink, user-owned, not group/world-writable file whose package identity and SHA-256 match the archive; an absent, symlinked, unreadable or mismatching manifest refuses nonzero before extraction or launch. `drive` is bound to the exact archive digest recorded by a successful private-Xvfb smoke and refuses any other archive. A screenshot counts only when capture exits 0 and the file is a complete, decodable PNG; a failed or partial capture is refused and no digest is retained. Smoke copies only portable routing and defaults to the private extraction and selects an allowed light coordinator there. It checks logins by exit status and retains sanitized route and settings-digest evidence. Drive rereads the same route and settings before starting the approved scenario. Qualification retains no account output or settings bodies. Environment gaps (no display, missing tool, missing login) are recorded as unobserved steps and never count as a pass. Optional installation passes the verified private Dev archive snapshot to apt via sudo, not the mutable build path. Cleanup refuses an unlisted Debian archive anywhere under either named build directory. Paid use still requires explicit authorization for this surface and mode.
 - The package does not depend on Bubblewrap and does not weaken AppArmor or kernel policy. Confined commands and contained MCP servers need a kernel with Landlock enabled (an active LSM); without it they fail closed while engine launches and the Auto host route are unaffected. See [platforms](docs/cortex-workspace/platforms.md).
-- Host resource admission uses Linux memory and pressure observations for brokered command launches, including the actual destination's known hard limits and relevant ancestors. A short shared startup reservation is released independently of process exit; measured recovery gates new launches, not already running commands. Engine and verification protections remain separate. Background Git fetches share a separate one-fetch permit and retain host capacity and repository checks. Admission preserves command and engine authorization and grants no filesystem or network access. See [host memory and heavy commands](docs/features/task-lifecycle/index.md#host-memory-and-heavy-commands).
+- Host resource admission uses Linux memory and pressure observations for brokered command launches, including the actual destination's known hard limits and relevant ancestors. Concurrent starts account for startup memory against an 80% usage threshold. Active memory pressure and hard limits can delay new launches. Recovery is evaluated on each admission attempt. Engine and verification protections remain separate. Background Git fetches share a separate one-fetch permit and retain host capacity and repository checks. Admission preserves command and engine authorization and grants no filesystem or network access. See [host memory and heavy commands](docs/features/task-lifecycle/index.md#host-memory-and-heavy-commands).
 - `history.page` exposes bounded display text, plans, tool titles/status and each call's selected target (path, command, query, skill or report reference) and non-private edit text, not raw tool arguments/results or private report bodies. An untitled update is judged private or not by the title retained for its call, and stays private when none was retained. A refused call keeps only a credential-redacted reason of at most 1,000 characters: the runtime refusal's `message`, or a Cortex tool's error text; engine tool output and report/draft refusals are not kept. A worker's edit lines come from the runtime's own record of that write (unclipped records only), credential-redacted and bounded per edit and per read. Its cursor binds the project, task, session, page size and frozen high-water mark. Owner queue and review drafts live in private service state, separate from immutable captured source history.
 - The service-only `_cortex/workspace_control` method resolves the registered execution and live session/current owner epoch before accepting prompts, worker guidance, worker cancellation or a command-stop request. Stop/Close alone may cancel the exact bound launch before its runtime row exists even when retries have advanced the coordinator epoch; prompts and other controls retain current-epoch checks. It is not a model MCP tool. Worker guidance targets one live channel and is marked delivered when appended to a successful Cortex tool response, not when read or acted on. It grants no authority. The exact gateway command reference and a reason remain required for stopping a command; native engine actions cannot be stopped through this control.
 - Task options are session-local, and verified linked worktrees share the logical project store. Workspace authorization still matches the project ID, local owner and exact registered checkout; a sibling checkout does not inherit that binding. Worktree cleanup never forces dirty removal. Owner-confirmed integration checks current runtime evidence and checkout observation, refuses a dirty or incompatible target, and never hides a push. PR attempts use the installed GitHub CLI and retain ambiguous outcomes without copying credentials. Archive purge uses the existing exclusive-lock/journaled runtime cleanup, active-execution protection and explicit space-reclamation outcome. Project removal keeps files and history; the native editor action resolves only a registered project, never a webview-supplied command. See [task execution](docs/cortex-workspace/local-task-execution.md).
@@ -4421,6 +4485,16 @@ That Claude Code asks before a read outside its working directory, honours the
 root follows from the installed adapters' code and documented behavior (for
 Codex also from the probe above); the Claude part has not been observed in a live run.
 
+For missing review evidence, Cortex reports the route and gateway tools
+recorded for the reviewer's channel and the observed access mode when
+available. Access to the specific target remains unconfirmed. A strategy
+decision grants no permission and cannot replace independent review.
+
+During review, project-relative `project_read` treats an unaliased template
+named exactly `.env.example` as ordinary text. Keep only sample values there.
+The exception leaves credential write controls, search and native tool policy
+unchanged. Other `.env*` files retain property-only review.
+
 **Gateway boundaries.** A writing worker's runtime-declared assignment work area
 coordinates parallel writers; it is not a gateway write boundary. The gateway
 enforces assignment/role authority, user-protected paths, protected-path decisions
@@ -4932,6 +5006,8 @@ Unconfined ACP engine launches use a transient user scope when the full property
 
 Both Workspace service units set `MemoryHigh=80%`. Brokered command admission considers known hard-limit headroom at the selected destination and relevant ancestors, rather than treating a sibling scope as the service leaf. Kernel throttling remains separate from admission.
 
+An explicit MCP cancellation received before the pending reply stops a parked command still awaiting admission. Parked work can survive transport closure and still requires its original task and channel authority at release.
+
 The Linux service units set `ManagedOOMPreference=omit` for the controller cgroup. The memory-pressure preference applies where `systemd-oomd` honors its cgroup ownership and extended attributes. Engine and command scopes and verification slices remain eligible under the monitored ancestor.
 
 Supervised commands can run in a transient systemd user scope (`systemd-run --user --scope`, bound to the service unit), a sibling of the service cgroup, with `MemoryHigh` at 60% and `MemoryMax` at 75% of RAM and `OOMPolicy=continue`. The scope lets the kernel throttle or kill memory-intensive children independently of the controller. A sandboxed supervisor can report a kernel OOM recorded in its command scope; an unobserved exit keeps its actual signal or unknown outcome. Inside either installed controller unit, heavy or unclassified brokered payloads (including Auto host commands) require a separate scope confirmed before release; missing scope placement is a no-launch refusal, not an admission timeout or an access denial. Light commands and standalone placement retain their normal memory admission. The Landlock ruleset is unchanged. A runtime-run verification command cannot be wrapped by `systemd-run` (its Landlock ruleset is entered in its own `pre_exec`), so both shipped user units set `OOMPolicy=continue` (a kernel OOM kill of one such child no longer stops the service) and the command gets a budgeted transient user slice instead: the runtime asks the user manager for `cortexverify<pid>x<n>.slice` (`MemoryMax` 70% of RAM, `MemoryHigh`, no swap, low CPU weight, bound to the service unit), opens that slice's `cgroup.procs` before the fork, and the child writes `0` to the already open descriptor in `pre_exec`, where a write to an open descriptor is not subject to its ruleset. A failed move prevents exec. The slice is a resource-accounting boundary only: the child's Landlock confinement, environment and credentials are unchanged and no new path is granted. All active slices together are budgeted 80% of RAM. A kernel OOM kill inside a slice settles that command alone (`failure: command_out_of_memory`, an incomplete observation that the runtime reruns once and then waits on, never replans). A userspace memory-pressure kill (`systemd-oomd`) sends SIGKILL without setting the kernel OOM counter, and its decision names the cgroup it acted on, not the member that died. The host offers no supported identity for the killed process, so the service does not read the journal or attribute the signal: a direct child without a kernel OOM counter stays a real `command_signalled`, whatever memory pressure the host reports, and no additional privilege or access is requested. The slice is killed (`cgroup.kill`) and stopped when the command ends or the service receives SIGTERM, and slices left by a killed service are swept at the next start. If a slice is unavailable, the installed controller will not start heavy local verification unbudgeted. Standalone checks, light local checks and the independently memory-limited shared-verification container are not subject to that refusal. On Linux the runtime attempts to set its `oom_score_adj` to at least 800 and above the service's adjustment where the 1000 ceiling permits, without lowering the child's existing value or changing the service. Missing procfs or denied adjustment leaves the OOM scoring preference best effort; the preference does not guarantee the kernel's victim choice and grants no access. A service stop on SIGTERM is bounded to 20 seconds so it completes inside `TimeoutStopSec=30s`; unfinished steps are recovered from the store at the next start.
@@ -4942,7 +5018,7 @@ A runtime-created review repair of a typed-output producer receives publication 
 
 A plan task may carry the optional boolean `test_first_baseline`. It grants nothing and changes no scope or route: the runtime only adds the baseline guidance and the path of its assertion helper (`scripts/expect-failure.sh`, shipped in the runtime payload) to that node's assignment, and the `open_failed_check` correction names the same helper. The helper runs the inner command with the worker's own confinement and exits 0 only when that command failed (with the exact status when given) and its output holds every named failure text; a passing, differently failing or unnamed run exits nonzero. The failed inner run is never reported as a pass.
 
-A new budgeted verification slice waits, bounded to 30 seconds, while the host's memory-pressure observations (`/proc/pressure/memory`, `MemAvailable` and the heavy-work floors used for launch admission) report pressure, and then starts anyway: the wait delays a start and never removes the slice's own memory limit. A wait is recorded on the receipt as `memory_wait`.
+A new budgeted verification slice waits for launch admission while the host reports memory pressure. Cancellation or service shutdown can end the wait before launch. The execution deadline excludes this wait and the slice's memory limit applies once the command starts. The receipt records the wait as `memory_wait`.
 
 <a id="owner-password-for-sudo-askpass-and-host-rerouting"></a>
 

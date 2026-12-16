@@ -8,8 +8,8 @@
 //! run in flight and restarts the debounce. At most `slots` early checks run at
 //! once, and each launch still passes the verification launch admission (memory
 //! pressure wait, budgeted slice, low CPU weight). A failure reaches the worker as a
-//! runtime note on its guidance channel, once per distinct output. A check that did
-//! not run (no cheap check known, memory pressure, timeout, cancelled) is reported as
+//! runtime note in its next prompt, once per distinct output. A check that did
+//! not run (no cheap check known, timeout, cancelled) is reported as
 //! not run, never as passed. Early checks never satisfy verification: the full
 //! required suite still runs once at the end of the task.
 use crate::native_check_selection::{derive_fast, select, FastCheck, Phase};
@@ -18,7 +18,6 @@ use cortex_core::{
     store::executor::StoreExecutor,
 };
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,
@@ -27,7 +26,7 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
-use tokio::sync::{mpsc, watch, Semaphore};
+use tokio::sync::{watch, Semaphore};
 
 /// Quiet interval after the last file change before checks start.
 pub(crate) const DEBOUNCE: Duration = Duration::from_secs(8);
@@ -56,7 +55,20 @@ pub(crate) struct Writer {
     credential: Credential,
 }
 
+pub(crate) struct Batch {
+    pub(crate) text: String,
+    units: Vec<(String, String)>,
+}
+
 impl Writer {
+    pub(crate) fn batch(&self) -> Option<Batch> {
+        shared().batch(&self.assignment, &self.credential.channel_id)
+    }
+
+    pub(crate) fn acknowledge(&self, batch: Batch) {
+        shared().acknowledge(&self.assignment, &self.credential.channel_id, batch);
+    }
+
     pub(crate) fn new(assignment: &str, credential: Credential) -> Self {
         Self {
             assignment: assignment.to_owned(),
@@ -144,43 +156,24 @@ impl Runner for ConfinedRunner {
             } else {
                 None
             };
-            let call = async {
-                match (&early, &target.logical) {
-                    (Some(dir), _) => {
-                        crate::native_effects::verify_early(
-                            target.root.clone(),
-                            target.logical.clone(),
-                            &check.argv,
-                            dir.clone(),
-                            inner,
-                        )
-                        .await
-                    }
-                    (None, Some(_)) => {
-                        crate::native_effects::verify_worktree(
-                            target.root.clone(),
-                            target.logical.clone().unwrap_or_default(),
-                            &check.argv,
-                            inner,
-                        )
-                        .await
-                    }
-                    (None, None) => {
-                        crate::native_effects::verify_cancelled(
-                            target.root.clone(),
-                            &check.argv,
-                            inner,
-                        )
-                        .await
-                    }
-                }
-            };
+            let call = crate::native_effects::verify_early(
+                target.root,
+                target.logical,
+                &check.argv,
+                early.clone(),
+                inner,
+                DEADLINE,
+            );
             tokio::pin!(call);
             let mut why = None;
             let result = tokio::select! {
+                biased;
+                _ = async { let _ = cancel.wait_for(|cancelled| *cancelled).await; } => {
+                    why = Some("cancelled");
+                    stop.send_replace(true);
+                    (&mut call).await
+                }
                 r = &mut call => r,
-                _ = tokio::time::sleep(DEADLINE) => { why = Some("timed_out"); stop.send_replace(true); (&mut call).await }
-                _ = cancel.changed() => { why = Some("cancelled"); stop.send_replace(true); (&mut call).await }
             };
             if early.is_some() {
                 let _ =
@@ -197,6 +190,7 @@ impl Runner for ConfinedRunner {
             if seen["complete"] != true {
                 return Outcome::NotRun(match seen["failure"].as_str() {
                     Some("command_out_of_memory") => "command_out_of_memory",
+                    Some("command_timeout") => "timed_out",
                     _ => "environment_incomplete",
                 });
             }
@@ -231,9 +225,10 @@ struct AssignmentState {
     declared: Vec<Vec<String>>,
     generation: u64,
     cancel: watch::Sender<bool>,
-    sender: Option<mpsc::Sender<Value>>,
     /// Latest result per unit.
     results: BTreeMap<String, Value>,
+    /// Unconfirmed failures, coalesced by unit until a worker prompt returns.
+    notes: BTreeMap<String, String>,
     /// Digest of the failure last delivered per unit.
     delivered: BTreeMap<String, String>,
 }
@@ -255,7 +250,7 @@ pub(crate) fn shared() -> &'static EarlyChecks {
     SHARED.get_or_init(|| EarlyChecks::new(Arc::new(ConfinedRunner), DEBOUNCE, SLOTS))
 }
 
-fn note_text(unit: &str, argv: &[String], output: &str) -> String {
+pub(crate) fn note_text(unit: &str, argv: &[String], output: &str) -> String {
     format!(
         "Runtime early check failed for {unit} (`{}`). This is an early signal from the runtime, \
          not the final verification and not a review. Fix it within your scope before you submit \
@@ -280,14 +275,8 @@ impl EarlyChecks {
     }
 
     #[cfg(test)]
-    pub(crate) fn register(
-        &self,
-        assignment: &str,
-        target: Target,
-        declared: Vec<Vec<String>>,
-        sender: Option<mpsc::Sender<Value>>,
-    ) {
-        self.register_channel(assignment, assignment, target, declared, sender);
+    pub(crate) fn register(&self, assignment: &str, target: Target, declared: Vec<Vec<String>>) {
+        self.register_channel(assignment, assignment, target, declared);
     }
 
     fn register_channel(
@@ -296,7 +285,6 @@ impl EarlyChecks {
         channel: &str,
         target: Target,
         declared: Vec<Vec<String>>,
-        sender: Option<mpsc::Sender<Value>>,
     ) {
         let mut map = self.lock();
         let generation = map
@@ -313,8 +301,8 @@ impl EarlyChecks {
                 declared,
                 generation,
                 cancel: watch::channel(false).0,
-                sender,
                 results: BTreeMap::new(),
+                notes: BTreeMap::new(),
                 delivered: BTreeMap::new(),
             },
         );
@@ -335,7 +323,7 @@ impl EarlyChecks {
             state.generation += 1;
             state.cancel.send_replace(true);
             state.channel.clear();
-            state.sender = None;
+            state.notes.clear();
             state.pending.clear();
         }
     }
@@ -478,7 +466,7 @@ impl EarlyChecks {
         }
     }
 
-    /// Record one result; deliver a failure once. False when superseded.
+    /// Record one result without waking or interrupting the worker. False when superseded.
     fn record(
         &self,
         assignment: &str,
@@ -503,21 +491,14 @@ impl EarlyChecks {
             unit.to_owned(),
             json!({"unit":unit,"argv":argv,"status":status,"detail":detail}),
         );
+        state.notes.remove(unit);
         match outcome {
             Outcome::Failed(output) => {
-                let digest = format!("{:x}", Sha256::digest(output.as_bytes()));
-                if state.delivered.get(unit) != Some(&digest) {
-                    let note = json!({"requestId":null,"runtime_note":true,
-                        "text":note_text(unit, argv, &output)});
-                    // A full channel keeps the failure in the report and retries on
-                    // the next distinct result.
-                    if state
-                        .sender
-                        .as_ref()
-                        .is_some_and(|s| s.try_send(note).is_ok())
-                    {
-                        state.delivered.insert(unit.to_owned(), digest);
-                    }
+                let text = note_text(unit, argv, &output);
+                if state.delivered.get(unit)
+                    != Some(&crate::native_project::digest(text.as_bytes()))
+                {
+                    state.notes.insert(unit.to_owned(), text);
                 }
             }
             Outcome::Passed => {
@@ -526,6 +507,61 @@ impl EarlyChecks {
             Outcome::NotRun(_) => {}
         }
         true
+    }
+
+    /// Snapshot only settled checks. A new sweep can still replace or clear a
+    /// failure while its prompt is running. Leave excess notes for another turn.
+    fn batch(&self, assignment: &str, channel: &str) -> Option<Batch> {
+        let map = self.lock();
+        let state = map
+            .get(assignment)
+            .filter(|s| s.channel == channel && !channel.is_empty() && s.pending.is_empty())?;
+        let mut text = String::new();
+        let mut units = Vec::new();
+        for (unit, note) in &state.notes {
+            if !text.is_empty() {
+                if text.len() + note.len() + 2 > 4 * TAIL {
+                    break;
+                }
+                text.push_str("\n\n");
+            }
+            text.push_str(note);
+            units.push((unit.clone(), crate::native_project::digest(note.as_bytes())));
+        }
+        (!units.is_empty()).then_some(Batch { text, units })
+    }
+
+    fn acknowledge(&self, assignment: &str, channel: &str, batch: Batch) {
+        let mut map = self.lock();
+        let Some(state) = map.get_mut(assignment).filter(|s| s.channel == channel) else {
+            return;
+        };
+        for (unit, digest) in batch.units {
+            if state
+                .notes
+                .get(&unit)
+                .is_some_and(|text| crate::native_project::digest(text.as_bytes()) == digest)
+            {
+                state.notes.remove(&unit);
+                state.delivered.insert(unit, digest);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture_failure(&self, assignment: &str, channel: &str, output: &str) {
+        let generation = {
+            let map = self.lock();
+            assert_eq!(map[assignment].channel, channel);
+            map[assignment].generation
+        };
+        assert!(self.record(
+            assignment,
+            generation,
+            "fixture",
+            &["check".into()],
+            Outcome::Failed(output.into())
+        ));
     }
 
     pub(crate) fn index_generation(&self, task: &str, root: &Path) -> u64 {
@@ -589,11 +625,10 @@ impl EarlyChecks {
         executor: Arc<StoreExecutor>,
         target: Target,
         declared: Vec<Vec<String>>,
-        sender: Option<mpsc::Sender<Value>>,
     ) -> WatchGuard {
         let assignment = writer.assignment.clone();
         let channel = writer.credential.channel_id.clone();
-        self.register_channel(&assignment, &channel, target.clone(), declared, sender);
+        self.register_channel(&assignment, &channel, target.clone(), declared);
         let writer = writer.clone();
         let this = self.clone();
         let name = task.to_owned();
@@ -683,7 +718,6 @@ impl crate::native_sessions::NativeHost {
         task: &str,
         owner: &cortex_core::ownership::OwnerEpoch,
         writer: &Writer,
-        sender: Option<mpsc::Sender<Value>>,
     ) -> Option<WatchGuard> {
         if !enabled() {
             return None;
@@ -734,14 +768,7 @@ impl crate::native_sessions::NativeHost {
         );
         Some(
             shared()
-                .watch(
-                    task,
-                    writer,
-                    self.executor.clone(),
-                    target,
-                    declared,
-                    sender,
-                )
+                .watch(task, writer, self.executor.clone(), target, declared)
                 .also(hint),
         )
     }
@@ -855,18 +882,18 @@ mod tests {
         let early = EarlyChecks::new(Arc::new(fake(0, false)), DEBOUNCE, 1);
         let a = Path::new("/first-checkout");
         let b = Path::new("/other-checkout");
-        early.register("t", target(a.into()), Vec::new(), None);
+        early.register("t", target(a.into()), Vec::new());
         for _ in 0..3 {
             early.note_change("t", ["lib.rs".to_owned()]);
         }
         let covered = early.index_generation("t", a);
         assert_eq!(covered, 3);
-        early.register("t", target(a.into()), Vec::new(), None);
+        early.register("t", target(a.into()), Vec::new());
         assert_eq!(early.changes_since_index("t", a, covered), 0);
         early.note_change("t", ["lib.rs".to_owned()]);
         assert_eq!(early.index_generation("t", a), 4);
         assert_eq!(early.changes_since_index("t", a, covered), 1);
-        early.register("t", target(b.into()), Vec::new(), None);
+        early.register("t", target(b.into()), Vec::new());
         assert_eq!(early.changes_since_index("t", a, covered), 1);
         early.note_checkout_change(
             "t",
@@ -889,8 +916,7 @@ mod tests {
         let root = project("scope", &["a", "b"]);
         let runner = fake(10_000, true);
         let early = EarlyChecks::new(Arc::new(runner.clone()), Duration::from_secs(2), 1);
-        let (tx, mut rx) = mpsc::channel(8);
-        early.register_channel("writer", "current", target(root.clone()), vec![], Some(tx));
+        early.register_channel("writer", "current", target(root.clone()), vec![]);
         let a = "crates/a/src/lib.rs";
         let b = "crates/b/src/lib.rs";
         let scope = ["crates/a/**".to_owned()];
@@ -914,9 +940,10 @@ mod tests {
         sweep(vec![b.into()], &scope);
         tokio::time::sleep(Duration::from_secs(11)).await;
         assert_eq!(runner.started.load(Ordering::SeqCst), 1);
-        assert!(rx.try_recv().unwrap()["text"]
-            .as_str()
+        assert!(early
+            .batch("writer", "current")
             .unwrap()
+            .text
             .contains("-p a"));
         // A later grant takes effect on the next sweep.
         sweep(vec![b.into()], &[scope[0].clone(), b.into()]);
@@ -930,7 +957,7 @@ mod tests {
         let root = project("guards", &["a", "b"]);
         let runner = fake(10, false);
         let early = EarlyChecks::new(Arc::new(runner.clone()), Duration::from_secs(1), 1);
-        early.register_channel("a", "old", target(root.clone()), vec![], None);
+        early.register_channel("a", "old", target(root.clone()), vec![]);
         let old = WatchGuard {
             checks: early.clone(),
             assignment: "a".into(),
@@ -939,7 +966,7 @@ mod tests {
             also: vec![],
         };
         for id in ["a", "b"] {
-            early.register_channel(id, id, target(root.clone()), vec![], None);
+            early.register_channel(id, id, target(root.clone()), vec![]);
             early.note_checkout_change(
                 "task",
                 id,
@@ -962,13 +989,40 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[test]
+    fn early_checks_only_acknowledge_current_notes_for_the_same_channel() {
+        let early = EarlyChecks::new(Arc::new(fake(0, true)), DEBOUNCE, 1);
+        early.register_channel("a", "writer", target("checkout".into()), vec![]);
+        let record = |unit, result| assert!(early.record("a", 0, unit, &[], result));
+        for unit in ["one", "two", "fixed", "unknown"] {
+            record(unit, Outcome::Failed("first".into()));
+        }
+        record("fixed", Outcome::Passed);
+        record("unknown", Outcome::NotRun("timeout"));
+        assert!(early.batch("a", "other").is_none());
+        let batch = early.batch("a", "writer").unwrap();
+        assert_eq!(batch.units.len(), 2);
+        assert!(batch.text.contains("for one"));
+        assert!(batch.text.contains("for two"));
+        // Cancellation leaves the batch pending. A newer result must survive
+        // a late acknowledgement of the previous snapshot.
+        assert_eq!(early.batch("a", "writer").unwrap().text, batch.text);
+        record("two", Outcome::Failed("new error".into()));
+        early.acknowledge("a", "writer", batch);
+        let next = early.batch("a", "writer").unwrap();
+        assert_eq!(next.units.len(), 1);
+        assert!(next.text.contains("new error"));
+        assert_eq!(early.report("a")["verification_evidence"], false);
+        early.stop_channel("a", "writer");
+        assert!(early.batch("a", "writer").is_none());
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_burst_of_changes_runs_one_debounced_check_and_a_failure_reaches_the_worker() {
         let root = project("burst", &["a"]);
         let runner = fake(100, true);
         let early = EarlyChecks::new(Arc::new(runner.clone()), Duration::from_secs(5), 1);
-        let (tx, mut rx) = mpsc::channel(8);
-        early.register("t", target(root), Vec::new(), Some(tx));
+        early.register("t", target(root), Vec::new());
         for _ in 0..3 {
             early.note_change("t", ["crates/a/src/lib.rs".to_owned()]);
             tokio::time::sleep(Duration::from_secs(2)).await;
@@ -980,18 +1034,15 @@ mod tests {
         );
         tokio::time::sleep(Duration::from_secs(10)).await;
         assert_eq!(runner.started.load(Ordering::SeqCst), 1);
-        let note = rx.try_recv().expect("failure delivered as a runtime note");
-        assert_eq!(note["runtime_note"], true);
-        assert!(note["text"]
-            .as_str()
-            .unwrap()
-            .contains("cargo check --locked --offline -p a"));
-        assert!(note["text"].as_str().unwrap().contains("E0425"));
+        let note = early.batch("t", "t").unwrap();
+        assert!(note.text.contains("cargo check --locked --offline -p a"));
+        assert!(note.text.contains("E0425"));
+        early.acknowledge("t", "t", note);
         // The same output is not delivered twice.
         early.note_change("t", ["crates/a/src/lib.rs".to_owned()]);
         tokio::time::sleep(Duration::from_secs(10)).await;
         assert_eq!(runner.started.load(Ordering::SeqCst), 2);
-        assert!(rx.try_recv().is_err());
+        assert!(early.batch("t", "t").is_none());
         let report = early.report("t");
         assert_eq!(report["early_checks"][0]["status"], "failed");
         assert_eq!(report["verification_evidence"], false);
@@ -1003,7 +1054,7 @@ mod tests {
         let root = project("cancel", &["a"]);
         let runner = fake(60_000, false);
         let early = EarlyChecks::new(Arc::new(runner.clone()), Duration::from_secs(1), 1);
-        early.register("t", target(root), Vec::new(), None);
+        early.register("t", target(root), Vec::new());
         early.note_change("t", ["crates/a/src/lib.rs".to_owned()]);
         tokio::time::sleep(Duration::from_secs(3)).await;
         assert_eq!(runner.active.load(Ordering::SeqCst), 1);
@@ -1020,7 +1071,7 @@ mod tests {
         let root = project("slots", &["a", "b", "c"]);
         let runner = fake(1_000, false);
         let early = EarlyChecks::new(Arc::new(runner.clone()), Duration::from_secs(1), 1);
-        early.register("t", target(root), Vec::new(), None);
+        early.register("t", target(root), Vec::new());
         early.note_change(
             "t",
             ["a", "b", "c"].map(|c| format!("crates/{c}/src/lib.rs")),
@@ -1037,8 +1088,8 @@ mod tests {
         let (a, b) = (project("sh-a", &["a"]), project("sh-b", &["a"]));
         let runner = fake(1_000, false);
         let early = EarlyChecks::new(Arc::new(runner.clone()), Duration::from_secs(1), 1);
-        early.register("one", target(a), Vec::new(), None);
-        early.register("two", target(b), Vec::new(), None);
+        early.register("one", target(a), Vec::new());
+        early.register("two", target(b), Vec::new());
         early.note_change("one", ["crates/a/src/lib.rs".to_owned()]);
         early.note_change("two", ["crates/a/src/lib.rs".to_owned()]);
         tokio::time::sleep(Duration::from_secs(10)).await;
@@ -1053,7 +1104,7 @@ mod tests {
         std::fs::write(root.join("docs/a.md"), "x").unwrap();
         let runner = fake(10, false);
         let early = EarlyChecks::new(Arc::new(runner.clone()), Duration::from_secs(1), 1);
-        early.register("t", target(root), Vec::new(), None);
+        early.register("t", target(root), Vec::new());
         early.note_change("t", ["docs/a.md".to_owned()]);
         tokio::time::sleep(Duration::from_secs(3)).await;
         assert_eq!(runner.started.load(Ordering::SeqCst), 0);
@@ -1069,7 +1120,7 @@ mod tests {
         let early = EarlyChecks::new(Arc::new(runner), Duration::from_secs(1), 1);
         let a: Vec<String> = ["cargo", "test", "-p", "a"].map(String::from).to_vec();
         let b: Vec<String> = ["cargo", "test", "-p", "b"].map(String::from).to_vec();
-        early.register("t", target(root), vec![a, b], None);
+        early.register("t", target(root), vec![a, b]);
         early.note_change("t", ["crates/b/src/lib.rs".to_owned()]);
         let declared = &early.report("t")["declared_checks"];
         assert_eq!(declared["selected"].as_array().unwrap().len(), 1);
@@ -1081,7 +1132,7 @@ mod tests {
         let root = project("stop", &["a"]);
         let runner = fake(10, false);
         let early = EarlyChecks::new(Arc::new(runner.clone()), Duration::from_secs(5), 1);
-        early.register("t", target(root), Vec::new(), None);
+        early.register("t", target(root), Vec::new());
         early.note_change("t", ["crates/a/src/lib.rs".to_owned()]);
         early.stop("t");
         tokio::time::sleep(Duration::from_secs(20)).await;

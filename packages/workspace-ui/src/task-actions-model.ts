@@ -1,5 +1,6 @@
 import { capabilityOf, taskEditable, type CommandReceipt, type WorkspaceCommand } from "@cortex/workspace-domain";
 import type { Ws } from "./ctx";
+import { DRAFT_SAVED } from "./copy";
 import { onScreen } from "./freshness";
 import { archiveBlocked, archiveLabel, gitItems } from "./git-actions-model";
 import { revealCard, revealKey } from "./reveal-intent";
@@ -38,7 +39,7 @@ export function taskActionsFor(v: TaskView, ws: ActionScope): TaskAction[] {
   const state = ws.store.state();
   const checkout = taskCheckout(state, task);
   const unknown = v.unknown ? "Unavailable until this task's state is confirmed" : undefined;
-  const gate = (type: WorkspaceCommand["type"], why?: string) => why ?? ws.gate(type);
+  const gate = (type: WorkspaceCommand["type"], why?: string) => (task.draftPending === true ? DRAFT_SAVED : why) ?? ws.gate(type);
   const result: TaskAction[] = [];
   const add = (id: string, label: string, icon: string, run: TaskAction["run"], why?: string, extra?: Partial<Pick<TaskAction, "keys" | "danger" | "group" | "sub">>) => {
     result.push({ id, label, icon, enabled: !why, why, group: "task", ...extra, run: () => { if (!why) return run(); } });

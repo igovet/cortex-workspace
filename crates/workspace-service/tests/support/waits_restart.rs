@@ -316,10 +316,7 @@ pub(super) async fn run(outage: bool) -> CoreResult<()> {
             "an outage wait (and its scheduled time) must survive the restart unchanged"
         );
     } else {
-        assert!(
-            keys(&after_waits).contains(&dependency),
-            "the dependency wait must survive the restart: {after_waits:?}"
-        );
+        let transitioned = events(&store, &task, "TASK_STATE_CHANGED");
         if !fallback_before && !fallback_after {
             assert_eq!(
                 keys(&after_waits),
@@ -344,10 +341,34 @@ pub(super) async fn run(outage: bool) -> CoreResult<()> {
             !keys(&recovered_waits).iter().any(|k| k.1 == "handoff"),
             "the settled handoff is still listed: {recovered_waits:?}"
         );
-        assert!(
-            keys(&recovered_waits).contains(&dependency),
-            "{recovered_waits:?}"
+        assert_eq!(
+            events(&store, &task, "HANDOFF_COORDINATOR_FALLBACK").len(),
+            1
         );
+        for (observed, transitions) in [
+            (&after_waits, transitioned),
+            (
+                &recovered_waits,
+                events(&store, &task, "TASK_STATE_CHANGED"),
+            ),
+        ] {
+            if keys(observed).contains(&dependency) {
+                continue;
+            }
+            // A coordinator can already have replaced this pending dependency
+            // before either snapshot. Require a recorded transition after
+            // the interrupted handoff and no execution of the blocked node.
+            assert!(
+                transitions
+                    .iter()
+                    .any(|(id, event)| *id > fallback.0 && event["state"] == "PLANNING"),
+                "{observed:?} {transitions:?}"
+            );
+            assert!(!events(&store, &task, "ASSIGNMENT_CREATED")
+                .iter()
+                .any(|(_, event)| event["node"] == "b"
+                    && event["revision"] == fallback.1["revision"]));
+        }
     }
 
     // Release the held peers and let the runtime go on; then settle the task as the owner closes it.

@@ -166,6 +166,7 @@ pub fn store(channel: &Channel) -> Res<()> {
     let home = Path::new(HOME);
     let root = home.join("large-project");
     let db = channel.store_db(home, &root)?;
+    // Only format 13 keeps display bodies in the file-state journal; 12 and 14 store peer bodies inline.
     let file_state = super::native::query_disk(&db, "PRAGMA user_version")? == "13";
     let store = Store::open(channel.project_key(home, &root)?, OpenMode::RuntimeValidate)
         .map_err(|error| error.to_string())?;

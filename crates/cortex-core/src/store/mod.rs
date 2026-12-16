@@ -2,8 +2,18 @@
 mod commit_signal;
 mod file_state;
 pub(crate) mod history_files;
+pub use file_state::rows::questions::ConsultationWait;
 pub use commit_signal::CommitSignal;
 pub use file_state::database_path;
+pub(crate) use file_state::rows::board::FileBoardRows;
+pub(crate) use file_state::rows::history_metadata::HistoryMetadata;
+pub(crate) use file_state::rows::history_read::{FileHistory, HistorySource};
+pub use file_state::rows::events::RuntimeRouteEvent;
+pub use file_state::rows::command_policy::CommandPolicyWatch;
+pub use file_state::rows::commands::FileRecordedExit;
+pub use file_state::rows::permissions::PermissionReceipt;
+pub use file_state::rows::receipt_write::{CommandObservationEvent, ExitedReceipt};
+pub use file_state::rows::usage::CommittedUsage;
 mod diagnostic;
 pub use diagnostic::StorageDiagnostic;
 pub mod documents;
@@ -69,10 +79,19 @@ pub enum OpenMode {
     /// Live WAL reader. Never initializes, migrates, installs hooks or writes domain data.
     LiveReadOnly,
 }
+struct OpenedSelector {
+    key: ProjectKey,
+    lock: AccessLock,
+    db: Connection,
+    version: i64,
+    relocated: bool,
+}
+
 pub struct Store {
     key: ProjectKey,
     mode: OpenMode,
-    connection: Mutex<Connection>,
+    connection: Mutex<Option<Connection>>,
+    owner_gate: std::sync::OnceLock<std::sync::Arc<executor::admission::Gate>>,
     file_state: Option<file_state::State>,
     inspection: Option<AccessLock>,
     // Fences offline replacement while a reusable connection is alive.
@@ -86,7 +105,53 @@ pub struct Store {
     /// A reader-pool connection: every write is refused (`storage_read_lane`).
     read_lane: bool,
 }
+struct CallbackConnection<'a>(std::sync::MutexGuard<'a, Option<Connection>>);
+impl std::ops::Deref for CallbackConnection<'_> {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        self.0.as_ref().expect("initialized connection")
+    }
+}
+impl std::ops::DerefMut for CallbackConnection<'_> {
+    fn deref_mut(&mut self) -> &mut Connection {
+        self.0.as_mut().expect("initialized connection")
+    }
+}
 impl Store {
+    fn callback_db(&self) -> CoreResult<CallbackConnection<'_>> {
+        let mut slot = self
+            .connection
+            .lock()
+            .map_err(|_| CoreError::Refused("storage_unavailable"))?;
+        if slot.is_none() {
+            let state = self
+                .file_state
+                .as_ref()
+                .ok_or(CoreError::Refused("storage_unavailable"))?;
+            let read_only = matches!(
+                self.mode,
+                OpenMode::LiveReadOnly | OpenMode::InspectImmutable
+            );
+            let mut db = state.callback_connection(&self.key.database(), read_only)?;
+            schema::validate_project(
+                &db,
+                self.key
+                    .root()
+                    .to_str()
+                    .ok_or(CoreError::Refused("invalid_project"))?,
+            )?;
+            if read_only {
+                db.pragma_update(None, "query_only", "ON")?;
+            } else {
+                outbox::install(&mut db)?;
+            }
+            if let Some(gate) = self.owner_gate.get() {
+                gate.install_sql(&db)?;
+            }
+            *slot = Some(db);
+        }
+        Ok(CallbackConnection(slot))
+    }
     pub fn open(key: ProjectKey, mode: OpenMode) -> CoreResult<Self> {
         Self::open_with_wait(key, mode, Duration::from_secs(2), Duration::from_secs(15))
     }
@@ -139,14 +204,12 @@ impl Store {
         )
     }
 
-    fn open_checked(
+    fn open_selector(
         key: ProjectKey,
         mode: OpenMode,
         access_wait: Duration,
         sqlite_wait: Duration,
-        acp_session: Option<&str>,
-        activate_files: bool,
-    ) -> CoreResult<Option<Self>> {
+    ) -> CoreResult<OpenedSelector> {
         let location::Resolution {
             key,
             _anchor: location_guard,
@@ -202,7 +265,7 @@ impl Store {
                 return refuse("storage_inspection_requires_checkpoint");
             }
         }
-        let mut db = if inspection {
+        let db = if inspection {
             // URI escaping prevents project names containing ?/#/% from changing flags.
             let bytes = key.database().as_os_str().as_encoded_bytes().to_vec();
             let uri = format!(
@@ -248,7 +311,7 @@ impl Store {
                 .to_str()
                 .ok_or(CoreError::Refused("invalid_project"))?,
         )?;
-        if version == schema::FORMAT && release && !has_tasks {
+        if (version == schema::FORMAT || version == schema::DURABLE) && release && !has_tasks {
             // A previously opened but still empty store must not hide the old
             // project. A populated canonical store takes precedence over the
             // old root, even if that root is unreadable.
@@ -262,6 +325,34 @@ impl Store {
                 }
             }
         }
+        Ok(OpenedSelector {
+            key,
+            lock,
+            db,
+            version,
+            relocated: binding.is_some(),
+        })
+    }
+
+    fn open_checked(
+        key: ProjectKey,
+        mode: OpenMode,
+        access_wait: Duration,
+        sqlite_wait: Duration,
+        acp_session: Option<&str>,
+        activate_files: bool,
+    ) -> CoreResult<Option<Self>> {
+        let OpenedSelector {
+            key,
+            lock,
+            mut db,
+            version,
+            relocated,
+        } = Self::open_selector(key, mode, access_wait, sqlite_wait)?;
+        let directory = key.directory();
+        let initialize = mode == OpenMode::Initialize;
+        let inspection = mode == OpenMode::InspectImmutable;
+        let read_only = inspection || mode == OpenMode::LiveReadOnly;
         if version == 11 && !initialize {
             if let Some(session) = acp_session {
                 let has_sessions: bool = db.query_row(
@@ -296,7 +387,48 @@ impl Store {
             migration::upgrade11(&mut db, &key.directory())?;
             connection_guard.as_ref().unwrap().downgrade()?;
         }
-        if initialize && version != file_state::VERSION {
+        // Format 13 is retired: an initializing open resumes any pending
+        // cutover or purge, then replays the log once into a durable format-14
+        // database. No disposable SQL projection is ever built again.
+        let mut version = version;
+        if version == file_state::VERSION {
+            if !initialize {
+                return refuse("legacy_storage_migration_required");
+            }
+            let guard = connection_guard
+                .as_ref()
+                .ok_or(CoreError::Refused("inspection_read_only"))?;
+            guard.upgrade()?;
+            if file_state::cleanup_pending(&directory)? {
+                file_state::finish_cleanup(&db, &directory, key.root())?;
+            }
+            if file_state::purge_pending(&directory)? {
+                file_state::finish_purge(&db, &directory, key.root())?;
+            }
+            file_state::upgrade_durable(
+                db,
+                &directory,
+                key.root()
+                    .to_str()
+                    .ok_or(CoreError::Refused("invalid_project"))?,
+            )?;
+            db = Connection::open_with_flags(
+                key.database(),
+                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?;
+            db.busy_timeout(sqlite_wait)?;
+            db.pragma_update(None, "foreign_keys", "ON")?;
+            db.pragma_update(None, "synchronous", "FULL")?;
+            version = schema::validate_header(&db, true)?;
+            if version != schema::DURABLE {
+                return refuse("unsupported_storage");
+            }
+            guard.downgrade()?;
+        }
+        if version == schema::DURABLE {
+            history_files::attach(&mut db, &directory, !read_only)?;
+        }
+        if initialize {
             // A database created now returns freed pages to the file incrementally. SQLite only
             // honours this before the first table exists; an existing store keeps its mode.
             if version == 0 {
@@ -309,69 +441,35 @@ impl Store {
                 schema::install(&tx)?;
                 tx.commit()?;
             }
+            if version != schema::DURABLE {
+                let guard = connection_guard
+                    .as_ref()
+                    .ok_or(CoreError::Refused("inspection_read_only"))?;
+                guard.upgrade()?;
+                file_state::convert_legacy(&mut db, &directory)?;
+                guard.downgrade()?;
+                version = schema::DURABLE;
+                history_files::attach(&mut db, &directory, !read_only)?;
+            }
             // Planner statistics for the read indexes: SQLite's own open-time `optimize`, which analyzes
             // a table only if it was never analyzed or has grown many times over since, each pass
             // sampling a bounded number of rows (`analysis_limit`), so its cost does not grow with the store.
             // It runs under this open's exclusive `.access.lock`, in SQLite's own transaction.
             db.execute_batch("PRAGMA analysis_limit=1000; PRAGMA optimize=0x10002;")?;
         }
-        if version != file_state::VERSION {
-            schema::validate_groups(&db)?;
-        }
-        // A failed relocation must remain retryable by the format-12 mover.
-        let migrate = activate_files
-            && version != file_state::VERSION
-            && (key.store_root().is_none() || key.directory() != key.anchor_directory());
-        let resume_cleanup = initialize
-            && version == file_state::VERSION
-            && file_state::cleanup_pending(&directory)?;
-        let resume_purge =
-            initialize && version == file_state::VERSION && file_state::purge_pending(&directory)?;
-        if migrate || resume_cleanup || resume_purge {
-            let guard = connection_guard
-                .as_ref()
-                .ok_or(CoreError::Refused("inspection_read_only"))?;
-            guard.upgrade()?;
-            if migrate {
-                locks::open_private(&directory.join(".file-state.lock"), true, false)?;
-                file_state::migrate(&mut db, &directory)?;
-            }
-            if resume_cleanup {
-                file_state::finish_cleanup(&db, &directory)?;
-            }
-            if resume_purge {
-                file_state::finish_purge(&db, &directory)?;
-            }
-            guard.downgrade()?;
-        }
-        let file_state = if version == file_state::VERSION || migrate {
-            let (projection, mut state) = file_state::open(db, &key.database(), read_only)?;
-            db = projection;
-            schema::validate_project(
-                &db,
-                key.root()
-                    .to_str()
-                    .ok_or(CoreError::Refused("invalid_project"))?,
-            )?;
-            if initialize && version == file_state::VERSION {
-                // The exclusive access lock still fences every store operation.
-                // Upgrade only after replay and project binding have succeeded.
-                state.enable_slots(&directory)?;
-            }
-            Some(state)
-        } else {
-            None
-        };
+        let _ = (version, activate_files);
+        schema::validate_groups(&db)?;
         if read_only {
             db.pragma_update(None, "query_only", "ON")?;
         } else {
             outbox::install(&mut db)?;
-            if initialize {
-                locks::open_private(&key.directory().join(".publication.lock"), true, false)?;
-                ignore_in_git(&key.directory())?;
-                if binding.is_some() {
-                    administration::record_open(&directory)?;
-                }
+        }
+        let (db, file_state): (Option<Connection>, Option<file_state::State>) = (Some(db), None);
+        if initialize {
+            locks::open_private(&key.directory().join(".publication.lock"), true, false)?;
+            ignore_in_git(&key.directory())?;
+            if relocated {
+                administration::record_open(&directory)?;
             }
         }
         use std::os::unix::fs::MetadataExt;
@@ -383,6 +481,7 @@ impl Store {
             key,
             mode,
             connection: Mutex::new(db),
+            owner_gate: Default::default(),
             file_state,
             inspection: if inspection { Some(lock) } else { None },
             _connection_guard: connection_guard,
@@ -399,9 +498,17 @@ impl Store {
         &self.key
     }
 
+    pub(crate) fn same_database(&self, other: &Self) -> bool {
+        self.identity == other.identity && self.key.database() == other.key.database()
+    }
+
     /// Validate an active reader against the current checkout marker and
     /// project rows without replaying the complete log into a new connection.
     pub fn validate_live_binding(&self, key: ProjectKey) -> CoreResult<()> {
+        self.read_live_bound(key, |_| Ok(()))
+    }
+
+    pub(crate) fn live_location(&self, key: ProjectKey) -> CoreResult<ProjectKey> {
         let current = location::resolve(key, OpenMode::LiveReadOnly, READ_ACCESS_WAIT)?;
         if current.root() != self.key.root()
             || current.database() != self.key.database()
@@ -410,11 +517,24 @@ impl Store {
             return refuse("project_storage_mismatch");
         }
         locks::private_directory(&current.directory(), false)?;
+        Ok(current)
+    }
+
+    /// Check the checkout and serve its query from the same refreshed snapshot.
+    pub fn read_live_bound<T>(
+        &self,
+        key: ProjectKey,
+        body: impl FnOnce(&Connection) -> CoreResult<T>,
+    ) -> CoreResult<T> {
+        let current = self.live_location(key)?;
         let root = current
             .root()
             .to_str()
             .ok_or(CoreError::Refused("invalid_project"))?;
-        self.read(|db| schema::validate_project(db, root))
+        self.read(|db| {
+            schema::validate_project(db, root)?;
+            body(db)
+        })
     }
 
     /// Bind a verified checkout to this logical store in the same transaction
@@ -481,10 +601,7 @@ impl Store {
         body: impl FnOnce(&Transaction<'_>) -> CoreResult<T>,
     ) -> CoreResult<T> {
         let _lock = self.access()?;
-        let db = self
-            .connection
-            .lock()
-            .map_err(|_| CoreError::Refused("storage_unavailable"))?;
+        let db = self.callback_db()?;
         self.refresh_state(&db)?;
         db.pragma_update(None, "query_only", "ON")?;
         let result = (|| {
@@ -578,10 +695,7 @@ impl Store {
             return refuse("storage_read_lane");
         }
         let _lock = self.access()?;
-        let mut db = self
-            .connection
-            .lock()
-            .map_err(|_| CoreError::Refused("storage_unavailable"))?;
+        let mut db = self.callback_db()?;
         let _writer = self.file_write_guard(&mut db, try_begin)?;
         // The level is a connection setting, changed outside any transaction. A FULL
         // write never starts while the connection is still relaxed.

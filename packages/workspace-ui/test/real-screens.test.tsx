@@ -5,7 +5,7 @@ import { render } from "solid-js/web";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { capture, emptyWorkspace, LOCAL_MACHINE_ID, routeIdOf, type EngineConnection, type MachineConfig, type Worker, type Message, type TaskOverlay } from "@cortex/workspace-domain";
 import { Workspace } from "../src";
-import { createRealPort } from "../src/port/real";
+import { createRealPort, SAVED_CARD_ASKS } from "../src/port/real";
 import { SIDEBAR_DEFAULT, SIDEBAR_MIN } from "../src/prefs";
 import { WsContext, type Ws } from "../src/ctx";
 import { buildIndex } from "../src/selectors";
@@ -1357,28 +1357,114 @@ describe("messages on real data", () => {
     expect(all(".timeline .mine").map(m => m.textContent?.trim())).toEqual(["Mind the race"]);
   });
 
-  it("shows Sent while reopening the saved task card is pending", async () => {
-    const s = machine();
+  it("shows Sent and a persistent warning when every bounded reopen ask is refused", async () => {
+    const taskFacts: Record<string, TaskOverlay> = { "task-1": { status: "ready_to_merge" } };
+    const s = machine([wireTask({ executionId: "e", phase: "execution", runtimeState: "EXECUTING", executionState: "running" })], [], { taskFacts });
     const machineReply = s.answers["machine.call"]!;
-    let reopen!: (reply: unknown) => void;
-    const pending = new Promise(resolve => { reopen = resolve; });
-    s.answers["executions.prompt"] = () => ({ outcome: "recorded" });
+    let reopens = 0;
     s.answers["machine.call"] = message => {
       const { op, params } = message as { op: string; params?: { action?: string } };
-      return op === "product.task" && params?.action === "reopen" ? pending : machineReply(message);
+      if (op === "product.task" && params?.action === "reopen") { reopens++; return { ok: false, code: "busy", message: "The product state is locked." }; }
+      return machineReply(message);
     };
-    try {
-      await open(s, TASK);
-      type("Message", "Show the stored file");
-      button("Send message now")!.click();
-      await settled();
-      expect($('.timeline [data-sent="sent"]')?.textContent).toContain("Show the stored file");
-      reopen({ ok: false, code: "busy", message: "The product state is locked." });
-      await settled();
-      expect($('.timeline [data-sent="sent"]')?.textContent).toContain("Show the stored file");
-      expect($(".timeline .ws-sent-meta")?.textContent).toContain("Sent");
-      expect(prompts(s)).toEqual(["Show the stored file"]);
-    } finally { reopen({ ok: true, result: { done: true } }); }
+    await open(s, TASK);
+    type("Message", "Show the stored file");
+    button("Send message now")!.click();
+    await vi.waitFor(() => expect($(".ws-saved-card")).toBeTruthy(), { timeout: 4000 });
+    // The message was delivered once; the saved card's separate reopen was asked at its bound and never resent.
+    expect(prompts(s)).toEqual(["Show the stored file"]);
+    expect(reopens).toBe(SAVED_CARD_ASKS);
+    const notice = $(".ws-saved-card")!;
+    expect(notice.getAttribute("role")).toBe("alert");
+    expect(notice.textContent).toContain("Your message was delivered");
+    expect(notice.textContent).toContain("could not be reopened");
+    expect(notice.textContent).not.toContain("could not be confirmed");
+    expect(notice.textContent).not.toContain("busy");
+    expect(button("Refresh", ".ws-saved-card")).toBeTruthy();
+    expect(button("Dismiss", ".ws-saved-card")).toBeTruthy();
+    // The machine's record takes the sending line's place, and the successful receipt's timer ends: the warning stays.
+    await vi.waitFor(() => expect($(".timeline [data-sent]")).toBeNull(), { timeout: 3000 });
+    expect($(".timeline")?.textContent).toContain("Show the stored file");
+    await vi.waitFor(() => expect($(".ws-live")?.textContent).toBe(""), { timeout: 5000 });
+    expect($(".ws-saved-card")).toBeTruthy();
+    // Refresh reads the task again and never sends the message again: the card is still refused, so the warning stays.
+    const reads = () => s.calls.filter(c => c.operation === "machine.call" && (c.message as { op?: string }).op === "product.facts").length;
+    const before = reads();
+    button("Refresh", ".ws-saved-card")!.click();
+    await vi.waitFor(() => expect(reads()).toBeGreaterThan(before));
+    expect(prompts(s)).toEqual(["Show the stored file"]);
+    expect($(".ws-saved-card")).toBeTruthy();
+    // Dismissing it is the owner's other way out.
+    button("Dismiss", ".ws-saved-card")!.click();
+    await vi.waitFor(() => expect($(".ws-saved-card")).toBeNull());
+  });
+
+  it("warns in the unknown words, once, when the reopen outcome cannot be confirmed", async () => {
+    const taskFacts: Record<string, TaskOverlay> = { "task-1": { status: "ready_to_merge" } };
+    const s = machine([wireTask({ executionId: "e", phase: "execution", runtimeState: "EXECUTING", executionState: "running" })], [], { taskFacts });
+    const machineReply = s.answers["machine.call"]!;
+    let reopens = 0;
+    s.answers["machine.call"] = message => {
+      const { op, params } = message as { op: string; params?: { action?: string } };
+      if (op === "product.task" && params?.action === "reopen") { reopens++; throw new Error("socket closed"); }
+      return machineReply(message);
+    };
+    await open(s, TASK);
+    type("Message", "Try once");
+    button("Send message now")!.click();
+    await vi.waitFor(() => expect($(".ws-saved-card")).toBeTruthy(), { timeout: 3000 });
+    expect(reopens).toBe(1);
+    expect(prompts(s)).toEqual(["Try once"]);
+    const notice = $(".ws-saved-card")!;
+    expect(notice.textContent).toContain("Your message was delivered");
+    expect(notice.textContent).toContain("could not be confirmed");
+    expect(notice.textContent).not.toContain("could not be reopened");
+    expect(notice.textContent).not.toContain("socket");
+  });
+
+  it("shows no saved-card warning when the reopen succeeds", async () => {
+    const taskFacts: Record<string, TaskOverlay> = { "task-1": { status: "ready_to_merge" } };
+    const s = machine([wireTask({ executionId: "e", phase: "execution", runtimeState: "EXECUTING", executionState: "running" })], [], { taskFacts });
+    await open(s, TASK);
+    type("Message", "Fine as it is");
+    button("Send message now")!.click();
+    await vi.waitFor(() => expect(prompts(s)).toEqual(["Fine as it is"]));
+    await settled();
+    expect($(".ws-saved-card")).toBeNull();
+  });
+
+  it("Request changes keeps the warning until a later read shows the saved card reopened", async () => {
+    const taskFacts: Record<string, TaskOverlay> = { "task-1": { status: "ready_to_merge" } };
+    const s = machine([wireTask({ executionId: "e", phase: "result", runtimeState: "COMPLETED", executionState: "result" })], [], { taskFacts });
+    const machineReply = s.answers["machine.call"]!;
+    let reopens = 0;
+    s.answers["machine.call"] = message => {
+      const { op, params } = message as { op: string; params?: { action?: string } };
+      if (op === "product.task" && params?.action === "reopen") { reopens++; return { ok: false, code: "task_not_resumable", message: "Use Return for rework to reopen a closed task." }; }
+      return machineReply(message);
+    };
+    await open(s, TASK);
+    type("Message", "Please keep the old header");
+    const send = button("Send and reopen")!;
+    expect(send).toBeTruthy();
+    send.click();
+    await vi.waitFor(() => expect($(".ws-saved-card")).toBeTruthy(), { timeout: 3000 });
+    expect(reopens).toBe(1);
+    expect(prompts(s)).toEqual(["Please keep the old header"]);
+    // Refresh reads the same refused card: the notice stays, and nothing is sent again.
+    const reads = () => s.calls.filter(c => c.operation === "machine.call" && (c.message as { op?: string }).op === "product.facts").length;
+    let before = reads();
+    button("Refresh", ".ws-saved-card")!.click();
+    await vi.waitFor(() => expect(reads()).toBeGreaterThan(before));
+    expect(prompts(s)).toEqual(["Please keep the old header"]);
+    expect($(".ws-saved-card")).toBeTruthy();
+    // A later read that shows the card reopened clears it without any owner action.
+    delete taskFacts["task-1"];
+    before = reads();
+    button("Refresh", ".ws-saved-card")!.click();
+    await vi.waitFor(() => expect(reads()).toBeGreaterThan(before));
+    await vi.waitFor(() => expect($(".ws-saved-card")).toBeNull());
+    expect(prompts(s)).toEqual(["Please keep the old header"]);
   });
 
   it("keeps a message whose acknowledgement was lost without offering a second send", async () => {

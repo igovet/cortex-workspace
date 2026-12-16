@@ -465,7 +465,7 @@ impl Runtime {
                         }
                     }
                     if let Err(error) = runtime
-                        .drive(&task, &owner, &goal, coordinator, cancelled.clone(), None)
+                        .drive(&task, &owner, &goal, coordinator, cancelled.clone(), None, None)
                         .await
                     {
                         if *cancelled.borrow() || *runtime.stop.borrow() {

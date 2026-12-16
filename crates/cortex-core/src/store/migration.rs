@@ -73,7 +73,10 @@ pub(super) fn digest(path: &Path) -> CoreResult<String> {
     Ok(format!("{:x}", hash.finalize()))
 }
 pub(super) fn verify(db: &Connection, version: i64) -> CoreResult<()> {
-    if schema::validate_header(db, false)? != version
+    let actual = schema::validate_header(db, false)?;
+    // A relocated format-12 store may already be format 14 (same rows,
+    // history in the durable file index beside it).
+    if (actual != version && !(version == schema::FORMAT && actual == schema::DURABLE))
         || db.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))? != "ok"
         || db.prepare("PRAGMA foreign_key_check")?.exists([])?
     {
@@ -279,8 +282,28 @@ mod tests {
     fn key(root: &Path) -> ProjectKey {
         ProjectKey::new(root, StoreChannel::Dev).unwrap()
     }
+    /// Turns a current store into a format-12 fixture: SQL history tables replace
+    /// the durable `history.index` views, and the header is 12.
+    pub(crate) fn make_format12(database: &Path) {
+        let db = Connection::open(database).unwrap();
+        db.execute_batch(
+            "DROP TRIGGER IF EXISTS history_session_DELETE;
+             DROP TRIGGER IF EXISTS history_session_UPDATE;
+             DROP VIEW IF EXISTS host_transcript;
+             DROP VIEW IF EXISTS host_updates;
+             DROP TABLE IF EXISTS history_roots;
+             PRAGMA user_version=12;",
+        )
+        .unwrap();
+        let tx = db.unchecked_transaction().unwrap();
+        schema::install(&tx).unwrap();
+        tx.commit().unwrap();
+        drop(db);
+        let _ = fs::remove_file(database.parent().unwrap().join("history.index"));
+    }
     fn make(root: &Path) {
         drop(Store::open(key(root), OpenMode::Initialize).unwrap());
+        make_format12(&key(root).database());
         let db = Connection::open(key(root).database()).unwrap();
         db.execute_batch("PRAGMA user_version=11;CREATE TABLE hook_events(id TEXT);INSERT INTO hook_events VALUES ('retired');").unwrap();
     }
@@ -335,8 +358,8 @@ mod tests {
             assert_eq!(status.code(), Some(97));
             let s = Store::open(key(&root), OpenMode::Initialize).unwrap();
             s.read(|db| {
-                assert_eq!(schema::validate_header(db, false)?, 12);
-                verify(db, 12)
+                assert_eq!(schema::validate_header(db, false)?, 14);
+                verify(db, 14)
             })
             .unwrap();
             drop(s);

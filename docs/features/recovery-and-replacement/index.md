@@ -6,15 +6,23 @@ Resuming the same logical task from current authoritative state after a
 Cortex process restart, without duplicate work, stale permissions, or two
 mutating coordinators live at once.
 
-If a restart parked a review while command receipts were unsettled, the
-[review restart check](../../../crates/cortex-core/src/lifecycle/automatic/review_restart.rs)
-can restore the interrupted reviewer to ordinary worker retry. The runtime
-requires one automatically cancelled reviewer with no result and completed
-siblings. It checks the exact terminated attempt, revoked channel, process exit
-and unchanged revision. Owner input, new work or a pending question prevents
-this shortcut. Any commands whose outcomes remain unknown must have settled
-and belong to earlier revisions. Their records remain available for
-reconciliation. The reviewer must still complete the independent review.
+An owner pause stays in force across a service restart. An explicit Resume
+restores the saved coordinator phase. An interrupted planning or reconciliation
+turn can continue in the same revision after its processes have settled.
+
+When the owner or a service interruption ends the sole unfinished independent
+review, the coordinator can choose `resume_review` or revise the remaining
+work. The runtime binds that choice to the plan, attempt, checkout and earlier
+review packet. It checks the inputs again before giving the replacement reviewer
+its packet. Completed work and the required independent verdict stay on the
+existing plan. [Interrupted review admission](../../../crates/cortex-core/src/lifecycle/automatic/interrupted_review.rs)
+
+For a review an older service cancelled while command receipts were unsettled,
+recovery identifies the revoked channel, terminated attempt, process exit and
+completed siblings. The coordinator receives the retained ending and any effects
+that still need reconciliation. The cancelled reviewer remains retired until
+the coordinator chooses a continuation with valid current evidence.
+[Review restart check](../../../crates/cortex-core/src/lifecycle/automatic/review_restart.rs)
 
 [Effect assessment](../../../crates/cortex-core/src/lifecycle/effects.rs) records an
 uncertain command once it has stopped. A later consultation can proceed when
@@ -55,10 +63,11 @@ and other SQL faults propagate and abort the transaction rather than commit a
 failure event while leaving the graph running.
 
 An external-job wait persists its latest observation, next probe and original
-deadline even when a poll adds no event. A
-[lost worker session](../../../crates/workspace-service/src/native_recovery.rs)
-still retires its wait without transferring the continuation. Recovery keeps
-the last observation and deadline and clears the retired wait's next probe.
+deadline even when a poll adds no event. A lost worker does not authorize an
+automatic replacement turn. An exact durable worker wait continuation,
+restart question, or parked answer remains eligible for its existing
+continuation path; unrelated waits are retired. Recovery keeps the last
+observation and deadline and clears a retired wait's next probe.
 
 A stop can enter ordinary recovery even if a command reply still has an open
 delivery wait for a terminated worker. The runtime checks the original
@@ -70,11 +79,17 @@ input or a dependency update, with a timed fallback. Pause and Resume preserve
 the recovery obligation. The original command receipt must settle before
 recovery starts a new turn.
 
-When a worker failure requires a coordinator handoff, the driver first
-checks for running workers, claims that have yet to launch, ready siblings,
-scheduled retries and recorded waits. It keeps the failed node's dependents
-blocked while the scheduler admits independent work. A revision change ends
-the old batch even if the new revision is already executing.
+When a worker attempt is lost, the runtime preserves its failed assignment and
+evidence; the loss alone does not schedule another model turn. The driver first
+drains running workers, claims that have yet to launch, ready independent
+siblings, scheduled admission retries and applicable recorded waits. It keeps
+the failed node's dependents blocked. Once the graph is idle, command outcomes
+are settled before the runtime returns the failure and retained evidence to
+the coordinator for a changed decision. Unsettled command outcomes defer that
+handoff. A revision change ends the old batch even if the new revision is
+already executing. Capacity admission failures and exact already-authorized
+wait continuations retain their scheduler paths; they do not authorize a
+replacement for a lost turn.
 
 A lost final reviewer stays in review while the driver waits for the
 replacement deadline. When another driver owns the verification lease,
@@ -216,7 +231,7 @@ are included before the first post-recovery continuation without any
 recovery-specific redelivery code, and a cancelled/superseded requirement
 revision stays cancelled (it is simply never claimed).
 
-Such a worker is retried with the failure class `worker_lost`. The retry falls under the transient-failure retry window, not the ordinary retry limit, and it never raises the model tier. If only delayed work can proceed, the driver waits for the earliest eligible retry, an owner or scheduling change, or cancellation. The scheduler checks readiness before the driver collects the execution manifest needed to enter review. See [failures and disconnects](../failures-and-cancellation/index.md#4-disconnect).
+Such a worker's failed attempt is retained and returned to the coordinator after independent work drains and command effects are settled. `worker_lost` alone does not trigger a retry window or replacement attempt. The exceptions are capacity admission, which remains scheduler-controlled, and an exact durable continuation already authorized by a worker wait, restart question, or parked answer. A lost final reviewer likewise returns to the coordinator after recovery prerequisites; the coordinator's next choice must still preserve independent review. See [failures and disconnects](../failures-and-cancellation/index.md#4-disconnect).
 
 ## Cross-process liveness
 

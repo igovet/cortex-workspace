@@ -55,6 +55,7 @@ pub mod verification_repair;
 pub mod waits;
 pub mod worker_checks;
 pub mod worker_recovery;
+pub mod worker_results;
 mod worker_retry;
 
 pub const MAX_NODES: usize = 64;
@@ -227,6 +228,11 @@ impl<'a> TaskMachine<'a> {
                     || source == TaskState::Executing
                         && target == TaskState::Verifying
                         && !waiver(db, task)?
+                    // A plain transition cannot stand in for the coordinator's
+                    // channel-bound decision or start an unapproved baseline.
+                    || source == TaskState::Planning
+                        && matches!(target, TaskState::PlanReady | TaskState::Reviewing | TaskState::Verifying)
+                        && completion::pending_phase(db, task)?.is_some()
                 {
                     return refuse("invalid_state_transition");
                 }

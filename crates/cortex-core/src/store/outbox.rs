@@ -14,6 +14,45 @@ use std::{
     },
 };
 
+pub(super) const RETENTION: i64 = 10_000;
+
+pub(super) fn retention_floor(sequence: i64) -> i64 {
+    (sequence - RETENTION).max(0)
+}
+
+pub(super) fn valid_id(id: &str) -> bool {
+    !id.is_empty() && id.chars().count() <= 128
+}
+
+pub(super) fn validate_explicit(kind: &str, version: i64) -> CoreResult<()> {
+    if !["task", "execution", "decision", "result", "unknown"].contains(&kind) || version <= 0 {
+        return refuse("invalid_outbox_metadata");
+    }
+    Ok(())
+}
+
+pub(super) fn metadata(
+    project: &str,
+    entity: &str,
+    kind: &str,
+    version: i64,
+    history: Option<(&str, &str)>,
+) -> CoreResult<(String, String, String)> {
+    let payload = serde_json::json!({"projectId":project,"entityId":entity,"kind":kind,"entityVersion":version.to_string(),
+        "type":"invalidated","schemaVersion":"1.0","mappingVersion":"1"});
+    let digest = crate::digest(&serde_json::to_vec(&payload)?);
+    let (event, at) = if let Some((seed, at)) = history {
+        let id = crate::digest(&serde_json::to_vec(&(seed, entity, kind))?);
+        (format!("wev_{}", &id[..32]), at.to_owned())
+    } else {
+        (
+            format!("wev_{}", uuid::Uuid::new_v4().simple()),
+            crate::now(),
+        )
+    };
+    Ok((event, at, digest))
+}
+
 const WRITERS: &[(&str, &str, &str)] = &[
     ("tasks", "runtime", "id"),
     ("runtime_tasks", "runtime", "task_id"),
@@ -57,6 +96,10 @@ pub fn install(db: &mut Connection) -> CoreResult<()> {
     let epoch = Arc::new(AtomicU64::new(1));
     let (on_commit, on_rollback) = (epoch.clone(), epoch.clone());
     db.commit_hook(Some(move || {
+        // Durable history bytes must reach disk before their roots commit.
+        if super::history_files::sync_all().is_err() {
+            return true;
+        }
         on_commit.fetch_add(1, Ordering::AcqRel);
         false
     }))?;
@@ -342,12 +385,7 @@ unsafe fn append(
     version: i64,
     history: Option<(&str, &str)>,
 ) -> Result<(), ()> {
-    if version <= 0
-        || project.is_empty()
-        || project.chars().count() > 128
-        || entity.is_empty()
-        || entity.chars().count() > 128
-    {
+    if version <= 0 || !valid_id(project) || !valid_id(entity) {
         return Err(());
     }
     exec(
@@ -368,18 +406,7 @@ unsafe fn append(
     if seq <= 0 {
         return Err(());
     }
-    let payload = serde_json::json!({"projectId":project,"entityId":entity,"kind":kind,"entityVersion":version.to_string(),
-        "type":"invalidated","schemaVersion":"1.0","mappingVersion":"1"});
-    let digest = crate::digest(&serde_json::to_vec(&payload).map_err(|_| ())?);
-    let (event, at) = if let Some((seed, at)) = history {
-        let id = crate::digest(&serde_json::to_vec(&(seed, entity, kind)).map_err(|_| ())?);
-        (format!("wev_{}", &id[..32]), at.to_owned())
-    } else {
-        (
-            format!("wev_{}", uuid::Uuid::new_v4().simple()),
-            crate::now(),
-        )
-    };
+    let (event, at, digest) = metadata(project, entity, kind, version, history).map_err(|_| ())?;
     exec(
         db,
         "INSERT INTO workspace_outbox VALUES (?,?,?,?,?,?,?,?)",
@@ -394,7 +421,7 @@ unsafe fn append(
             &digest,
         ],
     )?;
-    let floor = (seq - 10_000).max(0).to_string();
+    let floor = retention_floor(seq).to_string();
     exec(
         db,
         "DELETE FROM workspace_outbox WHERE project_id=? AND sequence<=?",
@@ -415,9 +442,7 @@ pub fn append_tx(
     kind: &str,
     version: i64,
 ) -> CoreResult<()> {
-    if !["task", "execution", "decision", "result", "unknown"].contains(&kind) || version <= 0 {
-        return refuse("invalid_outbox_metadata");
-    }
+    validate_explicit(kind, version)?;
     // SAFETY: transaction holds Connection exclusively for the call. No rusqlite
     // statement/borrow is live while this raw statement adapter executes.
     unsafe { append(db.handle(), project, entity, kind, version, None) }

@@ -864,7 +864,7 @@ async fn bench_writer_lane() {
 }
 
 #[test]
-fn workspace_files_reopen_across_lanes_and_rollback_without_sqlite_history() {
+fn workspace_history_reopens_across_lanes_and_rolls_back_through_file_backed_views() {
     let project = Project::new();
     let key = project.key();
     let path = key.root().to_str().unwrap().to_owned();
@@ -873,10 +873,13 @@ fn workspace_files_reopen_across_lanes_and_rollback_without_sqlite_history() {
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        13
+        14
     );
-    assert_eq!(db.query_row("SELECT count(*) FROM sqlite_schema WHERE name IN ('host_transcript','host_updates','tasks','runtime_events','reports','editions','host_transcript_by_message')",[],|r|r.get::<_,i64>(0)).unwrap(),0);
-    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('host_transcript','host_updates')", [], |r| r.get::<_, i64>(0)).unwrap(),
+        0,
+        "history is file-backed views, not SQLite tables"
+    );
     let written=executor.write(move |tx|{
         tx.execute("INSERT INTO tasks VALUES ('a',?,'now')",[&path])?;
         tx.execute("INSERT INTO acp_host_sessions VALUES ('s',?,'a','{}','{}','[]','now',NULL)",[&path])?;
@@ -914,7 +917,6 @@ fn workspace_files_reopen_across_lanes_and_rollback_without_sqlite_history() {
             "answer"
         );
     }
-    db.execute_batch("ROLLBACK").unwrap();
     drop(db);
     drop(executor);
     let reopened = StoreExecutor::open_workspace(key.clone()).unwrap();

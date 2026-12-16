@@ -32,7 +32,7 @@ const STATES: [TaskState; 15] = [
     Failed,
     Cancelled,
 ];
-const SINGLE: [&str; 14] = [
+const SINGLE: [&str; 15] = [
     "START",
     "PAUSE",
     "INTERRUPT",
@@ -46,6 +46,7 @@ const SINGLE: [&str; 14] = [
     "BARRIER",
     "ASK",
     "TECHNICAL_PLANNING",
+    "START_AUTHORIZED_VERIFICATION",
     "UPGRADE_PAUSE",
 ];
 const PREFIX: [&str; 6] = [
@@ -118,6 +119,7 @@ fn run(project: &Project, store: &Store, source: TaskState, action: &str) -> Opt
         "CERTIFY" => Some(Command::Certify),
         "ASK" => Some(Command::Ask),
         "TECHNICAL_PLANNING" => Some(Command::TechnicalPlanning),
+        "START_AUTHORIZED_VERIFICATION" => Some(Command::StartAuthorizedVerification),
         "UPGRADE_PAUSE" => Some(Command::UpgradePause),
         _ => None,
     };
@@ -203,7 +205,7 @@ fn run(project: &Project, store: &Store, source: TaskState, action: &str) -> Opt
             }
             Some(after)
         }
-        Err(CoreError::Refused(code))
+        Err(CoreError::Refused(code) | CoreError::CompletionGap { code, .. })
             if matches!(
                 code,
                 "task_paused"

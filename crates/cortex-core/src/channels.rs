@@ -38,6 +38,11 @@ pub struct Identity {
 pub enum Principal<'a> {
     Coordinator,
     ActiveSteering,
+    WorkerResults {
+        revision: i64,
+        after: i64,
+        through: i64,
+    },
     PeerCoordination {
         through: i64,
     },
@@ -129,7 +134,7 @@ impl TechnicalRecoveryQuestion {
     /// recommendation names an action, not a position). Every other problem
     /// has its own diagnostic naming the field.
     fn validate(&mut self, allowed: &[String]) -> CoreResult<()> {
-        let bounded = |text: &str, max| !text.trim().is_empty() && text.chars().count() <= max;
+        let blank = |text: &str| text.trim().is_empty();
         if allowed.is_empty() {
             return refuse("technical_recovery_invalid_question");
         }
@@ -166,15 +171,11 @@ impl TechnicalRecoveryQuestion {
         {
             return refuse("technical_recovery_question_recommended");
         }
-        if !bounded(&self.text, 240) || self.text.contains(['\n', '\r']) {
+        if blank(&self.text) || self.text.contains(['\n', '\r']) {
             return refuse("technical_recovery_question_text");
         }
         if self.options.iter().any(|option| {
-            !bounded(&option.label, 1000)
-                || option
-                    .detail
-                    .as_deref()
-                    .is_some_and(|detail| !bounded(detail, 1000))
+            blank(&option.label) || option.detail.as_deref().is_some_and(blank)
         }) {
             return refuse("technical_recovery_question_option_text");
         }
@@ -335,7 +336,7 @@ pub fn record_technical_recovery_tx(
                 .ok_or(CoreError::Refused("technical_recovery_invalid_decision"))?;
             let reason = arguments["reason"]
                 .as_str()
-                .filter(|value| !value.trim().is_empty() && value.chars().count() <= 800)
+                .filter(|value| !value.trim().is_empty())
                 .ok_or(CoreError::Refused("technical_recovery_invalid_decision"))?;
             if decision != "ask_owner" && decision != action {
                 return refuse("technical_recovery_invalid_decision");
@@ -430,6 +431,7 @@ pub fn issue_tx(
     ownership::check_tx(db, task, owner)?;
     let (state, revision) = domain::task_tx(db, task)?;
     let steering = matches!(who, Principal::ActiveSteering);
+    let mut worker_results = None;
     let peer = match who {
         Principal::PeerCoordination { through } => Some(through),
         _ => None,
@@ -467,6 +469,13 @@ pub fn issue_tx(
             {
                 return refuse("coordinator_not_expected");
             }
+            ("coordinator", "orchestrator".to_owned(), None)
+        }
+        Principal::WorkerResults { revision, after, through } => {
+            let Some(events) = crate::lifecycle::worker_results::current_events(db, task, revision, after, through)? else {
+                return refuse("worker_results_not_current");
+            };
+            worker_results = Some((revision, after, through, events));
             ("coordinator", "orchestrator".to_owned(), None)
         }
         Principal::PeerCoordination { through } => {
@@ -575,6 +584,12 @@ pub fn issue_tx(
             task,
             "NATIVE_ACTIVE_STEER_CHANNEL",
             serde_json::json!({"channel_id":channel_id,"revision":revision}),
+        )?;
+    }
+    if let Some((revision, after, through, events)) = worker_results {
+        crate::lifecycle::event_tx(
+            db, task, crate::lifecycle::worker_results::CHANNEL_EVENT,
+            serde_json::json!({"channel_id":channel_id,"revision":revision,"after":after,"through":through,"events":events}),
         )?;
     }
     if let Some(through) = peer {
@@ -690,7 +705,9 @@ pub fn authenticate(
         "SELECT c.secret_hash,c.task_id,c.attempt_id,c.principal_thread_id,c.owner_epoch,c.role,
         CASE WHEN c.role='worker' THEN p.role_id END,
         CASE WHEN c.role='coordinator' AND EXISTS(SELECT 1 FROM runtime_events e WHERE e.task_id=c.task_id
-                 AND e.type='NATIVE_ACTIVE_STEER_CHANNEL' AND json_extract(e.payload_json,'$.channel_id')=c.channel_id)
+                 AND e.type IN ('NATIVE_ACTIVE_STEER_CHANNEL','WORKER_RESULTS_CHANNEL')
+                 AND json_extract(e.payload_json,'$.channel_id')=c.channel_id
+                 AND (e.type='NATIVE_ACTIVE_STEER_CHANNEL' OR json_extract(e.payload_json,'$.revision')=t.revision))
              THEN 'active_steering'
              WHEN c.role='coordinator' AND EXISTS(SELECT 1 FROM runtime_events e WHERE e.task_id=c.task_id
                  AND e.type='PEER_COORDINATOR_STARTED' AND json_extract(e.payload_json,'$.channel_id')=c.channel_id
@@ -731,6 +748,9 @@ pub fn authenticate(
         LEFT JOIN runtime_nodes n ON n.task_id=c.task_id AND n.assignment_ref=p.idempotency_key
         WHERE c.channel_id=? AND c.revoked_at IS NULL AND (c.expires_at IS NULL OR c.expires_at>?)
         AND NOT EXISTS(SELECT 1 FROM task_stopped WHERE task_id=c.task_id)
+        AND NOT EXISTS(SELECT 1 FROM runtime_events e WHERE e.task_id=c.task_id
+            AND e.type='WORKER_RESULTS_CHANNEL' AND json_extract(e.payload_json,'$.channel_id')=c.channel_id
+            AND (json_extract(e.payload_json,'$.revision') IS NOT t.revision OR t.state<>'EXECUTING'))
         AND (c.role='coordinator' AND p.role_id='orchestrator' OR
             c.role='outcome-provider' AND p.role_id='outcome-provider' OR
             c.role='worker' AND n.status='running' AND n.result_json IS NULL AND n.revision=t.revision

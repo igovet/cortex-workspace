@@ -15,7 +15,25 @@ const MEDIATION_ATTEMPT_DEADLINE: Duration = Duration::from_secs(45);
 // prevents session startup from consuming the answerer's entire window.
 const CONSULTATION_ADMISSION_DEADLINE: Duration = Duration::from_secs(90);
 pub(crate) const CONSULTATION_DEADLINE: Duration = Duration::from_secs(90);
-const MEDIATION_CORRECTION: &str = "A prior attempt did not produce usable owner copy. Check the JSON shape, field presence, Russian prose, literal text and link preservation, value lengths, and the original question and option order. Use the supplied original as the sole source and return a complete JSON array.";
+const MEDIATION_CORRECTION: &str = "A prior attempt did not produce usable owner copy. Check the JSON shape, field presence, Russian prose, literal text and link preservation, and the original question and option order. Use the supplied original as the sole source and return a complete JSON array.";
+
+fn consultation_waits_for_memory(
+    db: &rusqlite::Connection,
+    task: &str,
+    proposal: &str,
+) -> CoreResult<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runtime_events w WHERE w.task_id=?1
+         AND w.type='NATIVE_RESOURCE_WAITING'
+         AND json_extract(w.payload_json,'$.consultation_proposal')=?2
+         AND json_extract(w.payload_json,'$.reason') GLOB 'memory_*'
+         AND NOT EXISTS(SELECT 1 FROM runtime_events e WHERE e.task_id=w.task_id
+             AND e.type='NATIVE_RESOURCE_WAIT_ENDED' AND e.id>w.id
+             AND json_extract(e.payload_json,'$.wait_id')=json_extract(w.payload_json,'$.wait_id')))",
+        (task, proposal),
+        |row| row.get(0),
+    )?)
+}
 
 fn consultation_response_deadline(
     now: tokio::time::Instant,
@@ -94,12 +112,9 @@ fn link_destinations(text: &str) -> Vec<&str> {
     destinations
 }
 
-fn localized(original: &str, display: &str, limit: usize) -> bool {
+fn localized(original: &str, display: &str) -> bool {
     let original = original.trim();
     let value = display.trim();
-    if value.chars().count() > limit {
-        return false;
-    }
     if exact_literal(original) {
         return value == original;
     }
@@ -116,10 +131,10 @@ fn localized(original: &str, display: &str, limit: usize) -> bool {
         .is_none()
 }
 
-fn optional_localized(source: Option<&str>, shown: Option<&str>, limit: usize) -> bool {
+fn optional_localized(source: Option<&str>, shown: Option<&str>) -> bool {
     match (source, shown) {
         (None, None) => true,
-        (Some(source), Some(shown)) => localized(source, shown, limit),
+        (Some(source), Some(shown)) => localized(source, shown),
         _ => false,
     }
 }
@@ -136,21 +151,12 @@ fn display_copy(
     let mut forms = Vec::new();
     let mut topics = Vec::new();
     for (shown, source) in display.into_iter().zip(source) {
-        let headline_limit = if source.description.is_some() {
-            240
-        } else {
-            4000
-        };
         if shown.index != source.index
-            || !localized(&source.question, &shown.question, headline_limit)
+            || !localized(&source.question, &shown.question)
             || (source.description.is_some() && shown.question.contains(['\n', '\r']))
             || shown.question.trim() == source.question.trim()
-            || !optional_localized(
-                source.description.as_deref(),
-                shown.description.as_deref(),
-                4000,
-            )
-            || !optional_localized(source.topic.as_deref(), shown.topic.as_deref(), 24)
+            || !optional_localized(source.description.as_deref(), shown.description.as_deref())
+            || !optional_localized(source.topic.as_deref(), shown.topic.as_deref())
             || shown.options.len() != source.options.len()
         {
             return None;
@@ -158,8 +164,8 @@ fn display_copy(
         let mut options = Vec::new();
         for (option, source) in shown.options.into_iter().zip(&source.options) {
             if option.index != source.index
-                || !localized(&source.label, &option.label, 1000)
-                || !optional_localized(source.detail.as_deref(), option.detail.as_deref(), 1000)
+                || !localized(&source.label, &option.label)
+                || !optional_localized(source.detail.as_deref(), option.detail.as_deref())
                 || options
                     .iter()
                     .any(|o| waits::option_label(o) == Some(option.label.trim()))
@@ -382,6 +388,7 @@ fn mediation_stage(reason: &str) -> &'static str {
         | "no_private_directory"
         | "engine_start_busy"
         | "waiting_for_memory"
+        | "waiting_for_cpu"
         | "resource_admission_unavailable" => "worker_question_mediation_setup_failed",
         _ => "worker_question_mediation_turn_failed",
     }
@@ -740,34 +747,58 @@ impl CorePolicy {
         task: &str,
         proposal: &str,
     ) -> cortex_engine::Result<Value> {
-        let admission_deadline = tokio::time::Instant::now() + CONSULTATION_ADMISSION_DEADLINE;
+        let mut last_check = tokio::time::Instant::now();
+        let mut admission_deadline = last_check + CONSULTATION_ADMISSION_DEADLINE;
+        let mut paused = false;
         let mut response_deadline = None;
         loop {
             let (read_task, read_proposal) = (task.to_owned(), proposal.to_owned());
-            let (decision, delivered) = receive(
+            let (decision, delivered, waiting_for_memory) = receive(
                 self.executor
-                    .read(move |db| {
-                        if let Some(decision) =
-                            waits::question_consultation::outcome(db, &read_task, &read_proposal)?
+                    .read_store(move |store| {
+                        use cortex_core::store::ConsultationWait;
+                        if let Some(wait) =
+                            store.file_question_consultation_wait(&read_task, &read_proposal)?
                         {
-                            return Ok((Some(decision), false));
+                            return match wait {
+                                ConsultationWait::Settled(decision) => {
+                                    Ok((Some(decision), false, false))
+                                }
+                                ConsultationWait::Open {
+                                    delivered,
+                                    waiting_for_memory,
+                                } => Ok((None, delivered, waiting_for_memory)),
+                                ConsultationWait::Stale => Err(CoreError::Refused(
+                                    "worker_question_consultation_not_current",
+                                )),
+                            };
                         }
-                        waits::question_consultation::pending(
-                            db,
-                            &read_task,
-                            Some(&read_proposal),
-                        )?
-                        .ok_or(CoreError::Refused(
-                            "worker_question_consultation_not_current",
-                        ))?;
-                        Ok((
-                            None,
-                            waits::question_consultation::delivered(
+                        store.read(|db| {
+                            if let Some(decision) = waits::question_consultation::outcome(
                                 db,
                                 &read_task,
                                 &read_proposal,
-                            )?,
-                        ))
+                            )? {
+                                return Ok((Some(decision), false, false));
+                            }
+                            waits::question_consultation::pending(
+                                db,
+                                &read_task,
+                                Some(&read_proposal),
+                            )?
+                            .ok_or(CoreError::Refused(
+                                "worker_question_consultation_not_current",
+                            ))?;
+                            Ok((
+                                None,
+                                waits::question_consultation::delivered(
+                                    db,
+                                    &read_task,
+                                    &read_proposal,
+                                )?,
+                                consultation_waits_for_memory(db, &read_task, &read_proposal)?,
+                            ))
+                        })
                     })
                     .map_err(tool_error)?,
             )
@@ -776,14 +807,15 @@ impl CorePolicy {
             if let Some(decision) = decision {
                 return Ok(decision);
             }
-            response_deadline = consultation_response_deadline(
-                tokio::time::Instant::now(),
-                response_deadline,
-                delivered,
-            );
             let now = tokio::time::Instant::now();
+            if paused {
+                admission_deadline += now - last_check;
+            }
+            last_check = now;
+            paused = waiting_for_memory && !delivered;
+            response_deadline = consultation_response_deadline(now, response_deadline, delivered);
             let deadline = response_deadline.unwrap_or(admission_deadline);
-            if now >= deadline {
+            if !paused && now >= deadline {
                 let waiting_for_delivery = response_deadline.is_none();
                 let reason = if waiting_for_delivery {
                     "consultation_admission_timeout"
@@ -793,23 +825,37 @@ impl CorePolicy {
                 let (task, proposal) = (task.to_owned(), proposal.to_owned());
                 let result = receive(
                     self.executor
-                        .write(move |db| {
-                            if let Some(decision) =
+                        .publication(move |store| {
+                            if let Some(result) = store.file_expire_question_consultation(
+                                &task,
+                                &proposal,
+                                waiting_for_delivery,
+                                reason,
+                            )? {
+                                return Ok(result);
+                            }
+                            store.write(|db| {
+                                if let Some(decision) =
+                                    waits::question_consultation::outcome(db, &task, &proposal)?
+                                {
+                                    return Ok(Some(decision));
+                                }
+                                if waiting_for_delivery
+                                    && (waits::question_consultation::delivered(
+                                        db, &task, &proposal,
+                                    )? || consultation_waits_for_memory(db, &task, &proposal)?)
+                                {
+                                    return Ok(None);
+                                }
+                                waits::question_consultation::unresolved(
+                                    db, &task, &proposal, reason,
+                                )?;
                                 waits::question_consultation::outcome(db, &task, &proposal)?
-                            {
-                                return Ok(Some(decision));
-                            }
-                            if waiting_for_delivery
-                                && waits::question_consultation::delivered(db, &task, &proposal)?
-                            {
-                                return Ok(None);
-                            }
-                            waits::question_consultation::unresolved(db, &task, &proposal, reason)?;
-                            waits::question_consultation::outcome(db, &task, &proposal)?
-                                .map(Some)
-                                .ok_or(CoreError::Refused(
-                                    "worker_question_consultation_not_current",
-                                ))
+                                    .map(Some)
+                                    .ok_or(CoreError::Refused(
+                                        "worker_question_consultation_not_current",
+                                    ))
+                            })
                         })
                         .map_err(tool_error)?,
                 )
@@ -818,11 +864,7 @@ impl CorePolicy {
                 if let Some(decision) = result? {
                     return Ok(decision);
                 }
-                response_deadline = consultation_response_deadline(
-                    tokio::time::Instant::now(),
-                    response_deadline,
-                    true,
-                );
+                continue;
             }
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
@@ -832,6 +874,23 @@ impl CorePolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn consultation_pauses_only_for_its_open_memory_wait() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(r#"CREATE TABLE runtime_events(id INTEGER PRIMARY KEY, task_id TEXT, type TEXT, payload_json TEXT);
+            INSERT INTO runtime_events VALUES (1,'t','NATIVE_RESOURCE_WAITING','{"wait_id":"w1","consultation_proposal":"p","reason":"memory_headroom"}'),
+                (2,'t','NATIVE_RESOURCE_WAITING','{"wait_id":"w2","consultation_proposal":"q","reason":"engine_start_slot"}');"#).unwrap();
+        assert!(consultation_waits_for_memory(&db, "t", "p").unwrap());
+        assert!(!consultation_waits_for_memory(&db, "t", "q").unwrap());
+        assert!(!consultation_waits_for_memory(&db, "other", "p").unwrap());
+        db.execute(
+            "INSERT INTO runtime_events VALUES (3,'t','NATIVE_RESOURCE_WAIT_ENDED',?)",
+            [r#"{"wait_id":"w1"}"#],
+        )
+        .unwrap();
+        assert!(!consultation_waits_for_memory(&db, "t", "p").unwrap());
+    }
 
     #[test]
     fn consultation_delivery_gets_a_fresh_response_window() {
@@ -975,12 +1034,10 @@ mod tests {
         assert!(localized(
             source,
             "Какой темп лучше: в `./out/U03 second.mp3` или в `./out/U03 first.mp3`?",
-            4000,
         ));
         assert!(!localized(
             source,
             "Какой темп лучше: в `./out/U03 first.mp3` или в `./out/U03 first.mp3`?",
-            4000,
         ));
     }
 
@@ -988,8 +1045,18 @@ mod tests {
     fn localized_markdown_can_translate_link_labels_but_not_destinations() {
         let source = "Listen to each recording.\n\n- [First take](https://example.invalid/first)\n- `./out/second.mp3`";
         let shown = "Прослушайте обе записи.\n\n- [Первая запись](https://example.invalid/first)\n- `./out/second.mp3`";
-        assert!(localized(source, shown, 4000));
-        assert!(!localized(source, &shown.replace("/first", "/wrong"), 4000));
+        assert!(localized(source, shown));
+        assert!(!localized(source, &shown.replace("/first", "/wrong")));
+    }
+
+    #[test]
+    fn localized_option_can_exceed_the_length_guidance() {
+        let detail = "Этот формат сохраняет оформление документа. ".repeat(30);
+        assert!(detail.chars().count() > 1000);
+        assert!(localized(
+            "This format preserves the document layout.",
+            &detail
+        ));
     }
 
     #[test]
@@ -1001,7 +1068,7 @@ mod tests {
             "api_v2",
             "`--limit 3`",
         ] {
-            assert!(localized(literal, literal, 1000), "{literal}");
+            assert!(localized(literal, literal), "{literal}");
         }
         for prose in [
             "Brief",
@@ -1010,19 +1077,14 @@ mod tests {
             "Keep reading",
             "Keep reading.",
         ] {
-            assert!(!localized(prose, prose, 1000), "{prose}");
+            assert!(!localized(prose, prose), "{prose}");
         }
-        assert!(!localized("Keep reading", "Да. Keep reading", 1000));
-        assert!(!localized("src/one.rs", "Обновить src/two.rs", 1000));
-        assert!(localized(
-            "Use `src/one.rs`?",
-            "Использовать `src/one.rs`?",
-            1000
-        ));
+        assert!(!localized("Keep reading", "Да. Keep reading"));
+        assert!(!localized("src/one.rs", "Обновить src/two.rs"));
+        assert!(localized("Use `src/one.rs`?", "Использовать `src/one.rs`?"));
         assert!(!localized(
             "Use `src/one.rs`?",
-            "Использовать `src/two.rs`?",
-            1000
+            "Использовать `src/two.rs`?"
         ));
     }
 }

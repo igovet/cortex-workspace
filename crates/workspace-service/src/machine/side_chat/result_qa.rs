@@ -209,9 +209,6 @@ fn read_exact(
             let text = text
                 .filter(|s| !s.trim().is_empty())
                 .ok_or(cortex_core::CoreError::Refused("stale_result"))?;
-            if text.chars().count() > 32_000 {
-                return Err(cortex_core::CoreError::Refused("result_text_unavailable"));
-            }
             let (actions, ..) = task_facts::result_evidence_db(
                 db,
                 store,
@@ -232,10 +229,6 @@ fn read_exact(
         })
         .map_err(|error| match error.code() {
             "stale_result" => stale(),
-            "result_text_unavailable" => refuse(
-                "result_text_unavailable",
-                "This result's text exceeds the display limit.",
-            ),
             _ => context::core(error),
         })
 }

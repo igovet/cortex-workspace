@@ -92,19 +92,9 @@ async fn an_executing_task_without_a_driver_is_handed_to_its_coordinator_and_rep
     executing(&runtime, IDLE).await;
     assert_eq!(runtime.liveness_sweep().await.unwrap(), 1);
     assert_eq!(recoveries(&runtime).await, 1);
-    // The ordinary technical stop: the task is owed a coordinator continuation.
-    assert_eq!(state(&runtime).await, "RECOVERING");
-    let owed = runtime
-        .host
-        .executor
-        .read(|db| Ok(cortex_core::lifecycle::automatic::owed(db, "t")?.map(|o| o.evidence)))
-        .unwrap()
-        .await
-        .unwrap()
-        .unwrap()
-        .expect("a continuation is owed");
-    assert_eq!(owed["reason"], "liveness_ready_node_unassigned");
-    // The task is no longer in an active state this check covers: nothing repeats.
+    assert_eq!(runtime.host.executor.read(|db| {
+        Ok(db.query_row("SELECT json_extract(payload_json,'$.action') FROM runtime_events WHERE task_id='t' AND type='TASK_LIVENESS_RECOVERY'", [], |row| row.get::<_, String>(0))?)
+    }).unwrap().await.unwrap().unwrap(), "resume_driver");
     assert_eq!(runtime.liveness_sweep().await.unwrap(), 0);
     assert_eq!(recoveries(&runtime).await, 1);
     runtime.shutdown().await;

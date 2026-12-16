@@ -345,9 +345,13 @@ pub(crate) enum Settled {
 
 /// The pinned settings profile reference of a task (`settings.profile`): Null when the task
 /// follows the machine files. Worker routing reads it to route under the task's profile.
-pub(crate) fn task_profile(db: &Connection, task: &str) -> CoreResult<Value> {
-    Ok(latest(db, task, "NATIVE_TASK_SETTINGS")?
-        .map_or(Value::Null, |(_, s)| s["settings"]["profile"].clone()))
+pub(crate) fn task_profile(store: &cortex_core::Store, task: &str) -> CoreResult<Value> {
+    use cortex_core::store::RuntimeRouteEvent;
+    Ok(store
+        .latest_runtime_route_event(task, RuntimeRouteEvent::Settings)?
+        .map_or(Value::Null, |(_, raw)| {
+            payload(Some(raw))["settings"]["profile"].clone()
+        }))
 }
 
 /// The latest settings generation of a task: the id of its last settings event.

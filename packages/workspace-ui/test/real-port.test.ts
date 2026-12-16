@@ -5,7 +5,7 @@ import { emptyWorkspace } from "@cortex/workspace-domain";
 import type { CommandEnvelope, MachineFacts, PortUpdate, ProjectionUpdate, WorkspaceCommand } from "@cortex/workspace-domain";
 import { createRealPort, MACHINE_POLL_MS, machineReadDelay, planFrom, unavailableTransport, usageObserved, USAGE_GRACE_MS, USAGE_LATE_MS, USAGE_REFRESH_MS, USAGE_RETRY_MS, type ProjectLocator } from "../src/port/real";
 import { capabilitiesWire, flush, scriptedTransport, snapshot, wireDecision, wireTask } from "./support";
-import { MACHINE_OPS, REPO_RETRY_MS, GIT_VISIBLE_REFRESH_MS } from "../src/port/real";
+import { MACHINE_OPS, REPO_RETRY_MS, GIT_VISIBLE_REFRESH_MS, SAVED_CARD_ASKS, SAVED_CARD_RETRY_MS } from "../src/port/real";
 
 const projects: ProjectLocator[] = [{ projectId: "p", name: "Project", repository: "/p", openBranch: "main", defaultBranch: "main" }];
 const ALL = ["capabilities.get", "project.snapshot", "tasks.create", "tasks.start", "decisions.list", "decisions.answer", "results.get"];
@@ -514,7 +514,7 @@ describe("real port", () => {
         asked.push(call);
         if (refuse === call.op) return { ok: false, code: "git_failed", message: "nothing to commit" };
         if (call.op === "repo.snapshot") return { ok: true, result: repo };
-        if (call.op === "product.read") return { ok: true, result: { tasks: {}, sprints: [], ...product } };
+        if (call.op === "product.read" || call.op === "product.board") return { ok: true, result: { tasks: {}, sprints: [], ...product } };
         if (call.op === "workers") return { ok: true, result: [] };
         if (call.op === "overview") return { ok: true, result: { name: "Desk", retentionDays: 9, autoArchiveDays: 3, automaticArchivePurge: false, unreferencedAttachmentRetentionDays: 5, worktreeRoot: "~/t", version: "1", diskMb: 2, storage: [], cleanup: null, diagnostics: null } };
         if (call.op === "project.config.read") return {ok:true,result:{value:{},tokens:{routing:"absent",project_ceiling:"absent"}}};
@@ -1255,14 +1255,182 @@ describe("real port", () => {
         finishCopy({ ok: true, result: { done: true } });
         await vi.waitFor(() => expect(effects).toEqual(["prompt", "copy", "reopen"]));
         finishReopen({ ok: false, code: "busy", message: "The product state is locked." });
-        await vi.waitFor(() => expect(updates).toContainEqual({ kind: "refresh", projectId: "p" }));
+        await vi.waitFor(() => expect(updates).toContainEqual({ kind: "refresh", projectId: "p" }), { timeout: 2_000 });
         expect(settle).toHaveBeenCalledTimes(1);
-        expect(effects).toEqual(["prompt", "copy", "reopen"]);
+        // The bounded busy re-asks are the only repetitions; the prompt and its copy happened once.
+        expect(effects.slice(0, 3)).toEqual(["prompt", "copy", "reopen"]);
+        expect(effects.filter(effect => effect === "prompt")).toHaveLength(1);
+        expect(effects.filter(effect => effect === "copy")).toHaveLength(1);
+        expect(effects.filter(effect => effect === "reopen")).toHaveLength(SAVED_CARD_ASKS);
+        expect(updates.filter(update => update.kind === "saved_card_unreconciled")).toEqual([
+          { kind: "saved_card_unreconciled", projectId: "p", taskId: "task-1", requestId: "req-1", outcome: "refused" },
+        ]);
       } finally {
         finishCopy({ ok: true, result: { done: true } });
         finishReopen({ ok: true, result: { done: true } });
         stop();
       }
+    });
+
+    it("re-asks a busy saved-card reopen and settles the card on its next success", async () => {
+      vi.useFakeTimers();
+      try {
+        const { s, p, ready } = helper();
+        await ready();
+        const updates: PortUpdate[] = [];
+        const stop = p.subscribe(update => updates.push(update));
+        let asks = 0, prompts = 0, receipts = 0;
+        const machine = s.answers["machine.call"]!, prompt = s.answers["executions.prompt"]!;
+        s.answers["machine.call"] = message => {
+          const call = message as { op: string; params?: { action?: string } };
+          if (call.op === "product.task" && call.params?.action === "reopen") {
+            asks++;
+            return asks === 1 ? { ok: false, code: "busy", message: "Machine state is busy." } : { ok: true, result: { done: true } };
+          }
+          return machine(message);
+        };
+        s.answers["executions.prompt"] = message => { prompts++; return prompt(message); };
+        const sent = p.command(envelope({ type: "send_message", taskId: "task-1", text: "Again", mode: "send_now" }));
+        void sent.then(() => receipts++);
+        expect(await sent).toMatchObject({ ok: true, outcome: "recorded" });
+        await vi.advanceTimersByTimeAsync(2 * SAVED_CARD_RETRY_MS);
+        expect(asks).toBe(2);
+        expect(prompts).toBe(1);
+        expect(receipts).toBe(1);
+        expect(updates.some(update => update.kind === "saved_card_unreconciled")).toBe(false);
+        expect(updates).toContainEqual({ kind: "refresh", projectId: "p" });
+        stop();
+      } finally { vi.useRealTimers(); }
+    });
+
+    it("warns once after bounded reopen asks when the saved card stays busy", async () => {
+      vi.useFakeTimers();
+      try {
+        const { s, p, ready } = helper();
+        await ready();
+        const updates: PortUpdate[] = [];
+        const stop = p.subscribe(update => updates.push(update));
+        let asks = 0, prompts = 0;
+        const machine = s.answers["machine.call"]!, prompt = s.answers["executions.prompt"]!;
+        s.answers["machine.call"] = message => {
+          const call = message as { op: string; params?: { action?: string } };
+          if (call.op === "product.task" && call.params?.action === "reopen") {
+            asks++;
+            return { ok: false, code: "busy", message: "The product state is locked." };
+          }
+          return machine(message);
+        };
+        s.answers["executions.prompt"] = message => { prompts++; return prompt(message); };
+        expect(await p.command(envelope({ type: "request_changes", taskId: "task-1", text: "Add a docstring" })))
+          .toMatchObject({ ok: true, outcome: "recorded" });
+        await vi.advanceTimersByTimeAsync(SAVED_CARD_ASKS * SAVED_CARD_RETRY_MS);
+        expect(asks).toBe(SAVED_CARD_ASKS);
+        expect(prompts).toBe(1);
+        expect(updates.filter(update => update.kind === "saved_card_unreconciled")).toEqual([
+          { kind: "saved_card_unreconciled", projectId: "p", taskId: "task-1", requestId: "req-1", outcome: "refused" },
+        ]);
+        expect(updates).toContainEqual({ kind: "refresh", projectId: "p" });
+        stop();
+      } finally { vi.useRealTimers(); }
+    });
+
+    it("never re-asks a reopen that cannot succeed and still tells the owner once", async () => {
+      const { s, p, ready } = helper();
+      await ready();
+      const updates: PortUpdate[] = [];
+      const stop = p.subscribe(update => updates.push(update));
+      let asks = 0;
+      const machine = s.answers["machine.call"]!;
+      s.answers["machine.call"] = message => {
+        const call = message as { op: string; params?: { action?: string } };
+        if (call.op === "product.task" && call.params?.action === "reopen") {
+          asks++;
+          return { ok: false, code: "task_not_resumable", message: "Use Return for rework to reopen a closed task." };
+        }
+        return machine(message);
+      };
+      expect(await p.command(envelope({ type: "request_changes", taskId: "task-1", text: "Fix it" })))
+        .toMatchObject({ ok: true, outcome: "recorded" });
+      await vi.waitFor(() => expect(updates).toContainEqual({ kind: "refresh", projectId: "p" }));
+      expect(asks).toBe(1);
+      expect(updates.filter(update => update.kind === "saved_card_unreconciled")).toEqual([
+        { kind: "saved_card_unreconciled", projectId: "p", taskId: "task-1", requestId: "req-1", outcome: "refused" },
+      ]);
+      stop();
+    });
+
+    it("never replays a reopen whose outcome is unknown and reports it as unknown", async () => {
+      const { s, p, ready } = helper();
+      await ready();
+      const updates: PortUpdate[] = [];
+      const stop = p.subscribe(update => updates.push(update));
+      let asks = 0;
+      const machine = s.answers["machine.call"]!;
+      s.answers["machine.call"] = message => {
+        const call = message as { op: string; params?: { action?: string } };
+        if (call.op === "product.task" && call.params?.action === "reopen") { asks++; throw new Error("socket closed"); }
+        return machine(message);
+      };
+      expect(await p.command(envelope({ type: "request_changes", taskId: "task-1", text: "Fix it" })))
+        .toMatchObject({ ok: true, outcome: "recorded" });
+      await vi.waitFor(() => expect(updates).toContainEqual({ kind: "refresh", projectId: "p" }));
+      expect(asks).toBe(1);
+      expect(updates.filter(update => update.kind === "saved_card_unreconciled")).toEqual([
+        { kind: "saved_card_unreconciled", projectId: "p", taskId: "task-1", requestId: "req-1", outcome: "unknown" },
+      ]);
+      stop();
+    });
+
+    it("keeps the acknowledgement and the saved-card reopen when the attachment copy fails", async () => {
+      const { s, p, ready } = helper();
+      await ready();
+      const updates: PortUpdate[] = [];
+      const stop = p.subscribe(update => updates.push(update));
+      let copies = 0, reopens = 0, prompts = 0;
+      const machine = s.answers["machine.call"]!, prompt = s.answers["executions.prompt"]!;
+      s.answers["machine.call"] = message => {
+        const call = message as { op: string; params?: { action?: string } };
+        if (call.op === "product.message" && call.params?.action === "add") { copies++; return { ok: false, code: "attachments_unavailable", message: "Attachments could not be saved." }; }
+        if (call.op === "product.task" && call.params?.action === "reopen") { reopens++; return { ok: true, result: { done: true } }; }
+        return machine(message);
+      };
+      s.answers["executions.prompt"] = message => { prompts++; return prompt(message); };
+      const attachments = [{ name: "notes.txt", mimeType: "text/plain", data: btoa("fixture") }];
+      expect(await p.command(envelope({ type: "send_message", taskId: "task-1", text: "See notes", mode: "send_now", attachments })))
+        .toMatchObject({ ok: true, outcome: "recorded" });
+      await vi.waitFor(() => expect(reopens).toBe(1));
+      expect(copies).toBe(1);
+      expect(prompts).toBe(1);
+      expect(updates.some(update => update.kind === "saved_card_unreconciled")).toBe(false);
+      stop();
+    });
+
+    it("marks review comments sent and warns once when the saved-card reopen is refused", async () => {
+      const { s, p, asked, ready } = helper({ comments: { "task-1": [{ id: "c1", path: "a.txt", line: 3, text: "Fix this", sent: false }] } });
+      await ready();
+      const updates: PortUpdate[] = [];
+      const stop = p.subscribe(update => updates.push(update));
+      let prompts = 0, reopens = 0;
+      const machine = s.answers["machine.call"]!, prompt = s.answers["executions.prompt"]!;
+      s.answers["machine.call"] = message => {
+        const call = message as { op: string; params?: { action?: string } };
+        if (call.op === "product.task" && call.params?.action === "reopen") {
+          reopens++;
+          return { ok: false, code: "task_not_resumable", message: "Use Return for rework to reopen a closed task." };
+        }
+        return machine(message);
+      };
+      s.answers["executions.prompt"] = message => { prompts++; return prompt(message); };
+      expect(await p.command(envelope({ type: "send_comments", taskId: "task-1" }))).toMatchObject({ ok: true, outcome: "recorded" });
+      expect(prompts).toBe(1);
+      expect(reopens).toBe(1);
+      expect(asked.find(c => c.op === "product.comment" && c.params?.action === "mark_sent")?.params)
+        .toEqual({ action: "mark_sent", taskId: "task-1", ids: ["c1"] });
+      await vi.waitFor(() => expect(updates).toContainEqual({ kind: "refresh", projectId: "p" }));
+      expect(updates.filter(update => update.kind === "saved_card_unreconciled")).toEqual([
+        { kind: "saved_card_unreconciled", projectId: "p", taskId: "task-1", requestId: "req-1", outcome: "refused" },
+      ]);
+      stop();
     });
 
     it.each(["socket closed", "service_request_failed", "unknown_outcome",
@@ -1459,7 +1627,10 @@ describe("real port", () => {
       const sprint = {id:"sp",projectId:"p",planningTaskId:"task-1",planning:"ready",conversation:[],plan:{version:1,items:[]}};
       const {s,p,asked,ready} = helper({sprints:[sprint]});
       await ready();
+      asked.length = 0;
       expect(await p.command(envelope({type:"plan_message",sprintId:"sp",text:"Split the second part"},"change"))).toMatchObject({ok:true});
+      expect(asked[0]).toMatchObject({op:"product.board",projectId:"p",params:{sprintId:"sp"}});
+      expect(asked.some(call => call.op === "product.read")).toBe(false);
       expect(s.calls.filter(c => c.operation === "executions.prompt").at(-1)?.message).toMatchObject({text:"Split the second part"});
       // Create tasks waits for the revised plan of the same task.
       expect(asked.filter(c => c.op === "product.sprint" && c.params?.action === "patch").at(-1)?.params).toMatchObject({sprintId:"sp",patch:{planning:"planning"}});

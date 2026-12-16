@@ -29,16 +29,18 @@ function fixture() {
   return { s, p: createRealPort({ transport: s.transport, actorId: "native", registry: true }) };
 }
 describe("native read path", () => {
-  it("keeps decisions on a confirmed draft-only insertion and rereads them after a missed change", async () => {
+  it("keeps decisions through draft materialization and draft-only insertions, then rereads them after a missed change", async () => {
     const {s,p} = fixture();
     const rows = [0,1,2].map(n => wireTask({taskId:"started-" + n,executionId:"exec-" + n,phase:"execution",executionState:"running",runtimeState:"EXECUTING"}));
+    rows.push(wireTask({taskId:"draft-0"}));
+    let pending = true;
     let watermark = 3, refreshes = 0;
     s.answers["service.capabilities"] = () => ({methods:["native.query","native.board","native.board.snapshot"],machine:true,nativeTaskDeltas:true});
     s.answers["capabilities.get"] = () => capabilitiesWire(["capabilities.get","project.snapshot","history.page","decisions.list"],12);
     s.answers["native.board.snapshot"] = () => ({
       projection:{protocol:{major:2,mapping:2},projectId:"p",generation:"generation",version:String(watermark),highWatermark:String(watermark),
         data:{type:"board",value:{items:[...rows],nextCursor:null,highWatermark:String(watermark)}}},
-      boardProduct:{tasks:{},sprints:[]},
+      boardProduct:{tasks:{"draft-0":pending ? {draftPending:true} : {title:"Created draft"}},sprints:[]},
     });
     let question = false;
     s.answers["decisions.list"] = raw => ({
@@ -53,15 +55,22 @@ describe("native read path", () => {
       if (update.kind === "refresh") refreshes++;
     });
     const readCount = () => s.calls.filter(c => c.operation === "decisions.list").length;
+    const readBoard = () => Promise.all([
+      p.query("project.snapshot",{projectId:"p"}),
+      p.query("project.facts",{projectId:"p"}),
+    ]);
     try {
       await p.query("capabilities.get",{});
-      await p.query("project.snapshot",{});
+      const [[pendingBoard], [pendingFacts]] = await readBoard();
+      expect(pendingBoard).toMatchObject({scope:"project",slice:{tasks:expect.arrayContaining([expect.objectContaining({id:"draft-0"})])}});
+      expect(pendingFacts?.overlays["draft-0"]?.draftPending).toBe(true);
       await vi.waitFor(() => expect(readCount()).toBe(3));
       const initial = readCount();
       const initialBoards = s.calls.filter(c => c.operation === "native.board.snapshot").length;
       for (let i = 0; i <= 32; i++) {
         const draft = wireTask({taskId:"draft-" + i});
-        rows.push(draft);
+        if (i === 0) { rows[3] = draft; pending = false; }
+        else rows.push(draft);
         const sequence = String(++watermark);
         s.send({type:"native_delta",projectId:"p",
           taskChanges:[{taskId:draft.taskId,history:false,card:true,decisions:false,result:false}],
@@ -76,8 +85,12 @@ describe("native read path", () => {
           watermark++;
           question = true;
         }
-        const [board] = await p.query("project.snapshot",{projectId:"p"});
+        const [[board], [facts]] = await readBoard();
         expect(board).toMatchObject({scope:"project",slice:{tasks:expect.arrayContaining([expect.objectContaining({id:draft.taskId})])}});
+        if (i === 0) {
+          expect(facts?.overlays["draft-0"]?.title).toBe("Created draft");
+          expect(facts?.overlays["draft-0"]?.draftPending).toBeUndefined();
+        }
       }
       await vi.waitFor(() => expect(readCount()).toBe(initial + 3));
       await vi.waitFor(() => expect(updates.some(update => update.kind === "enrichment" && update.update.scope === "project"
@@ -701,11 +714,13 @@ describe("native read path", () => {
     s.answers["capabilities.get"] = () => capabilitiesWire(["capabilities.get","project.snapshot","history.page","decisions.list"],13);
     s.answers["native.board"] = () => board;
     s.answers["decisions.list"] = () => ({items:[],nextCursor:null,highWatermark:"0",decisionRevision:revision});
+    let coldReads = 0;
     s.answers["native.query"] = raw => {
       const { operation, payload } = raw as {operation: string; payload: {cursor: string | null}};
-      if ((operation === "history.earlier" || operation === "history.tail")) {
-        return {...board,data:{type:"history",value:{items:[historyRow(0,"assistant","First delivered")],
-          nextCursor:null,highWatermark:"1",decisionRevision:revision,tailCursor:"tail-1"}}};
+      if (operation === "history.earlier" || operation === "history.tail") {
+        const reopening = ++coldReads > 1, position = reopening ? 3 : 1;
+        return {...board,data:{type:"history",value:{items:[historyRow(position - 1,"assistant",reopening ? "Read from disk after reopening" : "First delivered")],
+          nextCursor:null,highWatermark:String(position),decisionRevision:revision,tailCursor:"tail-"+position}}};
       }
       expect(payload.cursor).toBe("tail-3");
       return {...board,data:{type:"history",value:{items:[historyRow(4,"assistant","Fallback")],
@@ -747,7 +762,11 @@ describe("native read path", () => {
       expect(end).toHaveBeenCalledTimes(1);
       receive(packet("7","tail-3",4,"Retired view"));
       expect(transcript()).not.toContain("Retired view");
+      await vi.waitFor(() => expect(updates.some(u => u.kind === "conversation_evicted")).toBe(true));
       release = p.interest!("p","facts","task-1",true);
+      await vi.waitFor(() => expect(follow).toHaveBeenCalledTimes(2));
+      expect(coldReads).toBe(2);
+      expect(transcript()).toContain("Read from disk after reopening");
       expect(follow.mock.calls[1][0].cursor).toBe("tail-3");
       follow.mock.calls[1][1](packet("7","different-cursor",4,"Untrusted row"));
       await vi.waitFor(()=>expect(transcript()).toContain("Fallback"));

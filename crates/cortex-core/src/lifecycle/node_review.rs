@@ -33,6 +33,40 @@ pub fn is_node_review(node: &str) -> bool {
     node.starts_with(PREFIX)
 }
 
+/// Release unclaimed intermediate reviews removed by a plan amendment.
+pub(super) fn apply_policy_tx(
+    db: &Transaction<'_>,
+    task: &str,
+    revision: i64,
+    plan: &Value,
+) -> CoreResult<()> {
+    let enabled = super::plan::intermediate_reviews_enabled(plan);
+    let selected = plan["review_policy"].get("nodes").map(Value::to_string);
+    let mut statement = db.prepare(
+        "DELETE FROM runtime_nodes WHERE task_id=?1 AND revision=?2 AND stage='outcome_review'
+         AND substr(node_id,1,13)='_node_review_' AND status='pending' AND assignment_ref IS NULL
+         AND result_json IS NULL AND (NOT ?3 OR (?4 IS NOT NULL AND NOT EXISTS
+           (SELECT 1 FROM json_each(?4) WHERE value=json_extract(runtime_nodes.dependencies_json,'$[0]'))))
+         RETURNING node_id,json_extract(dependencies_json,'$[0]')"
+    )?;
+    let retired = statement
+        .query_map((task, revision, enabled, selected), |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    for (node, producer) in retired {
+        event_tx(
+            db,
+            task,
+            "NODE_REVIEW_SUPERSEDED",
+            json!({
+                "revision":revision, "node":node, "producer_node":producer, "reason":"review_policy_changed"
+            }),
+        )?;
+    }
+    Ok(())
+}
+
 /// Queue reviews of newly accepted execution nodes and settle finished ones.
 pub fn queue_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
     let (state, revision) = domain::task_tx(db, task)?;
@@ -94,7 +128,11 @@ pub fn queue_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
         })?
         .collect::<Result<_, _>>()?;
     for (producer, objective, assignment, stored, scope) in nodes {
-        if outcome_producers.contains(&producer) {
+        if outcome_producers.contains(&producer)
+            || plan["review_policy"]["nodes"]
+                .as_array()
+                .is_some_and(|nodes| !nodes.iter().any(|n| n.as_str() == Some(producer.as_str())))
+        {
             continue;
         }
         let result: Value = serde_json::from_str(&stored)?;

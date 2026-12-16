@@ -160,19 +160,34 @@ Both the newest-first catalogue and report content use bounded cursor reads.
 Workers select relevant reports. See [storage and recovery](docs/project/storage.md).
 
 
-When the Rust store (`crates/cortex-core`) opens a project-local format-11
-database with `Store::open(.., OpenMode::Initialize)`, it automatically performs
-the verified format-11 to format-12 migration under the exclusive access lock,
-retains a private backup in `.migration-backups/`, and relocates eligible legacy
-storage with a verified location marker. For a format-11 input,
-`OpenMode::InspectImmutable` and `LiveReadOnly` leave the store untouched and
-report `legacy_storage_migration_required`. Format 10 and unknown formats
+The current store format is 14: one durable private SQLite `cortex.sqlite3` per
+project and channel holds the compact relational state, and the append-only
+`history.index` beside it holds the conversation history rows (`host_transcript`,
+`host_updates`, exposed as SQL views; `history_roots` holds the current root
+locators). Index bytes are fsynced in the commit hook before SQLite commits the
+new root. There is no disposable SQL projection, scratch copy or transaction-log
+replay. When the Rust store (`crates/cortex-core`) opens a project-local
+format-11 database with `Store::open(.., OpenMode::Initialize)`, it automatically
+performs the verified format-11 to format-12 migration under the exclusive access
+lock, retains a private backup in `.migration-backups/`, relocates eligible
+legacy storage with a verified location marker, and converts the store to format
+14 in one immediate transaction by moving the history rows into `history.index`
+(a new store, created with the format-12 schema first, takes the same
+conversion). An initializing open of a format-13 store finishes any pending
+cutover or purge, replays its transaction log once into staged format-14 files,
+validates them, and atomically swaps them in under the exclusive access lock,
+keeping the old selector and `file-state/` directory under `.migration-backups/`.
+For a format-11 or format-13 input, `OpenMode::InspectImmutable` and
+`LiveReadOnly` leave the store untouched and report
+`legacy_storage_migration_required`; a format-12 store opened read-only stays
+readable as format 12. Format 10 and unknown formats
 remain fail-closed (`unsupported_storage`). The format upgrade runs automatically
 and format backup restore remains a library operation. The service moves any
-project-local store, a format-12 one included, to the channel state root on
+project-local store to the channel state root on
 activation and removes the project-side copy (no owner command returns a store to its checkout). Read-path indexes and planner statistics are in-format additions, not a
-format change: every `OpenMode::Initialize` open of a format-12 store creates a
-missing additive index inside its `BEGIN IMMEDIATE` install transaction and runs
+format change: every `OpenMode::Initialize` open creates a
+missing additive index on the SQL tables (the history views use the file index)
+inside its `BEGIN IMMEDIATE` install transaction and runs
 SQLite's bounded `PRAGMA optimize` under the exclusive access lock; read-only and
 inspection opens accept a store with or without them (see
 `docs/project/storage.md#runtime-indexes-and-offloaded-worker-activity`). Initialize never opens an existing database file with a plain

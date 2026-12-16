@@ -1,17 +1,71 @@
 //! An earlier service may have parked an interrupted review because a command
-//! receipt was still unsettled. Rejoin the normal stopped-worker retry path
-//! only when its one cancellation is the sole intervening change.
+//! receipt was still unsettled. Recover the exact ending for the coordinator
+//! while leaving the cancelled review and its spent authority in place.
 use super::*;
 
-pub(super) fn restore_tx(
-    db: &Transaction<'_>,
+/// A restart with an unconfirmed command needs receipt reconciliation before a
+/// decision about its retired reviewer. Keep unrelated technical stops on
+/// their ordinary coordinator consultation route.
+pub(super) fn park_tx(db: &Transaction<'_>, task: &str, reason: &str) -> CoreResult<bool> {
+    let (state, revision) = domain::task_tx(db, task)?;
+    if state != TaskState::Reviewing
+        || reason != "native_outside_outcome_unknown"
+        || super::has_live_processes(db, task)?
+    {
+        return Ok(false);
+    }
+    let Some((_, end)) = latest(db, task, "ATTEMPT_ENDED")? else {
+        return Ok(false);
+    };
+    if end["failure_class"] != "runtime_restart" {
+        return Ok(false);
+    }
+    let eligible: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runtime_nodes n
+           JOIN delegation_provisioning p ON p.task_id=n.task_id AND p.idempotency_key=n.assignment_ref
+           JOIN trusted_channels c ON c.task_id=n.task_id AND c.channel_id=p.channel_id AND c.attempt_id=p.attempt_id
+           JOIN capacity_reservations r ON r.task_id=n.task_id AND r.attempt_id=p.attempt_id AND r.assignment_ref=n.assignment_ref
+           WHERE n.task_id=?1 AND n.revision=?2 AND n.stage='review' AND n.status='running'
+             AND n.result_json IS NULL AND n.assignment_ref=?3 AND p.attempt_id=?4
+             AND p.status='terminated' AND c.assignment_id=n.assignment_ref AND c.revoked_at IS NOT NULL
+             AND r.state='released' AND r.release_observation='process_exited'
+             AND NOT EXISTS(SELECT 1 FROM runtime_nodes other WHERE other.task_id=n.task_id
+               AND other.rowid<>n.rowid AND other.status IN ('running','pending'))
+             AND NOT EXISTS(SELECT 1 FROM task_events e WHERE e.task_id=n.task_id AND e.event_type='worker_result'
+               AND e.superseded=0 AND e.assignment_ref IN (n.assignment_ref,p.attempt_id)))",
+        (task, revision, end["assignment_ref"].as_str(), end["attempt"].as_str()),
+        |row| row.get(0),
+    )?;
+    if !eligible {
+        return Ok(false);
+    }
+    let unknown = effects::current_effects(db, task)?;
+    if unknown.is_empty() {
+        return Ok(false);
+    }
+    let mut details = super::evidence(db, task, revision, reason)?;
+    details["strategy"] = json!("reconcile_effects");
+    details["instruction"] = json!("Reconcile the uncertain effects from existing evidence before deciding how to complete the interrupted independent review.");
+    details["uncertain"] = json!(true);
+    details["unknown_effects"] = json!(unknown);
+    details["switch_coordinator"] = json!(false);
+    domain::cancel_nodes_tx(db, task, domain::CancellationCause::AutomaticStop)?;
+    event_tx(db, task, "AUTOMATIC_CONTINUATION", details)?;
+    domain::state_tx(db, task, TaskState::Recovering, Some(PENDING))?;
+    Ok(true)
+}
+
+pub(super) fn ending(
+    db: &Connection,
     task: &str,
     event: i64,
     revision: i64,
     evidence: &Value,
-) -> CoreResult<Option<String>> {
-    if evidence["strategy"] != "repair"
-        || evidence["reason"] != "native_outside_outcome_unknown"
+) -> CoreResult<Option<Value>> {
+    if !matches!(
+        evidence["strategy"].as_str(),
+        Some("repair" | "reconcile_effects")
+    ) || evidence["reason"] != "native_outside_outcome_unknown"
         || evidence["revision"] != revision
         || evidence["uncertain"] != true
         || !evidence["pause_kind"].is_null()
@@ -106,16 +160,9 @@ pub(super) fn restore_tx(
             return Ok(None);
         }
     }
-    domain::settle_recovery_tx(db, task, TaskState::Reviewing)?;
-    // 'running' with a terminated provision is precisely the driver's input
-    // for retry_lost_tx. Neither authority nor process capacity is restored.
-    if db.execute(
-        "UPDATE runtime_nodes SET status='running' WHERE task_id=? AND revision=?
-        AND assignment_ref=? AND status='cancelled' AND result_json IS NULL",
-        (task, revision, assignment),
-    )? != 1
-    {
-        return Err(CoreError::Refused("lost_worker_result_changed"));
-    }
-    Ok(Some(assignment.to_owned()))
+    Ok(Some(
+        json!({"node":node["node_id"],"revision":revision,"assignment_ref":assignment,
+        "attempt_id":ending["attempt"],"cause":ending["cause"],"failure_class":ending["failure_class"],
+        "ending":ending["ending"],"parked_by_runtime":true}),
+    ))
 }

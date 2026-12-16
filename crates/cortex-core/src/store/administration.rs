@@ -133,7 +133,7 @@ fn db_binding(dir: &Path) -> CoreResult<location::Binding> {
     let db = Connection::open_with_flags(&database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     if !matches!(
         schema::validate_header(&db, false)?,
-        schema::FORMAT | super::file_state::VERSION
+        schema::FORMAT | super::file_state::VERSION | schema::DURABLE
     ) {
         return refuse("unsupported_storage");
     }

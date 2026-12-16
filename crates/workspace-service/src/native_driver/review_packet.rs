@@ -4,7 +4,7 @@ use super::{lifecycle, native_effects, ownership, recv, review, review_reading, 
 use crate::{native_change_set, native_project};
 use cortex_core::workspace::worktrees::assignments::{self as checkouts, SnapshotDeferral};
 use cortex_core::{lifecycle::completion, ownership::OwnerEpoch, scheduler, CoreError, CoreResult};
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::Connection;
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -142,7 +142,7 @@ impl Observation {
                 .filter_map(Value::as_str)
                 .filter(|path| {
                     native_project::safe(path).is_err()
-                        || native_project::protected(&self.root, path).is_some()
+                        || native_project::review_protected(&self.root, path)
                 })
                 .map(str::to_owned)
                 .collect();
@@ -359,7 +359,6 @@ mod early_check_tests {
                 logical: None,
             },
             vec![check],
-            None,
         );
         shared().note_change(&task, ["docs/a.md".to_owned()]);
         add_early_checks(&mut packet);
@@ -489,21 +488,6 @@ fn active(
             || scheduler::policy::review_writer_tx(db, task)?.is_none()))
 }
 
-fn recorded(db: &Connection, task: &str, assignment: &str) -> CoreResult<Option<Value>> {
-    let raw: Option<String> = db.query_row(
-        "SELECT payload_json FROM runtime_events
-         WHERE task_id=? AND type='REVIEW_PACKET' AND json_extract(payload_json,'$.assignment_ref')=?
-         ORDER BY id DESC LIMIT 1",
-        (task, assignment),
-        |row| row.get(0),
-    ).optional()?;
-    raw.map(|raw| {
-        let mut event: Value = serde_json::from_str(&raw)?;
-        Ok(event["packet"].take())
-    })
-    .transpose()
-}
-
 impl NativeHost {
     async fn defer_review_snapshot(
         &self,
@@ -550,7 +534,7 @@ impl NativeHost {
                 return Ok(None);
             }
             Ok(Some((
-                recorded(db, &t, &a)?,
+                completion::review_packet_of(db, &t, &a)?,
                 lifecycle::outcome_review::queued(db, &t, &n)?,
                 checkouts::review_selected(db, &t, &a)?,
             )))
@@ -823,7 +807,7 @@ impl NativeHost {
                 let guard = crate::native_command_credential::PublicationGuard::load(
                     store.key().checkout_root(),
                 )?;
-                if let Some(existing) = recorded(db, &t, &a)? {
+                if let Some(existing) = completion::review_packet_of(db, &t, &a)? {
                     guard.check(&existing)?;
                     return Ok(Some(existing));
                 }
@@ -859,6 +843,11 @@ impl NativeHost {
                     return Ok(None);
                 }
 
+                if !scoped && !lifecycle::automatic::admit_review_packet_tx(
+                    db, &t, revision, &n, &observation.evidence,
+                )? {
+                    return Ok(None);
+                }
                 let event = json!({"assignment_ref":a,"node":n,"packet":packet,"binding":binding});
                 guard.check(&event)?;
                 lifecycle::event_tx(db, &t, "REVIEW_PACKET", event)?;

@@ -47,6 +47,15 @@ pub fn credential_file(path: &str) -> bool {
         || path.ends_with("/.kube/config")
 }
 
+/// The reviewer may read this exact project template as text. Other operations
+/// continue to use the general credential policy.
+pub fn review_template(path: &str) -> bool {
+    let mut parts = path.rsplit('/');
+    parts.next() == Some(".env.example")
+        && !parts.any(credential_file)
+        && crate::store::owner_file_leases::RelativePath::new(path).is_ok()
+}
+
 pub const MODES: [&str; 3] = ["development", "guarded", "auto"];
 pub fn normalize(mode: &str) -> &str {
     if MODES.contains(&mode) {

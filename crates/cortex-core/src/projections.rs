@@ -1,5 +1,5 @@
-//! Persistent, read-only desktop provider. The Python writer remains authoritative.
-//! All facts in a reply are read in one SQLite snapshot on a blocking executor.
+//! Read-only desktop provider. Each reply observes one committed file prefix
+//! or a consistent transaction for queries that still require SQL.
 use crate::{
     error::refuse,
     events::{EventStream, StreamFrame, Subscription},
@@ -592,7 +592,7 @@ pub(crate) fn task_with_disposition(
         return Ok(None);
     };
     task_card(
-        db,
+        Some(db),
         project,
         root,
         &row,
@@ -654,14 +654,14 @@ impl PendingBoardDraft {
         &self.payload
     }
 
-    fn card(&self, db: &Connection, project: &str, root: &str) -> CoreResult<TaskProjection> {
+    fn card(&self, project: &str, root: &str) -> CoreResult<TaskProjection> {
         let description = if self.description_truncated {
             ""
         } else {
             &self.description
         };
         let mut card = task_card(
-            db,
+            None,
             project,
             root,
             &json!({
@@ -711,7 +711,7 @@ fn board_tasks_on(
     }
     let mut items = listed_tasks_on(db, project, root)?;
     for draft in pending {
-        items.push(draft.card(db, project, root)?);
+        items.push(draft.card(project, root)?);
     }
     Ok(items)
 }
@@ -731,7 +731,25 @@ fn owner_task_detail_on(
         .iter()
         .find(|draft| draft.id() == id)
         .ok_or(CoreError::Refused("not_found"))?
-        .card(db, project, root)
+        .card(project, root)
+}
+
+fn task_page_binding(
+    generation: &str,
+    project: &str,
+    version: Version,
+    high: Version,
+    limit: u16,
+    pending: &[PendingBoardDraft],
+) -> CoreResult<String> {
+    let mut identity = json!([generation, project, version, high, limit]);
+    if !pending.is_empty() {
+        identity.as_array_mut().unwrap().push(json!(pending
+            .iter()
+            .map(PendingBoardDraft::id)
+            .collect::<Vec<_>>()));
+    }
+    Ok(crate::digest(&serde_json::to_vec(&identity)?))
 }
 
 fn task_page_on(
@@ -742,6 +760,35 @@ fn task_page_on(
     binding: &str,
     pending: &[PendingBoardDraft],
     high: Version,
+) -> CoreResult<ReadPage<TaskProjection>> {
+    render_task_page(
+        project,
+        root,
+        page,
+        binding,
+        pending,
+        high,
+        |after| {
+            Ok(db
+            .prepare("SELECT sequence,task_id FROM workspace_tasks WHERE project_id=? AND sequence>? ORDER BY sequence LIMIT ?")?
+            .query_map(rusqlite::params![project, after, page.limit + 1], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?)
+        },
+        |id| listed_task(db, project, root, &id)?.ok_or(CoreError::Refused("snapshot_expired")),
+    )
+}
+
+fn render_task_page<T>(
+    project: &str,
+    root: &str,
+    page: &workspace_protocol::core::Page,
+    binding: &str,
+    pending: &[PendingBoardDraft],
+    high: Version,
+    rows_after: impl FnOnce(i64) -> CoreResult<Vec<(i64, T)>>,
+    render: impl Fn(T) -> CoreResult<TaskProjection>,
 ) -> CoreResult<ReadPage<TaskProjection>> {
     let cursor = page.cursor.as_deref();
     let on_pending = cursor.is_some_and(|cursor| cursor.starts_with("nt3."));
@@ -757,12 +804,9 @@ fn task_page_on(
     let rows = if on_pending {
         Vec::new()
     } else {
-        db.prepare("SELECT sequence,task_id FROM workspace_tasks WHERE project_id=? AND sequence>? ORDER BY sequence LIMIT ?")?
-            .query_map(rusqlite::params![project, after, page.limit + 1], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-            })?
-            .collect::<Result<Vec<_>, _>>()?
+        rows_after(after)?
     };
+    let row_count = rows.len();
 
     let limit = page.limit as usize;
     let mut items = Vec::new();
@@ -778,27 +822,25 @@ fn task_page_on(
         Ok(true)
     };
     let mut materialized_count = 0;
-    for (seq, id) in rows.iter().take(limit) {
-        let card =
-            listed_task(db, project, root, id)?.ok_or(CoreError::Refused("snapshot_expired"))?;
-        if !add(card)? {
+    for (sequence, row) in rows.into_iter().take(limit) {
+        if !add(render(row)?)? {
             break;
         }
         materialized_count += 1;
-        consumed = *seq;
+        consumed = sequence;
     }
-    if rows.len() == materialized_count {
+    if row_count == materialized_count {
         let end = pending
             .len()
             .min(pending_offset + limit - materialized_count);
         while pending_offset < end {
-            if !add(pending[pending_offset].card(db, project, root)?)? {
+            if !add(pending[pending_offset].card(project, root)?)? {
                 break;
             }
             pending_offset += 1;
         }
     }
-    let next_cursor = if rows.len() > materialized_count {
+    let next_cursor = if row_count > materialized_count {
         Some(format!("nt2.{binding}.{consumed}"))
     } else if pending_offset < pending.len() {
         Some(if pending_offset == 0 {
@@ -827,13 +869,25 @@ fn listed_tasks_on(db: &Connection, project: &str, root: &str) -> CoreResult<Vec
     let mut query = db.prepare(&sql)?;
     let mut cards = Vec::new();
     for row in query.query_map([project], json_row)? {
-        cards.push(task_card(db, project, root, &row?, true, true)?);
+        cards.push(task_card(Some(db), project, root, &row?, true, true)?);
     }
     Ok(cards)
 }
 
 fn task_card(
-    db: &Connection,
+    db: Option<&Connection>,
+    project: &str,
+    root: &str,
+    t: &Value,
+    include_unconfirmed_close: bool,
+    include_waits: bool,
+) -> CoreResult<TaskProjection> {
+    task_card_on(db, None, project, root, t, include_unconfirmed_close, include_waits)
+}
+
+pub(crate) fn task_card_on(
+    db: Option<&Connection>,
+    facts: Option<&FileCardFacts>,
     project: &str,
     root: &str,
     t: &Value,
@@ -855,6 +909,15 @@ fn task_card(
     let mut automatic_continuation = None;
     let mut draft_binding = None;
     if let Some(execution) = field(&t, "execution_id") {
+        macro_rules! read {
+            ($sql_db:ident => $sql:expr, $file_facts:ident => $file:expr) => {
+                match (db, facts) {
+                    (Some($sql_db), _) => $sql,
+                    (None, Some($file_facts)) => $file,
+                    (None, None) => return refuse("snapshot_expired"),
+                }
+            };
+        }
         phase = "unknown";
         state = "unknown";
         if let Some(runtime) = field(t, "runtime_task_id") {
@@ -884,9 +947,9 @@ fn task_card(
                     (phase, state) = mapped;
                     if include_waits {
                         orchestration_waits =
-                            read_orchestration_waits(db, runtime, number(r, "revision"))?;
+                            read!(db => read_orchestration_waits(db, runtime, number(r, "revision"))?, facts => file_card_waits::project(facts, runtime, number(r, "revision"))?);
                     }
-                    automatic_continuation = crate::lifecycle::automatic::projection(db, runtime)?;
+                    automatic_continuation = read!(db => crate::lifecycle::automatic::projection(db, runtime)?, facts => file_card_routes::automatic_continuation(facts, runtime));
                     if let Some(value) = automatic_continuation.as_mut() {
                         let review_stop = (matches!(raw, "WAITING_USER" | "BLOCKED" | "FAILED")
                             && field(r, "blocker") == Some("review_incomplete"))
@@ -894,7 +957,7 @@ fn task_card(
                                 value["pause"]["kind"].as_str(),
                                 Some("continuation_cap" | "owner_blocker")
                             ) && value["pause"]["reason"] == "review_incomplete");
-                        automatic_facts(db, runtime, review_stop, value)?;
+                        if let Some(db) = db { automatic_facts(db, runtime, review_stop, value)?; }
                     }
                     if automatic_continuation
                         .as_ref()
@@ -912,13 +975,13 @@ fn task_card(
                         && (matches!(
                             field(r, "blocker"),
                             Some("owner_resolved_without_certification" | "user_force_finished")
-                        ) || crate::workspace::control::owner_resolution_current(db, runtime)?)
+                        ) || read!(db => crate::workspace::control::owner_resolution_current(db, runtime)?, facts => file_card_recovery::owner_resolution_current(facts, runtime)))
                     {
                         warnings.push("owner_resolved_without_certification".into());
-                        if row(db, "SELECT 1 FROM runtime_events v WHERE v.task_id=? AND v.type='OWNER_TASK_RESOLVED'
+                        if read!(db => row(db, "SELECT 1 FROM runtime_events v WHERE v.task_id=? AND v.type='OWNER_TASK_RESOLVED'
                             AND json_extract(v.payload_json,'$.disposition')='external'
                             AND v.id>coalesce((SELECT max(id) FROM runtime_events WHERE task_id=v.task_id
-                                AND type='TASK_REOPENED'),0) LIMIT 1", [runtime])?.is_some() {
+                                AND type='TASK_REOPENED'),0) LIMIT 1", [runtime])?.is_some(), facts => file_owner_completed_externally(facts, runtime)) {
                             warnings.push("owner_completed_externally".into());
                         }
                     }
@@ -939,7 +1002,7 @@ fn task_card(
                     }
                     if raw == "WAITING_USER"
                         && field(r, "blocker") == Some("owner_question_authoring_pending")
-                        && crate::lifecycle::question_routing::pending(db, runtime)?
+                        && read!(db => crate::lifecycle::question_routing::pending(db, runtime)?, facts => file_card_recovery::owner_question_authoring_pending(facts, runtime, number(r,"revision")))
                     {
                         warnings.push("owner_question_authoring_pending".into());
                     }
@@ -958,7 +1021,7 @@ fn task_card(
                     // A task found with no live attempt and no recorded wait says so and
                     // names who acts next, never a plain "Working".
                     if state != "paused" && !matches!(raw, "COMPLETED" | "FAILED" | "CANCELLED") {
-                        if let Some(missing) = crate::lifecycle::liveness::exposed(db, runtime)? {
+                        if let Some(missing) = read!(db => crate::lifecycle::liveness::exposed(db, runtime)?, facts => file_card_recovery::exposed_liveness_facts(facts, runtime)) {
                             warnings.push("task_without_live_attempt".into());
                             if reason.is_none() {
                                 reason = missing["text"].as_str().map(str::to_owned);
@@ -967,24 +1030,19 @@ fn task_card(
                     }
                     if reason.is_none()
                         && matches!(raw, "EXECUTING" | "PLANNING" | "RECONCILING")
-                        && crate::workspace::worktrees::assignments::consultation::waiting(
-                            db,
-                            runtime,
-                            number(r, "revision"),
-                        )?
-                        .is_some()
+                        && read!(db => crate::workspace::worktrees::assignments::consultation::waiting(db, runtime, number(r, "revision"))?.is_some(), facts => file_checkout_consultation(facts, runtime, number(r, "revision")).is_some())
                     {
                         reason = Some("checkout_consultation".to_owned());
                     }
                     if reason.is_none() && raw == "RECOVERING" {
-                        reason = native_recovery_reason(db, runtime, r)?;
+                        reason = read!(db => native_recovery_reason(db, runtime, r)?, facts => file_card_recovery::native_recovery_reason_facts(facts, runtime, r));
                         if reason.is_none() {
-                            if let Some(hold) = native_exit_hold(db, runtime)? {
+                            if let Some(hold) = read!(db => native_exit_hold(db, runtime)?, facts => file_card_recovery::native_exit_hold_facts(facts, runtime)) {
                                 warnings.push(hold.into());
                                 // A replan cancelled a live worker and waits for its session to stop:
                                 // the same hold, named for the owner with the worker's role.
                                 if hold == "process_exit_pending" {
-                                    if let Some(roles) = cancelled_worker_stopping(db, runtime)? {
+                                    if let Some(roles) = read!(db => cancelled_worker_stopping(db, runtime)?, facts => file_card_recovery::cancelled_worker_roles_facts(facts, runtime)) {
                                         warnings.push("cancelled_worker_stopping".into());
                                         reason = Some(format!("cancelled_worker_stopping:{roles}"));
                                     }
@@ -994,7 +1052,7 @@ fn task_card(
                     }
                     if raw == "PAUSED" {
                         if let Some((role, reference)) =
-                            crate::workspace::control::external_close_blocker(db, runtime)?
+                            read!(db => crate::workspace::control::external_close_blocker(db, runtime)?, facts => file_external_close_blocker(facts, runtime))
                         {
                             warnings.push("external_close_waiting_for_exit".into());
                             reason =
@@ -1012,12 +1070,7 @@ fn task_card(
                         if reason.is_none()
                             || reason.as_deref() == Some("automatic_continuation_pending")
                         {
-                            if let Some((message, context, warning)) = files_wait(
-                                db,
-                                project,
-                                runtime,
-                                field(r, "project_root").unwrap_or(""),
-                            )? {
+                            if let Some((message, context, warning)) = read!(db => files_wait(db,project,runtime,field(r,"project_root").unwrap_or(""))?, facts => file_card_checkout::files_wait(facts, project, runtime, field(r,"project_root").unwrap_or(""))?) {
                                 reason = Some(message);
                                 files_wait_context = context;
                                 checkout_wait_work_continues = Some(false);
@@ -1034,7 +1087,7 @@ fn task_card(
                         // writing them names that task and how many files wait.
                         if reason.is_none() && raw == "EXECUTING" {
                             if let Some((message, context)) =
-                                integration_wait(db, project, runtime)?
+                                read!(db => integration_wait(db, project, runtime)?, facts => file_card_checkout::integration_wait(facts, runtime)?)
                             {
                                 reason = Some(message);
                                 files_wait_context = context;
@@ -1047,16 +1100,10 @@ fn task_card(
                     if state == "running" {
                         let now = chrono::Utc::now().timestamp();
                         if let Some(wait) =
-                            crate::lifecycle::scheduling_watchdog::stale_wait(db, runtime, now)?
+                            read!(db => crate::lifecycle::scheduling_watchdog::stale_wait(db, runtime, now)?, facts => file_card_checkout::stale_wait(facts, project, runtime, field(r,"project_root").unwrap_or(""), now)?)
                         {
                             let age = wait["wait_seconds"].as_i64().unwrap_or_default();
-                            let ru =
-                                crate::lifecycle::domain::task_language_tx(db, runtime)? == "ru";
-                            let duration = if ru {
-                                format!("{} мин.", age / 60)
-                            } else {
-                                format!("{} min", age / 60)
-                            };
+                            let duration = format!("{} min", age / 60);
                             if wait["kind"] == "write_lease" {
                                 if let Some(message) = reason
                                     .as_mut()
@@ -1068,11 +1115,10 @@ fn task_card(
                             } else if reason.is_none() {
                                 let node = wait["blocker"]["node"].as_str().unwrap_or("?");
                                 let producer = wait["blocker"]["producer"].as_str();
-                                reason = Some(match (ru, producer) {
-                                    (true, Some(producer)) => format!("Шаг «{node}» ждёт шаг «{producer}», у которого нет активного исполнителя · {duration}"),
-                                    (false, Some(producer)) => format!("Step “{node}” is waiting for step “{producer}”, which has no active worker · {duration}"),
-                                    (true, None) => format!("Шаг «{node}» ждёт зависимость, исполнитель не назначен · {duration}"),
-                                    (false, None) => format!("Step “{node}” is waiting for a dependency with no assigned producer · {duration}"),
+                                reason = Some(match producer {
+                                    Some(producer) if wait["blocker"]["producer_status"] == "failed" => format!("Step “{node}” is waiting for step “{producer}”, which failed · {duration}"),
+                                    Some(producer) => format!("Step “{node}” is waiting for step “{producer}”, which has no active worker · {duration}"),
+                                    None => format!("Step “{node}” is waiting for a dependency with no assigned producer · {duration}"),
                                 });
                                 warnings.push("stale_scheduling_wait".into());
                             }
@@ -1085,7 +1131,7 @@ fn task_card(
                             "PLANNING" | "EXECUTING" | "REVIEWING" | "VERIFYING" | "RECONCILING"
                         )
                     {
-                        let resource_waits = resource_waits(db, runtime)?;
+                        let resource_waits = read!(db => resource_waits(db, runtime)?, facts => file_card_resources::project_resource_waits(facts,runtime,raw,number(r,"revision"),epoch,file_card_recovery::starter_stopped(facts,runtime)));
                         let stale_wait = warnings
                             .iter()
                             .any(|warning| warning == "stale_scheduling_wait");
@@ -1094,24 +1140,21 @@ fn task_card(
                                 .iter()
                                 .filter_map(|(_, assignment, _, _)| assignment.as_deref())
                                 .collect::<Vec<_>>();
-                            let continues = checkout_wait_has_work(
-                                db,
-                                runtime,
-                                raw,
-                                number(r, "revision"),
-                                epoch,
-                                &blocked,
-                                stale_wait,
-                            )?;
-                            if stale_wait && !continues {
-                                warnings.push("stale_wait_no_active_work".into());
+                            let continues = read!(db => !checkout_wait_workers(db,runtime,raw,number(r,"revision"),epoch,&blocked,stale_wait)?.is_empty(), facts => file_card_resources::checkout_work_continues(facts,runtime,raw,number(r,"revision"),epoch,&blocked,stale_wait));
+                            if stale_wait {
+                                let warning = if continues {
+                                    "stale_wait_work_continues"
+                                } else {
+                                    "stale_wait_no_active_work"
+                                };
+                                warnings.push(warning.into());
                             }
                             if checkout_wait_work_continues.is_some() {
                                 checkout_wait_work_continues = Some(continues);
                             }
                         }
                         if let Some((_, _, code, detail)) = resource_waits.into_iter().next() {
-                            let (warning, message) = resource_notice(db, runtime, &code)?;
+                            let (warning, message) = read!(db => resource_notice(db, runtime, &code)?, facts => resource_notice_for_language(&code, file_card_resources::russian(facts, runtime)));
                             warnings.push(warning.into());
                             if reason.is_none() {
                                 reason = Some(detail.unwrap_or_else(|| message.into()));
@@ -1119,7 +1162,7 @@ fn task_card(
                         }
                     }
                     if state != "paused" {
-                        if let Some(wait) = provider_route_wait(db, runtime)? {
+                        if let Some(wait) = read!(db => provider_route_wait(db, runtime)?, facts => file_card_resources::provider_route_wait(facts, runtime)?) {
                             warnings.push("waiting_for_provider_capacity".into());
                             if reason.is_none() {
                                 reason = Some(wait.into());
@@ -1127,29 +1170,18 @@ fn task_card(
                         }
                     }
                     if matches!(raw, "EXECUTING" | "REVIEWING") {
-                        if worker_capacity_wait(db, runtime)? {
+                        if read!(db => worker_capacity_wait(db, runtime)?, facts => file_card_resources::worker_capacity_wait(facts, runtime)) {
                             warnings.push("waiting_for_engine_capacity".into());
                             if reason.is_none() {
-                                reason = Some(engine_capacity_notice(db, runtime)?.into());
+                                reason = Some(read!(db => engine_capacity_notice(db, runtime)?, facts => file_card_resources::engine_capacity_notice(facts, runtime)).into());
                             }
                         }
                         if state == "running"
-                            && !execution_activity_confirmed(
-                                db,
-                                runtime,
-                                raw,
-                                number(r, "revision"),
-                                epoch,
-                            )?
+                            && !read!(db => execution_activity_confirmed(db,runtime,raw,number(r,"revision"),epoch)?, _facts => t["file_activity_confirmed"] == true)
                         {
                             warnings.push("execution_activity_unconfirmed".into());
                             warnings.push(
-                                unconfirmed_activity_waiter(
-                                    db,
-                                    runtime,
-                                    raw,
-                                    number(r, "revision"),
-                                )?
+                                read!(db => unconfirmed_activity_waiter(db,runtime,raw,number(r,"revision"))?, _facts => field(t,"file_activity_waiter").unwrap_or("activity_waiting_for_coordinator_turn"))
                                 .into(),
                             );
                         }
@@ -1161,9 +1193,9 @@ fn task_card(
                 && field(t, "project_root") == Some(root)
             {
                 (phase, state) = ("planning", "starting");
-                if row(db,"SELECT task_id FROM task_stopped WHERE task_id=?", [runtime])?.is_some() {
+                if read!(db => row(db,"SELECT task_id FROM task_stopped WHERE task_id=?", [runtime])?.is_some(), facts => file_card_recovery::starter_stopped(facts, runtime)) {
                     (phase,state)=("stopped","stopped");
-                } else if let Some(notice)=row(db,"SELECT payload_json FROM task_events WHERE task_id=? AND event_type='progress' AND assignment_ref IS NULL AND json_valid(payload_json) AND json_extract(payload_json,'$.message_key') IN ('engine_retry.launch','engine_retry.gave_up','engine_retry.recovered') ORDER BY id DESC LIMIT 1", [runtime])? {
+                } else if let Some(notice)=read!(db => row(db,"SELECT payload_json FROM task_events WHERE task_id=? AND event_type='progress' AND assignment_ref IS NULL AND json_valid(payload_json) AND json_extract(payload_json,'$.message_key') IN ('engine_retry.launch','engine_retry.gave_up','engine_retry.recovered') ORDER BY id DESC LIMIT 1", [runtime])?, facts => facts.rows("task_events", runtime).next_back().cloned()) {
                     let value: Value=serde_json::from_str(field(&notice,"payload_json").unwrap_or("{}"))?;
                     match field(&value,"message_key") {
                         Some("engine_retry.launch") => warnings.push("engine_launch_retrying".into()),
@@ -1173,17 +1205,14 @@ fn task_card(
                     if !warnings.is_empty() { reason=field(&value,"note").map(|s|s.chars().take(1000).collect()); }
                 }
             }
-            route = observed_route(db, runtime)?;
-            if let Some(effective) = fallback_route(db, runtime)? {
-                route = Some(effective);
-            }
-            coordinator_resolution = coordinator_resolution_of(db, runtime)?;
+            route = read!(db => fallback_route(db, runtime)?.or(observed_route(db, runtime)?), facts => file_card_routes::route(facts,runtime));
+            coordinator_resolution = read!(db => coordinator_resolution_of(db, runtime)?, facts => file_card_routes::coordinator_resolution(facts, runtime));
         }
         if state == "unknown" && warnings.is_empty() {
             warnings.push("contradictory_evidence".into());
         }
         if let Some(closed_at) = if include_unconfirmed_close {
-            unconfirmed_close_at(db, project, root, id, execution)?
+            read!(db => unconfirmed_close_at(db, project, root, id, execution)?, facts => file_unconfirmed_close_at(facts, project, id, execution, field(t,"runtime_task_id")))
         } else {
             None
         } {
@@ -1234,7 +1263,8 @@ fn task_card(
         description_preview: None,
     };
     use crate::store::owner_commands::{CARD_BYTES as TASK_ROW_BYTES, PREVIEW_BYTES};
-    if result.description.len() > TASK_ROW_BYTES
+    if t["file_description_truncated"] == true
+        || result.description.len() > TASK_ROW_BYTES
         || serde_json::to_vec(&result)?.len() > TASK_ROW_BYTES
     {
         let mut end = result.description.len().min(PREVIEW_BYTES);
@@ -1350,7 +1380,7 @@ fn resource_waits(db: &Connection, task: &str) -> CoreResult<Vec<ResourceWait>> 
            AND NOT EXISTS(SELECT 1 FROM runtime_events x WHERE x.task_id=e.task_id AND x.id>e.id
                AND x.type='NATIVE_RESOURCE_WAIT_ENDED'
                AND json_extract(x.payload_json,'$.wait_id')=json_extract(e.payload_json,'$.wait_id'))
-           AND reason IN ('memory_critical','memory_headroom','heavy_command_slot','engine_start_slot',
+           AND reason IN ('memory_critical','memory_headroom','heavy_command_slot','engine_start_slot','cpu_busy',
                'memory_reserve','memory_psi','memory_hard_limit','memory_recovering','command_launch_cycle',
                'service_upgrade_hold')
          ORDER BY reason LIKE 'memory_%' DESC, e.id DESC LIMIT 32",
@@ -1367,7 +1397,16 @@ fn resource_notice(
     code: &str,
 ) -> CoreResult<(&'static str, &'static str)> {
     let ru = crate::lifecycle::domain::task_language_tx(db, task)? == "ru";
-    Ok(match (code, ru) {
+    Ok(resource_notice_for_language(code, ru))
+}
+
+fn resource_notice_for_language(code:&str, ru:bool) -> (&'static str, &'static str) {
+    match (code, ru) {
+        ("cpu_busy", false) => ("waiting_for_cpu", "Waiting for CPU usage to fall below 80%"),
+        ("cpu_busy", true) => (
+            "waiting_for_cpu",
+            "Ожидаем снижения общей нагрузки на процессор ниже 80%",
+        ),
         ("heavy_command_slot", false) => (
             "waiting_for_heavy_command_slot",
             "Waiting for another heavy command to finish",
@@ -1402,7 +1441,7 @@ fn resource_notice(
         ),
         (_, false) => ("waiting_for_memory", "Waiting for memory"),
         (_, true) => ("waiting_for_memory", "Ожидаем освобождения памяти"),
-    })
+    }
 }
 
 /// Observational only: an active native claim is waiting for its exact route.
@@ -1524,7 +1563,7 @@ fn execution_activity_confirmed(
 
 /// A claim alone can still be queued for launch, and a bound worker can
 /// itself have an open runtime wait. Read both facts in the card snapshot.
-fn checkout_wait_has_work(
+fn checkout_wait_workers(
     db: &Connection,
     task: &str,
     state: &str,
@@ -1532,9 +1571,9 @@ fn checkout_wait_has_work(
     epoch: i64,
     blocked: &[&str],
     require_delivery: bool,
-) -> CoreResult<bool> {
-    Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM runtime_nodes n
+) -> CoreResult<BTreeSet<String>> {
+    let mut stmt = db.prepare(
+        "SELECT n.assignment_ref FROM runtime_nodes n
          JOIN delegation_provisioning p ON p.task_id=n.task_id AND p.idempotency_key=n.assignment_ref
          JOIN trusted_channels c ON c.channel_id=p.channel_id AND c.task_id=n.task_id
            AND c.assignment_id=n.assignment_ref AND c.attempt_id=p.attempt_id
@@ -1559,12 +1598,51 @@ fn checkout_wait_has_work(
                  AND json_extract(w.payload_json,'$.assignment_ref')=n.assignment_ref
                  AND json_extract(w.payload_json,'$.channel_id')=c.channel_id
                  AND json_extract(w.payload_json,'$.status') IN ('open','ready','resuming','checkpoint','parked')
+                 AND NOT (json_extract(w.payload_json,'$.status')='resuming' AND EXISTS (
+                     SELECT 1 FROM runtime_events resumed WHERE resumed.task_id=n.task_id
+                       AND resumed.type='NATIVE_ATTEMPT_DELIVERY' AND resumed.id>w.id
+                       AND json_extract(resumed.payload_json,'$.attempt')=p.attempt_id))
                  AND NOT EXISTS(SELECT 1 FROM runtime_events later
                      WHERE later.task_id=w.task_id AND later.type=w.type AND later.id>w.id
-                       AND json_extract(later.payload_json,'$.wait_id')=json_extract(w.payload_json,'$.wait_id'))))",
-        (task, revision, state, epoch, crate::now(), serde_json::to_string(blocked)?, require_delivery),
+                       AND json_extract(later.payload_json,'$.wait_id')=json_extract(w.payload_json,'$.wait_id')))")?;
+    let rows = stmt.query_map(
+        (
+            task,
+            revision,
+            state,
+            epoch,
+            crate::now(),
+            serde_json::to_string(blocked)?,
+            require_delivery,
+        ),
         |r| r.get(0),
-    )?)
+    )?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// Workers with an unsettled delivery on the current owner channel during a dependency wait.
+pub fn dependency_wait_workers(
+    db: &Connection,
+    task: &str,
+    state: &str,
+    revision: i64,
+) -> CoreResult<BTreeSet<String>> {
+    let epoch = db
+        .query_row(
+            "SELECT epoch FROM task_owners WHERE task_id=?",
+            [task],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(epoch) = epoch else {
+        return Ok(BTreeSet::new());
+    };
+    let waits = resource_waits(db, task)?;
+    let blocked = waits
+        .iter()
+        .filter_map(|(_, assignment, _, _)| assignment.as_deref())
+        .collect::<Vec<_>>();
+    checkout_wait_workers(db, task, state, revision, epoch, &blocked, true)
 }
 
 /// The recorded wait of a ready step for another unfinished task's files, as one
@@ -1674,7 +1752,20 @@ fn files_wait(
         sprint_queue = current["sprint_settlement"] == true;
         paths_json = current["paths"].to_string();
     }
-    let first = field(&w, "title")
+    let ru = crate::lifecycle::domain::task_language_tx(db, runtime)? == "ru";
+    render_file_wait(&w, sprint_queue, &paths_json, root, &state, ru, checkout_stage(field(&w, "waiting_node")))
+}
+
+fn render_file_wait(
+    w: &Value,
+    sprint_queue: bool,
+    paths_json: &str,
+    root: &str,
+    state: &str,
+    ru: bool,
+    review: bool,
+) -> CoreResult<Option<(String, Option<FilesWait>, &'static str)>> {
+    let first = field(w, "title")
         .unwrap_or("")
         .lines()
         .map(str::trim)
@@ -1685,21 +1776,20 @@ fn files_wait(
     } else {
         first.to_owned()
     };
-    let ru = crate::lifecycle::domain::task_language_tx(db, runtime)? == "ru";
     if sprint_queue {
         let message = if ru {
             format!("Ожидаем задачу «{title}» в очереди спринта")
         } else {
             format!("Waiting for the task “{title}” in the sprint queue")
         };
-        let context = field(&w, "workspace_holder").map(|holder| FilesWait {
+        let context = field(w, "workspace_holder").map(|holder| FilesWait {
             holder_task_id: holder.into(),
             release_target: "the shared sprint checkout".into(),
             paths: Vec::new(),
         });
         return Ok(Some((message, context, "waiting_for_sprint_turn")));
     }
-    let paths: Vec<String> = serde_json::from_str::<Value>(&paths_json)
+    let paths: Vec<String> = serde_json::from_str::<Value>(paths_json)
         .ok()
         .and_then(|v| v.as_array().cloned())
         .unwrap_or_default()
@@ -1726,7 +1816,7 @@ fn files_wait(
     } else {
         files.clone()
     };
-    let node = field(&w, "holder_node").filter(|s| !s.is_empty());
+    let node = field(w, "holder_node").filter(|s| !s.is_empty());
     let message = if ru {
         let target = if whole_checkout {
             "общую папку проекта".into()
@@ -1743,7 +1833,7 @@ fn files_wait(
         let detail = node.map_or_else(String::new, |node| format!(" (step {node})"));
         format!("Waiting for the task “{title}” to release {release_target}{detail}")
     };
-    let context = field(&w, "workspace_holder").map(|holder| FilesWait {
+    let context = field(w, "workspace_holder").map(|holder| FilesWait {
         holder_task_id: holder.into(),
         release_target: node.map_or(release_target.clone(), |node| {
             format!("{release_target} (step {node})")
@@ -1753,8 +1843,8 @@ fn files_wait(
     Ok(Some(checkout_wait_notice(
         message,
         context,
-        checkout_stage(field(&w, "waiting_node")),
-        &state,
+        review,
+        state,
         ru,
     )))
 }
@@ -2265,6 +2355,10 @@ pub struct ProjectionReader {
     project: String,
     actor: String,
     model: Mutex<Model>,
+    // History shares the disk projection, but neither the publisher's SQLite
+    // connection nor the mutex it holds while computing a batch.
+    history_store: Mutex<Option<Store>>,
+    published: Mutex<(String, Version)>,
 }
 
 /// Read the board and its service-owned presentation fields against the same
@@ -2339,6 +2433,26 @@ pub struct HistoryFollowRead {
     pub page: workspace_protocol::read::ReadPage<workspace_protocol::read::HistoryRow>,
     pub decisions: Option<Value>,
 }
+
+/// Product-only reads have no stream cursor. Pin the saved-product identity
+/// against the committed head before decoding the card and product facts.
+pub fn file_product_board(
+    store: &Store,
+    project: &str,
+    actor: &str,
+    pinned: impl Fn() -> CoreResult<()>,
+) -> CoreResult<Option<(Vec<Value>, Vec<PendingBoardDraft>, FileCardFacts)>> {
+    let pin = crate::store::owner_commands::pin(store)?;
+    let board = store.file_product_board_rows(project, actor, pin.is_some(), &pinned)?;
+    if board
+        .as_ref()
+        .is_some_and(|board| board.rows.len() + board.pending.len() > BOARD_TASK_LIMIT as usize)
+    {
+        return refuse("board_too_large");
+    }
+    Ok(board.map(|board| (board.rows, board.pending, board.facts)))
+}
+
 impl ProjectionReader {
     /// Publish a delta through exactly the board's read snapshot. Release
     /// the stream before assembling cards and product data on that snapshot.
@@ -2374,6 +2488,110 @@ impl ProjectionReader {
         )
     }
 
+    fn draft_board_reply(
+        &self,
+        rows: &[Value],
+        pending: &[PendingBoardDraft],
+        version: i64,
+        high: i64,
+        generation: String,
+        watermark: Version,
+        facts: Option<&FileCardFacts>,
+    ) -> CoreResult<ReadReply> {
+        let high = ver(high)?;
+        if high != watermark {
+            return refuse("snapshot_expired");
+        }
+        let root = self.store.key().checkout_root().to_str().unwrap_or("");
+        if rows.len() + pending.len() > BOARD_TASK_LIMIT as usize {
+            return refuse("board_too_large");
+        }
+        let mut items = rows
+            .iter()
+            .map(|row| task_card_on(None, facts, &self.project, root, row, true, true))
+            .collect::<CoreResult<Vec<_>>>()?;
+        for draft in pending {
+            items.push(draft.card(&self.project, root)?);
+        }
+        let reply = ReadReply {
+            protocol: Protocol::default(),
+            generation,
+            project_id: self.project.clone(),
+            version: ver(version)?,
+            high_watermark: high,
+            data: QueryReply::Board(ReadPage {
+                items,
+                next_cursor: None,
+                high_watermark: high,
+                tail_cursor: None,
+                prev_cursor: None,
+                decision_revision: None,
+            }),
+        };
+        reply.validate().map_err(CoreError::Refused)?;
+        Ok(reply)
+    }
+
+    pub fn draft_board_snapshot<T>(
+        &self,
+        key: crate::ProjectKey,
+        product: impl FnOnce(&[Value], &[PendingBoardDraft]) -> CoreResult<Option<T>>,
+    ) -> CoreResult<Option<(ReadReply, T)>> {
+        if key.checkout_root() != self.store.key().checkout_root() {
+            return refuse("project_storage_mismatch");
+        }
+        self.store.live_location(key)?;
+        let mut model = self
+            .model
+            .lock()
+            .map_err(|_| CoreError::Refused("storage_unavailable"))?;
+        let pin = crate::store::owner_commands::pin(&self.store)?;
+        let Some(board) =
+            self.store
+                .file_draft_board_rows(&self.project, &self.actor, pin.is_some())?
+        else {
+            return Ok(None);
+        };
+        drop(pin);
+        self.poll_model(&mut model)?;
+        let reply = self.draft_board_reply(
+            &board.rows,
+            &board.pending,
+            board.version,
+            board.high_watermark,
+            model.stream.generation().to_owned(),
+            model.stream.high_watermark(),
+            None,
+        )?;
+        drop(model);
+        Ok(product(&board.rows, &board.pending)?.map(|p| (reply, p)))
+    }
+
+    pub fn file_board_snapshot<T>(
+        &self,
+        key: crate::ProjectKey,
+        product: impl FnOnce(&[Value], &[PendingBoardDraft], &FileCardFacts) -> CoreResult<Option<T>>,
+    ) -> CoreResult<Option<(ReadReply, T)>> {
+        if key.checkout_root() != self.store.key().checkout_root() {
+            return refuse("project_storage_mismatch");
+        }
+        self.store.live_location(key)?;
+        let mut model = self.model.lock().map_err(|_| CoreError::Refused("storage_unavailable"))?;
+        let pin = crate::store::owner_commands::pin(&self.store)?;
+        let Some(board) = self.store.file_board_with_notifications(&self.project, &self.actor, model.stream.high_watermark().get(), pin.is_some(), true)? else {
+            return Ok(None);
+        };
+        drop(pin);
+        self.poll_model_on(&mut model, None, Some(&board))?;
+        let reply = self.draft_board_reply(
+            &board.rows, &board.pending, board.version, board.high_watermark,
+            model.stream.generation().to_owned(), model.stream.high_watermark(), Some(&board.facts),
+        )?;
+        drop(model);
+        Ok(product(&board.rows, &board.pending, &board.facts)?.map(|value| (reply, value)))
+    }
+
+
     pub fn stream_position(&self) -> CoreResult<(String, Version)> {
         let model = self
             .model
@@ -2385,6 +2603,206 @@ impl ProjectionReader {
         ))
     }
 
+    fn history_read<T>(
+        &self,
+        read: impl FnOnce(&rusqlite::Transaction<'_>, String, Version, Version) -> CoreResult<T>,
+    ) -> CoreResult<T> {
+        let mut history = self
+            .history_store
+            .lock()
+            .map_err(|_| CoreError::Refused("storage_unavailable"))?;
+        if history.is_none() {
+            let store =
+                Store::open_waiting(self.store.key().clone(), crate::OpenMode::LiveReadOnly)?;
+            if !self.store.same_database(&store) {
+                return refuse("storage_replaced");
+            }
+            *history = Some(store);
+        }
+        let (generation, published) = self
+            .published
+            .lock()
+            .map_err(|_| CoreError::Refused("storage_unavailable"))?
+            .clone();
+        history.as_ref().unwrap().read_transaction(|db| {
+            let root = self.store.key().checkout_root().to_string_lossy();
+            let project = project_row(db, &self.project, &self.actor, &root)?;
+            let (through, floor) = position(db, &self.project)?;
+            if published < floor || published > through {
+                return refuse("history_reset");
+            }
+            // A commit still waiting for the poller is covered by this page.
+            // Leave publication to the existing stream so no other consumer
+            // misses its invalidation.
+            read(db, generation, through, ver(number(&project, "version"))?)
+        })
+    }
+
+    fn file_history_read<T>(
+        &self,
+        read: impl FnOnce(&crate::store::FileHistory<'_>, String, Version, Version) -> CoreResult<T>,
+    ) -> CoreResult<Option<T>> {
+        let (generation, published) = self
+            .published
+            .lock()
+            .map_err(|_| CoreError::Refused("storage_unavailable"))?
+            .clone();
+        self.store.with_file_history(|file| {
+            let (version, through, floor) = file.position(&self.project, &self.actor)?;
+            let through = ver(through)?;
+            if published < ver(floor)? || published > through {
+                return refuse("history_reset");
+            }
+            read(file, generation, through, ver(version)?)
+        })
+    }
+
+    fn file_history_query(&self, query: &CoreQuery) -> CoreResult<Option<ReadReply>> {
+        self.file_history_read(|file, generation, high_watermark, version| {
+            use history::FilePage;
+            let (selector, style) = match query {
+                CoreQuery::HistoryStep(target) => {
+                    let reply = ReadReply {
+                        protocol: Protocol::default(),
+                        generation,
+                        project_id: self.project.clone(),
+                        version,
+                        high_watermark,
+                        data: QueryReply::History(history::file_step(file, &self.project, target)?),
+                    };
+                    reply.validate().map_err(CoreError::Refused)?;
+                    return Ok(reply);
+                }
+                CoreQuery::History(p) => (p, FilePage::Forward(false)),
+                CoreQuery::HistoryPageCompact(p) => (p, FilePage::Forward(true)),
+                CoreQuery::HistoryEarlier(p) => (p, FilePage::Earlier),
+                CoreQuery::HistoryTail(p) => (p, FilePage::Tail(false)),
+                CoreQuery::HistoryTailCompact(p) => (p, FilePage::Tail(true)),
+                _ => return refuse("unsupported_operation"),
+            };
+            let decisions = || {
+                let bound = file.binding(&self.project, &selector.target)?;
+                if bound.exact && file.control_bound(&bound) {
+                    file.control.view(
+                        bound.runtime,
+                        &self.project,
+                        bound.execution,
+                        bound.session,
+                        bound.execution_version,
+                        bound.owner_epoch,
+                        |at| file.legacy_position(bound.session, at),
+                    )
+                } else {
+                    Ok((None, Vec::new()))
+                }
+            };
+            let page = if matches!(style, FilePage::Tail(_)) {
+                let (revision, breaks) = decisions()?;
+                let mut page = history::file_page(file, &self.project, selector, style, &breaks)?;
+                page.decision_revision = revision;
+                page
+            } else {
+                let mut page = history::file_page(file, &self.project, selector, style, &[])?;
+                page.decision_revision = decisions()?.0;
+                page
+            };
+            let reply = ReadReply {
+                protocol: Protocol::default(),
+                generation,
+                project_id: self.project.clone(),
+                version,
+                high_watermark,
+                data: QueryReply::History(page),
+            };
+            reply.validate().map_err(CoreError::Refused)?;
+            Ok(reply)
+        })
+    }
+
+    /// Read one committed page without advancing or waiting for the board stream.
+    pub fn history_query(&self, query: CoreQuery) -> CoreResult<ReadReply> {
+        query.validate_body().map_err(CoreError::Refused)?;
+        if let Some(reply) = self.file_history_query(&query)? {
+            return Ok(reply);
+        }
+        self.history_read(|db, generation, high_watermark, version| {
+            let reply = ReadReply {
+                protocol: Protocol::default(),
+                generation,
+                project_id: self.project.clone(),
+                version,
+                high_watermark,
+                data: self.history_data(db, query)?,
+            };
+            reply.validate().map_err(CoreError::Refused)?;
+            Ok(reply)
+        })
+    }
+
+    fn history_data(
+        &self,
+        db: &rusqlite::Transaction<'_>,
+        query: CoreQuery,
+    ) -> CoreResult<QueryReply> {
+        Ok(match query {
+            CoreQuery::HistoryStep(t) => QueryReply::History(history::step(db, &self.project, &t)?),
+            op @ (CoreQuery::History(_)
+            | CoreQuery::HistoryEarlier(_)
+            | CoreQuery::HistoryTail(_)
+            | CoreQuery::HistoryPageCompact(_)
+            | CoreQuery::HistoryTailCompact(_)) => {
+                let root = self
+                    .store
+                    .key()
+                    .checkout_root()
+                    .to_string_lossy()
+                    .into_owned();
+                let compact_tail = matches!(op, CoreQuery::HistoryTailCompact(_));
+                let (mut page, target, revision) = match op {
+                    CoreQuery::History(p) => {
+                        (history::page(db, &self.project, &p)?, p.target, None)
+                    }
+                    CoreQuery::HistoryPageCompact(p) => (
+                        history::page_with(db, &self.project, &p, true)?,
+                        p.target,
+                        None,
+                    ),
+                    CoreQuery::HistoryEarlier(p) => {
+                        (history::earlier(db, &self.project, &p)?, p.target, None)
+                    }
+                    CoreQuery::HistoryTail(p) | CoreQuery::HistoryTailCompact(p) => {
+                        let compact = compact_tail;
+                        let (revision, breaks) = crate::workspace::control::history_decision_view(
+                            db,
+                            &root,
+                            &self.project,
+                            &self.actor,
+                            &p.target,
+                        )?;
+                        (
+                            history::tail_with(db, &self.project, &p, &breaks, compact)?,
+                            p.target,
+                            Some(revision),
+                        )
+                    }
+                    _ => unreachable!(),
+                };
+                page.decision_revision = match revision {
+                    Some(revision) => revision,
+                    None => crate::workspace::control::history_decision_revision(
+                        db,
+                        &root,
+                        &self.project,
+                        &self.actor,
+                        &target,
+                    )?,
+                };
+                QueryReply::History(page)
+            }
+            _ => return refuse("unsupported_operation"),
+        })
+    }
+
     pub fn follow_history(
         &self,
         request: &workspace_protocol::read::HistoryFollowRequest,
@@ -2394,19 +2812,60 @@ impl ProjectionReader {
         if request.project_id != self.project {
             return refuse("invalid_project");
         }
-        let (generation, published) = self.stream_position()?;
-        if request
-            .generation
-            .as_ref()
-            .is_some_and(|expected| expected != &generation)
-        {
-            return refuse("history_reset");
+        if let Some(reply) = self.file_history_read(|file, generation, through, _| {
+            if request.generation.as_ref().is_some_and(|expected| expected != &generation) {
+                return refuse("history_reset");
+            }
+            let bound = match file.binding(&self.project, &request.task_id) {
+                Ok(bound) if bound.exact && bound.execution == request.execution_id => bound,
+                Ok(_) | Err(CoreError::Refused("not_found")) => {
+                    return refuse("native_execution_binding_invalid");
+                }
+                Err(error) => return Err(error),
+            };
+            let selector = workspace_protocol::core::Page {
+                target: request.task_id.clone(),
+                cursor: request.cursor.clone(),
+                limit: request.limit,
+            };
+            let style = if selector.cursor.is_some() {
+                history::FilePage::Forward(false)
+            } else {
+                history::FilePage::Earlier
+            };
+            let mut page = history::file_page(file, &self.project, &selector, style, &[])?;
+            if page.next_cursor.is_some() || page.tail_cursor.is_none() {
+                return refuse("history_follow_backlog");
+            }
+            if !file.control_bound(&bound) {
+                return refuse("native_execution_binding_invalid");
+            }
+            let (revision, decisions) = file.control.follow(
+                bound.runtime,
+                &self.project,
+                bound.execution,
+                bound.session,
+                bound.execution_version,
+                bound.owner_epoch,
+                through,
+                previous_decision,
+                |at| file.legacy_position(bound.session, at),
+            )?;
+            page.decision_revision = Some(revision);
+            let value = serde_json::to_value(&page)?;
+            workspace_protocol::validate("HistoryPage", &value)
+                .map_err(|_| CoreError::Refused("invalid_history_page"))?;
+            Ok(HistoryFollowRead { generation, through, page, decisions })
+        })? {
+            return Ok(reply);
         }
         let root = self.store.key().checkout_root().to_string_lossy();
-        self.store.read_transaction(|db| {
-            project_row(db, &self.project, &self.actor, &root)?;
-            let (through, floor) = position(db, &self.project)?;
-            if published < floor || published > through {
+        self.history_read(|db, generation, through, _| {
+            if request
+                .generation
+                .as_ref()
+                .is_some_and(|expected| expected != &generation)
+            {
                 return refuse("history_reset");
             }
             let exact = db.query_row(
@@ -2454,36 +2913,48 @@ impl ProjectionReader {
         })
     }
     pub fn new(store: Store, project: String, actor: String) -> CoreResult<Self> {
-        let (high, versions) = store.read(|db| {
-            project_row(
-                db,
-                &project,
-                &actor,
-                store.key().checkout_root().to_str().unwrap_or(""),
-            )?;
-            let (high, _) = position(db, &project)?;
-            let versions = db
-                .prepare("SELECT task_id,version FROM workspace_tasks WHERE project_id=?")?
-                .query_map([&project], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        let (high, versions) =
+            if let Some((high, entries)) = store.file_project_versions(&project, &actor)? {
+                let versions = entries
+                    .into_iter()
+                    .map(|(id, version)| Ok((id, ver(version)?)))
+                    .collect::<CoreResult<_>>()?;
+                (ver(high)?, versions)
+            } else {
+                store.read(|db| {
+                    project_row(
+                        db,
+                        &project,
+                        &actor,
+                        store.key().checkout_root().to_str().unwrap_or(""),
+                    )?;
+                    let (high, _) = position(db, &project)?;
+                    let versions = db
+                        .prepare("SELECT task_id,version FROM workspace_tasks WHERE project_id=?")?
+                        .query_map([&project], |r| {
+                            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                        })?
+                        .collect::<Result<Vec<_>, _>>()?
+                        .into_iter()
+                        .map(|(id, v)| Ok((id, ver(v)?)))
+                        .collect::<CoreResult<_>>()?;
+                    Ok((high, versions))
                 })?
-                .collect::<Result<Vec<_>, _>>()?
-                .into_iter()
-                .map(|(id, v)| Ok((id, ver(v)?)))
-                .collect::<CoreResult<_>>()?;
-            Ok((high, versions))
-        })?;
+            };
+        let stream = EventStream::new(
+            StreamKey::Project {
+                project_id: project.clone(),
+            },
+            high,
+        );
         Ok(Self {
             store,
-            project: project.clone(),
+            project,
             actor,
+            history_store: Mutex::new(None),
+            published: Mutex::new((stream.generation().to_owned(), high)),
             model: Mutex::new(Model {
-                stream: EventStream::new(
-                    StreamKey::Project {
-                        project_id: project,
-                    },
-                    high,
-                ),
+                stream,
                 versions,
                 activity_warning: BTreeMap::new(),
                 project_version: ver(0)?,
@@ -2494,14 +2965,20 @@ impl ProjectionReader {
     }
     pub fn query(&self, query: CoreQuery) -> CoreResult<ReadReply> {
         query.validate_body().map_err(CoreError::Refused)?;
+        if matches!(query, CoreQuery::History(_) | CoreQuery::HistoryEarlier(_)
+            | CoreQuery::HistoryTail(_) | CoreQuery::HistoryPageCompact(_)
+            | CoreQuery::HistoryTailCompact(_) | CoreQuery::HistoryStep(_))
+        {
+            if let Some(reply) = self.file_history_query(&query)? {
+                return Ok(reply);
+            }
+        }
         // Serialize stream publication and snapshot creation: neither can race past the other's watermark.
         let mut model = self
             .model
             .lock()
             .map_err(|_| CoreError::Refused("storage_unavailable"))?;
-        self.poll_model(&mut model)?;
-        let generation = model.stream.generation().to_owned();
-        let _pin = if matches!(
+        let pin = if matches!(
             query,
             CoreQuery::TasksBoard(_)
                 | CoreQuery::TasksPage(_)
@@ -2514,6 +2991,150 @@ impl ProjectionReader {
         } else {
             None
         };
+        if let CoreQuery::TasksBoard(target) = &query {
+            if target.id != self.project {
+                return refuse("invalid_project");
+            }
+                if let Some(board) =
+                    self.store
+                        .file_board_with_notifications(&self.project, &self.actor, model.stream.high_watermark().get(), pin.is_some(), false)?
+                {
+                    self.poll_model_on(&mut model, None, Some(&board))?;
+                    return self.draft_board_reply(
+                        &board.rows,
+                        &board.pending,
+                        board.version,
+                        board.high_watermark,
+                        model.stream.generation().to_owned(),
+                        model.stream.high_watermark(),
+                        Some(&board.facts),
+                    );
+                }
+        }
+        self.poll_model(&mut model)?;
+        let generation = model.stream.generation().to_owned();
+        if let CoreQuery::TaskDescription(target) = &query {
+            if let Some((project_version, high, version, description)) = self
+                .store
+                .file_task_description(&self.project, &self.actor, &target.id, pin.is_some())?
+            {
+                let high = ver(high)?;
+                if high != model.stream.high_watermark() {
+                    return refuse("snapshot_expired");
+                }
+                let reply = ReadReply {
+                    protocol: Protocol::default(),
+                    generation,
+                    project_id: self.project.clone(),
+                    version: ver(project_version)?,
+                    high_watermark: high,
+                    data: QueryReply::TaskDescription(TaskDescription {
+                        task_id: target.id.clone(),
+                        version: ver(version)?,
+                        description,
+                    }),
+                };
+                reply.validate().map_err(CoreError::Refused)?;
+                return Ok(reply);
+            }
+        }
+        if let CoreQuery::TaskGet(target) | CoreQuery::TaskState(target) = &query {
+            if let Some(board) = self.store.file_task_detail_rows(
+                &self.project,
+                &self.actor,
+                &target.id,
+                pin.is_some(),
+            )? {
+                let high = ver(board.high_watermark)?;
+                if high != model.stream.high_watermark() {
+                    return refuse("snapshot_expired");
+                }
+                let root = self.store.key().checkout_root().to_str().unwrap_or("");
+                let item = match (board.rows.as_slice(), board.pending.as_slice()) {
+                    ([row], []) => task_card_on(None, Some(&board.facts), &self.project, root, row, true, true)?,
+                    ([], [draft]) => draft.card(&self.project, root)?,
+                    ([], []) => return refuse("not_found"),
+                    _ => return refuse("snapshot_expired"),
+                };
+                let reply = ReadReply {
+                    protocol: Protocol::default(),
+                    generation,
+                    project_id: self.project.clone(),
+                    version: ver(board.version)?,
+                    high_watermark: high,
+                    data: if matches!(query, CoreQuery::TaskGet(_)) {
+                        QueryReply::Task(item)
+                    } else {
+                        QueryReply::State(item)
+                    },
+                };
+                reply.validate().map_err(CoreError::Refused)?;
+                return Ok(reply);
+            }
+        }
+        if let CoreQuery::ProjectSnapshot(page) | CoreQuery::TasksPage(page) = &query {
+            if page.target != self.project {
+                return refuse("invalid_project");
+            }
+            // Only choose a scan range here. render_task_page validates the
+            // cursor against the exact generation, watermark and pending set.
+            let (after, limit) = match page.cursor.as_deref().and_then(|cursor| cursor.split_once('.')) {
+                Some(("nt3", _)) => (0, 0),
+                Some(("nt2", suffix)) => (
+                    suffix.split_once('.').and_then(|(_, sequence)| sequence.parse::<i64>().ok())
+                        .filter(|sequence| *sequence >= 0).unwrap_or_default(),
+                    usize::from(page.limit) + 1,
+                ),
+                _ => (0, usize::from(page.limit) + 1),
+            };
+            if let Some(board) = self.store.file_project_task_page(
+                &self.project, &self.actor, after, limit, pin.is_some(),
+            )? {
+                    let high = ver(board.high_watermark)?;
+                    if high != model.stream.high_watermark() {
+                        return refuse("snapshot_expired");
+                    }
+                    let version = ver(board.version)?;
+                    let root = self.store.key().checkout_root().to_str().unwrap_or("");
+                    let binding = task_page_binding(
+                        &generation,
+                        &self.project,
+                        version,
+                        high,
+                        page.limit,
+                        &board.pending,
+                    )?;
+                    let result = render_task_page(
+                        &self.project,
+                        root,
+                        page,
+                        &binding,
+                        &board.pending,
+                        high,
+                        |after| {
+                            Ok(board
+                                .sequences
+                                .iter()
+                                .copied()
+                                .zip(&board.rows)
+                                .skip_while(|(sequence, _)| *sequence <= after)
+                                .take(usize::from(page.limit) + 1)
+                                .collect())
+                        },
+                        |row| task_card_on(None, Some(&board.facts), &self.project, root, row, true, true),
+                    )?;
+                    let reply = ReadReply {
+                        protocol: Protocol::default(),
+                        generation,
+                        project_id: self.project.clone(),
+                        version,
+                        high_watermark: high,
+                        data: QueryReply::Tasks(result),
+                    };
+                    reply.validate().map_err(CoreError::Refused)?;
+                    return Ok(reply);
+            }
+        }
         self.store.read_transaction(|db| {
             let p=project_row(db,&self.project,&self.actor,self.store.key().checkout_root().to_str().unwrap_or(""))?;
             let (high,_)=position(db,&self.project)?;
@@ -2531,11 +3152,7 @@ impl ProjectionReader {
                     if page.target!=self.project {return refuse("invalid_project");}
                     let root = self.store.key().checkout_root().to_str().unwrap_or("");
                     let pending = pending_board_drafts(db, &self.project, &self.actor, root)?;
-                    let mut identity = json!([generation, self.project, version, high, page.limit]);
-                    if !pending.is_empty() {
-                        identity.as_array_mut().unwrap().push(json!(pending.iter().map(PendingBoardDraft::id).collect::<Vec<_>>()));
-                    }
-                    let binding = crate::digest(&serde_json::to_vec(&identity)?);
+                    let binding = task_page_binding(&generation, &self.project, version, high, page.limit, &pending)?;
                     QueryReply::Tasks(task_page_on(db, &self.project, root, &page, &binding, &pending, high)?)
                 },
                 CoreQuery::TaskGet(t) => {
@@ -2564,28 +3181,7 @@ impl ProjectionReader {
                     let root = self.store.key().checkout_root().to_str().unwrap_or("");
                     QueryReply::State(owner_task_detail_on(db, &self.project, &self.actor, root, &t.id)?)
                 },
-                CoreQuery::HistoryStep(t) => QueryReply::History(history::step(db, &self.project, &t)?),
-                op @ (CoreQuery::History(_) | CoreQuery::HistoryEarlier(_) | CoreQuery::HistoryTail(_) | CoreQuery::HistoryPageCompact(_) | CoreQuery::HistoryTailCompact(_)) => {
-                    let root = self.store.key().checkout_root().to_string_lossy().into_owned();
-                    let compact_tail = matches!(op, CoreQuery::HistoryTailCompact(_));
-                    let (mut page, target, revision) = match op {
-                        CoreQuery::History(p) => (history::page(db, &self.project, &p)?, p.target, None),
-                        CoreQuery::HistoryPageCompact(p) => (history::page_with(db, &self.project, &p, true)?, p.target, None),
-                        CoreQuery::HistoryEarlier(p) => (history::earlier(db, &self.project, &p)?, p.target, None),
-                        CoreQuery::HistoryTail(p) | CoreQuery::HistoryTailCompact(p) => {
-                            let compact = compact_tail;
-                            let (revision, breaks) = crate::workspace::control::history_decision_view(db, &root, &self.project, &self.actor, &p.target)?;
-                            (history::tail_with(db, &self.project, &p, &breaks, compact)?, p.target, Some(revision))
-                        }
-                        _ => unreachable!(),
-                    };
-                    page.decision_revision = match revision {
-                        Some(revision) => revision,
-                        None => crate::workspace::control::history_decision_revision(db, &root, &self.project, &self.actor, &target)?,
-                    };
-                    QueryReply::History(page)
-                },
-                _=>return refuse("unsupported_operation"),
+                history => self.history_data(db, history)?,
             };
             let reply=ReadReply {protocol:Protocol::default(),generation,project_id:self.project.clone(),version,high_watermark:high,data};
             reply.validate().map_err(CoreError::Refused)?; Ok(reply)
@@ -2637,28 +3233,64 @@ impl ProjectionReader {
     }
 
     fn poll_model_at(&self, model: &mut Model, snapshot: Option<&Connection>) -> CoreResult<()> {
+        self.poll_model_on(model, snapshot, None)
+    }
+
+    fn poll_model_on(
+        &self,
+        model: &mut Model,
+        snapshot: Option<&Connection>,
+        anchored: Option<&crate::store::FileBoardRows>,
+    ) -> CoreResult<()> {
         let after = model.stream.high_watermark();
+        // An unchanged committed window needs no task/detail lookup. A
+        // changed window still needs all entities from the same snapshot.
+        let current = match (snapshot, anchored) {
+            (Some(_), _) | (_, Some(_)) => None,
+            (None, None) => match self
+                .store
+                .file_notifications(&self.project, &self.actor, after.get())?
+            {
+                Some((high, _)) if high == after.get() => return Ok(()),
+                Some(_) => self
+                    .store
+                    .file_board_delta(&self.project, &self.actor, after.get())?,
+                None => None,
+            },
+        };
+        let file_board = anchored.or(current.as_ref());
         #[cfg(feature = "test-observations")]
         let mut timings =
             crate::test_observations::observing(Some(self.store.key().checkout_root()))
                 .then(Vec::new);
-        let read = |db: &Connection| -> CoreResult<_> {
-            project_row(
-                db,
-                &self.project,
-                &self.actor,
-                self.store.key().checkout_root().to_str().unwrap_or(""),
-            )?;
-            let (high, floor) = position(db, &self.project)?;
-            if after < floor || after > high {
-                return refuse("resync_required");
-            }
+        let read = |db: Option<&Connection>| -> CoreResult<_> {
+            let (high, entries) = if let Some(db) = db {
+                project_row(
+                    db,
+                    &self.project,
+                    &self.actor,
+                    self.store.key().checkout_root().to_str().unwrap_or(""),
+                )?;
+                let (high, floor) = position(db, &self.project)?;
+                if after < floor || after > high {
+                    return refuse("resync_required");
+                }
+                if high == after {
+                    return Ok((high, Vec::new(), Vec::new(), Vec::new(), Vec::new()));
+                }
+                let entries=db.prepare("SELECT sequence,entity_id,kind FROM workspace_outbox WHERE project_id=? AND sequence>? ORDER BY sequence LIMIT 10001")?
+                .query_map(rusqlite::params![self.project,after.get()],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?)))?
+                .collect::<Result<Vec<_>,_>>()?;
+                (high, entries)
+            } else {
+                let board = file_board
+                    .as_ref()
+                    .ok_or(CoreError::Refused("snapshot_expired"))?;
+                (ver(board.high_watermark)?, board.notifications.clone())
+            };
             if high == after {
                 return Ok((high, Vec::new(), Vec::new(), Vec::new(), Vec::new()));
             }
-            let entries=db.prepare("SELECT sequence,entity_id,kind FROM workspace_outbox WHERE project_id=? AND sequence>? ORDER BY sequence LIMIT 10001")?
-                .query_map(rusqlite::params![self.project,after.get()],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?)))?
-                .collect::<Result<Vec<_>,_>>()?;
             if entries.len() > 10000
                 || entries.first().map(|r| r.0) != Some(after.get() + 1)
                 || entries.last().map(|r| r.0) != Some(high.get())
@@ -2692,12 +3324,16 @@ impl ProjectionReader {
                 #[cfg(feature = "test-observations")]
                 let started = timings.as_ref().map(|_| std::time::Instant::now());
                 let base_version = model.versions.get(&id).copied().unwrap_or(ver(0)?);
-                let current = listed_task(
-                    db,
-                    &self.project,
-                    self.store.key().checkout_root().to_str().unwrap_or(""),
-                    &id,
-                )?;
+                let root = self.store.key().checkout_root().to_str().unwrap_or("");
+                let current = if let Some(db) = db {
+                    listed_task(db, &self.project, root, &id)?
+                } else {
+                    file_board.as_ref().and_then(|board| {
+                        board.rows.iter()
+                            .find(|row| field(row, "task_id") == Some(id.as_str()))
+                            .map(|row| task_card_on(None, Some(&board.facts), &self.project, root, row, true, true))
+                    }).transpose()?
+                };
                 let (new_version, operation) = match current {
                     Some(t) if t.version > base_version => (
                         t.version,
@@ -2772,13 +3408,26 @@ impl ProjectionReader {
                 .collect::<Vec<_>>();
             // A missing optimization hint never prevents the durable delta
             // or changes what it authorizes.
-            let history_heads = history::heads(
-                db,
+            let history_heads = match self.store.file_history_heads(
                 &self.project,
-                self.store.key().checkout_root().to_str().unwrap_or(""),
+                &self.actor,
+                high.get(),
                 &head_ids,
-            )
-            .unwrap_or_default();
+            ) {
+                Ok(Some(heads)) => heads,
+                Ok(None) => db
+                    .map(|db| {
+                        history::heads(
+                            db,
+                            &self.project,
+                            self.store.key().checkout_root().to_str().unwrap_or(""),
+                            &head_ids,
+                        )
+                        .unwrap_or_default()
+                    })
+                    .unwrap_or_default(),
+                Err(_) => Vec::new(),
+            };
             Ok((
                 high,
                 changes,
@@ -2791,8 +3440,9 @@ impl ProjectionReader {
         let mut read = read;
         let (high, changes, history_heads, task_changes, activity_warning_updates) = match snapshot
         {
-            Some(db) => read(db)?,
-            None => self.store.read(read)?,
+            Some(db) => read(Some(db))?,
+            None if file_board.is_some() => read(None)?,
+            None => self.store.read(|db| read(Some(db)))?,
         };
         if high == after {
             return Ok(());
@@ -2807,6 +3457,10 @@ impl ProjectionReader {
             changes,
         };
         model.stream.publish(batch.clone())?;
+        self.published
+            .lock()
+            .map_err(|_| CoreError::Refused("storage_unavailable"))?
+            .1 = high;
         model.history_heads = history_heads;
         model.task_changes = task_changes;
         for (task, warning) in activity_warning_updates {
@@ -2909,6 +3563,16 @@ pub(super) fn parse_cursor(cursor: Option<&str>, prefix: &str, binding: &str) ->
     Ok(value)
 }
 mod code_mode;
+mod file_card_facts;
+pub(crate) mod file_card_routes;
+mod file_card_waits;
+mod file_card_recovery;
+mod file_card_owner;
+use file_card_owner::{file_checkout_consultation, file_external_close_blocker, file_owner_completed_externally};
+pub use file_card_owner::file_unconfirmed_close_at;
+mod file_card_resources;
+mod file_card_checkout;
+pub use file_card_facts::FileCardFacts;
 mod history;
 pub use code_mode::{
     argv_text as command_argv_text, calls as code_mode_calls, is_script as is_code_mode_update,

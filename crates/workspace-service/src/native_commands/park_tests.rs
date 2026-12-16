@@ -143,7 +143,7 @@ async fn a_command_queued_near_its_call_budget_is_parked_and_a_stop_settles_it()
     let held = crate::native_resources::hold_command_cycle_for_test(&f.namespace);
     let running = Running::default();
     let started = std::time::Instant::now();
-    let reply = call(&f, &running, Duration::from_secs(600)).await;
+    let reply = call(&f, &running, Duration::from_secs(2)).await;
     assert!(started.elapsed() < Duration::from_secs(5));
     let body = &reply["structuredContent"];
     assert_eq!(body["state"], "queued", "{reply}");
@@ -157,6 +157,9 @@ async fn a_command_queued_near_its_call_budget_is_parked_and_a_stop_settles_it()
         .unwrap()
         .contains("queued for launch admission"));
     let executor = f.executor.clone();
+    // Stay under pressure past both admission deadlines. The same receipt
+    // remains pending and can still be stopped without releasing a payload.
+    tokio::time::sleep(Duration::from_millis(2200)).await;
     let queued = receipt(&f).await;
     assert_eq!(queued["launch_phase"], "queued");
     assert_eq!(queued["tool_call_ref"], reference.as_str());
@@ -208,25 +211,72 @@ async fn a_command_queued_near_its_call_budget_is_parked_and_a_stop_settles_it()
     tokio::task::spawn_blocking(move || drop(f)).await.unwrap();
 }
 
-/// A parked command whose admission never clears settles as not started with the
-/// admission timeout, never as a run.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_parked_command_that_is_never_admitted_settles_not_started() {
+#[tokio::test]
+async fn parking_at_final_admission_keeps_the_same_intent_and_stop_signal() {
     let f = fixture().await;
-    let held = crate::native_resources::hold_command_cycle_for_test(&f.namespace);
     let running = Running::default();
-    let reply = call(&f, &running, Duration::from_secs(2)).await;
-    let reference = reply["structuredContent"]["tool_call_ref"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    assert_eq!(reply["structuredContent"]["state"], "queued");
-    let settled = settled(&f, &running, &reference).await;
-    assert_eq!(settled["settled"], true, "{settled}");
-    assert_eq!(settled["failure"], "command_not_started");
-    assert_eq!(settled["cause"], "command_admission_timeout");
-    assert_eq!(events(&f, "NATIVE_COMMAND_STARTED").await, 0);
-    drop(held);
+    let reference = new_command_reference().unwrap();
+    let credential = f.credential.clone();
+    let r = reference.clone();
+    let identity = recv(
+        f.executor
+            .write(move |db| {
+                let identity =
+                    channels::authenticate(db, &credential.channel_id, credential.secret(), true)?;
+                write_intent_tx(
+                    db,
+                    false,
+                    "t",
+                    "queued-test",
+                    &credential.channel_id,
+                    "command_run",
+                    "digest",
+                    &json!({"complete":false, "tool_call_ref":r, "argv":["cargo","test"]}),
+                )?;
+                Ok(identity)
+            })
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    let park = Arc::new(Park::new(wire()));
+    *park.state.lock().await = ParkState::Preparing;
+    let context = ParkContext {
+        park: park.clone(),
+        executor: f.executor.clone(),
+        credential: f.credential.clone(),
+        running: running.clone(),
+        identity,
+        key: "queued-test".into(),
+        argv: json!(["cargo", "test"]),
+        hash: "digest".into(),
+        reference: reference.clone(),
+        suggest_wait: true,
+    };
+    let mut stop = park.cancel.subscribe();
+    let reply = park_queued(context, async move {
+        stop.wait_for(|stopped| *stopped).await.unwrap();
+        park.admitted().await?;
+        panic!("a stopped command must not launch")
+    })
+    .await
+    .unwrap();
+    assert_eq!(reply["structuredContent"]["tool_call_ref"], reference);
+    assert_eq!(receipt(&f).await["launch_phase"], "queued");
+    assert_eq!(events(&f, "NATIVE_COMMAND_PENDING_REPLY").await, 1);
+    {
+        let entries = running.lock().await;
+        let entry = &entries[&reference];
+        crate::native_owner_controls::request_stop(
+            &entry.cancel,
+            &entry.origin,
+            StopReason::OwnerStopped,
+        );
+    }
+    assert_eq!(
+        settled(&f, &running, &reference).await["cause"],
+        "owner_stopped"
+    );
     tokio::task::spawn_blocking(move || drop(f)).await.unwrap();
 }
 

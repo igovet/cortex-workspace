@@ -18,6 +18,8 @@ notes below retain the `_meta.systemPrompt` and `thread/start` terminology for
 the historical ACP adapter contract. Model-facing Cortex discovery is always
 `tools_discover`; ACP `tools/list` is only transport bootstrap.
 
+Cortex sets the authorized route in `CODEX_CONFIG.model` before starting the adapter for a new or resumed session. The session still has to confirm its configuration before the prompt. The bundled Codex adapter supports `clientCapabilities.session.notices`. The client requests this capability and records notice categories on the settled turn, keeping the notices separate from assistant messages. This does not rewrite existing chat history or the user configuration.
+
 ## Schema discovery and evidence batches
 
 Native Codex Code Mode is supplied by the engine, not Cortex.

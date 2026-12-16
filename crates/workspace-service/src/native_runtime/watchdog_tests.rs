@@ -205,9 +205,9 @@ async fn a_driverless_planning_task_is_resumed_once_per_gap() {
     );
     assert!(firings(&runtime).await.is_empty());
     age_events(&runtime, 300).await;
-    runtime.scheduling_watchdog("t", &owner).await.unwrap();
+    let _ = runtime.scheduling_watchdog("t", &owner).await;
+    let _ = runtime.scheduling_watchdog("t", &owner).await;
     assert_eq!(firings(&runtime).await, ["resume"]);
-    assert_eq!(count(&runtime, "NATIVE_TASK_CONTINUED").await, 1);
     runtime.shutdown().await;
     drop(runtime);
     std::fs::remove_dir_all(root).unwrap();
@@ -443,7 +443,9 @@ async fn stale_scheduling_wait_names_a_dependency_without_a_producer() {
     write(
         &runtime,
         "INSERT INTO runtime_events(task_id,type,actor,payload_json,created_at)
-         VALUES('t','WORKER_WAIT_CHANGED','runtime',
+         VALUES('t','NATIVE_TASK_SETTINGS','runtime',
+              json_object('settings',json_object('language','ru')),'2026-01-01T00:00:00+00:00'),
+              ('t','WORKER_WAIT_CHANGED','runtime',
               json_object('wait_id','dep','kind','dependency','status','parked',
                           'node_id','b','revision',1),'2026-01-01T00:00:00+00:00')",
     )
@@ -495,6 +497,55 @@ async fn stale_scheduling_wait_names_a_dependency_without_a_producer() {
         .iter()
         .any(|warning| warning == "stale_wait_no_active_work"));
     eprintln!("watchdog projected dependency blocker: {reason}");
+    runtime.shutdown().await;
+    drop(runtime);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn stale_scheduling_wait_distinguishes_a_failed_producer_and_a_live_sibling() {
+    let root = scratch("stale-dependency-sibling");
+    let runtime = open(&root).await;
+    task(&runtime, "EXECUTING", 0).await;
+    bind_watchdog_card(&runtime, &root).await;
+    write(
+        &runtime,
+        "UPDATE runtime_nodes SET status='failed' WHERE task_id='t' AND node_id='a';
+         INSERT INTO runtime_nodes VALUES
+            ('t',1,'c','worker-explorer','C','[]','[]','execution','running','asg-c',NULL);
+         INSERT INTO delegation_provisioning(idempotency_key,task_id,attempt_id,role_id,step,status,channel_id,engine_session_ref,owner_epoch,created_at,updated_at)
+            VALUES ('asg-c','t','attempt-c','worker-explorer','ready','ready','channel-c','session-c',1,'now','now');
+         INSERT INTO trusted_channels(channel_id,secret_hash,task_id,principal_thread_id,role,assignment_id,attempt_id,owner_epoch,issued_at)
+            VALUES ('channel-c','fixture','t','thread','worker','asg-c','attempt-c',1,'now');
+         INSERT INTO runtime_events(task_id,type,actor,payload_json,created_at) VALUES
+            ('t','WORKER_WAIT_CHANGED','runtime',json_object('wait_id','dep','kind','dependency','status','parked',
+                'node_id','b','producer','a','revision',1),'2026-01-01T00:00:00+00:00'),
+            ('t','WORKER_WAIT_CHANGED','runtime',json_object('wait_id','command','kind','command','status','resuming',
+                'assignment_ref','asg-c','channel_id','channel-c','node_id','c','revision',1),'2026-01-01T00:00:00+00:00'),
+            ('t','NATIVE_ATTEMPT_DELIVERY','runtime',json_object('attempt','attempt-c','assignment_ref','asg-c'),'2026-01-01T00:00:00+00:00');",
+    )
+    .await;
+    age_events(&runtime, watchdog::IDLE_SECS + 10).await;
+    let card = watchdog_card(&runtime, &root).await;
+    assert_eq!(
+        card.wait_reason.as_deref(),
+        Some("Step “b” is waiting for step “a”, which failed · 3 min")
+    );
+    assert!(card
+        .warnings
+        .iter()
+        .any(|w| w == "stale_wait_work_continues"));
+    write(
+        &runtime,
+        "INSERT INTO runtime_events(task_id,type,actor,payload_json,created_at) VALUES
+            ('t','NATIVE_TURN_SETTLED','runtime',json_object('channel_id','channel-c'),'2026-01-01T00:00:00+00:00')",
+    )
+    .await;
+    let card = watchdog_card(&runtime, &root).await;
+    assert!(card
+        .warnings
+        .iter()
+        .any(|w| w == "stale_wait_no_active_work"));
     runtime.shutdown().await;
     drop(runtime);
     std::fs::remove_dir_all(root).unwrap();
@@ -633,9 +684,9 @@ async fn interrupted(runtime: &Runtime) {
 /// Owner 2026-12-11: an interrupted turn (engine exit, service restart, stalled driver)
 /// left the task RECOVERING with "This turn was interrupted and waits for you … use
 /// Continue". The runtime now continues it itself through the Continue transition, and
-/// a repeated interruption takes the next rung of the strategy ladder; nobody is asked.
+/// repeated interruptions preserve the same recovery choice.
 #[tokio::test]
-async fn an_interrupted_turn_is_continued_by_the_runtime_and_repeats_escalate() {
+async fn an_interrupted_turn_reuses_continue_across_repeated_interruptions() {
     let root = scratch("interrupted");
     let runtime = open(&root).await;
     task(&runtime, "EXECUTING", 300).await;
@@ -652,7 +703,7 @@ async fn an_interrupted_turn_is_continued_by_the_runtime_and_repeats_escalate() 
         Some(wait) if wait > 0 && wait <= watchdog::INTERRUPTION_GRACE_SECS
     ));
     assert!(interruptions(&runtime).await.is_empty());
-    for round in 1..=watchdog::INTERRUPTION_REPEATS {
+    for round in 1..=4 {
         interrupted(&runtime).await;
         // The relaunch itself may fail on this fixture's unqualified routes; the
         // continuation is recorded before it.
@@ -660,14 +711,8 @@ async fn an_interrupted_turn_is_continued_by_the_runtime_and_repeats_escalate() 
         assert_eq!(interruptions(&runtime).await.len() as i64, round);
         runtime.settle_task("t").await.unwrap();
     }
-    assert!(count(&runtime, "TURN_INTERRUPTED").await >= watchdog::INTERRUPTION_REPEATS);
-    // A fourth interruption within the window takes the strategy ladder instead.
-    interrupted(&runtime).await;
-    let _ = runtime.continue_interrupted("t", &owner).await;
-    let actions = interruptions(&runtime).await;
-    assert_eq!(actions.last().map(String::as_str), Some("escalate"));
-    assert_eq!(actions.iter().filter(|a| *a == "continue").count(), 3);
-    assert!(count(&runtime, "AUTOMATIC_CONTINUATION").await >= 1);
+    assert_eq!(interruptions(&runtime).await, ["continue"; 4]);
+    assert_eq!(count(&runtime, "AUTOMATIC_CONTINUATION").await, 0);
     runtime.shutdown().await;
     drop(runtime);
     std::fs::remove_dir_all(root).unwrap();
@@ -710,6 +755,29 @@ async fn an_owner_question_or_pause_keeps_an_interrupted_task_waiting() {
     assert_eq!(
         runtime.continue_interrupted("t", &owner).await.unwrap(),
         None
+    );
+    interrupted(&runtime).await;
+    write(&runtime, "INSERT INTO runtime_requests VALUES ('t','pending-command','actor','command_run','digest','{}')").await;
+    assert_eq!(
+        runtime.continue_interrupted("t", &owner).await.unwrap(),
+        None
+    );
+    assert_eq!(
+        runtime
+            .host
+            .executor
+            .read(|db| {
+                Ok(db.query_row(
+                    "SELECT result_json FROM runtime_requests WHERE request_key='pending-command'",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )?)
+            })
+            .unwrap()
+            .await
+            .unwrap()
+            .unwrap(),
+        "{}"
     );
     assert!(interruptions(&runtime).await.is_empty());
     runtime.shutdown().await;

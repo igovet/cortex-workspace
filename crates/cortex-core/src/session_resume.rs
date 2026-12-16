@@ -12,6 +12,8 @@
 //!   (the runtime's checkpoint stays the continuation prompt);
 //! - `review_repair`: the node is re-executed after its own independent review
 //!   requested changes (the findings are the continuation prompt);
+//! - `interrupted_review`: the coordinator authorized continuing the very same
+//!   unfinished independent review, with the original file binding;
 //! - `same_role_node`: the next node of the same task revision overlaps the paths of
 //!   a node the session just completed and the session's context is small;
 //! - `dependency_node`: the previous holder of a completed node this node depends on,
@@ -46,6 +48,7 @@
 use crate::{lifecycle::event_tx, scheduler::retry::infrastructure_class, CoreResult};
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Value};
+mod review;
 
 pub const CONFIGURED: &str = "NATIVE_SESSION_CONFIGURED";
 pub const CLAIMED: &str = "NATIVE_SESSION_RESUME_CLAIMED";
@@ -77,6 +80,7 @@ pub const WINDOW_MARGIN_DIVISOR: u64 = 5;
 pub enum Kind {
     RetryCheckpoint,
     ReviewRepair,
+    InterruptedReview,
     SameRoleNode,
     DependencyNode,
     RequiredReportNode,
@@ -85,12 +89,16 @@ pub enum Kind {
 impl Kind {
     /// A continuation for a different node, which therefore passes the context gate.
     fn new_node(self) -> bool {
-        !matches!(self, Kind::RetryCheckpoint | Kind::ReviewRepair)
+        !matches!(
+            self,
+            Kind::RetryCheckpoint | Kind::ReviewRepair | Kind::InterruptedReview
+        )
     }
     pub fn as_str(self) -> &'static str {
         match self {
             Kind::RetryCheckpoint => "retry_checkpoint",
             Kind::ReviewRepair => "review_repair",
+            Kind::InterruptedReview => "interrupted_review",
             Kind::SameRoleNode => "same_role_node",
             Kind::DependencyNode => "dependency_node",
             Kind::RequiredReportNode => "required_report_node",
@@ -102,6 +110,7 @@ impl Kind {
         match self {
             Kind::RetryCheckpoint => "Your earlier engine session for this assignment is continued after an interruption. The recorded checkpoint in this brief is authoritative for what already ran.",
             Kind::ReviewRepair => "Your earlier engine session for this node is continued so you can repair it. The review findings in this brief are authoritative.",
+            Kind::InterruptedReview => "Continue the interrupted independent review using the current packet. Check recorded outcomes before repeating work. Read the required files on this channel and submit the review here.",
             Kind::SameRoleNode => "Your earlier engine session is continued for a new node whose paths overlap your last one. Only this brief's assignment is current; the earlier node's work is finished.",
             Kind::DependencyNode => "Your earlier engine session is continued for a node that depends on the node you just completed. Only this brief's assignment is current; the earlier node's work is finished and its report is the record.",
             Kind::RequiredReportNode => "Your earlier engine session is continued for a node that must read the report of the node you completed. Only this brief's assignment is current; the earlier node's work is finished.",
@@ -294,7 +303,7 @@ fn reported_context(
         .map(|used| (used, tokens[OCCUPANCY_SIZE].as_u64().filter(|s| *s > 0))))
 }
 
-/// The saved session `assignment` (a running execution assignment) may continue, if
+/// The saved session `assignment` (a running execution or review assignment) may continue, if
 /// any. Read-only: nothing is claimed here.
 pub fn find_tx(db: &Connection, task: &str, assignment: &str) -> CoreResult<Lookup> {
     let current: Option<(i64, String, String)> = db
@@ -306,7 +315,7 @@ pub fn find_tx(db: &Connection, task: &str, assignment: &str) -> CoreResult<Look
         )
         .optional()?;
     let Some((revision, node, scope)) = current else {
-        return Ok(Lookup::default());
+        return review::find(db, task, assignment);
     };
     let retry: Option<String> = db
         .query_row(
@@ -751,9 +760,17 @@ pub fn claim_tx(
         window,
         estimate: window.is_some(),
     };
-    let again = holder(db, task, &candidate.holder_assignment, candidate.kind, gate)?;
-    if again.candidate.as_ref().map(|c| &c.session) != Some(&candidate.session) {
-        return Ok(false);
+    if candidate.kind == Kind::InterruptedReview {
+        if review::find(db, task, assignment)?.candidate.as_ref() != Some(candidate)
+            || !review::same_connection(db, task, assignment, candidate)?
+        {
+            return Ok(false);
+        }
+    } else {
+        let again = holder(db, task, &candidate.holder_assignment, candidate.kind, gate)?;
+        if again.candidate.as_ref().map(|c| &c.session) != Some(&candidate.session) {
+            return Ok(false);
+        }
     }
     event_tx(
         db,

@@ -39,6 +39,19 @@ test("live mode routes workspace operations the UI sends", () => {
     assert.equal(live.method(op), "workspace", op);
   }
 });
+test("live mode permits task creation with an omitted or blank optional title", () => {
+  for (const payload of [{ description: "draft" }, { description: "draft", draftTitle: "" }, { description: "draft", draftTitle: "  " }]) {
+    const message = { operation: "tasks.create", projectId: "p", payload };
+    assert.equal(live.allowed("tasks.create", message), true);
+    assert.equal(live.method("tasks.create"), "workspace");
+  }
+});
+test("no-paid mode still requires a nonempty task draft title", () => {
+  for (const payload of [{ description: "draft" }, { description: "draft", draftTitle: "" }, { description: "draft", draftTitle: "  " }]) {
+    assert.equal(idle.allowed("tasks.create", { operation: "tasks.create", projectId: "p", payload }), false);
+  }
+  assert.equal(idle.allowed("tasks.create", { operation: "tasks.create", projectId: "p", payload: { draftTitle: "Draft" } }), true);
+});
 test("live mode forwards execution control, prompt and cancel as direct socket methods", () => {
   for (const op of ["executions.control", "executions.prompt", "executions.cancel"]) {
     assert.equal(live.allowed(op, { projectId: "p", executionId: "e", action: "pause" }), true, op);

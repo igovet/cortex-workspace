@@ -47,6 +47,7 @@ pub(super) fn identity() -> CoreResult<String> {
 fn refused() -> CoreError {
     CoreError::Refused("native_effect_unavailable")
 }
+#[derive(Default)]
 pub(super) struct Output {
     pub code: Option<i32>,
     /// The terminating signal when the direct child was reaped by one (no exit code).
@@ -331,6 +332,13 @@ async fn capture_with_shutdown(
         .try_with(|before_spawn| before_spawn(cmd.as_std()));
     let mut child = {
         let _admitted = admit_launch(shutdown.as_ref())?;
+        let cancelled = cancel.borrow();
+        if *cancelled {
+            return Ok(Output {
+                failure: Some("stop_origin_unknown"),
+                ..Output::default()
+            });
+        }
         cmd.spawn().map_err(|e| {
             if e.raw_os_error() == Some(libc::ENOTSUP) {
                 CoreError::Refused("native_verification_sandbox_unavailable")
@@ -479,6 +487,16 @@ pub(super) async fn verify_worktree(
     argv: &[String],
     cancel: tokio::sync::watch::Receiver<bool>,
 ) -> CoreResult<Value> {
+    verify_worktree_with_deadline(root, logical, argv, cancel, VERIFICATION_DEADLINE).await
+}
+
+async fn verify_worktree_with_deadline(
+    root: PathBuf,
+    logical: PathBuf,
+    argv: &[String],
+    cancel: tokio::sync::watch::Receiver<bool>,
+    deadline: Duration,
+) -> CoreResult<Value> {
     let r = root.clone();
     let sandbox = tokio::task::spawn_blocking(move || {
         crate::native_command_sandbox::Sandbox::prepare_worktree(&r, &logical, &[])
@@ -487,19 +505,27 @@ pub(super) async fn verify_worktree(
     .map_err(|_| refused())?
     .map_err(|_| CoreError::Refused("native_verification_sandbox_unavailable"))?;
     let command = verifier_command(&sandbox, argv, None)?;
-    run_verifier(command, root, argv, cancel, VERIFICATION_DEADLINE).await
+    run_verifier(command, root, argv, cancel, deadline).await
 }
-/// An early check with its own persistent Cargo target directory `target`, which is
-/// writable for it and nothing else. A target below the checkout is a write grant of
-/// the checkout; one outside it (the project cache of a linked worktree) is granted
-/// through the cache variable the confinement policy already honors.
+/// An early check can use a persistent Cargo target writable only by that check.
+/// A target below the checkout is a write grant of the checkout. The project cache
+/// of a linked worktree uses the cache variable the confinement policy already honors.
 pub(super) async fn verify_early(
     root: PathBuf,
     logical: Option<PathBuf>,
     argv: &[String],
-    target: PathBuf,
+    target: Option<PathBuf>,
     cancel: tokio::sync::watch::Receiver<bool>,
+    deadline: Duration,
 ) -> CoreResult<Value> {
+    let Some(target) = target else {
+        return match logical {
+            Some(logical) => {
+                verify_worktree_with_deadline(root, logical, argv, cancel, deadline).await
+            }
+            None => verify_with_deadline(root, argv, cancel, None, deadline).await,
+        };
+    };
     let (r, t) = (root.clone(), target.clone());
     let sandbox = tokio::task::spawn_blocking(move || {
         let mut environment = crate::tool_path::environment();
@@ -529,7 +555,7 @@ pub(super) async fn verify_early(
     .map_err(|_| refused())?
     .map_err(|_| CoreError::Refused("native_verification_sandbox_unavailable"))?;
     let command = verifier_command(&sandbox, argv, Some(target))?;
-    run_verifier(command, root, argv, cancel, VERIFICATION_DEADLINE).await
+    run_verifier(command, root, argv, cancel, deadline).await
 }
 pub(super) async fn verify_cargo(
     root: PathBuf,
@@ -588,7 +614,7 @@ pub(super) async fn verify_cargo(
         )
         .await;
     }
-    let started = std::time::Instant::now();
+    let started = tokio::time::Instant::now();
     let build = selection.build_only(argv);
     let compiled = run_verifier(
         Command::from(sandbox.command(&build)?),
@@ -604,6 +630,11 @@ pub(super) async fn verify_cargo(
     let build_ref = compiled["tool_call_ref"].clone();
     let (compiled_root, compiled_target, selected) =
         (root.clone(), target.clone(), selection.clone());
+    let memory_wait = Duration::from_millis(
+        compiled["observation"]["memory_wait"]["waited_ms"]
+            .as_u64()
+            .unwrap_or(0),
+    );
     let before = tokio::task::spawn_blocking(move || {
         crate::native_cargo::artifact(&compiled, &compiled_root, &compiled_target, &selected)
     })
@@ -614,7 +645,7 @@ pub(super) async fn verify_cargo(
         return Err(CoreError::Refused("stop_origin_unknown"));
     }
     let remaining = VERIFICATION_DEADLINE
-        .checked_sub(started.elapsed())
+        .checked_sub(started.elapsed().saturating_sub(memory_wait))
         .ok_or(CoreError::Refused("command_timeout"))?;
     let mut receipt = run_verifier(
         Command::from(command),
@@ -753,8 +784,15 @@ pub(super) async fn run_verifier(
     cancel: tokio::sync::watch::Receiver<bool>,
     deadline: Duration,
 ) -> CoreResult<Value> {
-    run_verifier_with_placement(command, root, argv, cancel, deadline, VerifierPlacement::Local)
-        .await
+    run_verifier_with_placement(
+        command,
+        root,
+        argv,
+        cancel,
+        deadline,
+        VerifierPlacement::Local,
+    )
+    .await
 }
 
 /// The child here is the shared-verification Docker client. The daemon starts
@@ -794,8 +832,7 @@ async fn run_verifier_with_placement(
 
     // A standalone service or separately contained workload can run without a slice.
     // A heavy local verifier in an installed controller unit cannot.
-    // A new slice is not started on a host that already reports memory pressure: wait
-    // for headroom, bounded (`native_resources::SLICE_HEADROOM_WAIT`), then start anyway.
+    // Admission waits for headroom before starting the process's execution clock.
     let mut shutdown = shutdown_fence();
     let headroom = tokio::select! {
         biased;
@@ -806,8 +843,11 @@ async fn run_verifier_with_placement(
                 std::future::pending::<()>().await;
             }
         } => return Err(CoreError::Refused(SERVICE_STOPPED)),
-        headroom = crate::native_resources::slice_headroom(&cancel) => headroom,
+        headroom = crate::native_resources::slice_headroom(&cancel) => headroom?,
     };
+    if *cancel.borrow() {
+        return Err(CoreError::Refused("stop_origin_unknown"));
+    }
     let budget = tokio::task::spawn_blocking(crate::native_command_budget::acquire)
         .await
         .ok()
@@ -3944,7 +3984,13 @@ mod tests {
 
         let (_cancel, receiver) = tokio::sync::watch::channel(true);
         let c = command(&f.0, &["/bin/sleep".into(), "2".into()]);
-        let r = capture(c, Duration::from_secs(2), receiver).await.unwrap();
+        let r = PROCESS_SPAWN_OBSERVER
+            .scope(
+                Box::new(|_| panic!("cancelled command reached process spawn")),
+                capture(c, Duration::from_secs(2), receiver),
+            )
+            .await
+            .unwrap();
         assert!(!r.complete);
         assert_eq!(r.code, None);
         assert_eq!(r.failure, Some("stop_origin_unknown"));

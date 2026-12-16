@@ -344,6 +344,11 @@ versions. Cortex indexes each session's checkout in that attachment’s private 
 uses its owner-configured registry. See [MCP settings](../configuration.md#mcp-servers-for-cortex-and-workers)
 for configuration and the normal containment boundary.
 
+Execution workers in linked checkouts and read-only assignments can use
+the bundled Playwright server with a reduced tool list and local origin
+filters. Route options describe eligibility. The worker session reports
+which servers actually started and any startup refusals.
+
 ## Bundled Code language servers
 
 The Linux desktop packages (Dev and release) stage rust-analyzer **2026-11-16**,

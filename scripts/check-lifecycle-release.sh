@@ -7,7 +7,12 @@ export LC_ALL=C CORTEX_REQUIRE_RESTART_JOURNEYS=1
 : "${CARGO_TARGET_DIR:?run scripts/cortex-xtask.sh test-fast --only lifecycle}"
 : "${CARGO_BUILD_BUILD_DIR:?run scripts/cortex-xtask.sh test-fast --only lifecycle}"
 evidence=${CORTEX_LIFECYCLE_EVIDENCE-}
+prior=${CORTEX_LIFECYCLE_CARGO_PASSES-}
 unset CORTEX_LIFECYCLE_EVIDENCE
+unset CORTEX_LIFECYCLE_CARGO_PASSES
+if [[ -n $evidence || ! -f $prior ]]; then
+    prior=
+fi
 results=()
 bash docs/project/spec/check.sh --check-pins
 receipt=$(mktemp -- "$HOME/lifecycle.XXXXXXXX")
@@ -26,11 +31,21 @@ record_pass() {
         results+=("${hash%% *}  $*")
     fi
 }
+already_passed() {
+    [[ -n $prior ]] && grep -Fxq -- "$1" "$prior"
+}
 # Cargo exits successfully even when a test was renamed and its filter
 # matches nothing. Require each distinct name once and check the whole run.
 exact_tests() {
     local package=$1 harness=$2
     shift 2
+    local name
+    local remaining=()
+    for name in "$@"; do
+        if ! already_passed "test $name"; then remaining+=("$name"); fi
+    done
+    if (( ${#remaining[@]} == 0 )); then return; fi
+    set -- "${remaining[@]}"
     local args=(-p "$package")
     if [[ $harness == lib ]]; then args+=(--lib); else args+=(--test "$harness"); fi
     run_tests "${args[@]}" -- --exact --format pretty --color never --test-threads=1 "$@"
@@ -118,8 +133,17 @@ exact_tests workspace-service lib \
     native_driver::restart_question_tests::restart_question_stale_or_nonquestion_wait_does_not_hold_retry \
     native_driver::restart_question_tests::restart_question_answer_does_not_clear_an_unknown_command_effect \
     native_commands::recovery_tests::restart_preserves_a_recorded_exit_and_rejects_duplicate_finishes
-scenario native_desktop restart-census worker-question-restart-probe \
-    'worker question restart journeys passed: question, question-batch, question-term, question-delayed-exit, question-fence'
+if [[ -z $prior ]]; then
+    scenario native_desktop restart-census worker-question-restart-probe \
+        'worker question restart journeys passed: question, question-batch, question-term, question-delayed-exit, question-fence'
+else
+    for journey in question question-batch question-term question-delayed-exit question-fence; do
+        if ! already_passed "journey $journey"; then
+            scenario native_desktop restart-census "worker-question-restart-probe=$journey" \
+                "worker question restart journeys passed: $journey"
+        fi
+    done
+fi
 scenario native_desktop restart-census waits-restart-handoff-probe \
     'waits restart journey (waits-restart-handoff-probe) passed'
 scenario native_desktop restart-census waits-restart-outage-probe \

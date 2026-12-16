@@ -6,7 +6,6 @@ use cortex_core::{
     channels::{Credential, Identity},
     recovery_context, CoreError, CoreResult, Store,
 };
-use rusqlite::OptionalExtension;
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
@@ -54,14 +53,22 @@ pub(super) fn task_context(
         return Err(CoreError::Refused("tool_refused"));
     }
     if include_plan {
-        let value = store.read(|db| current_plan(db, &i.task))?;
+        let value = store.current_plan(&i.task)?;
         return if batched {
             Ok(value)
         } else {
             crate::native_commands::defer_json(store, i, value)
         };
     }
-    let mut value = store.read(|db| recovery_context::snapshot(db, &i.task))?;
+    let mut value = store.read(|db| {
+        let mut value = recovery_context::snapshot(db, &i.task)?;
+        if i.stage.is_none() {
+            if let Some(phase) = cortex_core::lifecycle::completion::pending_phase(db, &i.task)? {
+                value["pending_phase"] = phase;
+            }
+        }
+        Ok(value)
+    })?;
     let nodes_failed = value["current_nodes"]
         .as_array()
         .is_some_and(|n| n.iter().any(|n| n["status"] == "failed"));
@@ -72,7 +79,8 @@ pub(super) fn task_context(
         value["state"].as_str(),
         Some("PLAN_READY" | "EXECUTING" | "REVIEWING")
     ) && !nodes_failed
-        && !open_question;
+        && !open_question
+        && value["pending_phase"].is_null();
     if nothing {
         value["hint"] = json!(NOTHING_NEEDED);
     }
@@ -106,21 +114,7 @@ pub(super) fn task_context(
 /// Read the same proposal view as live steering, including exact fields that
 /// were clipped for the prompt. Explicit reads never return an unchanged hint.
 pub(super) fn current_plan(db: &rusqlite::Connection, task: &str) -> CoreResult<Value> {
-    let (state, revision, raw): (String, i64, Option<String>) = db.query_row(
-        "SELECT state,revision,plan_json FROM runtime_tasks WHERE task_id=?",
-        [task],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-    )?;
-    let mut value = json!({"state":state,"revision":revision,"plan":null});
-    if let Some(raw) = raw {
-        let stored = serde_json::from_str(&raw)?;
-        value["plan"] = cortex_core::lifecycle::plan::steerable_plan(&stored)?;
-        value["plan_digest"] = json!(crate::native_project::digest(raw.as_bytes()));
-        value["locked_nodes"] = json!(cortex_core::lifecycle::plan::locked_execution_nodes(
-            db, task, revision
-        )?);
-    }
-    Ok(value)
+    Store::current_plan_in_transaction(db, task)
 }
 
 /// This channel's own recovery capsule. `at_revision` bounds the captured
@@ -192,17 +186,7 @@ pub(super) fn capsule(
 /// `stale` once the task's checkout changed after the index was taken. Nothing when the
 /// session has no bundled code-memory server.
 pub(crate) fn code_index(store: &Store, channel: &str, task: &str) -> CoreResult<Option<Value>> {
-    let raw: Option<String> = store.read(|db| {
-        Ok(db
-            .query_row(
-                "SELECT payload_json FROM runtime_events WHERE task_id=? AND type='NATIVE_CODE_INDEX'
-                 AND json_extract(payload_json,'$.channel_id')=? ORDER BY id DESC LIMIT 1",
-                (task, channel),
-                |r| r.get(0),
-            )
-            .optional()?)
-    })?;
-    let Some(mut index) = raw.and_then(|r| serde_json::from_str::<Value>(&r).ok()) else {
+    let Some(mut index) = store.latest_code_index(task, channel)? else {
         return Ok(None);
     };
     if index["state"] == "fresh" {
@@ -243,8 +227,10 @@ pub(super) fn review_coverage(
         crate::native_project::safe(path).is_ok()
             && path != "."
             && !crate::native_engine_policy::project_private(std::path::Path::new(path))
+            && !crate::native_project::review_protected(root, path)
             && !path
-                .split('/')
+                .rsplit('/')
+                .skip(1)
                 .any(crate::native_engine_policy::credential_file)
             && !crate::native_engine_policy::live_store_file(&root.join(path))
     };
@@ -463,6 +449,9 @@ pub(super) fn plan_outcomes(value: &Value) -> Value {
     if let Some(advice) = value.get("previous_consultation") {
         compact["previous_consultation"] = advice.clone();
     }
+    if let Some(phase) = value.get("pending_phase") {
+        compact["pending_phase"] = phase.clone();
+    }
     if !value["plan_summary"]["outcomes"].is_null() {
         compact["plan_outcomes"] = value["plan_summary"]["outcomes"].clone();
         compact["plan_outcomes_note"] = value["plan_summary"]["outcomes_note"].clone();
@@ -587,13 +576,13 @@ mod checkout_yield_gateway_tests {
             logical: None,
         };
         let early = crate::native_early_checks::shared();
-        early.register("indexed", target.clone(), vec![], None);
+        early.register("indexed", target.clone(), vec![]);
         assert_eq!(
             code_index(&store, "chan", "indexed").unwrap().unwrap()["state"],
             "fresh"
         );
         early.note_change("indexed", ["lib.rs".to_owned()]);
-        early.register("indexed", target, vec![], None);
+        early.register("indexed", target, vec![]);
         let index = code_index(&store, "chan", "indexed").unwrap().unwrap();
         assert_eq!(index["state"], "stale");
         assert_eq!(index["files_changed_since_index"], 1);

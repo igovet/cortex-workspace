@@ -104,6 +104,10 @@ fn check_gates(
     );
     assert_eq!(assess(db, "t", Purpose::Replay)?, Verdict::Blocked);
     assert_eq!(assess(db, "t", Purpose::Delivery)?, Verdict::Blocked);
+    assert_eq!(
+        assess(db, "t", Purpose::AcceptedPlanHandoff { before: plan + 1 })?,
+        expected
+    );
     assert_eq!(assess(db, "t", Purpose::Audit)?, Verdict::Blocked);
     assert_eq!(assess(db, "t", Purpose::CommandSettlement)?, boot);
     let card = task_detail(db, "p", project.0.to_str().unwrap(), "task")?.unwrap();
@@ -127,6 +131,60 @@ fn check_gates(
     assert_eq!(audit.len(), 32);
     assert!(audit.iter().all(|effect| effect["actor"] == "old"));
     Ok(())
+}
+
+#[test]
+fn ready_plan_handoff_requires_exact_recorded_historical_command_settlement() {
+    use cortex_core::{channels::{self, Principal}, lifecycle::plan};
+
+    let project = Project::new();
+    let accepted = retired_commands(&project);
+    let store = project.open();
+    store.write(|db| {
+        let owner = db.query_row("SELECT owner_ref,epoch FROM task_owners WHERE task_id='t'", [], |row| {
+            Ok(cortex_core::ownership::OwnerEpoch { owner:row.get(0)?, epoch:row.get(1)? })
+        })?;
+        db.execute("UPDATE runtime_tasks SET state='PLANNING' WHERE task_id='t'", [])?;
+        let coordinator = channels::issue_tx(db, "t", &owner, Principal::Coordinator)?;
+        channels::bind_session_tx(db, &coordinator, "new-session")?;
+        let attempt = channels::authenticate(db, &coordinator.channel_id, coordinator.secret(), true)?.attempt;
+        db.execute("UPDATE runtime_tasks SET state='PLAN_READY' WHERE task_id='t'", [])?;
+        request_tx(db, "t", &coordinator.channel_id, "submit", "plan_submit", &Value::Null,
+            || Ok(json!({"state":"PLAN_READY","revision":2})))?;
+
+        let handoff = || plan::handoff_coordinator_tx(db, "t", &owner, 2, &coordinator.channel_id, &attempt);
+        db.execute_batch("SAVEPOINT missing_uncertainty;
+            DELETE FROM runtime_events WHERE task_id='t' AND type='RUNTIME_UNCERTAINTY_RECORDED'")?;
+        assert!(!handoff()?);
+        db.execute_batch("ROLLBACK TO missing_uncertainty; RELEASE missing_uncertainty")?;
+        db.execute_batch("SAVEPOINT late_uncertainty")?;
+        db.execute(
+            "INSERT INTO runtime_events(task_id,type,actor,payload_json,created_at)
+             SELECT task_id,type,actor,payload_json,created_at FROM runtime_events
+             WHERE task_id='t' AND type='RUNTIME_UNCERTAINTY_RECORDED' AND id < ?",
+            [accepted],
+        )?;
+        db.execute(
+            "DELETE FROM runtime_events
+             WHERE task_id='t' AND type='RUNTIME_UNCERTAINTY_RECORDED' AND id < ?",
+            [accepted],
+        )?;
+        assert!(!handoff()?);
+        db.execute_batch("ROLLBACK TO late_uncertainty; RELEASE late_uncertainty")?;
+        db.execute_batch("SAVEPOINT unsettled_command;
+            UPDATE runtime_requests SET result_json=json_set(result_json,'$.settled',json('false'))
+            WHERE task_id='t' AND actor='old' AND request_key='key-0'")?;
+        assert!(!handoff()?);
+        db.execute_batch("ROLLBACK TO unsettled_command; RELEASE unsettled_command")?;
+
+        assert_eq!(assess(db, "t", Purpose::Delivery)?, Verdict::Blocked);
+        assert!(handoff()?);
+        assert!(plan::coordinator_handed_off(db, "t", &coordinator.channel_id)?);
+        let audit = automatic::unknown_effects(db, "t")?;
+        assert_eq!(audit.len(), 32);
+        assert!(audit.iter().all(|effect| effect["actor"] == "old"));
+        Ok(())
+    }).unwrap();
 }
 
 #[test]
@@ -385,7 +443,9 @@ fn goal_reassignment_recovers_once_after_a_pending_or_exhausted_consultation() {
                 assert!(automatic::recover_targeted_decision_tx(db, "t")?);
                 let decision = automatic::owed(db, "t")?.unwrap();
                 assert_eq!(decision.evidence["strategy"], "reassign");
-                assert_eq!(decision.evidence["switch_coordinator"], true);
+                // The old decision still authorizes reassignment of the work.
+                // Its free-text guidance does not authorize switching coordinators.
+                assert_eq!(decision.evidence["switch_coordinator"], false);
                 assert_eq!(decision.evidence["consultation_guidance"], REASSIGN);
                 assert_eq!(decision.evidence["consultation_event"], event);
                 assert!(decision.evidence["uncertainty"].is_null());
@@ -398,7 +458,7 @@ fn goal_reassignment_recovers_once_after_a_pending_or_exhausted_consultation() {
                 assert!(!automatic::recover_targeted_decision_tx(db, "t")?);
                 assert_eq!(automatic::owed(db, "t")?.unwrap().event, selected);
                 let resumed = automatic::resume_tx(db, "t", selected)?.expect("reassignment");
-                assert_eq!(resumed["switch_coordinator"], true);
+                assert_eq!(resumed["switch_coordinator"], false);
                 assert_eq!(domain::task_tx(db, "t")?, (TaskState::Planning, 2));
                 assert!(automatic::resume_tx(db, "t", selected)?.is_none());
                 assert_eq!(assess(db, "t", Purpose::Replay)?, Verdict::Blocked);

@@ -25,8 +25,13 @@ pub fn run(argv: &[String]) -> (String, i32) {
     };
     let result = (|| -> CoreResult<String> {
         let key = project_key(root, channel)?;
-        let store = Store::open_waiting(key, OpenMode::LiveReadOnly)?;
-        let timings = observability::task_timings(&store, task)?;
+        let timings = match Store::materialized_task_timings(key.clone(), task)? {
+            Some(timings) => timings,
+            None => {
+                let store = Store::open_waiting(key, OpenMode::LiveReadOnly)?;
+                observability::task_timings(&store, task)?
+            }
+        };
         Ok(serde_json::to_string_pretty(&timings)? + "\n")
     })();
     match result {

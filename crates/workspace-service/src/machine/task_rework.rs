@@ -322,6 +322,173 @@ pub(super) fn project_on(
     project_on_scoped(db, project, root, product, decorate, None)
 }
 
+/// Apply the display-only rework fields for a card assembled by the native
+/// file reader.  The file board has already validated the task/project
+/// binding and supplies the terminal facts from its committed event rows.
+/// Decorate task records from the same committed facts as their cards.
+pub(crate) fn project_file_board(
+    rows: &[Value],
+    facts: &cortex_core::projections::FileCardFacts,
+    root: &str,
+    project: &str,
+    product: &mut Value,
+    worktree: impl Fn(&str) -> Option<cortex_core::workspace::worktrees::Worktree>,
+) -> CoreResult<()> {
+    for row in rows {
+        let task = row["task_id"].as_str().ok_or(CoreError::Refused("invalid_task"))?;
+        let Some(runtime) = row["runtime_task_id"].as_str() else { continue };
+        for event in facts.rows("runtime_events", runtime).rev() {
+            if event["type"] != "TASK_REOPENED" {
+                continue;
+            }
+            let payload = file_event(event)?;
+            if payload["origin"] != "owner_rework" {
+                continue;
+            }
+            let record = &mut product["tasks"][task];
+            let prior = record["integration"].clone();
+            if normalize(record, event["id"].as_i64()) {
+                apply_rework_baseline(
+                    record,
+                    payload["baseRevision"].as_str(),
+                    payload["targetBranch"].as_str(),
+                    payload["resetChangesBase"] == true || payload["resetChangesBase"] == 1,
+                    payload["worktree"]["branch"].as_str(),
+                    payload["closed"].get("prAttempt"),
+                );
+                if let Some(tree) = worktree(runtime) {
+                    context::set_worktree(record, &tree);
+                }
+                reopen_sprint(product, task, &prior);
+            }
+            break;
+        }
+    }
+    let started: BTreeSet<_> = rows
+        .iter()
+        .filter(|row| row["execution_id"].is_string())
+        .filter_map(|row| row["task_id"].as_str())
+        .collect();
+    for row in rows {
+        let task = row["task_id"].as_str().ok_or(CoreError::Refused("invalid_task"))?;
+        let execution = row["execution_id"].as_str();
+        let runtime = row["runtime_task_id"].as_str();
+        let state = row["state"].as_str();
+        let record = &product["tasks"][task];
+        let recorded_close = execution.is_some_and(|execution| {
+            cortex_core::projections::file_unconfirmed_close_at(facts, project, task, execution, runtime).is_some()
+        });
+        let closed = closed(record) || recorded_close;
+        let resolved = state == Some("COMPLETED") && runtime.is_some_and(|runtime| {
+            facts.rows("runtime_events", runtime).rev()
+                .find(|event| matches!(event["type"].as_str(),
+                    Some("OWNER_TASK_RESOLVED" | "USER_FORCE_FINISHED" | "TASK_REOPENED")))
+                .is_some_and(|event| event["type"] != "TASK_REOPENED")
+        });
+        let allowed = |closed| file_rework_allowed(row, facts, root, closed, resolved);
+        let version = row["version"].as_i64();
+        if !closed && !resolved && state == Some("COMPLETED") {
+            if !archived(record) && record["purged"] != true && !active_merge(record) {
+                if let (Some(execution), Ok(Some(epoch))) = (execution, allowed(true)) {
+                    let record = &mut product["tasks"][task];
+                    record["resultReworkAvailable"] = json!(true);
+                    record["reworkVersion"] = json!(version.map(|v| v.to_string()));
+                    record["reworkOwnerEpoch"] = json!(epoch.to_string());
+                    record["reworkExecutionId"] = json!(execution);
+                }
+            }
+            continue;
+        }
+        if !closed && !archived(record) && record["reworkEvent"].is_null()
+            && !resolved && !matches!(state, Some("CANCELLED" | "FAILED"))
+        {
+            continue;
+        }
+        let decision = if archived(record) {
+            Err("task_archived")
+        } else if record["purged"] == true {
+            Err("invalid_task")
+        } else if finished_for_good(record) {
+            Err("worktree_removed")
+        } else if active_merge(record) {
+            Err("merge_in_progress")
+        } else {
+            allowed(closed)
+        };
+        let warns = decision.is_ok()
+            && started_dependents(product, task, |dependent| Ok(started.contains(dependent)))?;
+        let record = &mut product["tasks"][task];
+        record["reworkAvailable"] = json!(decision.is_ok());
+        record["reworkWarnings"] = if warns { json!(["dependents_started"]) } else { json!([]) };
+        match decision {
+            Ok(epoch) => {
+                record["reworkUnavailableReason"] = Value::Null;
+                record["reworkVersion"] = json!(version.map(|v| v.to_string()));
+                record["reworkOwnerEpoch"] = json!(epoch.map(|n| n.to_string()));
+                record["reworkExecutionId"] = json!(execution);
+            }
+            Err(code) => {
+                record["reworkUnavailableReason"] = json!(code);
+                for key in ["reworkVersion", "reworkOwnerEpoch", "reworkExecutionId"] {
+                    record.as_object_mut().unwrap().remove(key);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn file_event(event: &Value) -> CoreResult<Value> {
+    Ok(serde_json::from_str(event["payload_json"].as_str()
+        .ok_or(CoreError::Refused("unsupported_storage"))?)?)
+}
+
+fn file_rework_allowed(
+    row: &Value,
+    facts: &cortex_core::projections::FileCardFacts,
+    root: &str,
+    closed: bool,
+    resolved: bool,
+) -> std::result::Result<Option<i64>, &'static str> {
+    let bad_binding = "native_execution_binding_invalid";
+    let runtime = match (row["execution_id"].as_str(), row["runtime_task_id"].as_str()) {
+        (Some(_), Some(runtime)) => runtime,
+        (None, None) if closed => return Ok(None),
+        _ => return Err(bad_binding),
+    };
+    let epoch = row["owner_epoch"].as_i64().filter(|n| *n > 0).ok_or(bad_binding)?;
+    let state = row["state"].as_str().ok_or(bad_binding)?;
+    if row["session_root"] != root || row["session_task"] != runtime
+        || row["project_root"] != root || row["execution_epoch"] != epoch
+        || row["revision"].as_i64().is_none_or(|rev| rev < 0)
+        || row["start_state"] == "unknown"
+        || (state == "COMPLETED" && row["blocker"].as_str().is_some_and(|s| !s.is_empty()))
+        || !facts.rows("runtime_events", runtime).any(|event| {
+            matches!(event["type"].as_str(), Some("TASK_CREATED" | "NATIVE_TASK_ADOPTED"))
+                && file_event(event).is_ok_and(|event| event["execution_host"] == "rust")
+        })
+    {
+        return Err(bad_binding);
+    }
+    if !(matches!(state, "CANCELLED" | "FAILED")
+        || state == "COMPLETED" && (closed || resolved)
+        || state == "PAUSED" && closed)
+    {
+        return Err("task_not_closed");
+    }
+    if facts.rows("delegation_provisioning", runtime).any(|row| row["status"] != "terminated")
+        || facts.rows("capacity_reservations", runtime).any(|row| row["state"] != "released")
+    {
+        return Err("lost_worker_termination_unconfirmed");
+    }
+    if cortex_core::lifecycle::effects::has_unsettled_execution_receipts(
+        facts.rows("runtime_requests", runtime),
+    ) {
+        return Err("native_outside_outcome_unknown");
+    }
+    Ok(Some(epoch))
+}
+
 fn project_on_scoped(
     db: &rusqlite::Connection,
     project: &str,
@@ -501,40 +668,49 @@ pub(super) fn normalize_on(
              FROM runtime_events WHERE id=? AND task_id=?",
             (event, runtime), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )?;
-        // Only a durable replacement branch can leave a confirmed PR behind.
-        // An unresolved attempt is never made replayable by rework.
-        let attempt = &record["prAttempt"];
-        if reset_changes_base
-            && attempt["state"] == "confirmed"
-            && previous_pr
-                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-                .as_ref()
-                == Some(attempt)
-            && attempt["head"]
-                .as_str()
-                .zip(replacement.as_deref())
-                .is_some_and(|(previous, new)| previous != new)
-        {
-            record.as_object_mut().unwrap().remove("prAttempt");
-        }
-        if reset_changes_base {
-            record
-                .as_object_mut()
-                .unwrap()
-                .remove("changesBaseRevision");
-        }
-        if let Some(base) = base {
-            record["baseRevision"] = json!(base);
-            if let Some(target) = target {
-                record["targetBranch"] = json!(target);
-            }
-        }
+        let previous_pr = previous_pr.and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+        apply_rework_baseline(
+            record,
+            base.as_deref(),
+            target.as_deref(),
+            reset_changes_base,
+            replacement.as_deref(),
+            previous_pr.as_ref(),
+        );
         if let Some(tree) = cortex_core::workspace::worktrees::owned_on(db, project, task)? {
             context::set_worktree(record, &tree);
         }
         reopen_sprint(product, task, &prior);
     }
     Ok(())
+}
+
+fn apply_rework_baseline(
+    record: &mut Value,
+    base: Option<&str>,
+    target: Option<&str>,
+    reset_changes_base: bool,
+    replacement: Option<&str>,
+    previous_pr: Option<&Value>,
+) {
+    // Only a durable replacement branch can leave a confirmed PR behind.
+    let attempt = &record["prAttempt"];
+    if reset_changes_base
+        && attempt["state"] == "confirmed"
+        && previous_pr == Some(attempt)
+        && attempt["head"].as_str().zip(replacement).is_some_and(|(previous, new)| previous != new)
+    {
+        record.as_object_mut().unwrap().remove("prAttempt");
+    }
+    if reset_changes_base {
+        record.as_object_mut().unwrap().remove("changesBaseRevision");
+    }
+    if let Some(base) = base {
+        record["baseRevision"] = json!(base);
+        if let Some(target) = target {
+            record["targetBranch"] = json!(target);
+        }
+    }
 }
 
 /// Old overlay-only dispositions did not record a runtime close event. Do not

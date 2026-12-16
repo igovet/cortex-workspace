@@ -1,6 +1,6 @@
 import { LoadingBar } from "./skeleton";
 import { shortcutKey } from "./markdown-field";
-import { currentModelId, finishHandoff, plainChoice, classifiedPlanningFailure, stoppedPlanningComposerText } from "./selectors";
+import { EXTERNAL_STOP_LABEL, stoppingForExternalClose, currentModelId, finishHandoff, plainChoice, classifiedPlanningFailure, stoppedPlanningComposerText } from "./selectors";
 import { createEffect, createMemo, createRenderEffect, createSignal, createUniqueId, For, on, onCleanup, onMount, Show, untrack, useContext, type Accessor, type JSX } from "solid-js";
 import { capabilityOf, effortLabel, FEATURES, machineDefaults, machineEffort, modelLabel, orderedEfforts, resolveEffort, type Attachment, type AttachmentInput, type Message, type SessionOptions, type Sprint, type TaskSettings, type WorkspaceCommand } from "@cortex/workspace-domain";
 import { attachmentBytes, attachmentFile, attachmentName, attachmentPreview, attachmentRef, exceedsTextLimit, keepBytes, PASTE_ATTACH_CHARS, pastedText, pastedTextFile, prepareTextSubmission, readAttachments, sizeLabel, textAttachmentNote, textAtSelection, wireAttachments } from "./attachments";
@@ -858,6 +858,10 @@ export function Composer(props: { status?: JSX.Element; registerChanges?: (actio
   const m = () => props.model()!;
   const id = () => m().view.id;
   const mode = () => props.model()?.mode;
+  const externalStopping = () => {
+    const task = props.model()?.view.task;
+    return !!task && stoppingForExternalClose(task);
+  };
   const [rework, setRework] = createSignal(false);
   const [change, setChange] = createSignal<{ taskId: string; version: number; sourceVersion?: string; digest: string; scope: readonly (string | null)[] }>();
   const changeDraft = () => change()?.taskId === props.model()?.view.id ? change() : undefined;
@@ -967,7 +971,7 @@ export function Composer(props: { status?: JSX.Element; registerChanges?: (actio
     } finally { setSending(false); }
   };
   const send = (value: string) => {
-    if (sending() || !value.trim() || files.busy() || planning() && (planningOff() || planningPending() || mode() === "stopping")) return;
+    if (externalStopping() || sending() || !value.trim() || files.busy() || planning() && (planningOff() || planningPending() || mode() === "stopping")) return;
     const originalFiles = files.files();
     const prepared = files.prepare(value);
     if (!prepared) return;
@@ -1078,7 +1082,7 @@ export function Composer(props: { status?: JSX.Element; registerChanges?: (actio
     write(text().trim() && text() !== back.text ? `${text().trimEnd()}\n${back.text}` : back.text); files.add(back.attachments ?? []);
     queueMicrotask(() => input?.focus());
   });
-  const readOnly = () => planning() ? planningOff()
+  const readOnly = () => externalStopping() ? EXTERNAL_STOP_LABEL : planning() ? planningOff()
     : changeDraft() ? (sending() ? "Sending…" : undefined)
     : reworkPending() ? "Sending and reopening…"
     : mode() === "archived" ? CLOSED_TEXT.archived
@@ -1107,6 +1111,7 @@ export function Composer(props: { status?: JSX.Element; registerChanges?: (actio
   /** The run control the action button is with an empty field, or none: then it sends. */
   const control = (): RunControl =>
     planning() ? planningControl()
+    : externalStopping() ? { label: EXTERNAL_STOP_LABEL, icon: "loader", why: EXTERNAL_STOP_LABEL, go: () => undefined, effect: EXTERNAL_STOP_LABEL }
     : changeDraft() || reworkPending() || reworking() ? null
     : mode() === "draft" ? { label: "Start", icon: "play", needs: "start_task", go: () => void startWithGuidance(), effect: text().trim() || files.files().length ? "Start runs this task, then sends your guidance." : "Start runs this task." }
     : mode() === "stopping" && empty() ? { label: "Stopping", icon: "loader", why: STOPPING, go: () => undefined, effect: "Stopping the task. Send a follow-up to continue after the stop." }
@@ -1136,7 +1141,7 @@ export function Composer(props: { status?: JSX.Element; registerChanges?: (actio
     : planning()!.planning === "ready" ? "Sending asks for changes to the plan. Create tasks waits for the revised plan." : undefined);
   const effect = () => changeDraft() ? `Sending requests changes to v${changeDraft()!.version} and reopens this task. Acceptance of this result is cleared.` : planning() ? planningEffect() : reworking() ? "Sending reopens this task for rework" : (mode() === "review" && !(props.model() && finishHandoff(m().view.task)) ? "Sending requests changes and reopens this task. Acceptance of this result is cleared."
     : props.folded ? "To the coordinator, not an answer to the question." : undefined);
-  const placeholder = () => changeDraft() ? "Say what should change. Tag @files or use /skills." : mode() === "paused" && !planning() ? "Write what changed — the task continues" : mode() === "stopping" ? "Send instructions to continue after the stop" : planning() ? "Message the planner, tag @files, or use /commands and /skills" : delivery() === "queue" && mode() === "live" ? "Message the coordinator — it will be queued" : SUGGEST_HINT;
+  const placeholder = () => externalStopping() ? EXTERNAL_STOP_LABEL : changeDraft() ? "Say what should change. Tag @files or use /skills." : mode() === "paused" && !planning() ? "Write what changed — the task continues" : mode() === "stopping" ? "Send instructions to continue after the stop" : planning() ? "Message the planner, tag @files, or use /commands and /skills" : delivery() === "queue" && mode() === "live" ? "Message the coordinator — it will be queued" : SUGGEST_HINT;
   // `/` runs what this screen already offers: the title band's Stop or Resume, the delivery choice, the task's areas and New task.
   const commands = (): SlashCommand[] => {
     if (!props.model()) return [];

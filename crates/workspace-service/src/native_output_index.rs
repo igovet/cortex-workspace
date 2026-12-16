@@ -37,6 +37,10 @@ pub(super) fn fingerprint(mut file: impl Read + Seek) -> CoreResult<Fingerprints
 }
 
 impl Fingerprints {
+    pub(super) fn blocks(&self) -> &[[u8; 32]] {
+        &self.blocks
+    }
+
     /// Write the index alongside the terminal row, in the same store transaction.
     pub(super) fn persist(&self, db: &Connection, id: &str) -> CoreResult<()> {
         let mut rows = db.prepare("INSERT INTO large_output_blocks VALUES (?,?,?)")?;

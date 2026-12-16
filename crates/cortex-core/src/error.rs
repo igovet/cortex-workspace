@@ -37,6 +37,11 @@ pub enum CoreError {
     #[error("completion_project_revision_changed")]
     CompletionRevisionDrift(serde_json::Value),
     #[error("{code}")]
+    CompletionGap {
+        code: &'static str,
+        detail: serde_json::Value,
+    },
+    #[error("{code}")]
     SynthesisCheckNames {
         code: &'static str,
         missing: Vec<String>,
@@ -106,6 +111,7 @@ impl CoreError {
     pub fn code(&self) -> &'static str {
         match self {
             Self::Refused(code) => code,
+            Self::CompletionGap { code, .. } => code,
             Self::VerificationEntries { code, .. } => code,
             Self::VerificationOutcomeBindingChanged { .. } => {
                 "verification_outcome_binding_changed"

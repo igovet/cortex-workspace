@@ -130,6 +130,46 @@ impl Scratch {
     }
 
     pub(super) fn new(root: &Path) -> CoreResult<Self> {
+        Self::open(root, true)
+    }
+
+    pub(super) fn history(root: &Path) -> CoreResult<Self> {
+        Self::open(root, false)
+    }
+
+    /// Remove every abandoned format-13 projection of this store. Live
+    /// projections of another process keep their lock and are skipped.
+    pub(super) fn discard(root: &Path) -> CoreResult<()> {
+        let parent_path = Self::parent_path(root)?;
+        if !parent_path.try_exists()? {
+            return Ok(());
+        }
+        let parent = open_parent(&parent_path)?;
+        let gate = open_directory(&fd_path(&parent))?;
+        flock(&gate, libc::LOCK_EX)?;
+        sweep(&parent)?;
+        drop(gate);
+        let _ = fs::remove_dir(&parent_path);
+        Ok(())
+    }
+
+    fn parent_path(root: &Path) -> CoreResult<PathBuf> {
+        let cache = env::var_os("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .or_else(|| {
+                env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .map(|path| path.join(".cache"))
+                    .filter(|path| path.is_absolute())
+            })
+            .ok_or(CoreError::Refused("store_root_unsuitable"))?;
+        let root = root.canonicalize()?;
+        let key = Sha256::digest(root.as_os_str().as_encoded_bytes());
+        Ok(cache.join(format!("cortex-scratch/file-state/{key:x}")))
+    }
+
+    fn open(root: &Path, database: bool) -> CoreResult<Self> {
         let cache = env::var_os("XDG_CACHE_HOME")
             .map(PathBuf::from)
             .filter(|path| path.is_absolute())
@@ -189,7 +229,9 @@ impl Scratch {
             parent,
             directory,
         };
-        locks::create_private_database(&fd_path(&scratch.directory).join(DATABASE))?;
+        if database {
+            locks::create_private_database(&fd_path(&scratch.directory).join(DATABASE))?;
+        }
         Ok(scratch)
     }
 

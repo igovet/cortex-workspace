@@ -134,12 +134,12 @@ impl Channel {
         let (_, binding) = read_binding(&anchor, &["12001"], metadata.uid())?;
         let directory = self.bound_directory(home, &project, &binding, &metadata)?;
         let db = directory.join("cortex.sqlite3");
-        let (version, actual) = read_binding(&db, &["12", "13"], metadata.uid())?;
+        let (version, actual) = read_binding(&db, &["12", "13", "14"], metadata.uid())?;
         require(
             actual == binding,
             "store binding differs from the project anchor",
         )?;
-        super::native::register_fixture_store(&db, home, &project, self, version == "13")?;
+        super::native::register_fixture_store(&db, home, &project, self, version != "12")?;
         Ok(db)
     }
 
@@ -234,6 +234,8 @@ mod tests {
         assert!(parse_binding("1129467218\n12001", &["12001"]).is_err());
         assert!(parse_binding(&format!("{live}\n{{}}"), &["12", "13"]).is_err());
         assert!(parse_binding("1129467218\n14\n{}", &["12", "13"]).is_err());
+        assert!(parse_binding("1129467218\n14\n{\"store_id\":\"bound\"}", &["12", "13", "14"]).is_ok());
+        assert!(parse_binding("1129467218\n15\n{}", &["12", "13", "14"]).is_err());
     }
 
     #[test]

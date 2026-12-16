@@ -244,7 +244,7 @@ export function conversationOf(rows: FeedRow[], known: { description: string; an
       const at = recordedInstant(row.recordedAt);
       out.push({ ...position(row), entry: { id: `runtime-verification:${runId}`, kind: "runtime_verification", runId,
         ...(at === undefined ? {} : { at }) } });
-    } else if (row.kind === "system" && row.reason === "worker_refusal" && body) {
+    } else if (row.kind === "system" && body && (row.reason === "worker_refusal" || row.reason === "coordinator_session_recovered")) {
       endText(); endSteps(); leading = false;
       out.push({ ...position(row), entry: { id: `history:${row.historyId}:${row.revision}`, kind: "line", icon: "help", text: body, at: recordedInstant(row.recordedAt) ?? null, rule: false } });
     } else if (row.kind === "system" && body === COMPACTED) {

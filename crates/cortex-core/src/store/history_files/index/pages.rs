@@ -92,6 +92,7 @@ impl Cache {
 pub(super) struct Storage {
     file: File,
     bootstrap: AtomicBool,
+    dirty: AtomicBool,
     cache: Mutex<Cache>,
 }
 impl Storage {
@@ -99,6 +100,7 @@ impl Storage {
         Self {
             file,
             bootstrap: AtomicBool::new(false),
+            dirty: AtomicBool::new(false),
             cache: Mutex::default(),
         }
     }
@@ -136,7 +138,18 @@ impl Storage {
             },
         )
     }
+    /// Make every appended byte durable before SQL publishes a root to it.
+    pub(super) fn sync(&self) -> CoreResult<()> {
+        if self.dirty.swap(false, Ordering::AcqRel) {
+            if let Err(e) = self.file.sync_data() {
+                self.dirty.store(true, Ordering::Release);
+                return Err(e.into());
+            }
+        }
+        Ok(())
+    }
     pub(super) fn write_all_at(&self, bytes: &[u8], offset: u64) -> CoreResult<()> {
+        self.dirty.store(true, Ordering::Release);
         if !self.active() {
             return Ok(self.file.write_all_at(bytes, offset)?);
         }

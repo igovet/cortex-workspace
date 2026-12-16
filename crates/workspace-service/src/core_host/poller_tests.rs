@@ -62,11 +62,11 @@ impl Fixture {
         let subscription = reader
             .subscribe(&snapshot.generation, snapshot.high_watermark)
             .unwrap();
-        let entry = Arc::new(AsyncMutex::new(Some(Entry {
+        let entry = Arc::new(AsyncMutex::new(Some(Arc::new(Entry {
             project: project.to_owned(),
             reader: Arc::new(reader),
             subscription,
-        })));
+        }))));
         (
             store,
             Poller {
@@ -489,6 +489,7 @@ async fn a_blocking_read_cannot_keep_a_removed_poller_alive_or_send_its_drained_
         reader_key(&key),
         Slot {
             entry: Arc::downgrade(&slot),
+            history: Weak::new(),
             running: Some(running),
         },
     );
@@ -536,6 +537,7 @@ async fn a_blocking_read_cannot_keep_a_removed_poller_alive_or_send_its_drained_
         reader_key(&key),
         Slot {
             entry: Arc::downgrade(&new_entry),
+            history: Weak::new(),
             running: Some(running),
         },
     );
@@ -550,4 +552,125 @@ async fn a_blocking_read_cannot_keep_a_removed_poller_alive_or_send_its_drained_
     at_this_tick(|| (old_slot.upgrade().is_none() && new_slot.upgrade().is_none()).then_some(()))
         .await;
     assert!(received.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn history_while_poll_is_blocked_reads_commits_without_consuming_the_delta() {
+    let fixture = Fixture::new();
+    let (events, _) = broadcast::channel(16);
+    let (store, poller) = fixture.start_reader("chat", events.clone());
+    let registry = Arc::new(Registry::default());
+    let registration = registry.registration("chat").unwrap();
+    let mut entry = poller.entry.lock().await;
+    let current = entry.as_ref().unwrap();
+    let (generation, before) = current.reader.stream_position().unwrap();
+    registry.readers.lock().unwrap().slots.insert(
+        reader_key(&poller.key),
+        Slot {
+            entry: Arc::downgrade(&poller.entry),
+            history: Arc::downgrade(current),
+            running: None,
+        },
+    );
+    let root = fixture.0.clone();
+    store.write(|db| {
+        db.execute("INSERT INTO tasks VALUES ('runtime',?,'now')", [root.to_str()])?;
+        db.execute("INSERT INTO runtime_tasks(task_id,state,goal,created_at,updated_at)
+            VALUES ('runtime','EXECUTING','fixture','now','now')", [])?;
+        db.execute("INSERT INTO task_owners VALUES ('runtime','fixture',1,'now')", [])?;
+        db.execute("INSERT INTO acp_host_sessions VALUES ('session',?,'runtime','{}','{}','[]','now',NULL)", [root.to_str()])?;
+        db.execute("UPDATE workspace_tasks SET execution_id='execution' WHERE task_id='task'", [])?;
+        db.execute("INSERT INTO workspace_executions VALUES ('execution','task','runtime','session',1,1,'now')", [])?;
+        db.execute("INSERT INTO host_transcript(session_id,seq,kind,text,created_at)
+            VALUES ('session',0,'agent_message','fixture reply','now')", [])?;
+        Ok(())
+    }).unwrap();
+
+    let read = tokio::task::spawn_blocking(move || {
+        let reply = registry
+            .history(
+                root.clone(),
+                "chat".into(),
+                registration.clone(),
+                events.clone(),
+                |reader| {
+                    reader.history_query(CoreQuery::HistoryTailCompact(Page {
+                        target: "task".into(),
+                        cursor: None,
+                        limit: 10,
+                    }))
+                },
+            )
+            .unwrap();
+        let follow = registry
+            .history(root, "chat".into(), registration, events, |reader| {
+                reader.follow_history(
+                    &workspace_protocol::read::HistoryFollowRequest {
+                        project_id: "chat".into(),
+                        task_id: "task".into(),
+                        execution_id: "execution".into(),
+                        generation: Some(reply.generation.clone()),
+                        cursor: None,
+                        limit: 10,
+                    },
+                    None,
+                )
+            })
+            .unwrap();
+        assert_eq!(follow.through, reply.high_watermark);
+        assert_eq!(follow.generation, reply.generation);
+        assert_eq!(follow.page.items.len(), 1);
+        serde_json::to_value(reply).unwrap()
+    });
+    let reply = timeout(DEADLINE, read).await.unwrap().unwrap();
+    assert_eq!(reply["data"]["value"]["items"][0]["text"], "fixture reply");
+    assert_eq!(reply["generation"], generation);
+    assert_eq!(current.reader.stream_position().unwrap().1, before);
+    let sent = poll(&fixture.0, &poller.key, "chat", &mut entry).unwrap();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["batch"]["throughSequence"], reply["highWatermark"]);
+}
+
+#[test]
+fn history_rejects_a_retired_registration_or_invalidated_reader_before_reply() {
+    for remove in [false, true] {
+        let fixture = Fixture::new();
+        let (events, _) = broadcast::channel(16);
+        let (_store, poller) = fixture.start_reader("chat", events.clone());
+        let registry = Registry::default();
+        let registration = registry.registration("chat").unwrap();
+        let mut entry = poller.entry.blocking_lock();
+        registry.readers.lock().unwrap().slots.insert(
+            reader_key(&poller.key),
+            Slot {
+                entry: Arc::downgrade(&poller.entry),
+                history: Arc::downgrade(entry.as_ref().unwrap()),
+                running: None,
+            },
+        );
+        let result = registry.history(
+            fixture.0.clone(),
+            "chat".into(),
+            registration,
+            events,
+            |reader| {
+                let position = reader.stream_position()?;
+                if remove {
+                    registry.remove("chat");
+                    registry.registration("chat").unwrap();
+                } else {
+                    *entry = None;
+                }
+                Ok(position)
+            },
+        );
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            if remove {
+                "project_inactive"
+            } else {
+                "snapshot_expired"
+            }
+        );
+    }
 }

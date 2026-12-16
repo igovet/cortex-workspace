@@ -1,6 +1,7 @@
 //! Channel-local read coverage and no-follow project file effects.
 use base64::Engine;
 use cortex_core::{
+    access::review_template,
     channels::{self, Credential, Identity},
     lifecycle::{self, waits},
     scheduler::policy,
@@ -72,6 +73,14 @@ pub(super) fn protected(root: &Path, path: &str) -> Option<Protected> {
     }
     crate::native_engine_policy::credential_file(path).then_some(Protected::Credential)
 }
+pub(super) fn review_protected(root: &Path, path: &str) -> bool {
+    match protected(root, path) {
+        Some(Protected::Credential) => !review_template(path),
+        Some(_) => true,
+        None => false,
+    }
+}
+
 thread_local! {
     /// The protected path the runtime admitted for the gateway call running on
     /// this thread (the store's publication lane runs each call to its end).
@@ -740,7 +749,8 @@ pub(super) fn review_read_progress(
     let Some((id, raw)) = packet else {
         return Ok(None);
     };
-    let packet: Value = serde_json::from_str(&raw)?;
+    let mut packet: Value = serde_json::from_str(&raw)?;
+    lifecycle::completion::apply_review_read_policy(&mut packet["packet"]);
     let binding: Option<(i64, String)> = db
         .query_row(
             "SELECT id,payload_json FROM runtime_events WHERE task_id=? AND type='REVIEW_STARTED'
@@ -783,7 +793,11 @@ pub(super) fn review_read_progress(
             .optional()?;
         let Some(raw) = receipt else { continue };
         let receipt: Value = serde_json::from_str(&raw)?;
-        if receipt["sha256"] != file["current_sha256"] || receipt["observed"] != true {
+        if receipt["sha256"] != file["current_sha256"]
+            || receipt["observed"] != true
+            || (lifecycle::completion::property_only_receipt(&receipt)
+                && file["review_content"] != "sensitive_properties")
+        {
             continue;
         }
         // A newly complete line outweighs its formerly partial prefix.
@@ -802,8 +816,6 @@ pub(super) fn review_read_progress(
     Ok(Some((id, bound, covered)))
 }
 
-/// Coordinator file reads are planning evidence. Check the most recent retained
-/// read of each file from this checkout before committing a new proposal.
 #[cfg(test)]
 pub(super) fn changed_plan_inputs(
     db: &rusqlite::Connection,
@@ -812,17 +824,17 @@ pub(super) fn changed_plan_inputs(
     actor: &str,
     binding: Option<&Value>,
 ) -> CoreResult<Vec<String>> {
-    Ok(
-        observe_plan_inputs(plan_receipts(db, task, actor)?, root, binding)?
-            .changed
-            .into_iter()
-            .map(|(path, _)| path)
-            .collect(),
-    )
+    let snapshot = plan_snapshot(db, task, actor, &PlanScope::default(), binding)?;
+    Ok(scan_plan_inputs(&snapshot, root)?
+        .1
+        .into_iter()
+        .map(|(path, _)| path)
+        .collect())
 }
 
 #[derive(PartialEq)]
 struct PlanReceipt {
+    path: String,
     row: i64,
     actor: String,
     key: String,
@@ -831,9 +843,105 @@ struct PlanReceipt {
 }
 
 pub(super) struct PlanInputs {
-    receipts: Vec<PlanReceipt>,
+    snapshot: PlanSnapshot,
+    scope: PlanScope,
+    binding: Option<Value>,
     entries: Vec<(String, EntryStamp)>,
     changed: Vec<(String, &'static str)>,
+}
+
+#[derive(Default)]
+struct PlanScope {
+    paths: std::collections::BTreeSet<String>,
+    scopes: std::collections::BTreeSet<String>,
+}
+
+impl PlanScope {
+    fn from_plan(plan: &Value) -> Self {
+        let mut scope = Self::default();
+        for node in plan["tasks"].as_array().into_iter().flatten() {
+            for entry in node["scope"].as_array().into_iter().flatten() {
+                if let Some(path) = entry
+                    .as_str()
+                    .filter(|path| !matches!(*path, "." | "**" | "**/*") && safe(path).is_ok())
+                {
+                    scope.scopes.insert(path.to_owned());
+                }
+            }
+            for entry in node["context"]["files"].as_array().into_iter().flatten() {
+                if let Some(path) = entry["path"].as_str().filter(|path| safe(path).is_ok()) {
+                    scope.paths.insert(path.to_owned());
+                }
+            }
+        }
+        // The verification contract remains literal argv. A path argument is
+        // an exact reference, including common --option=path and ./path forms.
+        for command in plan["verification"].as_array().into_iter().flatten() {
+            for arg in command
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+            {
+                let path = if arg.starts_with("--") {
+                    let Some((_, value)) = arg.split_once('=') else {
+                        continue;
+                    };
+                    value
+                } else {
+                    arg
+                };
+                let path = path
+                    .strip_prefix("./")
+                    .unwrap_or(path)
+                    .trim_end_matches('/');
+                if path != "." && safe(path).is_ok() {
+                    scope.paths.insert(path.to_owned());
+                }
+            }
+        }
+        scope
+    }
+
+    fn covers(&self, path: &str) -> bool {
+        self.paths.contains(path)
+            || self
+                .scopes
+                .iter()
+                .any(|scope| cortex_core::scheduler::policy::scope_covers(scope, path))
+    }
+
+    fn candidate_paths(&self, exact_keys: &std::collections::BTreeMap<String, &str>) -> String {
+        let prefixes: std::collections::BTreeSet<_> = self
+            .scopes
+            .iter()
+            .map(|scope| {
+                let end = scope.find(['*', '?']).unwrap_or(scope.len());
+                &scope[..end]
+            })
+            .collect();
+        json!({"paths": self.paths, "prefixes": prefixes, "keys": exact_keys.keys().collect::<Vec<_>>()}).to_string()
+    }
+}
+
+#[derive(PartialEq)]
+struct PlanSnapshot {
+    revision: i64,
+    state: String,
+    turn: Option<(i64, String)>,
+    receipts: Vec<PlanReceipt>,
+}
+
+fn last_planning_turn(
+    db: &rusqlite::Connection,
+    task: &str,
+    actor: &str,
+) -> CoreResult<Option<(i64, String)>> {
+    Ok(db.query_row(
+        "SELECT id,created_at FROM runtime_events WHERE task_id=? AND type='NATIVE_TURN_SETTLED'
+         AND json_extract(payload_json,'$.channel_id')=? ORDER BY id DESC LIMIT 1",
+        (task, actor), |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional()?)
 }
 
 #[derive(PartialEq)]
@@ -857,7 +965,9 @@ pub(super) async fn prepare_plan_inputs(
     root: std::path::PathBuf,
     binding: Option<Value>,
     key: String,
+    plan: &Value,
 ) -> CoreResult<Option<(Identity, PlanInputs)>> {
+    let scope = PlanScope::from_plan(plan);
     let snapshot = executor.read(move |db| {
         let actor = &credential.channel_id;
         let i = channels::authenticate(db, actor, credential.secret(), true)?;
@@ -872,76 +982,156 @@ pub(super) async fn prepare_plan_inputs(
         if replay {
             return Ok(None);
         }
-        let receipts = plan_receipts(db, &i.task, actor)?;
-        Ok(Some((i, receipts)))
+        let snapshot = plan_snapshot(db, &i.task, actor, &scope, binding.as_ref())?;
+        Ok(Some((i, snapshot, scope, binding)))
     })?
     .await
     .map_err(|_| CoreError::Refused("native_host_closed"))??;
-    let Some((identity, receipts)) = snapshot else {
+    let Some((identity, snapshot, scope, binding)) = snapshot else {
         return Ok(None);
     };
     tokio::task::spawn_blocking(move || {
-        let inputs = observe_plan_inputs(receipts, &root, binding.as_ref())?;
+        let (entries, changed) = scan_plan_inputs(&snapshot, &root)?;
+        let inputs = PlanInputs {
+            snapshot,
+            scope,
+            binding,
+            entries,
+            changed,
+        };
         Ok(Some((identity, inputs)))
     })
     .await
     .map_err(|_| CoreError::Refused("native_host_closed"))?
 }
 
-fn plan_receipts(
+fn plan_snapshot(
     db: &rusqlite::Connection,
     task: &str,
     actor: &str,
-) -> CoreResult<Vec<PlanReceipt>> {
+    scope: &PlanScope,
+    binding: Option<&Value>,
+) -> CoreResult<PlanSnapshot> {
+    let (revision, state) = db.query_row(
+        "SELECT revision,state FROM runtime_tasks WHERE task_id=?",
+        [task],
+        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+    )?;
+    let turn = last_planning_turn(db, task, actor)?;
+    let turn_id = turn.as_ref().map_or(0, |(id, _)| *id);
+    let settled_at = turn.as_ref().map(|(_, at)| at.as_str());
     let mut query = db.prepare(
-            "SELECT r.request_key,r.digest,r.result_json,r.rowid,r.actor FROM trusted_channels c
+            "WITH candidates AS (
+             SELECT r.request_key,r.digest,r.result_json,r.rowid,r.actor,c.issued_at,
+               (c.role='coordinator' AND c.channel_id=?2 AND CASE
+                 WHEN json_type(r.result_json,'$.planning_turn')='integer'
+                   THEN json_extract(r.result_json,'$.planning_turn')>=?4
+                 WHEN json_type(r.result_json,'$.planning_turn') IS NOT NULL THEN 1
+                 ELSE coalesce(julianday(json_extract(r.result_json,'$.observed_at'))>=julianday(?5),1)
+               END) AS fresh,
+               (c.role='worker' AND n.revision=?3) AS planner
+             FROM trusted_channels c
              JOIN runtime_requests r ON r.task_id=c.task_id AND r.actor=c.channel_id
+             LEFT JOIN delegation_provisioning p ON c.role='worker' AND p.task_id=c.task_id
+               AND p.channel_id=c.channel_id AND p.attempt_id=c.attempt_id
+               AND p.owner_epoch=c.owner_epoch AND p.idempotency_key=c.assignment_id
+             LEFT JOIN runtime_nodes n ON n.task_id=p.task_id AND n.assignment_ref=c.assignment_id
+               AND p.role_id=n.role AND n.stage='execution' AND n.status='completed'
+               AND n.result_json IS NOT NULL
              WHERE c.task_id=?1 AND r.operation='native_file_read'
                AND (c.role='coordinator' OR (c.role='worker'
                  AND json_extract(r.result_json,'$.planning_observation')=1
-                 AND EXISTS(SELECT 1 FROM runtime_nodes n JOIN delegation_provisioning p
-                   ON p.task_id=n.task_id AND p.idempotency_key=n.assignment_ref
-                   WHERE n.task_id=c.task_id AND n.assignment_ref=c.assignment_id
-                     AND p.channel_id=c.channel_id AND p.attempt_id=c.attempt_id
-                     AND p.owner_epoch=c.owner_epoch AND p.role_id=n.role
-                     AND n.stage='execution' AND n.status='completed' AND n.result_json IS NOT NULL)))
-             ORDER BY coalesce(json_extract(r.result_json,'$.observed_at'),c.issued_at) DESC,
-                      (r.actor=?2) DESC,c.issued_at DESC,r.rowid DESC",
+                 AND n.node_id IS NOT NULL)))
+             SELECT request_key,digest,result_json,rowid,actor,fresh,coalesce(planner,0)
+             FROM candidates
+             WHERE fresh OR planner
+                OR json_extract(result_json,'$.path') IN (SELECT value FROM json_each(?6,'$.paths'))
+                OR request_key IN (SELECT value FROM json_each(?6,'$.keys'))
+                OR EXISTS(SELECT 1 FROM json_each(?6,'$.prefixes')
+                     WHERE substr(json_extract(result_json,'$.path'),1,length(value))=value
+                        OR value='')
+             ORDER BY fresh DESC,coalesce(planner,0) DESC,
+                      coalesce(json_extract(result_json,'$.observed_at'),issued_at) DESC,
+                      (actor=?2) DESC,issued_at DESC,rowid DESC",
         )?;
-    let receipts = query.query_map((task, actor), |r| {
-        Ok(PlanReceipt {
-            key: r.get(0)?,
-            hash: r.get(1)?,
-            raw: r.get(2)?,
-            row: r.get(3)?,
-            actor: r.get(4)?,
-        })
-    })?;
-    Ok(receipts.collect::<Result<_, _>>()?)
-}
-
-fn observe_plan_inputs(
-    receipts: Vec<PlanReceipt>,
-    root: &Path,
-    binding: Option<&Value>,
-) -> CoreResult<PlanInputs> {
-    const REHASH_BYTES: u64 = 512 * 1024 * 1024;
-    let mut entries = Vec::new();
+    let exact_keys = scope
+        .paths
+        .iter()
+        .chain(
+            scope
+                .scopes
+                .iter()
+                .filter(|path| !path.contains(['*', '?'])),
+        )
+        .map(|path| (coverage_key(path), path.as_str()))
+        .collect();
+    let paths = scope.candidate_paths(&exact_keys);
+    let mut candidates = query.query((task, actor, revision, turn_id, settled_at, paths))?;
+    let mut receipts = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    let mut changed = Vec::new();
-    let mut remaining_bytes = REHASH_BYTES;
-    for PlanReceipt { key, hash, raw, .. } in &receipts {
-        let receipt: Value = serde_json::from_str(raw)?;
-        if receipt.get("checkout") != binding || !seen.insert(key.clone()) {
+    while let Some(row) = candidates.next()? {
+        let raw: String = row.get(2)?;
+        let receipt: Value = serde_json::from_str(&raw)?;
+        if receipt.get("checkout") != binding {
             continue;
         }
-        // Older receipts intentionally stored only a hash of the path.
-        let Some(path) = receipt["path"].as_str() else {
+        let key: String = row.get(0)?;
+        let fresh: bool = row.get(5)?;
+        let planner: bool = row.get(6)?;
+        // A declared exact path can also name an older hash-only receipt.
+        let Some(path) = receipt["path"]
+            .as_str()
+            .or_else(|| exact_keys.get(&key).copied())
+        else {
+            if (fresh || planner) && receipt["planning_observation"] == true {
+                return Err(CoreError::Refused("plan_inputs_snapshot_changed"));
+            }
             continue;
         };
-        if coverage_key(path) != *key {
+        if !(fresh || planner || scope.covers(path)) {
             continue;
         }
+        if coverage_key(path) != key
+            || safe(path).is_err()
+            || (fresh
+                && receipt
+                    .get("planning_turn")
+                    .is_some_and(|bound| bound.as_i64() != Some(turn_id)))
+        {
+            return Err(CoreError::Refused("plan_inputs_snapshot_changed"));
+        }
+        if seen.insert(key.clone()) {
+            receipts.push(PlanReceipt {
+                path: path.to_owned(),
+                key,
+                hash: row.get(1)?,
+                raw,
+                row: row.get(3)?,
+                actor: row.get(4)?,
+            });
+        }
+    }
+    Ok(PlanSnapshot {
+        revision,
+        state,
+        turn,
+        receipts,
+    })
+}
+
+fn scan_plan_inputs(
+    snapshot: &PlanSnapshot,
+    root: &Path,
+) -> CoreResult<(Vec<(String, EntryStamp)>, Vec<(String, &'static str)>)> {
+    const REHASH_BYTES: u64 = 512 * 1024 * 1024;
+    let mut entries = Vec::new();
+    let mut changed = Vec::new();
+    let mut remaining_bytes = REHASH_BYTES;
+    for PlanReceipt {
+        path, hash, raw, ..
+    } in &snapshot.receipts
+    {
+        let receipt: Value = serde_json::from_str(raw)?;
         let current = plan_entry_metadata(root, path);
         entries.push((path.to_owned(), entry_stamp(&current)));
         if let Some(reason) = plan_input_change(
@@ -957,11 +1147,7 @@ fn observe_plan_inputs(
         }
     }
     changed.sort();
-    Ok(PlanInputs {
-        receipts,
-        entries,
-        changed,
-    })
+    Ok((entries, changed))
 }
 
 #[cfg(test)]
@@ -1135,7 +1321,8 @@ pub(super) fn commit_plan_inputs(
     let task = &identity.task;
     let (expected, inputs) = prepared.ok_or(CoreError::Refused("plan_inputs_snapshot_changed"))?;
     if &expected != identity
-        || inputs.receipts != plan_receipts(db, task, actor)?
+        || inputs.snapshot
+            != plan_snapshot(db, task, actor, &inputs.scope, inputs.binding.as_ref())?
         || inputs
             .entries
             .iter()
@@ -1197,7 +1384,7 @@ fn stale_plan_inputs_reply(mut stale: Vec<(String, &'static str)>) -> (Vec<Strin
     let batches = cortex_core::recovery_context::plan_input_read_batches(&paths);
     let mut value = json!({"code":"plan_inputs_changed","recorded":false,"paths":paths,"total":total,
         "read_batches":batches,"more_paths_not_listed":total - paths.len(),
-        "message":"The proposal's previously read files have changed or cannot be observed. Read every listed path (send each read_batches entry as the arguments of read_batch, or call project_read per path) and revise the proposal before submitting it again; a submission without those reads is refused again."});
+        "message":"The proposal uses observations that have changed or cannot be confirmed. Read the listed paths with read_batch using read_batches, or with project_read. Keep the existing proposal and update only the parts affected by the new observations before resubmitting."});
     if !directories.is_empty() {
         value["directories"] = json!(directories);
         value["directory_message"] = json!("Each entry of directories is a directory whose planning observation no longer holds. directory_listing_changed: its visible entries now differ from the listing you read (an entry was added, removed or renamed), so read it again and revise the plan for those entries. directory_listing_unbound: your read predates listing-bound observations and the directory's metadata changed; one fresh read binds its listing. not_a_directory or directory_unobservable: the path is gone, is no longer a directory or cannot be read. A metadata-only change (modification time) with the same visible entries never makes a directory stale.");
@@ -1214,7 +1401,11 @@ fn coverage(
     binding: Option<&Value>,
 ) -> CoreResult<Value> {
     Ok(read_state(store, i, c, path, binding)?
-        .filter(|v| v["sha256"] == hash)
+        .filter(|v| {
+            v["sha256"] == hash
+                && !(i.stage.as_deref() == Some("review")
+                    && lifecycle::completion::property_only_receipt(v))
+        })
         .unwrap_or(json!({"sha256":hash,"lines":[],"complete":false})))
 }
 pub(super) fn read_state(
@@ -1322,7 +1513,8 @@ fn record_coverage(
     verify: impl FnOnce() -> CoreResult<()>,
 ) -> CoreResult<()> {
     let mut v = v.clone();
-    if planning_observation(i) {
+    let planning = planning_observation(i);
+    if planning {
         v["path"] = json!(path);
         v["planning_observation"] = json!(true);
         v["observed_at"] = json!(cortex_core::now());
@@ -1335,6 +1527,10 @@ fn record_coverage(
         let current = channels::authenticate(db, &c.channel_id, c.secret(), true)?;
         if &current != i {
             return Err(CoreError::Refused("channel_identity_changed"));
+        }
+        if planning && i.role == "coordinator" {
+            v["planning_turn"] =
+                json!(last_planning_turn(db, &i.task, &c.channel_id)?.map_or(0, |(id, _)| id));
         }
         verify()?;
         db.execute("INSERT INTO runtime_requests VALUES (?,?,?,'native_file_read',?,?) ON CONFLICT(task_id,actor,request_key) DO UPDATE SET digest=excluded.digest,result_json=excluded.result_json WHERE operation='native_file_read'",
@@ -1688,17 +1884,16 @@ fn read_at(
 ) -> CoreResult<Value> {
     let path = text(args, "path")?;
     safe(path)?;
-    if i.stage.as_deref() == Some("review")
-        && crate::native_engine_policy::credential_file(path)
-        && args["metadata_only"] != true
-    {
+    let credential = crate::native_engine_policy::credential_file(path)
+        && !(i.stage.as_deref() == Some("review") && review_template(path));
+    if i.stage.as_deref() == Some("review") && credential && args["metadata_only"] != true {
         return Err(CoreError::Refused("credential_review_metadata_required"));
     }
     // Credential files can participate in review without exposing their bytes.
     // The caller may request a property-only observation; the receipt is still
     // bound to the exact file hash, but contains names and boolean state only.
     if args["metadata_only"] == true {
-        if !crate::native_engine_policy::credential_file(path) {
+        if !credential {
             return Err(CoreError::Refused("metadata_only_requires_credential_file"));
         }
         let folder = open_project_root(root)?;
@@ -1926,11 +2121,13 @@ fn read_streamed(
         Err(e) => return Err(e),
     };
     let m = file.metadata()?;
-    if !m.is_file() {
+    let template = i.stage.as_deref() == Some("review") && review_template(path);
+    if !m.is_file() || (template && m.nlink() != 1) {
         return Err(CoreError::Refused("regular_unlinked_file_required"));
     }
     let head = stream::head(&file)?;
-    if mime(&head).is_some() || is_pdf(&head) {
+    // Keep template reads on this single checked descriptor, including non-text data.
+    if !template && (mime(&head).is_some() || is_pdf(&head)) {
         return Ok(None);
     }
     let identity = file_identity(&m);
@@ -2207,7 +2404,19 @@ fn render_text_page(
                 .iter()
                 .find(|p| p["page"] == page_key && p["context"] == json!(context))
         }) {
-            verify()?;
+            if i.role == "coordinator"
+                && store.read(|db| {
+                    let turn =
+                        last_planning_turn(db, &i.task, &c.channel_id)?.map_or(0, |(id, _)| id);
+                    Ok(state["planning_turn"].as_i64() != Some(turn))
+                })?
+            {
+                // This reply confirms the same bytes in the new turn even
+                // though its body was already delivered in the same context.
+                save_verified_coverage(store, i, c, path, &state, binding, &verify)?;
+            } else {
+                verify()?;
+            }
             let at = prior["at"].as_str().unwrap_or_default();
             let lines = prior["lines"].as_u64().unwrap_or(0);
             let complete = state["complete"] == true;
@@ -2961,6 +3170,85 @@ mod long_line_tests {
     }
 
     #[test]
+    fn review_env_example_is_ordinary_text_only_for_the_exact_template() {
+        let (f, store, i, c) = reviewer();
+        fs::create_dir(f.0.join("app")).unwrap();
+        let template = "HOST=localhost\nPORT=8080\n";
+        let sha = digest(template.as_bytes());
+        for (path, batched) in [(".env.example", false), ("app/.env.example", true)] {
+            fs::write(f.0.join(path), template).unwrap();
+            assert_eq!(protected(&f.0, path), Some(Protected::Credential));
+            assert!(!review_protected(&f.0, path));
+            let mut packet = json!({"changed_files":{"required":1,"files":[{
+                "path":path,"required":true,"change":"added","current_sha256":sha,
+                "review_content":"sensitive_properties"
+            }]}});
+            assert_eq!(
+                add_review_lines(&f.0, None, &mut packet),
+                Some(template.len())
+            );
+            assert!(packet["changed_files"]["files"][0]["review_content"].is_null());
+            assert_eq!(
+                read(
+                    &store,
+                    &i,
+                    &c,
+                    &json!({"path":path,"metadata_only":true}),
+                    batched
+                )
+                .unwrap_err()
+                .code(),
+                "metadata_only_requires_credential_file"
+            );
+            save_read_coverage(
+                &store,
+                &i,
+                &c,
+                path,
+                &json!({"sha256":sha,"complete":true,"metadata_only":true}),
+                None,
+            )
+            .unwrap();
+            let first = read(&store, &i, &c, &json!({"path":path,"limit":1}), batched).unwrap();
+            assert!(first["structuredContent"]["content"]
+                .as_str()
+                .unwrap()
+                .contains("HOST=localhost"));
+            assert_eq!(first["structuredContent"]["read_coverage_complete"], false);
+            read(&store, &i, &c, &json!({"path":path,"offset":2}), batched).unwrap();
+            let receipt = read_state(&store, &i, &c, path, None).unwrap().unwrap();
+            assert_eq!(receipt["sha256"], sha);
+            assert_eq!(receipt["complete"], true);
+            assert!(!completion::property_only_receipt(&receipt));
+        }
+        for path in [
+            ".env",
+            ".ENV.EXAMPLE",
+            "app/.env.example.local",
+            ".env.example.bak",
+            "app/.env.local",
+            ".env/.env.example",
+            "app/credentials.json",
+        ] {
+            assert!(review_protected(&f.0, path));
+            assert_eq!(
+                read(&store, &i, &c, &json!({"path":path}), true)
+                    .unwrap_err()
+                    .code(),
+                "credential_review_metadata_required"
+            );
+        }
+        fs::write(f.0.join(".env"), "PORT=1234").unwrap();
+        let alias = f.0.join("app/.env.example");
+        fs::remove_file(&alias).unwrap();
+        fs::hard_link(f.0.join(".env"), &alias).unwrap();
+        assert!(read(&store, &i, &c, &json!({"path":"app/.env.example"}), false).is_err());
+        fs::remove_file(&alias).unwrap();
+        std::os::unix::fs::symlink("../.env", &alias).unwrap();
+        assert!(read(&store, &i, &c, &json!({"path":"app/.env.example"}), true).is_err());
+    }
+
+    #[test]
     fn metadata_only_credential_read_is_redacted_and_size_bound() {
         let (f, store, i, c) = reviewer();
         fs::write(
@@ -3374,17 +3662,23 @@ mod long_line_tests {
             .expect("permission receipt stalled behind unrelated history")
             .unwrap()
             .unwrap();
-        let recorded = executor.read(move |db| Ok(db.query_row(
-            "SELECT host_outcome FROM permission_receipts WHERE task_id=? AND attempt_id=? AND tool_call_ref='permission-request'",
-            (&identity.task, &identity.attempt), |row| row.get::<_, String>(0),
-        )?)).unwrap();
+        let recorded = executor
+            .tool_read(credential.clone(), |store, _, identity| {
+                store.permission_receipt_outcome(
+                    &identity.task,
+                    &identity.attempt,
+                    "permission-request",
+                )
+            })
+            .unwrap();
         assert_eq!(
             runtime
                 .block_on(async { tokio::time::timeout(limit, recorded).await })
                 .expect("permission receipt readback stalled")
                 .unwrap()
-                .unwrap(),
-            "reject_once"
+                .unwrap()
+                .as_deref(),
+            Some("reject_once")
         );
         drop(lock);
         let channel = credential.channel_id.clone();
@@ -3398,7 +3692,7 @@ mod long_line_tests {
             .unwrap();
         let stale = executor
             .tool_read(credential, |_, _, _| -> CoreResult<()> {
-                panic!("revoked channel reached delivery")
+                panic!("revoked channel reached receipt readback")
             })
             .unwrap();
         revoke.blocking_recv().unwrap().unwrap();
@@ -3474,8 +3768,8 @@ mod long_line_tests {
         actor: &str,
         binding: Option<&Value>,
     ) -> CoreResult<Option<Value>> {
-        let inputs = observe_plan_inputs(plan_receipts(db, task, actor)?, root, binding)?;
-        settle_plan_inputs(db, task, inputs.changed)
+        let snapshot = plan_snapshot(db, task, actor, &PlanScope::default(), binding)?;
+        settle_plan_inputs(db, task, scan_plan_inputs(&snapshot, root)?.1)
     }
 
     #[test]
@@ -3491,12 +3785,22 @@ mod long_line_tests {
         fs::remove_file(&file).unwrap();
         fs::write(&file, "same").unwrap();
         let prepare = || {
-            let receipts = store
-                .read(|db| plan_receipts(db, &i.task, &c.channel_id))
+            let scope = PlanScope::default();
+            let snapshot = store
+                .read(|db| plan_snapshot(db, &i.task, &c.channel_id, &scope, None))
                 .unwrap();
-            let inputs = observe_plan_inputs(receipts, &f.0, None).unwrap();
-            assert!(inputs.changed.is_empty());
-            Some((i.clone(), inputs))
+            let (entries, changed) = scan_plan_inputs(&snapshot, &f.0).unwrap();
+            assert!(changed.is_empty());
+            Some((
+                i.clone(),
+                PlanInputs {
+                    snapshot,
+                    scope,
+                    binding: None,
+                    entries,
+                    changed,
+                },
+            ))
         };
         let commit =
             |inputs| store.write(|db| commit_plan_inputs(db, &f.0, &i, &c.channel_id, inputs));
@@ -3528,6 +3832,99 @@ mod long_line_tests {
             commit(inputs).unwrap_err().code(),
             "plan_inputs_snapshot_changed"
         );
+    }
+
+    #[test]
+    fn plan_inputs_skip_old_unrelated_listings_and_keep_explicit_or_fresh_reads() {
+        let (f, store, identity, coordinator) = planner();
+        let scratch = ".workspace-build/web-dev-evidence";
+        fs::create_dir_all(f.0.join(scratch)).unwrap();
+        fs::write(f.0.join(scratch).join("initial"), "old evidence").unwrap();
+        fs::write(f.0.join("file.txt"), "before").unwrap();
+        page(&store, &identity, &coordinator, json!({"path":scratch}));
+        page(&store, &identity, &coordinator, json!({"path":"file.txt"}));
+        let settle = || {
+            store
+                .write(|db| {
+                    lifecycle::event_tx(
+                        db,
+                        "t",
+                        "NATIVE_TURN_SETTLED",
+                        json!({"channel_id":coordinator.channel_id,"stop_reason":"end_turn"}),
+                    )
+                })
+                .unwrap()
+        };
+        let turn = settle();
+        fs::write(f.0.join(scratch).join("new"), "new evidence").unwrap();
+        let checks = |plan: Value| {
+            store
+                .read(|db| {
+                    let scope = PlanScope::from_plan(&plan);
+                    let snapshot = plan_snapshot(db, "t", &coordinator.channel_id, &scope, None)?;
+                    Ok(scan_plan_inputs(&snapshot, &f.0)?.1)
+                })
+                .unwrap()
+        };
+        let broad = json!({"tasks":[{"scope":[".","**"]}],"verification":[["cargo","test"]]});
+        assert!(checks(broad.clone()).is_empty());
+        for plan in [
+            json!({"tasks":[{"scope":[".workspace-build"]}]}),
+            json!({"tasks":[{"scope":["."],"context":{"files":[{"path":scratch}]}}]}),
+            json!({"verification":[["check","--input=./.workspace-build/web-dev-evidence"]]}),
+        ] {
+            assert_eq!(
+                checks(plan),
+                [(scratch.to_owned(), "directory_listing_changed")]
+            );
+        }
+
+        assert_eq!(
+            page(&store, &identity, &coordinator, json!({"path":"file.txt"}))["unchanged"],
+            true
+        );
+        assert_eq!(
+            read_state(&store, &identity, &coordinator, "file.txt", None)
+                .unwrap()
+                .unwrap()["planning_turn"],
+            turn
+        );
+        fs::write(f.0.join("file.txt"), "modified").unwrap();
+        assert_eq!(checks(broad.clone()), [("file.txt".into(), "changed")]);
+        page(&store, &identity, &coordinator, json!({"path":"file.txt"}));
+        page(&store, &identity, &coordinator, json!({"path":scratch}));
+        fs::write(f.0.join(scratch).join("newer"), "newer evidence").unwrap();
+        assert_eq!(
+            checks(broad.clone()),
+            [(scratch.to_owned(), "directory_listing_changed")]
+        );
+
+        let scope = PlanScope::from_plan(&broad);
+        settle();
+        let snapshot = store
+            .read(|db| plan_snapshot(db, "t", &coordinator.channel_id, &scope, None))
+            .unwrap();
+        assert!(snapshot.receipts.is_empty());
+        let inputs = PlanInputs {
+            snapshot,
+            scope,
+            binding: None,
+            entries: Vec::new(),
+            changed: Vec::new(),
+        };
+        settle();
+        let error = store
+            .write(|db| {
+                commit_plan_inputs(
+                    db,
+                    &f.0,
+                    &identity,
+                    &coordinator.channel_id,
+                    Some((identity.clone(), inputs)),
+                )
+            })
+            .unwrap_err();
+        assert_eq!(error.code(), "plan_inputs_snapshot_changed");
     }
 
     #[test]
@@ -3569,9 +3966,17 @@ mod long_line_tests {
             .write(|db| channels::revoke_tx(db, &old.channel_id))
             .unwrap();
         let new = coordinator();
+        let scope = PlanScope::from_plan(&json!({"tasks":[{"scope":["input.txt","missing.txt"]}]}));
         let changed = || {
             store
-                .read(|db| changed_plan_inputs(db, &f.0, "t", &new.channel_id, None))
+                .read(|db| {
+                    let snapshot = plan_snapshot(db, "t", &new.channel_id, &scope, None)?;
+                    Ok(scan_plan_inputs(&snapshot, &f.0)?
+                        .1
+                        .into_iter()
+                        .map(|(path, _)| path)
+                        .collect::<Vec<_>>())
+                })
                 .unwrap()
         };
         fs::write(f.0.join("unrelated.txt"), "elsewhere").unwrap();
@@ -3591,7 +3996,10 @@ mod long_line_tests {
         assert_eq!(batch[1]["arguments"]["path"], "missing.txt");
         let refuse = |c: &Credential| {
             store
-                .write(|db| plan_inputs_refusal(db, &f.0, "t", &c.channel_id, None))
+                .write(|db| {
+                    let snapshot = plan_snapshot(db, "t", &c.channel_id, &scope, None)?;
+                    settle_plan_inputs(db, "t", scan_plan_inputs(&snapshot, &f.0)?.1)
+                })
                 .unwrap()
         };
         assert!(refuse(&new).is_some());
@@ -3868,12 +4276,12 @@ mod long_line_tests {
         }
         fs::write(fixture.0.join("src/input"), "after").unwrap();
         fs::write(fixture.0.join("src/added"), "new entry").unwrap();
-        let read_inputs = || {
+        let read_inputs = |actor: &str| {
             store
-                .read(|db| changed_plan_inputs(db, &fixture.0, "t", "planner", None))
+                .read(|db| changed_plan_inputs(db, &fixture.0, "t", actor, None))
                 .unwrap()
         };
-        assert!(read_inputs().is_empty());
+        assert!(read_inputs("planner").is_empty());
         store
             .write(|db| {
                 db.execute(
@@ -3884,7 +4292,7 @@ mod long_line_tests {
                 Ok(())
             })
             .unwrap();
-        assert_eq!(read_inputs(), ["src", "src/input"]);
+        assert_eq!(read_inputs("planner"), ["src", "src/input"]);
 
         let coordinator = store
             .write(|db| {
@@ -3907,9 +4315,27 @@ mod long_line_tests {
             })
             .unwrap();
         page(&store, &identity, &coordinator, json!({"path":"src/input"}));
-        assert_eq!(read_inputs(), ["src"]);
+        assert_eq!(read_inputs(&coordinator.channel_id), ["src"]);
         page(&store, &identity, &coordinator, json!({"path":"src"}));
-        assert!(read_inputs().is_empty());
+        assert!(read_inputs(&coordinator.channel_id).is_empty());
+
+        store
+            .write(|db| {
+                db.execute("UPDATE runtime_tasks SET revision=2 WHERE task_id='t'", [])?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(read_inputs("another-planning-channel").is_empty());
+        let declared = PlanScope::from_plan(&json!({"tasks":[{"scope":["src"]}]}));
+        let stale = store
+            .read(|db| {
+                let snapshot = plan_snapshot(db, "t", "another-planning-channel", &declared, None)?;
+                // Both paths retain their observed identities when the next
+                // proposal explicitly places them in scope.
+                Ok(snapshot.receipts.len())
+            })
+            .unwrap();
+        assert_eq!(stale, 2);
     }
     /// Follows next_offset/next_column from `(offset, column)` to the end of the
     /// file: the raw text returned, the page count and the last page.
@@ -4665,14 +5091,14 @@ mod recovery_tests {
     }
 }
 pub(super) fn recover_files(store: &Store) -> CoreResult<()> {
-    let rows = store.read(|db| {
-        Ok(db.prepare("SELECT task_id,actor,request_key,result_json FROM runtime_requests
-            WHERE operation IN ('project_write','project_edit') AND json_extract(result_json,'$.complete') IS NOT 1")?
-            .query_map([], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?)))?
-            .collect::<Result<Vec<_>,_>>()?)
-    })?;
-    for (task, actor, key, raw) in rows {
-        reconcile_file(store, &task, &actor, &key, &serde_json::from_str(&raw)?)?;
+    for row in store.pending_file_edits()? {
+        reconcile_file(
+            store,
+            &row.task,
+            &row.actor,
+            &row.request,
+            &serde_json::from_str(&row.result)?,
+        )?;
     }
     Ok(())
 }
@@ -5846,6 +6272,7 @@ pub(super) fn rebound_review_lines(
     base: Option<&str>,
     packet: &mut Value,
 ) -> Result<Option<usize>, ()> {
+    lifecycle::completion::apply_review_read_policy(packet);
     review_lines(root, base, packet, ReviewMode::Refresh)
 }
 
@@ -5991,7 +6418,7 @@ fn review_lines(
         // Never ask a reviewer to read credential bytes. A `.env` (or other
         // credential file recognized by the gateway policy) is covered only by
         // the explicit `project_read(metadata_only: true)` receipt.
-        if crate::native_engine_policy::credential_file(&path) {
+        if crate::native_engine_policy::credential_file(&path) && !review_template(&path) {
             if task_file {
                 observed = None;
             }
@@ -6074,7 +6501,7 @@ fn review_lines(
         changed.remove("review_content_guidance");
         let mut guidance = Vec::new();
         if has_sensitive {
-            guidance.push("Credential files such as .env are not sent to reviewers. Use project_read with metadata_only: true (and optional property_names) to record a hash-bound property-only receipt. It returns property names and presence only, never values. If the required properties cannot be checked, keep the limitation unverified.");
+            guidance.push("Read files named exactly .env.example as ordinary text. For sensitive_properties files such as .env, values are withheld. Use project_read with metadata_only: true (and optional property_names) to record a hash-bound property-only receipt. It returns property names and presence only, never values. If the required properties cannot be checked, keep the limitation unverified.");
         }
         if bulk {
             guidance.push("A file with review_content bulk is not required reading. Read what you need of it. Unless you read it completely, an approval discloses it as not reviewed in full.");

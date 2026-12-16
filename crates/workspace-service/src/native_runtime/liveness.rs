@@ -192,20 +192,23 @@ impl Runtime {
             return Ok(false);
         };
         // A driver can be installed while the lane was awaited.
-        if self.driven(task).await {
+        if self.driven(task).await
+            || self.busy(task).await
+            || self.archive_fenced(task, true).await?
+        {
             return Ok(false);
         }
         let (t, now) = (task.to_owned(), unix_seconds());
+        let checked_owner = owner.clone();
         let recovery = self
             .host
             .executor
             .write(move |db| {
-                cortex_core::ownership::check_tx(db, &t, &owner)?;
+                cortex_core::ownership::check_tx(db, &t, &checked_owner)?;
                 liveness::recover_tx(db, &t, now)
             })?
             .await
             .map_err(|_| CoreError::Refused("native_host_closed"))??;
-        drop(serial);
         let Some(recovery) = recovery else {
             return Ok(false);
         };
@@ -216,8 +219,23 @@ impl Runtime {
         );
         // The technical stop is owed a coordinator continuation: launch it now, not on
         // some later wake. Its own backoff (`follow_continuation`) spaces failed starts.
-        if recovery["stop_refused"].is_null() {
-            self.follow_continuation(task.to_owned()).await;
+        match recovery["action"].as_str() {
+            Some("resume_driver") => self.resume_task(task.to_owned(), owner).await?,
+            Some("continue") => {
+                let route = self.coordinator_route(task, None).await?;
+                self.continue_automatically(
+                    task.to_owned(),
+                    owner,
+                    "Continue from the retained task state.".to_owned(),
+                    route,
+                )
+                .await?;
+            }
+            _ if recovery["stop_refused"].is_null() => {
+                drop(serial);
+                self.follow_continuation(task.to_owned()).await;
+            }
+            _ => {}
         }
         Ok(true)
     }

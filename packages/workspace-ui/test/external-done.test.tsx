@@ -1,13 +1,13 @@
 import { createConnection } from "node:net";
 import { createRealPort } from "../src/port/real";
 import { render } from "solid-js/web";
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { dependencyReady, emptyWorkspace, LOCAL_MACHINE_ID, type WorkspaceState } from "@cortex/workspace-domain";
 import { Workspace } from "../src";
 import { flush, projection, scriptedPort, withTask } from "./support";
 
 let dispose: (() => void) | undefined;
-afterEach(() => { dispose?.(); document.body.innerHTML = ""; localStorage.clear(); sessionStorage.clear(); });
+afterEach(() => { dispose?.(); vi.useRealTimers(); document.body.innerHTML = ""; localStorage.clear(); sessionStorage.clear(); });
 const settle = async () => { for (let i = 0; i < 8; i++) await flush(); };
 async function mount(s: WorkspaceState, path = `/m/${LOCAL_MACHINE_ID}/p/p/board`) {
   s.machines[0].connection = "connected";
@@ -93,14 +93,15 @@ it("running cards offer Stop and omit external closure", async () => {
   expect(p.commands).toHaveLength(0);
 });
 
-it("a paused card names the exact blocker and sends only the bound external close", async () => {
+it("a stopping card sends only the bound external close and can retry", async () => {
   const s = withTask(emptyWorkspace(), "Paused external");
   Object.assign(s.tasks[0], { status: "paused", process: "stopped", executionId: "we_7", sourceVersion: "13",
     warnings: ["external_close_waiting_for_exit"], issue: "backend-dev (worker-fixture)" });
   const p = await mount(s);
   externalAction("Actions for Paused external")!.click(); await settle();
   const dialog = document.querySelector("dialog[open]")!;
-  expect(dialog.textContent).toContain("backend-dev (worker-fixture)");
+  expect(dialog.textContent).toContain("Stopping…");
+  expect(dialog.textContent).not.toContain("backend-dev (worker-fixture)");
   expect(dialog.textContent).toContain("sprint queue stays paused");
   const check = [...dialog.querySelectorAll("button")].find(b => b.textContent === "Check stop and close")!;
   check.click(); await settle();
@@ -117,6 +118,38 @@ it("a paused card names the exact blocker and sends only the bound external clos
   p.receipt();
   await settle();
   expect(document.querySelector("dialog[open]")).toBeNull();
+});
+
+it("shows Stopping immediately, delays exit details, and restores normal Resume on confirmation", async () => {
+  const s = withTask(emptyWorkspace(), "Stopping external");
+  Object.assign(s.tasks[0], { status: "paused", process: "stopped", executionId: "we_7", sourceVersion: "13",
+    warnings: ["external_close_waiting_for_exit"], issue: "backend-dev (worker-fixture)" });
+  vi.useFakeTimers();
+  const mounting = mount(s, `/m/${LOCAL_MACHINE_ID}/t/t`);
+  await vi.advanceTimersByTimeAsync(50);
+  const p = await mounting;
+
+  expect(document.body.textContent).toContain("Stopping…");
+  expect(document.body.textContent).not.toMatch(/Paused by you|Waiting for exit evidence|backend-dev \(worker-fixture\)/);
+  expect(document.querySelector('.mc-send[aria-label="Resume"]')).toBeNull();
+  const stop = document.querySelector<HTMLButtonElement>('.mc-send[aria-label="Stopping…"]')!;
+  expect(stop.getAttribute("aria-disabled")).toBe("true");
+  stop.click();
+  expect(p.commands).toHaveLength(0);
+
+  await vi.advanceTimersByTimeAsync(4900);
+  expect(document.body.textContent).not.toContain("Waiting for backend-dev (worker-fixture) to stop.");
+  await vi.advanceTimersByTimeAsync(100);
+  expect(document.body.textContent).toContain("Waiting for backend-dev (worker-fixture) to stop.");
+
+  p.emit(projection("2", {...s, tasks: [{ ...s.tasks[0], sourceVersion: "14", warnings: [], issue: null }]}));
+  await vi.advanceTimersByTimeAsync(50);
+  expect(document.body.textContent).not.toContain("Waiting for backend-dev (worker-fixture) to stop.");
+  const resume = document.querySelector<HTMLButtonElement>('.mc-send[aria-label="Resume"]')!;
+  expect(resume.getAttribute("aria-disabled")).toBeNull();
+  expect(p.commands).toHaveLength(0);
+  resume.click();
+  expect(p.commands.at(-1)?.payload).toMatchObject({ type: "continue_task", taskId: "t" });
 });
 
 it("an open external confirmation cannot apply to a newly started execution", async () => {

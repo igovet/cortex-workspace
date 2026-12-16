@@ -6,6 +6,9 @@ use cortex_core::ports::CommandObservation;
 use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 
+#[path = "verification_copy.rs"]
+pub(crate) mod isolated;
+
 pub(crate) const SERVICE_STOPPED: &str = "native_service_stopped";
 
 tokio::task_local! {
@@ -208,6 +211,113 @@ mod shutdown_admission_regressions {
         (owner, revision)
     }
 
+    async fn seed_file_bound_checks(host: &NativeHost) -> (OwnerEpoch, i64) {
+        let (owner, revision) = seed(host, false).await;
+        let mut snapshot = completion::EvidenceSnapshot::default();
+        let paths = vec!["input".to_owned()];
+        snapshot.task_files = crate::native_change_set::identify(
+            &host.root,
+            paths.iter().cloned().collect(),
+        );
+        let digest = completion::task_files_digest(&paths, &snapshot).unwrap();
+        recv(host.executor.write(move |db| {
+            let plan = json!({"tasks":[],"verification":[
+                ["/usr/bin/grep","-q","^1$","first"],
+                ["/usr/bin/grep","-q","^2$","second"]
+            ]});
+            db.execute("UPDATE runtime_tasks SET plan_json=? WHERE task_id=?", (plan.to_string(), TASK))?;
+            let result = json!({"verdict":"APPROVE","report_ref":"fixture-review","review_digest":digest});
+            db.execute(
+                "INSERT INTO runtime_nodes VALUES (?1,?2,'review','worker-code-reviewer','Review','[]','[]','review','completed','fixture-review-assignment',?3)",
+                (TASK, revision, result.to_string()),
+            )?;
+            lifecycle::event_tx(db, TASK, "REVIEW_PACKET", json!({
+                "assignment_ref":"fixture-review-assignment","binding":{"kind":"task_files","paths":paths}
+            }))?;
+            lifecycle::event_tx(db, TASK, "WORKER_COMPLETED", json!({
+                "assignment_ref":"fixture-review-assignment","result":result
+            }))?;
+            Ok(())
+        }).unwrap()).await.unwrap();
+        (owner, revision)
+    }
+
+    fn scoped_project() -> Project {
+        let project = Project::new();
+        let checkout = project.0.join("project");
+        std::fs::write(checkout.join("first"), "1\n").unwrap();
+        std::fs::write(checkout.join("second"), "2\n").unwrap();
+        std::fs::write(checkout.join("unrelated"), "original\n").unwrap();
+        fixture_git(&checkout, &["add", "first", "second", "unrelated"]);
+        fixture_git(&checkout, &["commit", "-qm", "Scoped fixtures"]);
+        project
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn scoped_drift_rechecks_only_the_changed_input() {
+        let project = scoped_project();
+        let (service, runtime) = project.open().await;
+        let host = &runtime.host;
+        let (owner, revision) = seed_file_bound_checks(host).await;
+        let first = host.root.join("first");
+        let result = BEFORE_DURABLE_START.scope(
+            Arc::new(move |argv| {
+                if argv.last().is_some_and(|path| path == "second") {
+                    std::fs::write(&first, "1\nchanged\n").unwrap();
+                }
+            }),
+            host.verify_plan(TASK, &owner, revision),
+        ).await.unwrap();
+        assert!(matches!(result, Verified::Replanned));
+        let initial = events(host, "NATIVE_COMMAND_STARTED").await;
+        assert_eq!(initial.len(), 2);
+        assert!(events(host, "VERIFICATION_PASSED").await.is_empty());
+        host.verify_plan(TASK, &owner, revision).await.unwrap();
+        let starts = events(host, "NATIVE_COMMAND_STARTED").await;
+        assert_eq!(starts.len(), 3);
+        assert_eq!(starts[2]["argv"][3], "first");
+        let pass = events(host, "VERIFICATION_PASSED").await;
+        assert_eq!(pass.len(), 1);
+        assert_eq!(pass[0]["checks"][0]["receipt_ref"], starts[2]["ref"]);
+        assert_eq!(pass[0]["checks"][1]["receipt_ref"], initial[1]["ref"]);
+        service.stop().await.unwrap();
+        release_service(service, runtime).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn scoped_restart_keeps_settled_prefix_across_unrelated_checkout_drift() {
+        let project = scoped_project();
+        let (service, runtime) = project.open().await;
+        let host = &runtime.host;
+        let (owner, revision) = seed_file_bound_checks(host).await;
+        let (block, reached, release) = gate();
+        let shutdown = tokio::spawn(quiesce_at_gate(service.clone(), reached, release));
+        let result = BEFORE_DURABLE_START.scope(
+            Arc::new(move |argv| {
+                if argv.last().is_some_and(|path| path == "second") {
+                    block();
+                }
+            }),
+            host.verify_plan(TASK, &owner, revision),
+        ).await;
+        shutdown.await.unwrap();
+        assert_eq!(result.err().unwrap().code(), SERVICE_STOPPED);
+        let initial = events(host, "NATIVE_COMMAND_STARTED").await;
+        assert_eq!(initial.len(), 1);
+        release_service(service, runtime).await;
+        std::fs::write(project.0.join("project/unrelated"), "changed\n").unwrap();
+        let (service, runtime) = project.open().await;
+        let host = &runtime.host;
+        let pass = wait_for_event(host, "VERIFICATION_PASSED").await;
+        let starts = events(host, "NATIVE_COMMAND_STARTED").await;
+        assert_eq!(starts.len(), 2);
+        assert_eq!(starts[1]["argv"][3], "second");
+        assert_eq!(pass[0]["checks"][0]["receipt_ref"], initial[0]["ref"]);
+        assert!(events(host, "NATIVE_RECOVERY_REQUIRED").await.is_empty());
+        service.stop().await.unwrap();
+        release_service(service, runtime).await;
+    }
+
     fn gate() -> (
         impl Fn() + Send + Sync + 'static,
         tokio::sync::oneshot::Receiver<()>,
@@ -307,6 +417,89 @@ mod shutdown_admission_regressions {
             service.stop().await.unwrap();
             release_service(service, runtime).await;
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn scoped_verification_records_the_copy_used_by_the_real_command() {
+        let project = Project::new();
+        let (service, runtime) = project.open().await;
+        let host = &runtime.host;
+        let (owner, _) = seed(host, false).await;
+        recv(
+            host.executor
+                .write(|db| {
+                    db.execute(
+                        "UPDATE runtime_tasks SET plan_json=? WHERE task_id=?",
+                        (
+                            json!({"tasks":[],"verification":[["/usr/bin/wc","-l","input"]]})
+                                .to_string(),
+                            TASK,
+                        ),
+                    )?;
+                    Ok(())
+                })
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        host.advance_step(TASK.into(), owner, true).await.unwrap();
+        let results = events(host, "NATIVE_COMMAND_FINISHED").await;
+        assert_eq!(results.len(), 1);
+        let receipt = &results[0]["receipt"];
+        assert_eq!(receipt["observation"]["exit_code"], 0, "{receipt}");
+        let evidence = &receipt["source_evidence"];
+        assert_eq!(evidence["kind"], "isolated_file_copy");
+        assert!(evidence["inputs"]["input"]
+            .as_str()
+            .unwrap()
+            .ends_with(&format!("{:x}", Sha256::digest(b"reviewed input\n"))));
+        let cwd = std::path::Path::new(evidence["execution_cwd"].as_str().unwrap());
+        assert!(cwd.starts_with(project.0.join("project/.tmp")));
+        assert!(!cwd.exists());
+        assert_eq!(evidence["cleanup_confirmed"], true);
+        assert_eq!(events(host, "VERIFICATION_PASSED").await.len(), 1);
+        let result = recv(
+            host.executor
+                .read(|db| crate::native_owner_controls::checks(db, TASK))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert!(receipt["rerun_checkout_digest"].is_string());
+        assert_eq!(result["digest"], receipt["rerun_checkout_digest"]);
+        assert_eq!(result["checks"][0]["outcome"], "passed");
+        service.stop().await.unwrap();
+        release_service(service, runtime).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn scoped_verification_reserves_the_checkout_before_following_a_link() {
+        let project = Project::new();
+        std::os::unix::fs::symlink("input", project.0.join("project/linked-input")).unwrap();
+        let (service, runtime) = project.open().await;
+        let host = &runtime.host;
+        let (owner, _) = seed(host, false).await;
+        recv(host.executor.write(|db| {
+            db.execute("UPDATE runtime_tasks SET plan_json=? WHERE task_id=?", (
+                json!({"tasks":[],"verification":[["/usr/bin/wc","-l","linked-input"]]}).to_string(),
+                TASK,
+            ))?;
+            Ok(())
+        }).unwrap()).await.unwrap();
+        host.advance_step(TASK.into(), owner.clone(), true)
+            .await
+            .unwrap();
+        assert_eq!(events(host, "SCOPED_VERIFICATION_FALLBACK").await.len(), 1);
+        assert!(events(host, "NATIVE_COMMAND_STARTED").await.is_empty());
+        host.advance_step(TASK.into(), owner, true).await.unwrap();
+        let results = events(host, "NATIVE_COMMAND_FINISHED").await;
+        assert_eq!(results.len(), 1);
+        let receipt = &results[0]["receipt"];
+        assert_eq!(receipt["source_evidence"]["kind"], "live_checkout");
+        assert_eq!(receipt["observation"]["exit_code"], 0);
+        assert_eq!(events(host, "VERIFICATION_PASSED").await.len(), 1);
+        service.stop().await.unwrap();
+        release_service(service, runtime).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1029,6 +1222,7 @@ fn deterministic_write_denial(
 pub(crate) struct VerificationIntent {
     pub(crate) run: String,
     pub(crate) checkout_digest: Option<String>,
+    pub(crate) isolated_inputs: Option<std::collections::BTreeMap<String, String>>,
     revision: i64,
     plan: String,
     authority: (Option<i64>, Option<i64>, String),
@@ -1129,13 +1323,10 @@ impl NativeHost {
         // A verification waiting for its environment is not run, nor the project
         // observed, before its recheck is due.
         let (t, o) = (task.to_owned(), owner.clone());
-        let Some(wait) = recv(self.executor.read(move |db| {
-            ownership::check_tx(db, &t, &o)?;
-            if domain::task_tx(db, &t)? != (TaskState::Verifying, revision) {
-                return Ok(None);
-            }
-            Ok(Some(completion::verification_wait_tx(db, &t)?))
-        })?)
+        let Some(wait) = recv(
+            self.executor
+                .read_store(move |store| store.verification_entry(&t, &o, revision))?,
+        )
         .await?
         else {
             return Ok(Verified::Recorded);
@@ -1195,6 +1386,29 @@ impl NativeHost {
         e.checkout_evidence = checkout.evidence(owner.epoch);
         crate::native_change_set::bind_task_files(&self.executor, &root, task, &mut e).await?;
         let e = std::sync::Arc::new(e);
+        let t = task.to_owned();
+        let candidate = recv(self.executor.read(move |db| {
+            if scheduler::policy::scoped_verification_inputs(db, &t)?.is_none()
+                || scheduler::policy::scoped_verification_fallback(db, &t, revision)?
+            {
+                return Ok(None);
+            }
+            let plan: String = db.query_row(
+                "SELECT plan_json FROM runtime_tasks WHERE task_id=?",
+                [&t],
+                |row| row.get(0),
+            )?;
+            Ok(Some(completion::verification_commands(
+                db,
+                &t,
+                &serde_json::from_str(&plan)?,
+            )?))
+        })?)
+        .await?;
+        let copy_commands = match candidate {
+            Some(commands) if isolated::available(root.clone(), &commands).await => Some(commands),
+            _ => None,
+        };
         let digest = if e.incomplete || e.metadata_only || e.cap_reached {
             None
         } else {
@@ -1239,20 +1453,56 @@ impl NativeHost {
                 completion::verification_commands(db, &t, &serde_json::from_str::<Value>(&p)?)?;
             let bound = completion::current_binding_digest(db, &t, &preflight)?;
             let authority = completion::verification_authority(db, &t)?;
-            // A targeted verification repair runs its previously failed commands first.
-            let first = verification_repair::rerun_first(db, &t)?;
-            let mut order: Vec<usize> = (0..commands.len())
-                .filter(|i| first.contains(&json!(commands[*i])))
-                .collect();
-            let prioritized = order.len();
-            order.extend((0..commands.len()).filter(|i| !first.contains(&json!(commands[*i]))));
+            let mut isolated_inputs = None;
+            if !scheduler::policy::scoped_verification_fallback(db, &t, revision)? {
+                if let Some(paths) = scheduler::policy::scoped_verification_inputs(db, &t)? {
+                    if copy_commands.as_ref() == Some(&commands) && intent_digest.is_some() {
+                        isolated_inputs = paths.into_iter().map(|path| {
+                            let state = preflight.task_files.get(&path)?;
+                            (state.starts_with("file:") && preflight.verification_files.contains_key(&path))
+                                .then(|| (path, state.clone()))
+                        }).collect::<Option<std::collections::BTreeMap<_, _>>>();
+                    }
+                    if isolated_inputs.is_none() {
+                        lifecycle::event_tx(db, &t, "SCOPED_VERIFICATION_FALLBACK",
+                            json!({"revision":revision,"reason":"isolated_verification_unavailable"}))?;
+                        // Commit the full reservation before retrying admission.
+                        // Any disjoint writer admitted earlier must first settle.
+                        return Ok(None);
+                    }
+                }
+            }
             let mut retained = json!({
                 "revision":revision,"digest":intent_digest,"binding_digest":bound,
                 "review_event":authority.0,"owner_close_event":authority.1,"owner_epoch":o.epoch,
                 "checkout":intent_checkout.evidence(o.epoch),"cwd":intent_checkout.path(),
                 "plan_digest":format!("{:x}", Sha256::digest(p.as_bytes())),
-                "commands":commands,"order":order
+                "commands":commands
             });
+            if let Some(inputs) = &isolated_inputs {
+                retained["isolated_inputs"] = json!(inputs);
+                retained["scoped_copy"] = json!(true);
+            }
+            let carried = carried_isolated_checks(db, &t, &retained)?;
+            let mut carried_failure = false;
+            for (_, key) in &carried {
+                let check = verification_request(
+                    db, &t, "runtime-verifier", "verification_command", key,
+                )?;
+                carried_failure |= check["exit_code"] != 0;
+            }
+            if !carried.is_empty() {
+                retained["carried"] = json!(carried);
+            }
+            // A targeted verification repair runs its previously failed commands first.
+            let first = verification_repair::rerun_first(db, &t)?;
+            let pending = (0..commands.len()).filter(|i| !carried.iter().any(|(slot, _)| slot == i));
+            let mut order: Vec<usize> = pending.clone()
+                .filter(|i| first.contains(&json!(commands[*i])))
+                .collect();
+            let prioritized = order.len();
+            order.extend(pending.filter(|i| !first.contains(&json!(commands[*i]))));
+            retained["order"] = json!(order);
             let Some(prefix) = interrupted_prefix(db, &t, &retained, &order)? else {
                 // Keep the original open intent and receipts. The existing recovery
                 // barrier prevents retries on unconfirmed effects without owner action.
@@ -1325,6 +1575,7 @@ impl NativeHost {
                 run,
                 revision,
                 checkout_digest: intent_digest,
+                isolated_inputs,
                 plan: p,
                 authority,
                 checkout: intent_checkout,
@@ -1337,6 +1588,8 @@ impl NativeHost {
                 order,
                 prioritized,
                 prefix,
+                carried,
+                carried_failure,
             )))
         })?)
         .await;
@@ -1346,7 +1599,7 @@ impl NativeHost {
             }
             result => result?,
         };
-        let Some((commands, bound, intent, order, prioritized, mut keys)) = intent else {
+        let Some((commands, bound, intent, order, prioritized, mut keys, carried, carried_failure)) = intent else {
             return Ok(Verified::Recorded);
         };
         let run = intent.run.clone();
@@ -1359,7 +1612,7 @@ impl NativeHost {
             Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM tasks src JOIN tasks peer ON peer.project_root=src.project_root AND peer.id!=src.id JOIN runtime_tasks r ON r.task_id=peer.id LEFT JOIN task_workspaces sw ON sw.task_id=src.id LEFT JOIN task_workspaces pw ON pw.task_id=peer.id WHERE src.id=?1 AND coalesce(sw.workspace_root,src.project_root)=coalesce(pw.workspace_root,peer.project_root) AND r.state IN ('PLANNING','EXECUTING','REVIEWING','VERIFYING','RECONCILING')) OR EXISTS(SELECT 1 FROM runtime_events WHERE task_id=?1 AND type='VERIFICATION_HANDOFF_RECEIVED')", [&t], |r| r.get::<_, bool>(0))?)
         })?).await?;
         let mut final_snapshot = e.clone();
-        let mut observed_failure = false;
+        let mut observed_failure = carried_failure;
         let mut failures: Vec<(Vec<String>, Value)> = Vec::new();
         let mut all_exits_observed = true;
         for (position, index) in order.iter().copied().enumerate().skip(keys.len()) {
@@ -1367,7 +1620,7 @@ impl NativeHost {
             let before = final_snapshot.clone();
             // A separate, complete whole-checkout observation is needed for any
             // cross-task inference; the review binding may cover only task files.
-            let before_peer = if peer_candidate {
+            let before_peer = if peer_candidate && intent.isolated_inputs.is_none() {
                 peer_witness(&root).await
             } else {
                 None
@@ -1582,7 +1835,9 @@ impl NativeHost {
                     let (t, o) = (task.to_owned(), owner.clone());
                     let checking = intent.clone();
                     let blocker = json!({"argv":argv,"reason":reason,"receipts":receipts});
-                    let keys = canonical_keys(&keys);
+                    let mut settled = keys.clone();
+                    settled.extend(carried.iter().cloned());
+                    let keys = canonical_keys(&settled);
                     recv(self.executor.write(move |db| {
                         checking.check(db, &t, &o)?;
                         completion::record_verification_failure_before_environment_tx(
@@ -1705,13 +1960,48 @@ impl NativeHost {
             self.check_verifier_base(task, owner, &intent, &checkout, revision, argv, observation)
                 .await?;
         }
-        let keys = canonical_keys(&keys);
+        if intent.isolated_inputs.is_some() {
+            let current = self.execution_checkout(task, owner).await?;
+            intent.check_checkout(&current, owner.epoch)?;
+            let mut fresh = native_effects::observe(root.clone()).await?;
+            fresh.checkout_evidence = current.evidence(owner.epoch);
+            crate::native_change_set::bind_task_files(&self.executor, &root, task, &mut fresh)
+                .await?;
+            final_snapshot = std::sync::Arc::new(fresh);
+        }
+        keys.extend(carried);
+        let ordered_checks = keys;
+        let keys = canonical_keys(&ordered_checks);
         let t = task.to_owned();
         let o = owner.clone();
         let checkout_id = checkout.worktree.as_ref().map(|w| w.id.clone());
         let verified = recv(self.executor.publication(move |store| {
             store.write(|db| {
                 intent.check(db, &t, &o)?;
+                if let Some(inputs) = &intent.isolated_inputs {
+                    let same_review = completion::verification_observation_matches(
+                        db, &t, &final_snapshot, &intent.authority.2)?;
+                    let changed: std::collections::BTreeSet<_> = inputs.iter().filter(|(path, state)|
+                        final_snapshot.task_files.get(*path) != Some(*state)
+                            || !final_snapshot.verification_files.contains_key(*path))
+                        .map(|(path, _)| path.clone()).collect();
+                    if !same_review || !changed.is_empty() {
+                        let invalidated: Vec<_> = ordered_checks.iter().filter(|(index, _)| {
+                            !same_review || scheduler::policy::scoped_verification_file(&commands[*index])
+                                .is_some_and(|path| changed.contains(path))
+                        }).collect();
+                        lifecycle::request_tx(db, &t, "native-verifier-finish", &run,
+                            "native_verification_finished", &json!({"keys":keys}), || Ok(json!({
+                                "settled":true,"reason":"isolated_verification_input_changed","keys":keys,
+                                "changed_inputs":changed,"invalidated":invalidated,
+                                "settled_checks":ordered_checks,"review_unchanged":same_review,
+                            })))?;
+                        if !same_review {
+                            completion::review_changed_checkout_tx(db, &t, &final_snapshot)?;
+                        }
+                        return Ok(false);
+                    }
+                }
                 let ready = require_producer_outputs_tx(store, db, &t, false)?;
                 if ready {
                     let passed =
@@ -1869,7 +2159,16 @@ impl NativeHost {
         // checkout digests are observations and do not identify runtime inputs.
         receipt["revision_digest"] = json!(bound);
         receipt["observed_checkout_digest"] = json!(digest);
-        if !container {
+        if intent.isolated_inputs.is_some() {
+            if receipt["observation"]["complete"] == true
+                && (receipt["source_evidence"]["kind"] != "isolated_file_copy"
+                    || receipt["source_evidence"]["cleanup_confirmed"] != true
+                    || receipt["observation"]["output_truncated"] != false)
+            {
+                receipt["observation"]["complete"] = json!(false);
+                receipt["observation"]["failure"] = json!("verification_snapshot_unavailable");
+            }
+        } else if !container {
             if !receipt["initial_live_verification"].is_object() {
                 receipt["source_evidence"]["kind"] = json!("live_checkout");
             }
@@ -1950,6 +2249,110 @@ impl NativeHost {
     }
 }
 
+fn same_scoped_authority(expected: &Value, candidate: &Value) -> bool {
+    expected["scoped_copy"] == true
+        && candidate["scoped_copy"] == true
+        && [
+            "revision",
+            "binding_digest",
+            "review_event",
+            "owner_close_event",
+            "owner_epoch",
+            "checkout",
+            "cwd",
+            "plan_digest",
+            "commands",
+        ]
+        .iter()
+        .all(|key| expected.get(*key) == candidate.get(*key))
+}
+
+/// A settled input change can carry observed results from unaffected slots under the
+/// same authority. Rejoin each key to its original start, output and check.
+fn carried_isolated_checks(
+    db: &rusqlite::Connection,
+    task: &str,
+    current: &Value,
+) -> CoreResult<Vec<(usize, String)>> {
+    use rusqlite::OptionalExtension;
+    if current["scoped_copy"] != true {
+        return Ok(Vec::new());
+    }
+    let previous: Option<(String, Option<String>)> = db
+        .query_row(
+            "SELECT i.result_json, f.result_json FROM runtime_requests i
+             LEFT JOIN runtime_requests f ON f.task_id=i.task_id AND f.request_key=i.request_key
+               AND f.actor='native-verifier-finish' AND f.operation='native_verification_finished'
+             WHERE i.task_id=? AND i.actor='native-verifier' AND i.operation='native_verification_intent'
+             ORDER BY i.rowid DESC LIMIT 1",
+            [task],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((intent, finish)) = previous else {
+        return Ok(Vec::new());
+    };
+    let intent: Value = serde_json::from_str(&intent)?;
+    if !same_scoped_authority(current, &intent) {
+        return Ok(Vec::new());
+    }
+    let mut invalidated = Vec::new();
+    let candidates = if let Some(finish) = finish {
+        let finish: Value = serde_json::from_str(&finish)?;
+        if finish["settled"] != true
+            || finish["reason"] != "isolated_verification_input_changed"
+            || finish["review_unchanged"] != true
+        {
+            return Ok(Vec::new());
+        }
+        invalidated = serde_json::from_value(finish["invalidated"].clone())?;
+        finish["settled_checks"].clone()
+    } else {
+        // An open intent's own commands are reconciled strictly by
+        // interrupted_prefix. Only its separately inherited keys belong here.
+        intent["carried"].clone()
+    };
+    if candidates.is_null() {
+        return Ok(Vec::new());
+    }
+    let candidates: Vec<(usize, String)> = serde_json::from_value(candidates)?;
+    let mut carried = std::collections::BTreeMap::new();
+    for (index, key) in candidates {
+        if invalidated.contains(&(index, key.clone())) {
+            continue;
+        }
+        let Some((source, slot)) = key.split_once(':') else {
+            continue;
+        };
+        if slot.split(':').next().and_then(|slot| slot.parse().ok()) != Some(index) {
+            continue;
+        }
+        let original = verification_request(
+            db, task, "native-verifier", "native_verification_intent", source,
+        )?;
+        if !same_scoped_authority(current, &original) {
+            continue;
+        }
+        let Some(argv) = current["commands"].get(index) else {
+            continue;
+        };
+        let args: Vec<String> = serde_json::from_value(argv.clone())?;
+        let Some(path) = scheduler::policy::scoped_verification_file(&args) else {
+            continue;
+        };
+        let input = &current["isolated_inputs"][path];
+        if input.is_string()
+            && *input == original["isolated_inputs"][path]
+            && settled_prefix_check(db, task, &original, source, index, &key, None, true)?
+        {
+            if carried.insert(index, key).is_some() {
+                return Err(CoreError::Refused("verification_receipt_ambiguous"));
+            }
+        }
+    }
+    Ok(carried.into_iter().collect())
+}
+
 /// Reuse original keys, not copied receipts. A new intent carries those keys
 /// forward so a second interruption cannot cause the original prefix to run
 /// again. The writer checkpoints the whole accumulated list after each receipt,
@@ -1997,12 +2400,14 @@ fn interrupted_prefix(
         return Ok(Some(Vec::new()));
     }
     let same_inputs = |intent: &Value| {
+        let scoped = same_scoped_authority(current, intent);
         current["digest"].is_string()
+            && intent["digest"].is_string()
             && current
                 .as_object()
                 .unwrap()
                 .iter()
-                .all(|(key, value)| intent.get(key) == Some(value))
+                .all(|(key, value)| (scoped && key == "digest") || intent.get(key) == Some(value))
     };
     if !same_inputs(previous) {
         return Ok(None);
@@ -2066,11 +2471,12 @@ fn interrupted_prefix(
             || !settled_prefix_check(
                 db,
                 task,
-                current,
+                &original,
                 source,
                 *index,
                 key,
                 start.as_ref().map(|(event, start)| (*event, start)),
+                false,
             )?
         {
             return Ok(None);
@@ -2082,7 +2488,9 @@ fn interrupted_prefix(
         let index = order[prefix.len()];
         let key = format!("{run}:{index}");
         let start = serde_json::from_str::<Value>(&raw)?;
-        if !settled_prefix_check(db, task, current, run, index, &key, Some((*event, &start)))? {
+        if !settled_prefix_check(
+            db, task, previous, run, index, &key, Some((*event, &start)), false,
+        )? {
             return Ok(None);
         }
         prefix.push((index, key));
@@ -2119,6 +2527,7 @@ fn settled_prefix_check(
     index: usize,
     key: &str,
     start: Option<(i64, &Value)>,
+    allow_failure: bool,
 ) -> CoreResult<bool> {
     let output = verification_request(
         db,
@@ -2133,9 +2542,28 @@ fn settled_prefix_check(
     };
     let argv = &intent["commands"][index];
     let digest = &intent["digest"];
-    let success = |obs: &Value| {
+    let rerun_source_matches = if intent["scoped_copy"] == true {
+        serde_json::from_value::<Vec<String>>(argv.clone())
+            .ok()
+            .is_some_and(|args| {
+                scheduler::policy::scoped_verification_file(&args).is_some_and(|path| {
+                    let expected = &intent["isolated_inputs"][path];
+                    expected.is_string()
+                        && output["source_evidence"]["kind"] == "isolated_file_copy"
+                        && output["source_evidence"]["inputs"] == json!({ (path):expected })
+                        && output["source_evidence"]["cleanup_confirmed"] == true
+                        && (check["exit_code"] != 0
+                            || check["comparison_inputs"] == output["source_evidence"]["inputs"])
+                })
+            })
+    } else {
+        output["rerun_checkout_digest"] == *digest
+    };
+    let settled = |obs: &Value| {
         obs["complete"] == true
-            && obs["exit_code"] == 0
+            && obs["exit_code"].as_i64().is_some_and(|code| {
+                code == 0 || (allow_failure && (1..126).contains(&code))
+            })
             && obs["failure"].is_null()
             && obs["signal"].is_null()
     };
@@ -2157,10 +2585,11 @@ fn settled_prefix_check(
             && (check["cwd"] != intent["cwd"] || check["task"] != task || output["task"] != task))
         || output["source_evidence"] != check["source_evidence"]
         || output["observed_checkout_digest"] != *digest
-        || output["rerun_checkout_digest"] != *digest
+        || !rerun_source_matches
         || output["cargo_artifact_status"] == "stale"
-        || !success(&check)
-        || !success(&output["observation"])
+        || !settled(&check)
+        || !settled(&output["observation"])
+        || check["exit_code"] != output["observation"]["exit_code"]
         || output["observation"]["output_truncated"] != false
     {
         return Ok(false);
@@ -2197,6 +2626,8 @@ fn settled_prefix_check(
         || terminal["owner_epoch"] != intent["owner_epoch"]
         || terminal["revision"] != intent["revision"]
         || terminal["observation"] != output["observation"]
+        || (intent["scoped_copy"] == true
+            && terminal["source_evidence"] != output["source_evidence"])
     {
         return Ok(false);
     }

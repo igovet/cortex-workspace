@@ -153,6 +153,10 @@ pub fn denial_records(db: &Connection, task: &str) -> CoreResult<Vec<Denial>> {
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
+    denial_records_from_rows(rows)
+}
+
+pub(crate) fn denial_records_from_rows(rows: impl IntoIterator<Item = (String, String, String)>) -> CoreResult<Vec<Denial>> {
     let mut held: Vec<Denial> = Vec::new();
     let strings = |v: &Value| -> Vec<String> {
         v.as_array()
@@ -751,7 +755,7 @@ pub fn stop_worker_tx(
             let assignment = args["assignment_ref"].as_str().unwrap_or_default();
             let attempt = args["attempt"].as_str().unwrap_or_default();
             let reason = args["reason"].as_str().unwrap_or_default().trim();
-            if reason.is_empty() || reason.chars().count() > 400 {
+            if reason.is_empty() {
                 return refuse("active_worker_stop_reason");
             }
             let target: Option<(i64, String)> = db.query_row(
@@ -799,11 +803,20 @@ pub fn active_action_tx(
     let task = &identity.task;
     let source = args["source_request"].as_str().unwrap_or_default();
     let key = args["request_key"].as_str().unwrap_or_default();
-    if identity.role != "coordinator"
-        || identity.stage.as_deref() != Some(ACTIVE_STAGE)
-        || !source_was_handed(db, task, channel, source)?
-    {
+    if identity.role != "coordinator" || identity.stage.as_deref() != Some(ACTIVE_STAGE) {
         return refuse("active_steering_source_not_handed");
+    }
+    let owner_source = source_was_handed(db, task, channel, source)?;
+    let report_source = name == "steer_plan"
+        && super::worker_results::amend_source(db, task, channel, source)?;
+    if !owner_source && !report_source {
+        return refuse("active_steering_source_not_handed");
+    }
+    if report_source && (args.get("plan").is_some()
+        || args.get("invalidate_outcomes").is_some()
+        || args["changes"].get("add_outcomes").is_some())
+    {
+        return refuse("worker_results_require_targeted_plan");
     }
     super::request_tx(
         db,

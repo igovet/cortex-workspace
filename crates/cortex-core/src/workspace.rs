@@ -188,6 +188,29 @@ pub(crate) fn record_verification_conversation_start_tx(
     Ok(())
 }
 
+pub(crate) const COORDINATOR_SESSION_RECOVERED: &str = "workspace_coordinator_session_recovered";
+
+/// Publish the display notice for an engine-confirmed loss of the coordinator's
+/// previous session, after its replacement was successfully configured.
+pub fn record_coordinator_session_recovered_tx(
+    db: &rusqlite::Connection,
+    task: &str,
+    source_event: i64,
+) -> CoreResult<()> {
+    let text = if crate::lifecycle::domain::task_language_tx(db, task)? == "ru" {
+        "Движок не нашёл предыдущую сессию координатора. Cortex открыл новую сессию и продолжает работу по сохранённому состоянию задачи."
+    } else {
+        "The engine could not find the coordinator’s previous session. Cortex opened a new session and is continuing from the saved task state."
+    };
+    record_conversation_update_tx(
+        db,
+        task,
+        &json!({"sessionUpdate":COORDINATOR_SESSION_RECOVERED,
+            "noticeEventId":source_event.to_string(),"text":text}),
+        &crate::now(),
+    )
+}
+
 pub(crate) fn record_conversation_update_tx(
     db: &rusqlite::Connection,
     task: &str,
@@ -1258,7 +1281,7 @@ pub struct DraftReply {
     pub receipt: Value,
     pub fresh: bool,
 }
-fn receipt(request: &Value, outcome: &str, target: &str, version: i64) -> Value {
+pub(crate) fn receipt(request: &Value, outcome: &str, target: &str, version: i64) -> Value {
     json!({"requestId":request["requestId"],"outcome":outcome,"target":target,
         "entityVersion":version.to_string(),"recordedAt":crate::now()})
 }
@@ -1425,6 +1448,42 @@ fn admit_draft(
         Some(sprint) => serde_json::to_vec(&(command, sprint))?,
         None => serde_json::to_vec(command)?,
     });
+    let replay = |(old_digest, encoded): (String, String)| -> CoreResult<DraftReply> {
+        let old: Value = serde_json::from_str(&encoded)?;
+        let receipt = if old_digest == digest {
+            old
+        } else {
+            owner_draft_conflict(command, &old)
+        };
+        Ok(DraftReply {
+            receipt,
+            fresh: false,
+        })
+    };
+    let invalid = command["target"] != project || !command["ownerEpoch"].is_null();
+    let new_receipt = |id: &str| {
+        if invalid {
+            receipt(
+                command,
+                "invalid_request",
+                command["target"].as_str().unwrap_or(project),
+                0,
+            )
+        } else {
+            receipt(command, "recorded", id, 1)
+        }
+    };
+    if let DraftAdmission::Prepare { id } = admission {
+        if let Some(prior) = store.file_draft_admission(project, actor, request)? {
+            return match prior {
+                Some(prior) => replay(prior),
+                None => Ok(DraftReply {
+                    receipt: new_receipt(id),
+                    fresh: true,
+                }),
+            };
+        }
+    }
     let apply = |db: &rusqlite::Transaction<'_>| {
         let binding: Option<(String, String)> = db
             .query_row(
@@ -1444,17 +1503,8 @@ fn admit_draft(
         let prior: Option<(String,String)> = db.query_row(
             "SELECT digest,receipt_json FROM workspace_requests WHERE project_id=? AND actor_id=? AND request_id=?",
             (project,actor,request), |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
-        if let Some((old_digest, encoded)) = prior {
-            let old: Value = serde_json::from_str(&encoded)?;
-            let value = if old_digest == digest {
-                old
-            } else {
-                owner_draft_conflict(command, &old)
-            };
-            return Ok(DraftReply {
-                receipt: value,
-                fresh: false,
-            });
+        if let Some(prior) = prior {
+            return replay(prior);
         }
         if let Some(declared) = command["payload"].get("projectReleaseQualification") {
             if command["payload"].get("releaseQualification").is_some() {
@@ -1463,23 +1513,16 @@ fn admit_draft(
             let designation = serde_json::from_value(declared.clone())?;
             crate::lifecycle::project_release::validate_designation(db, project, &designation)?;
         }
-        let invalid = command["target"] != project || !command["ownerEpoch"].is_null();
-        let mut result = if invalid {
-            receipt(
-                command,
-                "invalid_request",
-                command["target"].as_str().unwrap_or(project),
-                0,
-            )
-        } else {
-            let id = match admission {
-                DraftAdmission::Ordered(_) => format!("wt_{}", uuid::Uuid::new_v4().simple()),
-                DraftAdmission::Prepare { id } | DraftAdmission::Materialize { id, .. } => {
-                    id.to_owned()
-                }
-            };
-            receipt(command, "recorded", &id, 1)
+        let id = match admission {
+            DraftAdmission::Ordered(_) if !invalid => {
+                format!("wt_{}", uuid::Uuid::new_v4().simple())
+            }
+            DraftAdmission::Ordered(_) => String::new(),
+            DraftAdmission::Prepare { id } | DraftAdmission::Materialize { id, .. } => {
+                id.to_owned()
+            }
         };
+        let mut result = new_receipt(&id);
         match admission {
             DraftAdmission::Prepare { .. } => {
                 return Ok(DraftReply {

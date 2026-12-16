@@ -8,7 +8,7 @@ use std::{
     path::Path,
     time::Duration,
 };
-use support::Project;
+use support::{make_format12, Project};
 
 const MODES: [OpenMode; 4] = [
     OpenMode::Initialize,
@@ -81,8 +81,13 @@ fn partial_and_incomplete_schemas_and_moved_projects_have_distinct_diagnostics()
         let p = Project::new();
         drop(p.open());
         let key = p.key();
+        // SQLite re-parses every view on a column rename, and the format-14 history views need
+        // the history module a plain connection lacks; use a format-12 store for that case.
+        if sql.starts_with("ALTER") {
+            make_format12(&key.database());
+        }
         let db = Connection::open(key.database()).unwrap();
-        db.execute_batch(sql).unwrap();
+        db.execute_batch(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
         drop(db);
         let before = fs::read(key.database()).unwrap();
         diagnostic(

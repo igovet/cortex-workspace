@@ -113,9 +113,27 @@ fn exhausted_recovery_cannot_dispatch_planning_over_an_unsettled_command() {
         .create("t", "Goal", "owner")
         .unwrap();
     store.write(|db| {
-        db.execute("INSERT INTO runtime_requests VALUES ('t','command','channel','command_run','-','{}')", [])?;
         domain::stop_tx(db, "t", "project_unobservable_too_many_paths")?;
+        let consultation = automatic::owed(db, "t")?.unwrap();
+        db.execute("INSERT INTO runtime_requests VALUES ('t','initial-command','channel','command_run','-','{}')", [])?;
+        assert!(matches!(
+            automatic::admit_consultation_tx(db, "t", consultation.event)?,
+            ConsultationAdmission::Waiting
+        ));
+        assert_eq!(automatic::owed(db, "t")?.unwrap().evidence["technical_consultation"]["attempts"], 0);
+        // The process has exited, but its effect is unknown. That permits the
+        // decision-only consultation and makes the runtime pause owe reconciliation.
+        db.execute(
+            "UPDATE runtime_requests SET result_json=json_object(
+                'tool_call_ref','initial-command','complete',json('false'),
+                'settled',json('true'),'outcome_unknown',json('true'))
+             WHERE request_key='initial-command'",
+            [],
+        )?;
         assert_eq!(support::coordinator_asks_for_recovery(db, "t")?, TaskState::Paused);
+        // A separate retained receipt becomes visible after the pause. Resume
+        // must reconcile it without reusing the earlier command's settled exit.
+        db.execute("INSERT INTO runtime_requests VALUES ('t','command','channel','command_run','-','{}')", [])?;
         let version = domain::pause_version_tx(db, "t")?;
         domain::owner_pause_tx(db, "t", &owner, "resume", true, version)?;
         let pending = automatic::owed(db, "t")?.unwrap();
@@ -129,7 +147,12 @@ fn exhausted_recovery_cannot_dispatch_planning_over_an_unsettled_command() {
         assert_eq!(domain::task_tx(db, "t")?.0, TaskState::Recovering);
         assert_eq!(automatic::owed(db, "t")?.unwrap().event, pending.event);
         db.execute("UPDATE runtime_requests SET result_json=json_set(result_json,'$.exit_code',0) WHERE request_key='command'", [])?;
-        assert!(automatic::resume_tx(db, "t", pending.event)?.is_some());
+        let resumed = automatic::resume_tx(db, "t", pending.event)?.expect("late command exit permits reconciliation");
+        assert_eq!(resumed["uncertainty"][0]["request"], "initial-command");
+        assert_eq!(
+            cortex_core::lifecycle::effects::assess(db, "t", cortex_core::lifecycle::effects::Purpose::Replay)?,
+            cortex_core::lifecycle::effects::Verdict::Blocked
+        );
         assert_eq!(domain::task_tx(db, "t")?.0, TaskState::Planning);
         assert!(automatic::resume_tx(db, "t", pending.event)?.is_none());
         Ok(())

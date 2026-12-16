@@ -348,16 +348,12 @@ pub fn request(
             }
             let mut asked = Vec::with_capacity(forms.len());
             for f in &forms {
-                if f["question"]
-                    .as_str()
-                    .is_none_or(|s| s.trim().is_empty() || s.chars().count() > 4000)
-                {
+                if f["question"].as_str().is_none_or(|s| s.trim().is_empty()) {
                     return refuse("question_invalid");
                 }
-                if f.get("topic").is_some_and(|v| {
-                    v.as_str()
-                        .is_none_or(|s| s.trim().is_empty() || s.chars().count() > 24)
-                }) {
+                if f.get("topic")
+                    .is_some_and(|v| v.as_str().is_none_or(|s| s.trim().is_empty()))
+                {
                     return refuse("question_topic_invalid");
                 }
                 let options = f["options"]
@@ -369,9 +365,7 @@ pub fn request(
                     .collect();
                 let unique: BTreeSet<_> = labels.iter().collect();
                 if !(2..=8).contains(&options.len())
-                    || options
-                        .iter()
-                        .any(|o| !super::waits::valid_question_option(o, 1000))
+                    || options.iter().any(|o| !super::waits::valid_question_option(o))
                     || unique.len() != options.len()
                     || labels.iter().any(|s| {
                         s.as_ref().is_none_or(|s| {

@@ -125,6 +125,18 @@ pub(crate) fn assignment_brief(
         |row| row.get(0),
     )?;
     if stage == "execution" {
+        let objective = if let Some(source) =
+            cortex_core::assignment_brief::paged_execution_objective(objective)
+        {
+            if let Some(guidance) = lifecycle::worker_checks::command_citation_guidance(objective) {
+                item["command_citations"] = json!(guidance);
+            }
+            item["objective_source"] = source;
+            item["objective"] = json!(cortex_core::assignment_brief::PAGED_OBJECTIVE_NOTE);
+            cortex_core::assignment_brief::PAGED_OBJECTIVE_NOTE
+        } else {
+            objective
+        };
         if let Some(answers) = lifecycle::waits::retired_writer_answers(db, task, revision, node)? {
             item["owner_question_continuation"] = answers;
         }
@@ -252,6 +264,13 @@ fn prepare_execution(
     owner: &OwnerEpoch,
     expected_revision: i64,
 ) -> CoreResult<ExecutionPreparation> {
+    if let Some(ready) = store.file_execution_ready(task, owner, expected_revision)? {
+        return Ok(if ready {
+            ExecutionPreparation::Ready
+        } else {
+            ExecutionPreparation::Inactive
+        });
+    }
     let current = store.read(|db| {
         ownership::check_tx(db, task, owner)?;
         Ok(
@@ -285,6 +304,39 @@ fn claim_ready(
 }
 
 impl NativeHost {
+    /// Observe the exact checkout before applying an authorized review continuation.
+    pub async fn observe_review_recovery(
+        &self,
+        task: &str,
+        owner: &OwnerEpoch,
+        task_file_assignment: Option<&str>,
+    ) -> CoreResult<Option<lifecycle::completion::EvidenceSnapshot>> {
+        let checkout = self.execution_checkout(task, owner).await?;
+        let Ok(mut snapshot) = crate::native_effects::observe(checkout.path().to_owned()).await
+        else {
+            return Ok(None);
+        };
+        snapshot.checkout_evidence = checkout.evidence(owner.epoch);
+        if let Some(assignment) = task_file_assignment {
+            let task = task.to_owned();
+            let assignment = assignment.to_owned();
+            let paths = self
+                .executor
+                .read(move |db| lifecycle::completion::review_bound_files(db, &task, &assignment))?
+                .await
+                .map_err(|_| CoreError::Refused("native_host_closed"))??;
+            if let Some(paths) = paths {
+                let root = checkout.path().to_owned();
+                snapshot.task_files = tokio::task::spawn_blocking(move || {
+                    crate::native_change_set::identify(&root, paths.into_iter().collect())
+                })
+                .await
+                .map_err(|_| CoreError::Refused("native_effect_unavailable"))?;
+            }
+        }
+        Ok(Some(snapshot))
+    }
+
     /// Claim only newly-ready execution nodes after one worker releases a slot.
     /// Settle isolated predecessors first, then claim using the ordinary
     /// scheduling policy while the sibling turns continue.
@@ -401,6 +453,35 @@ impl NativeHost {
         recheck_after_verification: bool,
         failed_through: i64,
     ) -> CoreResult<DriverStep> {
+        self.advance_scoped(
+            task,
+            owner,
+            recheck_after_verification,
+            failed_through,
+            None,
+        )
+        .await
+    }
+
+    pub(super) async fn advance_accepted_plan(
+        &self,
+        task: String,
+        owner: OwnerEpoch,
+        revision: i64,
+        failed_through: i64,
+    ) -> CoreResult<DriverStep> {
+        self.advance_scoped(task, owner, false, failed_through, Some(revision))
+            .await
+    }
+
+    async fn advance_scoped(
+        &self,
+        task: String,
+        owner: OwnerEpoch,
+        recheck_after_verification: bool,
+        failed_through: i64,
+        accepted_revision: Option<i64>,
+    ) -> CoreResult<DriverStep> {
         let mut driver = self.driver.lock().await;
         let mut manifest_revision = None;
         let review_worktrees = self.workspace_state.is_some();
@@ -408,7 +489,18 @@ impl NativeHost {
             let t = task.clone();
             let o = owner.clone();
             let preparation = recv(self.executor.publication(move |store| {
-                store.write(|db| admission::prepare_tx(store, db, &t, &o, review_worktrees))
+                store.write(|db| {
+                    if let Some(expected) = accepted_revision {
+                        ownership::check_tx(db, &t, &o)?;
+                        let (state, revision) = domain::task_tx(db, &t)?;
+                        if revision != expected
+                            || !matches!(state, TaskState::PlanReady | TaskState::Executing)
+                        {
+                            return Ok(admission::Preparation::Decided(DriverStep::Hold { state }));
+                        }
+                    }
+                    admission::prepare_tx(store, db, &t, &o, review_worktrees)
+                })
             })?)
             .await?;
             let (state, revision, defer_read_only, write_baseline) = match preparation {
@@ -509,7 +601,7 @@ impl NativeHost {
                         }
                         checkout_wait = settled.waits();
                         checkout_busy = settled == ExecutionPreparation::CheckoutBusy;
-                        if !checkout_wait {
+                        if !checkout_wait && accepted_revision.is_none() {
                             self.drive_ready_outcomes(&task, &owner).await?;
                         }
                     }

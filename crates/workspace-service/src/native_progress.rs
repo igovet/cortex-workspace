@@ -195,6 +195,12 @@ fn reason(e: &Event) -> Option<String> {
         "ASSIGNMENT_RETRIED" if e.payload["infrastructure_wait"] == true => {
             "the next engine attempt is waiting after a transport failure".into()
         }
+        "WORKER_FAILED" if p["failure_class"] == "owner_paused"
+            && p["attempt_id"].as_str().is_some_and(|id| !id.is_empty())
+            && p["assignment_ref"].as_str().is_some_and(|id| !id.is_empty()) =>
+        {
+            "the owner paused a worker attempt".into()
+        }
         "WORKER_FAILED" => "a worker failed".into(),
         "WORKER_RESULT_REFUSED" => match spelled(&p["code"]) {
             Some(code) => format!("a result was refused ({code})"),
@@ -828,6 +834,21 @@ mod tests {
             json!({"previous":previous,"state":state}),
             at,
         )
+    }
+
+    #[test]
+    fn progress_labels_owner_pause_only_with_an_attempt_binding() {
+        let mut event = Event {
+            kind: "WORKER_FAILED".into(),
+            payload: json!({"failure_class":"owner_paused","assignment_ref":"worker","attempt_id":"attempt"}),
+            at: 1,
+        };
+        assert_eq!(
+            reason(&event).as_deref(),
+            Some("the owner paused a worker attempt")
+        );
+        event.payload["attempt_id"] = Value::Null;
+        assert_eq!(reason(&event).as_deref(), Some("a worker failed"));
     }
 
     #[test]

@@ -267,11 +267,10 @@ or busy answer from an older service as still loading, never as an error.
 ## Native desktop reads
 
 The service lazily retains one Rust Core read provider per logical project/channel.
-The provider reads the committed format-13 prefix into a transient SQLite
-projection with a companion conversation index. A history read uses the index
-roots selected by its SQL snapshot for the duration of that read. A format-12
-provider uses a read-only connection to committed WAL. Both paths leave the
-durable store schema untouched. Every reply reads facts and its watermark in
+The provider reads committed data through a read-only SQLite connection to the
+durable database and its append-only `history.index`. A history read uses the
+index roots selected by its SQL snapshot for the duration of that read. The
+reader leaves the durable store schema untouched. Every reply reads facts and its watermark in
 one transaction. Task-page cursors bind generation, project, version, watermark
 and page size. A concurrent write expires continuation with `snapshot_expired`.
 
@@ -283,7 +282,7 @@ still trigger a follow-up. On Linux, a reader opened on a verified home store al
 watches its database directory for format-12 WAL activity from separate processes. An empty read after an early WAL
 hint can cause up to two throttled follow-ups. Only committed outbox rows can
 produce updates. Watching the directory keeps WAL replacement visible. Each
-reader keeps its 250 ms fallback, including for format-13 commits from another
+reader keeps its 250 ms fallback, including for commits from another
 process. Storage or a concurrent query can delay a project's reader
 without holding back other projects. Removing a project or stopping the service
 retires its loop and prevents late publication. A blocking SQLite call already

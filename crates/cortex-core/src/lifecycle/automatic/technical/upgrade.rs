@@ -265,7 +265,7 @@ pub fn recover_targeted_decision_tx(db: &Transaction<'_>, task: &str) -> CoreRes
         Ok(owed(db, task)?.is_some_and(|o| {
             o.event > settled
                 && o.evidence["strategy"] == strategy
-                && o.evidence["switch_coordinator"] == (strategy == "reassign")
+                && o.evidence["switch_coordinator"] == false
                 && o.evidence["consultation_event"] == event
                 && o.evidence["uncertainty"].is_null()
         }))

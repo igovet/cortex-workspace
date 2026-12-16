@@ -780,6 +780,25 @@ pub async fn run(
             record["titleState"] = json!("user");
         }
         "target" => {
+            let known_task = saved_task
+                || match context::open(root, OpenMode::LiveReadOnly)? {
+                    Some(store) => store
+                        .read(|db| {
+                            Ok(db.query_row(
+                                "SELECT EXISTS(SELECT 1 FROM workspace_tasks t
+                                 JOIN workspace_projects p USING(project_id)
+                                 WHERE t.task_id=? AND p.project_id=? AND
+                                       p.project_root=? AND p.activated_by=?)",
+                                (task, project, &root.to_string_lossy(), crate::actor()),
+                                |row| row.get::<_, bool>(0),
+                            )?)
+                        })
+                        .map_err(context::core)?,
+                    None => false,
+                };
+            if !known_task || truth(&record["purged"]) {
+                return Err(refuse("invalid_task", "Unknown task."));
+            }
             record["targetBranch"] = p["branch"].clone();
             record["targetInherited"] = json!(false);
         }

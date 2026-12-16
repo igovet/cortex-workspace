@@ -734,10 +734,15 @@ fn outage_alternative_is_scoped_and_consumes_one_handoff() {
         db.execute("UPDATE runtime_nodes SET status='failed',assignment_ref='asg-next',result_json=? WHERE task_id=? AND node_id='a'", (json!({"assignment_outcome":"failed","blocker":blocker}).to_string(), &task))?;
         obstacles::classify_failed_tx(db, &task)?;
         assert!(!obstacles::return_handoff_to_coordinator_tx(db, &task)?);
-        assert_eq!(obstacles::open_waits(db, &task)?.len(), 1);
+        assert!(obstacles::unparked_failure(db, &task)?);
+        assert!(obstacles::open_waits(db, &task)?.is_empty());
         Ok(())
     }).unwrap();
     assert_eq!(count(&s, &task, "HANDOFF_COORDINATOR_REQUIRED"), 1);
+    assert_eq!(
+        latest(&s, &task, "FAILURE_CLASSIFIED")["rule"],
+        "outage_diagnosis_spent"
+    );
     assert_eq!(
         latest(&s, &task, "ASSIGNMENT_RETRIED")["failure_class"],
         "external_outage"
@@ -822,7 +827,7 @@ fn outage_handoff_waits_for_the_failed_assignments_capacity_to_settle() {
 }
 
 #[test]
-fn an_outage_waits_with_backoff_and_a_successful_recheck_retries() {
+fn a_lost_worker_with_partial_outage_evidence_returns_for_recovery() {
     let (_p, s, task) = started();
     plan(
         &s,
@@ -830,12 +835,111 @@ fn an_outage_waits_with_backoff_and_a_successful_recheck_retries() {
         json!({"kind":"tool_unavailable","detail":"curl: (7) Failed to connect to api.github.com port 443: Connection refused"}),
     );
     s.write(|db| {
-        db.execute("UPDATE runtime_nodes SET status='completed',result_json='{}' WHERE task_id=? AND node_id='b'", [&task])?;
+        lifecycle::event_tx(
+            db,
+            &task,
+            "WORKER_FAILED",
+            json!({"assignment_ref":"asg-a","reason":"worker_attempt_lost","coordinator_recovery":true}),
+        )?;
+        obstacles::classify_failed_tx(db, &task)?;
+        assert!(obstacles::unparked_failure(db, &task)?);
+        assert!(!obstacles::has_local_handoff_failure(db, &task)?);
+        assert!(obstacles::open_waits(db, &task)?.is_empty());
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        latest(&s, &task, "FAILURE_CLASSIFIED")["rule"],
+        "worker_attempt_lost"
+    );
+}
+
+#[test]
+fn unavailable_outage_handoff_keeps_the_failure_for_recovery() {
+    let (_p, s, task) = started();
+    plan(
+        &s,
+        &task,
+        json!({"kind":"tool_unavailable","detail":"curl: (7) Failed to connect to api.github.com port 443: Connection refused"}),
+    );
+    s.write(|db| {
         obstacles::classify_failed_tx(db, &task)?;
         assert!(obstacles::return_handoff_to_coordinator_tx(db, &task)?);
         let trigger = obstacles::handoff_trigger(db, &task)?.unwrap();
         obstacles::fallback_handoff_tx(db, &task, &trigger, "handoff_turn_failed", Some("no_route"))?;
         assert!(obstacles::handoff_trigger(db, &task)?.is_none());
+        assert!(obstacles::unparked_failure(db, &task)?);
+        assert!(!obstacles::has_local_handoff_failure(db, &task)?);
+        assert!(obstacles::open_waits(db, &task)?.is_empty());
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        latest(&s, &task, "HANDOFF_COORDINATOR_FALLBACK")["classification"]["host"],
+        "api.github.com"
+    );
+}
+
+fn confirmed_outage() -> (Project, Store, String, cortex_core::ownership::OwnerEpoch) {
+    let (_p, s, task) = started();
+    plan(
+        &s,
+        &task,
+        json!({"kind":"tool_unavailable","detail":"curl: (7) Failed to connect to api.github.com port 443: Connection refused"}),
+    );
+    let owner = s.write(|db| {
+        obstacles::classify_failed_tx(db, &task)?;
+        assert!(obstacles::return_handoff_to_coordinator_tx(db, &task)?);
+        let owner = db.query_row("SELECT owner_ref,epoch FROM task_owners WHERE task_id=?", [&task],
+            |r| Ok(cortex_core::ownership::OwnerEpoch{owner:r.get(0)?,epoch:r.get(1)?}))?;
+        let channel = cortex_core::channels::issue_tx(db, &task, &owner, cortex_core::channels::Principal::Handoff{node:"a"})?;
+        let args = json!({"node":"a","previous_assignment":"asg-a","objective":"A","scope":["src"],
+            "wait_reason":"The required API is unavailable and has no authorized substitute"});
+        let result = obstacles::coordinator_handoff_retry_tx(db, &task, &channel.channel_id, "wait", &args)?;
+        assert_eq!(result["status"], "waiting_external");
+        assert!(obstacles::handoff_trigger(db, &task)?.is_none());
+        // The handoff session has exited before the external recheck can resume the plan.
+        db.execute("UPDATE delegation_provisioning SET status='terminated' WHERE channel_id=?", [&channel.channel_id])?;
+        db.execute("UPDATE trusted_channels SET revoked_at='now' WHERE channel_id=?", [&channel.channel_id])?;
+        Ok(owner)
+    }).unwrap();
+    (_p, s, task, owner)
+}
+
+#[test]
+fn interrupted_sibling_preserves_outage_dependents_until_recheck() {
+    use cortex_core::{lifecycle::{completion, execution}, scheduler};
+    let (_p, s, task, owner) = confirmed_outage();
+    s.write(|db| {
+        let wait = obstacles::open_waits(db, &task)?.remove(0);
+        db.execute("UPDATE runtime_nodes SET status='failed',assignment_ref='asg-b' WHERE task_id=? AND node_id='b'", [&task])?;
+        lifecycle::event_tx(db, &task, "WORKER_FAILED", json!({
+            "node":"b","revision":1,"assignment_ref":"asg-b","attempt_id":"attempt-b",
+            "reason":"runtime_restart","failure_class":"runtime_restart","coordinator_recovery":true
+        }))?;
+        execution::advance_tx(&s, db, &task, &owner, &scheduler::policy::NativePolicy::default(),
+            scheduler::retry::RetryWindow::default, execution::Observation {
+                state: TaskState::Executing, revision: 1, checkout_wait: false, checkout_busy: false,
+                defer_read_only: false, write_baseline: false, observe_execution: false,
+                failed_through: 0, e: &completion::EvidenceSnapshot::default(), baseline_manifest: None,
+            })?;
+        assert_eq!(domain::task_tx(db, &task)?, (TaskState::Executing, 1));
+        assert!(db.query_row("SELECT status='pending' AND assignment_ref IS NULL FROM runtime_nodes WHERE task_id=? AND node_id='c'", [&task], |r| r.get::<_,bool>(0))?);
+        assert_eq!(obstacles::open_waits(db, &task)?, [wait.clone()]);
+        assert!(obstacles::record_recheck_tx(db, &task, wait["id"].as_str().unwrap(), true,
+            wait["next_check_at"].as_i64().unwrap(), "ok")?);
+        assert_eq!(obstacles::retry_unblocked_tx(db, &task)?, ["a"]);
+        assert!(obstacles::unparked_failure(db, &task)?);
+        Ok(())
+    }).unwrap();
+    assert_eq!(count(&s, &task, "RETURNED_TO_COORDINATOR"), 0);
+}
+
+#[test]
+fn an_outage_waits_with_backoff_and_a_successful_recheck_retries() {
+    let (_p, s, task, _owner) = confirmed_outage();
+    s.write(|db| {
+        db.execute("UPDATE runtime_nodes SET status='completed',result_json='{}' WHERE task_id=? AND node_id='b'", [&task])?;
         assert!(obstacles::settle_parked_tx(db, &task)?);
         Ok(())
     })

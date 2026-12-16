@@ -237,10 +237,9 @@ mod coordinator_card_tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    /// Owner directive 2026-12-11: a stall is a process matter. The runtime pauses the
-    /// task itself with a report instead of opening a question the owner must answer.
+    /// Existing runtime pause reports still render and honor the owner's Resume.
     #[test]
-    fn a_runtime_stall_pauses_the_task_with_a_report_and_no_owner_question() {
+    fn a_retained_runtime_pause_report_has_no_owner_question() {
         let root =
             std::env::temp_dir().join(format!("runtime-stall-card-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&root).unwrap();
@@ -265,22 +264,28 @@ mod coordinator_card_tests {
                  VALUES ('t',10,'evidence','worker-frontend-dev','objective','[]','[\"src\"]','execution','pending')",
                 [],
             )?;
-            // The runtime decides a stall itself: it pauses the task with its report
-            // and opens no owner question.
-            assert!(crate::scheduler::retry::stall_pause_tx(db, "t", "evidence", "dependency_no_progress")?);
+            let report = || lifecycle::runtime_pause::Report {
+                situation: "dependency_no_progress".into(),
+                reason: "dependency_no_progress".into(),
+                node: "evidence".into(),
+                tried: vec!["dependency decision".into()],
+                blocked: "Waiting for producer evidence".into(),
+                evidence: json!({"revision":10}),
+            };
+            assert!(lifecycle::runtime_pause::pause_tx(db, "t", report())?.is_some());
             assert!(decisions_tx(db, &binding)?.is_empty());
             let open: i64 = db.query_row(
                 "SELECT count(*) FROM pending_questions WHERE task_id='t' AND status='open'", [], |r| r.get(0))?;
             assert_eq!(open, 0);
             assert_eq!(domain::task_tx(db, "t")?.0, TaskState::Paused);
-            let report: String = db.query_row(
+            let retained: String = db.query_row(
                 "SELECT payload_json FROM runtime_events WHERE task_id='t' AND type='TASK_PAUSED_BY_RUNTIME'", [], |r| r.get(0))?;
-            let report: Value = serde_json::from_str(&report)?;
-            assert_eq!(report["situation"], "dependency_no_progress");
-            assert_eq!(report["node"], "evidence");
-            assert!(report["message"].as_str().unwrap().contains("send a message"), "{report}");
+            let retained: Value = serde_json::from_str(&retained)?;
+            assert_eq!(retained["situation"], "dependency_no_progress");
+            assert_eq!(retained["node"], "evidence");
+            assert!(retained["message"].as_str().unwrap().contains("send a message"), "{retained}");
             // Already paused: nothing more is recorded.
-            assert!(!crate::scheduler::retry::stall_pause_tx(db, "t", "evidence", "dependency_no_progress")?);
+            assert!(lifecycle::runtime_pause::pause_tx(db, "t", report())?.is_none());
             // The owner's Resume restores the saved state and marks the runtime pause.
             domain::owner_pause_tx(db, "t", &owner, "resume-after-runtime-pause", true, domain::pause_version_tx(db, "t")?)?;
             assert_eq!(domain::task_tx(db, "t")?.0, TaskState::Executing);
@@ -1200,7 +1205,7 @@ pub fn close_unconfirmed(
     })
 }
 
-fn key(request: &Value) -> CoreResult<&str> {
+pub(crate) fn key(request: &Value) -> CoreResult<&str> {
     let key = request["requestId"]
         .as_str()
         .ok_or(CoreError::Refused("invalid_request"))?;
@@ -2303,7 +2308,7 @@ fn permission_item(
     };
     // Deny is the runtime's recommendation: the safe answer when nothing says otherwise.
     let option = |label: &str| {
-        let mut o = json!({"optionId":format!("wo_{}", &crate::digest(format!("{id}:{label}").as_bytes())[..40]),"label":label});
+        let mut o = json!({"optionId":pd::option_id(id,label),"label":label});
         if label == pd::DENY {
             o["recommended"] = json!(true);
         }
@@ -2727,7 +2732,7 @@ fn conversation_decisions(
     Ok((items, revision))
 }
 
-fn decision_revision(
+pub(crate) fn decision_revision(
     project: &str,
     execution: &str,
     session: &str,
@@ -2782,6 +2787,15 @@ pub(crate) fn history_follow_decisions(
             decision_revision(project, execution, &binding.session, &[])?,
         )
     };
+    history_follow_page(items, revision, high, previous)
+}
+
+pub(crate) fn history_follow_page(
+    items: Vec<Value>,
+    revision: String,
+    high: workspace_protocol::core::Version,
+    previous: Option<&str>,
+) -> CoreResult<(String, Option<Value>)> {
     if previous == Some(revision.as_str()) || items.len() > 64 {
         return Ok((revision, None));
     }
@@ -2964,9 +2978,28 @@ pub fn answer_with_input(
     session: Option<&str>,
     capture: Option<&crate::input::Capture>,
 ) -> CoreResult<Value> {
+    answer_with_input_receipt(store, project, actor, command, session, capture)
+        .map(|(receipt, _)| receipt)
+}
+
+/// The second result identifies a standalone permission answer committed through
+/// the file writer. Such a decision creates no deferred answer or planning work.
+pub fn answer_with_input_receipt(
+    store: &Store,
+    project: &str,
+    actor: &str,
+    command: &Value,
+    session: Option<&str>,
+    capture: Option<&crate::input::Capture>,
+) -> CoreResult<(Value, bool)> {
     let capture = capture.filter(|c| !c.blocks.is_empty());
     if command["payload"].get("capture") != capture.map(|c| c.fingerprint()).as_ref() {
         return refuse("invalid_input_capture");
+    }
+    if capture.is_none() {
+        if let Some(receipt) = store.file_answer_permission(project, actor, command, session)? {
+            return Ok((receipt, true));
+        }
     }
     let outcome = answer_in_transaction(store, project, actor, command, session, capture);
     // A superseded refusal rolls back answer_tx's authority-loss cancellation.
@@ -2986,7 +3019,7 @@ pub fn answer_with_input(
             waits::cancel_unauthorized_tx(db, &b.task)
         });
     }
-    outcome
+    outcome.map(|receipt| (receipt, false))
 }
 fn answer_members<'a>(
     decisions: &'a [Value],

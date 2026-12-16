@@ -23,6 +23,7 @@ mod testrun;
 mod toml;
 mod tools;
 mod update_signing;
+mod webdev_sql;
 // Share the pure display mapping without making the build tool depend on the protocol crate.
 #[path = "../../workspace-protocol/src/worker_labels.rs"]
 mod worker_labels;
@@ -51,6 +52,7 @@ generation (check never writes; write regenerates):
 verification:
   check-pins                          reviewed Rust/CLI dependency pins (no build, no network)
   prerequisite-probe                  read-only inventory of native-build prerequisites (inventory only)
+  webdev-sql <state> <project> <sql-file> [count-query]   apply a synthetic web-dev fixture batch to a stopped Dev store
   test-fast             [--list] [--only NAMES] [--skip NAMES]   bounded no-paid cargo + npm suites, sequential
                         [--list] --affected BASE        select Rust packages by Git merge-base changes; full fallback
 package identity:
@@ -260,6 +262,7 @@ fn run(raw: &[String]) -> Res<i32> {
         }
         "check-pins" => return pins::run(&args.root()?),
         "prerequisite-probe" => return prerequisites::run(),
+        "webdev-sql" => webdev_sql::run(&args.positional[1..])?,
         "help" | "--help" | "-h" => println!("{USAGE}"),
         other => return Err(format!("unknown command {other}\n{USAGE}")),
     }

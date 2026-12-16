@@ -25,6 +25,7 @@ export type ProjectSlice = { project: Project; tasks: Task[]; sessions: TaskSess
 export type ProjectionUpdate = { kind: "projection"; version: string; standIn?: true } & ({ scope: "workspace"; state: WorkspaceState } | { scope: "project"; slice: ProjectSlice; generation?: string; patchedTaskIds?: readonly string[] });
 /** What the owner decided about a task. The runtime knows nothing of these, so they come from the machine and sit over its facts. */
 export type TaskOverlay = Partial<Pick<Task, "title" | "titleState" | "projectReleaseQualification" | "releaseQualification" | "acceptance" | "reviewActions" | "integrationFacts" | "closedAs" | "doneAt" | "archive" | "archiveHold" | "targetBranch" | "sprintId" | "dependencies" | "integration" | "notVerifiedByCortex" | "purgeBlocker" | "work" | "checkout" | "checkoutBranch" | "checkoutBranchSelection" | "settings" | "result" | "conflict" | "merge" | "resolvedBy" | "writeDenials" | "spend" | "reworkAvailable" | "resultReworkAvailable" | "reworkUnavailableReason" | "reworkWarnings" | "reworkVersion" | "reworkOwnerEpoch" | "reworkExecutionId" | "sprintRoute" | "workerPlan" | "workerPlanSummary">> & {
+  draftPending?: Task["draftPending"];
   status?: "ready_to_merge" | "done"; automaticReady?: boolean; planning?: boolean; purged?: boolean; retiredPlanner?: boolean;
   /** Latest coordinator attempt clock and reported usage, read with task facts. */
   coordinatorMetrics?: Pick<TaskSession["coordinator"], "elapsedMs" | "runningSince" | "usage">;
@@ -66,6 +67,9 @@ export type RepositoryReadState = { status: "loading" } | { status: "error"; mes
   | { status: "loaded" | "not-a-repository"; repo: ProjectRepo; openBranch: string; defaultBranch: string };
 export type RepositoryUpdate = { kind: "repository"; projectId: string; read: RepositoryReadState };
 export type PortUpdate = RepositoryUpdate | { kind: "preview"; slice: ProjectSlice; facts: ProjectFacts } | { kind: "enrichment"; update: ProjectionUpdate } | { kind: "project_state"; project: Project; issue: string | null; cause?: string | null } | { kind: "project_migration"; projectId: string; active: boolean } | { kind: "delta"; update: ProjectionUpdate } | { kind: "registry"; projectIds: string[] } | ProjectionUpdate | { kind: "connection"; connection: PortConnection } | { kind: "facts"; facts: ProjectFacts } | { kind: "machine"; facts: MachineFacts }
+  /** One recorded message whose saved card could not be settled: the reopen was refused (a confirmed no-op) or its
+   *  outcome is unknown. The message itself is sent; this carries no service code or wire text to show. */
+  | { kind: "saved_card_unreconciled"; projectId: string; taskId: string; requestId: string; outcome: "refused" | "unknown" }
   /** With `projectId`: that project's events arrived, so its tasks and facts are read again. Without: what the machine can
    *  do changed (a resubscribe, a registry change), so everything is read again. */
   | { kind: "refresh"; projectId?: string; full?: true } | ConversationUpdate | { kind: "conversation_evicted"; projectId: string; taskId: string; executionId: string };
@@ -349,7 +353,12 @@ export type FileMedia = { mime: string; data: string };
 export type FileSaveResult = { outcome: "saved"; revision: string; size: number } | { outcome: "conflict"; revision: string | null } | { outcome: "writer_active"; writer: string } | { outcome: "refused"; message: string } | { outcome: "unknown" };
 
 /** Native read snapshots and patches use a separate generation/sequence domain from mutation receipts. */
-export type NativeTaskSnapshot = { projectId: string; generation: string; highWatermark: string; version: string; items: import("@cortex/workspace-contract").Task[] };
+export type NativeTaskSnapshot = {
+  projectId: string; generation: string; highWatermark: string; version: string;
+  items: import("@cortex/workspace-contract").Task[];
+  /** Paired product records identify display rows that have no committed task version yet. */
+  pendingDraftIds?: ReadonlySet<string>;
+};
 export type NativeHistoryHead = { taskId: string; executionId: string; position: string; questionsEmpty: boolean };
 export type NativeTaskDeltaScope = { taskId: string; history: boolean; historyReset?: boolean; card: boolean; decisions: boolean; result: boolean };
 export type NativeTaskDelta = { projectId: string; historyHeads?: NativeHistoryHead[]; taskChanges?: NativeTaskDeltaScope[]; batch: { generation: string; streamKey: { scope: "project"; project_id: string }; fromSequence: string; throughSequence: string; changes: NativeTaskChange[] } };
@@ -395,7 +404,8 @@ export function applyNativeTaskDelta(snapshot: NativeTaskSnapshot, delta: Native
   const changes = new Map<string, NativeTaskRow | null>();
   for (const change of batch.changes) {
     if (change.kind === "project") throw new Error("Native project requires resnapshot");
-    const prior = changes.has(change.id) ? changes.get(change.id) : nativeTaskAt(snapshot, change.id);
+    const prior = changes.has(change.id) ? changes.get(change.id)
+      : snapshot.pendingDraftIds?.has(change.id) ? undefined : nativeTaskAt(snapshot, change.id);
     if ((prior?.version ?? "0") !== change.baseVersion || compareVersions(change.newVersion, change.baseVersion) <= 0) throw new Error("Native entity base changed");
     if (change.operation.type === "remove") changes.set(change.id, null);
     else if (change.operation.type === "upsert") {
@@ -411,6 +421,9 @@ export function applyNativeTaskDelta(snapshot: NativeTaskSnapshot, delta: Native
   let rows: NativeTaskRow[] | undefined;
   const next: NativeTaskSnapshot = {
     projectId:snapshot.projectId, generation:snapshot.generation, version:snapshot.version, highWatermark:batch.throughSequence,
+    ...(snapshot.pendingDraftIds?.size
+      ? {pendingDraftIds: new Set([...snapshot.pendingDraftIds].filter(id => !changes.has(id)))}
+      : {}),
     get items() { return rows ??= [...nativeRows(next).values()]; },
   };
   nativeTaskOverlays.set(next, {prior:snapshot,changes,depth:depth >= 32 ? 1 : depth+1});
@@ -437,6 +450,7 @@ export function overlayTask(task: Task, overlay: TaskOverlay | undefined, branch
   const ownerPaused = task.observedPhase === "paused" && !task.automaticContinuation?.pause;
   const reopened = (task.process === "live" || ownerPaused) && status === "ready_to_merge";
   const next: Task = { ...task, ...facts, checkout: facts.checkout ?? checkout, status: reopened ? task.status : status ?? task.status };
+  if (overlay.draftPending !== true || next.status !== "draft" || next.executionId !== null) delete next.draftPending;
   if (facts.settings) delete next.settingsPlaceholder;
   if (reopened) {
     next.acceptance = null;

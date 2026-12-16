@@ -125,9 +125,11 @@ run typecheck` when the package declares a `typecheck` script. They start after 
 in-scope files have been unchanged for 8 seconds. One
 early check runs at a time across the service (`CORTEX_EARLY_CHECKS=0` turns them
 off), and each launch passes the verification launch admission (memory-pressure wait,
-budgeted low-CPU-weight slice). A failure reaches the worker as a runtime note on the
-guidance channel, once per distinct output. A unit without a known cheap check, a
-timeout, memory pressure or a cancelled run is reported as not run. Early checks are
+budgeted low-CPU-weight slice). The next normal worker turn receives current failures grouped by unit.
+These notes never interrupt an active turn. If the worker finishes first,
+the early-check report remains available for review. Memory pressure delays launch
+without using the execution deadline. A unit without a known cheap check, an
+execution timeout or a cancelled run is reported as not run. Early checks are
 never verification evidence. The early-check report (each check passed, failed or not
 run with its reason, and which declared checks relate to the changed files) is part of
 the packet of the node review, so the reviewer sees it. A cargo early check builds in
@@ -203,20 +205,18 @@ or child wait, which previously kept the process alive after a finished stop), a
 watchdog thread exits the process with status 1 at 25 seconds (`outcome=forced_exit`)
 should anything block every runtime thread.
 
-Starting a new budgeted slice also yields to memory pressure: while the launch-admission
-observations below (PSI stalls, the quiet window after one, and the heavy-command
-`MemAvailable` floor) report pressure, the verification waits up to 30 seconds
-(`SLICE_HEADROOM_WAIT`) polling every 500 ms, then starts anyway, so verification can never
-wait forever on a busy host and the slice's own limit still applies. The wait ends early
-when the command is cancelled, and a wait is recorded on the receipt as `memory_wait`
-(`waited_ms`, last `reason`). Not verified against an installed Release service.
+Starting a new verification slice waits while the host reports memory pressure.
+The verification checks for recovery every 250 ms and starts once admission
+allows it. Cancellation or service shutdown can end the wait without starting
+the command. Time spent waiting for memory is excluded from verification execution
+deadlines, including the shared deadline for a Cargo build and test. The receipt
+records a wait as `memory_wait` (`waited_ms` and the last `reason`).
 
 Brokered commands use measured launch admission, not a permit held for the life
 of a command. A direct-executable allowlist and read-only Git queries are light; other
-executables and shells use the heavier reserve (see the classification below). One heavy or unknown payload starts per shared
-launch cycle, with a 128 MiB startup reservation until a fresh 250 ms sample;
-a light launch can overlap if its reserve still fits. Errors and cancellation
-release the reservation. Already running work continues under pressure.
+executables and shells use the heavier reserve (see the classification below). Each launch reserves 128 MiB of startup memory for up to 250 ms.
+Concurrent launches count these reservations against an 80% usage threshold
+on the host and finite cgroup limits. A rejected launch releases its reservation. Already running work continues under pressure.
 
 On Linux, command headroom is the smaller known value of kernel `MemAvailable`
 (which already includes reclaimable cache) and finite `memory.max` minus current
@@ -224,31 +224,37 @@ usage at the destination and its relevant ancestors. The configured scope limit
 is considered before creation and actual placement is checked when observable.
 A sibling scope does not use the service-only leaf. Missing or malformed data is
 unknown, not zero or an explicit unbounded maximum; known observations still
-apply. Host and attributable cgroup PSI and a 95% finite hard-limit guard also
+apply. Host and attributable cgroup PSI and the 80% threshold also
 affect admission. High counter changes are diagnostics, not triggers; the kernel's
 `MemoryHigh` throttling remains in force.
 
 `CORTEX_MEMORY_CRITICAL_MIB` and `CORTEX_MEMORY_HEAVY_MIB` set the light
 and heavy floors (defaults 512 and 1536 MiB, range 64–1,048,576 MiB; heavy is
 at least critical). Light launches wait at full PSI 10% or some PSI 40%;
-heavy/unknown launches at 5% or 20%. After pressure, two stable seconds with
-available full PSI below 1% and some PSI below 5% and sufficient headroom allow
-recovery. A queued command stays queued for up to 20 minutes
-(`COMMAND_ADMISSION_BOUND`) while memory, the shared launch cycle or a heavy-command slot
-holds it, with its wait recorded (`NATIVE_RESOURCE_WAITING`); it never starts anyway. A
+heavy/unknown launches at 5% or 20%. After pressure, the next sample with full PSI below 1%, some PSI below 5%
+and sufficient headroom allows recovery. A queued command has a 20-minute admission budget
+(`COMMAND_ADMISSION_BOUND`). Confirmed memory and aggregate CPU waits pause this budget.
+The runtime records wait changes in `NATIVE_RESOURCE_WAITING` and keeps
+checking cancellation and authority. A
 model's command call keeps its own launch budget (about four minutes, below the
 engine's tool-call timeout). A worker's command still queued one minute before that
 budget runs out is parked instead of failing: the call answers `state: queued` with the
 command's `tool_call_ref` (`NATIVE_COMMAND_QUEUED`, a queued receipt), the command keeps
-its place in the queue for the 20-minute bound and runs when admitted, and its settled
+its place until admission, cancellation or expiry of the remaining budget, and its settled
 receipt reaches the worker through `command_wait` or the end-of-turn continuation, as
 for any long command. A host request (`outside_command`, or a `command_run` rerouted to
 the host) answers pending at the same point, marked `launch_state: queued` while nothing
-has launched, and its receipt is delivered the same way. A parked command that is never
+has launched, and its receipt is delivered the same way. When a coordinator's
+host request waits for memory or aggregate CPU capacity near the transport
+deadline, the service returns a pending status and keeps the original request. The same live coordinator
+attempt receives the result for that request key after admission. The service
+checks the channel and ownership before delivery. A parked command that is never
 admitted, or is stopped while queued, settles as `command_not_started` with its cause.
-Only a call that cannot be parked (a cancelled request) still ends with
-`command_request_expired_before_start`. Either refusal is a settled no-launch receipt
-whose `message` says that nothing ran, that this is host contention and how to retry.
+An explicit MCP cancellation received before the pending reply stops a parked
+command that is still awaiting admission.
+An expired launch budget records `command_request_expired_before_start` and an
+explicit cancellation records `command_cancelled_before_start`. An admission
+timeout receipt explains that nothing ran and how to retry after contention eases.
 Waits can display the controlling measurement.
 
 `CORTEX_RESOURCE_NAMESPACE` isolates shared admission for a separate service;
@@ -259,7 +265,9 @@ sprint capacity, runtime-owned and shared verification retain their separate
 protections. Engine launches use the heavy floor and the smaller known headroom
 from host `MemAvailable` and the service cgroup hierarchy. The cgroup estimate
 considers finite `memory.max` and `memory.high` and credits inactive file cache.
-After pressure, engine launches wait through a ten-second quiet window.
+Engine launches resume on the first sufficient recovery sample. The separate
+engine handshake limit still applies when configured. Observed memory and CPU waits extend the
+start deadline by the time spent waiting. A slow handshake consumes its usual budget.
 Runtime-owned verification commands are classified by what they run. `Light`
 is a small set of low-footprint programs (`rg`, `grep`, `test`, `stat`, `wc`, hashing
 tools and similar) and read-only Git queries (`status`, `diff`, `log`, `rev-parse`,
@@ -285,10 +293,11 @@ A waiting verification polls every 250 ms and records `NATIVE_RESOURCE_WAITING` 
 `slots_in_use` and `slots_offered` measurements. The task's time breakdown
 (`counts.capacityReasons`) totals the waits and their time per reason, and the Work
 details list shows the heavy-command slot waits.
-Engine starts (the admission measurement and the handshake) share engine-start slots
-across every Cortex process of the host user: two on a host with at least 8 CPUs and
-16 GB of memory, otherwise one. `CORTEX_ENGINE_START_SLOTS` (1 to 4) fixes the count; an
-invalid value is ignored. A session start that finds every slot taken
+Engine starts have no fixed handshake limit by default. Launch admission checks
+aggregate host CPU usage across cores and memory headroom. At or above 80%
+CPU usage, new launches wait for a reading below the threshold.
+`CORTEX_ENGINE_START_SLOTS` (1 to 4) adds an explicit per-user limit. With
+this limit, a session start that finds every slot taken
 (`engine_start_slot`) asks again every 25 ms and rechecks its authority every 250 ms, so
 it is not overtaken indefinitely by other starts that take a freed slot first. A queued
 machine short text (task or sprint title, Git draft or the Auto classifier) can take
@@ -743,10 +752,11 @@ Every structural gate passed; none compared the result with the goal.
   coordinator plans what remains.
 - **Final result.** `synthesis_submit` and `answer_submit` report `outcomes`
   (`id`, `status` `done` or `not_done`, `evidence`). A synthesis with any outcome not
-  done, missing or unknown is refused before anything is recorded
-  (`completion_goal_not_met`, `final_outcomes_required`, `final_outcome_unknown`);
-  the refusal lists the plan outcomes (`plan_outcomes`) and tells the coordinator
-  to continue with `replan_request` or ask the owner. The ids to report are always
+  done, missing or unknown is refused before anything is recorded. For each
+  outcome reported done, the coordinator states the observed result and cites
+  its retained report, verified check or delivered artifact. The refusal lists
+  missing, unknown, duplicate and unfinished outcome IDs and IDs that still need
+  evidence. The ids to report are always
   visible beforehand in `task_get_context` and the capsule (`plan_summary.outcomes`).
   From RECONCILING the only ways on are a replan, an owner question, or the
   owner's close as is. A direct answer may leave an outcome not done only after the
@@ -754,8 +764,13 @@ Every structural gate passed; none compared the result with the goal.
   the runtime then appends its own "Goal not fully met (owner's decision)" section.
   `not_verified` lists only recorded checks and runtime limits that did not pass;
   anything else is refused `not_verified_not_a_check`. `complete_tx` itself refuses
-  `completion_goal_not_met` when the recorded final result leaves an outcome
-  undone or out. The coordinator's synthesis reports the outcomes done only on
+  `completion_goal_not_met` when a stored result omits an outcome or its
+  evidence. Final acceptance identifies unfinished nodes, missing reports,
+  unavailable review bindings and unresolved mandatory commands in the retained
+  coordinator context. For command verification, Cortex rechecks the exact
+  recorded receipts of a current pass carrying its owner epoch. The coordinator
+  uses the gaps to continue the remaining work or seek an owner decision.
+  The coordinator's synthesis reports the outcomes done only on
   the approving reviewer's full goal coverage; otherwise the coordinator reconciles.
 - **Older plans.** A plan accepted before plans named outcomes still opens and
   progresses: its review needs no goal coverage, but the coordinator names the
@@ -1013,7 +1028,7 @@ Available strategy proposals are:
 Before technical recovery, each failed node and each review dead end or failed reviewer is classified from recorded evidence (`FAILURE_CLASSIFIED`; rules in `classify`, `crates/cortex-core/src/lifecycle/obstacles.rs`):
 **access** (an explicit `missing_access` blocker, or a recognized access-related command reporting a missing login, credential or permission, such as HTTP 401/403 or a missing sudo password; ordinary test output is not access evidence; a `missing_access` claim from a worker that ran no failed command, met no refused request and quotes no login or permission error is technical instead, `blocker_missing_access_unattempted`, and the next attempt is told to try the action first) first returns an execution node to its coordinator through the scoped handoff for a changed authorized approach or ordinary replanning. Only a coordinator diagnosis that confirms indispensable owner access records one open `OWNER_ACTION_REQUIRED` `{id, kind: access, service, detail, node, revision}` per task and service and parks that execution node while unrelated nodes keep running; review access failures return to the coordinator through technical recovery for an authorized alternative or a structured owner question when necessary; `OWNER_ACTION_RESOLVED {id}`, or a later environment preflight that shows the login present (recorded as `OWNER_ACTION_RESOLVED` with `by: environment_recheck`), retries the node at once. The owner can dismiss an action even when the service is a registry hostname with no built-in login or probe.
 **owner_decision** (an `owner_decision` dead end, or conflicting requirements) records `OWNER_DECISION_REQUIRED` and a durable `OWNER_DECISION_COORDINATOR_REQUIRED` trigger bound to the exact failed assignment, node and revision. It opens no owner question by itself: the node stays parked (dependents wait, unrelated nodes keep running) until the coordinator decides, either by retrying exactly that node with `owner_decision_retry` or by asking the owner with `user_question_request`; if that coordinator turn fails, times out or ends without a decision, the node stays parked and the runtime schedules another coordinator turn. See [owner decision blockers](../steering-and-questions/index.md#owner-decision-blockers). The owner's answer retries that node (a legacy idle plan can still fall back to an `AUTOMATIC_CONTINUATION` with strategy `ask_owner` that uses no rung); a plan is refused with `owner_question_required` until the coordinator asks only for legacy task-level decisions without an `assignment_ref`.
-An execution node with an unused scoped handoff can take an authorized alternative before waiting for a network or server failure. A coordinator who confirms the wait, a failed consultation, or an exhausted handoff leaves the original endpoint on its ordinary recheck schedule. Rate limits go directly to backoff.
+An execution node with an unused scoped handoff can take an authorized alternative before waiting for a network or server failure. A coordinator who confirms the wait puts the original endpoint on its ordinary recheck schedule. An unavailable handoff or a recurrence after that handoff returns for ordinary coordinator recovery. Rate limits go directly to bounded backoff.
 
 A parked **external_outage** (DNS failure, refused or timed-out connection, 5xx or 429 from a named remote host; local hosts stay technical; only the service's built-in endpoints `api.github.com`, `github.com`, `api.openai.com`, `chatgpt.com` and `api.anthropic.com` over HTTPS port 443 qualify, so a destination inferred from failure text or arguments that is not on that list stays technical with an unsupported-recheck diagnostic and is never probed) records `EXTERNAL_WAIT_STARTED` and is rechecked by the runtime without model calls (TCP connect or HEAD) after 1, 2, 5, 10 and then every 30 minutes (`EXTERNAL_WAIT_RECHECKED`, `EXTERNAL_WAIT_ENDED`). Every recheck revalidates the exact host, port and scheme before DNS, refuses the whole answer if any address is private, loopback, link-local, unspecified or otherwise special-use, and connects to the checked address. The HEAD check is a fixed `-q` curl with an empty environment, no proxy, no redirects and no netrc, so the owner's configuration and credentials are never used; a DNS, connect, status, 429 or 5xx failure never marks the wait ready. When only parked access or outage work remains, the task pauses with `pause_kind: obstacle` and resumes the same plan when every obstacle has closed.
 Everything else is **technical** and takes the ladder. Real progress is marked with `TASK_PROGRESS` `{kind: plan_accepted | node_completed | check_passed | review_passed | verification_passed, node}`; this is the signal a "no progress" notice is built on. The notifier records the start of the interval when a desktop notification is accepted. Further command starts, finishes and timer checks share that receipt. Review results of `REQUEST_CHANGES`, `INCOMPLETE` or `BLOCK` do not add progress markers, even if the review includes passing checks.
@@ -1074,7 +1089,7 @@ What remains: a route, connection, quota or authentication problem waits as `ext
 
 An effect whose outcome is unknown is never replayed blindly. When the continuation resumes and every owned session is confirmed gone, each write, edit, call or other synchronous effect without a complete receipt is settled with outcome `unknown` (`settled_by: runtime_reverify`) and listed in `RUNTIME_UNCERTAINTY_RECORDED` and in the coordinator's prompt, which re-verifies it from the files, Git state and receipts before redoing it. A command receipt that may still run is waited for until the host settles it (`native_command_outcome_pending`).
 
-An INCOMPLETE review never leads to verification by itself. Its findings, cross-cutting ones included, are fixed first. Parts only its tools could not reach (`tool_unavailable`), with nothing to repair, get one follow-up review narrowed to them (`REVIEW_RERUN`, routed to another model than the earlier reviewers, its objective listing the parts and asking for another approach); when that follow-up meets the same dead end the parts are routed as owner decisions and the coordinator asks the owner whether to close them as is. Required changed files a review left uncovered (a coverage gap) are the exception: the runtime reviews them in further slices while each slice covers more of them, and a slice that covers nothing new leaves them a technical dead end for the ladder, never an owner decision (see [orchestration](../orchestration/index.md)). Only the owner's decision (an answered owner decision about the same parts, or `accept_unverified` on the runtime's loop question) turns them into disclosed unverified limits (`REVIEW_LIMIT_DISCLOSED`, `owner_authorized: true`) that the final result must disclose; only such a review binds verification and completion like an approval. A failed final check returns to planning for three direct repairs per rung of the ladder, then continues on the next rung; a failed required check is never dropped from a repair plan. A verification outcome caused by the verifier's environment is not a failed check: the runtime reruns it and otherwise waits (see **Verifier environment** below). A limit the runtime disclosed when it broke a loop (`LOOP_BROKEN.limits`, since the last reopen) is a gap of the final result, which must list it under Not verified even after a replan. Exhausting the replan budget does not schedule a consultant. The dedicated recovery strategy ladder can still request one after failures. Continuations never waive review or verification and grant no permission.
+An INCOMPLETE review never leads to verification by itself. Its findings, cross-cutting ones included, are fixed first. Missing access or tools go to the coordinator with the outstanding evidence and observed route. Another independent review requires a changed approach that checks the relevant access. The runtime can continue required-file coverage in slices while the remaining count decreases (see [orchestration](../orchestration/index.md)). Only the owner's decision (an answered owner decision about the same parts, or `accept_unverified` on the runtime's loop question) turns them into disclosed unverified limits (`REVIEW_LIMIT_DISCLOSED`, `owner_authorized: true`) that the final result must disclose; only such a review binds verification and completion like an approval. A failed final check returns to planning for three direct repairs per rung of the ladder, then continues on the next rung; a failed required check is never dropped from a repair plan. A verification outcome caused by the verifier's environment is not a failed check: the runtime reruns it and otherwise waits (see **Verifier environment** below). A limit the runtime disclosed when it broke a loop (`LOOP_BROKEN.limits`, since the last reopen) is a gap of the final result, which must list it under Not verified even after a replan. Exhausting the replan budget does not schedule a consultant. The dedicated recovery strategy ladder can still request one after failures. Continuations never waive review or verification and grant no permission.
 
 A task that an Automatic sprint started is bound at start to `AUTOMATIC_POLICY_BOUND`, a trusted host option that commands, plans and model tools cannot set. It adds the Automatic finish rules (attributable file-tool writes, failed checks kept in repair plans); the continuation itself follows the no-stop policy above for every task. See [sprint run modes](../../cortex-workspace/local-task-execution.md#sprint-run-modes).
 
@@ -1089,7 +1104,7 @@ submits a fresh verdict in the same attempt, with no new review cycle.
 A sprint member's completion also waits for its sprint impact verdict. At each coordinator turn the service records the sprint's unstarted drafts (`SPRINT_MEMBER_BOUND`); an owner message delivered to the coordinator (`STEERING_DELIVERED`), an owner rework (`TASK_REOPENED` with origin `owner_rework`) or an owner answer (`USER_ANSWER_RECEIVED`, `WORKER_USER_ANSWER_RECEIVED`) while one of them is left records `SPRINT_IMPACT_CHECK_REQUIRED`. Completion is refused with `sprint_impact_pending` (named once as `SPRINT_IMPACT_PENDING`) and the coordinator's next turn records the verdict with `sprint_revision_submit` (`SPRINT_IMPACT_VERDICT`). Verdict `unchanged` resolves the check (`SPRINT_IMPACT_RESOLVED`); a revision is recorded (`SPRINT_REVISION_SUBMITTED`), reviewed by a fresh independent reviewer (`SPRINT_REVISION_REVIEW_SCHEDULED`, REVIEWING, then back to the PLANNING or RECONCILING state it came from with `SPRINT_REVISION_APPROVED` or `SPRINT_REVISION_CHANGES_REQUESTED`), and resolves the check once applied (`SPRINT_REVISION_APPLIED`) or handed to the owner (`SPRINT_REVISION_AWAITING_OWNER`). A refused apply (`SPRINT_REVISION_APPLY_REFUSED`) leaves the check open. The revision review is excluded from the task's own review binding, its review-not-required waiver and its change-review history. Sprint plan and revision reviews neither wait for active writers nor take a new checkout reservation. A sprint revision review preserves the task's existing reservation after the current revision passes host verification. Ordinary reviews without project changes to certify also do not need a reservation; change reviews, reviews with incomplete change evidence, and host verification still use a stable checkout. See [re-checking the sprint after an owner change](../../cortex-workspace/local-task-execution.md#re-checking-the-sprint-after-an-owner-change).
 
 Only an immutable, attempt-owned report and its structured result close a node.
-A reviewer, required whenever the project changed, submits APPROVE, REQUEST_CHANGES, BLOCK or INCOMPLETE. Every worker, a reviewer included, finishes its own assignment: `result_submit` refuses, correctably and before anything is published, a result that leaves something the worker can still do (an uncovered part without a dead-end blocker, an unread changed file the review packet marks required, that is a change of this task ([review of the task's own changes](../orchestration/index.md#review-of-the-tasks-own-changes)), or a required predecessor report of the review's round, a BLOCK without findings, a failure without its blocker), names each outstanding item in `missing`, and the same session continues on the same channel. The first refusal for open checks lists the check names, receipt references and what keeps them open. A worker inspects those receipts and reruns only when authorized and safe. If a rerun risks side effects or requires a decision outside the worker’s scope, the worker can immediately record failure with a concrete blocker and identify any unfinished work. The original checks and their evidence still govern verification. A turn that ends without a result is asked once more in the same session to finish. A reviewer submits INCOMPLETE only for parts blocked by a named dead end (`missing_access`, `owner_decision`, `other_role_work` or `tool_unavailable`). Items only its tools cannot reach get one narrowed follow-up review; INCOMPLETE never continues to verification without the owner's close-as-is decision; any other dead end is a continuation on the strategy ladder ([no-stop policy](#no-stop-policy-and-the-strategy-ladder), [review outcomes](../orchestration/index.md)). A fix and review round continues only on progress: unchanged task files or the same findings again end the round once (`review_no_progress`) as a continuation that changes approach. The runtime asks no stop question of its own; an earlier version's stored stop question still answers and relaunches the coordinator. Changes produce
+A reviewer, required whenever the project changed, submits APPROVE, REQUEST_CHANGES, BLOCK or INCOMPLETE. Every worker, a reviewer included, finishes its own assignment: `result_submit` refuses, correctably and before anything is published, a result that leaves something the worker can still do (an uncovered part without a dead-end blocker, an unread changed file the review packet marks required, that is a change of this task ([review of the task's own changes](../orchestration/index.md#review-of-the-tasks-own-changes)), or a required predecessor report of the review's round, a BLOCK without findings, a failure without its blocker), names each outstanding item in `missing`, and the same session continues on the same channel. The first refusal for open checks lists the check names, receipt references and what keeps them open. A worker inspects those receipts and reruns only when authorized and safe. If a rerun risks side effects or requires a decision outside the worker’s scope, the worker can immediately record failure with a concrete blocker and identify any unfinished work. The original checks and their evidence still govern verification. A turn that ends without a result is asked once more in the same session to finish. A reviewer submits INCOMPLETE only for parts blocked by a named dead end (`missing_access`, `owner_decision`, `other_role_work` or `tool_unavailable`). Missing tools and access return to the coordinator. An incomplete review needs an explicit owner decision to close an unreachable part as is ([no-stop policy](#no-stop-policy-and-the-strategy-ladder), [review outcomes](../orchestration/index.md)). A fix and review round continues only on progress: unchanged task files or the same findings again end the round once (`review_no_progress`) as a continuation that changes approach. The runtime asks no stop question of its own; an earlier version's stored stop question still answers and relaunches the coordinator. Changes produce
 fix nodes and another review, within the [review cycle budget](#execution-modes-and-review-risk). The review packet presents findings and eligible repair assignments to the coordinator. It may authorize a scoped repair for a displayed current owner through `runtime_recovery_decide`, or choose a repair through a revised plan. The runtime validates the review binding, files, scope, and remaining budget before scheduling; it creates a General writing assignment for an authorized file repair and derives the applicable competencies and inherited route from the files and current owner. A finding that requests only missing execution evidence can be addressed through a read-only assignment. Structured review findings confine fixes to the
 named plan tasks when the runtime can verify them. With no findings and multiple
 implementers, the runtime first returns to the coordinator to plan the remedy
@@ -1431,8 +1446,13 @@ The same task's coordinator reviews the retained context at a technical recovery
 boundary. Its authenticated channel can record one decision for the exact
 admission. Cortex follows a supported recovery action through the ordinary
 planning or runtime verification path. The coordinator can assign the remaining
-work through the next plan. The runtime resolves uncertain effects before retrying,
-and preserves completed results and outstanding checks.
+work through the next plan. This applies to the first work failure. A failed
+work attempt or review round does not change model routing. If independent
+workers are still active, the runtime records the stop against the current
+owner and plan and waits for their results and process settlement. It resolves
+uncertain effects before retrying and preserves completed results and
+outstanding checks. A resource interruption with settled effects can resume the
+same phase when its original route becomes available.
 
 Coordinator no-progress, interrupted-turn and missing-plan recovery offers a
 grounded retry through that channel. It cannot ask the owner to authorize retry,
@@ -1607,8 +1627,8 @@ question or an owner action leaves the task waiting.
 ### Dead ends never loop
 
 The runtime does not admit the same recovery guidance again. For coordinator recovery, see
-[Technical recovery decisions](#technical-recovery-decisions). The dependency and watchdog paths below
-can use [the runtime’s own pause](../failures-and-cancellation/index.md#the-runtimes-own-pause).
+[Technical recovery decisions](#technical-recovery-decisions). The dependency and
+stall paths below hand observed dead ends to the coordinator.
 
 - **Empty dependency decisions.** Each dependency decision turn has a 10-minute budget of
   its own, counted from prompt delivery and shown to the coordinator in the turn's `limits`
@@ -1629,19 +1649,21 @@ can use [the runtime’s own pause](../failures-and-cancellation/index.md#the-ru
   retained independent results. When the runtime already replanned a dependency dead end
   of the same node since the owner's last answer, message or Resume of a runtime pause, or
   the coordinator return budget is spent, it requests a delivery decision with
-  the unfinished node, checkpoint, snapshot and turn count. A missing checkpoint
-  or missing unfinished node still produces a pause report. Resume rechecks the
-  existing decision before starting another turn.
+  the unfinished node, checkpoint, snapshot and turn count. The coordinator sees
+  any absent checkpoint details in the retained observation. A checkpoint's
+  description of a tool refusal does not authorize relaunching the worker.
+  Resume rechecks the existing decision before starting another turn.
 - **Stall watchdog.** A task in `PLANNING`, `EXECUTING` or `RECOVERING` whose process holds
   no driver, that records nothing for 10 minutes (`CORTEX_STALL_SECS` overrides), shows no
   open question and has no recorded wait records `STALL_DETECTED`. The first stall since
-  the owner's last input takes the runtime's next strategy, the ordinary technical stop
-  `task_stalled` (`action: technical_stop`), which hands the task to its coordinator on the
-  strategy ladder. A repeated stall requests a delivery decision
-  (`action: delivery_decision`) with the observed idle time, graph and unfinished
-  steps. Both routes wait for process termination, known command effects and
-  cancellation settlement. An existing wait takes precedence and an explicit
-  Pause remains in effect until the owner resumes.
+  the owner's last input uses the ordinary technical stop `task_stalled`
+  (`action: technical_stop`) to hand the task to its coordinator. A repeated or
+  refused stop requests a coordinator delivery decision (`action: delivery_decision`)
+  with the observed idle time, graph, unfinished steps and any stop refusal.
+  Both routes wait for process termination, known command effects and
+  cancellation settlement. A live write-access wait, a future retry deadline
+  or another registered wait takes precedence. An explicit Pause remains in
+  effect until the owner resumes.
 - **Host commands and a shared file.** A task whose assignment holds only a proposal scope
   for a shared file may still run host commands (a build beside a shared ledger). Only a
   write to the shared file itself is proposal-only: the runtime captures the file before the

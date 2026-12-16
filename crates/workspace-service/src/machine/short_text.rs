@@ -398,41 +398,66 @@ fn title_prompt(description: &str) -> String {
 
 // ---------------------------------------------------------------- titles
 
-fn owner_titled(root: &Path, project: &str, task: &str) -> Result<bool> {
-    let Some(store) = context::open(root, cortex_core::OpenMode::LiveReadOnly)? else {
-        return Ok(false);
-    };
-    let options: Option<String> = store
-        .read(|db| {
-            use rusqlite::OptionalExtension;
-            Ok(db
-                .query_row(
-                    "SELECT o.options_json FROM workspace_task_options o JOIN workspace_tasks t USING(task_id)
-                     WHERE t.project_id=? AND t.task_id=?",
-                    (project, task),
-                    |r| r.get(0),
-                )
-                .optional()?)
-        })
-        .map_err(context::core)?;
-    Ok(options
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-        .is_some_and(|o| o.get("draftTitle").is_some()))
+enum TaskTitleInput {
+    OwnerTitle,
+    Untitled(Option<String>),
 }
-pub(super) fn description(root: &Path, project: &str, task: &str) -> Result<Option<String>> {
+
+fn task_title_input(
+    root: &Path,
+    project: &str,
+    task: &str,
+    load_description: bool,
+) -> Result<Option<TaskTitleInput>> {
     let Some(store) = context::open(root, cortex_core::OpenMode::LiveReadOnly)? else {
         return Ok(None);
     };
+    // Keep the command readable even if the writer commits the task after
+    // this snapshot starts and tries to retire the command before we read it.
+    let _pin = cortex_core::store::owner_commands::pin(&store).map_err(context::core)?;
     store
         .read(|db| {
             use rusqlite::OptionalExtension;
-            Ok(db
+            let materialized: Option<(Option<String>, Option<String>)> = db
                 .query_row(
-                    "SELECT description FROM workspace_tasks WHERE project_id=? AND task_id=?",
-                    (project, task),
-                    |r| r.get(0),
+                    "SELECT o.options_json, CASE WHEN ?3 THEN t.description END
+                     FROM workspace_tasks t LEFT JOIN workspace_task_options o USING(task_id)
+                     WHERE t.project_id=?1 AND t.task_id=?2",
+                    (project, task, load_description),
+                    |row| Ok((row.get(0)?, row.get(1)?)),
                 )
-                .optional()?)
+                .optional()?;
+            if let Some((options, description)) = materialized {
+                let owner_title = options
+                    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                    .is_some_and(|options| options.get("draftTitle").is_some());
+                return Ok(Some(if owner_title {
+                    TaskTitleInput::OwnerTitle
+                } else {
+                    TaskTitleInput::Untitled(description)
+                }));
+            }
+            let pending = match cortex_core::projections::pending_board_drafts(
+                db,
+                project,
+                &crate::actor(),
+                &store.key().checkout_root().to_string_lossy(),
+            ) {
+                Ok(pending) => pending,
+                Err(error) if error.code() == "project_inactive" => return Ok(None),
+                Err(error) => return Err(error),
+            };
+            let Some(draft) = pending.iter().find(|draft| draft.id() == task) else {
+                return Ok(None);
+            };
+            Ok(Some(if draft.payload()["draftTitle"].is_string() {
+                TaskTitleInput::OwnerTitle
+            } else {
+                let description = load_description
+                    .then(|| draft.full_description())
+                    .transpose()?;
+                TaskTitleInput::Untitled(description)
+            }))
         })
         .map_err(context::core)
 }
@@ -626,6 +651,7 @@ fn title_retryable(reason: &str) -> bool {
         "short_text_capacity_timeout"
             | "engine_start_busy"
             | "waiting_for_memory"
+            | "waiting_for_cpu"
             | "no_answer"
             | "unusable_answer"
     )
@@ -1606,11 +1632,16 @@ pub(super) async fn run(
             super::task_actions::require_consistent_records(root, project, &task)?;
             let product = super::native::product(state, project)?;
             let record = &product["tasks"][&task];
-            if record["titleState"] == "user" || owner_titled(root, project, &task)? {
+            if record["titleState"] == "user" {
                 return Ok(json!({"jobId":null,"skipped":"owner_title"}));
             }
-            let task_description = description(root, project, &task)?
-                .ok_or_else(|| refuse("unknown_task", "Unknown task."))?;
+            let task_description = match task_title_input(root, project, &task, true)? {
+                Some(TaskTitleInput::OwnerTitle) => {
+                    return Ok(json!({"jobId":null,"skipped":"owner_title"}));
+                }
+                Some(TaskTitleInput::Untitled(Some(description))) => description,
+                _ => return Err(refuse("unknown_task", "Unknown task.")),
+            };
             if record["purged"] == true {
                 return Ok(json!({"jobId":null,"skipped":"title_not_needed"}));
             }
@@ -1640,8 +1671,10 @@ pub(super) async fn run(
                     let unavailable = || {
                         super::task_actions::require_consistent_records(&root, &project, &task)
                             .is_err()
-                            || owner_titled(&root, &project, &task).unwrap_or(true)
-                            || !description(&root, &project, &task).is_ok_and(|d| d.is_some())
+                            || !matches!(
+                                task_title_input(&root, &project, &task, false),
+                                Ok(Some(TaskTitleInput::Untitled(_)))
+                            )
                     };
                     if !claim_title(
                         &state,

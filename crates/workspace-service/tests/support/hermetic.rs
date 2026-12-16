@@ -97,6 +97,11 @@ extern "C" fn private_home() {
                 format!("test.{}", std::process::id()),
             );
         }
+        // The transfer regression deliberately occupies the only handshake
+        // slot. Unconfigured services now admit starts by CPU and memory.
+        if std::env::var_os("CORTEX_TRANSFER_TECHNICAL_START_DELAY").is_some() {
+            std::env::set_var("CORTEX_ENGINE_START_SLOTS", "1");
+        }
         // The admission gates also read the host's memory stalls, available memory and CPU
         // pressure. On a machine that is building or swapping they hold engine starts and
         // commands for as long as it stays busy, so fixtures failed or overran their

@@ -1,6 +1,52 @@
 //! Transactional change capture for the in-memory projection. Triggers remember
 //! only touched keys. Reading the final images at the end of the transaction
 //! coalesces repeated edits and includes writes made by other triggers and FKs.
+pub(super) mod assignments;
+pub(super) mod binding;
+pub(in crate::store) mod board;
+pub(super) mod board_activity;
+mod board_facts;
+mod display_message;
+pub(in crate::store) mod commands;
+pub(in crate::store) mod command_policy;
+pub(super) mod context;
+pub(in crate::store) mod events;
+pub(super) mod live;
+pub(super) mod notifications;
+pub(in crate::store) mod history_read;
+pub(in crate::store) mod history_metadata;
+pub(in crate::store) mod history_control;
+pub(in crate::store) mod permissions;
+pub(in crate::store) mod questions;
+pub(super) mod restore;
+mod startup_recovery;
+pub(super) mod exit_watch;
+pub(super) mod review;
+pub(super) mod sessions;
+pub(super) mod task_status;
+pub(in crate::store) mod usage;
+pub(in crate::store) use binding::validate_project_has_tasks;
+mod direct;
+mod publish;
+pub(in crate::store) mod display;
+mod direct_delta;
+pub(super) mod draft;
+pub(super) mod draft_keys;
+mod draft_rows;
+mod lookup;
+pub(super) mod materialize;
+pub(super) mod plan;
+pub(in crate::store) mod receipt_write;
+pub(in crate::store) mod report;
+pub(in crate::store) mod report_create;
+mod report_replay;
+mod report_publish;
+pub(in crate::store) use lookup::materialized_draft;
+mod scan;
+pub(in crate::store) mod session_tail;
+pub(super) use scan::{scan_changes, scan_generation, Change};
+#[cfg(test)]
+mod verify_tests;
 use crate::{error::refuse, CoreError, CoreResult};
 use rusqlite::{
     params_from_iter,
@@ -166,7 +212,7 @@ impl Route {
     }
 }
 
-fn column(columns: &[String], name: &str) -> Option<usize> {
+pub(super) fn column(columns: &[String], name: &str) -> Option<usize> {
     columns.iter().position(|column| column == name)
 }
 
@@ -264,9 +310,9 @@ fn snapshot_error(error: serde_json::Error) -> CoreError {
 
 // Keep REAL bits (including infinities) and distinguish blobs from text even
 // for SQLite TEXT that isn't valid UTF-8.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-enum Cell {
+pub(super) enum Cell {
     Null,
     Integer(i64),
     Real(u64),
@@ -288,7 +334,7 @@ impl ToSql for Cell {
     }
 }
 
-type Record = Vec<Cell>;
+pub(super) type Record = Vec<Cell>;
 
 fn record(row: &Row<'_>) -> rusqlite::Result<Record> {
     cells(row, 0..row.as_ref().column_count())
@@ -311,7 +357,7 @@ fn cells(row: &Row<'_>, columns: std::ops::Range<usize>) -> rusqlite::Result<Rec
         .collect()
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TableRows {
     name: String,
@@ -399,7 +445,7 @@ fn workspace_owner(
 
 // sqlite_sequence does not allow triggers. Keep its exact state, including
 // high-water marks for deleted rows and unsuccessful INSERT OR IGNOREs.
-type Sequences = Option<Vec<(i64, String, i64)>>;
+pub(super) type Sequences = Option<Vec<(i64, String, i64)>>;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1172,6 +1218,41 @@ impl Catalog {
         Ok(())
     }
 
+    /// Compare the decoded snapshot directly with the frozen source, including
+    /// SQLite storage classes and row IDs. Only one row from each side is live.
+    pub(super) fn verify_snapshot(&self, db: &Connection, reader: impl Read) -> CoreResult<()> {
+        let mut reader = BufReader::with_capacity(SNAPSHOT_BUFFER, reader);
+        expect(&mut reader, SNAPSHOT_START)?;
+        let mut header = Vec::new();
+        for (index, table) in self.tables.iter().enumerate() {
+            header.clear();
+            if index != 0 {
+                header.push(b',');
+            }
+            table.snapshot_header(&mut header)?;
+            expect(&mut reader, &header)?;
+            let mut query = db.prepare(&table.snapshot_query())?;
+            for (position, row) in query.query_map([], record)?.enumerate() {
+                if position != 0 {
+                    expect(&mut reader, b",")?;
+                }
+                if row? != read_record(&mut reader)? {
+                    return refuse("file_state_verification_failed");
+                }
+            }
+            expect(&mut reader, b"]}")?;
+        }
+        expect(&mut reader, SNAPSHOT_SEQUENCES)?;
+        let counters =
+            Sequences::deserialize(&mut serde_json::Deserializer::from_reader(&mut reader))
+                .map_err(snapshot_error)?;
+        expect(&mut reader, b"}")?;
+        if !reader.fill_buf()?.is_empty() || counters != self.sequences(db)? {
+            return refuse("file_state_verification_failed");
+        }
+        Ok(())
+    }
+
     /// Replay the writer's compact snapshot in catalogue order. Matching each
     /// header checks the exact table, columns and empty touched set. Only row
     /// values and sequence counters come from the file. The caller rolls back
@@ -1868,5 +1949,25 @@ mod tests {
             assert!(db.table_exists(Some("main"), "file_state_marker")?);
         }
         Ok(())
+    }
+}
+
+// The format-13 catalogue sorts declared columns by name, with any
+// implicit rowid first. Touched keys are independent of the value order.
+impl TableRows {
+    fn canonical(mut self) -> Self {
+        let start = usize::from(self.columns.first().is_some_and(|c| c == "rowid"));
+        for at in start..self.columns.len() {
+            let next = (at..self.columns.len())
+                .min_by_key(|&i| &self.columns[i])
+                .unwrap();
+            if next != at {
+                self.columns.swap(at, next);
+                for row in &mut self.rows {
+                    row.swap(at, next);
+                }
+            }
+        }
+        self
     }
 }

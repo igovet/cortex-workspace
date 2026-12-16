@@ -248,7 +248,6 @@ pub fn park_settled(db: &Transaction<'_>, task: &str, channel: Option<&str>) -> 
                 "reason":"dependency_checkpoint","wait_id":wait["wait_id"],
             }),
         )?;
-        release_runtime_fixed_tx(db, task)?;
     }
     Ok(())
 }
@@ -269,7 +268,7 @@ pub fn pending(db: &Connection, task: &str) -> CoreResult<Option<Value>> {
             let (attempts, clean_startup_failures, settled) =
                 decision_launches(db, task, field(&wait, "wait_id")?, digest)?;
             // The same snapshot already had its turns without a decision: never
-            // another identical turn. `no_progress_tx` replans, then asks the owner.
+            // another identical turn. `no_progress_tx` hands the dead end to the coordinator.
             if decision_turns(db, task, field(&wait, "wait_id")?, digest)? >= NO_PROGRESS_TURNS {
                 continue;
             }
@@ -378,64 +377,6 @@ fn decision_turns(db: &Connection, task: &str, wait: &str, snapshot: &str) -> Co
     Ok((attempts - clean).max(0) + repairs)
 }
 
-pub const RUNTIME_RELEASED_EVENT: &str = "DEPENDENCY_RUNTIME_RELEASED";
-
-/// Refusals the runtime itself repaired: a checkpoint whose blocker is one of them
-/// waits for nothing a coordinator or the owner could decide.
-const RUNTIME_FIXED_BLOCKERS: [(&str, &[&str]); 1] = [(
-    "shared_file_proposal_only",
-    &["outside_command", "command_run"],
-)];
-
-fn runtime_fixed_blocker(wait: &Value) -> Option<&'static str> {
-    let text = serde_json::to_string(&wait["checkpoint"]).ok()?;
-    RUNTIME_FIXED_BLOCKERS
-        .iter()
-        .find(|(code, tools)| text.contains(code) && tools.iter().any(|t| text.contains(t)))
-        .map(|(code, _)| *code)
-}
-
-/// A parked checkpoint blocked by a refusal the runtime repaired is released: the
-/// node is pending already and starts again without a coordinator turn or an owner
-/// question. Once per node and revision; a second such checkpoint of the same node
-/// goes the normal way (coordinator, then the owner).
-pub fn release_runtime_fixed_tx(db: &Transaction<'_>, task: &str) -> CoreResult<bool> {
-    let (state, revision) = domain::task_tx(db, task)?;
-    if state != TaskState::Executing {
-        return Ok(false);
-    }
-    let mut released = false;
-    for mut wait in waits(db, task, revision)? {
-        if wait["status"] != "parked" || !wait["decision"].is_null() {
-            continue;
-        }
-        let Some(code) = runtime_fixed_blocker(&wait) else {
-            continue;
-        };
-        let node = field(&wait, "node_id")?.to_owned();
-        let before: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=? AND type=?
-             AND json_extract(payload_json,'$.node')=? AND json_extract(payload_json,'$.revision')=?)",
-            (task, RUNTIME_RELEASED_EVENT, &node, revision),
-            |r| r.get(0),
-        )?;
-        if before {
-            continue;
-        }
-        wait["status"] = json!("released");
-        wait["reason"] = json!(format!("runtime_fixed:{code}"));
-        change_tx(db, &mut wait)?;
-        event_tx(
-            db,
-            task,
-            RUNTIME_RELEASED_EVENT,
-            json!({"wait_id":wait["wait_id"],"node":node,"revision":revision,"blocker":code}),
-        )?;
-        released = true;
-    }
-    Ok(released)
-}
-
 /// Reason of the runtime's replan of a dependency checkpoint that its decision
 /// coordinator could not resolve (`RETURNED_TO_COORDINATOR`).
 pub const REPLAN_REASON: &str = "dependency_no_progress";
@@ -449,13 +390,10 @@ pub const REPLAN_REASON: &str = "dependency_no_progress";
 /// owner's last input, or the coordinator return budget is spent, does the runtime
 /// route a delivery decision with the actual checkpoint and unfinished work.
 /// The owner's Resume, message or any new input changes the snapshot and allows a
-/// fresh decision. Returns whether this call replanned or paused the task.
+/// fresh decision. Returns whether this call staged a coordinator handoff.
 pub fn no_progress_tx(db: &Transaction<'_>, task: &str) -> CoreResult<bool> {
     let (state, revision) = domain::task_tx(db, task)?;
     if state != TaskState::Executing {
-        return Ok(false);
-    }
-    if release_runtime_fixed_tx(db, task)? {
         return Ok(false);
     }
     let parked = parked_waits(db, task, revision)?;
@@ -480,25 +418,26 @@ pub fn no_progress_tx(db: &Transaction<'_>, task: &str) -> CoreResult<bool> {
     let mut unresolved = Vec::new();
     for wait in &dependencies {
         let id = field(wait, "node")?;
-        let rows = super::super::stall::unfinished(db, task, revision, Some(id))?;
-        if rows.is_empty() || !wait["checkpoint"].is_object() {
-            return crate::scheduler::retry::stall_pause_tx(db, task, id, REPLAN_REASON);
-        }
-        unresolved.extend(rows);
+        unresolved.extend(super::super::stall::unfinished(
+            db,
+            task,
+            revision,
+            Some(id),
+        )?);
     }
     crate::scheduler::retry::stall_delivery_tx(
         db,
         task,
         node,
         REPLAN_REASON,
-        Some(json!({"revision":revision,"undelivered":unresolved,
-            "dependency":first,"dependencies":dependencies})),
+        json!({"revision":revision,"undelivered":unresolved,
+            "dependency":first,"dependencies":dependencies}),
     )
 }
 
 /// Whether the runtime already replanned a dependency checkpoint of this node (by its
 /// base name, across revisions) since the owner's last answer, message or Resume of a
-/// runtime pause: a second one pauses the task instead of looping through replans.
+/// runtime pause: a second one needs a coordinator delivery decision.
 fn replanned_since_owner_input(db: &Connection, task: &str, node: &str) -> CoreResult<bool> {
     let base = crate::scheduler::retry::node_base(node);
     let nodes = db

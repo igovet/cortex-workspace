@@ -608,7 +608,7 @@ export function Head(props: { w: Worker; now: number }) {
 const noResult = (ended: Worker["endedReason"]) => ended === "stopped_by_owner" ? "You stopped this worker before it reported a result."
   : ended === "stopped_by_coordinator" ? "The coordinator requested this stop before the worker reported a result."
   : ended === "cancelled_by_coordinator" ? "The coordinator cancelled this worker (the plan changed) before it reported a result."
-  : ended === "worker_lost" ? "This worker was lost (the service restarted or its engine session ended) before it reported a result."
+  : ended === "worker_lost" ? "This attempt ended before the worker reported a result. Cortex scheduled another attempt."
   : "This worker reported no result.";
 
 function ReviewDetails(props: { w: Worker }) {
@@ -642,6 +642,7 @@ function WorkerOutcome(props: { w: Worker; model: Accessor<SessionModel>; onAsk?
     if (props.w.status === "cancelled") return props.w.stopUnconfirmed ? "Stop not confirmed" : props.w.stopping ? "Stopping…" : "Cancelled";
     if (!props.w.resultRefusals) {
       if (r()?.blockerDetail || props.w.blockerKind) return "Assignment blocked";
+      if (!r() && props.w.endedReason === "worker_lost") return "Attempt interrupted";
       if (r()?.outcome === "failed" || props.w.status === "failed") return "Reported failure";
       return r() && props.w.status === "completed" ? "Completed" : "No result recorded";
     }

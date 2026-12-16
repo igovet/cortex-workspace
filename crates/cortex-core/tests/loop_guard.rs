@@ -478,15 +478,19 @@ fn resume_and_plan(db: &Transaction<'_>, task: &str, n: i64) -> Value {
     }
     let owed = automatic::owed(db, task).unwrap().unwrap();
     assert!(owed.waiting.is_empty(), "continuation {n} waits");
-    automatic::resume_tx(db, task, owed.event).unwrap().unwrap();
-    plan::accept_tx(
-        db,
-        task,
-        "coordinator",
-        &format!("plan-{n}"),
-        &support::with_goal(&test_plan()),
-    )
-    .unwrap();
+    let resumed = automatic::resume_tx(db, task, owed.event).unwrap().unwrap();
+    if resumed["resume"] == "plan_ready" {
+        assert_eq!(domain::task_tx(db, task).unwrap().0, TaskState::PlanReady);
+    } else {
+        plan::accept_tx(
+            db,
+            task,
+            "coordinator",
+            &format!("plan-{n}"),
+            &support::with_goal(&test_plan()),
+        )
+        .unwrap();
+    }
     owed.evidence
 }
 
@@ -661,7 +665,7 @@ fn consultation_retries_are_bounded_then_the_delivery_decision_is_staged() {
     .unwrap();
     assert_eq!(
         count(&s, &task, "AUTOMATIC_TECHNICAL_CONSULTATION_STARTED"),
-        3
+        4
     );
     let report = latest(&s, &task, "OWNER_ROUTING_QUESTION_REQUESTED")["facts"].clone();
     assert_eq!(
@@ -699,10 +703,12 @@ fn fresh_diagnoses_alone_cannot_keep_a_stalled_coordinator_running() {
                 }
                 assert_eq!(domain::stop_tx(db, &task, reason)?, TaskState::WaitingUser);
                 assert!(automatic::owed(db, &task)?.is_none());
+                assert_eq!(domain::stop_tx(db, &task, reason)?, TaskState::WaitingUser);
                 Ok(())
             })
             .unwrap();
         let report = latest(&store, &task, "OWNER_ROUTING_QUESTION_REQUESTED")["facts"].clone();
+        assert_eq!(count(&store, &task, "OWNER_ROUTING_QUESTION_REQUESTED"), 1);
         assert_eq!(report["reason"], reason);
         assert_eq!(
             report["consultation"]["retries"],
@@ -802,7 +808,12 @@ fn a_review_dead_end_that_repeats_across_resumes_takes_reassign() {
             domain::stop_tx(db, &task, "review_incomplete")?;
             let owed = automatic::owed(db, &task)?.unwrap();
             if owed.evidence["strategy_owner"] == "coordinator" {
-                support::coordinator_selects_strategy(db,&task,"reassign","The retained unread review part requires a different decomposition.")?;
+                let (strategy, basis) = if owed.evidence["review_dead_end"].is_object() {
+                    ("reassign", "The retained unread review part requires a different decomposition.")
+                } else {
+                    ("consult", "Determine the available read capability before choosing another reviewer.")
+                };
+                support::coordinator_selects_strategy(db,&task,strategy,basis)?;
             }
             let owed=automatic::owed(db,&task)?.unwrap();
             let strategy = owed.evidence["strategy"].clone();
@@ -811,7 +822,7 @@ fn a_review_dead_end_that_repeats_across_resumes_takes_reassign() {
         })
         .unwrap()
     };
-    assert_eq!(dead_end("assets/font.css (embedded base64)"), "repair");
+    assert_eq!(dead_end("assets/font.css (embedded base64)"), "consult");
     // AUTOMATIC_RESUMED in between no longer hides the repeat (defect: the dead end
     // count reset at every resume and `reassign` never fired).
     assert_eq!(dead_end("assets/font.css: lines too long"), "reassign");
@@ -819,7 +830,7 @@ fn a_review_dead_end_that_repeats_across_resumes_takes_reassign() {
 }
 
 #[test]
-fn owner_pauses_and_restarts_take_no_rung_and_resume_on_the_current_rung() {
+fn owner_pauses_and_restarts_resume_the_current_phase_without_selecting_a_strategy() {
     let (_p, s, task) = start();
     s.write(|db| {
         verification_failed(db, &task, 1);
@@ -846,7 +857,7 @@ fn owner_pauses_and_restarts_take_no_rung_and_resume_on_the_current_rung() {
         let owed = automatic::owed(db, &task)?.unwrap();
         assert_eq!(owed.evidence["class"], "infrastructure");
         assert_eq!(owed.evidence["infrastructure"], "owner_paused");
-        assert_eq!(owed.evidence["strategy"], "escalate_route");
+        assert_eq!(owed.evidence["strategy"], "resume_current");
         assert_eq!(owed.evidence["count"], 2);
         assert_eq!(owed.evidence["switch_coordinator"], false);
         resume_and_plan(db, &task, 3);
@@ -860,7 +871,7 @@ fn owner_pauses_and_restarts_take_no_rung_and_resume_on_the_current_rung() {
         domain::stop_tx(db, &task, "native_session_outcome_unknown")?;
         let owed = automatic::owed(db, &task)?.unwrap();
         assert_eq!(owed.evidence["infrastructure"], "runtime_restart");
-        assert_eq!(owed.evidence["strategy"], "escalate_route");
+        assert_eq!(owed.evidence["strategy"], "resume_current");
         resume_and_plan(db, &task, 4);
         // The owner stopped a worker: no rung either.
         domain::stop_tx(db, &task, "worker_stopped_by_owner")?;
@@ -876,17 +887,7 @@ fn owner_pauses_and_restarts_take_no_rung_and_resume_on_the_current_rung() {
         Ok(())
     })
     .unwrap();
-    let rungs: i64 = s
-        .read(|db| {
-            Ok(db.query_row(
-                "SELECT count(*) FROM runtime_events WHERE task_id=? AND type='AUTOMATIC_CONTINUATION'
-                   AND json_extract(payload_json,'$.class')='technical'",
-                [&task],
-                |r| r.get(0),
-            )?)
-        })
-        .unwrap();
-    assert_eq!(rungs, 5);
+    assert_eq!(count(&s, &task, "COORDINATOR_RECOVERY_STRATEGY_SELECTED"), 3);
     let projection = s
         .read(|db| automatic::projection(db, &task))
         .unwrap()
@@ -914,9 +915,9 @@ fn the_same_interruption_repeating_without_progress_is_waited_out_by_the_runtime
         )?;
         let owed = automatic::owed(db, &task)?.unwrap();
         assert!(owed.waiting.is_empty());
-        assert_eq!(owed.evidence["strategy"], "repair");
+        assert_eq!(owed.evidence["strategy"], "resume_current");
         assert!(automatic::resume_tx(db, &task, owed.event)?.is_some());
-        assert_eq!(domain::task_tx(db, &task)?.0, TaskState::Planning);
+        assert_eq!(domain::task_tx(db, &task)?.0, TaskState::PlanReady);
         Ok(())
     })
     .unwrap();
@@ -951,13 +952,18 @@ fn real_progress_resets_the_coordinator_interruption_series_but_plan_acceptance_
             if n >= 3 {
                 assert_eq!(evidence["pause_kind"], "infrastructure");
             }
-            plan::accept_tx(
-                db,
-                &task,
-                "coordinator",
-                &format!("plan-{n}"),
-                &support::with_goal(&test_plan()),
-            )?;
+            if n == 1 {
+                plan::accept_tx(
+                    db,
+                    &task,
+                    "coordinator",
+                    "first-plan",
+                    &support::with_goal(&test_plan()),
+                )?;
+            } else {
+                assert_eq!(evidence["resume"], "plan_ready");
+                assert_eq!(domain::task_tx(db, &task)?, (TaskState::PlanReady, 1));
+            }
         }
         lifecycle::event_tx(
             db,
@@ -1232,7 +1238,7 @@ fn an_incomplete_review_with_an_unowned_finding_goes_to_the_coordinator() {
 }
 
 #[test]
-fn unreachable_review_parts_get_one_narrow_follow_up_then_the_owner_decides() {
+fn unreachable_review_parts_require_a_coordinator_decision_before_any_follow_up() {
     let (_p, s, task) = start();
     let unreachable =
         json!([{"item":"assets/cover.png","blocker":"tool_unavailable","reason":"image"}]);
@@ -1249,37 +1255,18 @@ fn unreachable_review_parts_get_one_narrow_follow_up_then_the_owner_decides() {
             (&task, result.to_string()),
         )?;
         lifecycle::review::advance_tx(db, &task)?;
-        // A follow-up review narrowed to the unreachable part, still reviewing.
-        assert_eq!(domain::task_tx(db, &task)?.0, TaskState::Reviewing);
-        let (objective, status): (String, String) = db.query_row(
-            "SELECT objective,status FROM runtime_nodes WHERE task_id=? AND revision=5 AND node_id='_review_2'",
-            [&task],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        assert_eq!(status, "pending");
-        assert!(objective.contains("assets/cover.png") && objective.contains("different approach"), "{objective}");
-        // The follow-up meets the same dead end: the owner decides, not the runtime.
-        db.execute(
-            "UPDATE runtime_nodes SET status='completed',assignment_ref='rv5b',result_json=? WHERE task_id=? AND node_id='_review_2'",
-            (json!({"verdict":"INCOMPLETE","report_ref":"r5b","checks":[],"project_digest":"a".repeat(64),
-                "not_covered":unreachable}).to_string(), &task),
-        )?;
-        lifecycle::review::advance_tx(db, &task)?;
-        assert_ne!(domain::task_tx(db, &task)?.0, TaskState::Verifying);
+        assert_eq!(domain::task_tx(db, &task)?.0, TaskState::Recovering);
+        let pending = automatic::owed(db, &task)?.unwrap();
+        assert_eq!(pending.evidence["strategy_owner"], "coordinator");
+        assert_eq!(pending.evidence["review_evidence_gap"]["gaps"], unreachable);
+        assert!(automatic::resume_tx(db, &task, pending.event)?.is_none());
         Ok(())
     })
     .unwrap();
-    let rerun = latest(&s, &task, "REVIEW_RERUN");
-    assert_eq!(
-        (rerun["review"].as_str(), rerun["rerun"].as_str()),
-        (Some("_review_1"), Some("_review_2"))
-    );
+    assert_eq!(count(&s, &task, "REVIEW_RERUN"), 0);
     let routed = latest(&s, &task, "REVIEW_DEAD_END_ROUTED");
-    assert_eq!(routed["blocked"][0]["blocker"], "owner_decision");
-    assert_eq!(
-        latest(&s, &task, "AUTOMATIC_CONTINUATION")["strategy"],
-        "ask_owner"
-    );
+    assert_eq!(routed["blocked"][0]["blocker"], "tool_unavailable");
+    assert_eq!(count(&s, &task, "OWNER_DECISION_REQUIRED"), 0);
     assert_eq!(count(&s, &task, "REVIEW_LIMIT_DISCLOSED"), 0);
 }
 

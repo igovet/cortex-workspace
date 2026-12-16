@@ -80,7 +80,7 @@ fn history_views_survive_executor_rollback_and_cold_reopen() -> CoreResult<()> {
             )?;
             assert_eq!(
                 selector.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?,
-                13
+                14
             );
             no_history_tables(&selector)?;
         }

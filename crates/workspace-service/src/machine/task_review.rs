@@ -2948,8 +2948,17 @@ esac
     }
 
     #[tokio::test]
-    async fn finished_native_result_is_presented_acceptable_and_accept_records_it() {
+    async fn finished_native_result_with_long_synthesis_can_be_accepted() {
         let (root, runtime, draft) = completed().await;
+        with_task(&runtime, |db, task| {
+            let synthesis = "Recorded result. ".repeat(2_000);
+            db.execute(
+                "UPDATE runtime_tasks SET synthesis=? WHERE task_id=?",
+                (&synthesis, task),
+            )?;
+            Ok(())
+        })
+        .await;
         let task = presented(&runtime, &draft).await;
         assert_eq!(task["reviewActions"]["accept"], true, "{task}");
         assert_eq!(task["result"]["acceptanceAvailable"], true, "{task}");

@@ -1,4 +1,7 @@
 //! Allowlisted display projection; never return read bodies, thoughts or raw envelopes.
+mod backend;
+mod file_display;
+use backend::Backend;
 use super::{field, row, ver};
 use crate::{error::refuse, store::journal, CoreError, CoreResult};
 use rusqlite::{types::Value as ValueSql, Connection, OptionalExtension};
@@ -1053,7 +1056,7 @@ impl<'db> LegacyQuestionNarration<'db> {
 
     fn hidden(
         &mut self,
-        db: &'db Connection,
+        db: &Connection,
         session: &str,
         runtime: &str,
         source: &Source,
@@ -1179,28 +1182,30 @@ fn dispatch_route(
     let Some(value) = raw.map(|s| serde_json::from_str::<Value>(&s)).transpose()? else {
         return Ok(None);
     };
-    let (Some(engine), Some(model)) = (
-        value["engine"].as_str().filter(|s| !s.is_empty()),
-        value["model"].as_str().filter(|s| !s.is_empty()),
-    ) else {
-        return Ok(None);
-    };
+    Ok(worker_route(&value))
+}
+
+fn worker_route(value: &Value) -> Option<WorkerDispatchRoute> {
+    let engine = field(value, "engine").filter(|engine| !engine.is_empty())?;
+    let model = field(value, "model").filter(|model| !model.is_empty())?;
     let effort = ["thought_level", "effort", "reasoning_effort"]
-        .iter()
-        .find_map(|key| value["parameters"][key].as_str().filter(|s| !s.is_empty()))
+        .into_iter()
+        .find_map(|key| field(&value["parameters"], key).filter(|value| !value.is_empty()))
         .unwrap_or("");
-    Ok(Some(WorkerDispatchRoute {
+    Some(WorkerDispatchRoute {
         engine: engine.into(),
         model: model.into(),
         effort: effort.into(),
-        model_label: value["model_label"]
-            .as_str()
-            .filter(|s| !s.is_empty())
+        model_label: field(value, "model_label")
+            .filter(|label| !label.is_empty())
             .map(str::to_owned),
-    }))
+    })
 }
 
-const DISPATCH_OUTCOME_SQL: &str = "SELECT DISTINCT type FROM runtime_events
+const DISPATCH_OUTCOME_SQL: &str = "SELECT DISTINCT CASE
+        WHEN type='WORKER_FAILED' AND json_extract(payload_json,'$.failure_class')='owner_paused'
+          THEN 'OWNER_PAUSED_RETIREMENT'
+        ELSE type END FROM runtime_events
     WHERE task_id=?1 AND type IN ('WORKER_FAILED','WORKER_COMPLETED') AND actor='runtime'
       AND json_valid(payload_json) AND json_extract(payload_json,'$.attempt_id')=?2
       AND json_extract(payload_json,'$.assignment_ref')=?3 LIMIT 2";
@@ -1268,6 +1273,11 @@ fn dispatch_outcome(
     let failed = |kind: &String| kind == "WORKER_FAILED";
     let completed = |kind: &String| kind == "WORKER_COMPLETED";
     Ok(match (outcomes.as_slice(), endings.as_slice()) {
+        ([kind], [(class, cause, refusal)])
+            if kind == "OWNER_PAUSED_RETIREMENT" && matches!(class, ValueSql::Text(class) if class == "owner_paused") =>
+        {
+            dispatch_ending(class, cause, refusal)
+        }
         ([kind], []) if failed(kind) => Some(("failed", None)),
         ([kind], []) if completed(kind) => Some(("completed", None)),
         ([], [(class, cause, refusal)]) => dispatch_ending(class, cause, refusal),
@@ -1283,24 +1293,105 @@ fn dispatch_ending(
     cause: &ValueSql,
     refusal: &ValueSql,
 ) -> Option<(&'static str, Option<&'static str>)> {
-    let (ValueSql::Text(class), ValueSql::Text(cause)) = (class, cause) else {
-        return None;
-    };
-    match (class.as_str(), cause.as_str(), refusal) {
+    fn as_text(value: &ValueSql) -> Option<&str> {
+        match value {
+            ValueSql::Text(text) => Some(text.as_str()),
+            _ => None,
+        }
+    }
+    ending_status(as_text(class), as_text(cause), as_text(refusal))
+}
+
+fn ending_status(
+    class: Option<&str>,
+    cause: Option<&str>,
+    refusal: Option<&str>,
+) -> Option<(&'static str, Option<&'static str>)> {
+    let (class, cause) = (class?, cause?);
+    match (class, cause, refusal) {
         ("owner_paused", "native_task_interrupted", _) => {
             Some(("interrupted", Some("native_task_interrupted")))
         }
         ("runtime_restart", "native_service_stopped", _) => {
             Some(("interrupted", Some("native_service_stopped")))
         }
-        ("result_refused" | "worker_lost", _, ValueSql::Text(code))
-            if code == "review_project_revision_unstable" =>
-        {
+        ("result_refused" | "worker_lost", _, Some("review_project_revision_unstable")) => {
             Some(("failed", Some("review_project_revision_unstable")))
         }
         ("owner_paused" | "runtime_restart", _, _) => Some(("interrupted", None)),
         _ if !class.is_empty() && !cause.is_empty() => Some(("failed", None)),
         _ => None,
+    }
+}
+
+trait DisplayFacts {
+    fn from_worker(&mut self, message: Option<&str>) -> CoreResult<bool>;
+    fn resolve(&self, seq: i64, kind: &str, raw: String) -> CoreResult<String>;
+    fn dispatch(&self, dispatch: &mut WorkerDispatch) -> CoreResult<()>;
+    fn reply_closed(&mut self, turn: &str) -> CoreResult<bool>;
+    fn starts_message(&self, seq: i64, message: Option<&str>) -> CoreResult<bool>;
+    fn legacy_snapshot(&mut self, text: Option<&str>, at: &str) -> CoreResult<Option<ResultSnapshot>>;
+    fn tool(&self, seq: i64, raw: &str) -> CoreResult<Option<(String, String, Option<String>)>>;
+}
+
+struct SqlDisplay<'a> {
+    db: &'a Connection,
+    session: &'a str,
+    runtime: &'a str,
+    cache: &'a mut HashMap<String, bool>,
+    legacy_enabled: bool,
+}
+
+impl DisplayFacts for SqlDisplay<'_> {
+    fn from_worker(&mut self, message: Option<&str>) -> CoreResult<bool> {
+        from_worker(self.db, self.runtime, message, self.cache)
+    }
+
+    fn resolve(&self, seq: i64, kind: &str, raw: String) -> CoreResult<String> {
+        journal::resolve(self.db, self.session, seq, kind, raw)
+    }
+
+    fn dispatch(&self, dispatch: &mut WorkerDispatch) -> CoreResult<()> {
+        if !dispatch.update_only {
+            dispatch.route = dispatch_route(self.db, self.runtime, &dispatch.worker_id, &dispatch.attempt_id)?;
+            dispatch.role_label = dispatch_label(self.db, self.runtime, dispatch)?;
+        }
+        if let Some((status, reason)) = dispatch_outcome(self.db, self.runtime, dispatch)? {
+            dispatch.terminal_status = Some(status.into());
+            dispatch.terminal_reason = reason.map(str::to_owned);
+        }
+        Ok(())
+    }
+
+    fn reply_closed(&mut self, turn: &str) -> CoreResult<bool> {
+        if let Some(closed) = self.cache.get(turn) {
+            return Ok(*closed);
+        }
+        let updates = journal::tool_updates(self.db)?;
+        let closed = self.db.query_row(
+            &format!("SELECT EXISTS(SELECT 1 FROM {updates} WHERE session_id=?1
+                AND tool_call_id=?2 AND json_extract(update_json,'$.sessionUpdate')='workspace_reply_closed')"),
+            (self.session, format!("workspace-reply-closed:{turn}")),
+            |row| row.get::<_, bool>(0),
+        )?;
+        self.cache.insert(turn.to_owned(), closed);
+        Ok(closed)
+    }
+
+    fn starts_message(&self, seq: i64, message: Option<&str>) -> CoreResult<bool> {
+        starts_message(self.db, self.session, seq, message)
+    }
+
+    fn legacy_snapshot(&mut self, text: Option<&str>, at: &str) -> CoreResult<Option<ResultSnapshot>> {
+        if self.legacy_enabled {
+            legacy_result_snapshot(self.db, self.runtime, text, at, self.cache)
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn tool(&self, seq: i64, raw: &str) -> CoreResult<Option<(String, String, Option<String>)>> {
+        display(self.db, self.session, seq, raw)
     }
 }
 
@@ -1313,17 +1404,31 @@ fn display_row(
     legacy_enabled: bool,
     compact: bool,
 ) -> CoreResult<Option<HistoryRow>> {
+    render_row(
+        &mut SqlDisplay { db, session, runtime, cache: closed_replies, legacy_enabled },
+        session,
+        source,
+        compact,
+    )
+}
+
+fn render_row(
+    facts: &mut impl DisplayFacts,
+    session: &str,
+    source: &Source,
+    compact: bool,
+) -> CoreResult<Option<HistoryRow>> {
     let (seq, kind, text, update, at, message) = source;
     // A worker's or reviewer's narration is not the task's conversation: it is read on that worker's own page. A row
     // left out is consumed like a hidden update, so paging never stalls on it.
-    if kind == "agent_message" && from_worker(db, runtime, message.as_deref(), closed_replies)? {
+    if kind == "agent_message" && facts.from_worker(message.as_deref())? {
         return Ok(None);
     }
     // Load bodies as the reader consumes their indexed rows. A page may end
     // at its byte limit before consuming every row returned by the query.
     let text = text
         .clone()
-        .map(|text| journal::resolve(db, session, *seq, "text", text))
+        .map(|text| facts.resolve(*seq, "text", text))
         .transpose()?;
     if is_legacy_language_notice(kind, text.as_deref()) {
         return Ok(None);
@@ -1334,13 +1439,19 @@ fn display_row(
         .as_deref()
         .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
     if let Some(meta) = &update_value {
-        if from_worker(db, runtime, field(meta, "toolCallId"), closed_replies)? {
+        if facts.from_worker(field(meta, "toolCallId"))? {
             return Ok(None);
         }
     }
     let update = update
         .as_deref()
-        .map(|raw| update_body(db, session, *seq, raw))
+        .map(|raw| {
+            if journal::is_reference("update", raw) {
+                facts.resolve(*seq, "update", raw.to_owned()).map(Cow::Owned)
+            } else {
+                Ok(Cow::Borrowed(raw))
+            }
+        })
         .transpose()?;
     if let Some(Cow::Owned(raw)) = &update {
         let body: Value = serde_json::from_str(raw)?;
@@ -1370,15 +1481,7 @@ fn display_row(
             })
         });
     let worker_dispatch = if let Some(mut dispatch) = worker_dispatch {
-        if !dispatch.update_only {
-            dispatch.route =
-                dispatch_route(db, runtime, &dispatch.worker_id, &dispatch.attempt_id)?;
-            dispatch.role_label = dispatch_label(db, runtime, &dispatch)?;
-        }
-        if let Some((status, reason)) = dispatch_outcome(db, runtime, &dispatch)? {
-            dispatch.terminal_status = Some(status.into());
-            dispatch.terminal_reason = reason.map(str::to_owned);
-        }
+        facts.dispatch(&mut dispatch)?;
         Some(dispatch)
     } else {
         None
@@ -1401,19 +1504,7 @@ fn display_row(
     {
         // A bookmark can reopen a historical page without the closing row.
         // Seek that exact marker once per turn through the retained call index.
-        let is_closed = if let Some(closed) = closed_replies.get(turn) {
-            *closed
-        } else {
-            let updates = journal::tool_updates(db)?;
-            let closed = db.query_row(
-                &format!("SELECT EXISTS(SELECT 1 FROM {updates} WHERE session_id=?1
-                AND tool_call_id=?2 AND json_extract(update_json,'$.sessionUpdate')='workspace_reply_closed')"),
-                (session, format!("workspace-reply-closed:{turn}")),
-                |row| row.get::<_, bool>(0),
-            )?;
-            closed_replies.insert(turn.to_owned(), closed);
-            closed
-        };
+        let is_closed = facts.reply_closed(turn)?;
         (Some(turn.to_owned()), is_closed.then_some(true))
     } else {
         (None, None)
@@ -1421,6 +1512,7 @@ fn display_row(
     let (kind, text, status) = if update_value.as_ref().is_some_and(|update| {
         update["sessionUpdate"] == "workspace_result_snapshot"
             || update["sessionUpdate"] == crate::lifecycle::runtime_pause::NOTICE
+            || update["sessionUpdate"] == crate::workspace::COORDINATOR_SESSION_RECOVERED
     }) {
         (
             "system".into(),
@@ -1450,7 +1542,7 @@ fn display_row(
         ("system".into(), None, None)
     } else if kind == "update" {
         let Some((kind, text, status)) =
-            display(db, session, *seq, update.as_deref().unwrap_or(""))?
+            facts.tool(*seq, update.as_deref().unwrap_or(""))?
         else {
             return Ok(None);
         };
@@ -1472,7 +1564,7 @@ fn display_row(
             .into(),
             if kind == "agent_message" {
                 match text {
-                    Some(text) if starts_message(db, session, *seq, message.as_deref())? => {
+                    Some(text) if facts.starts_message(*seq, message.as_deref())? => {
                         Some(format!("{PARAGRAPH}{text}"))
                     }
                     text => text,
@@ -1483,14 +1575,8 @@ fn display_row(
             None,
         )
     };
-    let legacy_snapshot = if legacy_enabled
-        && update_value
-            .as_ref()
-            .is_some_and(|update| update["sessionUpdate"] == "workspace_result_snapshot")
-    {
-        None
-    } else if legacy_enabled && kind == "assistant" {
-        legacy_result_snapshot(db, runtime, text.as_deref(), at, closed_replies)?
+    let legacy_snapshot = if kind == "assistant" {
+        facts.legacy_snapshot(text.as_deref(), at)?
     } else {
         None
     };
@@ -1524,8 +1610,13 @@ fn display_row(
         through_sequence: None,
         reason: update_value
             .as_ref()
-            .filter(|update| update["sessionUpdate"] == "workspace_worker_refusal")
-            .map(|_| "worker_refusal".into()),
+            .and_then(|update| match field(update, "sessionUpdate") {
+                Some("workspace_worker_refusal") => Some("worker_refusal".into()),
+                Some(crate::workspace::COORDINATOR_SESSION_RECOVERED) => {
+                    Some("coordinator_session_recovered".into())
+                }
+                _ => None,
+            }),
     };
     if item.text.is_none() && item.worker_dispatch.is_none() && item.verification_start.is_none() {
         item.availability = "unavailable".into();
@@ -1567,10 +1658,14 @@ fn bound(db: &Connection, project: &str, p: &Page) -> CoreResult<(String, String
     let session = field(&e, "acp_session_id").unwrap_or("").to_owned();
     // Worker attempts are recorded under the runtime task, not the workspace task the page is asked for.
     let runtime = field(&e, "runtime_task_id").unwrap_or("").to_owned();
-    let binding = crate::digest(
-        serde_json::to_string(&json!([project, p.target, session, p.limit]))?.as_bytes(),
-    );
+    let binding = cursor_binding(project, p, &session)?;
     Ok((session, runtime, binding))
+}
+
+fn cursor_binding(project: &str, p: &Page, session: &str) -> CoreResult<String> {
+    Ok(crate::digest(
+        serde_json::to_string(&json!([project, p.target, session, p.limit]))?.as_bytes(),
+    ))
 }
 pub(super) fn page(db: &Connection, project: &str, p: &Page) -> CoreResult<ReadPage<HistoryRow>> {
     page_with(db, project, p, false)
@@ -1581,9 +1676,17 @@ pub(super) fn page_with(
     p: &Page,
     compact: bool,
 ) -> CoreResult<ReadPage<HistoryRow>> {
-    let (session, runtime, binding) = bound(db, project, p)?;
-    let session = session.as_str();
-    let maximum: i64 = db.query_row(MAXIMUM_SQL, [session, session], |r| r.get(0))?;
+    let (backend, binding) = Backend::sql(db, project, p)?;
+    forward_page(&backend, &binding, p, compact)
+}
+
+fn forward_page(
+    backend: &Backend<'_, '_>,
+    binding: &str,
+    p: &Page,
+    compact: bool,
+) -> CoreResult<ReadPage<HistoryRow>> {
+    let maximum = backend.maximum()?;
     let (high, after) = if let Some(c) = p.cursor.as_deref().filter(|c| c.starts_with("nt1.")) {
         // A forward (tail) cursor: every row written after the position it names, up to the newest row now.
         let fields: Vec<_> = c.split('.').collect();
@@ -1597,7 +1700,7 @@ pub(super) fn page_with(
             return refuse("invalid_cursor");
         }
         // The rows a reader already holds are gone or were written again: it must read the whole history afresh.
-        if after > maximum || anchor(db, session, after)? != fields[3] {
+        if after > maximum || backend.anchor(after)? != fields[3] {
             return refuse("history_reset");
         }
         (maximum, after)
@@ -1624,37 +1727,24 @@ pub(super) fn page_with(
     } else {
         (maximum, -1)
     };
-    let mut query = db.prepare(FORWARD_SQL)?;
-    let rows = query.query_map((session, after, high, p.limit), source_row)?;
     let mut items = Vec::new();
     let mut consumed = after;
     let mut bytes = 256;
-    let mut question_narration = LegacyQuestionNarration::new(db)?;
-    let mut closed_replies = HashMap::new();
-    let legacy_enabled = legacy_history_available(db, &runtime)?;
+    let mut renderer = backend.renderer()?;
     let mut any = false;
-    for row in rows {
-        let source = &row?;
-        any = true;
-        if !question_narration.hidden(db, session, &runtime, source)? {
-            if let Some(mut item) = display_row(
-                db,
-                session,
-                &runtime,
-                source,
-                &mut closed_replies,
-                legacy_enabled,
-                compact,
-            )? {
-                item.question_context_sequence =
-                    question_narration.context(db, session, &runtime, source)?;
+    backend.forward(after, high, p.limit as usize, |rows| {
+        for row in rows {
+            let source = row?;
+            any = true;
+            if let Some(item) = backend.render(&mut renderer, &source, compact, true)? {
                 if !fits(&mut items, &mut bytes, item)? {
                     break;
                 }
             }
+            consumed = source.0;
         }
-        consumed = source.0;
-    }
+        Ok(())
+    })?;
     let next_cursor = if any && consumed < high {
         Some(format!("nh2.{binding}.{high}.{consumed}"))
     } else {
@@ -1668,7 +1758,7 @@ pub(super) fn page_with(
     };
     let tail_cursor = Some(format!(
         "nt1.{binding}.{position}.{}",
-        anchor(db, session, position)?
+        backend.anchor(position)?
     ));
     Ok(ReadPage {
         items,
@@ -1692,9 +1782,16 @@ pub(super) fn earlier(
     project: &str,
     p: &Page,
 ) -> CoreResult<ReadPage<HistoryRow>> {
-    let (session, runtime, binding) = bound(db, project, p)?;
-    let session = session.as_str();
-    let maximum: i64 = db.query_row(MAXIMUM_SQL, [session, session], |r| r.get(0))?;
+    let (backend, binding) = Backend::sql(db, project, p)?;
+    earlier_page(&backend, &binding, p)
+}
+
+fn earlier_page(
+    backend: &Backend<'_, '_>,
+    binding: &str,
+    p: &Page,
+) -> CoreResult<ReadPage<HistoryRow>> {
+    let maximum = backend.maximum()?;
     let before = if let Some(c) = &p.cursor {
         let fields: Vec<_> = c.split('.').collect();
         if fields.len() != 4 || !matches!(fields[0], "np1" | "nt1") || fields[1] != binding {
@@ -1708,7 +1805,7 @@ pub(super) fn earlier(
         if position.to_string() != fields[2] || position < minimum {
             return refuse("invalid_cursor");
         }
-        if position > maximum || anchor(db, session, position)? != fields[3] {
+        if position > maximum || backend.anchor(position)? != fields[3] {
             return refuse("history_reset");
         }
         if forwards {
@@ -1719,49 +1816,31 @@ pub(super) fn earlier(
     } else {
         maximum + 1
     };
-    let mut query = db.prepare(BACKWARD_SQL)?;
-    let mut rows = query.query((session, before, i64::from(p.limit) + 1))?;
     let mut items = Vec::new();
     let mut consumed = before;
     let mut newest_consumed = None;
     let mut bytes = 256;
-    let mut question_narration = LegacyQuestionNarration::new(db)?;
-    let mut closed_replies = HashMap::new();
-    let legacy_enabled = legacy_history_available(db, &runtime)?;
-    let mut more = false;
-    for _ in 0..p.limit {
-        let Some(row) = rows.next()? else {
-            break;
-        };
-        let source = &source_row(row)?;
-        if !question_narration.hidden(db, session, &runtime, source)? {
-            if let Some(mut item) = display_row(
-                db,
-                session,
-                &runtime,
-                source,
-                &mut closed_replies,
-                legacy_enabled,
-                false,
-            )? {
-                item.question_context_sequence =
-                    question_narration.context(db, session, &runtime, source)?;
+    let mut renderer = backend.renderer()?;
+    let more = backend.backward(before, p.limit as usize + 1, |rows| {
+        for _ in 0..p.limit {
+            let Some(source) = rows.next().transpose()? else {
+                return Ok(false);
+            };
+            if let Some(item) = backend.render(&mut renderer, &source, false, true)? {
                 if !fits(&mut items, &mut bytes, item)? {
-                    more = true;
-                    break;
+                    return Ok(true);
                 }
             }
+            consumed = source.0;
+            newest_consumed.get_or_insert(consumed);
         }
-        consumed = source.0;
-        newest_consumed.get_or_insert(consumed);
-    }
+        Ok(rows.next().transpose()?.is_some())
+    })?;
     items.reverse();
-    // A row that did not fit belongs on the next page. Otherwise peek
-    // once past the row limit without decoding a further body.
-    let prev_cursor = if more || rows.next()?.is_some() {
+    let prev_cursor = if more {
         Some(format!(
             "np1.{binding}.{consumed}.{}",
-            anchor(db, session, consumed)?
+            backend.anchor(consumed)?
         ))
     } else {
         None
@@ -1774,7 +1853,7 @@ pub(super) fn earlier(
     let tail_cursor = match tail_position {
         Some(position) => Some(format!(
             "nt1.{binding}.{position}.{}",
-            anchor(db, session, position)?
+            backend.anchor(position)?
         )),
         None => None,
     };
@@ -1872,9 +1951,18 @@ pub(super) fn tail_with(
     breaks: &[i64],
     compact: bool,
 ) -> CoreResult<ReadPage<HistoryRow>> {
-    let (session, runtime, binding) = bound(db, project, p)?;
-    let session = session.as_str();
-    let maximum: i64 = db.query_row(MAXIMUM_SQL, [session, session], |r| r.get(0))?;
+    let (backend, binding) = Backend::sql(db, project, p)?;
+    tail_page(&backend, &binding, p, breaks, compact)
+}
+
+fn tail_page(
+    backend: &Backend<'_, '_>,
+    binding: &str,
+    p: &Page,
+    breaks: &[i64],
+    compact: bool,
+) -> CoreResult<ReadPage<HistoryRow>> {
+    let maximum = backend.maximum()?;
     let before = if let Some(c) = &p.cursor {
         let fields: Vec<_> = c.split('.').collect();
         if fields.len() != 4 || !matches!(fields[0], "np1" | "nt1") || fields[1] != binding {
@@ -1887,7 +1975,7 @@ pub(super) fn tail_with(
         if position.to_string() != fields[2] || position < if forwards { -1 } else { 1 } {
             return refuse("invalid_cursor");
         }
-        if position > maximum || anchor(db, session, position)? != fields[3] {
+        if position > maximum || backend.anchor(position)? != fields[3] {
             return refuse("history_reset");
         }
         if forwards {
@@ -1898,42 +1986,19 @@ pub(super) fn tail_with(
     } else {
         maximum + 1
     };
-    let mut question_narration = LegacyQuestionNarration::new(db)?;
-    let mut closed_replies = HashMap::new();
-    let legacy_enabled = legacy_history_available(db, &runtime)?;
+    let mut renderer = backend.renderer()?;
     // Newest first, with the source position each row came from.
     let mut kept: Vec<HistoryRow> = Vec::new();
     let (mut units, mut estimate) = (0usize, 256usize);
     let (mut consumed, mut newest_consumed) = (before, None);
     let limit = p.limit as usize;
-    let mut query = db.prepare(BACKWARD_SQL)?;
-    let mut rows = query.query((session, before, TAIL_SCAN_ROWS as i64 + 1))?;
-    let mut more = false;
+    let more = backend.backward(before, TAIL_SCAN_ROWS + 1, |rows| {
     for _ in 0..TAIL_SCAN_ROWS {
-        let Some(row) = rows.next()? else {
-            break;
+        let Some(source) = rows.next().transpose()? else {
+            return Ok(false);
         };
-        let source = &source_row(row)?;
-        let item = if question_narration.hidden(db, session, &runtime, source)? {
-            None
-        } else {
-            match display_row(
-                db,
-                session,
-                &runtime,
-                source,
-                &mut closed_replies,
-                legacy_enabled,
-                compact,
-            )? {
-                Some(mut item) => {
-                    item.question_context_sequence =
-                        question_narration.context(db, session, &runtime, source)?;
-                    (!tail_inert(&item)).then_some(item)
-                }
-                None => None,
-            }
-        };
+        let item = backend.render(&mut renderer, &source, compact, true)?
+            .filter(|item| !tail_inert(item));
         if let Some(item) = item {
             // The page is full once it holds `limit` rows or its bytes, and only a row that starts another reply
             // (or nothing can be added) ends it.
@@ -1941,8 +2006,7 @@ pub(super) fn tail_with(
                 .last()
                 .is_some_and(|later| tail_joins(&item, later, breaks));
             if !continues && (units >= limit || estimate > PAGE_BYTES * 3 / 2) {
-                more = true;
-                break;
+                return Ok(true);
             }
             if !continues {
                 units += 1;
@@ -1953,6 +2017,8 @@ pub(super) fn tail_with(
         consumed = source.0;
         newest_consumed.get_or_insert(consumed);
     }
+        Ok(rows.next().transpose()?.is_some())
+    })?;
     kept.reverse();
     let assembled = tail_assemble(kept, breaks)?;
     // The page keeps the newest rows that fit; an older one is read by the next page.
@@ -1972,10 +2038,10 @@ pub(super) fn tail_with(
         consumed = at;
     }
     items.reverse();
-    let prev_cursor = if dropped || more || rows.next()?.is_some() {
+    let prev_cursor = if dropped || more {
         Some(format!(
             "np1.{binding}.{consumed}.{}",
-            anchor(db, session, consumed)?
+            backend.anchor(consumed)?
         ))
     } else {
         None
@@ -1988,7 +2054,7 @@ pub(super) fn tail_with(
     let tail_cursor = match tail_position {
         Some(position) => Some(format!(
             "nt1.{binding}.{position}.{}",
-            anchor(db, session, position)?
+            backend.anchor(position)?
         )),
         None => None,
     };
@@ -2058,6 +2124,57 @@ pub(super) fn step(
         decision_revision: None,
     })
 }
+pub(super) enum FilePage {
+    Forward(bool),
+    Earlier,
+    Tail(bool),
+}
+
+pub(super) fn file_page(
+    file: &crate::store::FileHistory<'_>,
+    project: &str,
+    p: &Page,
+    style: FilePage,
+    breaks: &[i64],
+) -> CoreResult<ReadPage<HistoryRow>> {
+    let (backend, binding) = Backend::file(file, project, p)?;
+    match style {
+        FilePage::Forward(compact) => forward_page(&backend, &binding, p, compact),
+        FilePage::Earlier => earlier_page(&backend, &binding, p),
+        FilePage::Tail(compact) => tail_page(&backend, &binding, p, breaks, compact),
+    }
+}
+
+pub(super) fn file_step(
+    file: &crate::store::FileHistory<'_>,
+    project: &str,
+    target: &workspace_protocol::core::StepTarget,
+) -> CoreResult<ReadPage<HistoryRow>> {
+    let p = Page {
+        target: target.target.clone(),
+        cursor: None,
+        limit: 1,
+    };
+    let (backend, _) = Backend::file(file, project, &p)?;
+    let maximum = backend.maximum()?;
+    let seq = target.sequence.get() - 1;
+    if seq > maximum {
+        return refuse("not_found");
+    }
+    let source = backend.forward(seq - 1, seq, 1, |rows| rows.next().transpose())?
+        .ok_or(CoreError::Refused("not_found"))?;
+    let item = backend.render(&mut backend.renderer()?, &source, false, false)?
+        .ok_or(CoreError::Refused("not_found"))?;
+    Ok(ReadPage {
+        items: vec![item],
+        next_cursor: None,
+        high_watermark: ver(maximum + 1)?,
+        tail_cursor: None,
+        prev_cursor: None,
+        decision_revision: None,
+    })
+}
+
 pub(super) fn heads(
     db: &Connection,
     project: &str,
@@ -2114,6 +2231,10 @@ fn anchor(db: &Connection, session: &str, position: i64) -> CoreResult<String> {
             r.get::<_, String>(0)
         })?
         .collect::<Result<Vec<_>, _>>()?;
+    anchor_digest(position, &at)
+}
+
+fn anchor_digest(position: i64, at: &[String]) -> CoreResult<String> {
     Ok(crate::digest(serde_json::to_string(&json!([position, at]))?.as_bytes())[..16].to_owned())
 }
 #[cfg(test)]
@@ -2137,6 +2258,39 @@ mod tests {
         )
         .unwrap();
         db
+    }
+
+    #[test]
+    fn coordinator_session_recovery_is_a_localized_system_notice_in_history() {
+        let db = fixture();
+        db.execute_batch(
+            r#"CREATE TABLE acp_host_sessions(session_id TEXT, client_info TEXT);
+               INSERT INTO acp_host_sessions VALUES ('s','{"name":"cortex-native"}');
+               CREATE TABLE runtime_events(id INTEGER PRIMARY KEY, task_id TEXT, type TEXT, payload_json TEXT);
+               INSERT INTO runtime_events VALUES
+                 (1,'r','NATIVE_TASK_SETTINGS','{"settings":{"language":"ru"}}'),
+                 (2,'r','COORDINATOR_SESSION_PATH','{"path":"fresh","reason":"session_not_found"}');"#,
+        )
+        .unwrap();
+        crate::workspace::record_coordinator_session_recovered_tx(&db, "r", 2).unwrap();
+        let page = page(
+            &db,
+            "p",
+            &Page {
+                target: "t".into(),
+                cursor: None,
+                limit: 100,
+            },
+        )
+        .unwrap();
+        assert_eq!(page.items.len(), 1);
+        let notice = &page.items[0];
+        assert_eq!(notice.kind, "system");
+        assert_eq!(
+            notice.reason.as_deref(),
+            Some("coordinator_session_recovered")
+        );
+        assert!(notice.text.as_deref().unwrap().starts_with("Движок не нашёл"));
     }
 
     #[test]
@@ -2757,6 +2911,12 @@ mod tests {
             .unwrap());
             tx.commit().unwrap();
         }
+        db.execute(
+            "INSERT INTO runtime_events(task_id,type,actor,payload_json,created_at)
+             VALUES ('r','WORKER_FAILED','runtime',
+                 '{\"attempt_id\":\"frontend\",\"assignment_ref\":\"a\",\"failure_class\":\"owner_paused\"}','now')",
+            [],
+        ).unwrap();
         let after = page(&db, "p", &request).unwrap();
         let frontend = after.items[0].worker_dispatch.as_ref().unwrap();
         assert_eq!(frontend.terminal_status.as_deref(), Some("interrupted"));

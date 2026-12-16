@@ -5622,7 +5622,7 @@ async fn four_task_cutover(shared: bool) {
         .unwrap();
     let old = f.store();
     let before = old.read(|db| {
-        assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?, 12);
+        assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?, 14);
         Ok(db.prepare("SELECT task_id,revision FROM runtime_tasks WHERE state='EXECUTING' ORDER BY task_id")?
             .query_map([], |r| Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?)))?
             .collect::<Result<Vec<_>,_>>()?)
@@ -5631,7 +5631,15 @@ async fn four_task_cutover(shared: bool) {
     drop(old);
     service.activate(id).await.unwrap();
     let store = f.store();
-    assert!(store.key().directory().join("file-state").is_dir());
+    store
+        .read(|db| {
+            assert_eq!(
+                db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
+                14
+            );
+            Ok(())
+        })
+        .unwrap();
     wait_for_store_checkpoint(
         &store,
         "all four migrated plans complete",
@@ -10164,6 +10172,35 @@ async fn worktree_fixture_peer() {
 async fn bound_worktree_journey(attachment_store: Option<&cortex_core::store::StoreRoot>) {
     use cortex_core::workspace::{create_draft, start_native_worktree, worktrees::resolve};
     use workspace_service::native_sessions::{NativeHost, SessionRole};
+
+    async fn approve_phase(
+        host: &NativeHost,
+        store: &Store,
+        task: &str,
+        owner: &cortex_core::ownership::OwnerEpoch,
+        route: SessionRoute,
+        advance: &str,
+    ) -> Value {
+        let ready = host.advance(task.into(), owner.clone()).await.unwrap();
+        assert_eq!(ready["state"], "PLANNING", "{ready}");
+        let phase = store
+            .read(|db| cortex_core::lifecycle::completion::pending_phase(db, task))
+            .unwrap()
+            .expect("pending coordinator phase");
+        assert_eq!(phase["advance"], advance, "{phase}");
+        let event = phase["readiness_event"].as_i64().expect("readiness event");
+        let coordinator = host
+            .dispatch(task.into(), owner.clone(), SessionRole::Coordinator, route)
+            .await
+            .unwrap();
+        let tool = format!("start_{advance}");
+        let calls = json!([{"name":tool,"arguments":{"request_key":format!("advance-{event}")}}]);
+        let turn = coordinator.prompt(&calls.to_string()).await.unwrap();
+        assert_eq!(turn.stop_reason, "end_turn");
+        coordinator.shutdown().await.unwrap();
+        host.advance(task.into(), owner.clone()).await.unwrap()
+    }
+
     let f = Fixture::new();
     let root = f.0.join("project").canonicalize().unwrap();
     let trees = root.parent().unwrap().join("trees");
@@ -10471,7 +10508,15 @@ async fn bound_worktree_journey(attachment_store: Option<&cortex_core::store::St
     );
     for (label, draft, task, owner, w, worker) in runs {
         worker.shutdown().await.unwrap();
-        let step = host.advance(task.clone(), owner.clone()).await.unwrap();
+        let step = approve_phase(
+            &host,
+            &store,
+            &task,
+            &owner,
+            route("worktree-fixture-peer"),
+            "review",
+        )
+        .await;
         let brief = &step["assignments"][0];
         assert_eq!(brief["stage"], "review", "{step}");
         let packet = brief["review_packet"].to_string();
@@ -10522,7 +10567,15 @@ async fn bound_worktree_journey(attachment_store: Option<&cortex_core::store::St
             refusals(&task)
         );
         reviewer.shutdown().await.unwrap();
-        let verified = host.advance(task.clone(), owner.clone()).await.unwrap();
+        let verified = approve_phase(
+            &host,
+            &store,
+            &task,
+            &owner,
+            route("worktree-fixture-peer"),
+            "verification",
+        )
+        .await;
         assert_eq!(verified["state"], "RECONCILING", "{verified}");
         let receipt = store.read(|db| {
             let raw: String = db.query_row("SELECT payload_json FROM runtime_events WHERE task_id=? AND type='VERIFICATION_PASSED' ORDER BY id DESC LIMIT 1",
@@ -11783,25 +11836,27 @@ fn main() {
             | "service-stop-budget-probe" | "binary_journey" | "legacy-recovery-probe"
             | "waiting-worker-probe" | "batch-probe" | "repair-probe" | "rolling-probe"
             | "access-retry-probe" | "steering-probe" | "worker-route-probe"
-            | "managed-command-stop" | "command-restart-lost-probe" | "command-restart-probe")
+            | "managed-command-stop" | "command-restart-lost-probe" | "command-restart-lost-stress" | "command-restart-probe")
         && !mode.starts_with("control-probe=")
     {
         println!("native_desktop: no matching scenario for {mode:?}");
         return;
     }
-    // Coordinator admission and configure need no namespace sandbox, so the
-    // saved-settings Start regression runs on every host.
-    tokio::runtime::Runtime::new().unwrap().block_on(async {
-        for route in [CLAUDE_ROUTE, CODEX_ROUTE] {
-            for sprint in [true, false] {
-                tokio::time::timeout(Duration::from_secs(60), saved_settings_start(route, sprint))
-                    .await
-                    .expect("saved settings Start timeout");
+    if mode.is_empty() || mode == "saved-settings-probe" {
+        // Coordinator admission and configure need no namespace sandbox, so the
+        // saved-settings Start regression runs on every host.
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            for route in [CLAUDE_ROUTE, CODEX_ROUTE] {
+                for sprint in [true, false] {
+                    tokio::time::timeout(Duration::from_secs(60), saved_settings_start(route, sprint))
+                        .await
+                        .expect("saved settings Start timeout");
+                }
             }
+        });
+        if mode == "saved-settings-probe" {
+            return;
         }
-    });
-    if mode == "saved-settings-probe" {
-        return;
     }
     if mode == "task-settings-probe" {
         tokio::runtime::Runtime::new().unwrap().block_on(async {
@@ -11815,9 +11870,11 @@ fn main() {
         println!("running task settings: recorded for the next use without waiting for the turn");
         return;
     }
-    tokio::runtime::Runtime::new()
-        .unwrap()
-        .block_on(maintenance_admission());
+    if mode.is_empty() {
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(maintenance_admission());
+    }
     let namespace_restricted = namespace_host::assert_unavailable_view();
     if namespace_restricted {
         assert_ne!(
@@ -11974,8 +12031,9 @@ fn main() {
                 .expect("managed command stop exceeded deadline");
             return;
         }
-        if mode == "command-restart-lost-probe" {
-            for _ in 0..12 {
+        if matches!(mode.as_str(), "command-restart-lost-probe" | "command-restart-lost-stress") {
+            let runs = if mode == "command-restart-lost-stress" { 12 } else { 1 };
+            for _ in 0..runs {
                 tokio::time::timeout(Duration::from_secs(40), binary_journey("command-restart-lost"))
                     .await
                     .unwrap();

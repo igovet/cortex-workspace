@@ -34,6 +34,7 @@ pub(super) fn whole_turn_budget(
 ) -> Option<Duration> {
     match role {
         SessionRole::ActiveSteering => Some(routes.active_steering_timeout(root)),
+        SessionRole::WorkerResults { .. } => Some(routes.active_steering_timeout(root)),
         SessionRole::OwnerDecision { .. } => Some(routes.owner_decision_timeout(root)),
         SessionRole::DependencyHandoff { .. } => Some(routes.dependency_decision_timeout(root)),
         SessionRole::PeerCoordination { .. } => Some(routes.peer_coordination_timeout(root)),

@@ -1,9 +1,9 @@
 import { CODE_LANGUAGE, type LocalCodePort } from "./code-support";
-import { batch, createMemo, createSignal, onCleanup, untrack } from "solid-js";
+import { batch, createComputed, createMemo, createRoot, createSignal, onCleanup, untrack } from "solid-js";
 import { applyConversation, sessionInState, withoutConversation, applyFacts, applyTaskFacts, applyMachineFacts, applyProjection, applySprintDeletion, capabilityOf, compareVersions, emptyWorkspace, engineSetupUnderWay, FEATURES, hasCapability, isOpen, noCapabilities, projectionKey } from "@cortex/workspace-domain";
 import { FactsReadOrder } from "./facts-order";
 import type { ConversationUpdate, ResultTextRead } from "@cortex/workspace-domain";
-import type { Attachment, AttachmentInput, AttachmentRef, CommandEnvelope, CommandReceipt, FileRead, GitInterest, FolderListing, FolderListRequest, IntegrationText, IntegrationTextRequest, LiveSprintGraph, MachineFacts, RemoteOperation, RemoteRequests, RemoteStatus, PortCapabilities, PortConnection, PortUpdate, ProjectFacts, RepositoryReadState, ProjectRepo, ProjectionUpdate, ProjectSkills, SprintGraphEdit, SprintGraphWrite, SprintOrder, WorkspaceCommand, WorkspacePort, WorkspaceState } from "@cortex/workspace-domain";
+import type { Attachment, AttachmentInput, AttachmentRef, CommandEnvelope, CommandReceipt, FileRead, GitInterest, FolderListing, FolderListRequest, IntegrationText, IntegrationTextRequest, LiveSprintGraph, MachineFacts, RemoteOperation, RemoteRequests, RemoteStatus, PortCapabilities, PortConnection, PortUpdate, ProjectFacts, RepositoryReadState, ProjectRepo, ProjectionUpdate, ProjectSkills, SprintGraphEdit, SprintGraphWrite, SprintOrder, TaskOverlay, WorkspaceCommand, WorkspacePort, WorkspaceState } from "@cortex/workspace-domain";
 import type { Decision, OwnerActionVerb } from "@cortex/workspace-domain";
 import { downloadAttachment } from "./attachments";
 import { COPY, REQUESTING } from "./copy";
@@ -29,6 +29,8 @@ export type StoreOptions = {
 const requestId = () => globalThis.crypto?.randomUUID?.() ?? `request-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
 const reasonOf = (error: unknown) => error instanceof Error ? error.message : String(error);
 const UNKNOWN_OUTCOME = "The result of this action is not known. It was not sent again.";
+/** A recorded message whose saved card did not settle: the reopen was refused, or its outcome is unknown. */
+export type SavedCardWarning = Extract<PortUpdate, { kind: "saved_card_unreconciled" }>;
 /** The same command, whenever it was pressed. Its clock reading is not part of what it asks for. */
 const commandKey = (command: WorkspaceCommand) => JSON.stringify({ ...command, now: undefined });
 const RETRY_MS = 3000;
@@ -177,6 +179,7 @@ export function createWorkspaceStore(port: WorkspacePort & LocalCodePort, option
   const [syncing, setSyncing] = createSignal(false);
   const [rejected, setRejected] = createSignal(0);
   const [receipt, setReceipt] = createSignal<CommandReceipt | null>(null);
+  const [draftSave, setDraftSave] = createSignal<{ requestId: string; projectId: string; taskId: string }>();
   // Presentation only: one entry per dispatched request, never per click or per reconciliation read.
   const [pendingRequests, setPendingRequests] = createSignal<ReadonlyMap<string, WorkspaceCommand>>(new Map());
   const [savedProjects, setSavedProjects] = createSignal<ReadonlyMap<string, string>>(new Map());
@@ -339,6 +342,11 @@ export function createWorkspaceStore(port: WorkspacePort & LocalCodePort, option
     return decorated;
   };
   const withSources = (held: ProjectFacts): ProjectFacts => !held.repo ? held : { ...held, repo: withRepoSources(held.repo) };
+  /** A warning per project and task: a task id another project also uses never overwrites this project's warning. */
+  const [savedCardWarnings, setSavedCardWarnings] = createSignal<ReadonlyMap<string, SavedCardWarning>>(new Map());
+  /** The review state a saved card shows, which a later reopen clears from its saved record. */
+  const cardDisposition = (overlay: TaskOverlay | undefined) => !!overlay
+    && (overlay.status !== undefined || overlay.acceptance != null || overlay.automaticReady === true);
   const factsOrder = new FactsReadOrder();
   /**
    * Per project, the tasks that were already on the board when its last facts read was installed: for those, a missing saved
@@ -386,6 +394,16 @@ export function createWorkspaceStore(port: WorkspacePort & LocalCodePort, option
       factsCovered.set(update.projectId, new Set(current.tasks.flatMap(t => t.projectId === update.projectId ? [t.id] : [])));
       return applyFacts(current, held);
     });
+    // A saved-card warning ends once a read for this project shows the card without its review state. A read scoped
+    // to other tasks, or one for another project, says nothing about this card and leaves its warning alone.
+    const warnings = savedCardWarnings();
+    if (warnings.size) {
+      const reopened = (warning: SavedCardWarning) => warning.projectId === update.projectId
+        && (!scoped.taskScope || scoped.taskScope.includes(warning.taskId))
+        && !cardDisposition(scoped.overlays[warning.taskId]);
+      const kept = new Map([...warnings].filter(([, warning]) => !reopened(warning)));
+      if (kept.size !== warnings.size) setSavedCardWarnings(kept);
+    }
     setFactsInstalls(n => n + 1);
     return true;
   };
@@ -725,6 +743,18 @@ export function createWorkspaceStore(port: WorkspacePort & LocalCodePort, option
     if (update.kind === "conversation_evicted") {
       const { projectId, taskId, executionId } = update;
       queuedConversations.delete(taskId);
+      // A project projection queued during refresh may hold an earlier
+      // snapshot of the now hidden feed, including a sprint planning session.
+      for (const event of queuedPresentation) {
+        if (event.kind === "facts" || event.update.scope !== "project" || event.update.slice.project.id !== projectId) continue;
+        const { slice } = event.update;
+        const task = slice.tasks.find(task => task.id === taskId);
+        if (task && task.executionId !== executionId) continue;
+        if (slice.sessions.some(session => session.taskId === taskId)) {
+          event.update = {...event.update, slice:{...slice, sessions:slice.sessions.map(session =>
+            session.taskId === taskId ? withoutConversation(session) : session)}};
+        }
+      }
       setProjected(current => {
         if (!current.tasks.some(task => task.projectId === projectId && task.id === taskId && task.executionId === executionId)
           && !current.sprints.some(sprint => sprint.projectId === projectId && sprint.planningTaskId === taskId)) return current;
@@ -790,6 +820,13 @@ export function createWorkspaceStore(port: WorkspacePort & LocalCodePort, option
       } else pushRefresh(update.projectId);
       return;
     }
+    if (update.kind === "saved_card_unreconciled") {
+      // The message itself is delivered: this only remembers that its saved card did not settle, for that task's
+      // screens. A read showing the card reopened, the owner's Dismiss, or leaving the task ends it.
+      setSavedCardWarnings(held => new Map(held).set(`${update.projectId}\u0000${update.taskId}`, update));
+      return;
+    }
+    if (update.kind !== "connection") return;
     const back = update.connection.state === "connected" && connection().state !== "connected";
     setConnection(update.connection);
     // What happened while it was away arrives as a fresh snapshot, never as a guess.
@@ -816,10 +853,23 @@ export function createWorkspaceStore(port: WorkspacePort & LocalCodePort, option
   const sends = createSends(state, (command: WorkspaceCommand): Promise<CommandReceipt> => self.dispatch(command));
   const self = {
     sends,
+    draftSave,
+    dismissDraftSave: () => setDraftSave(undefined),
     pendingRequest: (command: WorkspaceCommand) => pendingRequests().has(commandKey(command)),
     pendingTask: (type: "start_task" | "close_task" | "accept_result" | "archive_task", taskId: string) =>
       [...pendingRequests().values()].some(c => c.type === type && c.taskId === taskId),
     savedView: (project: Pick<WorkspaceState["projects"][number], "id" | "repository">) => savedProjects().get(project.id) === project.repository,
+    /** A recorded message's saved card did not settle for this task, until a read shows it reopened or the owner dismisses it. */
+    savedCardWarning: (taskId: string): SavedCardWarning | undefined => {
+      const projectId = projected().tasks.find(task => task.id === taskId)?.projectId;
+      return [...savedCardWarnings().values()].find(warning => warning.taskId === taskId
+        && (projectId === undefined || warning.projectId === projectId));
+    },
+    /** The owner read the notice or left the task: it stays gone, and no later read brings it back. */
+    dismissSavedCardWarning: (taskId: string) => setSavedCardWarnings(held => {
+      const kept = new Map([...held].filter(([, warning]) => warning.taskId !== taskId));
+      return kept.size === held.size ? held : kept;
+    }),
     /** A sprint page's id is not in the model yet and no confirmed read has answered for it: it is loading, not missing. */
     sprintPending: (sprintId: string, projectId: string): boolean => {
       if (port.mode !== "real" || state().sprints.some(s => s.id === sprintId)) return false;
@@ -885,11 +935,34 @@ export function createWorkspaceStore(port: WorkspacePort & LocalCodePort, option
      */
     interest: (projectId: string, kind: GitInterest, taskId?: string, conversation?: boolean) => {
       const release = port.interest?.(projectId, kind, taskId, conversation) ?? (() => {});
+      const stopExitWatch = taskId && kind !== "status" && firstViewPort.refreshExitWait ? createRoot(dispose => {
+        const pending = createMemo(() => {
+          const task = index().byId.get(taskId)?.task;
+          return task?.projectId === projectId && task.status === "paused" && task.warnings?.includes("external_close_waiting_for_exit")
+            ? task.executionId : null;
+        });
+        createComputed(() => {
+          const execution = pending();
+          if (!execution) return;
+          let watching = true;
+          const current = () => active && watching && pending() === execution;
+          const tick = async () => {
+            if (!current()) return;
+            try { await firstViewPort.refreshExitWait!(projectId, taskId, execution, current); }
+            catch { /* Keep the last confirmed state and retry while the task stays open. */ }
+            if (current()) timer = setTimeout(tick, RETRY_MS);
+          };
+          let timer = setTimeout(tick, RETRY_MS);
+          onCleanup(() => { watching = false; clearTimeout(timer); });
+        });
+        return dispose;
+      }) : undefined;
+      const close = () => { stopExitWatch?.(); release(); };
       // Only a task's own facts read waits for startup. A project or Git screen keeps its read synchronous, so an
       // opening screen still joins the read under way instead of issuing a second one after it.
       if (taskId === undefined || kind !== "facts") {
         void self.refreshProjectFacts(projectId, kind !== "facts", kind !== "git" ? taskId : undefined, kind !== "git");
-        return release;
+        return close;
       }
       let opened = true;
       const readScoped = async () => {
@@ -902,7 +975,7 @@ export function createWorkspaceStore(port: WorkspacePort & LocalCodePort, option
         void self.refreshProjectFacts(projectId, false, taskId, waited ? false : true);
       };
       void readScoped();
-      return () => { opened = false; release(); };
+      return () => { opened = false; close(); };
     },
     /** When this app last heard from the machine, for a record with no stamp of its own. */
     lastRead: () => lastRead,
@@ -1111,6 +1184,10 @@ export function createWorkspaceStore(port: WorkspacePort & LocalCodePort, option
         // must remain visible as an open question until the final batch is
         // recorded by the machine.
         if (result.ok && result.outcome !== "local" && answerBindings) rememberAnswered(command, answerBindings);
+        if (port.mode === "real" && command.type === "create_task" && !command.sprintId
+            && result.ok && result.outcome === "recorded" && result.requestId === id && result.entityId) {
+          setDraftSave({ requestId: id, projectId: command.projectId, taskId: result.entityId });
+        }
         if (result.ok && command.type === "create_sprint" && result.entityId && !projected().sprints.some(s => s.id === result.entityId)) setAwaitingSprints(held => new Map(held).set(result.entityId!, command.projectId));
         if (result.ok && command.type === "git_commit" && checkoutDrafts.get(command.checkoutId) === command.message) {
           checkoutDrafts.delete(command.checkoutId);

@@ -166,6 +166,40 @@ it("renders an overdue blocker on the board card and clears it when execution re
   expect(actorWorking(model(resumed))).toBe(true);
 });
 
+it("shows an overdue step in English while independent task work continues", async () => {
+  const reason = "Step “capture stable canonical inputs” is waiting for step “reconcile capture effects”, which has no active worker · 9 min";
+  const state = world({
+    phase: "execution", runtimeState: "EXECUTING", executionState: "running",
+    waitReason: "Шаг «capture stable canonical inputs» ждёт шаг «reconcile capture effects», у которого нет активного исполнителя · 9 мин.",
+    warnings: ["stale_scheduling_wait", "stale_wait_work_continues"],
+  }, { workers: [worker({ status: "working", node: "independent" })] });
+  await mount(state, "/m/local/t/t/workers");
+  expect(stateChip(model(state))).toMatchObject({ text: "Working", tone: "st-run" });
+  expect(actorWorking(model(state))).toBe(true);
+  expect(document.querySelector(".work-now-title")?.textContent).toBe("Working");
+  expect(document.querySelector(".work-now")?.textContent).toContain(`Work continues; ${reason[0].toLowerCase()}${reason.slice(1)}`);
+  expect(document.querySelector(".ws-status-slot")?.textContent).toContain("which has no active worker · 9 min");
+  expect(document.querySelector(".work-now-workers")?.textContent).toContain("Working");
+  expect(document.body.textContent).not.toContain("Шаг");
+  // Board-confirmed work remains visible before opening or loading worker details.
+  expect(stateChip(model({ ...state, workers: [] })).text).toBe("Working");
+});
+
+it("does not present a stale running claim as a working worker while the task waits", async () => {
+  const state = world({
+    phase: "execution", runtimeState: "EXECUTING", executionState: "running",
+    waitReason: "Step “consumer” is waiting for a dependency with no assigned producer · 3 min",
+    warnings: ["stale_scheduling_wait", "stale_wait_no_active_work"],
+  }, { workers: [worker({ status: "working", now: "Old action", runningSince: 10 })] });
+  await mount(state, "/m/local/t/t/workers");
+  expect(model(state).running).toHaveLength(0);
+  expect(model(state).workers[0]).toMatchObject({ status: "unknown", now: null, runningSince: null });
+  expect(document.querySelector(".work-now-title")?.textContent).toBe("Waiting");
+  expect(document.querySelector(".work-now-workers")?.textContent).toContain("Not confirmed");
+  expect(document.querySelector(".mc-status-what")?.textContent).toBe("not confirmed");
+  expect(document.querySelector(".work-now-workers")?.textContent).not.toContain("Old action");
+});
+
 it("shows unconfirmed activity until the runtime confirms work, with specific waits taking priority", async () => {
   const running: Wire = { phase: "execution", runtimeState: "EXECUTING", executionState: "running" };
   const pending: Wire = { ...running, warnings: ["execution_activity_unconfirmed"] };
@@ -365,7 +399,7 @@ it("shows an explicit coordinator stop and its reason on the worker card", async
   expect(card?.textContent).toContain("The owner needs a different approach.");
   expect(workerState({ ...w, stopping: true }).label).toBe("Stopping…");
   expect(workerState({ ...w, stopUnconfirmed: true }).label).toBe("Stop not confirmed");
-  expect(workerState({ ...w, endedReason: "stopped_by_owner" }).label).toBe("Cancelled");
+  expect(workerState({ ...w, endedReason: "stopped_by_owner" }).label).toBe("Stopped by you");
 });
 
 describe("refused worker results", () => {

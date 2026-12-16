@@ -15,7 +15,7 @@ import { installLinkSelection } from "./link-selection";
 import { writeClipboard } from "./message-copy";
 import { installSidebarSwipe } from "./sidebar-swipe";
 import { bindDrawerGesture, EDGE_INSET, EDGE_ZONE, inEdgeZone, type DrawerHandle } from "./drawer-gesture";
-import { workspaceCopy, type CopyKey } from "./copy";
+import { DRAFT_CREATED, DRAFT_SAVED, workspaceCopy, type CopyKey } from "./copy";
 import { useWs, WsContext, type DemoSlot, type Shell, type WindowChrome, type Ws } from "./ctx";
 import { CompactWebActions, FrameMenus, Inspector, Nav, PhoneBar, PhoneConnection, PhoneDrawerHead, Terminal, TitleBar } from "./frame";
 import { onScreen, ScreenActive, TabRetention, UnsentRegistry } from "./freshness";
@@ -854,6 +854,16 @@ export function Workspace(props: WorkspaceProps) {
   // their pickers say "Loading…" and a send waits for them, so no screen shows a guessed model, and the frame is never rebuilt.
   const framed = createMemo<boolean>(was => was || store.ready() || unreachable(), false);
   const syncing = () => store.ready() && store.syncing();
+  const draftSave = createMemo(() => {
+    const saved = store.draftSave(), r = route();
+    if (!saved) return null;
+    const project = store.index().summaries.get(saved.projectId);
+    if (!project || !("machine" in r) || r.machine !== project.machine.id) return null;
+    if ("project" in r ? r.project !== saved.projectId && !(r.name === "new" && !r.project && r.kind === "task")
+      : r.name !== "task" || r.task !== saved.taskId) return null;
+    const task = store.index().byId.get(saved.taskId)?.task;
+    return { ...saved, created: task?.projectId === saved.projectId && task.draftPending !== true };
+  });
   const savedOnScreen = () => {
     const r = router.route();
     const projectId = "project" in r ? r.project
@@ -885,6 +895,13 @@ export function Workspace(props: WorkspaceProps) {
               </div>
             </Show>
             <Show when={phone} fallback={<ConnectionNotice />}><PhoneConnection /></Show>
+            <Show when={draftSave()}>{saved =>
+              <div class="strip info" data-draft-save={saved().created ? "created" : "saved"}
+                data-request-id={saved().requestId} data-task-id={saved().taskId}>
+                <span role="status">{saved().created ? DRAFT_CREATED : DRAFT_SAVED}</span>
+                <button class="lnk" onClick={store.dismissDraftSave}>Dismiss</button>
+              </div>
+            }</Show>
             {/* While the live reads are under way the saved view is shown as it is, with no line: a slow read is no issue.
                 Only a genuine failure (offline, a refused or unreadable read) says the live state is unavailable. */}
             <Show when={savedOnScreen().length > 0 && (unreachable() || store.readIssue() || savedProjectIssue())}>

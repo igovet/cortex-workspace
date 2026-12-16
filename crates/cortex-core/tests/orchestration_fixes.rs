@@ -2776,6 +2776,9 @@ fn coverage_gap_review(gap: i64) -> (Project, Store, OwnerEpoch) {
     read_completely(&s, "src/a.rs", &hash);
     approve(&s, &e).unwrap();
     s.write(|db| {
+        // The producer has reported. Retire its process as well as the
+        // reviewer before asking the driver to settle the whole group.
+        release_worker(db, "a")?;
         release_worker(db, "ar")?;
         review::advance_tx(db, "t")
     })

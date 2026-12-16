@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { GENERIC_STATUS, STATUS_SETTINGS_PAGE, STATUS_TEXT, plainPhase, plainReason, plainStop, resourceWaitLabel, scrubCodes } from "../src/status-text";
 
+it("names aggregate CPU admission separately from memory and engine slots", () => {
+  for (const reason of ["cpu_busy", "waiting_for_cpu"])
+    expect(resourceWaitLabel(reason)).toBe("Waiting for CPU usage to fall below 80%");
+});
+
 const OWNER_SEEN = ["review_incomplete", "review_cycle_limit", "continuation_cap", "external_blocker", "outcome_unknown", "settlement_blocked", "queue_blocked",
   "task_files_changed", "stale_result", "workspace_drift", "not_run", "owner_integration", "check_preflight_unavailable", "review_in_progress",
   "no_model_listed_for_review", "no_model_listed_for_work_kind"];
@@ -45,6 +50,10 @@ describe("status text", () => {
 
 describe("resource wait labels", () => {
   it("names a start waiting out the package upgrade hold", () => {
+    const measured = "Memory at host: 81.2% used including startup reservations (80% launch threshold)";
+    expect(resourceWaitLabel(measured)).toBe(measured);
+    expect(resourceWaitLabel(measured + " raw")).toBeUndefined();
+    expect(resourceWaitLabel("memory_hard_limit")).toBe("Waiting for memory");
     expect(resourceWaitLabel("service_upgrade_hold")).toBe("Waiting for the app update to finish");
     expect(resourceWaitLabel("waiting_for_service_upgrade")).toBe("Waiting for the app update to finish");
   });

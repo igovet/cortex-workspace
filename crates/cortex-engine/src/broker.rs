@@ -99,13 +99,24 @@ pub const COMMAND_PARK_MARGIN: Duration = Duration::from_secs(60);
 #[derive(Clone)]
 pub struct CommandRequest {
     closed: watch::Receiver<bool>,
-    /// The absolute launch deadline (`CLOCK_BOOTTIME`): the wire budget, or the parked
-    /// admission bound once the request is parked.
-    deadline_ns: Arc<std::sync::atomic::AtomicU64>,
-    /// Set once the call answered "queued" for a command that still waits for launch
-    /// admission: the wire no longer bounds it, only the parked deadline does.
-    parked: Arc<std::sync::atomic::AtomicBool>,
+    launch: Arc<Mutex<LaunchBudget>>,
+    memory_wait_seen: watch::Sender<bool>,
     overloaded: Arc<std::sync::atomic::AtomicBool>,
+}
+
+struct LaunchBudget {
+    deadline_ns: u64,
+    parked: bool,
+    explicitly_cancelled: bool,
+    waiting_for_memory: bool,
+    paused_at: Option<u64>,
+}
+
+impl LaunchBudget {
+    fn deadline(&self, now: u64) -> u64 {
+        self.deadline_ns
+            .saturating_add(self.paused_at.map_or(0, |start| now.saturating_sub(start)))
+    }
 }
 
 fn boot_time_ns() -> Option<u64> {
@@ -136,14 +147,21 @@ impl CommandRequest {
             .unwrap_or(0);
         Self {
             closed,
-            deadline_ns: Arc::new(deadline_ns.into()),
-            parked: Arc::new(false.into()),
+            memory_wait_seen: watch::channel(false).0,
+            launch: Arc::new(Mutex::new(LaunchBudget {
+                deadline_ns,
+                parked: false,
+                explicitly_cancelled: false,
+                waiting_for_memory: false,
+                paused_at: None,
+            })),
             overloaded: Arc::new(false.into()),
         }
     }
 
     pub fn deadline(&self) -> u64 {
-        self.deadline_ns.load(std::sync::atomic::Ordering::SeqCst)
+        let launch = self.launch.lock().unwrap();
+        boot_time_ns().map_or(0, |now| launch.deadline(now))
     }
 
     /// The time left before the launch deadline (zero once it passed or without clock
@@ -157,34 +175,76 @@ impl CommandRequest {
 
     /// Whether the call already answered that this command is queued.
     pub fn parked(&self) -> bool {
-        self.parked.load(std::sync::atomic::Ordering::SeqCst)
+        self.launch.lock().unwrap().parked
     }
 
     /// Detach a still-unlaunched command from its wire call: the call can answer
     /// "queued, will run" while the command keeps waiting for launch admission for at
     /// most `admission` more. Every clone of this request sees the new deadline, and a
-    /// later wire close no longer refuses the launch. Refused (false) when the request
-    /// was already cancelled or expired: that command must not launch.
+    /// later wire close no longer refuses the launch. Explicit MCP cancellation still
+    /// refuses the launch. Refused (false) when the request was already cancelled or
+    /// expired: that command must not launch.
     pub fn park(&self, admission: Duration) -> bool {
-        if self.parked() {
-            return true;
-        }
-        if self.refusal().is_some() {
+        let mut launch = self.launch.lock().unwrap();
+        if launch.explicitly_cancelled {
             return false;
         }
-        let Some(deadline) = boot_time_ns()
-            .and_then(|now| now.checked_add(u64::try_from(admission.as_nanos()).ok()?))
+        if launch.parked {
+            return true;
+        }
+        let Some(now) = boot_time_ns() else {
+            return false;
+        };
+        if *self.closed.borrow() || now >= launch.deadline_ns {
+            return false;
+        }
+        let Some(deadline) = u64::try_from(admission.as_nanos())
+            .ok()
+            .and_then(|budget| now.checked_add(budget))
         else {
             return false;
         };
-        self.deadline_ns
-            .store(deadline, std::sync::atomic::Ordering::SeqCst);
-        self.parked.store(true, std::sync::atomic::Ordering::SeqCst);
+        launch.deadline_ns = deadline;
+        launch.parked = true;
+        launch.paused_at = launch.waiting_for_memory.then_some(now);
         true
     }
 
+    /// The caller still needs its queued reply within the transport budget.
+    /// Once parked, charge only time outside an observed memory wait.
+    pub fn set_waiting_for_memory(&self, waiting: bool) {
+        let mut launch = self.launch.lock().unwrap();
+        if launch.waiting_for_memory == waiting {
+            return;
+        }
+        launch.waiting_for_memory = waiting;
+        if waiting {
+            self.memory_wait_seen.send_replace(true);
+        }
+        if !launch.parked {
+            return;
+        }
+        let Some(now) = boot_time_ns() else {
+            launch.deadline_ns = 0;
+            launch.paused_at = None;
+            return;
+        };
+        launch.deadline_ns = launch.deadline(now);
+        launch.paused_at = (waiting && now < launch.deadline_ns).then_some(now);
+    }
+
+    /// A coordinator defers its host reply only if admission has actually
+    /// waited for memory, including a wait that ended before the reply timer.
+    pub async fn wait_for_memory_observation(&self) {
+        let mut seen = self.memory_wait_seen.subscribe();
+        let _ = seen.wait_for(|observed| *observed).await;
+    }
+
     pub fn refusal(&self) -> Option<&'static str> {
-        if *self.closed.borrow() && !self.parked() {
+        let launch = self.launch.lock().unwrap();
+        if launch.explicitly_cancelled {
+            Some("command_cancelled_before_start")
+        } else if *self.closed.borrow() && !launch.parked {
             Some(
                 if self.overloaded.load(std::sync::atomic::Ordering::Relaxed) {
                     "command_ingress_overloaded_before_start"
@@ -192,7 +252,7 @@ impl CommandRequest {
                     "command_cancelled_before_start"
                 },
             )
-        } else if launch_deadline_expired(Some(self.deadline())) {
+        } else if boot_time_ns().is_none_or(|now| now >= launch.deadline(now)) {
             Some("command_request_expired_before_start")
         } else {
             None
@@ -245,8 +305,7 @@ pub async fn with_command_request<F: std::future::Future>(
 
 struct CommandSignal {
     close: watch::Sender<bool>,
-    explicitly_cancelled: bool,
-    overloaded: Arc<std::sync::atomic::AtomicBool>,
+    request: CommandRequest,
 }
 
 type CommandIds = Arc<Mutex<BTreeMap<String, CommandSignal>>>;
@@ -280,11 +339,7 @@ struct ActiveCommand {
 
 impl ActiveCommand {
     fn explicitly_cancelled(&self) -> bool {
-        self.registered
-            .lock()
-            .unwrap()
-            .get(&self.key)
-            .is_some_and(|signal| signal.explicitly_cancelled)
+        self.request.launch.lock().unwrap().explicitly_cancelled
     }
 
     fn disarm(mut self) {
@@ -332,8 +387,8 @@ async fn ingest<R: tokio::io::AsyncRead + Unpin>(
             let id = &frame["params"]["requestId"];
             if request_id(id) {
                 let key = id.to_string();
-                if let Some(signal) = ids.lock().unwrap().get_mut(&key) {
-                    signal.explicitly_cancelled = true;
+                if let Some(signal) = ids.lock().unwrap().get(&key) {
+                    signal.request.launch.lock().unwrap().explicitly_cancelled = true;
                     signal.close.send_replace(true);
                 }
                 if let Some(cancelled) = reads.lock().unwrap().get(&key) {
@@ -361,8 +416,7 @@ async fn ingest<R: tokio::io::AsyncRead + Unpin>(
                     key.clone(),
                     CommandSignal {
                         close: cancel,
-                        explicitly_cancelled: false,
-                        overloaded: request.overloaded.clone(),
+                        request: request.clone(),
                     },
                 );
             }
@@ -402,6 +456,7 @@ async fn ingest<R: tokio::io::AsyncRead + Unpin>(
                     // or suppressing their request-scoped refusal replies.
                     if !*signal.close.borrow() {
                         signal
+                            .request
                             .overloaded
                             .store(true, std::sync::atomic::Ordering::Relaxed);
                         signal.close.send_replace(true);
@@ -1228,6 +1283,12 @@ mod scheduler_tests {
                     Some("slow" | "barrier") => self.slow.notified().await,
                     Some("command_run") => {
                         if let Some(wire_request) = command_cancellation() {
+                            if request["params"]["arguments"]["park"] == true {
+                                assert!(wire_request.park(Duration::from_secs(60)));
+                                self.started
+                                    .send(json!("parked"))
+                                    .map_err(|_| Error::Closed)?;
+                            }
                             let closed = tokio::select! {
                                 biased;
                                 code = wire_request.clone().wait_until_closed() => Some(code),
@@ -1700,6 +1761,36 @@ mod scheduler_tests {
     }
 
     #[tokio::test]
+    async fn cancellation_reaches_a_parked_command_before_its_reply() {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let (_handler, mut events, client, serve) = connection();
+            let (r, mut w) = tokio::io::split(client);
+            let mut r = tokio::io::BufReader::new(r);
+            let mut call = request(json!(10), "command_run");
+            call["params"]["arguments"] = json!({"park":true,"reply_to_refusal":true});
+            wire::write_frame(&mut w, &call).await.unwrap();
+            assert_eq!(events.recv().await.unwrap(), 10);
+            assert_eq!(events.recv().await.unwrap(), "parked");
+            wire::write_frame(
+                &mut w,
+                &json!({"jsonrpc":"2.0","method":"notifications/cancelled",
+                    "params":{"requestId":10}}),
+            )
+            .await
+            .unwrap();
+            assert_eq!(events.recv().await.unwrap(), "cancelled");
+            wire::write_frame(&mut w, &request(json!(11), "project_read"))
+                .await
+                .unwrap();
+            assert_eq!(wire::read_frame(&mut r).await.unwrap().unwrap()["id"], 11);
+            w.shutdown().await.unwrap();
+            serve.await.unwrap().unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
     async fn independent_ids_overlap_and_the_fragmented_barrier_stays_in_order() {
         tokio::time::timeout(Duration::from_secs(3), async {
             let (handler, mut events, client, serve) = connection();
@@ -1898,6 +1989,36 @@ mod park_tests {
         assert_eq!(
             short.clone().wait_until_closed().await,
             "command_request_expired_before_start"
+        );
+    }
+
+    #[tokio::test]
+    async fn parked_memory_wait_preserves_remaining_budget_across_wire_close() {
+        let (close, closed) = watch::channel(false);
+        let wire = CommandRequest::new(closed, Duration::from_secs(5));
+        let monitor = wire.clone();
+        monitor.set_waiting_for_memory(true);
+        assert!(wire.park(Duration::from_millis(100)));
+        close.send_replace(true);
+        assert!(tokio::time::timeout(
+            Duration::from_millis(200),
+            monitor.clone().wait_until_closed()
+        )
+        .await
+        .is_err());
+        assert_eq!(wire.refusal(), None);
+        monitor.set_waiting_for_memory(false);
+        let resumed = wire.deadline();
+        monitor.set_waiting_for_memory(false);
+        assert_eq!(wire.deadline(), resumed);
+        assert_eq!(
+            wire.wait_until_closed().await,
+            "command_request_expired_before_start"
+        );
+        monitor.set_waiting_for_memory(true);
+        assert_eq!(
+            monitor.refusal(),
+            Some("command_request_expired_before_start")
         );
     }
 

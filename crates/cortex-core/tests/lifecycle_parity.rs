@@ -187,6 +187,17 @@ fn bind(db: &Transaction<'_>, node: &str, a: &str, attempt: &str, channel: &str)
         VALUES (?,'fixture','t','thread','worker',?,1,'now')",(channel,attempt))?;
     Ok(())
 }
+fn settle_fixture_attempt(db: &Transaction<'_>, attempt: &str, channel: &str) -> CoreResult<()> {
+    cortex_core::channels::revoke_tx(db, channel)?;
+    assert_eq!(
+        db.execute(
+            "UPDATE delegation_provisioning SET status='terminated' WHERE task_id='t' AND attempt_id=? AND channel_id=?",
+            (attempt, channel),
+        )?,
+        1
+    );
+    Ok(())
+}
 fn publish(db: &Transaction<'_>, a: &str, report: &str) -> CoreResult<()> {
     db.execute(
         "INSERT INTO reports VALUES (?,'t','report',?,'now')",
@@ -772,6 +783,330 @@ fn no_change_waiver_verification_then_runtime_completion() {
     s.write(|db| complete_tx(db, "t", &e)).unwrap();
     assert_eq!(state(&s), "COMPLETED");
 }
+
+#[test]
+fn coordinator_phase_plan_choice_applies_only_at_first_matching_clean_boundary() {
+    use cortex_core::channels;
+    for (read_only, next, expected) in [
+        (true, "verification", TaskState::Verifying),
+        (false, "review", TaskState::Reviewing),
+        (false, "verification", TaskState::Planning),
+        (true, "review", TaskState::Planning),
+    ] {
+        let project = Project::new();
+        let store = project.open();
+        let owner = TaskMachine::new(&store)
+            .create("t", "Update the project", "owner")
+            .unwrap();
+        let mut plan = with_goal(&json!({"tasks":[{"id":"n","role":"backend-dev",
+            "objective":"Check implementation","scope":["src"],"dependencies":[]}],
+            "verification":[["cargo","test"]]}));
+        if read_only {
+            plan["tasks"][0]["read_only"] = json!(true);
+        }
+        store
+            .write(|db| {
+                db.execute(
+                    "UPDATE runtime_tasks SET state='PLANNING' WHERE task_id='t'",
+                    [],
+                )?;
+                let c = channels::issue_tx(db, "t", &owner, channels::Principal::Coordinator)?;
+                channels::bind_session_tx(db, &c, "main")?;
+                let submit = |choice| {
+                    plan::accept_submission_tx(
+                        db,
+                        "t",
+                        &c.channel_id,
+                        "plan",
+                        &json!({"request_key":"plan","plan":plan,"next_phase":choice}),
+                        &json!([]),
+                        None,
+                    )
+                };
+                assert_eq!(submit("other").unwrap_err().code(), "invalid_arguments");
+                let reply = submit(next)?;
+                assert_eq!(reply["next_phase"], next);
+                assert_eq!(submit(next)?, reply);
+                assert_eq!(
+                    submit(if next == "review" {
+                        "verification"
+                    } else {
+                        "review"
+                    })
+                    .unwrap_err()
+                    .code(),
+                    "payload_conflict"
+                );
+                channels::revoke_tx(db, &c.channel_id)?;
+                execution_baseline_tx(db, "t", &evidence('a'))?;
+                bind(db, "n", "a", "xa", "c")
+            })
+            .unwrap();
+        let mut snapshot = evidence(if read_only { 'a' } else { 'b' });
+        finish_execution(&store, &mut snapshot);
+        drop(store);
+        let store = project.open();
+        store.write(|db| {
+            for boundary in ["WORKER_FAILED", "OWNER_TASK_PAUSED", "PLAN_AMENDED", "STEERING_APPLIED"] {
+                db.execute_batch("SAVEPOINT interrupted")?;
+                event_tx(db, "t", boundary, json!({"revision":1}))?;
+                add_review_tx(db, "t", &snapshot)?;
+                assert!(pending_phase(db, "t")?.is_some(), "{boundary}");
+                db.execute_batch("ROLLBACK TO interrupted; RELEASE interrupted")?;
+            }
+            add_review_tx(db, "t", &snapshot)?;
+            assert_eq!(domain::task_tx(db, "t")?, (expected, 1));
+            let count:i64 = db.query_row("SELECT count(*) FROM runtime_events WHERE task_id='t'
+                AND type='COORDINATOR_PHASE_STARTED' AND json_extract(payload_json,'$.plan_event') IS NOT NULL",
+                [], |row| row.get(0))?;
+            assert_eq!(count, i64::from(expected != TaskState::Planning));
+            if expected == TaskState::Verifying {
+                verification_preflight_tx(db, "t", &snapshot)?;
+            } else if expected == TaskState::Reviewing {
+                bind(db, "_review_1", "ar", "xr", "cr")?;
+                start_review_tx(db, "t", "ar", &snapshot)?;
+                publish(db, "ar", "review")?;
+                snapshot.artifacts.insert("review".into(), "e".repeat(64));
+                record_result_tx(db, "t", "ar", &json!({"report_ref":"review","summary":"Approved","checks":[],
+                    "verdict":"APPROVE","goal_coverage":[{"id":"goal","delivered":true}]}), &snapshot)?;
+                review::advance_tx(db, "t")?;
+                assert_eq!(pending_phase(db, "t")?.unwrap()["advance"], "verification");
+            } else {
+                let c = channels::issue_tx(db, "t", &owner, channels::Principal::Coordinator)?;
+                channels::bind_session_tx(db, &c, "second")?;
+                let phase = pending_phase(db, "t")?.unwrap();
+                let advice = unchanged_submission_advance(db,"t",&c.channel_id,"choose",
+                    &json!({"request_key":"choose","plan":plan,"next_phase":phase["advance"]}))?.unwrap();
+                assert_eq!(advice["advance"], phase["advance"]);
+                let start = |op, shown| start_phase_tx(db,"t",&c.channel_id,"choose",op,&json!({"request_key":"choose"}),shown);
+                let operation = if read_only {"start_verification"} else {"start_review"};
+                let other = if read_only {"start_review"} else {"start_verification"};
+                let shown = phase["readiness_event"].as_i64();
+                assert_eq!(start(operation,None).unwrap_err().code(), "stale_phase_decision");
+                assert_eq!(start(operation,Some(0)).unwrap_err().code(), "stale_phase_decision");
+                assert_eq!(start(other,shown).unwrap_err().code(), "stale_phase_decision");
+                let result = start(operation, shown)?;
+                assert_eq!(start(operation, None)?, result);
+                assert_eq!(start(other,shown).unwrap_err().code(), "payload_conflict");
+            }
+            Ok(())
+        }).unwrap();
+    }
+}
+
+#[test]
+fn coordinator_phase_decisions_survive_restart_and_require_the_bound_review() {
+    coordinator_phase_decisions(false);
+}
+
+#[test]
+fn read_only_waiver_still_needs_coordinator_verification_and_keeps_checks() {
+    coordinator_phase_decisions(true);
+}
+
+fn coordinator_phase_decisions(read_only: bool) {
+    use cortex_core::{channels, scheduler};
+    let project = Project::new();
+    let store = project.open();
+    let owner = TaskMachine::new(&store)
+        .create("t", "Update the project", "owner")
+        .unwrap();
+    let issue = |db: &Transaction<'_>| -> CoreResult<String> {
+        let c = channels::issue_tx(db, "t", &owner, channels::Principal::Coordinator)?;
+        channels::bind_session_tx(db, &c, "main")?;
+        assert_eq!(
+            channels::authenticate(db, &c.channel_id, c.secret(), true)?.role,
+            "coordinator"
+        );
+        Ok(c.channel_id)
+    };
+    let mut plan = with_goal(&json!({"tasks":[{"id":"n","role":"backend-dev",
+        "objective":"Check implementation","scope":["src"],"dependencies":[]}],
+        "verification":[["cargo","test"]]}));
+    if read_only {
+        plan["tasks"][0]["read_only"] = json!(true);
+    }
+    store
+        .write(|db| {
+            db.execute(
+                "UPDATE runtime_tasks SET state='PLANNING' WHERE task_id='t'",
+                [],
+            )?;
+            let channel = issue(db)?;
+            plan::accept_tx(db, "t", &channel, "plan", &plan)?;
+            assert_eq!(reconciliation::investigation_only(db, "t")?, read_only);
+            channels::revoke_tx(db, &channel)?;
+            execution_baseline_tx(db, "t", &evidence('a'))?;
+            bind(db, "n", "a", "xa", "c")
+        })
+        .unwrap();
+    let mut snapshot = evidence(if read_only { 'a' } else { 'b' });
+    finish_execution(&store, &mut snapshot);
+    let first = if read_only { "verification" } else { "review" };
+    store.write(|db| {
+        // A pre-upgrade plan still has its original channel-bound receipt.
+        db.execute_batch("SAVEPOINT old_plan")?;
+        db.execute("UPDATE runtime_events SET payload_json=json_remove(payload_json,'$.coordinator_phases')
+            WHERE type='PLAN_ACCEPTED' AND task_id='t'", [])?;
+        add_review_tx(db, "t", &snapshot)?;
+        assert_eq!(pending_phase(db, "t")?.unwrap()["advance"], first);
+        db.execute_batch("ROLLBACK TO old_plan; RELEASE old_plan")?;
+        add_review_tx(db, "t", &snapshot)
+    }).unwrap();
+    assert_eq!(state(&store), "PLANNING");
+    for target in [
+        TaskState::PlanReady,
+        TaskState::Reviewing,
+        TaskState::Verifying,
+    ] {
+        assert_eq!(
+            TaskMachine::new(&store)
+                .transition(
+                    "t",
+                    &owner,
+                    "plain-transition",
+                    target,
+                    None,
+                    &FoundationGuards,
+                )
+                .unwrap_err()
+                .code(),
+            "invalid_state_transition"
+        );
+    }
+    let authorize = |db: &Transaction<'_>, expected: &str| -> CoreResult<()> {
+        let phase = pending_phase(db, "t")?.unwrap();
+        assert_eq!(phase["advance"], expected);
+        let channel = issue(db)?;
+        let args = json!({"request_key":"decide","advance":expected,"readiness_event":phase["readiness_event"]});
+        let advise = |key, proposed| {
+            cortex_core::lifecycle::completion::unchanged_plan_advance(
+                db, "t", &channel, key, proposed,
+            )
+        };
+        assert_eq!(advise("decide", &plan)?, Some(args.clone()));
+        let mut changed = plan.clone();
+        changed["tasks"][0]["objective"] = json!("Check a different input");
+        assert_eq!(advise("decide", &changed)?, None);
+        request_tx(db, "t", &channel, "occupied", "fixture", &json!({}), || {
+            Ok(json!({}))
+        })?;
+        assert_eq!(advise("occupied", &plan)?, None);
+        assert_eq!(domain::task_tx(db, "t")?.0, TaskState::Planning);
+        let mut stale = args.clone();
+        stale["readiness_event"] = json!(0);
+        assert_eq!(
+            advance_phase_tx(db, "t", &channel, "decide", &stale)
+                .unwrap_err()
+                .code(),
+            "stale_phase_decision"
+        );
+        let mut wrong = args.clone();
+        wrong["advance"] = json!(if expected == "review" {
+            "verification"
+        } else {
+            "review"
+        });
+        assert_eq!(
+            advance_phase_tx(db, "t", &channel, "decide", &wrong)
+                .unwrap_err()
+                .code(),
+            "stale_phase_decision"
+        );
+        let reply = advance_phase_tx(db, "t", &channel, "decide", &args)?;
+        assert_eq!(reply, advance_phase_tx(db, "t", &channel, "decide", &args)?);
+        assert!(pending_phase(db, "t")?.is_none());
+        channels::revoke_tx(db, &channel)
+    };
+    store.write(|db| authorize(db, first)).unwrap();
+    drop(store);
+    let store = project.open();
+    let consume = |db: &Transaction<'_>, snapshot: &EvidenceSnapshot| -> CoreResult<()> {
+        execution::advance_tx(
+            &store,
+            db,
+            "t",
+            &owner,
+            &scheduler::policy::NativePolicy::default(),
+            scheduler::retry::RetryWindow::default,
+            execution::Observation {
+                state: TaskState::PlanReady,
+                revision: 1,
+                checkout_wait: false,
+                checkout_busy: false,
+                defer_read_only: false,
+                write_baseline: false,
+                observe_execution: false,
+                failed_through: 0,
+                e: snapshot,
+                baseline_manifest: None,
+            },
+        )?;
+        Ok(())
+    };
+    let review_event = store
+        .write(|db| {
+            if read_only {
+                return Ok(db.query_row(
+                    "SELECT id FROM runtime_events WHERE task_id='t' AND type='REVIEW_NOT_REQUIRED'
+                       AND json_extract(payload_json,'$.reason')='no_project_changes'",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )?);
+            }
+            consume(db, &snapshot)?;
+            add_review_tx(db, "t", &snapshot)?;
+            assert_eq!(domain::task_tx(db, "t")?, (TaskState::Reviewing, 1));
+            bind(db, "_review_1", "ar", "xr", "cr")?;
+            start_review_tx(db, "t", "ar", &snapshot)?;
+            publish(db, "ar", "review")?;
+            snapshot.artifacts.insert("review".into(), "e".repeat(64));
+            record_result_tx(
+                db,
+                "t",
+                "ar",
+                &json!({"report_ref":"review","summary":"Approved","checks":[],
+            "verdict":"APPROVE","goal_coverage":[{"id":"goal","delivered":true}]}),
+                &snapshot,
+            )?;
+            review::advance_tx(db, "t")?;
+            assert_eq!(domain::task_tx(db, "t")?, (TaskState::Planning, 1));
+            let phase = pending_phase(db, "t")?.unwrap();
+            let review_event: i64 = db.query_row(
+                "SELECT id FROM runtime_events WHERE task_id='t' AND type='WORKER_COMPLETED'
+                   AND json_extract(payload_json,'$.assignment_ref')='ar'
+                   AND json_extract(payload_json,'$.result.verdict')='APPROVE'",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(phase["review_event"], review_event);
+            assert_eq!(
+                verification_preflight_tx(db, "t", &snapshot)
+                    .unwrap_err()
+                    .code(),
+                "verification_not_expected"
+            );
+            authorize(db, "verification")?;
+            Ok(review_event)
+        })
+        .unwrap();
+    store.write(|db| {
+        consume(db, &snapshot)?;
+        assert_eq!(domain::task_tx(db, "t")?, (TaskState::Verifying, 1));
+        assert_eq!(verification_authority(db, "t")?.0, Some(review_event));
+        verification_preflight_tx(db, "t", &snapshot)?;
+        assert_eq!(verification_preflight_tx(db, "t", &evidence('c')).unwrap_err().code(),
+            "verification_review_revision_changed");
+        let count = |sql| db.query_row(sql, [], |row| row.get::<_, i64>(0));
+        assert_eq!(count("SELECT count(*) FROM runtime_events WHERE task_id='t' AND type='EXECUTION_BASELINE'")?, 1);
+        assert_eq!(count("SELECT count(*) FROM runtime_nodes WHERE task_id='t' AND stage='review'")?, i64::from(!read_only));
+        assert_eq!(count("SELECT count(*) FROM runtime_events WHERE task_id='t' AND type='VERIFICATION_PASSED'")?, 0);
+        let plan: String = db.query_row("SELECT plan_json FROM runtime_tasks WHERE task_id='t'", [], |row| row.get(0))?;
+        assert_eq!(verification_commands(db, "t", &serde_json::from_str(&plan)?)?, vec![vec!["cargo", "test"]]);
+        Ok(())
+    }).unwrap();
+}
+
 // Mirrors tests/test_runtime_task_machine.py::test_a_model_cannot_skip_review_of_changed_work.
 #[test]
 fn changed_work_requires_independent_review_before_verification() {
@@ -940,13 +1275,24 @@ fn unavailable_project_is_never_a_no_change_waiver() {
 // Mirrors tests/test_runtime_task_machine.py::test_a_fix_cycle_without_new_changes_is_still_reviewed.
 #[test]
 fn fix_cycles_cannot_waive_review_and_review_limit_stops() {
+    use cortex_core::lifecycle::automatic;
+
     let (_p, s, _) = setup();
     let mut e = evidence('a');
     finish_execution(&s, &mut e);
     s.write(|db|{
         db.execute("INSERT INTO runtime_nodes VALUES ('t',1,'old-review','worker-code-reviewer','review','[]','[\"**\"]','review','completed',NULL,'{}')",[])?;
         db.execute("UPDATE runtime_tasks SET review_cycle=3",[])?;
-        add_review_tx(db,"t",&e)
+        settle_fixture_attempt(db, "xa", "c")?;
+        add_review_tx(db,"t",&e)?;
+        let pending = automatic::owed(db, "t")?.expect("review limit needs a coordinator decision");
+        assert_eq!(pending.evidence["reason"], "review_cycle_limit");
+        assert_eq!(pending.evidence["strategy_owner"], "coordinator");
+        assert_eq!(pending.evidence["strategy"], automatic::TECHNICAL_CONSULTATION);
+        assert!(automatic::resume_tx(db, "t", pending.event)?.is_none());
+        assert_eq!(db.query_row("SELECT count(*) FROM runtime_nodes WHERE task_id='t' AND stage='review'",
+            [], |r| r.get::<_, i64>(0))?, 1);
+        Ok(())
     }).unwrap();
     assert_eq!(state(&s), "RECOVERING");
     assert_eq!(
@@ -2129,13 +2475,22 @@ fn resume_after_claimed_stale_delivery_uses_exact_pause_binding() {
 // continuation on the strategy ladder, never an owner question.
 #[test]
 fn a_runtime_stop_continues_instead_of_asking_the_owner() {
+    use cortex_core::lifecycle::automatic;
+
     let (_p, s, _) = setup();
     s.write(|db| {
         assert_eq!(
             stop_tx(db, "t", "coordinator_prompt_failed")?,
-            TaskState::Recovering
+            TaskState::Executing
         );
-        assert!(cortex_core::lifecycle::automatic::owed(db, "t")?.is_some());
+        assert!(automatic::deferred_technical_stop(db, "t")?);
+        assert!(automatic::owed(db, "t")?.is_none());
+        assert!(!automatic::resume_deferred_stop_tx(db, "t")?);
+        settle_fixture_attempt(db, "xa", "c")?;
+        assert!(automatic::resume_deferred_stop_tx(db, "t")?);
+        assert!(!automatic::deferred_technical_stop(db, "t")?);
+        let pending = automatic::owed(db, "t")?.expect("runtime continuation");
+        assert_eq!(pending.evidence["reason"], "coordinator_prompt_failed");
         Ok(())
     })
     .unwrap();
@@ -2660,11 +3015,17 @@ fn targeted_review_fix_retains_effective_scope_and_only_local_findings() {
 }
 
 #[test]
-fn review_diagnostic_failure_retries_only_the_review_once_on_the_same_revision() {
-    let (_p, s, _) = setup();
+fn failed_review_diagnostic_stays_failed_until_coordinator_recovery() {
+    use cortex_core::{
+        lifecycle::{automatic, execution},
+        scheduler,
+    };
+
+    let (_p, store, owner) = setup();
     let mut snapshot = evidence('b');
-    finish_execution(&s, &mut snapshot);
-    s.write(|db| {
+    finish_execution(&store, &mut snapshot);
+    store.write(|db| {
+        settle_fixture_attempt(db, "xa", "c")?;
         add_review_tx(db, "t", &snapshot)?;
         bind(db, "_review_1", "ar", "review-attempt", "review-channel")?;
         start_review_tx(db, "t", "ar", &snapshot)?;
@@ -2672,57 +3033,61 @@ fn review_diagnostic_failure_retries_only_the_review_once_on_the_same_revision()
             "assignment_ref":"ar","packet":{"changed_files":{"files":[{"path":"src/policy","required":true}]}}
         }))?;
         let digest = "b".repeat(64);
-        let result = json!({
-            "verdict":"INCOMPLETE","assignment_outcome":"failed","project_digest":digest,"review_digest":digest,
-            "blocker":{"kind":"missing_access","detail":"Permission denied for private runtime storage."},
-            "not_covered":[{"item":"Diagnostic search","blocker":"missing_access","reason":"Permission denied"}],
-            "checks":[{"outcome":"failed","evidence_strength":"verified","tool_call_ref":"search"}]
-        }).to_string();
-        db.execute("UPDATE runtime_nodes SET status='failed',result_json=? WHERE node_id='_review_1'", [&result])?;
-        let receipt = |reference: &str, argv: Value| json!({
-            "tool_call_ref":reference,"revision_digest":digest,"profile":"read_only",
-            "argv":argv,"exit_code":2,"complete":true,"output_truncated":false,"failure":null,
-            "output":"rg: ./.cortex-dev/owner.json: Permission denied (os error 13)\nsrc/policy:1:policy"
-        }).to_string();
-        let search = json!(["/bin/bash","-lc","find . -type f -not -path './.git/*' -print; rg --hidden --no-ignore -n -g '!.git/**' 'stage|production|permissions|write' ."]);
+        let diagnostic = json!({
+            "tool_call_ref":"search","revision_digest":digest,"profile":"read_only",
+            "argv":["rg","-n","pattern","src","missing-input"],"exit_code":2,
+            "complete":true,"settled":true,"output_truncated":false,"failure":null,
+            "output":"rg: missing-input: No such file or directory (os error 2)"
+        });
         db.execute(
             "INSERT INTO runtime_requests VALUES ('t','search-key','review-channel','command_run','k',?)",
-            [receipt("search", json!(["sh", "-c", "cargo test; echo done"]))],
+            [diagnostic.to_string()],
         )?;
-        assert!(!obstacles::retry_review_diagnostic_tx(db, "t")?);
-        db.execute("UPDATE runtime_requests SET result_json=? WHERE request_key='search-key'", [receipt("search", search.clone())])?;
-        db.execute("UPDATE runtime_nodes SET result_json=json_set(?, '$.not_covered[0].item', 'src/policy') WHERE node_id='_review_1'", [&result])?;
-        assert!(!obstacles::retry_review_diagnostic_tx(db, "t")?);
-        db.execute("UPDATE runtime_nodes SET result_json=? WHERE node_id='_review_1'", [&result])?;
-        assert!(obstacles::retry_review_diagnostic_tx(db, "t")?);
-        let (status, assignment, objective): (String, Option<String>, String) = db.query_row(
-            "SELECT status,assignment_ref,objective FROM runtime_nodes WHERE node_id='_review_1'",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )?;
-        assert_eq!(status, "pending");
-        assert!(assignment.is_none());
-        assert!(objective.contains("direct project reads or narrow read-only searches"));
+        let failed = json!({
+            "verdict":"INCOMPLETE","assignment_outcome":"failed","project_digest":digest,"review_digest":digest,
+            "blocker":{"kind":"tool_unavailable","detail":"The diagnostic search could not finish."},
+            "not_covered":[{"item":"Diagnostic search","blocker":"tool_unavailable","reason":"Missing search input"}],
+            "checks":[{"outcome":"failed","evidence_strength":"verified","tool_call_ref":"search"}]
+        }).to_string();
+        db.execute("UPDATE runtime_nodes SET status='failed',result_json=? WHERE node_id='_review_1'", [&failed])?;
+        let advance = || {
+            execution::advance_tx(
+                &store, db, "t", &owner, &scheduler::policy::NativePolicy::default(),
+                scheduler::retry::RetryWindow::default,
+                execution::Observation {
+                    state: TaskState::Reviewing, revision: 1, checkout_wait: false, checkout_busy: false,
+                    defer_read_only: false, write_baseline: false, observe_execution: false,
+                    failed_through: 0, e: &snapshot, baseline_manifest: None,
+                },
+            )
+        };
+        advance()?;
         assert_eq!(domain::task_tx(db, "t")?, (TaskState::Reviewing, 1));
-        assert_eq!(db.query_row("SELECT status FROM runtime_nodes WHERE node_id='n'", [], |r| r.get::<_, String>(0))?, "completed");
-        bind(db, "_review_1", "ar2", "review-attempt2", "review-channel2")?;
-        start_review_tx(db, "t", "ar2", &snapshot)?;
-        event_tx(db, "t", "REVIEW_PACKET", json!({
-            "assignment_ref":"ar2","packet":{"changed_files":{"files":[]}}
-        }))?;
-        db.execute("UPDATE runtime_nodes SET status='failed',result_json=json_set(?, '$.checks[0].tool_call_ref', 'search2') WHERE node_id='_review_1'", [&result])?;
-        db.execute(
-            "INSERT INTO runtime_requests VALUES ('t','search-key2','review-channel2','command_run','k',?)",
-            [receipt("search2", search)],
+        assert!(automatic::deferred_technical_stop(db, "t")?);
+        assert!(automatic::owed(db, "t")?.is_none());
+        settle_fixture_attempt(db, "review-attempt", "review-channel")?;
+        advance()?;
+        assert_eq!(domain::task_tx(db, "t")?, (TaskState::Recovering, 1));
+        let pending = automatic::owed(db, "t")?.expect("review failure needs a coordinator decision");
+        assert_eq!(pending.evidence["reason"], "review_blocked");
+        assert_eq!(pending.evidence["strategy_owner"], "coordinator");
+        assert_eq!(pending.evidence["strategy"], automatic::TECHNICAL_CONSULTATION);
+        assert!(automatic::resume_tx(db, "t", pending.event)?.is_none());
+        let review: (String, String, String) = db.query_row(
+            "SELECT status,assignment_ref,result_json FROM runtime_nodes WHERE node_id='_review_1'",
+            [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
-        assert!(!obstacles::retry_review_diagnostic_tx(db, "t")?);
-        let retry: String = db.query_row(
-            "SELECT payload_json FROM runtime_events WHERE task_id='t' AND type='ASSIGNMENT_RETRIED'",
+        assert_eq!(review, ("failed".into(), "ar".into(), failed));
+        let producer: (String, String) = db.query_row(
+            "SELECT status,assignment_ref FROM runtime_nodes WHERE node_id='n'",
+            [], |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(producer, ("completed".into(), "a".into()));
+        let recorded: String = db.query_row(
+            "SELECT result_json FROM runtime_requests WHERE task_id='t' AND actor='review-channel' AND request_key='search-key'",
             [], |r| r.get(0),
         )?;
-        let retry: Value = serde_json::from_str(&retry)?;
-        assert_eq!(retry["previous_assignment"], "ar");
-        assert_eq!(retry["previous_check"], "search");
+        assert_eq!(serde_json::from_str::<Value>(&recorded)?, diagnostic);
         Ok(())
     }).unwrap();
 }
@@ -3677,11 +4042,13 @@ fn expected_worker_check_completes_after_reverification(exit_code: i64) {
     let check = json!({"name":"marker state","outcome":"passed","tool_call_ref":"expected",
         "expected_exit_code":exit_code});
     s.write(|db| {
-        db.execute("UPDATE large_outputs SET exit_code=2 WHERE id='expected'", [])?;
+        db.execute(
+            "UPDATE large_outputs SET exit_code=2 WHERE id='expected'",
+            [],
+        )?;
         let mut runs = worker_checks::load_runs(db, "t", "c")?;
         worker_checks::observe_outputs(db, "t", &mut runs, &e.artifacts)?;
-        let checks =
-            worker_checks::evaluate(&[check.clone()], &runs, e.project_digest.as_deref())?;
+        let checks = worker_checks::evaluate(&[check.clone()], &runs, e.project_digest.as_deref())?;
         assert_eq!(checks[0]["outcome"], "unverified");
         assert_eq!(checks[0]["evidence_gap"], "call_incomplete");
         db.execute(

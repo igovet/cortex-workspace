@@ -13,7 +13,7 @@
       "f69652a57533d608b2cbbde82c95d9388173a2c5a7f77551c4a852583db35da0",
       "e7f094132fba76ee51489e4f9e1e5a4a1c4e13b0b582058374bf906bf962b330",
       "04f414eab679905313d3fead9440ab0fb196d08f750da751d9249714cd697a2d",
-      "be2c62a3ab7ef0cff6b77a23390366433ad098f9061726305a93bf4cb442e14a",
+      "5a440df05c53a4bff90b7be04eb260717d1fc76dc466bc829790e4cb95f4e3af",
       "f7a2b8c1eb663e3eb375e12600ba8e15c42de9328b35382dc151bcd0e4d8350f",
       "784032dc91cd9ee8f69eceb06cc4b954b419b65362425eeae19810597b2bfe90",
       "4c45173e6942ca904025ce2c6b3014321182b8f289846f4e21ce71fc767ed454",
@@ -1515,8 +1515,7 @@
           "refined_brief": {
             "type": "string",
             "minLength": 1,
-            "maxLength": 4000,
-            "description": "English clarification grounded in the cited owner answer. Preserve the goal, scope, verification, write denials and consent requirements. This text adds no authority."
+            "description": "English clarification grounded in the cited owner answer. Preserve the goal, scope, verification, write denials and consent requirements. This text adds no authority. Aim for 4000 characters or fewer."
           },
           "request_key": {
             "type": "string",
@@ -1628,8 +1627,8 @@
                   "type": "array"
                 },
                 "description": {
-                  "description": "Self-contained plain owner-readable text for only this task, in English: its own work, acceptance criteria, relevant facts found in the project and relevant owner answers, with only minimal shared context. Never sibling work, the whole sprint description or serialized conversation records. Aim for about 500 characters.",
-                  "maxLength": 8000,
+                  "description": "Self-contained plain owner-readable text for only this task, in English: its own work, acceptance criteria, relevant facts found in the project and relevant owner answers, with only minimal shared context. Never sibling work, the whole sprint description or serialized conversation records. Aim for about 500 characters. Keep longer requests within 8000 characters when practical.",
+                  "maxLength": 500000,
                   "minLength": 1,
                   "type": "string"
                 },
@@ -1678,8 +1677,7 @@
                   "type": "array"
                 },
                 "title": {
-                  "description": "Short task title shown on the board.",
-                  "maxLength": 200,
+                  "description": "Short task title shown on the board. Aim for 200 characters or fewer.",
                   "minLength": 1,
                   "type": "string"
                 }
@@ -2570,21 +2568,18 @@
               "additionalProperties": false,
               "properties": {
                 "blocker": {
-                  "description": "In the selected chat language, briefly say what stopped the check. Give a real reason; \"not run\", \"out of scope\" or \"not requested\" alone is not enough. A rule requiring owner approval is a real reason when approval was not given; for example, \"paid live check not requested by the owner\".",
-                  "maxLength": 1000,
+                  "description": "In the selected chat language, briefly say what stopped the check. Give a real reason; \"not run\", \"out of scope\" or \"not requested\" alone is not enough. A rule requiring owner approval is a real reason when approval was not given; for example, \"paid live check not requested by the owner\". Aim for 1000 characters or fewer.",
                   "minLength": 1,
                   "type": "string"
                 },
                 "description": {
-                  "description": "Short, plain wording for the user in the selected chat language. Use this when item is a check name; the user sees this description only. Keep the exact name in item for matching.",
-                  "maxLength": 300,
+                  "description": "Short, plain wording for the user in the selected chat language. Use this when item is a check name; the user sees this description only. Keep the exact name in item for matching. Aim for 300 characters or fewer.",
                   "minLength": 1,
                   "type": "string"
                 },
                 "item": {
-                  "description": "For each unresolved check, copy its exact recorded name. After synthesis_gaps_undisclosed add each required_not_verified string as a separate item with a concrete blocker. Keep recognized entries and remove unrecognized_not_verified names. Translate description and blocker for the user while preserving item verbatim. Report unfinished work in outcomes.",
+                  "description": "For each unresolved check, copy its exact recorded name. After synthesis_gaps_undisclosed add each required_not_verified string as a separate item with a concrete blocker. Keep recognized entries and remove unrecognized_not_verified names. Translate description and blocker for the user while preserving item verbatim. Report unfinished work in outcomes. Aim for 220 characters or fewer.",
                   "title": "Exact unresolved check name, copied from required_not_verified on retry",
-                  "maxLength": 220,
                   "minLength": 1,
                   "type": "string"
                 }
@@ -2605,8 +2600,7 @@
               "additionalProperties": false,
               "properties": {
                 "evidence": {
-                  "description": "Required with done: what shows it, such as a report id, a verified check name or the changed file or published result. Optional with not_done.",
-                  "maxLength": 500,
+                  "description": "Required with done: what shows it, such as a report id, a verified check name or the changed file or published result. Optional with not_done. Aim for 500 characters or fewer.",
                   "minLength": 1,
                   "type": "string"
                 },
@@ -2637,8 +2631,7 @@
             "type": "array"
           },
           "text": {
-            "description": "Final answer: say first whether the result is done, using short, everyday words. Keep it brief. List unresolved checks only in not_verified, not in the text. If any remain, describe what was not checked and why in plain, short words. Do not explain internal bookkeeping or list successful checks or internal approvals in the text. State the done result briefly; mention unresolved checks only in not_verified. The runtime rejects other check-disclosure sections in the text; keep other context.",
-            "maxLength": 32000,
+            "description": "Final answer: say first whether the result is done, using short, everyday words. Keep it brief. List unresolved checks only in not_verified, not in the text. If any remain, describe what was not checked and why in plain, short words. Do not explain internal bookkeeping or list successful checks or internal approvals in the text. State the done result briefly; mention unresolved checks only in not_verified. The runtime rejects other check-disclosure sections in the text; keep other context. Aim for 32000 characters or fewer.",
             "minLength": 1,
             "type": "string"
           }
@@ -2754,7 +2747,7 @@
               "description": "One short answer the user can pick, e.g. \"Approve the plan\" or \"Do it in a separate task\". Use a string label or an object with a label and optional short detail. Only the label is returned when selected. Skill proposals require plain strings.",
               "anyOf": [
                 {
-                  "maxLength": 1000,
+                  "description": "Aim for 1000 characters or fewer.",
                   "minLength": 1,
                   "type": "string"
                 },
@@ -2767,14 +2760,12 @@
                       "type": "string"
                     },
                     "detail": {
-                      "description": "Optional short consequence shown below the label. Write file paths in backticks, for example `crates/x/src/y.rs:42`, so the owner can open them.",
-                      "maxLength": 1000,
+                      "description": "Optional short consequence shown below the label. Write file paths in backticks, for example `crates/x/src/y.rs:42`, so the owner can open them. Aim for 1000 characters or fewer.",
                       "minLength": 1,
                       "type": "string"
                     },
                     "label": {
-                      "description": "Short selectable answer. Write file paths in backticks, for example `crates/x/src/y.rs:42`, so the owner can open them.",
-                      "maxLength": 1000,
+                      "description": "Short selectable answer. Write file paths in backticks, for example `crates/x/src/y.rs:42`, so the owner can open them. Aim for 1000 characters or fewer.",
                       "minLength": 1,
                       "type": "string"
                     }
@@ -2791,8 +2782,7 @@
             "type": "array"
           },
           "question": {
-            "description": "Start with the context needed to decide, then state the decision in one clear question. Use description for circumstances, verified file paths and what to compare. Put each option’s specific consequence in its detail.",
-            "maxLength": 4000,
+            "description": "Start with the context needed to decide, then state the decision in one clear question. Use description for circumstances, verified file paths and what to compare. Put each option’s specific consequence in its detail. Aim for 4000 characters or fewer.",
             "minLength": 1,
             "type": "string"
           },
@@ -2812,7 +2802,7 @@
                     "description": "One meaningful selectable answer, not a placeholder or Other. Use a string label or an object with a label and optional short detail. Only the label is returned when selected.",
                     "anyOf": [
                       {
-                        "maxLength": 1000,
+                        "description": "Aim for 1000 characters or fewer.",
                         "minLength": 1,
                         "type": "string"
                       },
@@ -2825,14 +2815,12 @@
                             "type": "string"
                           },
                           "detail": {
-                            "description": "Optional short consequence shown below the label. Write file paths in backticks, for example `crates/x/src/y.rs:42`, so the owner can open them.",
-                            "maxLength": 1000,
+                            "description": "Optional short consequence shown below the label. Write file paths in backticks, for example `crates/x/src/y.rs:42`, so the owner can open them. Aim for 1000 characters or fewer.",
                             "minLength": 1,
                             "type": "string"
                           },
                           "label": {
-                            "description": "Short selectable answer. Write file paths in backticks, for example `crates/x/src/y.rs:42`, so the owner can open them.",
-                            "maxLength": 1000,
+                            "description": "Short selectable answer. Write file paths in backticks, for example `crates/x/src/y.rs:42`, so the owner can open them. Aim for 1000 characters or fewer.",
                             "minLength": 1,
                             "type": "string"
                           }
@@ -2849,8 +2837,7 @@
                   "type": "array"
                 },
                 "question": {
-                  "description": "Include the context needed to decide before posing one clear question, even when other items in the batch share that context. Use description for circumstances, verified file paths and what to compare. Put each option’s specific consequence in its detail.",
-                  "maxLength": 4000,
+                  "description": "Include the context needed to decide before posing one clear question, even when other items in the batch share that context. Use description for circumstances, verified file paths and what to compare. Put each option’s specific consequence in its detail. Aim for 4000 characters or fewer.",
                   "minLength": 1,
                   "type": "string"
                 },
@@ -2861,14 +2848,12 @@
                   "type": "integer"
                 },
                 "topic": {
-                  "description": "Optional short 1-2 word label naming this question's subject (e.g. \"Paid checks\", \"Models\"), shown as this question's tab title in a batch UI instead of its id. Omit to let the client derive a short fallback from the question text; never the raw question id.",
-                  "maxLength": 24,
+                  "description": "Optional short 1-2 word label naming this question's subject (e.g. \"Paid checks\", \"Models\"), shown as this question's tab title in a batch UI instead of its id. Omit to let the client derive a short fallback from the question text; never the raw question id. Aim for 24 characters or fewer.",
                   "minLength": 1,
                   "type": "string"
                 },
                 "description": {
-                  "description": "Optional Markdown shown together with the question and its options. Include all decision-relevant circumstances, comparison criteria, and shared consequences before the owner answers. Use paragraphs, line breaks, lists, code, and Markdown links as needed. For a file comparison, verify each variant, name it and give its exact path in backticks. Use the verified checkout-relative path including a leading ./ for files at its root. For files elsewhere, give the verified absolute location the owner can copy. Use a short, single-line question heading of at most 240 characters when supplying this description. The heading and description together, separated by a blank line, must fit in 4000 UTF-16 code units for ACP clients.",
-                  "maxLength": 4000,
+                  "description": "Optional Markdown shown together with the question and its options. Include all decision-relevant circumstances, comparison criteria, and shared consequences before the owner answers. Use paragraphs, line breaks, lists, code, and Markdown links as needed. For a file comparison, verify each variant, name it and give its exact path in backticks. Use the verified checkout-relative path including a leading ./ for files at its root. For files elsewhere, give the verified absolute location the owner can copy. Use a short, single-line question heading of about 240 characters or fewer when supplying this description. Aim for 4000 characters or fewer across heading and description.",
                   "minLength": 1,
                   "type": "string"
                 }
@@ -2914,8 +2899,7 @@
                   "additionalProperties": false,
                   "properties": {
                     "case": {
-                      "description": "One line naming the repeated case this report shows.",
-                      "maxLength": 300,
+                      "description": "One line naming the repeated case this report shows. Aim for 300 characters or fewer.",
                       "minLength": 1,
                       "type": "string"
                     },
@@ -2944,8 +2928,7 @@
                 "type": "string"
               },
               "purpose": {
-                "description": "What the skill does and when it applies. On approval it becomes the /skill-management request.",
-                "maxLength": 1000,
+                "description": "What the skill does and when it applies. On approval it becomes the /skill-management request. Aim for 1000 characters or fewer.",
                 "minLength": 1,
                 "type": "string"
               }
@@ -2959,8 +2942,7 @@
             "type": "object"
           },
           "description": {
-            "description": "Optional Markdown shown together with the question and its options. Include all decision-relevant circumstances, comparison criteria, and shared consequences before the owner answers. Use paragraphs, line breaks, lists, code, and Markdown links as needed. For a file comparison, verify each variant, name it and give its exact path in backticks. Use the verified checkout-relative path including a leading ./ for files at its root. For files elsewhere, give the verified absolute location the owner can copy. Use a short, single-line question heading of at most 240 characters when supplying this description. The heading and description together, separated by a blank line, must fit in 4000 UTF-16 code units for ACP clients.",
-            "maxLength": 4000,
+            "description": "Optional Markdown shown together with the question and its options. Include all decision-relevant circumstances, comparison criteria, and shared consequences before the owner answers. Use paragraphs, line breaks, lists, code, and Markdown links as needed. For a file comparison, verify each variant, name it and give its exact path in backticks. Use the verified checkout-relative path including a leading ./ for files at its root. For files elsewhere, give the verified absolute location the owner can copy. Use a short, single-line question heading of about 240 characters or fewer when supplying this description. Aim for 4000 characters or fewer across heading and description.",
             "minLength": 1,
             "type": "string"
           }
@@ -3071,8 +3053,7 @@
             "type": "array"
           },
           "reason": {
-            "description": "Assignment-specific justification. Evidence of need, not authorization.",
-            "maxLength": 4000,
+            "description": "Assignment-specific justification. Evidence of need, not authorization. Aim for 4000 characters or fewer.",
             "minLength": 1,
             "pattern": "[\\s\\S]*\\S[\\s\\S]*",
             "type": "string"
@@ -3150,7 +3131,7 @@
       "name": "read_skill",
       "title": "Read skill"
     },
-    "be2c62a3ab7ef0cff6b77a23390366433ad098f9061726305a93bf4cb442e14a": {
+    "5a440df05c53a4bff90b7be04eb260717d1fc76dc466bc829790e4cb95f4e3af": {
       "_meta": {
         "anthropic/alwaysLoad": true
       },
@@ -3160,10 +3141,15 @@
         "openWorldHint": false,
         "readOnlyHint": false
       },
-      "description": "Always include plan.verification with the verification commands as argv arrays. For changes or substantial delegated work, submit a dependency plan for runtime validation. Accepted only while the task is planning. The runtime chooses routes, schedules assignments, requires review and runs verification. plan.outcomes names every required result of the original goal and the owner messages. Keep already authorized work and its local checks independent of a release decision that affects only another branch. A worker blocked on that decision reports it for its own node; the task-wide question is for a decision that blocks the whole plan.",
+      "description": "Always include plan.verification. Send [] for deliverable=answer or read-only sprint planning. Other plans need one argv array per actual check. The runtime chooses routes, schedules assignments, enforces independent review and runs verification. plan.outcomes names every required result of the original goal and the owner messages. Keep already authorized work and its local checks independent of a release decision that affects only another branch. A worker blocked on that decision reports it for its own node; the task-wide question is for a decision that blocks the whole plan.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
+          "next_phase": {
+            "description": "Optionally authorize one immediate next phase when the runtime confirms readiness for this plan. The authorization applies only if that phase matches and no intervening failure or change invalidates it. If readiness names a different phase, the runtime returns control to the coordinator. Omit to decide when readiness is reported.",
+            "enum": ["review", "verification"],
+            "type": "string"
+          },
           "plan": {
             "additionalProperties": false,
             "properties": {
@@ -3178,8 +3164,7 @@
                       "type": "boolean"
                     },
                     "deferred": {
-                      "description": "Only for an outcome no task of this plan delivers: why it is left to a later plan (for example \"needs the prepared branch first\"). A deferred outcome is still owed: the task does not complete until a later plan delivers it. Omit it for an outcome a task delivers.",
-                      "maxLength": 1000,
+                      "description": "Only for an outcome no task of this plan delivers: why it is left to a later plan (for example \"needs the prepared branch first\"). A deferred outcome is still owed: the task does not complete until a later plan delivers it. Omit it for an outcome a task delivers. Aim for 1000 characters or fewer.",
                       "minLength": 1,
                       "pattern": "[\\s\\S]*\\S[\\s\\S]*",
                       "type": "string"
@@ -3199,8 +3184,7 @@
                       "type": "string"
                     },
                     "statement": {
-                      "description": "The required result in the owner's terms, checkable by a reviewer: what must be true when the task is done. Required for a new outcome. For an outcome of the plan in force either repeat its exact recorded statement or omit it to keep that statement; a different statement is refused (plan_outcome_dropped).",
-                      "maxLength": 1000,
+                      "description": "The required result in the owner's terms, checkable by a reviewer: what must be true when the task is done. Required for a new outcome. For an outcome of the plan in force either repeat its exact recorded statement or omit it to keep that statement; a different statement is refused (plan_outcome_dropped). Aim for 1000 characters or fewer.",
                       "minLength": 1,
                       "type": "string"
                     }
@@ -3271,8 +3255,7 @@
                   ],
                   "properties": {
                     "base_sufficiency_reason": {
-                      "description": "When choosing no additional competency, name why the base role alone can cover the actual objective, methods and evidence. Give one concrete sentence. Optional when choosing modules.",
-                      "maxLength": 600,
+                      "description": "When choosing no additional competency, name why the base role alone can cover the actual objective, methods and evidence. Give one concrete sentence. Optional when choosing modules. Aim for 600 characters or fewer.",
                       "minLength": 1,
                       "pattern": "[\\s\\S]*\\S[\\s\\S]*",
                       "type": "string"
@@ -3364,24 +3347,21 @@
                     },
                     "context": {
                       "additionalProperties": false,
-                      "description": "Optional dense brief for this node's worker, like a lead's hand-off to a sub-agent: what you already found, so the worker does not rediscover it. The runtime places it first in the assignment, bounds it at plan acceptance (oversize is refused with invalid_plan_context naming the exact field, limit and actual size) and unions the contexts of nodes it merges. It grants no authority: scope still decides what may change. Bounds: at most 12 files, 12 facts, 8 decisions, 8 avoid items; at most 6000 characters in total. Omit it when you have nothing specific to hand over; never pad it.",
+                      "description": "Brief the worker on what you already found. The runtime puts this context first in the assignment and combines it when merging nodes. Scope still determines what may change. Include at most 12 files. Aim for 6000 characters or fewer across files, decisions and avoid entries. Omit empty context.",
                       "properties": {
                         "avoid": {
-                          "description": "Paths or areas the worker must not touch or explore, with the reason in a few words.",
-                          "items": {"maxLength": 240, "minLength": 1, "type": "string"},
-                          "maxItems": 8,
+                          "description": "Paths or areas the worker must not touch or explore, with the reason in a few words. Aim for 8 entries or fewer, each around 240 characters or less.",
+                          "items": {"description": "Aim for 240 characters or fewer.", "minLength": 1, "type": "string"},
                           "type": "array"
                         },
                         "decisions": {
-                          "description": "Decisions already taken that the worker must respect, each with its reason in one sentence.",
-                          "items": {"maxLength": 400, "minLength": 1, "type": "string"},
-                          "maxItems": 8,
+                          "description": "Decisions already taken that the worker must respect, each with its reason in one sentence. Aim for 8 decisions or fewer, each around 400 characters or less.",
+                          "items": {"description": "Aim for 400 characters or fewer.", "minLength": 1, "type": "string"},
                           "type": "array"
                         },
                         "facts": {
-                          "description": "Short verified findings the worker needs (a function's behavior, a constraint, a cause), each one sentence.",
-                          "items": {"maxLength": 400, "minLength": 1, "type": "string"},
-                          "maxItems": 12,
+                          "description": "Aim for 12 verified findings or fewer, each in one sentence of up to 400 characters when practical. Use nonblank text.",
+                          "items": {"minLength": 1, "type": "string"},
                           "type": "array"
                         },
                         "files": {
@@ -3391,7 +3371,7 @@
                             "properties": {
                               "lines": {"description": "Optional line range such as 120-180.", "maxLength": 32, "minLength": 1, "type": "string"},
                               "path": {"description": "Project-relative file path.", "maxLength": 512, "minLength": 1, "type": "string"},
-                              "why": {"description": "Why the worker needs this file.", "maxLength": 240, "minLength": 1, "type": "string"}
+                              "why": {"description": "Why the worker needs this file. Aim for 240 characters or fewer.", "minLength": 1, "type": "string"}
                             },
                             "required": ["path"],
                             "type": "object"
@@ -3429,14 +3409,12 @@
                       "type": "string"
                     },
                     "model_reason": {
-                      "description": "One short sentence explaining a non-auto recommendation; required for non-auto. Omit it for auto (null is treated as omitted). Explanation is not user consent: only recorded user messages and answers, or a model requirement in the project root's AGENTS.md/CLAUDE.md, authorize an explicit request; quoting that file here grants nothing by itself.",
-                      "maxLength": 300,
+                      "description": "One short sentence explaining a non-auto recommendation; required for non-auto. Omit it for auto (null is treated as omitted). Explanation is not user consent: only recorded user messages and answers, or a model requirement in the project root's AGENTS.md/CLAUDE.md, authorize an explicit request; quoting that file here grants nothing by itself. Aim for 300 characters or fewer.",
                       "minLength": 1,
                       "type": "string"
                     },
                     "objective": {
-                      "description": "Describe one bounded implementation or investigation, including scope notes and rationale. Measure the complete objective in Unicode code points (1 to 8000). Rewrite overlong text without losing requirements. Assign only focused tests. The runtime adds independent review for observed project changes and runs final verification, including the whole suite. For test_first_baseline=true name the test and expected failure message. Use the runtime assertion helper to prove the failure. A raw nonzero exit cannot pass. Schedule the fix and passing regression as separate dependent nodes.",
-                      "maxLength": 8000,
+                      "description": "Describe one bounded implementation or investigation, including scope notes and rationale. Assign only focused tests. The runtime adds independent review for observed project changes and runs final verification, including the whole suite. For test_first_baseline=true name the test and expected failure message. Use the runtime assertion helper to prove the failure. A raw nonzero exit cannot pass. Schedule the fix and passing regression as separate dependent nodes. Aim for 8000 characters or fewer.",
                       "minLength": 1,
                       "type": "string"
                     },
@@ -3453,7 +3431,7 @@
                       "type": "boolean"
                     },
                     "priority": {
-                      "description": "Optional order among ready tasks. Lower numbers run first, followed by tasks without a priority. Ties follow the estimated critical path. Dependencies, capacity and write reservations still apply.",
+                      "description": "Optional order among ready tasks. Lower numbers run first, followed by tasks without a priority. Ties follow the estimated critical path and then the current tasks array order. Dependencies, capacity and write reservations still apply.",
                       "type": "integer",
                       "minimum": 0,
                       "maximum": 1000000
@@ -3630,11 +3608,18 @@
                 "enum": ["fast", "collaborative", "deep"],
                 "type": "string"
               },
+              "max_parallel_workers": {
+                "description": "Optional maximum number of concurrent workers during execution, including intermediate reviews. Set 1 for serial execution, and use dependencies to require a specific sequence. The runtime can claim fewer workers when capacity, dependencies, permissions or conflicts require it. Omission uses the runtime limit.",
+                "minimum": 1,
+                "maximum": 64,
+                "type": "integer"
+              },
               "review_policy": {
                 "description": "Coordinator-selected review cadence. Set intermediate=true for any outcome with ready_action. Intermediate node reviews are optional and never replace the mandatory independent final review or verification.",
                 "additionalProperties": false,
                 "properties": {
-                  "intermediate": {"type": "boolean"}
+                  "intermediate": {"type": "boolean"},
+                  "nodes": {"type": "array", "items": {"type": "string"}, "uniqueItems": true, "maxItems": 64, "description": "Optional execution node IDs selected for intermediate review. Requires intermediate=true. Omit for all eligible nodes or send [] for only the independent reviews required by ready actions and final integration."}
                 },
                 "type": "object"
               },
@@ -3665,8 +3650,7 @@
                 "type": "string"
               },
               "missing_piece": {
-                "description": "Required only for the second answer plan for the same question, with deliverable set to answer. Describe what the first plan could not establish in nonblank text. Omit for a first answer plan and for changes, including when deliverable is omitted. After two answer plans use answer_submit and list remaining gaps in not_verified.",
-                "maxLength": 1000,
+                "description": "Required only for the second answer plan for the same question, with deliverable set to answer. Describe what the first plan could not establish in nonblank text. Omit for a first answer plan and for changes, including when deliverable is omitted. After two answer plans use answer_submit and list remaining gaps in not_verified. Aim for 1000 characters or fewer.",
                 "minLength": 1,
                 "pattern": "\\S",
                 "type": "string"
@@ -3685,15 +3669,15 @@
             "type": "object"
           },
           "request_key": {
-            "description": "Unique proposal delivery key; exact retries return the same receipt.",
+            "description": "Unique delivery key for this plan. Exact retries return the same receipt.",
             "maxLength": 128,
             "minLength": 1,
             "type": "string"
           }
         },
         "required": [
-          "plan",
-          "request_key"
+          "request_key",
+          "plan"
         ],
         "type": "object",
         "examples": [
@@ -3811,15 +3795,13 @@
             "description": "Required with assignment_outcome failed, ignored otherwise: the dead end that stops this assignment and that you cannot clear within your role and permissions, after finishing everything else you can. Without a valid blocker the submission is refused with assignment_blocker_required and the assignment stays active in this session. A recorded blocker goes to the coordinator.",
             "properties": {
               "capability": {
-                "description": "Required for tool_unavailable: the exact missing tool, operation or host capability. Name the capability itself, such as project_read image rendering or the project test runner.",
-                "maxLength": 200,
+                "description": "Required for tool_unavailable: the exact missing tool, operation or host capability. Name the capability itself, such as project_read image rendering or the project test runner. Aim for 200 characters or fewer.",
                 "minLength": 1,
                 "pattern": "[\\s\\S]*\\S[\\s\\S]*",
                 "type": "string"
               },
               "detail": {
-                "description": "Describe the concrete obstacle and what you already tried. For tool_unavailable, describe the observed absence or refusal and why the available tools cannot complete the work. Work still in progress is insufficient.",
-                "maxLength": 1000,
+                "description": "Describe the concrete obstacle and what you already tried. For tool_unavailable, describe the observed absence or refusal and why the available tools cannot complete the work. Work still in progress is insufficient. Aim for 1000 characters or fewer.",
                 "minLength": 1,
                 "pattern": "[\\s\\S]*\\S[\\s\\S]*",
                 "type": "string"
@@ -3867,8 +3849,7 @@
               },
               "properties": {
                 "blocker": {
-                  "description": "Required and non-whitespace for not_run and unverified; forbidden for passed and failed. State the concrete condition that prevented running or establishing this specific check: for example, a named unavailable host, or a documented project policy that requires an explicit owner request which was not given, such as \"paid live check not requested by the owner\". \"Not run\", \"out of scope\" or \"not requested\" alone is not a blocker.",
-                  "maxLength": 1000,
+                  "description": "Required and non-whitespace for not_run and unverified; forbidden for passed and failed. State the concrete condition that prevented running or establishing this specific check: for example, a named unavailable host, or a documented project policy that requires an explicit owner request which was not given, such as \"paid live check not requested by the owner\". \"Not run\", \"out of scope\" or \"not requested\" alone is not a blocker. Aim for 1000 characters or fewer.",
                   "minLength": 1,
                   "pattern": "[\\s\\S]*\\S[\\s\\S]*",
                   "type": "string"
@@ -3890,7 +3871,7 @@
                   "properties": {
                     "criterion": {"type":"string","minLength":1,"maxLength":128},
                     "corrected_by": {"type":"string","minLength":1,"maxLength":128},
-                    "reason": {"type":"string","minLength":1,"maxLength":1000,"pattern":"[\\s\\S]*\\S[\\s\\S]*"}
+                    "reason": {"description": "Aim for 1000 characters or fewer.", "type":"string","minLength":1,"maxLength":1000,"pattern":"[\\s\\S]*\\S[\\s\\S]*"}
                   },
                   "required": ["criterion","corrected_by","reason"],
                   "type": "object"
@@ -3906,8 +3887,7 @@
                       "type": "string"
                     },
                     "reason": {
-                      "description": "Explain the command mistake and correction. Eligible: supported standalone Python probe syntax/regex/literal-expectation corrections, or a direct Python script whose complete output contains only argparse usage and an unrecognized-arguments or missing-required-arguments startup error (exit 2), corrected without changing script/interpreter flags. Real project test/lint/build failures cannot be superseded by another argv. Both receipts stay visible; the failure stays failed history with runtime-derived superseded_by, current outcome superseded, never passed.",
-                      "maxLength": 1000,
+                      "description": "Explain the command mistake and correction. Eligible: supported standalone Python probe syntax/regex/literal-expectation corrections, or a direct Python script whose complete output contains only argparse usage and an unrecognized-arguments or missing-required-arguments startup error (exit 2), corrected without changing script/interpreter flags. Real project test/lint/build failures cannot be superseded by another argv. Both receipts stay visible; the failure stays failed history with runtime-derived superseded_by, current outcome superseded, never passed. Aim for 1000 characters or fewer.",
                       "minLength": 1,
                       "pattern": "[\\s\\S]*\\S[\\s\\S]*",
                       "type": "string"
@@ -3936,8 +3916,7 @@
                       "type": "string"
                     },
                     "reason": {
-                      "description": "Nonempty explanation of your own probe invocation mistake and its correction. Eligible only: a failed bounded standalone python/python3 -c probe (only -B, -I or -S before -c) with complete retained output that hit a source-backed SyntaxError; a regex/AssertionError over a literal re pattern; or an AssertionError in a literal-data probe (only single-assignment literal bindings and == asserts, with unary len/sorted/sum/min/max/all/any/abs) whose expectation is statically false. The correction changes exactly one regex pattern literal, or the one false expected literal so every assertion holds; nothing else may change. Runtime verification and actual project test/lint/build failures cannot be retracted. The failed outcome and receipt stay in history with runtime-derived retracted_by; current outcome is retracted, never passed. Other invocation errors retain the existing mistyped-command or exact-rerun path.",
-                      "maxLength": 1000,
+                      "description": "Nonempty explanation of your own probe invocation mistake and its correction. Eligible only: a failed bounded standalone python/python3 -c probe (only -B, -I or -S before -c) with complete retained output that hit a source-backed SyntaxError; a regex/AssertionError over a literal re pattern; or an AssertionError in a literal-data probe (only single-assignment literal bindings and == asserts, with unary len/sorted/sum/min/max/all/any/abs) whose expectation is statically false. The correction changes exactly one regex pattern literal, or the one false expected literal so every assertion holds; nothing else may change. Runtime verification and actual project test/lint/build failures cannot be retracted. The failed outcome and receipt stay in history with runtime-derived retracted_by; current outcome is retracted, never passed. Other invocation errors retain the existing mistyped-command or exact-rerun path. Aim for 1000 characters or fewer.",
                       "minLength": 1,
                       "pattern": "[\\s\\S]*\\S[\\s\\S]*",
                       "type": "string"
@@ -3966,8 +3945,7 @@
                   "type": "string"
                 },
                 "probe_withdrawn": {
-                  "description": "Optional, on a failed check only: why this was your own exploratory probe and not a check of the work -- a diagnostic call whose failure was expected (a 404 for a resource that should not exist) or a self-contained literal regex probe with an invalid pattern. It must cite its real nonzero receipt; it stays failed history, current outcome retracted, never passed, and reviewers see it with this reason. A project test, lint, type check or build that ran and failed is a real failed check and must never be withdrawn.",
-                  "maxLength": 1000,
+                  "description": "Optional, on a failed check only: why this was your own exploratory probe and not a check of the work -- a diagnostic call whose failure was expected (a 404 for a resource that should not exist) or a self-contained literal regex probe with an invalid pattern. It must cite its real nonzero receipt; it stays failed history, current outcome retracted, never passed, and reviewers see it with this reason. A project test, lint, type check or build that ran and failed is a real failed check and must never be withdrawn. Aim for 1000 characters or fewer.",
                   "minLength": 1,
                   "type": "string"
                 },
@@ -4004,8 +3982,7 @@
           "remaining": {
             "description": "Required with objective_status partial: each part of the objective that is not delivered, in plain words. Omit or [] with complete.",
             "items": {
-              "description": "One undelivered part of the objective.",
-              "maxLength": 500,
+              "description": "One undelivered part of the objective. Aim for 500 characters or fewer.",
               "minLength": 1,
               "type": "string"
             },
@@ -4020,8 +3997,7 @@
             "type": "string"
           },
           "report_title": {
-            "description": "Optional, only with inline Markdown in report: readable English report title. Omit it to use the first Markdown heading of report (else its first line). Ignored when report is a report_id.",
-            "maxLength": 200,
+            "description": "Optional, only with inline Markdown in report: readable English report title. Omit it to use the first Markdown heading of report (else its first line). Ignored when report is a report_id. Aim for 200 characters or fewer.",
             "minLength": 1,
             "type": "string"
           },
@@ -4032,8 +4008,7 @@
             "type": "string"
           },
           "summary": {
-            "description": "A short, plain-language paragraph: what was done and the current state, free of internal jargon (runtime codes, route names, revisions, receipts) unless the user asked about them -- the conclusion first, then what supports it. At most 4000 characters.",
-            "maxLength": 4000,
+            "description": "A short, plain-language paragraph: what was done and the current state, free of internal jargon (runtime codes, route names, revisions, receipts) unless the user asked about them -- the conclusion first, then what supports it. Aim for 4000 characters or fewer.",
             "minLength": 1,
             "type": "string"
           }
@@ -4630,8 +4605,7 @@
         "additionalProperties": false,
         "properties": {
           "reason": {
-            "description": "Why the current scope prevents completion.",
-            "maxLength": 8000,
+            "description": "Why the current scope prevents completion. Aim for 8000 characters or fewer.",
             "minLength": 1,
             "type": "string"
           },
@@ -5595,14 +5569,12 @@
             "type": "integer"
           },
           "summary": {
-            "description": "One decision-ready English preview of at most 320 Unicode characters. Keep it concise (around 100 characters when practical) and include the result plus the most material check, blocker, or limitation; full evidence belongs in the file.",
-            "maxLength": 320,
+            "description": "One decision-ready English preview of about 320 Unicode characters or fewer. Keep it concise (around 100 characters when practical) and include the result plus the most material check, blocker, or limitation; full evidence belongs in the file.",
             "minLength": 1,
             "type": "string"
           },
           "title": {
-            "description": "Readable English title for the report or pipeline edition.",
-            "maxLength": 200,
+            "description": "Readable English title for the report or pipeline edition. Aim for 200 characters or fewer.",
             "minLength": 1,
             "type": "string"
           }
@@ -6338,15 +6310,13 @@
             "description": "Required with assignment_outcome failed, ignored otherwise: the dead end that stops this assignment and that you cannot clear within your role and permissions, after finishing everything else you can. Without a valid blocker the submission is refused with assignment_blocker_required and the assignment stays active in this session. A recorded blocker goes to the coordinator.",
             "properties": {
               "capability": {
-                "description": "Required for tool_unavailable: the exact missing tool, operation or host capability. Name the capability itself, such as project_read image rendering or the project test runner.",
-                "maxLength": 200,
+                "description": "Required for tool_unavailable: the exact missing tool, operation or host capability. Name the capability itself, such as project_read image rendering or the project test runner. Aim for 200 characters or fewer.",
                 "minLength": 1,
                 "pattern": "[\\s\\S]*\\S[\\s\\S]*",
                 "type": "string"
               },
               "detail": {
-                "description": "Describe the concrete obstacle and what you already tried. For tool_unavailable, describe the observed absence or refusal and why the available tools cannot complete the work. Work still in progress is insufficient.",
-                "maxLength": 1000,
+                "description": "Describe the concrete obstacle and what you already tried. For tool_unavailable, describe the observed absence or refusal and why the available tools cannot complete the work. Work still in progress is insufficient. Aim for 1000 characters or fewer.",
                 "minLength": 1,
                 "pattern": "[\\s\\S]*\\S[\\s\\S]*",
                 "type": "string"
@@ -6394,8 +6364,7 @@
               },
               "properties": {
                 "blocker": {
-                  "description": "Required and non-whitespace for not_run and unverified; forbidden for passed and failed. State the concrete condition that prevented running or establishing this specific check: for example, a named unavailable host, or a documented project policy that requires an explicit owner request which was not given, such as \"paid live check not requested by the owner\". \"Not run\", \"out of scope\" or \"not requested\" alone is not a blocker.",
-                  "maxLength": 1000,
+                  "description": "Required and non-whitespace for not_run and unverified; forbidden for passed and failed. State the concrete condition that prevented running or establishing this specific check: for example, a named unavailable host, or a documented project policy that requires an explicit owner request which was not given, such as \"paid live check not requested by the owner\". \"Not run\", \"out of scope\" or \"not requested\" alone is not a blocker. Aim for 1000 characters or fewer.",
                   "minLength": 1,
                   "pattern": "[\\s\\S]*\\S[\\s\\S]*",
                   "type": "string"
@@ -6422,8 +6391,7 @@
                       "type": "string"
                     },
                     "reason": {
-                      "description": "Explain the command mistake and correction. Eligible: supported standalone Python probe syntax/regex/literal-expectation corrections, or a direct Python script whose complete output contains only argparse usage and an unrecognized-arguments or missing-required-arguments startup error (exit 2), corrected without changing script/interpreter flags. Real project test/lint/build failures cannot be superseded by another argv. Both receipts stay visible; the failure stays failed history with runtime-derived superseded_by, current outcome superseded, never passed.",
-                      "maxLength": 1000,
+                      "description": "Explain the command mistake and correction. Eligible: supported standalone Python probe syntax/regex/literal-expectation corrections, or a direct Python script whose complete output contains only argparse usage and an unrecognized-arguments or missing-required-arguments startup error (exit 2), corrected without changing script/interpreter flags. Real project test/lint/build failures cannot be superseded by another argv. Both receipts stay visible; the failure stays failed history with runtime-derived superseded_by, current outcome superseded, never passed. Aim for 1000 characters or fewer.",
                       "minLength": 1,
                       "pattern": "[\\s\\S]*\\S[\\s\\S]*",
                       "type": "string"
@@ -6452,8 +6420,7 @@
                       "type": "string"
                     },
                     "reason": {
-                      "description": "Nonempty explanation of your own probe invocation mistake and its correction. Eligible only: a failed bounded standalone python/python3 -c probe (only -B, -I or -S before -c) with complete retained output that hit a source-backed SyntaxError; a regex/AssertionError over a literal re pattern; or an AssertionError in a literal-data probe (only single-assignment literal bindings and == asserts, with unary len/sorted/sum/min/max/all/any/abs) whose expectation is statically false. The correction changes exactly one regex pattern literal, or the one false expected literal so every assertion holds; nothing else may change. Runtime verification and actual project test/lint/build failures cannot be retracted. The failed outcome and receipt stay in history with runtime-derived retracted_by; current outcome is retracted, never passed. Other invocation errors retain the existing mistyped-command or exact-rerun path.",
-                      "maxLength": 1000,
+                      "description": "Nonempty explanation of your own probe invocation mistake and its correction. Eligible only: a failed bounded standalone python/python3 -c probe (only -B, -I or -S before -c) with complete retained output that hit a source-backed SyntaxError; a regex/AssertionError over a literal re pattern; or an AssertionError in a literal-data probe (only single-assignment literal bindings and == asserts, with unary len/sorted/sum/min/max/all/any/abs) whose expectation is statically false. The correction changes exactly one regex pattern literal, or the one false expected literal so every assertion holds; nothing else may change. Runtime verification and actual project test/lint/build failures cannot be retracted. The failed outcome and receipt stay in history with runtime-derived retracted_by; current outcome is retracted, never passed. Other invocation errors retain the existing mistyped-command or exact-rerun path. Aim for 1000 characters or fewer.",
                       "minLength": 1,
                       "pattern": "[\\s\\S]*\\S[\\s\\S]*",
                       "type": "string"
@@ -6482,8 +6449,7 @@
                   "type": "string"
                 },
                 "probe_withdrawn": {
-                  "description": "Optional, on a failed check only: why this was your own exploratory probe and not a check of the work -- a diagnostic call whose failure was expected (a 404 for a resource that should not exist) or a self-contained literal regex probe with an invalid pattern. It must cite its real nonzero receipt; it stays failed history, current outcome retracted, never passed, and reviewers see it with this reason. A project test, lint, type check or build that ran and failed is a real failed check and must never be withdrawn.",
-                  "maxLength": 1000,
+                  "description": "Optional, on a failed check only: why this was your own exploratory probe and not a check of the work -- a diagnostic call whose failure was expected (a 404 for a resource that should not exist) or a self-contained literal regex probe with an invalid pattern. It must cite its real nonzero receipt; it stays failed history, current outcome retracted, never passed, and reviewers see it with this reason. A project test, lint, type check or build that ran and failed is a real failed check and must never be withdrawn. Aim for 1000 characters or fewer.",
                   "minLength": 1,
                   "type": "string"
                 },
@@ -6523,8 +6489,7 @@
                   "description": "Re-review only (the review packet has rereview). A repair finding whose files all carry reviewed_before, outside the repair delta, is late: an earlier review covered that code at the same bytes, so the runtime records the finding as a follow-up note for the coordinator and it does not block; when every finding is late the review counts as an approval and needs goal_coverage. Set this only for a confirmed correctness or security defect, for example one the repair delta exposes in unchanged code, to keep that finding blocking.",
                   "properties": {
                     "evidence": {
-                      "description": "The concrete proof: the failing input or call path, command output or exact lines that show the defect.",
-                      "maxLength": 2000,
+                      "description": "The concrete proof: the failing input or call path, command output or exact lines that show the defect. Aim for 2000 characters or fewer.",
                       "minLength": 1,
                       "type": "string"
                     },
@@ -6587,8 +6552,7 @@
                   "type": "array"
                 },
                 "fix": {
-                  "description": "What must change and how the change is confirmed, in plain words.",
-                  "maxLength": 2000,
+                  "description": "What must change and how the change is confirmed, in plain words. Aim for 2000 characters or fewer.",
                   "minLength": 1,
                   "type": "string"
                 },
@@ -6691,8 +6655,7 @@
                   "type": "string"
                 },
                 "note": {
-                  "description": "Optional: what is missing, or what shows delivery.",
-                  "maxLength": 500,
+                  "description": "Optional: what is missing, or what shows delivery. Aim for 500 characters or fewer.",
                   "minLength": 1,
                   "type": "string"
                 }
@@ -6723,14 +6686,12 @@
                   "type": "string"
                 },
                 "item": {
-                  "description": "Project-relative path, report id or behaviour this review did not cover.",
-                  "maxLength": 512,
+                  "description": "Project-relative path, report id or behaviour this review did not cover. Aim for 512 characters or fewer.",
                   "minLength": 1,
                   "type": "string"
                 },
                 "reason": {
-                  "description": "The concrete obstacle in plain words: what exactly blocks covering this part and what you already tried.",
-                  "maxLength": 1000,
+                  "description": "The concrete obstacle in plain words: what exactly blocks covering this part and what you already tried. Aim for 1000 characters or fewer.",
                   "minLength": 1,
                   "type": "string"
                 }
@@ -6752,8 +6713,7 @@
             "type": "string"
           },
           "report_title": {
-            "description": "Optional, only with inline Markdown in report: readable English report title. Omit it to use the first Markdown heading of report (else its first line). Ignored when report is a report_id.",
-            "maxLength": 200,
+            "description": "Optional, only with inline Markdown in report: readable English report title. Omit it to use the first Markdown heading of report (else its first line). Ignored when report is a report_id. Aim for 200 characters or fewer.",
             "minLength": 1,
             "type": "string"
           },
@@ -6764,13 +6724,12 @@
             "type": "string"
           },
           "summary": {
-            "description": "A short, plain-language paragraph: what was done and the current state, free of internal jargon (runtime codes, route names, revisions, receipts) unless the user asked about them -- the conclusion first, then what supports it. At most 4000 characters.",
-            "maxLength": 4000,
+            "description": "A short, plain-language paragraph: what was done and the current state, free of internal jargon (runtime codes, route names, revisions, receipts) unless the user asked about them -- the conclusion first, then what supports it. Aim for 4000 characters or fewer.",
             "minLength": 1,
             "type": "string"
           },
           "verdict": {
-            "description": "Required for a review-stage worker, omitted for other workers. Send APPROVE (or approve) when correct, REQUEST_CHANGES (or request_changes) for fixable problems, BLOCK (or block) when confirmed problems, each named in findings, mean the task must not proceed, and INCOMPLETE (or incomplete) only when, after covering everything you can, some parts stay blocked by a dead end, each listed in not_covered with its blocker. INCOMPLETE is neither an approval nor a block and never leads to verification: findings are fixed first; parts only your tools could not reach get one follow-up review on another route; other dead ends go to the coordinator, the senior consultant or the owner according to the task's run mode, and only the owner can close an unreachable part as is. A BLOCK with no findings is refused with review_block_findings_required. Lowercase forms normalize to the uppercase decision.",
+            "description": "Required for a review-stage worker, omitted for other workers. Send APPROVE (or approve) when correct, REQUEST_CHANGES (or request_changes) for fixable problems, BLOCK (or block) when confirmed problems, each named in findings, mean the task must not proceed, and INCOMPLETE (or incomplete) only when, after covering everything you can, some parts stay blocked by a dead end, each listed in not_covered with its blocker. INCOMPLETE is neither an approval nor a block and never leads to verification: findings are fixed first; unavailable tools or access go to the coordinator for evidence recovery. Only the owner can close an unreachable part as is. A BLOCK with no findings is refused with review_block_findings_required. Lowercase forms normalize to the uppercase decision.",
             "enum": [
               "APPROVE",
               "REQUEST_CHANGES",
@@ -6816,8 +6775,7 @@
         "additionalProperties": false,
         "properties": {
           "reason": {
-            "description": "Evidence requiring a new decomposition or additional investigation.",
-            "maxLength": 8000,
+            "description": "Evidence requiring a new decomposition or additional investigation. Aim for 8000 characters or fewer.",
             "minLength": 1,
             "type": "string"
           },
@@ -6884,7 +6842,7 @@
             "type": "boolean"
           },
           "metadata_only": {
-            "description": "Credential files only: inspect file metadata and, when property_names is supplied, the presence of those bounded shell identifiers without returning values. Omitting property_names records only a hash-bound existence/type observation; it does not claim any property value was checked. Quoted or multiline dotenv values remain an explicit limitation; secret bytes are never exposed. Refused for ordinary files.",
+            "description": "During review, omit this option for the exact .env.example template and read its text. Credential files only: inspect file metadata and, when property_names is supplied, the presence of those bounded shell identifiers without returning values. Omitting property_names records only a hash-bound existence/type observation; it does not claim any property value was checked. Quoted or multiline dotenv values remain an explicit limitation; secret bytes are never exposed. Refused for ordinary files.",
             "type": "boolean"
           },
           "offset": {
@@ -6945,15 +6903,13 @@
             "description": "Required with assignment_outcome failed, ignored otherwise: the dead end that stops this assignment and that you cannot clear within your role and permissions, after finishing everything else you can. Without a valid blocker the submission is refused with assignment_blocker_required and the assignment stays active in this session. A recorded blocker goes to the coordinator.",
             "properties": {
               "capability": {
-                "description": "Required for tool_unavailable: the exact missing tool, operation or host capability. Name the capability itself, such as project_read image rendering or the project test runner.",
-                "maxLength": 200,
+                "description": "Required for tool_unavailable: the exact missing tool, operation or host capability. Name the capability itself, such as project_read image rendering or the project test runner. Aim for 200 characters or fewer.",
                 "minLength": 1,
                 "pattern": "[\\s\\S]*\\S[\\s\\S]*",
                 "type": "string"
               },
               "detail": {
-                "description": "Describe the concrete obstacle and what you already tried. For tool_unavailable, describe the observed absence or refusal and why the available tools cannot complete the work. Work still in progress is insufficient.",
-                "maxLength": 1000,
+                "description": "Describe the concrete obstacle and what you already tried. For tool_unavailable, describe the observed absence or refusal and why the available tools cannot complete the work. Work still in progress is insufficient. Aim for 1000 characters or fewer.",
                 "minLength": 1,
                 "pattern": "[\\s\\S]*\\S[\\s\\S]*",
                 "type": "string"
@@ -7001,8 +6957,7 @@
               },
               "properties": {
                 "blocker": {
-                  "description": "Required and non-whitespace for not_run and unverified; forbidden for passed and failed. State the concrete condition that prevented running or establishing this specific check: for example, a named unavailable host, or a documented project policy that requires an explicit owner request which was not given, such as \"paid live check not requested by the owner\". \"Not run\", \"out of scope\" or \"not requested\" alone is not a blocker.",
-                  "maxLength": 1000,
+                  "description": "Required and non-whitespace for not_run and unverified; forbidden for passed and failed. State the concrete condition that prevented running or establishing this specific check: for example, a named unavailable host, or a documented project policy that requires an explicit owner request which was not given, such as \"paid live check not requested by the owner\". \"Not run\", \"out of scope\" or \"not requested\" alone is not a blocker. Aim for 1000 characters or fewer.",
                   "minLength": 1,
                   "pattern": "[\\s\\S]*\\S[\\s\\S]*",
                   "type": "string"
@@ -7059,8 +7014,7 @@
           "remaining": {
             "description": "Required with objective_status partial: each part of the objective that is not delivered, in plain words. Omit or [] with complete.",
             "items": {
-              "description": "One undelivered part of the objective.",
-              "maxLength": 500,
+              "description": "One undelivered part of the objective. Aim for 500 characters or fewer.",
               "minLength": 1,
               "type": "string"
             },
@@ -7075,8 +7029,7 @@
             "type": "string"
           },
           "report_title": {
-            "description": "Optional, only with inline Markdown in report: readable English report title. Omit it to use the first Markdown heading of report (else its first line). Ignored when report is a report_id.",
-            "maxLength": 200,
+            "description": "Optional, only with inline Markdown in report: readable English report title. Omit it to use the first Markdown heading of report (else its first line). Ignored when report is a report_id. Aim for 200 characters or fewer.",
             "minLength": 1,
             "type": "string"
           },
@@ -7087,8 +7040,7 @@
             "type": "string"
           },
           "summary": {
-            "description": "A short, plain-language paragraph: what was done and the current state, free of internal jargon (runtime codes, route names, revisions, receipts) unless the user asked about them -- the conclusion first, then what supports it. At most 4000 characters.",
-            "maxLength": 4000,
+            "description": "A short, plain-language paragraph: what was done and the current state, free of internal jargon (runtime codes, route names, revisions, receipts) unless the user asked about them -- the conclusion first, then what supports it. Aim for 4000 characters or fewer.",
             "minLength": 1,
             "type": "string"
           }
@@ -7124,8 +7076,7 @@
             "type": "boolean"
           },
           "informational_reason": {
-            "description": "Required with informational: one short sentence in the selected chat language saying why the request needs no work, quoting what it asks for.",
-            "maxLength": 300,
+            "description": "Required with informational: one short sentence in the selected chat language saying why the request needs no work, quoting what it asks for. Aim for 300 characters or fewer.",
             "minLength": 1,
             "type": "string"
           },
@@ -7135,20 +7086,17 @@
               "additionalProperties": false,
               "properties": {
                 "blocker": {
-                  "description": "Briefly explain what stopped the check or investigation step in the selected chat language. Give a concrete reason, such as a failed prerequisite or required owner approval that was not given.",
-                  "maxLength": 1000,
+                  "description": "Briefly explain what stopped the check or investigation step in the selected chat language. Give a concrete reason, such as a failed prerequisite or required owner approval that was not given. Aim for 1000 characters or fewer.",
                   "minLength": 1,
                   "type": "string"
                 },
                 "description": {
-                  "description": "Describe the unresolved check or investigation step in plain language for the owner. The runtime displays this description when supplied and keeps item for matching.",
-                  "maxLength": 300,
+                  "description": "Describe the unresolved check or investigation step in plain language for the owner. The runtime displays this description when supplied and keeps item for matching. Aim for 300 characters or fewer.",
                   "minLength": 1,
                   "type": "string"
                 },
                 "item": {
-                  "description": "Copy the exact recorded check name, runtime limit or verification command. For a partial answer or its follow-up, also use the exact case-sensitive node ID from plan.tasks[].id for each failed or unstarted cancelled investigation step. Report unfinished changes in outcomes.",
-                  "maxLength": 220,
+                  "description": "Copy the exact recorded check name, runtime limit or verification command. For a partial answer or its follow-up, also use the exact case-sensitive node ID from plan.tasks[].id for each failed or unstarted cancelled investigation step. Report unfinished changes in outcomes. Aim for 220 characters or fewer.",
                   "minLength": 1,
                   "type": "string"
                 }
@@ -7168,8 +7116,7 @@
               "additionalProperties": false,
               "properties": {
                 "evidence": {
-                  "description": "Required with done: what shows it, such as a report id, a verified check name or the changed file or published result. Optional with not_done.",
-                  "maxLength": 500,
+                  "description": "Required with done: what shows it, such as a report id, a verified check name or the changed file or published result. Optional with not_done. Aim for 500 characters or fewer.",
                   "minLength": 1,
                   "type": "string"
                 },
@@ -7206,8 +7153,7 @@
             "type": "string"
           },
           "text": {
-            "description": "Give a brief Markdown answer in the selected chat language. State what the inspected files or retained reports establish. After a partial investigation, report what is known and place all gaps in structured not_verified entries. Keep that disclosure out of text and chat, including translated or alternative disclosure headings. Use plan_submit when the owner requests changes. For an owner-authorized final summary, the existing review and verification gates still apply.",
-            "maxLength": 32000,
+            "description": "Give a brief Markdown answer in the selected chat language. State what the inspected files or retained reports establish. After a partial investigation, report what is known and place all gaps in structured not_verified entries. Keep that disclosure out of text and chat, including translated or alternative disclosure headings. Use plan_submit when the owner requests changes. For an owner-authorized final summary, the existing review and verification gates still apply. Aim for 32000 characters or fewer.",
             "minLength": 1,
             "type": "string"
           }
@@ -7236,14 +7182,12 @@
         "additionalProperties": false,
         "properties": {
           "question": {
-            "description": "One concrete unresolved question the consultant is to answer. The answer must change a material decision.",
-            "maxLength": 2000,
+            "description": "One concrete unresolved question the consultant is to answer. The answer must change a material decision. Aim for 2000 characters or fewer.",
             "minLength": 1,
             "type": "string"
           },
           "reason": {
-            "description": "State the alternatives or decision that depend on the answer, what the available evidence establishes, and why it cannot settle the question. For further consultation, explain how you used prior advice and identify the new fact, changed assumption or different material question.",
-            "maxLength": 8000,
+            "description": "State the alternatives or decision that depend on the answer, what the available evidence establishes, and why it cannot settle the question. For further consultation, explain how you used prior advice and identify the new fact, changed assumption or different material question. Aim for 8000 characters or fewer.",
             "minLength": 1,
             "type": "string"
           },
@@ -7292,8 +7236,7 @@
         "additionalProperties": false,
         "properties": {
           "reason": {
-            "description": "Evidence requiring a new decomposition or additional investigation.",
-            "maxLength": 8000,
+            "description": "Evidence requiring a new decomposition or additional investigation. Aim for 8000 characters or fewer.",
             "minLength": 1,
             "type": "string"
           },
@@ -7328,14 +7271,12 @@
         "additionalProperties": false,
         "properties": {
           "question": {
-            "description": "One concrete unresolved question the consultant is to answer. The answer must change a material decision.",
-            "maxLength": 2000,
+            "description": "One concrete unresolved question the consultant is to answer. The answer must change a material decision. Aim for 2000 characters or fewer.",
             "minLength": 1,
             "type": "string"
           },
           "reason": {
-            "description": "State the alternatives or decision that depend on the answer, what the available evidence establishes, and why it cannot settle the question. For further consultation, explain how you used prior advice and identify the new fact, changed assumption or different material question.",
-            "maxLength": 8000,
+            "description": "State the alternatives or decision that depend on the answer, what the available evidence establishes, and why it cannot settle the question. For further consultation, explain how you used prior advice and identify the new fact, changed assumption or different material question. Aim for 8000 characters or fewer.",
             "minLength": 1,
             "type": "string"
           },
@@ -7965,7 +7906,7 @@
               "description": "One meaningful selectable answer. Write worker-authored questions and options in English. The coordinator prepares the owner-facing copy when the owner uses Russian.  Use a string label or an object with a label and optional short detail. Only the label is returned when selected.",
               "anyOf": [
                 {
-                  "maxLength": 1000,
+                  "description": "Aim for 1000 characters or fewer.",
                   "minLength": 1,
                   "type": "string"
                 },
@@ -7973,14 +7914,12 @@
                   "additionalProperties": false,
                   "properties": {
                     "detail": {
-                      "description": "Optional short consequence shown below the label. Write file paths in backticks, for example `crates/x/src/y.rs:42`, so the owner can open them.",
-                      "maxLength": 1000,
+                      "description": "Optional short consequence shown below the label. Write file paths in backticks, for example `crates/x/src/y.rs:42`, so the owner can open them. Aim for 1000 characters or fewer.",
                       "minLength": 1,
                       "type": "string"
                     },
                     "label": {
-                      "description": "Short selectable answer. Write file paths in backticks, for example `crates/x/src/y.rs:42`, so the owner can open them.",
-                      "maxLength": 1000,
+                      "description": "Short selectable answer. Write file paths in backticks, for example `crates/x/src/y.rs:42`, so the owner can open them. Aim for 1000 characters or fewer.",
                       "minLength": 1,
                       "type": "string"
                     }
@@ -7997,8 +7936,7 @@
             "type": "array"
           },
           "question": {
-            "description": "The question, in English, for one genuine decision only the user can make (see the tool description). Put the context needed to decide before the choices, using description for circumstances, verified file paths and what to compare, and each option's specific consequence in its detail.",
-            "maxLength": 4000,
+            "description": "The question, in English, for one genuine decision only the user can make (see the tool description). Put the context needed to decide before the choices, using description for circumstances, verified file paths and what to compare, and each option's specific consequence in its detail. Aim for 4000 characters or fewer.",
             "minLength": 1,
             "type": "string"
           },
@@ -8013,7 +7951,7 @@
                     "description": "One meaningful selectable answer. Write worker-authored questions and options in English. The coordinator prepares the owner-facing copy when the owner uses Russian.  Use a string label or an object with a label and optional short detail. Only the label is returned when selected.",
                     "anyOf": [
                       {
-                        "maxLength": 1000,
+                        "description": "Aim for 1000 characters or fewer.",
                         "minLength": 1,
                         "type": "string"
                       },
@@ -8021,14 +7959,12 @@
                         "additionalProperties": false,
                         "properties": {
                           "detail": {
-                            "description": "Optional short consequence shown below the label. Write file paths in backticks, for example `crates/x/src/y.rs:42`, so the owner can open them.",
-                            "maxLength": 1000,
+                            "description": "Optional short consequence shown below the label. Write file paths in backticks, for example `crates/x/src/y.rs:42`, so the owner can open them. Aim for 1000 characters or fewer.",
                             "minLength": 1,
                             "type": "string"
                           },
                           "label": {
-                            "description": "Short selectable answer. Write file paths in backticks, for example `crates/x/src/y.rs:42`, so the owner can open them.",
-                            "maxLength": 1000,
+                            "description": "Short selectable answer. Write file paths in backticks, for example `crates/x/src/y.rs:42`, so the owner can open them. Aim for 1000 characters or fewer.",
                             "minLength": 1,
                             "type": "string"
                           }
@@ -8045,8 +7981,7 @@
                   "type": "array"
                 },
                 "question": {
-                  "description": "The question, in English, for one genuine decision only the user can make (see the tool description). Put the context needed to decide before the choices, using description for circumstances, verified file paths and what to compare, and each option's specific consequence in its detail.",
-                  "maxLength": 4000,
+                  "description": "The question, in English, for one genuine decision only the user can make (see the tool description). Put the context needed to decide before the choices, using description for circumstances, verified file paths and what to compare, and each option's specific consequence in its detail. Aim for 4000 characters or fewer.",
                   "minLength": 1,
                   "type": "string"
                 },
@@ -8057,14 +7992,12 @@
                   "type": "integer"
                 },
                 "topic": {
-                  "description": "Optional short 1-2 word label naming this question's subject (e.g. \"Paid checks\", \"Models\"), shown as this question's tab title in a batch UI instead of its id. Omit to let the client derive a short fallback from the question text; never the raw question id.",
-                  "maxLength": 24,
+                  "description": "Optional short 1-2 word label naming this question's subject (e.g. \"Paid checks\", \"Models\"), shown as this question's tab title in a batch UI instead of its id. Omit to let the client derive a short fallback from the question text; never the raw question id. Aim for 24 characters or fewer.",
                   "minLength": 1,
                   "type": "string"
                 },
                 "description": {
-                  "description": "Optional Markdown shown together with the question and its options. Include all decision-relevant circumstances, comparison criteria, and shared consequences before the owner answers. Use paragraphs, line breaks, lists, code, and Markdown links as needed. For a file comparison, verify each variant, name it and give its exact path in backticks. Use the verified checkout-relative path including a leading ./ for files at its root. For files elsewhere, give the verified absolute location the owner can copy. Use a short, single-line question heading of at most 240 characters when supplying this description. The heading and description together, separated by a blank line, must fit in 4000 UTF-16 code units for ACP clients.",
-                  "maxLength": 4000,
+                  "description": "Optional Markdown shown together with the question and its options. Include all decision-relevant circumstances, comparison criteria, and shared consequences before the owner answers. Use paragraphs, line breaks, lists, code, and Markdown links as needed. For a file comparison, verify each variant, name it and give its exact path in backticks. Use the verified checkout-relative path including a leading ./ for files at its root. For files elsewhere, give the verified absolute location the owner can copy. Use a short, single-line question heading of about 240 characters or fewer when supplying this description. Aim for 4000 characters or fewer across heading and description.",
                   "minLength": 1,
                   "type": "string"
                 }
@@ -8093,8 +8026,7 @@
             "type": "string"
           },
           "description": {
-            "description": "Optional Markdown shown together with the question and its options. Include all decision-relevant circumstances, comparison criteria, and shared consequences before the owner answers. Use paragraphs, line breaks, lists, code, and Markdown links as needed. For a file comparison, verify each variant, name it and give its exact path in backticks. Use the verified checkout-relative path including a leading ./ for files at its root. For files elsewhere, give the verified absolute location the owner can copy. Use a short, single-line question heading of at most 240 characters when supplying this description. The heading and description together, separated by a blank line, must fit in 4000 UTF-16 code units for ACP clients.",
-            "maxLength": 4000,
+            "description": "Optional Markdown shown together with the question and its options. Include all decision-relevant circumstances, comparison criteria, and shared consequences before the owner answers. Use paragraphs, line breaks, lists, code, and Markdown links as needed. For a file comparison, verify each variant, name it and give its exact path in backticks. Use the verified checkout-relative path including a leading ./ for files at its root. For files elsewhere, give the verified absolute location the owner can copy. Use a short, single-line question heading of about 240 characters or fewer when supplying this description. Aim for 4000 characters or fewer across heading and description.",
             "minLength": 1,
             "type": "string"
           }
@@ -8326,8 +8258,7 @@
         "additionalProperties": false,
         "properties": {
           "reason": {
-            "description": "Why the current scope prevents completion.",
-            "maxLength": 8000,
+            "description": "Why the current scope prevents completion. Aim for 8000 characters or fewer.",
             "minLength": 1,
             "type": "string"
           },
@@ -8766,8 +8697,8 @@
                   "type": "array"
                 },
                 "description": {
-                  "description": "update (optional) and add: the complete new self-contained owner-readable task text in English, replacing the saved one: its own work, acceptance criteria and the relevant facts, including what the owner's change requires of it.",
-                  "maxLength": 8000,
+                  "description": "update (optional) and add: the complete new self-contained owner-readable task text in English, replacing the saved one: its own work, acceptance criteria and the relevant facts, including what the owner's change requires of it. Aim for 8000 characters or fewer.",
+                  "maxLength": 500000,
                   "minLength": 1,
                   "type": "string"
                 },
@@ -8799,14 +8730,12 @@
                   "type": "string"
                 },
                 "reason": {
-                  "description": "propose_cancel: why the owner should cancel this draft.",
-                  "maxLength": 2000,
+                  "description": "propose_cancel: why the owner should cancel this draft. Aim for 2000 characters or fewer.",
                   "minLength": 1,
                   "type": "string"
                 },
                 "title": {
-                  "description": "update (optional) and add: short task title shown on the board. An owner-chosen title is kept.",
-                  "maxLength": 200,
+                  "description": "update (optional) and add: short task title shown on the board. An owner-chosen title is kept. Aim for 200 characters or fewer.",
                   "minLength": 1,
                   "type": "string"
                 }
@@ -8821,8 +8750,7 @@
             "type": "array"
           },
           "reason": {
-            "description": "Short owner-readable reason for the verdict in English: why the remaining tasks need these changes, or why none are needed.",
-            "maxLength": 2000,
+            "description": "Short owner-readable reason for the verdict in English: why the remaining tasks need these changes, or why none are needed. Aim for 2000 characters or fewer.",
             "minLength": 1,
             "type": "string"
           },

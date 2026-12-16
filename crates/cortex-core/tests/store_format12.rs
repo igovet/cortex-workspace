@@ -10,7 +10,10 @@ use support::*;
 #[test]
 fn schema_matches_frozen_python_base_and_rust_additions() {
     let p = Project::new();
-    let s = p.open();
+    drop(p.open());
+    // The frozen DDL is the format-12 contract; a read-only open leaves it at 12.
+    make_format12(&p.key().database());
+    let s = Store::open(p.key(), OpenMode::LiveReadOnly).unwrap();
     let fixture: Value =
         serde_json::from_str(include_str!("fixtures/python_format12.json")).unwrap();
     s.read(|db| {
@@ -193,13 +196,15 @@ fn optional_groups_absent_stay_absent_partial_fails_then_initialization_repairs(
         })
         .unwrap();
 }
-/// An existing format-12 store gains the conversation call index on its next writable open,
-/// even with a malformed retained update (the partial index never evaluates it), and keeps
-/// accepting one. Inspection never installs it.
+/// A format-12 store stays format 12 under every non-initializing open and is converted to the
+/// file-backed format-14 history only by a writable open. The retained rows, including a malformed
+/// update, survive the conversion and the tool-call lookup is answered through the history view
+/// (the SQL `host_updates_by_call` index is retired with the SQL table).
 #[test]
-fn an_existing_store_gains_the_call_index_on_a_writable_open_only() {
+fn a_format12_store_converts_to_file_backed_history_on_a_writable_open_only() {
     let p = Project::new();
     drop(p.open());
+    make_format12(&p.key().database());
     let has = |db: &Connection| {
         db.query_row(
             "SELECT count(*) FROM sqlite_master WHERE type='index' AND name='host_updates_by_call'",
@@ -209,36 +214,41 @@ fn an_existing_store_gains_the_call_index_on_a_writable_open_only() {
         .unwrap()
             == 1
     };
+    let version = || {
+        Connection::open(p.key().database())
+            .unwrap()
+            .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+            .unwrap()
+    };
     let db = Connection::open(p.key().database()).unwrap();
     db.execute_batch(
-        "DROP INDEX host_updates_by_call; PRAGMA foreign_keys=OFF;
+        "INSERT INTO acp_host_sessions VALUES ('s','/x',NULL,'{}','{}','[]','now',NULL);
+         PRAGMA foreign_keys=OFF;
          INSERT INTO host_updates VALUES ('s',0,'not json','now');
          INSERT INTO host_updates VALUES ('s',1,'{\"toolCallId\":\"c\"}','now');",
     )
     .unwrap();
+    assert!(has(&db));
     drop(db);
-    // A store without the index is still accepted by every mode; only Initialize adds it.
     drop(Store::open(p.key(), OpenMode::InspectImmutable).unwrap());
     drop(Store::open(p.key(), OpenMode::LiveReadOnly).unwrap());
-    drop(Store::open(p.key(), OpenMode::RuntimeValidate).unwrap());
-    assert!(!has(&Connection::open(p.key().database()).unwrap()));
+    assert_eq!(version(), 12);
+    assert!(!p.key().directory().join("history.index").exists());
     let s = p.open();
+    assert_eq!(version(), 14);
+    assert!(p.key().directory().join("history.index").exists());
     s.read(|db| {
-        assert!(has(db));
+        assert!(!has(db));
         let calls: i64 = db.query_row(
-            "SELECT count(*) FROM host_updates INDEXED BY host_updates_by_call WHERE session_id='s' AND json_valid(update_json) AND json_extract(update_json,'$.toolCallId')='c'",
+            "SELECT count(*) FROM host_updates WHERE session_id='s' AND json_valid(update_json) AND json_extract(update_json,'$.toolCallId')='c'",
             [],
             |r| r.get(0),
         )?;
         assert_eq!(calls, 1);
+        let all: i64 = db.query_row("SELECT count(*) FROM host_updates", [], |r| r.get(0))?;
+        assert_eq!(all, 2);
         Ok(())
     })
-    .unwrap();
-    drop(s);
-    let db = Connection::open(p.key().database()).unwrap();
-    db.execute_batch(
-        "PRAGMA foreign_keys=OFF; INSERT INTO host_updates VALUES ('s',2,'still not json','now');",
-    )
     .unwrap();
 }
 /// An existing format-12 store gains the tool-call reference indexes on its next writable
@@ -372,34 +382,18 @@ fn linked_worktree_shares_logical_channel_store() {
         p.key()
     );
 }
-/// An existing format-12 store gains the narration index and planner statistics on its next
-/// writable open, transactionally and idempotently; every other mode reads it unchanged. A worker's
-/// narration lookup (its `{attempt}:` message identities in one session) then seeks that index
-/// instead of walking the whole session.
+/// A format-12 store with a long session converts to the file-backed format-14 history on its
+/// next writable open only. Every identity survives in order and a worker's narration lookup (its
+/// `{attempt}:` message identities in one session) is answered through the history view; the SQL
+/// `host_transcript_by_message` index is retired with the SQL table.
 #[test]
-fn an_existing_store_gains_the_narration_index_and_statistics_on_a_writable_open_only() {
+fn a_format12_narration_history_converts_on_a_writable_open_only() {
     let p = Project::new();
     drop(p.open());
-    let state = |db: &Connection| {
-        let index: i64 = db
-            .query_row(
-                "SELECT count(*) FROM sqlite_master WHERE type='index' AND name='host_transcript_by_message'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        let stats: i64 = db
-            .query_row(
-                "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='sqlite_stat1'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        (index == 1, stats == 1)
-    };
+    make_format12(&p.key().database());
     let db = Connection::open(p.key().database()).unwrap();
     db.execute_batch(
-        "DROP INDEX host_transcript_by_message; DROP TABLE IF EXISTS sqlite_stat1; PRAGMA foreign_keys=OFF;",
+        "INSERT INTO acp_host_sessions VALUES ('s','/x',NULL,'{}','{}','[]','now',NULL);",
     )
     .unwrap();
     {
@@ -413,60 +407,48 @@ fn an_existing_store_gains_the_narration_index_and_statistics_on_a_writable_open
         }
     }
     drop(db);
-    assert_eq!(
-        state(&Connection::open(p.key().database()).unwrap()),
-        (false, false)
-    );
-    drop(Store::open(p.key(), OpenMode::InspectImmutable).unwrap());
-    drop(Store::open(p.key(), OpenMode::LiveReadOnly).unwrap());
-    drop(Store::open(p.key(), OpenMode::RuntimeValidate).unwrap());
-    assert_eq!(
-        state(&Connection::open(p.key().database()).unwrap()),
-        (false, false)
-    );
-    let plan = |db: &Connection| {
-        db.prepare(
-            "EXPLAIN QUERY PLAN SELECT seq,message_id,text FROM host_transcript
-             WHERE session_id='s' AND kind='agent_message' AND message_id>='xa_7:' AND message_id<'xa_7;'
-             ORDER BY seq DESC LIMIT 4001",
+    let index = |db: &Connection| {
+        db.query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type='index' AND name='host_transcript_by_message'",
+            [],
+            |r| r.get::<_, i64>(0),
         )
         .unwrap()
-        .query_map([], |r| r.get::<_, String>(3))
-        .unwrap()
-        .collect::<Result<Vec<_>, _>>()
-        .unwrap()
-        .join("\n")
     };
-    for _ in 0..2 {
-        let s = p.open();
-        s.read(|db| {
-            assert_eq!(state(db), (true, true));
-            let plan = plan(db);
-            assert!(plan.contains("host_transcript_by_message"), "{plan}");
-            let found: i64 = db.query_row(
-                "SELECT count(*) FROM host_transcript WHERE session_id='s' AND kind='agent_message'
-                 AND message_id>='xa_7:' AND message_id<'xa_7;'",
-                [],
-                |r| r.get(0),
-            )?;
-            // The range holds exactly the identities with that prefix.
-            let prefixed: i64 = db.query_row(
-                "SELECT count(*) FROM host_transcript WHERE session_id='s' AND kind='agent_message'
-                 AND substr(message_id,1,5)='xa_7:'",
-                [],
-                |r| r.get(0),
-            )?;
-            assert_eq!((found, prefixed), (40, 40));
-            Ok(())
-        })
-        .unwrap();
-        drop(s);
-    }
-    // A store that has them is still read by every mode.
-    drop(
-        Store::open(p.key(), OpenMode::InspectImmutable).unwrap_or_else(|e| panic!("{}", e.code())),
-    );
+    let version = |db: &Connection| {
+        db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+            .unwrap()
+    };
+    drop(Store::open(p.key(), OpenMode::InspectImmutable).unwrap());
     drop(Store::open(p.key(), OpenMode::LiveReadOnly).unwrap());
+    let plain = Connection::open(p.key().database()).unwrap();
+    assert_eq!((version(&plain), index(&plain)), (12, 1));
+    drop(plain);
+    let s = p.open();
+    s.read(|db| {
+        assert_eq!((version(db), index(db)), (14, 0));
+        let found: i64 = db.query_row(
+            "SELECT count(*) FROM host_transcript WHERE session_id='s' AND kind='agent_message'
+             AND message_id>='xa_7:' AND message_id<'xa_7;'",
+            [],
+            |r| r.get(0),
+        )?;
+        let prefixed: i64 = db.query_row(
+            "SELECT count(*) FROM host_transcript WHERE session_id='s' AND kind='agent_message'
+             AND substr(message_id,1,5)='xa_7:'",
+            [],
+            |r| r.get(0),
+        )?;
+        let (all, first, last): (i64, i64, i64) = db.query_row(
+            "SELECT count(*),min(seq),max(seq) FROM host_transcript WHERE session_id='s'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        assert_eq!((found, prefixed), (40, 40));
+        assert_eq!((all, first, last), (2000, 0, 1999));
+        Ok(())
+    })
+    .unwrap();
 }
 
 /// Additive read projections are optional for inspection and live read-only

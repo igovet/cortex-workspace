@@ -78,7 +78,7 @@ pub fn prepare_tx(
                     || !policy::review_snapshot_candidate(db, task)?)
         }
         TaskState::Reconciling | TaskState::AnswerReady => {
-            policy::snapshot_verification_only(db, task)?
+            policy::verification_reacquires_checkout(db, task)?
                 && policy::review_writer_tx(db, task)?.is_some()
         }
         _ => false,

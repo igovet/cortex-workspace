@@ -53,6 +53,7 @@ pub enum Command {
     Ask,
     RestoreQuestion(TaskState),
     TechnicalPlanning,
+    StartAuthorizedVerification,
     UpgradePause,
 }
 
@@ -120,6 +121,7 @@ pub fn decide(source: TaskState, command: Command) -> Option<TaskState> {
         Command::RestoreQuestion(saved) => {
             (source == WaitingUser && active(saved) && saved != WaitingUser).then_some(saved)
         }
+        Command::StartAuthorizedVerification => (source == PlanReady).then_some(Verifying),
         Command::TechnicalPlanning => (active(source) && source != WaitingUser).then_some(Planning),
         Command::UpgradePause => (source == Paused).then_some(Planning),
     }

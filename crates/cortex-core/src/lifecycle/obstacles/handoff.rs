@@ -151,8 +151,8 @@ pub fn handoff_effects_settled(db: &Connection, task: &str, assignment: &str) ->
     Ok(!occupied && !crate::lifecycle::effects::claim_blocked(db, task, assignment, None)?)
 }
 
-/// Finish an unavailable or interrupted turn without replaying it. Only an
-/// outstanding outage diagnosis can fall back to a scheduled recheck.
+/// Finish an unavailable or interrupted turn without replaying it. Recovery
+/// retains the evidence for the coordinator and leaves the assignment failed.
 pub fn fallback_handoff_tx(
     db: &Transaction<'_>,
     task: &str,
@@ -167,18 +167,14 @@ pub fn fallback_handoff_tx(
     }) else {
         return Ok(());
     };
-    let obstacle = if trigger.classification["class"] == EXTERNAL_OUTAGE {
-        Some(park_outage_tx(db, task, &trigger)?)
-    } else {
-        None
-    };
     event_tx(
         db,
         task,
         "HANDOFF_COORDINATOR_FALLBACK",
         json!({
             "reason":reason,"failure":failure,"revision":trigger.revision,
-            "node":trigger.node,"assignment_ref":trigger.assignment,"obstacle":obstacle
+            "node":trigger.node,"assignment_ref":trigger.assignment,
+            "classification":trigger.classification
         }),
     )?;
     Ok(())
@@ -267,15 +263,12 @@ pub fn coordinator_handoff_retry_tx(
             || scope.is_empty()
             || (owner_action_reason.is_some() && wait_reason.is_some())
             || owner_action_reason.or(wait_reason).is_some_and(|reason| {
-                reason.is_empty()
-                    || reason.chars().count() > 1000
-                    || replan_reason.is_some()
-                    || !requested_role.is_empty()
+                reason.is_empty() || replan_reason.is_some() || !requested_role.is_empty()
             })
             || (owner_action_reason.is_none()
                 && wait_reason.is_none()
                 && replan_reason.map_or(requested_role.is_empty(), |reason| {
-                    reason.is_empty() || reason.chars().count() > 1000 || !requested_role.is_empty()
+                    reason.is_empty() || !requested_role.is_empty()
                 }))
         {
             return refuse("handoff_proposal_invalid");

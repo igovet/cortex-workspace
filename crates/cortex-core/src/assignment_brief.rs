@@ -976,9 +976,67 @@ pub fn constraints(db: &Connection, task: &str) -> CoreResult<Value> {
 }
 
 /// Typical size of an execution brief, in characters of its JSON. A brief above it
-/// sheds the reference material below, in order; the assignment itself (objective,
-/// scope, required reading, delivered digests and pages) is never reduced.
+/// sheds the reference material below, in order. The assignment itself
+/// (objective or its source, scope, required reading, delivered digests and
+/// pages) remains available in full.
 pub const BRIEF_CHARS: usize = 12_000;
+
+const INLINE_CONTEXT_BYTES: usize = 6_000;
+pub const PAGED_OBJECTIVE_NOTE: &str =
+    "Read objective_source in full before acting on the assignment objective.";
+
+fn worker_source(kind: &str, body: &[u8]) -> (String, String) {
+    let digest = crate::digest(body);
+    (format!("{kind}:{}", &digest[..48]), digest)
+}
+
+/// The content-addressed source reference and full SHA-256 for a serialized
+/// plan context. The reference fits the existing read_source schema.
+pub fn coordinator_context_source(body: &[u8]) -> (String, String) {
+    worker_source("plan-context", body)
+}
+
+pub fn execution_objective_source(objective: &str) -> (String, String) {
+    worker_source("plan-objective", objective.as_bytes())
+}
+
+pub fn competency_reason_source(reason: &str) -> (String, String) {
+    worker_source("plan-competency", reason.as_bytes())
+}
+
+pub fn paged_execution_objective(objective: &str) -> Option<Value> {
+    paged_worker_text(objective, execution_objective_source)
+}
+
+fn paged_worker_text(text: &str, source: fn(&str) -> (String, String)) -> Option<Value> {
+    const INLINE_TEXT_BYTES: usize = 4_000;
+    if text.len() <= INLINE_TEXT_BYTES && json!(text).to_string().len() <= INLINE_TEXT_BYTES {
+        return None;
+    }
+    let (source_ref, sha256) = source(text);
+    Some(json!({
+        "source_ref":source_ref,
+        "sha256":sha256,
+        "size_bytes":text.len(),
+        "guidance":"Read the exact text with read_source. Start at offset 0, follow next_offset until null, and decode each chunk according to its encoding.",
+    }))
+}
+
+fn coordinator_context(plan_node: &Value) -> Option<Value> {
+    let context = plan_node.get("context").filter(|c| c.is_object())?;
+    let body = context.to_string();
+    if body.len() <= INLINE_CONTEXT_BYTES {
+        return crate::plan_context::brief(plan_node);
+    }
+    let (source_ref, sha256) = coordinator_context_source(body.as_bytes());
+    Some(json!({
+        "from":"coordinator",
+        "source_ref":source_ref,
+        "sha256":sha256,
+        "size_bytes":body.len(),
+        "guidance":"Before working from this context, read its full JSON with read_source. Start at offset 0, follow next_offset until null, and decode each chunk according to its encoding. The node scope still decides what you may change.",
+    }))
+}
 
 /// Hold an execution brief to [`BRIEF_CHARS`] where the reference material allows.
 /// Reduced parts become ids and counts, and `brief_budget` records
@@ -1126,9 +1184,15 @@ pub fn extras(
         "report":skeleton(role, stage),"user_question_language":"en"});
     if stage != "review" {
         if let Some(plan) = crate::lifecycle::plan::plan_in_force(db, task)? {
-            if let Some(choice) = crate::lifecycle::plan::competency_decision(
+            if let Some(mut choice) = crate::lifecycle::plan::competency_decision(
                 &crate::lifecycle::plan::node_routing(&plan, node),
             ) {
+                if let Some(source) = choice["base_sufficiency_reason"]
+                    .as_str()
+                    .and_then(|reason| paged_worker_text(reason, competency_reason_source))
+                {
+                    choice["base_sufficiency_reason"] = source;
+                }
                 v["competency_decision"] = choice;
             }
             if plan["tasks"].as_array().is_some_and(|tasks| {
@@ -1150,7 +1214,7 @@ pub fn extras(
             if let Some(context) = plan["tasks"]
                 .as_array()
                 .and_then(|tasks| tasks.iter().find(|n| n["id"] == node))
-                .and_then(crate::plan_context::brief)
+                .and_then(coordinator_context)
             {
                 v["coordinator_context"] = context;
             }
@@ -1219,6 +1283,46 @@ pub fn extras(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_coordinator_context_has_one_source_in_a_bounded_brief() {
+        let node = json!({"context":{
+            "files":[{"path":"src/lib.rs","why":"W".repeat(12_000)}],
+            "facts":vec!["small fact"; 2000],
+            "decisions":["🧪".repeat(20_000)],
+            "avoid":["ignored/"],
+        }});
+        let context = coordinator_context(&node).unwrap();
+        let body = node["context"].to_string();
+        let (reference, digest) = coordinator_context_source(body.as_bytes());
+        assert_eq!(context["source_ref"], reference);
+        assert!(reference.len() <= 64);
+        assert_eq!(context["sha256"], digest);
+        assert_eq!(context["size_bytes"], body.len());
+        assert!(context["guidance"]
+            .as_str()
+            .unwrap()
+            .contains("next_offset"));
+        assert!(context.to_string().len() < BRIEF_CHARS);
+
+        let node = json!({"context":{"facts":["still inline"]}});
+        let context = coordinator_context(&node).unwrap();
+        assert_eq!(context["facts"][0], "still inline");
+        assert!(context.get("source_ref").is_none());
+    }
+
+    #[test]
+    fn long_execution_objective_is_paged() {
+        let objective = "objective 🧪".repeat(4_000);
+        let source = paged_execution_objective(&objective).unwrap();
+        let (reference, digest) = execution_objective_source(&objective);
+        assert_eq!(source["source_ref"], reference);
+        assert_eq!(source["sha256"], digest);
+        assert_eq!(source["size_bytes"], objective.len());
+        assert!(source.to_string().len() < BRIEF_CHARS);
+        assert!(paged_execution_objective("Short objective.").is_none());
+    }
+
     #[test]
     fn objective_citations_keep_owner_text_and_explain_channel_scope() {
         for objective in [

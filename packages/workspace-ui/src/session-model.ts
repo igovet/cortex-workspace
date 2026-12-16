@@ -1,6 +1,6 @@
 import { sessionInState, acceptedVersionSuffix, automaticQueueOf, readableCheckReason, ACCESS_MODES, effortLabel, emptySession, engineLabel, isAnswered, isOpen, LANGUAGES, machineDefaults } from "@cortex/workspace-domain";
 import type { Check, Decision, EngineKey, Machine, Message, SessionOptions, TaskSession, TaskSettings, TimelineEntry, Worker, WorkerRoute, WorkerStatus } from "@cortex/workspace-domain";
-import { automaticAcceptanceHold, automaticStaleResultHold, finishHandoff, staleResult, clock, interruptedTurn, ownerHold, currentModelId, plainChoice, readyLabel, readyStep, replanStopping, sameBranch, type TaskView, type WorkspaceIndex } from "./selectors";
+import { EXTERNAL_STOP_LABEL, externalExitPending as taskExternalExitPending, stoppingForExternalClose, automaticAcceptanceHold, automaticStaleResultHold, finishHandoff, staleResult, clock, interruptedTurn, ownerHold, currentModelId, plainChoice, readyLabel, readyStep, replanStopping, sameBranch, type TaskView, type WorkspaceIndex } from "./selectors";
 import { inTask, plainReason, resourceWaitLabel, STATUS_SETTINGS_PAGE } from "./status-text";
 import { workspaceCopy } from "./copy";
 
@@ -39,6 +39,8 @@ export function workerState(w: Worker, withoutWait = false): Face {
   if (w.externalWait?.open && (w.status === "working" || w.status === "unknown") && !w.stale && !w.superseded && w.replacedIn === undefined)
     return { label: w.externalWait.historical ? "Last recorded external wait" : "Waiting for external job", tone: "st-idle", icon: "hourglass" };
   if (w.status === "cancelled" && w.stopping) return { label: "Stopping…", tone: "st-warn", icon: "loader", spin: true };
+  if (w.status === "cancelled" && w.endedReason === "stopped_by_owner")
+    return { label: "Stopped by you", tone: "st-idle", icon: "pause" };
   if (w.status === "cancelled" && w.endedReason === "stopped_by_coordinator")
     return w.stopUnconfirmed ? { label: "Stop not confirmed", tone: "st-warn", icon: "help" }
       : { label: "Stopped by coordinator", tone: "st-idle", icon: "x-circle" };
@@ -127,6 +129,7 @@ function composerMode(v: TaskView): ComposerMode {
   if (v.task.archive || v.column === "archive") return "archived";
   if (v.machine.connection !== "connected") return "offline";
   if (v.unknown && v.task.status !== "stopping") return "unconfirmed";
+  if (stoppingForExternalClose(v.task)) return "paused";
   if (v.ownerDecision) return "live";
   if (v.automaticFact && (v.task.status !== "working" || v.task.observedPhase === "recovery")) return "automatic";
   switch (v.task.status) {
@@ -182,14 +185,14 @@ export const stoppedAt = (m: SessionModel) => {
 
 /** Whether work is going on right now: the task runs or a worker still does. A task that waits for an answer with nothing
  *  running is waiting for the owner, and says so wherever its state shows, never "Working". */
-export const workingNow = (m: SessionModel) => m.running.length > 0 || (m.view.task.status === "working" && !m.view.waitFact);
+export const workingNow = (m: SessionModel) => m.running.length > 0
+  || (m.view.task.status === "working" && (!m.view.waitFact || m.view.waitFact.workContinues === true));
 
 /** Observed runtime phases in which an actor (coordinator, worker, independent reviewer, verification) is doing work. */
 const ACTIVE_PHASES = new Set(["planning", "execution", "review", "verification", "finalizing"]);
 const NOT_RUNNING = new Set<string>(["draft", "done", "closed_unverified", "paused", "stopping", "failed", "cancelled"]);
 /** Whether a live actor works right now, from any fact: a running worker, a working task, or the runtime's newer observed
- *  active phase (a later snapshot than the status or the hold that still says waiting). A wait or hold banner at the bottom
- *  of the conversation must never show while this is true; the strip says who works instead. */
+ *  active phase (a later snapshot than the status or the hold that still says waiting). A step can wait while another actor works. */
 export const actorWorking = (m: SessionModel) => !m.view.unknown && !m.view.task.archive && (workingNow(m)
   || (m.view.task.process === "live" && !!m.view.task.observedPhase && ACTIVE_PHASES.has(m.view.task.observedPhase)
     && !NOT_RUNNING.has(m.view.task.status) && !m.view.waitFact));
@@ -249,10 +252,14 @@ function chipOf(m: SessionModel): Chip {
   // A replan waiting for a worker it cancelled: the plan is changing, nothing is working and nothing waits for the owner.
   if (m.view.unknown && replanStopping(task)) return { icon: "loader", tone: "st-warn", spin: true, text: "Changing the plan" };
   if (m.view.unknown && task.status !== "stopping") return { icon: "alert", tone: "st-idle", text: m.mode === "unconfirmed" ? "Not confirmed" : m.view.fact.text };
+  if (stoppingForExternalClose(task)) return { icon: "loader", tone: "st-warn", spin: true, text: EXTERNAL_STOP_LABEL };
   if (m.view.ownerDecision) return { icon: m.view.fact.icon ?? "question", tone: "st-warn", text: "Needs you" };
   if (ownerHold(m.view)?.code === "task_effects_unsettled" && ownerHold(m.view)?.nextActor === "owner")
     return { icon: "alert", tone: "st-warn", text: "Needs you" };
   if (m.view.ownerIntegration) return { icon: "merge", tone: "st-warn", text: "Needs you", next: "Confirm integration" };
+  if (m.view.waitFact?.scheduling) return m.view.waitFact.workContinues
+    ? { icon: "loader", tone: "st-run", spin: true, text: "Working" }
+    : { icon: "hourglass", tone: "st-warn", text: "Waiting" };
   if (m.view.waitFact) return { ...m.view.waitFact, icon: "hourglass" };
   if (m.view.automaticFact) return { ...m.view.automaticFact, icon: m.view.automaticFact.icon ?? "hourglass" };
   // The task delivered its answer and stays open: nothing runs, and the owner's next message continues it.
@@ -455,12 +462,15 @@ export function unconfirmedState(m: SessionModel): UnconfirmedState | null {
 export const closeBlocked = (m: SessionModel) =>
   m.mode === "stopping" ? "Available once every worker is confirmed as stopped"
     : m.mode === "offline" || (m.mode === "unconfirmed" && !unconfirmedState(m)?.closable) ? "Unavailable until this task's state is confirmed"
+    : stoppingForExternalClose(m.view.task) ? EXTERNAL_STOP_LABEL
     : m.mode === "archived" ? "Restore the task first"
     : m.mode === "closed" ? "This task is already closed" : m.view.task.integration?.method === "squash" ? "This task is already merged"
     : m.view.task.conflict !== "none" ? "A merge is in progress. Abort it first" : null;
 
 export const EXTERNAL_DONE_LABEL = "Done outside the app…";
-export const externalExitPending = (v: TaskView) => !!v.task.warnings?.includes("external_close_waiting_for_exit");
+export const externalExitPending = (v: TaskView) => taskExternalExitPending(v.task);
+export const externalExitDetail = (v: TaskView) => v.task.issue
+  ? `Waiting for ${v.task.issue} to stop.` : "Waiting for the task’s processes to stop.";
 export const pausedExternalClose = (v: TaskView) => v.task.status === "paused" && !v.task.automaticContinuation?.pause || externalExitPending(v);
 export const offersExternalDone = (v: TaskView) => !v.unknown && v.task.status !== "done" && v.column !== "closed_unverified";
 export const externalDoneBlocked = (m: SessionModel) =>
@@ -507,8 +517,7 @@ export function resumeState(v: TaskView): ResumeState | null {
   const t = v.task, mode = composerMode(v), warnings = t.warnings ?? [];
   if (mode === "archived") return null;
   if (mode === "offline") return { kind: "unknown", action: null, text: "Machine disconnected", why: NOT_CONFIRMED };
-  if (externalExitPending(v)) return { kind: "evidence", action: null, text: "Waiting for exit evidence",
-    why: t.issue ? `Waiting for confirmed exit of ${t.issue}.` : "Wait for the runtime to confirm the process exit." };
+  if (externalExitPending(v)) return { kind: "evidence", action: null, text: EXTERNAL_STOP_LABEL, why: EXTERNAL_STOP_LABEL };
   if (mode === "stopping") return { kind: "evidence", action: null, text: "Stopping", why: "Available once every worker is confirmed as stopped" };
   if (warnings.includes("process_exit_unconfirmed")) return { kind: "evidence", action: null, text: "Waiting for exit evidence",
     why: "A process of this task did not confirm that it stopped. Nothing can resume or continue while that is unknown; the service checks it again the next time it starts." };

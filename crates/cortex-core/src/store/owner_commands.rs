@@ -116,6 +116,15 @@ impl Command {
                 },
             )
         } else {
+            if store.commit_file_draft(
+                &self.project,
+                &self.actor,
+                &self.request,
+                &self.receipt,
+                &self.task,
+            )? {
+                return Ok(());
+            }
             let reply = workspace::materialize_owner_draft(
                 store,
                 &self.project,
@@ -323,7 +332,7 @@ pub(super) fn draft(
     request: &Value,
     registered: impl FnOnce(&str),
 ) -> CoreResult<Value> {
-    if !store.read_lane {
+    if !store.read_lane && CLAIM.with_borrow(Option::is_none) {
         return Ok(workspace::create_draft(store, project, actor, request)?.receipt);
     }
     let order = claim(store, None)?;
@@ -359,37 +368,21 @@ pub(super) fn draft(
 /// Acquire before beginning the board snapshot. Publication only needs an
 /// exclusive pin for retiring a file, after its SQL transaction has committed.
 pub fn pin(store: &Store) -> CoreResult<Option<AccessLock>> {
-    let dir = store.key().directory().join(DIR);
-    if !dir.try_exists()? {
-        return Ok(None);
-    }
-    locks::private_directory(&dir, false)?;
-    Ok(Some(AccessLock::acquire(
-        &dir.join(PIN),
-        false,
-        false,
-        WAIT,
-    )?))
+    pin_at(&store.key().directory().join(DIR))
 }
-pub fn pending_drafts(
-    db: &rusqlite::Connection,
+
+/// Collect display headers before acquiring the committed board snapshot.
+pub(crate) fn draft_headers(
+    root: &Path,
     project: &str,
     actor: &str,
     checkout: &Path,
 ) -> CoreResult<Vec<DraftDisplay>> {
-    use rusqlite::OptionalExtension;
-    let Some(root) = journal::directory(db) else {
-        return Ok(Vec::new());
-    };
     let dir = root.join(DIR);
     if !dir.try_exists()? {
         return Ok(Vec::new());
     }
     locks::private_directory(&dir, false)?;
-    let mut receipt = db.prepare(
-        "SELECT receipt_json FROM workspace_requests WHERE project_id=? AND actor_id=? AND request_id=? AND operation='tasks.create'",
-    )?;
-    let mut task = db.prepare("SELECT project_id FROM workspace_tasks WHERE task_id=?")?;
     let mut ids = std::collections::BTreeSet::new();
     let mut rows = Vec::new();
     for entry in fs::read_dir(&dir)? {
@@ -407,6 +400,114 @@ pub fn pending_drafts(
         if !ids.insert(draft.id.clone()) {
             return Err(INVALID);
         }
+        rows.push(draft);
+    }
+    rows.sort_unstable_by_key(|draft| draft.order);
+    Ok(rows)
+}
+
+pub(crate) fn validate_draft_receipt(draft: &DraftDisplay, receipt: &str) -> CoreResult<()> {
+    let receipt: Value = serde_json::from_str(receipt)?;
+    if receipt["target"] != draft.id
+        || receipt["recordedAt"] != draft.created_at
+        || receipt["outcome"] != "recorded"
+    {
+        return Err(INVALID);
+    }
+    Ok(())
+}
+
+fn pin_at(dir: &Path) -> CoreResult<Option<AccessLock>> {
+    if !dir.try_exists()? {
+        return Ok(None);
+    }
+    locks::private_directory(dir, false)?;
+    Ok(Some(AccessLock::acquire(
+        &dir.join(PIN),
+        false,
+        false,
+        WAIT,
+    )?))
+}
+/// Independent Dev evidence. A legacy store still requires its original reader.
+/// Pin the command before sampling the committed log, so a transfer from the
+/// command directory to the project log cannot lose the draft in between.
+pub fn verify_file_draft(key: super::ProjectKey, expected: &Path, task: &str) -> CoreResult<bool> {
+    if key.channel() != super::StoreChannel::Dev || key.checkout_root() != key.root() {
+        return refuse("isolated_dev_store_required");
+    }
+    let selector = Store::open_selector(
+        key,
+        super::OpenMode::LiveReadOnly,
+        super::READ_ACCESS_WAIT,
+        WAIT,
+    )?;
+    if selector.key.directory() != expected {
+        return refuse("isolated_dev_store_required");
+    }
+    if selector.version != super::file_state::VERSION {
+        return Ok(false);
+    }
+    let checkout = selector
+        .key
+        .root()
+        .to_str()
+        .ok_or(CoreError::Refused("invalid_project"))?;
+    let dir = expected.join(DIR);
+    let _pin = pin_at(&dir)?;
+    let mut pending = None;
+    if _pin.is_some() {
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            if !entry.file_name().as_encoded_bytes().starts_with(b"draft-") {
+                continue;
+            }
+            let file = entry.path();
+            if draft_display::open(&file)?.id == task {
+                let command = load(&file)?;
+                if command.checkout != selector.key.root()
+                    || command.task != task
+                    || pending.replace(command).is_some()
+                {
+                    return Err(INVALID);
+                }
+            }
+        }
+    }
+    let identity = pending
+        .as_ref()
+        .map(|command| -> CoreResult<_> {
+            Ok((
+                command.project.as_str(),
+                command.actor.as_str(),
+                command.request["requestId"].as_str().ok_or(INVALID)?,
+                command.created_at()?,
+            ))
+        })
+        .transpose()?;
+    let id = super::file_state::generation(&selector.db)?;
+    match super::file_state::materialized_draft(expected, &id, checkout, task, identity)? {
+        Some(true) => Ok(true),
+        Some(false) => refuse("not_a_draft"),
+        None => refuse("draft_not_observed"),
+    }
+}
+pub fn pending_drafts(
+    db: &rusqlite::Connection,
+    project: &str,
+    actor: &str,
+    checkout: &Path,
+) -> CoreResult<Vec<DraftDisplay>> {
+    use rusqlite::OptionalExtension;
+    let Some(root) = journal::directory(db) else {
+        return Ok(Vec::new());
+    };
+    let mut receipt = db.prepare(
+        "SELECT receipt_json FROM workspace_requests WHERE project_id=? AND actor_id=? AND request_id=? AND operation='tasks.create'",
+    )?;
+    let mut task = db.prepare("SELECT project_id FROM workspace_tasks WHERE task_id=?")?;
+    let mut rows = Vec::new();
+    for draft in draft_headers(&root, project, actor, checkout)? {
         let materialized: Option<String> = task.query_row([&draft.id], |r| r.get(0)).optional()?;
         match materialized.as_deref() {
             Some(owner) if owner == project => continue,
@@ -417,19 +518,12 @@ pub fn pending_drafts(
             .query_row((project, actor, &draft.request_id), |r| r.get(0))
             .optional()?;
         if let Some(settled) = settled {
-            let settled: Value = serde_json::from_str(&settled)?;
-            if settled["target"] != draft.id
-                || settled["recordedAt"] != draft.created_at
-                || settled["outcome"] != "recorded"
-            {
-                return Err(INVALID);
-            }
+            validate_draft_receipt(&draft, &settled)?;
             // The SQL receipt remains authoritative after a task is purged.
             continue;
         }
         rows.push(draft);
     }
-    rows.sort_unstable_by_key(|draft| draft.order);
     Ok(rows)
 }
 

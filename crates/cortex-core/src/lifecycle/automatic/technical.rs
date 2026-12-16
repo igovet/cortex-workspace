@@ -305,6 +305,13 @@ pub fn admit_consultation_tx(
         return Ok(ConsultationAdmission::Gone);
     };
     super::require_processes_gone(db, task)?;
+    // A command may still be running. Other uncertain effects can be handed to
+    // this decision-only consultation, then reconciled before any strategy runs.
+    if super::effects::assess(db, task, super::effects::Purpose::CommandSettlement)?
+        == super::effects::Verdict::Blocked
+    {
+        return Ok(ConsultationAdmission::Waiting);
+    }
     let state = &owed.evidence["technical_consultation"];
     if let Some(admission) = state["active"].as_i64() {
         return Ok(ConsultationAdmission::Interrupted(admission));
@@ -777,7 +784,7 @@ fn settle_consultation_tx(
             details["strategy"] = json!(strategy);
             details["instruction"] = json!(super::strategy_instruction(strategy));
             if details["strategy_owner"] == "coordinator" {
-                details["switch_coordinator"] = json!(strategy == "reassign");
+                details["switch_coordinator"] = json!(false);
                 event_tx(
                     db,
                     task,

@@ -1,9 +1,5 @@
-//! Why a worker attempt ended decides its retry: infrastructure never escalates,
-//! never takes a rung and never stops on `worker_retry_limit`; a turn the model
-//! ended after refused results is its own quality. Earlier-revision failed checks
-//! are superseded by the same intent or disclosed after one continuation. Shapes
-//! are copied from owner stores (Youtube_Channels t_f2c20f98e1da, cortex
-//! t_5f5112ca685d, Case_Unsealed t_476724b85809); no store is read here.
+//! Worker endings preserve the exact failed attempts and existing evidence for
+//! coordinator recovery. Capacity admission retains its runtime backoff.
 mod support;
 use cortex_core::{
     lifecycle::{automatic, event_tx, repair_checks, TaskMachine},
@@ -82,12 +78,8 @@ fn events(s: &Store, kind: &str) -> Vec<Value> {
     .collect()
 }
 
-/// Youtube t_f2c20 24210-24214: a `_review_1` reviewer was refused twice with
-/// `review_file_coverage_required`, ended its turn (`end_turn`) and the retry was
-/// classed `worker_lost` (24214) — an infrastructure retry for the model's own
-/// failure to submit. It is `result_refused` now: a quality retry that escalates.
 #[test]
-fn a_turn_ended_after_refused_results_is_a_quality_retry() {
+fn a_turn_ended_after_refused_results_requires_coordinator_recovery() {
     let (_p, s) = setup(2);
     let a = "542ea56a3a11fe8e600017059a2630fa66e18744ade274d1ff7cd7499f15fa97";
     let x = "xa_fd437a75582043149d2e15d9a553214e";
@@ -106,23 +98,125 @@ fn a_turn_ended_after_refused_results_is_a_quality_retry() {
     })
     .unwrap();
     retry(&s, a, x, 1795214029.1236641).unwrap();
-    let retried = events(&s, "ASSIGNMENT_RETRIED").pop().unwrap();
-    assert_eq!(retried["failure_class"], "result_refused");
-    assert!(retried["failed_at"].is_null(), "{retried}");
+    let failure = events(&s, "WORKER_FAILED").pop().unwrap();
+    assert_eq!(failure["failure_class"], "result_refused");
+    assert_eq!(failure["coordinator_recovery"], true);
     assert_eq!(
-        retried["ending"]["last_refusal"],
+        failure["ending"]["last_refusal"],
         "review_file_coverage_required"
     );
     assert_eq!(events(&s, "ATTEMPT_ENDED").len(), 1);
-    // A quality retry escalates the next dispatch of the node.
-    assert!(s
+    assert!(events(&s, "ASSIGNMENT_RETRIED").is_empty());
+    assert!(!s
         .read(|db| automatic::node_escalated(db, "t", "_review_1", 2))
         .unwrap());
 }
 
+#[test]
+fn owner_paused_review_reaches_coordinator_with_its_exact_ending() {
+    use cortex_core::{lifecycle::{completion, domain, execution}, ownership::OwnerEpoch, scheduler, TaskState};
+
+    let (_p, store) = setup(2);
+    let owner = OwnerEpoch { owner: "owner".into(), epoch: 1 };
+    let ending = json!({"origin":"owner","owner_paused":true});
+    store.write(|db| {
+        for _ in 0..cortex_core::lifecycle::MAX_AUTONOMOUS_COORDINATOR_RETURNS {
+            event_tx(db, "t", "RETURNED_TO_COORDINATOR", json!({"reason":"worker_failed"}))?;
+        }
+        running(db, 2, "_review_1", "ar", "xr", "cr")?;
+        db.execute("INSERT INTO runtime_nodes VALUES ('t',2,'_review_2','worker-code-reviewer','Review','[]','[]','review','completed','other','{}')", [])?;
+        for node in ["_review_1", "_review_2"] {
+            event_tx(db, "t", "REVIEW_RERUN", json!({"revision":2,"rerun":node,"slice_group":"_review_1@2"}))?;
+        }
+        // A late record for the same node name on a superseded revision
+        // must not hide the interrupted member of the current review.
+        event_tx(db, "t", "REVIEW_RERUN", json!({"revision":1,"rerun":"_review_2","slice_group":"old@1"}))?;
+        record_attempt_ending_tx(db, "t", "ar", "xr", "native_task_interrupted", "owner_paused", &ending)?;
+        execution::advance_tx(&store, db, "t", &owner, &scheduler::policy::NativePolicy::default(),
+            RetryWindow::default, execution::Observation {
+                state: TaskState::Reviewing, revision: 2, checkout_wait: false, checkout_busy: false,
+                defer_read_only: false, write_baseline: false, observe_execution: false,
+                failed_through: 0, e: &completion::EvidenceSnapshot::default(), baseline_manifest: None,
+            })?;
+        assert_eq!(domain::task_tx(db, "t")?, (TaskState::Recovering, 2));
+        assert_eq!(lineage_infrastructure_retries(db, "t", "_review_1")?, 0);
+        let unfinished: bool = db.query_row("SELECT status='failed' AND result_json IS NULL
+            FROM runtime_nodes WHERE assignment_ref='ar'", [], |row| row.get(0))?;
+        assert!(unfinished);
+        Ok(())
+    }).unwrap();
+    let failure = events(&store, "WORKER_FAILED").pop().unwrap();
+    assert_eq!(failure["reason"], "owner_paused");
+    assert_eq!(failure["ending"], ending);
+    let returned = events(&store, "RETURNED_TO_COORDINATOR").pop().unwrap();
+    assert_eq!(returned["reason"], "owner_paused");
+    assert_eq!(returned["handoff"]["assignment_ref"], "ar");
+    assert_eq!(returned["worker_ending"]["attempt_id"], "xr");
+    assert!(events(&store, "ASSIGNMENT_RETRIED").is_empty());
+}
+
+#[test]
+fn legacy_interruption_before_first_delivery_is_bound_to_the_paused_attempt() {
+    for case in ["owner", "late", "wrong_channel", "wrong_assignment", "runtime"] {
+        let (_project, store) = setup(2);
+        store.write(|db| {
+            running(db, 2, "work", "a", "x", "channel")?;
+            event_tx(db, "t", "NATIVE_SESSION_CONFIGURED", json!({
+                "assignment":if case=="wrong_assignment" {"other"} else {"a"},
+                "channel_id":if case=="wrong_channel" {"other"} else {"channel"}
+            }))?;
+            event_tx(db, "t", "NATIVE_WORKER_BRIEF_RETAINED", json!({"brief":{"assignment_ref":"a"}}))?;
+            let pause = |db: &Transaction<'_>| event_tx(db, "t", "OWNER_TASK_PAUSED",
+                json!({"initiator":if case=="runtime" {"runtime"} else {"owner"}}));
+            if case != "late" { pause(db)?; }
+            assert_eq!(owner_pause_during_attempt(db,"t","x")?.is_some(), case=="owner");
+            record_attempt_ending_tx(db,"t","a","x","native_task_interrupted","runtime_restart",
+                &json!({"origin":"runtime","owner_paused":false}))?;
+            if case=="late" { pause(db)?; }
+            Ok(())
+        }).unwrap();
+        retry(&store,"a","x",1.).unwrap();
+        let failure = events(&store,"WORKER_FAILED").pop().unwrap();
+        let class = if case=="owner" {"owner_paused"} else {"runtime_restart"};
+        assert_eq!(failure["reason"],class,"{case}");
+        assert_eq!(failure["failure_class"],class,"{case}");
+        assert_eq!(failure["ending"]["owner_paused"],case=="owner","{case}");
+        assert_eq!(events(&store,"ATTEMPT_ENDED")[0]["failure_class"],"runtime_restart");
+        assert!(events(&store,"ASSIGNMENT_RETRIED").is_empty());
+        assert_eq!(store.read(|db| lineage_infrastructure_retries(db,"t","work")).unwrap(),0);
+    }
+}
+
+#[test]
+fn legacy_retired_claim_hands_the_coordinator_the_ordered_owner_pause() {
+    use cortex_core::{lifecycle::{completion, execution}, ownership::OwnerEpoch, scheduler, TaskState};
+    let (_project,store) = setup(2);
+    store.write(|db| {
+        running(db,2,"_review_1","a","x","channel")?;
+        event_tx(db,"t","REVIEW_RERUN",json!({"revision":2,"rerun":"_review_1","slice_group":"_review_1@2"}))?;
+        event_tx(db,"t","NATIVE_SESSION_CONFIGURED",json!({"channel_id":"channel","assignment":"a"}))?;
+        let pause = event_tx(db,"t","OWNER_TASK_PAUSED",json!({"initiator":"owner"}))?;
+        record_attempt_ending_tx(db,"t","a","x","native_task_interrupted","runtime_restart",&json!({"origin":"runtime","owner_paused":false}))?;
+        db.execute("UPDATE runtime_nodes SET status='failed' WHERE assignment_ref='a'",[])?;
+        event_tx(db,"t","WORKER_FAILED",json!({"revision":2,"node":"_review_1","assignment_ref":"a",
+            "attempt_id":"x","cause":"native_task_interrupted","reason":"worker_attempt_lost",
+            "failure_class":"runtime_restart","ending":{"origin":"runtime","owner_paused":false},"coordinator_recovery":true}))?;
+        execution::advance_tx(&store,db,"t",&OwnerEpoch{owner:"owner".into(),epoch:1},&scheduler::policy::NativePolicy::default(),
+            RetryWindow::default,execution::Observation{state:TaskState::Reviewing,revision:2,checkout_wait:false,checkout_busy:false,
+                defer_read_only:false,write_baseline:false,observe_execution:false,failed_through:0,
+                e:&completion::EvidenceSnapshot::default(),baseline_manifest:None})?;
+        let handoff:String=db.query_row("SELECT payload_json FROM runtime_events WHERE task_id='t' AND type='RETURNED_TO_COORDINATOR'",[],|r|r.get(0))?;
+        let handoff:Value=serde_json::from_str(&handoff)?;
+        assert_eq!(handoff["reason"],"owner_paused");
+        assert_eq!(handoff["worker_ending"]["ending"]["pause_attribution"]["owner_pause_event"],pause);
+        Ok(())
+    }).unwrap();
+    assert_eq!(events(&store,"WORKER_FAILED")[0]["reason"],"worker_attempt_lost");
+    assert!(events(&store,"ASSIGNMENT_RETRIED").is_empty());
+}
+
 /// A native authority loss is a route outage, not an ordinary transport loss.
-/// The next resolver pass must receive exact connection evidence so it can move
-/// the assignment to another configured engine.
+/// Retain the exact connection observation for the coordinator.
 #[test]
 fn an_expired_native_login_publishes_route_unavailable_for_the_next_dispatch() {
     let (_p, s) = setup(2);
@@ -161,22 +255,23 @@ fn an_expired_native_login_publishes_route_unavailable_for_the_next_dispatch() {
     assert!(unavailable[0]["model"].is_null());
     assert_eq!(unavailable[0]["observed_model"], "sonnet");
     assert_eq!(unavailable[0]["reason"], "engine_authentication_required");
-    let retry_event = events(&s, "ASSIGNMENT_RETRIED").pop().unwrap();
-    assert_eq!(retry_event["failure_class"], "authorization_loss");
-    assert_eq!(retry_event["auth_retry"], true);
+    let failure = events(&s, "WORKER_FAILED").pop().unwrap();
+    assert_eq!(failure["failure_class"], "authorization_loss");
+    assert!(events(&s, "ASSIGNMENT_RETRIED").is_empty());
 }
 
-/// Youtube t_f2c20 24224-24228: the runtime cancelled an `execute` permission under
-/// the read-only rule and the reviewer's process vanished without ending its turn.
-/// That is infrastructure (`worker_lost`): retried on the runtime's backoff, never
-/// escalated, with the observed end kept on the retry.
 #[test]
-fn a_vanished_process_is_an_infrastructure_retry_with_its_end_recorded() {
+fn a_vanished_process_keeps_its_ending_and_finished_sibling() {
     let (_p, s) = setup(2);
     let a = "a2f4badfdb49546779365b67c067bf45dd321b0f9466191e373c57f0995f589e";
     let x = "xa_b02583faf8514a8db8947b1140c114c1";
     s.write(|db| {
         running(db, 2, "_review_1", a, x, "ch_e143d2901979")?;
+        db.execute(
+            "INSERT INTO runtime_nodes(task_id,revision,node_id,role,objective,dependencies_json,scope_json,stage,status,result_json)
+             VALUES ('t',2,'independent','worker-explorer','inspect','[]','[]','execution','completed',?)",
+            [r#"{"status":"completed"}"#],
+        )?;
         event_tx(db,"t","NATIVE_PERMISSION_DECIDED",json!({"channel_id":"ch_e143d2901979","decider":"runtime",
             "outcome":{"optionId":"cancel","outcome":"selected"},"rule":"read_only","turn_generation":4}))?;
         record_attempt_ending_tx(db,"t",a,x,"process_exited","worker_lost",
@@ -186,136 +281,57 @@ fn a_vanished_process_is_an_infrastructure_retry_with_its_end_recorded() {
     })
     .unwrap();
     retry(&s, a, x, 1795214120.05599).unwrap();
-    let retried = events(&s, "ASSIGNMENT_RETRIED").pop().unwrap();
-    assert_eq!(retried["failure_class"], "worker_lost");
-    assert_eq!(retried["ending"]["runtime_cancel"], "read_only_permission");
-    assert_eq!(retried["ending"]["exit"], "signal:9");
-    assert!(retried["retry_not_before"].as_f64().unwrap() > 1795214120.05599);
-    assert!(!s
-        .read(|db| automatic::node_escalated(db, "t", "_review_1", 2))
-        .unwrap());
-}
-
-/// Youtube t_f2c20 24465-24577: `_review_2` lost its session four times within ten
-/// minutes, then the windowed retry refused (`worker_retry_limit`, 24577) and the
-/// task took a ladder rung. Losses are now bounded per node lineage across plan
-/// revisions (6), and exhaustion is an infrastructure wait: never a refusal.
-#[test]
-fn infrastructure_exhaustion_is_a_wait_never_a_retry_limit() {
-    let (_p, s) = setup(3);
-    // Four losses of `_review_2` in revision 2 and two of its fix review in revision 3.
-    s.write(|db| {
-        for (i, (node, revision, at)) in [
-            ("_review_2", 2, 1795214807.3826146),
-            ("_review_2", 2, 1795214949.1407216),
-            ("_review_2", 2, 1795215043.3237944),
-            ("_review_2", 2, 1795215177.9177341),
-            ("_fix_1__review_2", 3, 1795216000.0),
-            ("_fix_1__review_2", 3, 1795216100.0),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            event_tx(db,"t","ASSIGNMENT_RETRIED",json!({"failed_at":at,"failure_class":"worker_lost","infrastructure_retry":i+1,
-                "node":node,"observed_session":"absent","previous_assignment":format!("lost-{i}"),"retry":i+1,
-                "retry_not_before":at+5.0,"revision":revision}))?;
-        }
-        // An owner pause and a restart are not losses of the node.
-        event_tx(db,"t","ASSIGNMENT_RETRIED",json!({"failed_at":1795216150.0,"failure_class":"owner_paused","node":"_review_2","revision":3}))?;
-        event_tx(db,"t","ASSIGNMENT_RETRIED",json!({"failed_at":1795216160.0,"failure_class":"runtime_restart","node":"_review_2","revision":3}))?;
-        running(db, 3, "_review_2", "a7", "x7", "c7")?;
-        Ok(())
-    })
-    .unwrap();
+    retry(&s, a, x, 1795214121.0).unwrap();
+    let failures = events(&s, "WORKER_FAILED");
+    assert_eq!(failures.len(), 1);
+    let failure = &failures[0];
+    assert_eq!(failure["failure_class"], "worker_lost");
+    assert_eq!(failure["ending"]["runtime_cancel"], "read_only_permission");
+    assert_eq!(failure["ending"]["exit"], "signal:9");
     assert_eq!(
-        s.read(|db| lineage_infrastructure_retries(db, "t", "_fix_2__review_2"))
-            .unwrap(),
-        6
+        failure["retry_basis"]["invalidated_result"]["attempt_id"],
+        x
     );
-    let now = 1795216200.0;
-    retry(&s, "a7", "x7", now).unwrap();
-    let retried = events(&s, "ASSIGNMENT_RETRIED").pop().unwrap();
-    assert_eq!(retried["infrastructure_wait"], true, "{retried}");
-    assert_eq!(
-        retried["retry_not_before"],
-        json!(now + INFRASTRUCTURE_WAIT_FIRST)
-    );
-    let broken = events(&s, "LOOP_BROKEN");
-    assert_eq!(broken.len(), 1);
-    assert_eq!(broken[0]["action"], "infrastructure_wait");
-    assert_eq!(broken[0]["kind"], "worker_lost");
-    // The next loss waits longer and records no second LOOP_BROKEN.
-    s.write(|db| {
-        db.execute(
-            "UPDATE runtime_nodes SET node_id='_review_2_old' WHERE node_id='_review_2'",
+    assert!(events(&s, "ASSIGNMENT_RETRIED").is_empty());
+    s.read(|db| {
+        let (status, assignment): (String, String) = db.query_row(
+            "SELECT status,assignment_ref FROM runtime_nodes WHERE task_id='t' AND node_id='_review_1'",
             [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
-        running(db, 3, "_review_2", "a8", "x8", "c8")
-    })
-    .unwrap();
-    retry(&s, "a8", "x8", now + 400.0).unwrap();
-    let retried = events(&s, "ASSIGNMENT_RETRIED").pop().unwrap();
-    assert_eq!(
-        retried["retry_not_before"],
-        json!(now + 400.0 + 2.0 * INFRASTRUCTURE_WAIT_FIRST)
-    );
-    assert_eq!(events(&s, "LOOP_BROKEN").len(), 1);
-    assert_eq!(infrastructure_wait(10), INFRASTRUCTURE_WAIT_MAX);
+        assert_eq!((status.as_str(), assignment.as_str()), ("failed", a));
+        let result: String = db.query_row(
+            "SELECT result_json FROM runtime_nodes WHERE task_id='t' AND node_id='independent'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(result, r#"{"status":"completed"}"#);
+        Ok(())
+    }).unwrap();
 }
 
-/// A streak of losses longer than the retry window keeps retrying on the longest
-/// ordinary delay (Case_Unsealed t_476724b85809: 11 lost sessions, each window
-/// refusal became a rung).
 #[test]
-fn a_long_streak_inside_the_lineage_budget_keeps_retrying() {
+fn capacity_wait_backoff_never_changes_strategy() {
     let (_p, s) = setup(1);
     s.write(|db| {
-        for (i, at) in [0.0, 300.0, 590.0].into_iter().enumerate() {
-            event_tx(db,"t","ASSIGNMENT_RETRIED",json!({"failed_at":at,"failure_class":"worker_lost","node":"n","revision":1,"retry":i+1}))?;
+        for _ in 0..INFRASTRUCTURE_RETRY_CAP {
+            event_tx(db, "t", "ASSIGNMENT_RETRIED", json!({
+                "node":"n","revision":1,"route_failure":true,"failure_class":"capacity_unavailable"
+            }))?;
         }
-        running(db, 1, "n", "a", "x", "c")
-    })
-    .unwrap();
-    retry(&s, "a", "x", 700.0).unwrap();
-    let retried = events(&s, "ASSIGNMENT_RETRIED").pop().unwrap();
-    assert_eq!(retried["retry_not_before"], json!(760.0));
-    assert!(retried["infrastructure_wait"].is_null());
-}
-
-/// The owner's pause and a runtime restart retry the node at once, uncounted; only a
-/// restart's runtime-settled effects (`settled_by: runtime_reverify`) are carried to
-/// the fresh attempt for re-verification. The same receipt after an ordinary loss
-/// still blocks the retry.
-#[test]
-fn a_restart_retries_at_once_and_carries_effects_to_reverify() {
-    for (class, retried) in [("runtime_restart", true), ("worker_lost", false)] {
-        let (_p, s) = setup(1);
-        s.write(|db| {
-            running(db, 1, "n", "a", "x", "c")?;
-            db.execute("INSERT INTO runtime_requests VALUES ('t','w','c','project_write','digest',?)",
-                [json!({"path":"src/lib.rs","settled":true,"outcome":"unknown","settled_by":"runtime_reverify"}).to_string()])?;
-            record_attempt_ending_tx(db,"t","a","x","service_restarted",class,&json!({"cause":"service_restarted"}))?;
-            Ok(())
-        })
-        .unwrap();
-        let outcome = retry(&s, "a", "x", 50.0);
-        if retried {
-            outcome.unwrap();
-            let r = events(&s, "ASSIGNMENT_RETRIED").pop().unwrap();
-            assert_eq!(r["retry_not_before"], json!(50.0));
-            assert_eq!(r["reverify"][0]["path"], "src/lib.rs");
-            assert_eq!(
-                s.read(|db| lineage_infrastructure_retries(db, "t", "n"))
-                    .unwrap(),
-                0
-            );
-        } else {
-            assert_eq!(
-                outcome.unwrap_err().code(),
-                "lost_worker_action_outcome_unknown"
-            );
-        }
-    }
+        running(db, 1, "n", "a", "x", "c")?;
+        record_attempt_ending_tx(db, "t", "a", "x", "native_capacity_unavailable",
+            "capacity_unavailable", &json!({"cause":"admission"}))?;
+        Ok(())
+    }).unwrap();
+    retry(&s, "a", "x", 50.0).unwrap();
+    let next = events(&s, "ASSIGNMENT_RETRIED").pop().unwrap();
+    assert_eq!(
+        next["retry_not_before"],
+        json!(50.0 + INFRASTRUCTURE_WAIT_FIRST)
+    );
+    assert_eq!(events(&s, CAPACITY_WAIT_DECIDED).len(), 1);
+    assert!(events(&s, "WORKER_FAILED").is_empty());
 }
 
 #[test]
@@ -345,7 +361,7 @@ fn parallel_claim_checks_receipts_after_a_known_exit() {
 }
 
 #[test]
-fn lost_worker_retry_waits_for_outside_effects_and_reverifies_interrupted_writes() {
+fn lost_worker_retains_unknown_effects_for_coordinator_recovery() {
     for operation in ["outside_command", "outside_write"] {
         let (_p, s) = setup(1);
         s.write(|db| {
@@ -369,34 +385,28 @@ fn lost_worker_retry_waits_for_outside_effects_and_reverifies_interrupted_writes
             Ok(())
         })
         .unwrap();
-        assert_eq!(
-            retry(&s, "a", "x", 50.0).unwrap_err().code(),
-            "lost_worker_action_outcome_unknown"
-        );
-        assert!(events(&s, "ASSIGNMENT_RETRIED").is_empty());
-        s.write(|db| {
-            if operation == "outside_command" {
-                db.execute(
-                    "UPDATE runtime_requests SET result_json=? WHERE actor='c' AND request_key='action'",
-                    [json!({"complete":false,"settled":true,"exit_code":1}).to_string()],
-                )?;
-            } else {
-                automatic::settle_unknown_effects_tx(db, "t")?;
-            }
-            Ok(())
-        })
-        .unwrap();
         retry(&s, "a", "x", 50.0).unwrap();
-        let r = events(&s, "ASSIGNMENT_RETRIED").pop().unwrap();
+        assert!(events(&s, "ASSIGNMENT_RETRIED").is_empty());
+        assert_eq!(events(&s, "WORKER_FAILED")[0]["reason"], "runtime_restart");
+        assert_eq!(
+            events(&s, "WORKER_FAILED")[0]["failure_class"],
+            "runtime_restart"
+        );
         if operation == "outside_command" {
-            assert!(r["reverify"].is_null());
-        } else {
             assert_eq!(
-                r["reverify"][0],
-                json!({
-                    "request":"action","actor":"c","operation":"outside_write","path":"src/lib.rs"
-                })
+                s.write(|db| automatic::settle_unknown_effects_tx(db, "t"))
+                    .unwrap_err()
+                    .code(),
+                "native_command_outcome_pending"
             );
+        } else {
+            let uncertainty = s
+                .write(|db| automatic::settle_unknown_effects_tx(db, "t"))
+                .unwrap();
+            assert_eq!(uncertainty[0]["request"], "action");
+            assert_eq!(uncertainty[0]["actor"], "c");
+            assert_eq!(uncertainty[0]["operation"], "outside_write");
+            assert_eq!(uncertainty[0]["path"], "src/lib.rs");
         }
     }
 }

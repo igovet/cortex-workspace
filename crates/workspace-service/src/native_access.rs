@@ -411,13 +411,36 @@ fn reply_wait(wire: Option<&cortex_engine::broker::CommandRequest>) -> std::time
     }
 }
 
+/// Owner approval may have consumed the normal parking margin.
+async fn worker_reply_due(wire: Option<&cortex_engine::broker::CommandRequest>) {
+    let delay = tokio::time::sleep(reply_wait(wire));
+    if let Some(request) =
+        wire.filter(|request| request.remaining() <= cortex_engine::broker::COMMAND_PARK_MARGIN)
+    {
+        tokio::select! {
+            _ = delay => {}
+            _ = request.wait_for_memory_observation() => {}
+        }
+    } else {
+        delay.await;
+    }
+}
+
 /// The call answers pending: a command not yet launched keeps waiting for launch
 /// admission (up to the admission bound) instead of expiring with the call's budget,
 /// and its receipt reaches the worker through the deferred-reply continuation.
-fn park_pending(wire: Option<&cortex_engine::broker::CommandRequest>) {
-    if let Some(wire) = wire {
-        wire.park(crate::native_resources::command_admission_bound());
-    }
+fn park_pending(wire: Option<&cortex_engine::broker::CommandRequest>) -> bool {
+    wire.is_none_or(|wire| wire.park(crate::native_resources::command_admission_bound()))
+}
+
+/// Leave ordinary coordinator calls synchronous. A memory wait can begin at
+/// either admission gate, including after the normal pending reply point.
+async fn coordinator_memory_reply(wire: &cortex_engine::broker::CommandRequest) {
+    wire.wait_for_memory_observation().await;
+    let delay = wire
+        .remaining()
+        .saturating_sub(cortex_engine::broker::COMMAND_PARK_MARGIN);
+    tokio::time::sleep(delay).await;
 }
 
 fn deferred_outside_reply(key: &str) -> Value {
@@ -429,7 +452,7 @@ fn deferred_outside_reply(key: &str) -> Value {
 /// queued for launch admission and runs once admitted.
 fn queued_outside_reply(key: &str) -> Value {
     json!({"state":"pending","launch_state":"queued","complete":false,"settled":false,"request_key":key,
-        "message":"This command is queued for launch admission (host memory or launch contention) and will run when admitted; nothing has run yet and no retry is needed. End your turn when no other work remains; the runtime will deliver its receipt to this assignment."})
+        "message":"This command is queued for launch admission (host memory, CPU or launch contention) and will run when admitted; nothing has run yet and no retry is needed. End your turn when no other work remains; the runtime will deliver its receipt to this assignment."})
 }
 
 fn defer_outside_reply_tx(
@@ -522,21 +545,30 @@ pub(super) fn deferred_outside_receipt(
     let raw: String = db.query_row(
         "SELECT r.result_json FROM runtime_requests r JOIN trusted_channels c
            ON c.task_id=r.task_id AND c.channel_id=r.actor
-         JOIN runtime_nodes n ON n.task_id=c.task_id AND n.assignment_ref=c.assignment_id
+         LEFT JOIN runtime_nodes n ON n.task_id=c.task_id AND n.assignment_ref=c.assignment_id
          WHERE r.task_id=?1 AND r.actor=?2 AND r.request_key=?3 AND r.operation='outside_command'
-           AND c.attempt_id=?4 AND c.revoked_at IS NULL AND n.status='running' AND n.result_json IS NULL
+           AND c.attempt_id=?4 AND c.revoked_at IS NULL
+           AND ((c.role='worker' AND n.status='running' AND n.result_json IS NULL)
+             OR (c.role='coordinator' AND c.assignment_id IS NULL
+               AND EXISTS(SELECT 1 FROM task_owners o WHERE o.task_id=c.task_id AND o.epoch=c.owner_epoch)))
            AND json_extract(r.result_json,'$.origin_attempt')=?4
            AND json_extract(r.result_json,'$.reply_deferred')=1",
         (task, channel, key, attempt), |r| r.get(0),
     ).optional()?.ok_or(CoreError::Refused("outside_reply_binding_lost"))?;
     let value: Value = serde_json::from_str(&raw)?;
     Ok((value["settled"] == true).then(|| {
-        json!({
+        let mut receipt = json!({
             "request_key":key,"tool_call_ref":value["tool_call_ref"],
             "exit_code":value["exit_code"],"signal":value["signal"],
             "failure":value["failure"],"complete":value["complete"],
             "output_complete":value["output_complete"],"large_output_id":value["large_output_id"],
-        })
+        });
+        for field in ["outcome", "launched", "cause", "message", "retry_request_key"] {
+            if let Some(detail) = value.get(field) {
+                receipt[field] = detail.clone();
+            }
+        }
+        receipt
     }))
 }
 
@@ -571,7 +603,7 @@ async fn execute_as(
     let h = hash.clone();
     let n = name.clone();
     let ready_check = ready.clone();
-    let (mode,incoming,saved,who,ru,writing_assignment,worker,task)=recv(executor.write(move|db|{
+    let (mode,incoming,saved,who,ru,writing_assignment,worker,coordinator,task)=recv(executor.write(move|db|{
         let (i,writing_assignment)=actor(db,&c,write)?;
         if (i.role == "outcome-provider") != ready_check.is_some() {
             return Err(CoreError::Refused("outcome_action_runtime_required"));
@@ -589,6 +621,7 @@ async fn execute_as(
         }
         let who=i.profile.clone().unwrap_or_else(||i.role.clone());
         let worker = i.role == "worker" && i.assignment.is_some();
+        let coordinator = i.role == "coordinator" && i.assignment.is_none();
         let old:Option<(String,String,String)>=db.query_row("SELECT operation,digest,result_json FROM runtime_requests WHERE task_id=? AND actor=? AND request_key=?",
             (&i.task,&c.channel_id,&k),|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
         let mode=access::current(db,&i.task)?;
@@ -598,10 +631,10 @@ async fn execute_as(
             if saved["settled"] == true {
                 let reply = saved.get("reply").filter(|reply| reply.is_object()).cloned()
                     .unwrap_or_else(|| crate::native_sources::reply(saved));
-                return Ok((mode,None,Some(reply),who,false,writing_assignment,worker,i.task));
+                return Ok((mode,None,Some(reply),who,false,writing_assignment,worker,coordinator,i.task));
             }
             if n=="outside_command" && saved["reply_deferred"] == true && saved["origin_attempt"] == i.attempt {
-                return Ok((mode,None,Some(crate::native_sources::reply(deferred_outside_reply(&k))),who,false,writing_assignment,worker,i.task));
+                return Ok((mode,None,Some(crate::native_sources::reply(deferred_outside_reply(&k))),who,false,writing_assignment,worker,coordinator,i.task));
             }
             if n=="outside_command" && saved["origin_attempt"] == i.attempt {
                 // The same attempt repeats a request whose monitor is still observing it
@@ -610,10 +643,10 @@ async fn execute_as(
                 // guessing. Answer with the tracked running reference when the launch is
                 // observed, otherwise with a pending reply bound to the same request.
                 let reply = in_flight_outside_reply_tx(db, &i.task, &c.channel_id, &i.attempt, &k, &saved)?;
-                return Ok((mode,None,Some(crate::native_sources::reply(reply)),who,false,writing_assignment,worker,i.task));
+                return Ok((mode,None,Some(crate::native_sources::reply(reply)),who,false,writing_assignment,worker,coordinator,i.task));
             }
             if saved["complete"]!=true {return Err(CoreError::Refused("outside_outcome_unknown"));}
-            return Ok((mode,None,Some(saved["reply"].clone()),who,false,writing_assignment,worker,i.task));
+            return Ok((mode,None,Some(saved["reply"].clone()),who,false,writing_assignment,worker,coordinator,i.task));
         }
         let mut intent = json!({"complete":false,"mode":mode,"origin_attempt":i.attempt});
         if let Some(ready) = ready_check {
@@ -634,7 +667,7 @@ async fn execute_as(
             (&i.task,&k,&c.channel_id,&n,&h,intent.to_string()))?;
         lifecycle::event_tx(db,&i.task,"NATIVE_OUTSIDE_REQUESTED",json!({"channel_id":c.channel_id,"operation":n,"request_key":k,"mode":mode}))?;
         let ru = lifecycle::domain::task_language_tx(db, &i.task)? == "ru";
-        Ok((mode,sessions.into_iter().next(),None,who,ru,writing_assignment,worker,i.task))
+        Ok((mode,sessions.into_iter().next(),None,who,ru,writing_assignment,worker,coordinator,i.task))
     })?).await?;
     if let Some(saved) = saved {
         return Ok(saved);
@@ -796,9 +829,11 @@ async fn execute_as(
             let reference = tokio::select! {
                 joined = &mut job => return joined.map_err(|_| CoreError::Refused("outside_outcome_unknown"))?,
                 state = observed => state,
-                _ = tokio::time::sleep(reply_wait(wire.as_ref())) => {
-                    park_pending(wire.as_ref());
-                    return defer_outside_reply(&executor, &credential, &key).await;
+                _ = worker_reply_due(wire.as_ref()) => {
+                    if park_pending(wire.as_ref()) {
+                        return defer_outside_reply(&executor, &credential, &key).await;
+                    }
+                    return job.await.map_err(|_| CoreError::Refused("outside_outcome_unknown"))?;
                 }
             };
             if let Some(reference) = reference {
@@ -827,14 +862,29 @@ async fn execute_as(
                 rerouted, writing_assignment, waiting, task.clone(),
             ));
             if worker {
-                match tokio::time::timeout(reply_wait(wire.as_ref()), &mut job).await {
-                    Ok(joined) => joined.map_err(|_| CoreError::Refused("outside_outcome_unknown"))?,
-                    Err(_) => {
-                        park_pending(wire.as_ref());
-                        defer_outside_reply(&executor, &credential, &key).await
+                tokio::select! {
+                    biased;
+                    joined = &mut job => joined.map_err(|_| CoreError::Refused("outside_outcome_unknown"))?,
+                    _ = worker_reply_due(wire.as_ref()) => {
+                        if park_pending(wire.as_ref()) {
+                            defer_outside_reply(&executor, &credential, &key).await
+                        } else {
+                            job.await.map_err(|_| CoreError::Refused("outside_outcome_unknown"))?
+                        }
                     }
                 }
             } else {
+                if let Some(request) = wire.as_ref().filter(|_| coordinator) {
+                    tokio::select! {
+                        biased;
+                        joined = &mut job => return joined.map_err(|_| CoreError::Refused("outside_outcome_unknown"))?,
+                        _ = coordinator_memory_reply(request) => {
+                            if request.park(crate::native_resources::command_admission_bound()) {
+                                return defer_outside_reply(&executor, &credential, &key).await;
+                            }
+                        }
+                    }
+                }
                 job.await.map_err(|_| CoreError::Refused("outside_outcome_unknown"))?
             }
         }
@@ -1182,6 +1232,91 @@ mod deferred_reply_tests {
     use super::*;
     use std::time::Duration;
 
+    #[tokio::test]
+    async fn coordinator_memory_reply_requires_a_real_wait_and_respects_cancellation() {
+        let (close, receiver) = tokio::sync::watch::channel(false);
+        let wire = cortex_engine::broker::CommandRequest::new(receiver, Duration::from_secs(10));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(25), coordinator_memory_reply(&wire))
+                .await
+                .is_err()
+        );
+        wire.set_waiting_for_memory(true);
+        tokio::time::timeout(Duration::from_secs(1), coordinator_memory_reply(&wire))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), worker_reply_due(Some(&wire)))
+            .await
+            .unwrap();
+        close.send_replace(true);
+        assert!(!wire.park(Duration::from_secs(10)));
+        assert_eq!(wire.refusal(), Some("command_cancelled_before_start"));
+    }
+
+    #[test]
+    fn coordinator_memory_receipt_is_bound_to_the_live_attempt_and_delivered_once() {
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!("../../cortex-core/src/store/schema.sql"))
+            .unwrap();
+        let db = db.transaction().unwrap();
+        db.execute_batch("INSERT INTO tasks VALUES ('t','/project','now');
+            INSERT INTO runtime_tasks(task_id,state,revision,goal,created_at,updated_at)
+              VALUES ('t','PLANNING',1,'work','now','now');
+            INSERT INTO task_owners VALUES ('t','owner',1,'now');
+            INSERT INTO trusted_channels(channel_id,secret_hash,task_id,principal_thread_id,role,attempt_id,assignment_id,owner_epoch,issued_at)
+              VALUES ('channel','fixture','t','thread','coordinator','attempt',NULL,1,'now');").unwrap();
+        db.execute("INSERT INTO runtime_requests VALUES ('t','request','channel','outside_command','digest',?)",
+            [json!({"origin_attempt":"attempt","complete":false}).to_string()]).unwrap();
+        let read = || deferred_outside_receipt(&db, "t", "channel", "attempt", "request");
+        assert!(read().is_err());
+        for _ in 0..2 {
+            let pending =
+                defer_outside_reply_tx(&db, "t", "channel", "attempt", "request").unwrap();
+            assert_eq!(pending["launch_state"], "queued");
+            assert!(read().unwrap().is_none());
+        }
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM runtime_events WHERE type='NATIVE_OUTSIDE_REPLY_DEFERRED'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            1
+        );
+        db.execute(
+            "UPDATE runtime_requests SET result_json=json_set(result_json,
+            '$.tool_call_ref','native-command:fixture','$.exit_code',7,'$.settled',json('true'))",
+            [],
+        )
+        .unwrap();
+        assert_eq!(read().unwrap().unwrap()["exit_code"], 7);
+        db.execute(
+            "UPDATE runtime_requests SET result_json=json_set(result_json,
+            '$.exit_code',NULL,'$.failure','command_not_started','$.outcome','not_started',
+            '$.launched',json('false'),'$.cause','command_admission_timeout',
+            '$.message','Nothing ran.','$.retry_request_key','fresh')",
+            [],
+        )
+        .unwrap();
+        let refused = read().unwrap().unwrap();
+        assert_eq!(refused["failure"], "command_not_started");
+        assert_eq!(refused["outcome"], "not_started");
+        assert_eq!(refused["launched"], false);
+        assert_eq!(refused["cause"], "command_admission_timeout");
+        assert_eq!(refused["message"], "Nothing ran.");
+        assert_eq!(refused["retry_request_key"], "fresh");
+        assert!(deferred_outside_receipt(&db, "t", "channel", "other", "request").is_err());
+        assert!(deferred_outside_receipt(&db, "t", "other", "attempt", "request").is_err());
+        assert!(deferred_outside_receipt(&db, "t", "channel", "attempt", "other").is_err());
+        db.execute("UPDATE task_owners SET epoch=2", []).unwrap();
+        assert!(read().is_err());
+        db.execute("UPDATE task_owners SET epoch=1", []).unwrap();
+        db.execute("UPDATE trusted_channels SET revoked_at='stopped'", [])
+            .unwrap();
+        assert!(read().is_err());
+    }
+
     #[test]
     fn repeated_in_flight_request_gets_a_tracked_reply_not_outcome_unknown() {
         let mut db = rusqlite::Connection::open_in_memory().unwrap();
@@ -1255,10 +1390,10 @@ mod deferred_reply_tests {
         );
         let request = wire(Duration::from_secs(240));
         let monitor = request.clone();
-        park_pending(Some(&request));
+        assert!(park_pending(Some(&request)));
         assert!(monitor.parked());
         assert!(monitor.remaining() > Duration::from_secs(240));
-        park_pending(None);
+        assert!(park_pending(None));
     }
 
     #[tokio::test(start_paused = true)]
@@ -1856,8 +1991,9 @@ mod admission_timeout_reply_tests {
             .await
             .unwrap();
             let namespace = format!("cortex.test.{}", crate::native_effects::identity().unwrap());
+            // Only non-memory contention consumes the admission budget.
             let held = (!managed)
-                .then(|| crate::native_resources::hold_command_cycle_for_test(&namespace));
+                .then(|| crate::native_resources::hold_command_contention_for_test(&namespace));
             let args = if managed {
                 json!({"argv":["/bin/sh","-c","touch effect; exec cargo test"],"request_key":key})
             } else {

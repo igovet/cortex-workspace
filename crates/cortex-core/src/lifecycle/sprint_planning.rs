@@ -19,7 +19,7 @@ pub const HISTORY_HEADER: &str = "\n\nEarlier sprint conversation:\n";
 
 /// The admitted goal for planning includes a long runtime-authored preamble.
 /// Resolve its language from the selection or owner description, including older drafts.
-pub(super) fn prompt_language(goal: &str) -> Option<&'static str> {
+pub(crate) fn prompt_language(goal: &str) -> Option<&'static str> {
     let (instructions, body) = goal
         .strip_prefix(PROMPT_PREFIX)?
         .split_once(DESCRIPTION_HEADER)?;

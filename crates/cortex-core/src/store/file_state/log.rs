@@ -696,7 +696,51 @@ pub(super) fn changes<'a>(
     }))
 }
 
-impl Changes<'_> {
+impl<'a> Changes<'a> {
+    /// Replay from the start through an already verified logical tail, even
+    /// if another task has since appended a slot or the writer absorbed it.
+    pub(super) fn through(
+        root: &Path,
+        id: &'a str,
+        tip: &Cursor,
+        empty: &'a Cursor,
+    ) -> CoreResult<Self> {
+        let directory = open_generation(root, id)?;
+        let (current, _) = read_head(&directory)?;
+        if current.sequence == tip.head.sequence && current != tip.head {
+            return refuse(CORRUPT);
+        }
+        let head = if current.sequence > tip.head.sequence {
+            tip.head.clone()
+        } else {
+            current
+        };
+        let file = open_file(&directory, LOG, false)?;
+        if file.metadata()?.len() < head.offset {
+            return refuse(CORRUPT);
+        }
+        Ok(Self {
+            directory,
+            file,
+            id,
+            head,
+            tip: tip.head.sequence,
+            cursor: empty,
+        })
+    }
+
+    /// Read the same pinned prefix again with a different visitor.
+    pub(super) fn duplicate(&self) -> CoreResult<Changes<'a>> {
+        Ok(Changes {
+            directory: self.directory.try_clone()?,
+            file: self.file.try_clone()?,
+            id: self.id,
+            head: self.head.clone(),
+            tip: self.tip,
+            cursor: self.cursor,
+        })
+    }
+
     /// Stage only offsets touched since the prior head. The caller adopts
     /// these offsets only after committing the entire replay transaction.
     pub(super) fn read(

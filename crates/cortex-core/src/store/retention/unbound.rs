@@ -166,10 +166,7 @@ impl Store {
         if (metadata.dev(), metadata.ino()) != self.identity {
             return refuse("storage_replaced");
         }
-        let mut db = self
-            .connection
-            .lock()
-            .map_err(|_| CoreError::Refused("storage_unavailable"))?;
+        let mut db = self.callback_db()?;
         let _file = self.file_write_guard(&mut db, false)?;
         let (mut report, deletable, newer_than) = self.select_unbound(&db, idle)?;
         report.more = deletable.len() > limit;
@@ -247,10 +244,7 @@ impl Store {
         if self.file_state.is_some() {
             return Ok((0, 0));
         }
-        let db = self
-            .connection
-            .lock()
-            .map_err(|_| CoreError::Refused("storage_unavailable"))?;
+        let db = self.callback_db()?;
         let _: i64 = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
         let before = self.key.database().metadata()?.len();
         let free_pages: u64 =

@@ -148,15 +148,17 @@ fn a_reworded_answered_review_item_is_disclosed_not_asked() {
         db.execute("INSERT INTO runtime_nodes VALUES (?,44,'_review_1','worker-code-reviewer','Review','[]','[\"**\"]','review','completed','rv44',?)",
             (&task, result.to_string()))?;
         review::advance_tx(db, &task)?;
-        // The image no tool reached gets one narrow follow-up review; the decided
-        // items are not asked again and nothing goes to verification yet.
-        assert_eq!(domain::task_tx(db, &task)?.0, TaskState::Reviewing);
-        let rerun: String = db.query_row(
-            "SELECT objective FROM runtime_nodes WHERE task_id=? AND revision=44 AND stage='review' AND status='pending'",
-            [&task],
-            |r| r.get(0),
-        )?;
-        assert!(rerun.contains("assets/preview.png") && !rerun.contains("shopper-freezer"), "{rerun}");
+        assert_eq!(domain::task_tx(db, &task)?.0, TaskState::Recovering);
+        let pending = lifecycle::automatic::owed(db, &task)?.unwrap();
+        let gaps = pending.evidence["review_evidence_gap"]["gaps"].as_array().unwrap();
+        assert_eq!(gaps.len(), 1);
+        assert_eq!(gaps[0]["item"], "assets/preview.png");
+        support::coordinator_selects_strategy(db, &task, "reassign", "Use an authorized image inspection route for the missing preview evidence.")?;
+        let selected = lifecycle::automatic::owed(db, &task)?.unwrap();
+        lifecycle::automatic::resume_tx(db, &task, selected.event)?.unwrap();
+        // A later review after the coordinator changed the approach.
+        db.execute("UPDATE runtime_tasks SET state='REVIEWING' WHERE task_id=?", [&task])?;
+        db.execute("INSERT INTO runtime_nodes VALUES (?,44,'_review_2','worker-code-reviewer','Review','[]','[\"**\"]','review','pending',NULL,NULL)", [&task])?;
         // The follow-up read the image; only the owner's decided items stay open.
         let mut follow = result.clone();
         follow["report_ref"] = json!("r_follow");
@@ -170,10 +172,13 @@ fn a_reworded_answered_review_item_is_disclosed_not_asked() {
         Ok(())
     })
     .unwrap();
-    assert_eq!(count(&s, &task, "REVIEW_RERUN"), 1);
+    assert_eq!(count(&s, &task, "REVIEW_RERUN"), 0);
     assert_eq!(count(&s, &task, "REVIEW_LIMIT_DISCLOSED"), 1);
     assert_eq!(count(&s, &task, "OWNER_DECISION_REQUIRED"), 0);
-    assert_eq!(count(&s, &task, "AUTOMATIC_CONTINUATION"), 0);
+    assert_eq!(
+        count(&s, &task, "COORDINATOR_RECOVERY_STRATEGY_SELECTED"),
+        1
+    );
     let broken = latest(&s, &task, "LOOP_BROKEN");
     assert_eq!(
         (broken["kind"].as_str(), broken["action"].as_str()),
@@ -1041,7 +1046,8 @@ fn twelfth_review_can_repair_only_the_affected_nodes_without_a_new_plan() {
     }
     assert_eq!(count(&store, &task, "TARGETED_REVIEW_REPAIR_ASSIGNED"), 11);
     let verification = json!([["make", "docs"], ["make", "examples"]]);
-    let guidance = "The examples use a different default from the guide. Compare both against the shipped configuration and check a fresh installation.";
+    let guidance = "The examples use a different default from the guide. Compare both against the shipped configuration and check a fresh installation.".repeat(8);
+    let guidance = guidance.as_str();
     store.write(|db| {
         let nodes = [("guide", "docs"), ("examples", "samples"), ("independent", "assets")];
         let plan = json!({"tasks":nodes.iter().map(|(id, scope)| json!({

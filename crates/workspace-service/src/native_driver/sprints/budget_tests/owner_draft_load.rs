@@ -329,6 +329,7 @@ async fn owner_progress_while_held(
     service: &Arc<Service>,
     project: &str,
     execution: String,
+    holds_project_writer: bool,
     release: impl FnOnce(),
 ) -> (bool, bool) {
     let owner = service.clone();
@@ -397,6 +398,30 @@ async fn owner_progress_while_held(
         .unwrap();
     assert_eq!(items.len(), WORKERS + 1);
     assert_eq!(items.iter().filter(|item| item["taskId"] == id).count(), 1);
+    if fifth_before_release && holds_project_writer {
+        assert_eq!(board["boardProduct"]["tasks"][id]["draftPending"], true);
+    }
+    timeout(TEST_LIMIT, async {
+        loop {
+            let fresh = service
+                .native_board_snapshot(json!({
+                    "protocol":{"major":2,"mapping":2},"requestId":"load-materialized-board",
+                    "projectId":project,"operation":"tasks.board","payload":{"id":project}
+                }))
+                .await
+                .unwrap();
+            if fresh["boardProduct"]["tasks"][id]["draftPending"] != true {
+                let items = fresh["projection"]["data"]["value"]["items"]
+                    .as_array()
+                    .unwrap();
+                assert_eq!(items.iter().filter(|item| item["taskId"] == id).count(), 1);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("saved draft never became a materialized task");
     (prompt_before_release, fifth_before_release)
 }
 
@@ -465,7 +490,7 @@ async fn owner_prompt_and_fifth_draft_publish_during_stalled_sql_transaction() {
     })
     .await
     .expect("owner snapshots waited for an unrelated write");
-    let (prompt, fifth) = owner_progress_while_held(&service, &project, execution, || {
+    let (prompt, fifth) = owner_progress_while_held(&service, &project, execution, true, || {
         release.send(()).unwrap();
     })
     .await;
@@ -603,7 +628,7 @@ async fn owner_prompt_and_fifth_draft_publish_during_stalled_worker_history_file
     .expect("worker did not open the locked history file");
 
     let mut blocked_until_release = false;
-    let (prompt, fifth) = owner_progress_while_held(&service, &project, execution, || {
+    let (prompt, fifth) = owner_progress_while_held(&service, &project, execution, false, || {
         blocked_until_release =
             !producer.is_finished() && lock.metadata().unwrap().len() == size_before;
         drop(lock);

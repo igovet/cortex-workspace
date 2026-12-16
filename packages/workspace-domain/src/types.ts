@@ -208,6 +208,8 @@ export type Task = {
   workerPlan?: TaskSession["plan"];
   workerPlanSummary?: { revision: number; version?: number; done: number; total: number };
   id: string; projectId: string; sprintId: string | null; description: string;
+  /** The owner input is saved and the runtime is still materializing this task. */
+  draftPending?: boolean;
   /** Present when the board omits the saved text; the preview is never editable. */
   descriptionPreview?: string;
   /** Service-created sprint planner, even before planningTaskId is linked. Not sprint membership. */

@@ -519,6 +519,14 @@ instructions that made an empty list appear to be the only compliant answer.
 The current contract puts the fallback at the start of each required array's
 description and repeats it in validation corrections.
 
+Plan intake can preauthorize one immediately matching review or verification
+phase through top-level `next_phase`; it does not skip the runtime's readiness
+validation. Plan changes and phase failures invalidate that authorization.
+Direct phase starts use `start_review` or `start_verification` with only
+`request_key`, and the runtime checks the pending phase shown to the
+coordinator. Resubmitting an unchanged proposal leaves the revision unchanged
+and returns a `recommended_call` for the next action.
+
 A recovery capsule is not always verbatim. When its critical sections exceed
 `CRITICAL_BUDGET_BYTES`, fields with `status: "referenced"` carry only a
 preview. Read the full text through the named `retrieve` tool, and verify it

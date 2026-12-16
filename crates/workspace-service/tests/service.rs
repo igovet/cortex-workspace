@@ -563,11 +563,28 @@ async fn workspace_activation_upgrades_and_recovers_legacy_work_under_the_same_f
                 VALUES ('legacy','CHECK_EXECUTION_STARTED','runtime',?,'0')",
                 [json!({"command_ref":"legacy-check","revision":0}).to_string()],
             )?;
-            db.pragma_update(None, "user_version", 11)?;
             Ok(())
         })
         .unwrap();
     drop(store);
+    {
+        // Fabricate a genuine format-12 store (SQL history tables, no history
+        // index), then mark it format 11.
+        let db = rusqlite::Connection::open(key.database()).unwrap();
+        db.execute_batch(
+            "DROP TRIGGER IF EXISTS history_session_DELETE;
+             DROP TRIGGER IF EXISTS history_session_UPDATE;
+             DROP VIEW IF EXISTS host_transcript;
+             DROP VIEW IF EXISTS host_updates;
+             DROP TABLE IF EXISTS history_roots;",
+        )
+        .unwrap();
+        let tx = db.unchecked_transaction().unwrap();
+        cortex_core::store::schema::install(&tx).unwrap();
+        tx.commit().unwrap();
+        db.pragma_update(None, "user_version", 11).unwrap();
+        let _ = std::fs::remove_file(key.directory().join("history.index"));
+    }
 
     assert_eq!(s.activate(project).await.unwrap()["executionHost"], "rust");
     assert_eq!(s.project_status(project).await.unwrap()["ready"], true);
@@ -599,13 +616,13 @@ async fn workspace_activation_upgrades_and_recovers_legacy_work_under_the_same_f
         versions.push(version);
     }
     versions.sort_unstable();
-    assert_eq!(versions, [11, 12]);
+    assert_eq!(versions, [11]);
     let store = Store::open(key, OpenMode::LiveReadOnly).unwrap();
     store
         .read(|db| {
             assert_eq!(
                 db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
-                12
+                14
             );
             assert_eq!(
                 db.query_row(

@@ -22,6 +22,21 @@ use std::{
 };
 
 const BUILTIN_NAMES: [&str; 2] = ["codebase-memory-mcp", "playwright"];
+// Playwright routes canonical origins (default ports disappear). Its wildcard
+// port syntax needs separate entries. This filter does not cover redirects.
+const LOCAL_ORIGINS: &str = concat!(
+    "http://localhost;http://localhost:*;http://127.0.0.1;http://127.0.0.1:*;",
+    "https://localhost;https://localhost:*;https://127.0.0.1;https://127.0.0.1:*"
+);
+#[rustfmt::skip]
+const LOCAL_BROWSER_TOOLS: &[&str] = &[
+    "browser_close", "browser_resize", "browser_console_messages",
+    "browser_handle_dialog", "browser_find", "browser_fill_form",
+    "browser_press_key", "browser_type", "browser_navigate", "browser_navigate_back",
+    "browser_network_requests", "browser_network_request", "browser_take_screenshot",
+    "browser_snapshot", "browser_click", "browser_drag", "browser_hover",
+    "browser_select_option", "browser_tabs", "browser_wait_for",
+];
 
 /// Trust only the package sibling of the channel's service binary, including an
 /// extracted archive. Never take an executable path from the workspace or registry.
@@ -85,12 +100,7 @@ pub(crate) fn builtin_specs(dir: &Path) -> Value {
                 PathBuf::from("--executable-path"), dir.join("mcp/chromium/chrome-headless-shell")],
             "containment":"contained", "roles":["worker"], "network":true,
             "runtime_dir_env":["PLAYWRIGHT_MCP_OUTPUT_DIR","PWTEST_SOCKETS_DIR","XDG_CACHE_HOME","XDG_CONFIG_HOME"],
-            "allowed_tools":["browser_close","browser_resize","browser_console_messages",
-                "browser_handle_dialog","browser_evaluate","browser_find","browser_fill_form",
-                "browser_press_key","browser_type","browser_navigate","browser_navigate_back",
-                "browser_network_requests","browser_network_request","browser_take_screenshot",
-                "browser_snapshot","browser_click","browser_drag","browser_hover",
-                "browser_select_option","browser_tabs","browser_wait_for"]
+            "allowed_tools":LOCAL_BROWSER_TOOLS.iter().copied().chain(["browser_evaluate"]).collect::<Vec<_>>()
         }
     })
 }
@@ -319,6 +329,19 @@ fn mode(v: Option<&Value>, default: Mode) -> CoreResult<Mode> {
     }
 }
 impl Server {
+    fn eligible_grants(&self, channel: &Channel, engine: EngineKind) -> Option<Grants> {
+        if self.roles.as_ref().is_some_and(|roles| !roles.contains(&channel.role))
+            || self.engines.as_ref().is_some_and(|engines| !engines.iter().any(|e| e == engine.name()))
+            || (self.containment == Mode::Contained
+                && self.reads.iter().chain(&self.writes).any(|p| !p.exists()))
+        {
+            return None;
+        }
+        let mut grants = self.grants();
+        grants.narrow(channel).ok()?;
+        Some(grants)
+    }
+
     fn grants(&self) -> Grants {
         Grants {
             name: self.name.clone(),
@@ -343,6 +366,100 @@ pub struct Registry {
     source: Option<(RouteEnvironment, PathBuf, Option<PathBuf>)>,
 }
 impl Registry {
+    /// Use the same immutable snapshot for launch and each relay authorization.
+    /// Only the packaged, contained browser can receive the local-only grants.
+    pub(crate) fn for_route(&self, channel: &Channel, restricted: bool) -> Self {
+        let execution = channel.role == "worker"
+            && channel.stage.as_deref() == Some("execution")
+            && !matches!(
+                channel.profile.as_deref(),
+                None | Some(
+                    "worker-code-reviewer"
+                        | "worker-reviewer"
+                        | "worker-senior-consultant"
+                        | "senior-consultant"
+                )
+            );
+        let mut route = Self {
+            home: self.home.clone(),
+            owner_runtime: self.owner_runtime.clone(),
+            ..Self::default()
+        };
+        for server in &self.servers {
+            if !server.built_in || server.name != "playwright" {
+                if !restricted {
+                    route.servers.push(server.clone());
+                }
+                continue;
+            }
+            if !execution || server.containment != Mode::Contained || !server.writes.is_empty() {
+                continue;
+            }
+            let mut browser = server.clone();
+            if restricted
+                || cortex_core::scheduler::policy::read_only(
+                    channel.profile.as_deref().unwrap_or(""),
+                    "execution",
+                )
+            {
+                browser.args.extend([
+                    "--ignore-roots".into(),
+                    "--block-service-workers".into(),
+                    "--allowed-origins".into(),
+                    LOCAL_ORIGINS.into(),
+                ]);
+                // Browser interaction changes its isolated session. No checkout
+                // writes, file upload, arbitrary code execution or page evaluation.
+                browser
+                    .allowed
+                    .retain(|name| LOCAL_BROWSER_TOOLS.contains(&name.as_str()));
+                browser.readonly.clone_from(&browser.allowed);
+            }
+            route.servers.push(browser);
+        }
+        route
+    }
+
+    /// Configuration eligibility only. Attachment, sign-in and the engine's tool list
+    /// are observable only once the assigned session starts.
+    pub(crate) fn planning_grants(&self, coordinator: &Channel) -> Value {
+        let mut profiles = serde_json::Map::new();
+        for role in cortex_core::lifecycle::plan::PLANNABLE_ROLES {
+            let profile = format!("worker-{role}");
+            let worker = Channel {
+                role: "worker".into(),
+                profile: Some(profile.clone()),
+                stage: Some("execution".into()),
+                ..coordinator.clone()
+            };
+            let mut modes = serde_json::Map::new();
+            modes.insert(
+                "profile_read_only".into(),
+                Value::Bool(cortex_core::scheduler::policy::read_only(&profile, "execution")),
+            );
+            for (mode, restricted) in [("ordinary", false), ("linked_checkout_or_read_only", true)] {
+                let registry = self.for_route(&worker, restricted);
+                let mut servers = Vec::new();
+                for server in &registry.servers {
+                    let mut engines = Vec::new();
+                    let mut tools = BTreeSet::new();
+                    for engine in [EngineKind::Claude, EngineKind::Codex, EngineKind::OpenCode] {
+                        if let Some(grants) = server.eligible_grants(&worker, engine) {
+                            engines.push(engine.name());
+                            tools = grants.allowed_tools;
+                        }
+                    }
+                    if !engines.is_empty() {
+                        servers.push(serde_json::json!({"server":server.name,"engines":engines,"tools":tools}));
+                    }
+                }
+                modes.insert(mode.into(), Value::Array(servers));
+            }
+            profiles.insert(profile, Value::Object(modes));
+        }
+        Value::Object(profiles)
+    }
+
     /// No project-local file and no writes or seeding. Explicit environment supports
     /// channel-specific configuration and fully disposable tests.
     pub fn load(env: &RouteEnvironment) -> CoreResult<Self> {
@@ -644,6 +761,7 @@ impl Registry {
     pub(crate) async fn attach<F: std::future::Future<Output = CoreResult<()>>>(
         &self,
         channel: &Channel,
+        restricted: bool,
         engine: EngineKind,
         root: &Path,
         scopes: &[PathBuf],
@@ -680,35 +798,14 @@ impl Registry {
                 return Ok(());
             }
         };
+        let route = this.for_route(channel, restricted);
+        let this = &route;
         let core = core(this);
         let mut uncontained_ready = None;
         for server in &this.servers {
-            if server
-                .roles
-                .as_ref()
-                .is_some_and(|v| !v.iter().any(|r| r == &channel.role))
-                || server
-                    .engines
-                    .as_ref()
-                    .is_some_and(|v| !v.iter().any(|e| e == engine.name()))
-            {
+            let Some(grants) = server.eligible_grants(channel, engine) else {
                 continue;
-            }
-            let mut grants = server.grants();
-            if grants.narrow(channel).is_err() {
-                continue;
-            }
-            // Missing paths are not advertised, matching the Python attachment filter.
-            // An uncontained server's path grants are not enforced, so they are ignored.
-            if server.containment == Mode::Contained
-                && server
-                    .reads
-                    .iter()
-                    .chain(&server.writes)
-                    .any(|p| !p.exists())
-            {
-                continue;
-            }
+            };
             if server.containment == Mode::Uncontained {
                 let ready = match uncontained_ready {
                     Some(result) => result,
@@ -944,6 +1041,10 @@ impl Registry {
         let mut environment = server.env.clone();
         environment.insert("HOME".into(), self.home.to_string_lossy().into());
         environment.insert("LANG".into(), "C.UTF-8".into());
+        let browser = server.built_in && server.name == "playwright";
+        if browser {
+            environment.insert("HOME".into(), runtime.to_string_lossy().into_owned());
+        }
         if server.built_in && server.name == "codebase-memory-mcp" {
             environment.insert(
                 "CBM_ALLOWED_ROOT".into(),
@@ -999,7 +1100,7 @@ impl Registry {
             ExternalLaunch {
                 executable,
                 args: server.args.clone(),
-                cwd: root.into(),
+                cwd: if browser { runtime } else { root }.into(),
                 environment,
             },
             sandbox,
@@ -1842,6 +1943,7 @@ impl Drop for Attachment {
 
 #[cfg(test)]
 mod tests {
+    include!("native_mcp/playwright_test.rs");
     use super::*;
     use serde_json::json;
 
@@ -2701,6 +2803,76 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn restricted_playwright_uses_only_packaged_browser_for_execution_workers() {
+        let raw = json!({"servers":builtin_specs(Path::new("/opt/engines"))});
+        let mut registry = Registry::parse(Some(&raw), PathBuf::new()).unwrap();
+        let mut channel = worker();
+        channel.profile = Some("worker-general".into());
+        // Even a byte-identical owner entry must not stand in for the bundle.
+        assert!(registry.for_route(&channel, true).servers.is_empty());
+        for server in &mut registry.servers {
+            server.built_in = true;
+        }
+        for profile in ["worker-general", "worker-explorer"] {
+            channel.profile = Some(profile.into());
+            let route = registry.for_route(&channel, true);
+            assert_eq!(route.servers.len(), 1);
+            let browser = &route.servers[0];
+            assert_eq!(browser.name, "playwright");
+            assert!(browser.writes.is_empty());
+            assert!(browser.args.iter().any(|a| a == "--isolated"));
+            assert!(browser.args.iter().any(|a| a == "--ignore-roots"));
+            assert!(browser.args.iter().any(|a| a == "--block-service-workers"));
+            assert!(browser
+                .args
+                .windows(2)
+                .any(|pair| pair == ["--allowed-origins", LOCAL_ORIGINS]));
+            let grants = browser
+                .eligible_grants(&channel, EngineKind::Codex)
+                .unwrap();
+            assert_eq!(grants.allowed_tools, grants.read_only_tools);
+            for name in [
+                "browser_navigate",
+                "browser_snapshot",
+                "browser_take_screenshot",
+            ] {
+                assert!(grants.allowed_tools.contains(name));
+            }
+            for name in [
+                "browser_file_upload",
+                "browser_run_code_unsafe",
+                "browser_evaluate",
+            ] {
+                assert!(!grants.allowed_tools.contains(name));
+            }
+        }
+        // An ordinary explorer keeps its existing read-only index grant.
+        let ordinary = registry.for_route(&channel, false);
+        assert_eq!(ordinary.servers.len(), 2);
+        for server in &ordinary.servers {
+            let grants = server.eligible_grants(&channel, EngineKind::Codex).unwrap();
+            assert!(grants.allowed_tools.is_subset(&grants.read_only_tools));
+        }
+        for (role, profile, stage) in [
+            ("worker", "worker-general", "review"),
+            ("worker", "worker-code-reviewer", "execution"),
+            ("worker", "worker-senior-consultant", "execution"),
+            ("coordinator", "worker-general", "execution"),
+        ] {
+            channel.role = role.into();
+            channel.profile = Some(profile.into());
+            channel.stage = Some(stage.into());
+            for restricted in [true, false] {
+                assert!(registry
+                    .for_route(&channel, restricted)
+                    .servers
+                    .iter()
+                    .all(|s| s.name != "playwright"));
+            }
+        }
+    }
+
     fn worker() -> Channel {
         Channel {
             task: "t".into(),
@@ -2712,6 +2884,36 @@ mod tests {
             stage: Some("execution".into()),
         }
     }
+    #[test]
+    fn planning_grants_respect_registry_engine_role_and_checkout() {
+        let registry = Registry::parse(
+            Some(&json!({"servers":{
+                "worker-server":{"command":"/bin/true","engines":["opencode"],
+                    "roles":["worker"],"allowed_tools":["read"]},
+                "owner-lookup":{"command":"/bin/true","roles":["coordinator"],
+                    "allowed_tools":["lookup"],"read_only_tools":["lookup"]}
+            }})),
+            "/nonexistent".into(),
+        )
+        .unwrap();
+        let coordinator = Channel {
+            role: "coordinator".into(),
+            profile: None,
+            stage: None,
+            ..worker()
+        };
+        let menu = registry.planning_grants(&coordinator);
+        assert_eq!(
+            menu["worker-general"]["ordinary"],
+            json!([{"server":"worker-server","engines":["opencode"],"tools":["read"]}])
+        );
+        assert_eq!(menu["worker-general"]["linked_checkout_or_read_only"], json!([]));
+        assert_eq!(menu["worker-explorer"]["linked_checkout_or_read_only"], json!([]));
+        assert_eq!(menu["worker-general"]["profile_read_only"], false);
+        assert_eq!(menu["worker-explorer"]["profile_read_only"], true);
+        assert!(menu.get("worker-code-reviewer").is_none());
+    }
+
     fn scratch(name: &str) -> PathBuf {
         let base = std::env::temp_dir().join(format!(
             "native-mcp-{name}-{}-{}",

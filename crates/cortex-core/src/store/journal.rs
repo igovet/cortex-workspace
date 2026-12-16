@@ -16,8 +16,10 @@ pub(super) use batch::Batch;
 mod cache;
 pub(super) use cache::ReadScope;
 mod files;
+mod prepared;
 pub(super) use files::valid_name as valid_stream_name;
 pub(super) use files::worker_stream_session_hash;
+pub use prepared::resolve_update_in;
 #[cfg(test)]
 mod load_tests;
 pub(crate) mod peer;
@@ -127,6 +129,19 @@ impl PendingWorkerUpdate {
         let Some(root) = directory(db) else {
             return Ok(None);
         };
+        Self::open_in(&root, session, attempt, value)
+    }
+
+    /// Open a stream already authorized by the caller's store snapshot.
+    pub fn open_in(
+        root: &Path,
+        session: &str,
+        attempt: &str,
+        value: &Value,
+    ) -> CoreResult<Option<Self>> {
+        if !bound_tool_call(value, attempt) {
+            return Err(INVALID);
+        }
         let body = value.to_string();
         let mut bytes = serde_json::to_vec(&Record {
             session,
@@ -139,10 +154,10 @@ impl PendingWorkerUpdate {
         if bytes.len() > MAX_RECORD {
             return Ok(None);
         }
-        let handles = files::open_writer(&root, &stream_name(session, Some(attempt)))?;
+        let handles = files::open_writer(root, &stream_name(session, Some(attempt)))?;
         Ok(Some(Self {
             handles,
-            root,
+            root: root.to_owned(),
             session: session.to_owned(),
             attempt: attempt.to_owned(),
             body_hash: digest(body.as_bytes()),
@@ -180,13 +195,24 @@ impl PreparedUpdate {
         attempt: &str,
         update: &DisplayUpdate<'_>,
     ) -> CoreResult<Option<String>> {
+        self.publish_at(directory(db).as_deref(), session, seq, attempt, update)
+    }
+
+    fn publish_at(
+        &self,
+        root: Option<&Path>,
+        session: &str,
+        seq: i64,
+        attempt: &str,
+        update: &DisplayUpdate<'_>,
+    ) -> CoreResult<Option<String>> {
         if self.session != session
             || self.attempt != attempt
             || self.body_hash != digest(update.raw.as_bytes())
         {
             return Ok(None);
         }
-        if directory(db).as_ref() != Some(&self.root) || seq < 0 {
+        if root != Some(self.root.as_path()) || seq < 0 {
             return Err(INVALID);
         }
         let mut meta = update_projection(update.value).ok_or(INVALID)?;
@@ -398,7 +424,17 @@ impl<'a> DisplayUpdate<'a> {
         seq: i64,
         attempt: Option<&str>,
     ) -> CoreResult<String> {
-        let Some(root) = directory(db) else {
+        self.store_at(directory(db).as_deref(), session, seq, attempt)
+    }
+
+    fn store_at(
+        &self,
+        root: Option<&Path>,
+        session: &str,
+        seq: i64,
+        attempt: Option<&str>,
+    ) -> CoreResult<String> {
+        let Some(root) = root else {
             return Ok(self.raw.clone());
         };
         if self.raw.len() > MAX_RECORD {
@@ -412,7 +448,7 @@ impl<'a> DisplayUpdate<'a> {
         );
         let pack = |transaction_only| {
             pack_rows(
-                &root,
+                root,
                 session,
                 attempt,
                 transaction_only,
@@ -455,11 +491,31 @@ pub fn resolve(
     kind: &str,
     raw: String,
 ) -> CoreResult<String> {
+    resolve_with_root(|| directory(db).ok_or(INVALID), session, seq, kind, raw)
+}
+
+pub(crate) fn resolve_in(
+    root: &Path,
+    session: &str,
+    seq: i64,
+    kind: &str,
+    raw: String,
+) -> CoreResult<String> {
+    resolve_with_root(|| Ok(root.to_owned()), session, seq, kind, raw)
+}
+
+fn resolve_with_root(
+    root: impl FnOnce() -> CoreResult<PathBuf>,
+    session: &str,
+    seq: i64,
+    kind: &str,
+    raw: String,
+) -> CoreResult<String> {
     let mut record_seq = seq;
     let mut transaction_only = false;
     let (pointer, attempt): (Pointer, Option<String>) = match kind {
         "text" if raw.starts_with(stream::PREFIX) => {
-            return stream::resolve(&directory(db).ok_or(INVALID)?, session, seq, &raw);
+            return stream::resolve(&root()?, session, seq, &raw);
         }
         "text" if raw.starts_with(PREFIX) => (serde_json::from_str(&raw[PREFIX.len()..])?, None),
         "update" if raw.contains(FIELD) => {
@@ -510,7 +566,7 @@ pub fn resolve(
         stream_name(session, attempt.as_deref())
     };
     cache::get(
-        &directory(db).ok_or(INVALID)?,
+        &root()?,
         &name,
         offset,
         len,

@@ -67,6 +67,64 @@ pub(crate) fn resolve_publication_on(
     .map_err(|err| cortex_core::CoreError::Refused(err.code))
 }
 
+pub(super) fn resolve_file_publication<'a>(
+    root: &str,
+    actor: &str,
+    product: &mut Value,
+    requests: impl FnOnce() -> Vec<&'a Value>,
+    task_project: impl Fn(&str) -> Option<&'a str>,
+    task_version: impl Fn(&str) -> Option<i64>,
+    project: &str,
+) -> CoreResult<()> {
+    resolve_publication_with(product, |marker| {
+        let token = marker["token"].as_str().ok_or_else(unconfirmed)?;
+        if marker["root"] != root {
+            return Err(unconfirmed());
+        }
+        let operation = match marker["operation"].as_str() {
+            None if marker["operation"].is_null() => OPERATION,
+            Some(REVISION_OPERATION) => REVISION_OPERATION,
+            Some(RENAME_OPERATION) => RENAME_OPERATION,
+            _ => return Err(unconfirmed()),
+        };
+        if let Some(request) = requests().into_iter().find(|row| {
+            row["project_id"] == project
+                && row["actor_id"] == actor
+                && row["request_id"] == token
+                && row["operation"] == operation
+        }) {
+            return request["digest"]
+                .as_str()
+                .map(|digest| Some(digest.to_owned()))
+                .ok_or_else(unconfirmed);
+        }
+        if operation == RENAME_OPERATION {
+            let task = marker["taskId"].as_str().ok_or_else(unconfirmed)?;
+            return (task_project(task) == Some(project))
+                .then_some(None)
+                .ok_or_else(unconfirmed);
+        }
+        let ids = marker["taskIds"].as_array().ok_or_else(unconfirmed)?;
+        for id in ids {
+            let id = id.as_str().ok_or_else(unconfirmed)?;
+            if task_project(id).is_some() != (marker["linkedTask"] == id) {
+                return Err(unconfirmed());
+            }
+        }
+        if operation == REVISION_OPERATION {
+            let versions = marker["draftVersions"].as_object().ok_or_else(unconfirmed)?;
+            for (id, version) in versions {
+                let actual = task_version(id);
+                if actual.is_none() || actual != version.as_i64() {
+                    return Err(unconfirmed());
+                }
+            }
+        }
+        Ok(None)
+    })
+    .map_err(|err| cortex_core::CoreError::Refused(err.code))
+}
+
 fn publication_receipt(
     db: &rusqlite::Connection,
     project: &str,

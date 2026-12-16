@@ -154,6 +154,9 @@ pub struct TaskSpend {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskPresentation {
+    /// The draft's saved command has not yet been materialized as a task.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub draft_pending: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub conflict: Option<ConflictState>,
     #[serde(skip_serializing_if = "Option::is_none")]

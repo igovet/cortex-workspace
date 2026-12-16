@@ -95,7 +95,7 @@ fn files(
             continue;
         };
         if crate::native_project::safe(path).is_err()
-            || crate::native_project::protected(root, path).is_some()
+            || crate::native_project::review_protected(root, path)
         {
             continue;
         }
@@ -134,7 +134,9 @@ fn read_file(
 ) -> CoreResult<()> {
     // Continue after the lines this channel already read of these exact bytes.
     let state = crate::native_project::read_state(store, i, c, path, binding)?
-        .filter(|v| v["sha256"] == sha)
+        .filter(|v| {
+            v["sha256"] == sha && !cortex_core::lifecycle::completion::property_only_receipt(v)
+        })
         .unwrap_or(Value::Null);
     if state["complete"] == true {
         return Ok(());

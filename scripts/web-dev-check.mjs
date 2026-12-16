@@ -753,6 +753,13 @@ try {
     await delay(100);
   }
   if (!projectOpened) throw Error("Project or seeded tasks did not render after pointer input");
+  if (seeded?.profile === "latency") {
+    scenario("latency");
+    const {measureLatency} = await import("./web-dev-latency.mjs");
+    await measureLatency({evaluate, until, seeded, capturePath,
+      input:(method,params)=>call(method,params,sessionId),
+      facts:()=>request({"x-webdev-token":token},"machine.call",{op:"product.facts",projectId:seeded.projectId,params:{}})});
+  } else {
   if (seeded) {
     scenario("seeded");
     const history=await request({"x-webdev-token":token},"native.query",{
@@ -775,6 +782,24 @@ try {
       throw Error("Seeded worker guidance was not projected");
     const taskBox=await evaluate(`(() => {const e=[...document.querySelectorAll("a,button")].find(x=>x.textContent.includes("Synthetic history 0") && x.getBoundingClientRect().width>0);if(!e)return null;const r=e.getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2}})()`);
     if(!taskBox) throw Error("Seeded task link unavailable");
+    // Measure on the page clock so the driver's polling interval is excluded.
+    // The second frame is a paint opportunity, not a measurement of GPU output.
+    await evaluate(`(() => {
+      const visible = () => document.body.innerText.includes("Synthetic conversation 0 message");
+      if (visible()) return;
+      document.addEventListener("click", () => {
+        const start = performance.now();
+        const observer = new MutationObserver(() => {
+          if (!visible()) return;
+          observer.disconnect();
+          requestAnimationFrame(() => requestAnimationFrame(() => {
+            window.__seededConversationMs = performance.now() - start;
+          }));
+        });
+        observer.observe(document.body, {subtree:true, childList:true, characterData:true});
+        setTimeout(() => observer.disconnect(), 20000);
+      }, {capture:true, once:true});
+    })()`);
     await call("Input.dispatchMouseEvent",{type:"mousePressed",button:"left",clickCount:1,...taskBox},sessionId);
     await call("Input.dispatchMouseEvent",{type:"mouseReleased",button:"left",clickCount:1,...taskBox},sessionId);
     let shown=false;
@@ -784,6 +809,8 @@ try {
       await delay(100);
     }
     if(!shown) throw Error("Seeded conversation did not render");
+    const firstFrameMs = await evaluate("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(window.__seededConversationMs ?? null))))");
+    console.log("Seeded conversation click to first frame opportunity (ms):", firstFrameMs ?? "unobserved");
     // Read the same focused projection the task screen uses, then observe the
     // accepted card through its normal conversation route.
     const scopeResponse=await request({"x-webdev-token":token},"machine.call",{
@@ -807,7 +834,12 @@ try {
       if(scopeShown) break;
       await delay(100);
     }
-    if(!scopeShown) throw Error("Accepted result scope did not render on the task conversation");
+    if(!scopeShown) {
+      const facts = await evaluate(`Array.from(document.querySelectorAll(".rcard")).slice(-5).map(card =>
+        ["Synthetic build 47", "accepted automatically", "Synthetic original request", "Still open or unassessed",
+         "Android speed and memory measurements", "iOS speed and memory measurements"].map(label => card.textContent.includes(label)))`);
+      throw Error("Accepted result scope did not render on the task conversation. Card checks " + JSON.stringify(facts));
+    }
     const scopeCard=`Array.from(document.querySelectorAll(".rcard")).find(e=>e.textContent.includes("Synthetic build 47"))`;
     // The accepted-scope frame records the card itself, so the card must be drawn in the feed.
     let scopeFrame=null;
@@ -1293,6 +1325,7 @@ try {
     const sent=await evaluate("displayFixture.gitCalls()[0]");
     if(sent.action!=="push" || sent.confirmed!==true || sent.branch!=="dev" || sent.remote!=="origin") throw Error("Unexpected scripted Push: "+JSON.stringify(sent));
     console.log("Scripted project Push confirmation rendered "+kind+" diagnosis; no Git operation performed.");
+  }
   }
 } finally {
   await teardownTerminalEvidence({stallDiagnostics,stackProbe,eventsController,ws,browser,budgetMs:TEARDOWN_BUDGET_MS});

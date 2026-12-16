@@ -135,7 +135,7 @@ pub fn classifier_failure(reason: &str) -> &'static str {
         "timeout" => "classifier_timeout",
         // Another engine start held the single start slot for the whole wait, or
         // the host had no memory headroom: the engine was never started.
-        "engine_start_busy" | "waiting_for_memory" | "resource_admission_unavailable" => {
+        "engine_start_busy" | "waiting_for_memory" | "waiting_for_cpu" | "resource_admission_unavailable" => {
             "classifier_engine_busy"
         }
         "engine_unavailable"
@@ -2031,6 +2031,7 @@ mod tests {
             ("timeout", "classifier_timeout"),
             ("engine_start_busy", "classifier_engine_busy"),
             ("waiting_for_memory", "classifier_engine_busy"),
+            ("waiting_for_cpu", "classifier_engine_busy"),
             ("resource_admission_unavailable", "classifier_engine_busy"),
             ("engine_unavailable", "classifier_engine_unavailable"),
             (

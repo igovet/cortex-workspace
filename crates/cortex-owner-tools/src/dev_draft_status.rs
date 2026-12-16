@@ -61,6 +61,9 @@ fn verify(project: &str, task: &str) -> CoreResult<()> {
     if key.clone().resolve_existing()?.directory() != expected {
         return Err(ISOLATION);
     }
+    if cortex_core::store::owner_commands::verify_file_draft(key.clone(), &expected, task)? {
+        return Ok(());
+    }
     let store = Store::open_waiting(key, OpenMode::LiveReadOnly)?;
     if store.key().directory() != expected {
         return Err(ISOLATION);

@@ -337,6 +337,7 @@ fn decimal(s: &str, max: usize, places: usize) -> bool {
 fn measured_resource(text: &str) -> bool {
     let text = text
         .strip_prefix("Waiting for stable memory readings (2 s); last measurement: ")
+        .or_else(|| text.strip_prefix("Waiting for memory pressure to clear; last measurement: "))
         .unwrap_or(text);
     let Some(text) = text.strip_prefix("Memory ") else {
         return false;
@@ -370,7 +371,12 @@ fn measured_resource(text: &str) -> bool {
             decimal(a, 3, 2) && b.strip_suffix('%').is_some_and(|b| digits(b, 1, 2))
         });
     }
-    if let Some(n) = measurement.strip_suffix("% of hard limit (95% launch threshold)") {
+    if let Some(n) = measurement
+        .strip_suffix("% of hard limit (95% launch threshold)")
+        .or_else(|| {
+            measurement.strip_suffix("% used including startup reservations (80% launch threshold)")
+        })
+    {
         return decimal(n, 14, 1);
     }
     measurement
@@ -385,7 +391,9 @@ fn measured_resource(text: &str) -> bool {
 pub fn resource_wait_label(reason: Option<&str>) -> Option<&str> {
     let reason = reason?;
     match reason {
-        "memory_critical" | "memory_headroom" | "waiting_for_memory" => Some("Waiting for memory"),
+        "memory_critical" | "memory_headroom" | "waiting_for_memory" | "memory_reserve"
+        | "memory_psi" | "memory_hard_limit" | "memory_recovering" => Some("Waiting for memory"),
+        "cpu_busy" | "waiting_for_cpu" => Some("Waiting for CPU usage to fall below 80%"),
         "engine_start_slot" | "waiting_for_engine_start_slot" => {
             Some("Waiting for another engine to start")
         }

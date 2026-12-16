@@ -5,7 +5,7 @@ use cortex_core::{
     },
     ownership::OwnerEpoch,
     ports::CommandObservation,
-    Store,
+    CoreError, Store,
 };
 use serde_json::{json, Value};
 use support::*;
@@ -848,14 +848,17 @@ fn planned_answers_require_provider_confirmation_except_for_owner_closed_unfinis
             "outcome_provider_unconfirmed"
         );
         // A stored answer from an earlier runtime must pass the same gate.
-        assert_eq!(
-            s.write(|db| {
+        let error = s.write(|db| {
                 db.execute("UPDATE runtime_tasks SET state='ANSWER_READY',synthesis='Closed' WHERE task_id='t'", [])?;
                 lifecycle::event_tx(db, "t", "ANSWER_SUBMITTED", done.clone())?;
                 complete_tx(db, "t", &e)
-            }).unwrap_err().code(),
-            "outcome_provider_unconfirmed"
-        );
+            }).unwrap_err();
+        assert_eq!(error.code(), "outcome_provider_unconfirmed");
+        let CoreError::CompletionGap { detail, .. } = error else {
+            panic!("expected provider confirmation gap");
+        };
+        assert_eq!(detail["outcome_gaps"][0]["id"], "fix");
+        assert_eq!(detail["outcome_gaps"][0]["required"], "current_provider_confirmation");
         if owner_close {
             s.write(|db| {
                 submit_answer_tx(
@@ -2282,10 +2285,17 @@ fn completion_refuses_a_recorded_result_that_leaves_the_goal_unmet() {
     e.artifacts.insert("r".into(), "f".repeat(64));
     with_outcomes(&s);
     verify(&s, &o, &e, "pass", 0);
-    for outcomes in [
-        json!(null),
-        json!([{"id":"prepare","status":"done","evidence":"r"}]),
-        json!([{"id":"prepare","status":"done","evidence":"r"},{"id":"push","status":"not_done"}]),
+    for (outcomes, field, ids) in [
+        (json!(null), "missing_outcome_ids", json!(["prepare","push"])),
+        (json!([{"id":"prepare","status":"done","evidence":"r"}]),
+            "missing_outcome_ids", json!(["push"])),
+        (json!([{"id":"prepare","status":"done","evidence":"r"},{"id":"push","status":"not_done"}]),
+            "not_done_outcome_ids", json!(["push"])),
+        (json!([{"id":"prepare","status":"done","evidence":"r"},{"id":"push","status":"done","evidence":"  "}]),
+            "missing_evidence_for", json!(["push"])),
+        (json!([{"id":"prepare","status":"done","evidence":"r"},
+            {"id":"prepare","status":"done","evidence":"r"},{"id":"push","status":"done","evidence":"r"}]),
+            "duplicate_outcome_ids", json!(["prepare"])),
     ] {
         s.write(|db| {
             db.execute(
@@ -2301,12 +2311,51 @@ fn completion_refuses_a_recorded_result_that_leaves_the_goal_unmet() {
             Ok(())
         })
         .unwrap();
-        assert_eq!(
-            s.write(|db| complete_tx(db, "t", &e)).unwrap_err().code(),
-            "completion_goal_not_met",
-            "{outcomes}"
-        );
+        let error = s.write(|db| complete_tx(db, "t", &e)).unwrap_err();
+        assert_eq!(error.code(), "completion_goal_not_met", "{outcomes}");
+        let CoreError::CompletionGap { detail, .. } = error else {
+            panic!("expected completion gap");
+        };
+        assert_eq!(detail[field], ids, "{outcomes}");
     }
+}
+
+#[test]
+fn final_certification_requires_retained_review_and_exact_mandatory_receipts() {
+    let (_p, store, owner, mut snapshot) = setup();
+    snapshot.artifacts.insert("r".into(), "f".repeat(64));
+    verify(&store, &owner, &snapshot, "pass", 0);
+    store.write(|db| {
+        submit_synthesis_tx(db, "t", &json!({"text":"Done","outcomes":[
+            {"id":"goal","status":"done","evidence":"r"}
+        ]}))?;
+        Ok(())
+    }).unwrap();
+    for (sql, code, field, expected) in [
+        ("DELETE FROM runtime_events WHERE task_id='t' AND type='REVIEW_NOT_REQUIRED'",
+            "completion_review_missing", "required", json!("current_review_binding")),
+        ("DELETE FROM runtime_events WHERE task_id='t' AND type='VERIFICATION_PASSED'",
+            "completion_verification_missing", "missing_verification", json!([["true"]])),
+        ("UPDATE runtime_events SET payload_json=json_set(payload_json,'$.checks',json('[]'))
+            WHERE task_id='t' AND type='VERIFICATION_PASSED'",
+            "completion_verification_missing", "verification_gaps",
+            json!([{"command_index":0,"argv":["true"],"reason":"missing_receipt"}])),
+        ("DELETE FROM runtime_requests WHERE task_id='t' AND operation='verification_command'",
+            "completion_verification_missing", "verification_gaps",
+            json!([{"command_index":0,"argv":["true"],"reason":"receipt_missing_or_replayed","receipt":"pass"}])),
+    ] {
+        // The entire attempted certification rolls back after the refusal.
+        let error = store.write(|db| {
+            db.execute(sql, [])?;
+            complete_tx(db, "t", &snapshot)
+        }).unwrap_err();
+        assert_eq!(error.code(), code);
+        let CoreError::CompletionGap { detail, .. } = error else {
+            panic!("expected completion gap");
+        };
+        assert_eq!(detail[field], expected);
+    }
+    store.write(|db| complete_tx(db, "t", &snapshot)).unwrap();
 }
 /// A direct answer after planned work reports the goal outcomes too; only the
 /// owner's own close-as-is answer lets one stay not done, and it is disclosed.

@@ -1592,17 +1592,16 @@ fn repeated_exclusive_memory_pressure_preserves_the_suite_and_requests_diagnosis
             assert_eq!(lifecycle::plan::required_verification(db, "t")?.len(), 12);
             if revision == 23 {
                 let open = diagnosis::open(db, "t")?.unwrap();
-                let node = diagnosis::node(&open);
-                assert_eq!(node["read_only"], true);
+                let context = diagnosis::coordinator_view(db, "t")?;
                 assert_eq!(
                     open["observations"][0]["receipt_ref"],
                     format!("{run}:11:rerun")
                 );
-                assert!(node["objective"]
+                assert!(context["note"]
                     .as_str()
                     .unwrap()
                     .contains(&format!("{run}:11:rerun")));
-                assert!(node["objective"]
+                assert!(context["note"]
                     .as_str()
                     .unwrap()
                     .contains("available memory"));

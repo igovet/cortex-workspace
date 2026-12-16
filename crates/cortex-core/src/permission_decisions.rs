@@ -14,9 +14,13 @@ use serde_json::{json, Value};
 pub const DEDUP_PREFIX: &str = "native_permission:";
 pub const ALLOW: &str = "Allow once";
 pub const DENY: &str = "Deny";
+pub(crate) fn option_id(question: &str, label: &str) -> String {
+    format!("wo_{}", &crate::digest(format!("{question}:{label}").as_bytes())[..40])
+}
+
 pub const ALLOWED: &str = "Allowed once";
 pub const DENIED: &str = "Denied";
-const SOURCE: &str = "owner_permission";
+pub(crate) const SOURCE: &str = "owner_permission";
 
 /// Whether the task is a native Workspace task (bound to a desktop execution).
 pub fn workspace_task_tx(db: &Connection, task: &str) -> CoreResult<bool> {
@@ -70,6 +74,16 @@ pub fn state_tx(db: &Connection, id: &str) -> CoreResult<Option<(String, Option<
         )
         .optional()?)
 }
+/// Explain why a permission waiter ended using the task state coherent with
+/// the withdrawal.
+pub fn waiter_drop_reason(state: Option<&str>) -> &'static str {
+    match state {
+        Some("PAUSED") => "task_paused",
+        Some("CANCELLED" | "COMPLETED" | "FAILED") => "task_stopped",
+        _ => "engine_request_ended",
+    }
+}
+
 /// Withdraws an open decision with a stated reason; false when it was not open.
 pub fn withdraw_tx(db: &Connection, task: &str, id: &str, reason: &str) -> CoreResult<bool> {
     let changed = db.execute(
@@ -199,4 +213,20 @@ pub fn receipt_tx(
         ),
     )?;
     Ok(())
+}
+
+pub(crate) fn receipt_outcome_tx(
+    db: &Connection,
+    task: &str,
+    attempt: &str,
+    tool_call_ref: &str,
+) -> CoreResult<Option<String>> {
+    Ok(db
+        .query_row(
+            "SELECT host_outcome FROM permission_receipts
+             WHERE task_id=? AND attempt_id=? AND tool_call_ref=?",
+            (task, attempt, tool_call_ref),
+            |row| row.get(0),
+        )
+        .optional()?)
 }

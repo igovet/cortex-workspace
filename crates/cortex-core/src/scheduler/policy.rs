@@ -16,11 +16,15 @@ use std::{collections::BTreeSet, os::unix::fs::MetadataExt, path::Path};
 mod coordination;
 pub mod peer_task_wait;
 pub mod peer_yield;
+mod scoped_verification;
 pub use coordination::{
     handoff_pending as shared_file_handoff_pending, incoming_proposals, shared_file_coordination,
     SHARED_FILE_COORDINATION,
 };
 pub use peer_yield::peer_pending_turn;
+pub use scoped_verification::{
+    scoped_verification_fallback, scoped_verification_file, scoped_verification_inputs,
+};
 mod peer;
 pub use peer::{
     confirm_delivery_tx, guidance_prompt, handoff_tx, peer_coordination, prepare_handoff,
@@ -290,7 +294,7 @@ pub(crate) fn absolute(root: &str, paths: &[String]) -> Vec<String> {
         })
         .collect()
 }
-const SHARED_FILE_PROPOSAL_SCOPE: &str = "SHARED_FILE_PROPOSAL_SCOPE";
+pub(crate) const SHARED_FILE_PROPOSAL_SCOPE: &str = "SHARED_FILE_PROPOSAL_SCOPE";
 
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize, PartialEq, Eq)]
 pub struct SharedProposalFile {
@@ -411,8 +415,7 @@ pub fn effective_scope_tx(
     assignment: Option<&str>,
     scope: &str,
 ) -> CoreResult<Vec<String>> {
-    let mut scopes = strings(&serde_json::from_str(scope)?)?;
-    if let Some(a) = assignment {
+    let (grants, proposals) = if let Some(a) = assignment {
         let grants = db
             .prepare(
                 "SELECT payload_json FROM runtime_events WHERE task_id=? AND type='ACCESS_GRANTED'
@@ -420,11 +423,23 @@ pub fn effective_scope_tx(
             )?
             .query_map((task, a), |r| r.get::<_, String>(0))?
             .collect::<Result<Vec<_>, _>>()?;
-        for s in grants {
-            scopes.extend(strings(&serde_json::from_str::<Value>(&s)?["added_paths"])?);
-        }
-        without_proposals(&mut scopes, &proposal_scope(db, task, a)?);
+        (grants, proposal_scope(db, task, a)?)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    effective_scope(scope, &grants, &proposals)
+}
+
+pub(crate) fn effective_scope(
+    scope: &str,
+    grants: &[String],
+    proposals: &[SharedProposalFile],
+) -> CoreResult<Vec<String>> {
+    let mut scopes = strings(&serde_json::from_str(scope)?)?;
+    for grant in grants {
+        scopes.extend(strings(&serde_json::from_str::<Value>(grant)?["added_paths"])?);
     }
+    without_proposals(&mut scopes, proposals);
     Ok(scopes
         .into_iter()
         .map(|s| canonical(&s))
@@ -534,6 +549,10 @@ pub fn snapshot_verification_only(db: &Connection, task: &str) -> CoreResult<boo
             .all(|argv| argv[0] == "cortex-verify-container"))
 }
 
+pub(crate) fn verification_reacquires_checkout(db: &Connection, task: &str) -> CoreResult<bool> {
+    Ok(snapshot_verification_only(db, task)? || scoped_verification_inputs(db, task)?.is_some())
+}
+
 enum ReviewCheckout {
     Entry,
     Holder,
@@ -613,8 +632,29 @@ fn review_paths(
         // checks sealed inputs independently of the live writer. Mixed plans
         // keep the normal checkout hold for their opaque host commands.
         "VERIFYING" if snapshot_verification_only(db, task)? => return Ok(Vec::new()),
+        "VERIFYING" => {
+            if sprint_planning::uses_runtime_verification(db, task)? {
+                return Ok(Vec::new());
+            }
+            if let Some(mut paths) = scoped_verification_inputs(db, task)? {
+                if scoped_verification_fallback(db, task, revision)?
+                    || scoped_verification::unsealed_verification_active(db, task, revision)?
+                {
+                    return Ok(checkout());
+                }
+                if let Some(reviewed) =
+                    crate::lifecycle::completion::scoped_verification_review_paths(db, task)?
+                {
+                    paths.extend(reviewed);
+                    paths.sort_unstable();
+                    paths.dedup();
+                    return Ok(absolute(root, &paths));
+                }
+            }
+            return Ok(checkout());
+        }
         // Host commands and reconciliation may read any part of the checkout.
-        "VERIFYING" | "RECONCILING" | "ANSWER_READY" => {
+        "RECONCILING" | "ANSWER_READY" => {
             return Ok(if sprint_planning::uses_runtime_verification(db, task)? {
                 Vec::new()
             } else {
@@ -918,6 +958,13 @@ fn review_not_admitted(
     revision: i64,
 ) -> CoreResult<bool> {
     if state == "VERIFYING" {
+        if scoped_verification_fallback(db, task, revision)?
+            && !scoped_verification::unsealed_verification_active(db, task, revision)?
+        {
+            // A sealed predecessor can still be awaiting settlement. Its
+            // isolated input did not require a full reservation.
+            return Ok(true);
+        }
         return Ok(db.query_row(
             "SELECT NOT EXISTS(SELECT 1 FROM runtime_requests i
              WHERE i.task_id=?1 AND i.actor='native-verifier'
@@ -930,9 +977,11 @@ fn review_not_admitted(
             |row| row.get(0),
         )?);
     }
-    if matches!(state, "RECONCILING" | "ANSWER_READY") && snapshot_verification_only(db, task)? {
-        // A sealed run can transition while a canonical writer is still active.
-        // That earlier writer must be able to finish or expand its reservation.
+    if matches!(state, "RECONCILING" | "ANSWER_READY")
+        && verification_reacquires_checkout(db, task)?
+    {
+        // Isolated verification can finish while a canonical writer is still
+        // active. That earlier writer must be able to finish or expand its scope.
         return Ok(true);
     }
     if !matches!(state, "EXECUTING" | "REVIEWING") {
@@ -1810,7 +1859,7 @@ pub(crate) fn write_conflict(db: &Connection, task: &str) -> CoreResult<Option<V
     };
     if matches!(state.as_str(), "REVIEWING" | "VERIFYING")
         || (matches!(state.as_str(), "RECONCILING" | "ANSWER_READY")
-            && snapshot_verification_only(db, task)?)
+            && verification_reacquires_checkout(db, task)?)
     {
         if let Some(conflict) = review_writer_tx(db, task)? {
             return Ok(Some(conflict));

@@ -75,6 +75,19 @@ fn retries(db: &Transaction<'_>, a: &str) -> CoreResult<i64> {
     )?)
 }
 
+fn losses(db: &Transaction<'_>, assignment: &str) -> CoreResult<i64> {
+    Ok(db.query_row(
+        "SELECT count(*) FROM runtime_events e JOIN runtime_nodes n ON n.task_id=e.task_id
+           AND n.assignment_ref=json_extract(e.payload_json,'$.assignment_ref')
+         WHERE e.task_id='t' AND n.assignment_ref=? AND n.status='failed'
+           AND e.type='WORKER_FAILED'
+           AND json_extract(e.payload_json,'$.reason')='worker_attempt_lost'
+           AND json_extract(e.payload_json,'$.coordinator_recovery')=1",
+        [assignment],
+        |r| r.get(0),
+    )?)
+}
+
 #[test]
 fn restart_question_waits_for_every_answer_then_rebinds_once() {
     for count in [1, 2] {
@@ -90,7 +103,9 @@ fn restart_question_waits_for_every_answer_then_rebinds_once() {
                     }
                 ));
                 assert_eq!(retries(db, "old")?, 0);
-                assert_eq!(retries(db, "other")?, 1);
+                assert_eq!(retries(db, "other")?, 0);
+                assert_eq!(losses(db, "other")?, 1);
+                assert_eq!(losses(db, "old")?, 0);
                 assert!(waits::answer_selected_tx(
                     db,
                     "t",
@@ -365,15 +380,8 @@ fn exhausted_worker_closes_only_its_settled_attempt() {
         retry_stopped_workers(db, "t")?;
         retry_stopped_workers(db, "t")?;
         assert_eq!(db.query_row("SELECT count(*) FROM runtime_nodes WHERE assignment_ref='old' AND status='failed' AND result_json IS NULL",[],|r|r.get::<_,i64>(0))?,1);
-        assert_eq!(
-            db.query_row(
-                "SELECT count(*) FROM runtime_events WHERE type='WORKER_FAILED'
-            AND json_extract(payload_json,'$.reason')='worker_retry_limit'",
-                [],
-                |r| r.get::<_, i64>(0)
-            )?,
-            1
-        );
+        assert_eq!(losses(db, "old")?, 1);
+        assert_eq!(retries(db, "old")?, 0);
         assert_eq!(db.query_row("SELECT count(*) FROM runtime_nodes n JOIN trusted_channels c ON c.assignment_id=n.assignment_ref
              WHERE n.assignment_ref='other' AND n.status='running' AND c.revoked_at IS NULL",[],|r|r.get::<_,i64>(0))?,1);
         Ok(())
@@ -519,8 +527,18 @@ fn restart_question_stale_or_nonquestion_wait_does_not_hold_retry() {
                 _ => unreachable!(),
             }
             waits::change_tx(db, &mut w)?;
-            retry_stopped_workers(db, "t")?;
-            assert_eq!(retries(db, "old")?, 1, "{case}");
+            assert!(
+                matches!(
+                    retry_stopped_workers(db, "t")?,
+                    RetryBatch::Active {
+                        preserved_wait: false,
+                        restart_question: false,
+                    }
+                ),
+                "{case}"
+            );
+            assert_eq!(retries(db, "old")?, 0, "{case}");
+            assert_eq!(losses(db, "old")?, 1, "{case}");
             Ok(())
         });
     }

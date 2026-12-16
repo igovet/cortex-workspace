@@ -367,12 +367,43 @@ pub fn status(db: &Connection, task: &str, source: Option<&str>) -> CoreResult<O
         "SELECT t.revision, o.epoch FROM runtime_tasks t LEFT JOIN task_owners o USING(task_id) WHERE t.task_id=?",
         [task], |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
+    Ok(Some(render_status(policy, run, intent, revision, epoch, context, source)))
+}
+
+/// Render release qualification from the compact file-state facts collected
+/// for one task.  This is the SQL-free counterpart of [`status`].  Callers
+/// must bind every argument to the same committed file prefix before calling
+/// it.  In particular, `intent` is the latest `RELEASE_QUALIFICATION_STARTED`
+/// event id and `context` is the latest lifecycle context event id.
+pub fn status_from_facts(
+    policy: Option<Policy>,
+    run: Option<Value>,
+    intent: Option<i64>,
+    revision: i64,
+    epoch: Option<i64>,
+    context: i64,
+    source: Option<&str>,
+) -> CoreResult<Option<Value>> {
+    let Some(policy) = policy else {
+        return Ok(None);
+    };
+    let run = run
+        .map(serde_json::from_value::<Run>)
+        .transpose()?;
+    Ok(Some(render_status(policy, run, intent, revision, epoch, context, source)))
+}
+
+fn render_status(
+    policy: Policy,
+    run: Option<Run>,
+    intent: Option<i64>,
+    revision: i64,
+    epoch: Option<i64>,
+    context: i64,
+    source: Option<&str>,
+) -> Value {
     let mut reason = match &run {
-        None => Some(if intent.is_some() {
-            "checks_required"
-        } else {
-            "not_run"
-        }),
+        None => Some(if intent.is_some() { "checks_required" } else { "not_run" }),
         Some(r)
             if r.revision != revision
                 || Some(r.owner_epoch) != epoch
@@ -418,11 +449,17 @@ pub fn status(db: &Connection, task: &str, source: Option<&str>) -> CoreResult<O
         .as_ref()
         .filter(|_| binding_current)
         .map(|r| &r.observation.gate_diagnostics);
-    Ok(Some(
-        json!({"diagnostics":diagnostics,"profile":policy.profile,"channel":policy.channel,"state":state,"reason":reason,
-        "checkoutSourceDigest":source,"sourceDigest":run.as_ref().map(|r| &r.observation.source_digest),
-        "archiveSha256":run.as_ref().and_then(|r| r.observation.archive_sha256.as_ref()), "gates":gates}),
-    ))
+    json!({
+        "diagnostics": diagnostics,
+        "profile": policy.profile,
+        "channel": policy.channel,
+        "state": state,
+        "reason": reason,
+        "checkoutSourceDigest": source,
+        "sourceDigest": run.as_ref().map(|r| &r.observation.source_digest),
+        "archiveSha256": run.as_ref().and_then(|r| r.observation.archive_sha256.as_ref()),
+        "gates": gates,
+    })
 }
 
 pub fn archive(

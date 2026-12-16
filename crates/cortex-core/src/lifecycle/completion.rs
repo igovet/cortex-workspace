@@ -1,6 +1,13 @@
 //! Runtime-only certification. Python oracle: orchestration/state.py:246-298,
 //! 1861-1946,1993-2018,2104-2150,2244-2297. No model-provided pass flag
 //! can complete a task. Observations must come from the daemon's effect ports.
+mod phase;
+pub use phase::{
+    advance_phase_tx, pending_phase, start_phase_tx, unchanged_plan_advance,
+    unchanged_submission_advance,
+};
+pub(super) use phase::{coordinator_channel, resume_phase_tx, verification_ready_tx};
+
 use super::{
     domain, event_tx, plan, request_tx, waits, MAX_REVIEW_CYCLES, MAX_VERIFICATION_REPAIRS,
 };
@@ -42,7 +49,7 @@ pub struct EvidenceSnapshot {
     /// metadata past the host's byte bound. A bound file missing here makes that
     /// binding unavailable, never satisfied.
     pub task_files: BTreeMap<String, String>,
-    /// File and ancestor identities observed for literal comparison inputs.
+    /// File and ancestor identities observed for literal verification inputs.
     pub verification_files: BTreeMap<String, String>,
 }
 pub(super) fn tag_checkout(mut payload: Value, snapshot: &EvidenceSnapshot) -> Value {
@@ -419,6 +426,27 @@ pub fn bound_files_tx(db: &Connection, task: &str) -> CoreResult<BTreeSet<String
         .collect())
 }
 
+/// Sharing a checkout during verification requires an independent file-bound
+/// review. A waiver or an owner's close decision keeps whole-checkout admission.
+pub fn scoped_verification_review_paths(
+    db: &Connection,
+    task: &str,
+) -> CoreResult<Option<Vec<String>>> {
+    if owner_close_binding_tx(db, task)?.is_some() {
+        return Ok(None);
+    }
+    let Some(review) = completion_review(db, task)? else {
+        return Ok(None);
+    };
+    let Some(assignment) = review.assignment.filter(|_| review.status == "completed") else {
+        return Ok(None);
+    };
+    if review_binding_scope(db, task, &assignment)? != "task_files" {
+        return Ok(None);
+    }
+    Ok(review_bound_files(db, task, &assignment)?.filter(|paths| !paths.is_empty()))
+}
+
 /// Only direct comparisons of two regular files have a known narrow input
 /// scope. Shells, project programs and checks with other arguments stay opaque.
 fn comparison_inputs(argv: &[String]) -> Option<[&str; 2]> {
@@ -444,10 +472,52 @@ pub fn verification_input_paths(db: &Connection, task: &str) -> CoreResult<BTree
     Ok(plan::verification(&plan["verification"])
         .unwrap_or_default()
         .iter()
-        .filter_map(|argv| comparison_inputs(argv))
-        .flatten()
+        .flat_map(|argv| {
+            comparison_inputs(argv)
+                .into_iter()
+                .flatten()
+                .chain(crate::scheduler::policy::scoped_verification_file(argv))
+        })
         .map(str::to_owned)
         .collect())
+}
+
+fn isolated_file_states(
+    argv: &[String],
+    snapshot: &EvidenceSnapshot,
+) -> Option<BTreeMap<String, String>> {
+    if snapshot.incomplete || snapshot.metadata_only || snapshot.cap_reached {
+        return None;
+    }
+    let path = crate::scheduler::policy::scoped_verification_file(argv)?;
+    let state = snapshot.task_files.get(path)?;
+    if !snapshot.verification_files.contains_key(path) || !state.starts_with("file:") {
+        return None;
+    }
+    Some(BTreeMap::from([(path.to_owned(), state.to_owned())]))
+}
+
+/// Match a cleaned isolated command copy to a witnessed file in the checkout.
+pub fn isolated_file_matches(argv: &[String], snapshot: &EvidenceSnapshot, source: &Value) -> bool {
+    source["kind"] == "isolated_file_copy"
+        && source["cleanup_confirmed"] == true
+        && isolated_file_states(argv, snapshot)
+            .is_some_and(|states| source["inputs"] == json!(states))
+}
+
+fn retained_check_states(
+    check: &Value,
+    snapshot: &EvidenceSnapshot,
+) -> Option<BTreeMap<String, String>> {
+    let argv = serde_json::from_value::<Vec<String>>(check["argv"].clone()).ok()?;
+    let source = &check["source_evidence"];
+    if source["kind"] == "isolated_file_copy" {
+        isolated_file_states(&argv, snapshot).filter(|_| {
+            source["cleanup_confirmed"] == true && source["inputs"] == check["comparison_inputs"]
+        })
+    } else {
+        comparison_states(&argv, snapshot)
+    }
 }
 
 fn comparison_states(
@@ -554,8 +624,33 @@ pub fn record_driver_stop_tx(
         payload["revision"] = json!(domain::task_tx(db, task)?.1);
         payload["completion_drift"] = drift.clone();
     }
+    if let CoreError::CompletionGap { detail, .. } = error {
+        payload["revision"] = json!(domain::task_tx(db, task)?.1);
+        payload["completion_gap"] = detail.clone();
+    }
     event_tx(db, task, "NATIVE_DRIVER_STOPPED", payload)?;
     Ok(())
+}
+
+pub(crate) fn latest_completion_gap(db: &Connection, task: &str) -> CoreResult<Option<Value>> {
+    let raw: Option<String> = db.query_row(
+        "SELECT json_object('event',e.id,'code',json_extract(e.payload_json,'$.reason'),
+                            'detail',json_extract(e.payload_json,'$.completion_gap'))
+         FROM runtime_events e JOIN runtime_tasks t USING(task_id)
+         WHERE e.task_id=?1 AND e.actor='runtime'
+           AND e.type IN ('NATIVE_DRIVER_STOPPED','ANSWER_NOT_CERTIFIED')
+           AND json_extract(e.payload_json,'$.revision')=t.revision
+           AND json_type(e.payload_json,'$.completion_gap')='object'
+           AND e.id>coalesce((SELECT max(id) FROM runtime_events WHERE task_id=?1
+             AND (type IN ('TASK_REOPENED','PLAN_ACCEPTED','PLAN_AMENDED','WORKER_COMPLETED',
+               'REVIEW_NOT_REQUIRED','VERIFICATION_PASSED','VERIFICATION_REVISED','VERIFICATION_FAILED',
+               'VERIFICATION_REVISION_CHANGED','OUTCOME_ACTION_OBSERVED')
+               OR type='TASK_STATE_CHANGED' AND json_extract(payload_json,'$.state')='COMPLETED')),0)
+         ORDER BY e.id DESC LIMIT 1",
+        [task],
+        |row| row.get(0),
+    ).optional()?;
+    Ok(raw.map(|raw| serde_json::from_str(&raw)).transpose()?)
 }
 
 pub(crate) fn latest_completion_drift(db: &Connection, task: &str) -> CoreResult<Option<Value>> {
@@ -587,9 +682,9 @@ fn immutable_source_matches(snapshot: &EvidenceSnapshot, retained: &Value) -> bo
         })
 }
 
-/// A live writer may complete after a sealed run. Refresh its checks once the
-/// canonical checkout is readable again. Preflight keeps or renews review based
-/// on the files the verdict actually bound.
+/// A live writer may complete after a sealed run. Record which inputs changed
+/// and request a new verification decision for coordinator-managed plans.
+/// Preflight keeps or renews review based on the files the verdict actually bound.
 pub fn refresh_sealed_verification_tx(
     db: &Transaction<'_>,
     task: &str,
@@ -658,7 +753,7 @@ pub fn refresh_sealed_verification_tx(
                 "invalidated_receipts":invalidated,"reused_check_indices":reused,"retained_comparisons":links,
             }),
         )?;
-        domain::state_tx(db, task, TaskState::Verifying, None)?;
+        verification_ready_tx(db, task, revision)?;
         return Ok(true);
     }
     let source = &verification["source_evidence"];
@@ -676,7 +771,7 @@ pub fn refresh_sealed_verification_tx(
             "expected_digest":source["source_digest"],"observed_digest":observed,
         }),
     )?;
-    domain::state_tx(db, task, TaskState::Verifying, None)?;
+    verification_ready_tx(db, task, revision)?;
     Ok(true)
 }
 
@@ -1255,23 +1350,6 @@ pub fn compound_checks_diagnostic(argv: &[String]) -> Option<String> {
 }
 pub(super) fn unproved_inline_shell(argv: &[String]) -> bool {
     inline_shell_script(command_words(argv)).is_some_and(|s| !s.is_empty()) && trivial_command(argv)
-}
-
-/// An observation's failure can warrant repeating the review with another
-/// method. Opaque wrappers and scripts that run an actual check cannot.
-pub(super) fn diagnostic_command(argv: &[String]) -> bool {
-    let words = command_words(argv);
-    if let Some(script) = inline_shell_script(words) {
-        return shell_script(script).is_some_and(|commands| {
-            commands.iter().all(|command| {
-                let argv: Vec<_> = command.iter().map(|word| word.text.clone()).collect();
-                !argv.is_empty()
-                    && inline_shell_script(command_words(&argv)).is_none()
-                    && trivial_command(&argv)
-            })
-        });
-    }
-    !words.is_empty() && trivial_command(words)
 }
 
 /// Whether a command cannot verify a check: its exit status is not proven to come
@@ -2013,7 +2091,7 @@ fn schedule_review_tx(
         w["revision_digest"] = json!(observed);
         w["head"] = json!(snapshot.head);
         event_tx(db, task, "REVIEW_NOT_REQUIRED", w)?;
-        return domain::state_tx(db, task, TaskState::Verifying, None);
+        return verification_ready_tx(db, task, revision);
     }
     let cycle: i64 = db.query_row(
         "SELECT review_cycle+1 FROM runtime_tasks WHERE task_id=?",
@@ -2039,6 +2117,9 @@ fn schedule_review_tx(
             (task,revision,cycle-1,format!("_review_{}",cycle-1)), |row| row.get::<_,bool>(0))?)
     {
         domain::stop_tx(db, task, "review_cycle_limit")?;
+        return Ok(());
+    }
+    if phase::await_review_tx(db, task, revision, cycle - 1, observed)? {
         return Ok(());
     }
     db.execute("INSERT INTO runtime_nodes(task_id,revision,node_id,role,objective,dependencies_json,scope_json,stage,status)
@@ -2117,6 +2198,10 @@ pub fn start_review_tx(
     ).optional()?.flatten();
     let mut payload =
         json!({"assignment_ref":assignment,"revision_digest":revision_digest,"binding":binding});
+    if !snapshot.metadata_only && !snapshot.cap_reached && !snapshot.incomplete {
+        payload["checkout_digest"] = json!(snapshot.project_digest);
+        payload["ignored_digest"] = json!(snapshot.ignored_digest);
+    }
     if !super::outcome_review::scoped_assignment(db, task, assignment)? {
         payload["binding_scope"] = json!(review_binding_scope(db, task, assignment)?);
     }
@@ -2945,6 +3030,69 @@ mod review_coverage_status_tests {
     }
 
     #[test]
+    fn env_example_needs_text_even_after_a_complete_property_check() {
+        let db = coverage_db();
+        let sha = "a".repeat(64);
+        let path = "app/.env.example";
+        let key = format!("file-read:{}", crate::digest(path.as_bytes()));
+        db.execute_batch(
+            "INSERT INTO runtime_nodes VALUES('t',1,'_review_0','prior','review','completed','{}');
+             INSERT INTO trusted_channels VALUES('t','prior','old','revoked');",
+        )
+        .unwrap();
+        for channel in ["old", "channel"] {
+            db.execute(
+                "INSERT INTO runtime_requests VALUES('t','native_file_read',?,?,?)",
+                (
+                    channel,
+                    &key,
+                    json!({"sha256":sha,"complete":true,"content":"sensitive_properties",
+                        "sensitive_properties":true,"metadata_only":true,"values_exposed":false,
+                        "properties":[]})
+                    .to_string(),
+                ),
+            )
+            .unwrap();
+        }
+        let event = json!({"assignment_ref":"a","packet":{
+            "node_review":{"node":"app"},"read_scope":[path],"read_scope_covers_change":false,
+            "outside_read_scope":[path],"changed_files":{"complete":true,"attribution_complete":true,
+            "files":[{"path":path,"current_sha256":sha,"required":true,
+                      "review_content":"sensitive_properties"},
+                     {"path":"app/.env","current_sha256":sha,"required":false,
+                      "review_content":"sensitive_properties"}]}}}).to_string();
+        db.execute(
+            "INSERT INTO runtime_events(task_id,type,payload_json) VALUES('t','REVIEW_PACKET',?)",
+            [&event],
+        )
+        .unwrap();
+        let packet = review_packet_of(&db, "t", "a").unwrap().unwrap();
+        assert_eq!(packet["read_scope_covers_change"], true);
+        assert_eq!(packet["outside_read_scope"], json!([]));
+        let files = &packet["changed_files"]["files"];
+        assert!(files[0]["review_content"].is_null());
+        assert_eq!(files[1]["review_content"], SENSITIVE_PROPERTIES);
+        let missing =
+            || review_coverage_missing_tx(&db, "t", "a", &json!({"verdict":"APPROVE"})).unwrap();
+        assert_eq!(
+            missing()[0]["reason"],
+            "current complete read is missing or stale"
+        );
+        db.execute(
+            "UPDATE runtime_requests SET result_json=? WHERE actor='channel'",
+            [json!({"sha256":sha,"complete":true,"lines":[1]}).to_string()],
+        )
+        .unwrap();
+        assert!(missing().is_empty());
+        let raw: String = db
+            .query_row("SELECT payload_json FROM runtime_events", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(raw, event);
+    }
+
+    #[test]
     fn sensitive_env_requires_hash_bound_property_receipt_without_secret_bytes() {
         let db = coverage_db();
         let sha = "a".repeat(64);
@@ -3175,6 +3323,14 @@ const NO_TEXT: [&str; 4] = ["binary", "image", "opaque", "bulk"];
 /// which named properties exist, but not their values.
 const SENSITIVE_PROPERTIES: &str = "sensitive_properties";
 
+/// A complete property check never proves that the reviewer read the text,
+/// even if an older packet classified the same bytes as sensitive.
+pub fn property_only_receipt(read: &Value) -> bool {
+    read["metadata_only"] == true
+        || read["sensitive_properties"] == true
+        || read["content"] == SENSITIVE_PROPERTIES
+}
+
 fn file_coverage(
     db: &rusqlite::Connection,
     task: &str,
@@ -3243,6 +3399,13 @@ fn file_coverage(
                 FileCoverage::Missing("safe property-only check is missing or stale")
             },
         );
+    }
+    if property_only_receipt(&read) {
+        return Ok(if no_text {
+            FileCoverage::NoText
+        } else {
+            FileCoverage::Missing("current complete read is missing or stale")
+        });
     }
     // A read of these exact bytes that found no text proves there is nothing to
     // read as text.
@@ -3318,7 +3481,7 @@ pub(super) fn reviewed_before(
         let Ok(read) = serde_json::from_str::<Value>(&raw) else {
             continue;
         };
-        if read["sha256"] != sha256 || read["content"] == "binary" {
+        if read["sha256"] != sha256 || read["content"] == "binary" || property_only_receipt(&read) {
             continue;
         }
         if read["complete"] == true {
@@ -3649,13 +3812,72 @@ fn review_lines_read(ranges: &Value, lines: &Value) -> bool {
                 _ => false,
             })
 }
-/// The latest review packet the host recorded for `assignment`.
-pub(super) fn review_packet_of(
+/// Apply current read requirements to a copy of a retained packet. Preserve
+/// the original journal event, its file hashes and its assignment scope.
+pub fn apply_review_read_policy(packet: &mut Value) {
+    let Some(files) = packet
+        .get_mut("changed_files")
+        .and_then(|changed| changed.get_mut("files"))
+        .and_then(Value::as_array_mut)
+    else {
+        return;
+    };
+    let mut templates = BTreeSet::new();
+    for file in files {
+        if file["review_content"] == SENSITIVE_PROPERTIES {
+            if let Some(path) = file["path"]
+                .as_str()
+                .filter(|p| crate::access::review_template(p))
+            {
+                templates.insert(path.to_owned());
+                file.as_object_mut().unwrap().remove("review_content");
+            }
+        }
+    }
+    if templates.is_empty() {
+        return;
+    }
+    let changed = &mut packet["changed_files"];
+    let guidance = changed["review_content_guidance"]
+        .as_str()
+        .unwrap_or_default();
+    changed["review_content_guidance"] = json!(format!(
+        "Read .env.example as ordinary text. Property checks apply only to files marked sensitive_properties. {guidance}"
+    ));
+    // Older node and outcome packets excluded credential paths even when
+    // the assignment explicitly listed them. Never extend the scope itself.
+    if packet["node_review"].is_object() || packet["outcome_review"].is_object() {
+        templates.retain(|path| {
+            packet["read_scope"].as_array().is_some_and(|scope| {
+                scope
+                    .iter()
+                    .any(|entry| entry.as_str() == Some(path.as_str()))
+            })
+        });
+        if let Some(outside) = packet
+            .get_mut("outside_read_scope")
+            .and_then(Value::as_array_mut)
+        {
+            let before = outside.len();
+            outside.retain(|path| !path.as_str().is_some_and(|p| templates.contains(p)));
+            if before > 0 && outside.is_empty() {
+                packet["read_scope_covers_change"] = json!(true);
+            }
+        }
+    }
+}
+
+/// The latest review packet with the current project read policy applied.
+pub fn review_packet_of(
     db: &rusqlite::Connection,
     task: &str,
     assignment: &str,
 ) -> CoreResult<Option<Value>> {
-    review_packet_at(db, task, assignment, i64::MAX)
+    let mut packet = review_packet_at(db, task, assignment, i64::MAX)?;
+    if let Some(packet) = &mut packet {
+        apply_review_read_policy(packet);
+    }
+    Ok(packet)
 }
 
 fn review_packet_at(
@@ -3831,14 +4053,12 @@ const REQUIRED_GAP: &str = "required_files";
 /// the runtime stops refusing it (owner store 2026-11-21: one review was refused
 /// five times for 32 small generated SVG files and the task waited on the owner). A
 /// refusal is a chance to read, never a loop. An approval that still leaves required
-/// files unread is then recorded as INCOMPLETE, not as an approval: it goes to a
-/// follow-up review of just those files and then to the owner
-/// (`partial_coverage_tx`), and never reaches verification as approved.
+/// files unread is then recorded as INCOMPLETE. The next coverage page must
+/// reduce the remaining gap or the coordinator chooses the next approach.
 const COVERAGE_REFUSALS: i64 = 2;
 /// Turns an approval whose review left required changed files uncovered into an
-/// INCOMPLETE review that names them (`not_covered`, blocker `tool_unavailable`, so
-/// the runtime schedules one follow-up review slice for them and then asks the owner
-/// for an explicit scope exception). The reviewer's own verdict stays on the result as
+/// INCOMPLETE review that names them. Only runtime-measured coverage gaps
+/// qualify for pagination. The reviewer's own verdict stays on the result as
 /// `reviewer_verdict`. Returns whether the result was converted.
 fn partial_coverage_tx(result: &mut Value, limits: &[Value]) -> bool {
     let gaps: Vec<&Value> = limits
@@ -5008,10 +5228,7 @@ pub(super) fn reused_comparison(
     snapshot: &EvidenceSnapshot,
     peer_commands: &[Value],
 ) -> bool {
-    let Ok(argv) = serde_json::from_value::<Vec<String>>(check["argv"].clone()) else {
-        return false;
-    };
-    comparison_states(&argv, snapshot)
+    retained_check_states(check, snapshot)
         .is_some_and(|states| check["comparison_inputs"] == json!(states))
         && !peer_commands.contains(&check["argv"])
 }
@@ -5094,9 +5311,7 @@ fn require_reused_comparisons(
             .ok_or(CoreError::Refused("completion_verification_missing"))?;
         if !reused_comparison(prior, snapshot, &peer) {
             let expected = &prior["comparison_inputs"];
-            let current = serde_json::from_value::<Vec<String>>(prior["argv"].clone())
-                .ok()
-                .and_then(|argv| comparison_states(&argv, snapshot));
+            let current = retained_check_states(prior, snapshot);
             let fingerprint = |states: &Value| {
                 states
                     .is_object()
@@ -5518,6 +5733,21 @@ pub fn retain_check_with_inputs_tx(
     {
         retained["output_truncated"] = json!(true);
     }
+    let source = &value["source_evidence"];
+    if source["kind"] == "isolated_file_copy" && observed.complete {
+        if before.is_some_and(|before| isolated_file_matches(argv, before, source))
+            && isolated_file_matches(argv, snapshot, source)
+            && cause["output_truncated"] == false
+            && raw["argv"] == json!(argv)
+        {
+            if observed.exit_code == Some(0) {
+                retained["comparison_inputs"] = source["inputs"].clone();
+            }
+        } else {
+            retained["complete"] = json!(false);
+            retained["failure"] = json!("isolated_verification_input_changed");
+        }
+    }
     if let Some(before) = before {
         if let Some(inputs) = comparison_states(argv, snapshot) {
             if before.project_digest == snapshot.project_digest
@@ -5769,7 +5999,15 @@ pub fn verification_wait_tx(db: &rusqlite::Connection, task: &str) -> CoreResult
     if kind != "VERIFICATION_ENVIRONMENT_WAIT" {
         return Ok(None);
     }
-    let mut wait: Value = serde_json::from_str(&raw)?;
+    verification_wait_payload(id, &raw, revision)
+}
+
+pub(crate) fn verification_wait_payload(
+    id: i64,
+    raw: &str,
+    revision: i64,
+) -> CoreResult<Option<Value>> {
+    let mut wait: Value = serde_json::from_str(raw)?;
     if wait["revision"] != revision {
         return Ok(None);
     }
@@ -7572,6 +7810,14 @@ fn record_verification(
         }
         let bound_receipt = v["complete"] == true
             && (!sealed || immutable_source_matches(snapshot, &v["source_evidence"]))
+            && (v["source_evidence"]["kind"] != "isolated_file_copy"
+                || slot
+                    .and_then(|index| {
+                        serde_json::from_value::<Vec<String>>(commands[index].clone()).ok()
+                    })
+                    .is_some_and(|argv| {
+                        isolated_file_matches(&argv, snapshot, &v["source_evidence"])
+                    }))
             && v["exit_code"].as_i64().is_some()
             && v["failure"].is_null()
             && v["signal"].is_null()
@@ -8420,6 +8666,106 @@ fn verified_after_uncertainty(
         "revision":pass["revision"],"historical_commands":count,"outcomes_known":false,"replayed":false})))
 }
 
+fn completion_gap(code: &'static str, detail: Value) -> CoreError {
+    CoreError::CompletionGap { code, detail }
+}
+
+fn missing_completion_review(db: &Connection, task: &str) -> CoreResult<CoreError> {
+    let node = completion_review(db, task)?.map(|review| {
+        let result: Option<Value> = review
+            .result
+            .and_then(|raw| serde_json::from_str(&raw).ok());
+        json!({"id":review.node,"status":review.status,
+            "verdict":result.as_ref().map(|r| &r["verdict"]),
+            "report":result.as_ref().map(|r| &r["report_ref"])})
+    });
+    Ok(completion_gap(
+        "completion_review_missing",
+        json!({"required":"current_review_binding","review":node}),
+    ))
+}
+
+fn missing_completion_verification(
+    accepted: &Value,
+    binding_event: i64,
+    verification_event: Option<i64>,
+    decision: Option<&Value>,
+) -> CoreError {
+    let required = &accepted["verification"];
+    let missing = decision.map_or_else(
+        || required.as_array().cloned().unwrap_or_default(),
+        |decision| unresolved_commands(decision, required),
+    );
+    completion_gap(
+        "completion_verification_missing",
+        json!({"binding_event":binding_event,"verification_event":verification_event,
+            "required_verification":required,"missing_verification":missing}),
+    )
+}
+
+/// Recheck the retained command observations on stamped passes. Comparison
+/// passes rejoin their original observations separately below.
+fn require_stamped_verification(
+    db: &Connection,
+    task: &str,
+    accepted: &Value,
+    event: i64,
+    actor: &str,
+    decision: &Value,
+) -> CoreResult<()> {
+    let commands = verification_commands(db, task, accepted)?;
+    let checks = decision["checks"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let mut references = BTreeSet::new();
+    let mut gaps = Vec::new();
+    for (index, argv) in commands.iter().enumerate() {
+        let Some(check) = checks.get(index) else {
+            gaps.push(json!({"command_index":index,"argv":argv,"reason":"missing_receipt"}));
+            continue;
+        };
+        let reference = check["receipt_ref"].as_str().filter(|s| !s.is_empty());
+        let bound = check["argv"] == json!(argv)
+            && check["owner_epoch"] == decision["owner_epoch"]
+            && check["revision"] == decision["revision"]
+            && check["revision_digest"] == decision["revision_digest"]
+            && check["review_event"] == decision["review_event"]
+            && check["owner_close_event"] == decision["owner_close_event"];
+        let passed = check["complete"] == true
+            && check["exit_code"] == 0
+            && check["truncated"] != true
+            && check["output_truncated"] != true
+            && check["signal"].is_null()
+            && check["failure"].is_null();
+        let reason = match reference {
+            _ if !bound => Some("receipt_binding_mismatch"),
+            _ if !passed => Some("receipt_does_not_pass"),
+            Some(reference)
+                if references.insert(reference)
+                    && retained_receipt_once(db, task, reference, check)? =>
+            {
+                None
+            }
+            _ => Some("receipt_missing_or_replayed"),
+        };
+        if let Some(reason) = reason {
+            gaps.push(
+                json!({"command_index":index,"argv":argv,"reason":reason,"receipt":reference}),
+            );
+        }
+    }
+    if actor != "runtime" || commands.len() != checks.len() || !gaps.is_empty() {
+        return Err(completion_gap(
+            "completion_verification_missing",
+            json!({"verification_event":event,"required_verification":commands,
+                "expected_receipts":commands.len(),"observed_receipts":checks.len(),
+                "runtime_decision":actor=="runtime","verification_gaps":gaps}),
+        ));
+    }
+    Ok(())
+}
+
 pub fn complete_tx(
     db: &Transaction<'_>,
     task: &str,
@@ -8443,14 +8789,24 @@ pub fn complete_tx(
         ),
         _ => return refuse("completion_effect_unsettled"),
     };
-    if !super::peer_verification::outstanding(db, task)?.is_empty() {
-        return refuse("completion_dropped_failed_check");
+    let peer = super::peer_verification::outstanding(db, task)?;
+    if !peer.is_empty() {
+        return Err(completion_gap(
+            "completion_dropped_failed_check",
+            json!({"missing_verification":peer}),
+        ));
     }
-    if state == TaskState::Reconciling
-        && plan::plan_in_force(db, task)?
-            .is_some_and(|plan| !plan::after_verification(&plan).is_empty())
-    {
-        return refuse("completion_goal_not_met");
+    if state == TaskState::Reconciling {
+        let deferred = plan::plan_in_force(db, task)?
+            .as_ref()
+            .map(plan::after_verification)
+            .unwrap_or_default();
+        if !deferred.is_empty() {
+            return Err(completion_gap(
+                "completion_goal_not_met",
+                json!({"deferred_outcomes":deferred}),
+            ));
+        }
     }
     if state == TaskState::Reconciling {
         super::outcome_readiness::require_provider_confirmation(db, task, &[])?;
@@ -8495,7 +8851,10 @@ pub fn complete_tx(
         if payload["text"].as_str() != synthesis.as_deref()
             || !super::reconciliation::goal_met(db, task, &payload)?
         {
-            return refuse("completion_goal_not_met");
+            let mut detail =
+                super::reconciliation::final_outcome_diagnosis(db, task, &payload["outcomes"])?;
+            detail["synthesis_matches"] = json!(payload["text"].as_str() == synthesis.as_deref());
+            return Err(completion_gap("completion_goal_not_met", detail));
         }
         if state == TaskState::AnswerReady {
             let unfinished = payload["outcomes"]
@@ -8506,7 +8865,10 @@ pub fn complete_tx(
             super::outcome_readiness::require_provider_confirmation(db, task, unfinished)?;
         }
     } else if super::plan::task_outcomes(db, task)?.is_some() {
-        return refuse("completion_goal_not_met");
+        return Err(completion_gap(
+            "completion_goal_not_met",
+            super::reconciliation::final_outcome_diagnosis(db, task, &Value::Null)?,
+        ));
     }
     let stopped: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM task_stopped WHERE task_id=?)",
@@ -8574,12 +8936,16 @@ pub fn complete_tx(
             position += 1;
             keep
         });
-        if nodes.is_empty()
-            || nodes
-                .iter()
-                .any(|(s, r, _, _, _)| s != "completed" || r.is_none())
-        {
-            return refuse("completion_nodes_incomplete");
+        let incomplete = nodes.iter().filter(|(status, result, _, _, _)| {
+            status != "completed" || result.is_none()
+        }).map(|(status, result, _, node, stage)| {
+            json!({"id":node,"stage":stage,"status":status,"result_missing":result.is_none()})
+        }).collect::<Vec<_>>();
+        if nodes.is_empty() || !incomplete.is_empty() {
+            return Err(completion_gap(
+                "completion_nodes_incomplete",
+                json!({"nodes":incomplete,"no_nodes":nodes.is_empty()}),
+            ));
         }
         if state == TaskState::AnswerReady {
             if !super::reconciliation::direct_answer_allowed(db, task)? {
@@ -8615,7 +8981,17 @@ pub fn complete_tx(
                 if let Some(a) = assignment.as_deref() {
                     super::worker_checks::attribute_foreign(db, task, a, &mut current, &runs)?;
                 }
-                for (check, now) in checks.iter().zip(&current) {
+                for (index, (check, now)) in checks.iter().zip(&current).enumerate() {
+                    let check_gap = |code| {
+                        completion_gap(
+                            code,
+                            json!({
+                                "node":node,"stage":stage,"report":v["report_ref"],"check_index":index,
+                                "check":check["name"],"receipt":check["tool_call_ref"],
+                                "reported_outcome":check["outcome"],"current_outcome":now["outcome"]
+                            }),
+                        )
+                    };
                     if check["replacement_review"]["status"] == "pending" {
                         let pending = &check["replacement_review"];
                         let exact = (!snapshot.metadata_only
@@ -8625,7 +9001,7 @@ pub fn complete_tx(
                             .flatten()
                             .filter(|digest| v["project_digest"] == *digest);
                         let Some(exact) = exact else {
-                            return refuse("completion_unresolved_worker_check");
+                            return Err(check_gap("completion_unresolved_worker_check"));
                         };
                         if check["outcome"] != "failed"
                             || now["evidence_strength"] != "verified"
@@ -8641,7 +9017,7 @@ pub fn complete_tx(
                                 exact,
                             )?
                         {
-                            return refuse("completion_unresolved_worker_check");
+                            return Err(check_gap("completion_unresolved_worker_check"));
                         }
                         reviewed_replacement = true;
                         continue;
@@ -8657,7 +9033,7 @@ pub fn complete_tx(
                             .iter()
                             .any(|k| check[*k] != now[*k])
                         {
-                            return refuse("completion_unresolved_worker_check");
+                            return Err(check_gap("completion_unresolved_worker_check"));
                         }
                         continue;
                     }
@@ -8671,19 +9047,19 @@ pub fn complete_tx(
                     }
                     if matches!(check["outcome"].as_str(), Some("not_run" | "unverified")) {
                         if !super::reconciliation::disclosed_gap(db, task, check)? {
-                            return refuse("completion_unresolved_worker_check");
+                            return Err(check_gap("completion_unresolved_worker_check"));
                         }
                         continue;
                     }
                     if check["outcome"] != "passed" {
-                        return refuse("completion_unresolved_worker_check");
+                        return Err(check_gap("completion_unresolved_worker_check"));
                     }
                     if now["outcome"] != "passed" {
-                        return refuse("completion_worker_check_unverified");
+                        return Err(check_gap("completion_worker_check_unverified"));
                     }
                     let reference = check["tool_call_ref"]
                         .as_str()
-                        .ok_or(CoreError::Refused("completion_worker_check_unverified"))?;
+                        .ok_or_else(|| check_gap("completion_worker_check_unverified"))?;
                     let receipt: Option<String> = db.query_row("SELECT CASE WHEN r.operation='outside_command' THEN json_extract(r.result_json,'$.reply.structuredContent') ELSE r.result_json END FROM runtime_requests r
                         JOIN trusted_channels c ON c.channel_id=r.actor
                         JOIN delegation_provisioning p ON p.task_id=c.task_id AND p.attempt_id=c.attempt_id
@@ -8691,7 +9067,7 @@ pub fn complete_tx(
                         AND coalesce(json_extract(r.result_json,'$.tool_call_ref'),json_extract(r.result_json,'$.reply.structuredContent.tool_call_ref'))=?",
                         (task, assignment.as_deref(), reference), |r| r.get(0)).optional()?;
                     let receipt: Value = serde_json::from_str(
-                        &receipt.ok_or(CoreError::Refused("completion_worker_check_unverified"))?,
+                        &receipt.ok_or_else(|| check_gap("completion_worker_check_unverified"))?,
                     )?;
                     // A worker's `checks[].command` is descriptive text, never proof: the
                     // cited receipt's own argv is the run. Submission accepts the check on
@@ -8718,20 +9094,27 @@ pub fn complete_tx(
                         || (receipt["output_truncated"] == true
                             && receipt["large_output_id"].is_null())
                     {
-                        return refuse("completion_worker_check_unverified");
+                        return Err(check_gap("completion_worker_check_unverified"));
                     }
                     if let Some(id) = receipt["large_output_id"].as_str() {
                         let hash:Option<String>=db.query_row("SELECT source_ref FROM large_outputs WHERE task_id=? AND id=? AND truncated=0",
                             (task,id),|r|r.get(0)).optional()?;
                         if hash.is_none() || snapshot.artifacts.get(id) != hash.as_ref() {
-                            return refuse("completion_worker_output_changed");
+                            return Err(check_gap("completion_worker_output_changed"));
                         }
                     }
                 }
             }
-            let report = v["report_ref"]
-                .as_str()
-                .ok_or(CoreError::Refused("completion_artifact_changed_or_missing"))?;
+            let artifact_gap = || {
+                completion_gap(
+                    "completion_artifact_changed_or_missing",
+                    json!({
+                        "node":node,"stage":stage,"report":v["report_ref"],
+                        "expected_digest":v["report_digest"]
+                    }),
+                )
+            };
+            let report = v["report_ref"].as_str().ok_or_else(artifact_gap)?;
             let exists: bool = db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM reports WHERE task_id=? AND id=?)",
                 (task, report),
@@ -8741,17 +9124,21 @@ pub fn complete_tx(
                 || snapshot.artifacts.get(report).map(String::as_str) != v["report_digest"].as_str()
                 || v["report_digest"].as_str().is_none()
             {
-                return refuse("completion_artifact_changed_or_missing");
+                return Err(artifact_gap());
             }
         }
-        let binding = verification_binding_tx(db, task)?;
-        let (basis, expected_digest) = (
-            binding
-                .owner_close
-                .or(binding.review)
-                .ok_or(CoreError::Refused("completion_review_missing"))?,
-            binding.digest.as_str(),
-        );
+        let binding = match verification_binding_tx(db, task) {
+            Err(CoreError::Refused("completion_review_missing")) => {
+                return Err(missing_completion_review(db, task)?);
+            }
+            result => result?,
+        };
+        let Some(basis) = binding.owner_close.or(binding.review) else {
+            return Err(missing_completion_review(db, task)?);
+        };
+        let expected_digest = binding.digest.as_str();
+        let missing_verification =
+            |event, decision| missing_completion_verification(&accepted, basis, event, decision);
         // Acknowledging a write of unknown outcome settles recovery. A pre-existing
         // review cannot certify through it. A newly reviewed result still has the
         // normal route to verification without ever treating that write as successful.
@@ -8781,8 +9168,7 @@ pub fn complete_tx(
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?;
-        let (id, kind, actor, s) =
-            latest.ok_or(CoreError::Refused("completion_verification_missing"))?;
+        let (id, kind, actor, s) = latest.ok_or_else(|| missing_verification(None, None))?;
         let v: Value = serde_json::from_str(&s)?;
         if reviewed_replacement
             && (kind != "VERIFICATION_PASSED"
@@ -8790,17 +9176,20 @@ pub fn complete_tx(
                 || binding.owner_close.is_some()
                 || !retained_verification_pass(db, task, id, &v)?)
         {
-            return refuse("completion_verification_missing");
+            return Err(missing_verification(Some(id), None));
         }
         let disposition = if kind == "VERIFICATION_FAILED" && id > basis {
             settled_verification_failure(db, task, id, &v, &binding)?
         } else {
             None
         };
-        if !unaccepted_commands_for_completion(db, task, disposition.as_ref().map(|_| id))?
-            .is_empty()
-        {
-            return refuse("completion_dropped_failed_check");
+        let outstanding =
+            unaccepted_commands_for_completion(db, task, disposition.as_ref().map(|_| id))?;
+        if !outstanding.is_empty() {
+            return Err(completion_gap(
+                "completion_dropped_failed_check",
+                json!({"missing_verification":outstanding,"verification_event":id}),
+            ));
         }
         // The owner accepted every command of the plan as not verified (an explicit
         // decision, like close as is): no passed verification exists or is needed, the
@@ -8824,19 +9213,27 @@ pub fn complete_tx(
                 || id <= basis
                 || v["revision"] != revision
             {
-                return refuse("completion_verification_missing");
+                return Err(missing_verification(Some(id), None));
             }
             require_observed_binding_tx(db, task, snapshot, expected_digest, basis, id, &v)?;
             super::repair_checks::require_prior_worker_repairs(db, task, revision, &v)?;
             return domain::apply_tx(db, task, super::transition::task::Command::Certify, None);
         }
-        if (kind != "VERIFICATION_PASSED" && disposition.is_none())
-            || id <= basis
+        if id <= basis
             || v["revision"] != revision
             || v["review_event"] != json!(binding.review)
             || v["owner_close_event"] != json!(binding.owner_close)
         {
-            return refuse("completion_verification_missing");
+            return Err(missing_verification(Some(id), None));
+        }
+        if kind != "VERIFICATION_PASSED" && disposition.is_none() {
+            return Err(missing_verification(Some(id), Some(&v)));
+        }
+        if kind == "VERIFICATION_PASSED"
+            && v.get("owner_epoch").is_some()
+            && v.get("retained_comparisons").is_none()
+        {
+            require_stamped_verification(db, task, &accepted, id, &actor, &v)?;
         }
         for check in v["checks"].as_array().into_iter().flatten() {
             if !crate::workspace::worktrees::receipt_matches(db, task, check, true)?
@@ -8868,7 +9265,7 @@ pub fn complete_tx(
             if v.get("retained_comparisons").is_some()
                 && !retained_verification_pass(db, task, id, &v)?
             {
-                return refuse("completion_verification_missing");
+                return Err(missing_verification(Some(id), None));
             }
             let mut observed = v.clone();
             expand_comparisons(db, task, id, &mut observed)?;
@@ -8891,6 +9288,17 @@ pub fn complete_tx(
         }
         for (index, check) in v["checks"].as_array().into_iter().flatten().enumerate() {
             let source = &check["source_evidence"];
+            if check["complete"] == true
+                && check["exit_code"] == 0
+                && source["kind"] == "isolated_file_copy"
+                && !reused_comparison(check, snapshot, &[])
+            {
+                return Err(CoreError::CompletionRevisionDrift(json!({
+                    "comparison":"isolated_source_vs_completion_snapshot","scope":"check_inputs",
+                    "binding_event":basis,"verification_event":id,"check_index":index,
+                    "inputs":drift_paths(&source["inputs"],Some(&snapshot.task_files))
+                })));
+            }
             if check["complete"] == true
                 && check["exit_code"] == 0
                 && source["kind"] == "immutable_snapshot"
@@ -8969,5 +9377,47 @@ mod verifier_setup_permission_tests {
             "stderr": "open /fixture/project/.env: permission denied"
         });
         assert_eq!(verifier_environment(&observation, false), None);
+    }
+}
+
+#[cfg(test)]
+mod isolated_file_evidence_tests {
+    use super::*;
+
+    #[test]
+    fn isolated_input_requires_exact_regular_file_bytes_and_a_path_witness() {
+        let argv = ["wc", "-l", "input.txt"].map(str::to_owned);
+        let state = format!("file:644:{}", "a".repeat(64));
+        let mut current = EvidenceSnapshot {
+            task_files: BTreeMap::from([("input.txt".into(), state.clone())]),
+            verification_files: BTreeMap::from([("input.txt".into(), "witness".into())]),
+            ..EvidenceSnapshot::default()
+        };
+        let source = json!({"kind":"isolated_file_copy","inputs":{"input.txt":state},
+            "cleanup_confirmed":true});
+        let check =
+            json!({"argv":argv,"source_evidence":source,"comparison_inputs":source["inputs"]});
+        assert!(isolated_file_matches(&argv, &current, &source));
+        assert!(reused_comparison(&check, &current, &[]));
+
+        current.project_digest = Some("b".repeat(64));
+        assert!(reused_comparison(&check, &current, &[]));
+        current.incomplete = true;
+        assert!(!reused_comparison(&check, &current, &[]));
+        current.incomplete = false;
+        let wrong_path = json!({"kind":"isolated_file_copy","inputs":{"other.txt":state},
+            "cleanup_confirmed":true});
+        assert!(!isolated_file_matches(&argv, &current, &wrong_path));
+        let mut unconfirmed_copy = source.clone();
+        unconfirmed_copy["cleanup_confirmed"] = json!(false);
+        assert!(!isolated_file_matches(&argv, &current, &unconfirmed_copy));
+
+        current
+            .task_files
+            .insert("input.txt".into(), format!("file:644:{}", "c".repeat(64)));
+        assert!(!reused_comparison(&check, &current, &[]));
+        current.task_files.insert("input.txt".into(), state);
+        current.verification_files.clear();
+        assert!(!isolated_file_matches(&argv, &current, &source));
     }
 }

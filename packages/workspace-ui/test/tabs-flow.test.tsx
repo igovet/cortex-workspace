@@ -243,11 +243,13 @@ describe("browser tabs", () => {
     await flush(); await flush();
     const pane = shown(), message = pane.querySelector<HTMLTextAreaElement>('textarea[aria-label="Message"]')!;
     typeInto(message, "Keep this unsent message");
+    message.setSelectionRange(5, 9);
     for (let i = 0; i < 4; i++) await newTab();
     expect(pane.contains(message)).toBe(true);
     tabs()[0].click(); await flush();
     expect(shown().querySelector('textarea[aria-label="Message"]')).toBe(message);
     expect(message.value).toBe("Keep this unsent message");
+    expect([message.selectionStart, message.selectionEnd]).toEqual([5, 9]);
     typeInto(message, "");
     for (const tab of tabs().slice(1)) { tab.click(); await flush(); }
     expect(pane.childElementCount).toBe(0);

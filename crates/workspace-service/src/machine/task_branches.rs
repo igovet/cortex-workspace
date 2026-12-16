@@ -79,8 +79,20 @@ fn historical_branch(
     kind: Option<&str>,
     record: &Value,
 ) -> Option<String> {
+    project_historical_branch(root, workspace, kind, record, || {
+        cortex_core::workspace::worktrees::owned_on(db, project, task).ok()?
+    })
+}
+
+fn project_historical_branch(
+    root: &Path,
+    workspace: Option<&Path>,
+    kind: Option<&str>,
+    record: &Value,
+    owned: impl FnOnce() -> Option<cortex_core::workspace::worktrees::Worktree>,
+) -> Option<String> {
     if kind == Some("worktree") || workspace.is_some_and(|path| path != root) {
-        let binding = cortex_core::workspace::worktrees::owned_on(db, project, task).ok()??;
+        let binding = owned()?;
         return Some(
             accepted_branch(record, Some(&binding.id))
                 .unwrap_or(&binding.branch)
@@ -103,6 +115,40 @@ fn historical_branch(
         }
     }
     accepted_branch(record, None).map(str::to_owned)
+}
+
+pub(super) fn project_file_card(
+    card: &Value,
+    record: &mut Value,
+    branches: &Branches,
+    root: &Path,
+    workspace: Option<&Path>,
+    owned: impl FnOnce() -> Option<cortex_core::workspace::worktrees::Worktree>,
+) {
+    if record.is_null() {
+        *record = json!({});
+    }
+    if !record.is_object() {
+        return;
+    }
+    let checkout = &card["draft_options"]["checkout"];
+    if card["execution_id"].is_null() {
+        project_draft(record, branches, root, checkout);
+        return;
+    }
+    let kind = checkout["kind"].as_str();
+    let historical = matches!(
+        card["state"].as_str(),
+        Some("COMPLETED" | "FAILED" | "CANCELLED")
+    ) || !record["archive"].is_null()
+        || matches!(record["status"].as_str(), Some("done" | "closed_unverified"));
+    let name = if historical {
+        project_historical_branch(root, workspace, kind, record, owned)
+    } else {
+        label(branches, root, workspace, kind).map(str::to_owned)
+    };
+    record["checkoutBranch"] = json!(name);
+    record["checkoutBranchSelection"] = Value::Null;
 }
 
 pub(crate) fn project_on(

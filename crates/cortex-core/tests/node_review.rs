@@ -19,10 +19,10 @@ use support::Project;
 const TASK: &str = "pipelined-review";
 
 fn accept_plan(store: &Store, nodes: &[&str]) {
-    accept_with_policy(store, nodes, Some(true))
+    accept_with_policy(store, nodes, Some(json!({"intermediate":true})))
 }
 
-fn accept_with_policy(store: &Store, nodes: &[&str], intermediate: Option<bool>) {
+fn accept_with_policy(store: &Store, nodes: &[&str], policy: Option<Value>) {
     TaskMachine::new(store)
         .create(
             TASK,
@@ -40,8 +40,8 @@ fn accept_with_policy(store: &Store, nodes: &[&str], intermediate: Option<bool>)
     let mut plan = support::with_goal(
         &json!({"tasks":tasks,"verification":[["/usr/bin/grep","-q","body","a.txt"]]}),
     );
-    if let Some(intermediate) = intermediate {
-        plan["review_policy"] = json!({"intermediate":intermediate});
+    if let Some(policy) = policy {
+        plan["review_policy"] = policy;
     }
     store
         .write(|db| {
@@ -1008,7 +1008,11 @@ fn a_single_node_plan_has_exactly_one_review() {
 
 #[test]
 fn intermediate_reviews_are_opt_in_even_for_parallel_execution() {
-    for policy in [None, Some(false)] {
+    for policy in [
+        None,
+        Some(json!({"intermediate":false})),
+        Some(json!({"intermediate":true,"nodes":[]})),
+    ] {
         let project = Project::new();
         let store = project.open();
         let nodes = ["a", "b"];
@@ -1023,4 +1027,50 @@ fn intermediate_reviews_are_opt_in_even_for_parallel_execution() {
         begin_final(&store, &snapshot);
         assert_eq!(state(&store), "REVIEWING");
     }
+}
+
+#[test]
+fn intermediate_reviews_only_queue_selected_producers() {
+    let project = Project::new();
+    let store = project.open();
+    let nodes = ["a", "b", "c"];
+    accept_with_policy(
+        &store,
+        &nodes,
+        Some(json!({"intermediate":true,"nodes":["b"]})),
+    );
+    start_nodes(&store, &project.0, &nodes);
+    for node in ["a", "b"] {
+        finish(&store, &project.0, &nodes, node);
+        store
+            .write(|db| outcome_review::queue_tx(db, TASK))
+            .unwrap();
+    }
+    assert_eq!(queued_reviews(&store), vec!["b"]);
+}
+
+#[test]
+fn narrowing_intermediate_policy_releases_unclaimed_review() {
+    let project = Project::new();
+    let store = project.open();
+    let nodes = ["a", "b", "c"];
+    accept_plan(&store, &nodes);
+    start_nodes(&store, &project.0, &nodes);
+    finish(&store, &project.0, &nodes, "a");
+    store
+        .write(|db| outcome_review::queue_tx(db, TASK))
+        .unwrap();
+    assert_eq!(queued_reviews(&store), vec!["a"]);
+    store.write(|db| {
+        let raw: String = db.query_row("SELECT plan_json FROM runtime_tasks WHERE task_id=?", [TASK], |row| row.get(0))?;
+        plan::amend_active_tx(db, TASK, &json!({"expected_plan":format!("{:x}", Sha256::digest(raw.as_bytes())),"changes":{"review_policy":{"intermediate":true,"nodes":["b"]}}}))?;
+        let remaining: i64 = db.query_row("SELECT count(*) FROM runtime_nodes WHERE task_id=? AND stage='outcome_review'", [TASK], |row| row.get(0))?;
+        assert_eq!(remaining, 0);
+        Ok(())
+    }).unwrap();
+    finish(&store, &project.0, &nodes, "b");
+    store
+        .write(|db| outcome_review::queue_tx(db, TASK))
+        .unwrap();
+    assert_eq!(queued_reviews(&store), vec!["a", "b"]);
 }

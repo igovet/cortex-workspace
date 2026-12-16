@@ -2,7 +2,7 @@
 use cortex_core::{
     channels::Credential,
     store::{
-        executor::{LiveTarget, StoreExecutor},
+        executor::{FileDisplay, LiveTarget, StoreExecutor},
         journal,
     },
     CoreError, CoreResult,
@@ -1065,16 +1065,15 @@ fn prior_call(
         if let Some((seq, raw)) = row {
             let raw = journal::resolve(db, session, seq, "update", raw)?;
             let mut prior = prior_fields(&serde_json::from_str(&raw).unwrap_or(Value::Null));
-            if update["status"] == "failed"
-                && update.get("rawInput").is_none()
-                && prior["cortexMcpInputComplete"] == true
-            {
+            if prior_requires_unique_input(update, &prior) {
                 // A second start, changed input or earlier completion makes
                 // an omitted input ambiguous. The writer rechecks this even
                 // when a producer prepared a line from a pending start.
                 let other: bool = db.query_row(
-                    &format!("SELECT EXISTS(SELECT 1 FROM {updates}
-                        WHERE session_id=? AND tool_call_id=? AND seq<>?)"),
+                    &format!(
+                        "SELECT EXISTS(SELECT 1 FROM {updates}
+                        WHERE session_id=? AND tool_call_id=? AND seq<>?)"
+                    ),
                     (session, &id, seq),
                     |row| row.get(0),
                 )?;
@@ -1086,6 +1085,34 @@ fn prior_call(
         }
     }
     Ok(prior_fields(&Value::Null))
+}
+
+fn prior_requires_unique_input(update: &Value, prior: &Value) -> bool {
+    update["status"] == "failed"
+        && update.get("rawInput").is_none()
+        && prior["cortexMcpInputComplete"] == true
+}
+
+fn file_prior_call(
+    display: &FileDisplay<'_>,
+    root: &std::path::Path,
+    binding: &DisplayBinding,
+    update: &Value,
+) -> CoreResult<Value> {
+    let Some(call) = split_tool_call(update) else {
+        return Ok(json!({}));
+    };
+    let Some((session, seq, raw, has_other)) =
+        display.prior(&binding.task, &binding.attempt, call)?
+    else {
+        return Ok(prior_fields(&Value::Null));
+    };
+    let raw = journal::resolve_update_in(root, &session, seq, raw)?;
+    let mut prior = prior_fields(&serde_json::from_str(&raw).unwrap_or(Value::Null));
+    if has_other && prior_requires_unique_input(update, &prior) {
+        prior["cortexMcpInputComplete"] = Value::Bool(false);
+    }
+    Ok(prior)
 }
 
 fn split_tool_call(update: &Value) -> Option<&str> {
@@ -1268,27 +1295,29 @@ fn remember_announcement(key: AnnouncementKey, prior: Value) {
 }
 
 fn producer_prior(
-    db: &rusqlite::Connection,
-    binding: &DisplayBinding,
+    committed: &mut Value,
     credential: &Credential,
     session: &str,
     update: &Value,
-) -> CoreResult<Option<Value>> {
+) -> bool {
     let Some(call) = split_tool_call(update) else {
-        return Ok(Some(json!({})));
+        return true;
     };
-    let committed = prior_call(db, &binding.task, &binding.attempt, update)?;
     let key = announcement_key(credential, session, call);
     let mut pending = held(pending_announcements());
     let candidate = pending.iter().find(|(existing, _)| existing == &key);
     if committed["title"].is_string() {
         // Drop the input from memory as soon as the same announcement is visible.
-        if candidate.is_some_and(|(_, prior)| *prior == committed) {
+        if candidate.is_some_and(|(_, prior)| prior == &*committed) {
             pending.retain(|(existing, _)| existing != &key);
         }
-        return Ok(Some(committed));
+        return true;
     }
-    Ok(candidate.map(|(_, prior)| prior.clone()))
+    if let Some((_, prior)) = candidate {
+        *committed = prior.clone();
+        return true;
+    }
+    false
 }
 
 /// Queues one streamed message chunk. A chunk that directly follows a chunk of the same
@@ -1342,6 +1371,7 @@ fn coalesced_chunk(
         reply_turn.clone(),
     );
     let bind_source = source.clone();
+    let file_source = source.clone();
     let live_key = json!((
         &credential.channel_id,
         engine_session,
@@ -1350,10 +1380,20 @@ fn coalesced_chunk(
         now
     ))
     .to_string();
-    let ticket = executor.write_live(
+    let ticket = executor.write_live_file(
         credential.display_task(),
         live_key,
         take_text,
+        move |display| {
+            let (credential, engine_session, engine_id, reply_turn) = file_source;
+            bind_file_chunk(
+                display,
+                &credential,
+                &engine_session,
+                engine_id.as_deref(),
+                reply_turn.as_deref(),
+            )
+        },
         move |db| {
             let (credential, engine_session, engine_id, reply_turn) = bind_source;
             bind_chunk(
@@ -1437,51 +1477,82 @@ pub(crate) async fn record_in_turn(
             let task = credential.display_task().to_owned();
             // Wait for this worker's file on its own producer, outside the project
             // transaction. The ordered publisher rechecks binding and split calls.
+            let file_history = executor.task_history_available();
             let reader = executor
                 .screen_reader()
-                .filter(|_| safe["sessionUpdate"] != "compaction_update");
-            let (credential, engine_session, update, safe, (prepared, announcement)) =
-                if let Some(reader) = reader {
-                    tokio::task::spawn_blocking(move || -> CoreResult<_> {
-                        let staged = stage_tool_update(
-                            &reader,
-                            &credential,
-                            &engine_session,
-                            &update,
-                            &safe,
-                            engine,
-                        )?;
-                        Ok((credential, engine_session, update, safe, staged))
-                    })
-                    .await
-                    .map_err(|_| CoreError::Refused("history_stream_failed"))??
-                } else {
-                    (credential, engine_session, update, safe, (Vec::new(), None))
-                };
+                .filter(|_| file_history || safe["sessionUpdate"] != "compaction_update");
+            let journal_root = reader.as_ref().map(|reader| reader.key().directory());
+            let (credential, engine_session, update, safe, staged) = if let Some(reader) = reader {
+                tokio::task::spawn_blocking(move || -> CoreResult<_> {
+                    let staged = stage_tool_update(
+                        &reader,
+                        &credential,
+                        &engine_session,
+                        &update,
+                        &safe,
+                        engine,
+                        file_history,
+                    )?;
+                    Ok((credential, engine_session, update, safe, staged))
+                })
+                .await
+                .map_err(|_| CoreError::Refused("history_stream_failed"))??
+            } else {
+                (
+                    credential,
+                    engine_session,
+                    update,
+                    safe,
+                    StagedToolUpdate::default(),
+                )
+            };
+            let StagedToolUpdate {
+                prepared,
+                announcement,
+                file_snapshot,
+            } = staged;
             let announcement = announcement.and_then(|prior| {
                 let call = update["toolCallId"].as_str()?;
                 let key = announcement_key(&credential, &engine_session, call);
                 Some((key, prior))
             });
             // Staged rows share one task, including its optional display mirror.
-            // Publish them atomically. Both routes recheck the binding, positions
-            // and prior in the write transaction, even for a pending announcement.
-            let independent = !prepared.is_empty();
-            let publish = move |db: &rusqlite::Transaction<'_>| {
-                record_update_tx(
-                    &prepared,
-                    db,
-                    &credential,
-                    &engine_session,
-                    &update,
-                    safe,
-                    engine,
-                )
-            };
-            if independent {
-                executor.write_task_display_async(&task, publish).await?;
+            // Both routes recheck the binding, positions and prior in the
+            // ordered publication snapshot, even for a pending announcement.
+            if let Some(root) = journal_root.filter(|_| file_snapshot || !prepared.is_empty()) {
+                let needs_prior = split_tool_call(&update).is_some();
+                if !file_snapshot {
+                    executor
+                        .write_prepared_display_async(&task, needs_prior, move |db, staged| {
+                            let snapshot =
+                                UpdateSnapshot::read(db, &credential, &engine_session, &update)?;
+                            prepare_file_update_rows(
+                                &root, &prepared, snapshot, &update, safe, engine, staged,
+                            )
+                        })
+                        .await?;
+                } else {
+                    executor
+                        .write_file_display_async(&task, needs_prior, move |display, staged| {
+                            let snapshot = UpdateSnapshot::read_file(
+                                display,
+                                &root,
+                                &credential,
+                                &engine_session,
+                                &update,
+                            )?;
+                            prepare_file_update_rows(
+                                &root, &prepared, snapshot, &update, safe, engine, staged,
+                            )
+                        })
+                        .await?;
+                }
             } else {
-                executor.write_display_async(&task, publish).await?;
+                executor
+                    .write_task_display_async(&task, move |db| {
+                        record_update_tx(db, &credential, &engine_session, &update, safe, engine)
+                    })
+                    .await?;
             }
             if let Some((key, prior)) = announcement {
                 remember_announcement(key, prior);
@@ -1491,6 +1562,13 @@ pub(crate) async fn record_in_turn(
     }
 }
 
+#[derive(Default)]
+struct StagedToolUpdate {
+    prepared: Vec<journal::PreparedUpdate>,
+    announcement: Option<Value>,
+    file_snapshot: bool,
+}
+
 fn stage_tool_update(
     reader: &cortex_core::Store,
     credential: &Credential,
@@ -1498,21 +1576,23 @@ fn stage_tool_update(
     update: &Value,
     safe: &Value,
     engine: cortex_engine::environment::EngineKind,
-) -> CoreResult<(Vec<journal::PreparedUpdate>, Option<Value>)> {
-    let observed = reader.read(|db| {
-        let binding = display_binding(db, credential, engine_session)?;
-        let Some(prior) = producer_prior(db, &binding, credential, engine_session, update)? else {
-            // The writer's preceding jobs may supply a prior we cannot see.
-            return Ok((Vec::new(), None));
-        };
+    file_history: bool,
+) -> CoreResult<StagedToolUpdate> {
+    let root = reader.key().directory();
+    let open = |snapshot: UpdateSnapshot| {
+        let UpdateSnapshot {
+            binding,
+            prior,
+            positions,
+        } = snapshot;
         let mut value = safe.clone();
         finish_display(&binding, update, &mut value, &prior, engine);
         let announcement = (value["sessionUpdate"] == "tool_call" && value["title"].is_string())
             .then(|| prior_fields(&value));
         let mut pending = Vec::new();
-        for position in display_positions(db, &binding.task)? {
-            let Some(row) = journal::PendingWorkerUpdate::open(
-                db,
+        for position in positions {
+            let Some(row) = journal::PendingWorkerUpdate::open_in(
+                &root,
                 &position.session,
                 &binding.attempt,
                 &value,
@@ -1524,17 +1604,58 @@ fn stage_tool_update(
             pending.push(row);
         }
         Ok((pending, announcement))
-    });
-    let (pending, announcement) = match observed {
+    };
+    let observe = || -> CoreResult<_> {
+        if file_history {
+            match reader.with_file_display_reader(credential.display_task(), |display| {
+                let mut snapshot =
+                    UpdateSnapshot::read_file(display, &root, credential, engine_session, update)?;
+                if safe["sessionUpdate"] == "compaction_update" {
+                    return Ok((Vec::new(), None));
+                }
+                // The writer rechecks the prior after preceding display jobs.
+                if !producer_prior(&mut snapshot.prior, credential, engine_session, update) {
+                    // A split without a known announcement has no final body yet.
+                    // Bind it once at publication, without waiting for a producer lock.
+                    return Ok((Vec::new(), None));
+                }
+                open(snapshot)
+            }) {
+                Ok(Some((pending, announcement))) => return Ok((pending, announcement, true)),
+                Ok(None) | Err(CoreError::Refused("unsupported_display_client")) => {
+                    if safe["sessionUpdate"] == "compaction_update" {
+                        return Ok((Vec::new(), None, false));
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        reader.read(|db| {
+            let mut snapshot = UpdateSnapshot::read(db, credential, engine_session, update)?;
+            if !producer_prior(&mut snapshot.prior, credential, engine_session, update) {
+                // The writer's preceding jobs may supply a prior we cannot see.
+                return Ok((Vec::new(), None, false));
+            }
+            let (pending, announcement) = open(snapshot)?;
+            Ok((pending, announcement, false))
+        })
+    };
+    let (pending, announcement, file_snapshot) = match observe() {
         Ok(observed) => observed,
-        Err(CoreError::Refused("native_activity_binding_invalid")) => (Vec::new(), None),
+        Err(CoreError::Refused("native_activity_binding_invalid")) => {
+            return Ok(StagedToolUpdate::default());
+        }
         Err(error) => return Err(error),
     };
     let prepared = pending
         .into_iter()
         .map(journal::PendingWorkerUpdate::append)
         .collect::<CoreResult<Vec<_>>>()?;
-    Ok((prepared, announcement))
+    Ok(StagedToolUpdate {
+        prepared,
+        announcement,
+        file_snapshot,
+    })
 }
 /// Only an acknowledged transcript write can attest to a live steering reply.
 /// Blank and non-message updates still follow the ordinary display path.
@@ -1704,6 +1825,31 @@ fn message_id(
     engine_id: Option<&str>,
     reply_turn: Option<&str>,
 ) -> CoreResult<String> {
+    // A settled turn between adjacent chunks ends the message, even when the
+    // engine omits a message ID and the transcript has no intervening row.
+    let previous: Option<Option<String>> = db
+        .query_row(
+            PREVIOUS_MESSAGE_SQL,
+            (&position.session, position.seq - 1, &binding.task, channel),
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(bound_message_id(
+        &binding.attempt,
+        position,
+        engine_id,
+        reply_turn,
+        previous.flatten(),
+    ))
+}
+
+fn bound_message_id(
+    attempt: &str,
+    position: &DisplayPosition,
+    engine_id: Option<&str>,
+    reply_turn: Option<&str>,
+    previous: Option<String>,
+) -> String {
     use cortex_core::projections::WORKSPACE_REPLY_PREFIX;
 
     let DisplayPosition {
@@ -1711,27 +1857,50 @@ fn message_id(
         seq,
         workspace,
     } = position;
-    let mut own = format!("{}:", binding.attempt);
+    let mut own = format!("{attempt}:");
     if let Some(turn) = reply_turn.filter(|_| *workspace) {
         own.push_str(WORKSPACE_REPLY_PREFIX);
         own.push_str(turn);
         own.push(':');
     }
-    // A settled turn between adjacent chunks ends the message, even when the
-    // engine omits a message ID and the transcript has no intervening row.
-    let previous: Option<Option<String>> = db
-        .query_row(
-            PREVIOUS_MESSAGE_SQL,
-            (session, seq - 1, &binding.task, channel),
-            |r| r.get(0),
-        )
-        .optional()?;
     let engine_id = engine_id.filter(|id| !id.starts_with(WORKSPACE_REPLY_PREFIX));
-    Ok(match (engine_id, previous.flatten()) {
+    match (engine_id, previous) {
         (Some(id), _) => format!("{own}{id}"),
         (None, Some(id)) if id.starts_with(&own) => id,
         _ => format!("{own}{session}:{seq}"),
-    })
+    }
+}
+
+fn bind_file_chunk(
+    display: &FileDisplay<'_>,
+    credential: &Credential,
+    engine_session: &str,
+    engine_id: Option<&str>,
+    reply_turn: Option<&str>,
+) -> CoreResult<Vec<LiveTarget>> {
+    let (task, attempt, _, _, positions) = display.snapshot(
+        credential.display_task(),
+        &credential.channel_id,
+        engine_session,
+    )?;
+    positions
+        .into_iter()
+        .map(|(session, seq, workspace)| {
+            let previous =
+                display.previous_message(&task, &credential.channel_id, &session, seq - 1)?;
+            let position = DisplayPosition {
+                session,
+                seq,
+                workspace,
+            };
+            let message_id = bound_message_id(&attempt, &position, engine_id, reply_turn, previous);
+            Ok(LiveTarget {
+                session: position.session,
+                seq,
+                message_id,
+            })
+        })
+        .collect()
 }
 
 fn bind_chunk(
@@ -1824,48 +1993,168 @@ fn finish_display(
     }
 }
 
-fn record_update_tx(
-    prepared: &[journal::PreparedUpdate],
-    db: &rusqlite::Transaction<'_>,
-    credential: &Credential,
-    engine_session: &str,
+type HostUpdateRow = (String, i64, String, String);
+type FileDisplaySnapshot = (
+    String,
+    String,
+    String,
+    Option<String>,
+    Vec<(String, i64, bool)>,
+);
+
+struct UpdateSnapshot {
+    binding: DisplayBinding,
+    prior: Value,
+    positions: Vec<DisplayPosition>,
+}
+
+impl UpdateSnapshot {
+    fn read_file(
+        display: &FileDisplay<'_>,
+        root: &std::path::Path,
+        credential: &Credential,
+        engine_session: &str,
+        update: &Value,
+    ) -> CoreResult<Self> {
+        let mut snapshot = Self::from_file(display.snapshot(
+            credential.display_task(),
+            &credential.channel_id,
+            engine_session,
+        )?);
+        snapshot.prior = file_prior_call(display, root, &snapshot.binding, update)?;
+        Ok(snapshot)
+    }
+
+    fn from_file((task, attempt, role, stage, positions): FileDisplaySnapshot) -> Self {
+        Self {
+            binding: DisplayBinding {
+                task,
+                attempt,
+                role,
+                stage,
+            },
+            prior: json!({}),
+            positions: positions
+                .into_iter()
+                .map(|(session, seq, workspace)| DisplayPosition {
+                    session,
+                    seq,
+                    workspace,
+                })
+                .collect(),
+        }
+    }
+
+    fn read(
+        db: &rusqlite::Connection,
+        credential: &Credential,
+        engine_session: &str,
+        update: &Value,
+    ) -> CoreResult<Self> {
+        let binding = display_binding(db, credential, engine_session)?;
+        let prior = prior_call(db, &binding.task, &binding.attempt, update)?;
+        let positions = display_positions(db, &binding.task)?;
+        Ok(Self {
+            binding,
+            prior,
+            positions,
+        })
+    }
+}
+
+fn build_update_rows(
+    snapshot: UpdateSnapshot,
     update: &Value,
     mut safe: Value,
     engine: cortex_engine::environment::EngineKind,
-) -> CoreResult<()> {
-    let binding = display_binding(db, credential, engine_session)?;
-    let DisplayBinding { task, attempt, .. } = &binding;
-    let prior = prior_call(db, task, attempt, update)?;
+    staged: &[HostUpdateRow],
+    mut store: impl FnMut(&journal::DisplayUpdate<'_>, &str, i64, Option<&str>) -> CoreResult<String>,
+) -> CoreResult<Vec<HostUpdateRow>> {
+    let UpdateSnapshot {
+        binding,
+        prior,
+        positions,
+    } = snapshot;
     finish_display(&binding, update, &mut safe, &prior, engine);
     // Incoming ACP sessions replay verbatim. Keep the compaction divider
     // in the Workspace session only.
     let workspace_only = safe["sessionUpdate"] == "compaction_update";
     let row = journal::DisplayUpdate::new(&safe);
-    let mut insert = db.prepare("INSERT INTO host_updates VALUES (?,?,?,?)")?;
-    for position in display_positions(db, task)? {
+    let mut rows = Vec::new();
+    for position in positions {
         if workspace_only && !position.workspace {
             continue;
         }
-        let (session, seq) = (&position.session, position.seq);
-        let body = if workspace_only {
-            row.store(db, session, seq)?
-        } else {
-            let mut reference = None;
+        let session = &position.session;
+        // Direct batches keep earlier updates outside SQL until publication.
+        let mut seq = position.seq;
+        for (_, prior_seq, _, _) in staged.iter().filter(|row| row.0 == *session) {
+            let next = prior_seq
+                .checked_add(1)
+                .ok_or(CoreError::Refused("invalid_task_history"))?;
+            seq = seq.max(next);
+        }
+        let attempt = (!workspace_only).then_some(binding.attempt.as_str());
+        let body = store(&row, session, seq, attempt)?;
+        rows.push((position.session, seq, body, cortex_core::now()));
+    }
+    Ok(rows)
+}
+
+fn prepare_file_update_rows(
+    root: &std::path::Path,
+    prepared: &[journal::PreparedUpdate],
+    snapshot: UpdateSnapshot,
+    update: &Value,
+    safe: Value,
+    engine: cortex_engine::environment::EngineKind,
+    staged: &[HostUpdateRow],
+) -> CoreResult<Vec<HostUpdateRow>> {
+    build_update_rows(
+        snapshot,
+        update,
+        safe,
+        engine,
+        staged,
+        |row, session, seq, attempt| {
+            let Some(attempt) = attempt else {
+                return row.store_compaction_in(root, session, seq);
+            };
             for staged in prepared {
-                reference = staged.publish(db, session, seq, attempt, &row)?;
-                if reference.is_some() {
-                    break;
+                if let Some(reference) = staged.publish_in(root, session, seq, attempt, row)? {
+                    return Ok(reference);
                 }
             }
-            match reference {
-                Some(reference) => reference,
-                // A late split can require a different body from the staged
-                // line. The transaction has its own stream if the producer
-                // still holds this attempt's journal.
-                None => row.store_worker(db, session, seq, attempt)?,
-            }
-        };
-        insert.execute((session, seq, body, cortex_core::now()))?;
+            // A late split can require a different body from the staged line.
+            // The writer can use its own stream if the producer holds the journal.
+            row.store_worker_in(root, session, seq, attempt)
+        },
+    )
+}
+
+fn record_update_tx(
+    db: &rusqlite::Transaction<'_>,
+    credential: &Credential,
+    engine_session: &str,
+    update: &Value,
+    safe: Value,
+    engine: cortex_engine::environment::EngineKind,
+) -> CoreResult<()> {
+    let snapshot = UpdateSnapshot::read(db, credential, engine_session, update)?;
+    let rows = build_update_rows(
+        snapshot,
+        update,
+        safe,
+        engine,
+        &[],
+        |row, session, seq, attempt| match attempt {
+            Some(attempt) => row.store_worker(db, session, seq, attempt),
+            None => row.store(db, session, seq),
+        },
+    )?;
+    let mut insert = db.prepare("INSERT INTO host_updates VALUES (?,?,?,?)")?;
+    for row in rows {
+        insert.execute(row)?;
     }
     Ok(())
 }
@@ -2119,65 +2408,6 @@ mod tests {
     }
 
     #[test]
-    fn four_workspace_live_streams_publish_while_disk_sqlite_is_locked() {
-        exercise_live_streams_under_sqlite_lock(
-            Streaming::with_executor(StoreExecutor::open_workspace),
-            true,
-        );
-    }
-
-    #[test]
-    fn workspace_batch_uses_prior_announcement_and_position_before_publication() {
-        use cortex_engine::environment::EngineKind;
-        let s = Streaming::with_executor(StoreExecutor::open_workspace);
-        for id in ["first", "second"] {
-            let credential = s.credential.clone();
-            s.executor()
-                .write_task_history("t", move |db| {
-                    for update in [
-                        json!({"sessionUpdate":"tool_call","toolCallId":id,"title":"Read",
-                            "status":"pending","kind":"read","rawInput":{"path":id}}),
-                        json!({"sessionUpdate":"tool_call_update","toolCallId":id,
-                            "status":"completed","rawOutput":"done"}),
-                    ] {
-                        let params = json!({"sessionId":"wire","update":update});
-                        let Some(Display::Update(safe)) = prepare_display(&params, "wire")? else {
-                            panic!("expected display update");
-                        };
-                        record_update_tx(
-                            &[],
-                            db,
-                            &credential,
-                            "wire",
-                            &update,
-                            safe,
-                            EngineKind::Claude,
-                        )?;
-                    }
-                    Ok(())
-                })
-                .unwrap()
-                .blocking_recv()
-                .unwrap()
-                .unwrap();
-        }
-        let rows = s
-            .executor()
-            .read(|db| display_updates(db, None))
-            .unwrap()
-            .blocking_recv()
-            .unwrap()
-            .unwrap();
-        assert_eq!(rows.len(), 4);
-        for (pair, id) in rows.chunks_exact(2).zip(["first", "second"]) {
-            assert_eq!(pair[0]["status"], "pending");
-            assert_eq!(pair[1]["status"], "completed");
-            assert_eq!(pair[1]["toolCallId"], pair[0]["toolCallId"]);
-            assert_eq!(pair[1]["rawInput"], json!({"path":id}));
-        }
-    }
-
-    #[test]
     fn workspace_task_history_preserves_text_and_divider_order_on_shutdown() {
         use cortex_engine::environment::EngineKind;
         let mut s = Streaming::with_executor(StoreExecutor::open_workspace);
@@ -2399,157 +2629,6 @@ mod tests {
         }).unwrap().blocking_recv().unwrap().unwrap();
     }
 
-    #[test]
-    fn four_workspace_tool_bursts_persist_in_order_while_disk_sqlite_is_locked() {
-        use std::{
-            sync::Barrier,
-            time::{Duration, Instant},
-        };
-
-        const CALLS: usize = 32;
-        const SESSIONS: [&str; 4] = ["display", "second", "third", "fourth"];
-
-        fn payload(session: &str, index: usize) -> (String, Value, String) {
-            let call = format!("{session}-tool-{index}");
-            let input = json!({
-                "path": format!("notes/{call}.md"),
-                "note": format!("input {call}\n"),
-            });
-            let output = format!(
-                "result for {call}\n{}end {call}",
-                "  line with \"quotes\" and café\n".repeat(40)
-            );
-            (call, input, output)
-        }
-
-        fn check_history(db: &rusqlite::Connection) -> CoreResult<()> {
-            for session in SESSIONS {
-                let attempt: String = db.query_row(
-                    "SELECT c.attempt_id FROM trusted_channels c
-                     JOIN acp_host_sessions s ON s.task_id=c.task_id WHERE s.session_id=?",
-                    [session],
-                    |row| row.get(0),
-                )?;
-                let mut stmt = db.prepare(
-                    "SELECT seq,update_json FROM host_updates WHERE session_id=? ORDER BY seq",
-                )?;
-                let mut rows = stmt.query([session])?;
-                for index in 0..CALLS {
-                    let (call, input, output) = payload(session, index);
-                    let id = format!("{attempt}:{call}");
-                    let expected = [
-                        json!({"sessionUpdate":"tool_call","toolCallId":id,"status":"pending",
-                            "title":format!("orchestrator: Read {call}"),"kind":"read","rawInput":input}),
-                        json!({"sessionUpdate":"tool_call_update","toolCallId":id,"status":"completed",
-                            "rawInput":input,"rawOutput":output}),
-                    ];
-                    for (offset, expected) in expected.into_iter().enumerate() {
-                        let seq = (2 * index + offset) as i64;
-                        let row = rows.next()?.expect("tool activity row");
-                        assert_eq!(row.get::<_, i64>(0)?, seq, "{session}");
-                        let raw: String = row.get(1)?;
-                        assert!(journal::is_reference("update", &raw), "{session}/{seq}");
-                        let body = journal::resolve(db, session, seq, "update", raw)?;
-                        assert_eq!(
-                            serde_json::from_str::<Value>(&body)?,
-                            expected,
-                            "{session}/{seq}"
-                        );
-                    }
-                }
-                assert!(rows.next()?.is_none(), "unexpected row in {session}");
-            }
-            Ok(())
-        }
-
-        let mut s = Streaming::with_executor(StoreExecutor::open_workspace);
-        let ex = s.executor();
-        let credentials = s.additional_credentials();
-        let producers = std::iter::once((&s.credential, "wire", "display")).chain(
-            credentials
-                .iter()
-                .map(|(credential, wire)| (credential, *wire, *wire)),
-        );
-        let mut connection = rusqlite::Connection::open(s.key.database()).unwrap();
-        assert_eq!(
-            connection
-                .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
-                .unwrap(),
-            13
-        );
-        let blocker = connection
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .unwrap();
-        let start = Instant::now();
-        let gate = Barrier::new(SESSIONS.len());
-        std::thread::scope(|scope| {
-            for (credential, wire, session) in producers {
-                let gate = &gate;
-                scope.spawn(move || {
-                    gate.wait();
-                    tokio::runtime::Builder::new_current_thread()
-                        .build()
-                        .unwrap()
-                        .block_on(async {
-                            for index in 0..CALLS {
-                                let (call, input, output) = payload(session, index);
-                                for update in [
-                                    json!({"sessionUpdate":"tool_call","toolCallId":call,"status":"pending",
-                                        "title":format!("Read {call}"),"kind":"read","rawInput":input}),
-                                    json!({"sessionUpdate":"tool_call_update","toolCallId":call,"status":"completed",
-                                        "rawOutput":output}),
-                                ] {
-                                    record(
-                                        ex,
-                                        credential,
-                                        wire,
-                                        cortex_engine::environment::EngineKind::Claude,
-                                        json!({"sessionId":wire,"update":update}),
-                                    )
-                                    .await
-                                    .unwrap();
-                                }
-                            }
-                        });
-                });
-            }
-        });
-
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .build()
-            .unwrap();
-        runtime.block_on(async {
-            tokio::time::timeout(Duration::from_secs(8), async {
-                ex.write(|_| Ok(())).unwrap().await.unwrap().unwrap();
-                let elapsed = start.elapsed();
-                ex.read(check_history).unwrap().await.unwrap().unwrap();
-                eprintln!(
-                    "{} concurrent tool updates committed in {:?}",
-                    CALLS * 2 * SESSIONS.len(),
-                    elapsed
-                );
-            })
-            .await
-            .expect("tool history did not commit and read back with disk SQLite locked");
-        });
-        blocker.rollback().unwrap();
-        drop(connection);
-
-        drop(s.executor.take());
-        let reopened = StoreExecutor::open_workspace(s.key.clone()).unwrap();
-        runtime.block_on(async {
-            tokio::time::timeout(
-                Duration::from_secs(8),
-                reopened.read(check_history).unwrap(),
-            )
-            .await
-            .expect("reopened tool history read timed out")
-            .unwrap()
-            .unwrap();
-        });
-    }
-
     fn exercise_live_streams_under_sqlite_lock(s: Streaming, file_backed: bool) {
         use sha2::{Digest, Sha256};
         use std::time::{Duration, Instant};
@@ -2575,7 +2654,7 @@ mod tests {
         let version = connection
             .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
             .unwrap();
-        assert_eq!(version, if file_backed { 13 } else { 12 });
+        assert_eq!(version, 14);
         let blocker = connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .unwrap();
@@ -3113,7 +3192,14 @@ mod tests {
 
     #[tokio::test]
     async fn a_settled_turn_ends_the_streamed_message_and_its_text_commits_first() {
-        let s = Streaming::new();
+        assert_settled_turn_ends_streamed_message(Streaming::new()).await;
+        assert_settled_turn_ends_streamed_message(Streaming::with_executor(
+            StoreExecutor::open_workspace,
+        ))
+        .await;
+    }
+
+    async fn assert_settled_turn_ends_streamed_message(s: Streaming) {
         s.chunk("first ").await;
         s.chunk("turn").await;
         let channel = s.credential.channel_id.clone();

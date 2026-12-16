@@ -402,3 +402,27 @@ pub fn authorize_review_repair(
     assert!(automatic::resume_tx(db, task, selected.event)?.is_none());
     Ok(packet.clone())
 }
+
+/// Turn a store just created by `Store::open` (format 14, file-backed history
+/// views) into a genuine format-12 store: SQL history tables, no `history.index`
+/// and no `history_roots`. Only for fixtures that need a pre-format-14 database;
+/// history rows are not carried over, so call it before any history is written.
+#[allow(dead_code)]
+pub fn make_format12(database: &std::path::Path) {
+    let db = rusqlite::Connection::open(database).unwrap();
+    db.execute_batch(
+        "DROP TRIGGER IF EXISTS history_session_DELETE;
+         DROP TRIGGER IF EXISTS history_session_UPDATE;
+         DROP VIEW IF EXISTS host_transcript;
+         DROP VIEW IF EXISTS host_updates;
+         DROP TABLE IF EXISTS history_roots;
+         PRAGMA user_version=12;",
+    )
+    .unwrap();
+    // The current installer recreates the SQL history tables and their indexes
+    // because `history_roots` is gone.
+    let tx = db.unchecked_transaction().unwrap();
+    cortex_core::store::schema::install(&tx).unwrap();
+    tx.commit().unwrap();
+    let _ = std::fs::remove_file(database.parent().unwrap().join("history.index"));
+}

@@ -40,15 +40,24 @@ pub fn agents_instruction(root: &Path) -> Option<String> {
     instruction(root, "AGENTS.md").map(|(_, text)| text)
 }
 
-/// Snapshot identities, not instruction bodies, in the task creation transaction.
-pub fn snapshot_tx(db: &Connection, task: &str, root: &Path) -> CoreResult<()> {
+pub(crate) fn instruction_snapshot(root: &Path) -> Value {
     let mut files = json!({});
     for name in ["AGENTS.md", "CLAUDE.md"] {
         files[name] = instruction(root, name)
             .map(|(v, _)| v)
             .unwrap_or(Value::Null);
     }
-    event_tx(db, task, "ROUTING_INSTRUCTIONS_SNAPSHOTTED", files)?;
+    files
+}
+
+/// Snapshot identities, not instruction bodies, in the task creation transaction.
+pub fn snapshot_tx(db: &Connection, task: &str, root: &Path) -> CoreResult<()> {
+    event_tx(
+        db,
+        task,
+        "ROUTING_INSTRUCTIONS_SNAPSHOTTED",
+        instruction_snapshot(root),
+    )?;
     Ok(())
 }
 #[derive(Clone)]

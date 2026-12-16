@@ -71,8 +71,26 @@ fn completed_work_keeps_its_original_diagnosis_across_three_revisions() -> CoreR
     let mut owner = begin(&store)?;
     let initial = with_goal(&json!({"tasks":[step("base",&[])],"verification":[["cargo","test"]]}));
     store.write(|db| {
-        event_tx(db, "t", diagnosis::REQUIRED, json!({"scenarios":["build"]}))?;
         plan::accept_tx(db, "t", "coordinator", "initial", &initial)?;
+        // Recreate the plan shape persisted by older versions, where the base
+        // node depended on a runtime-added diagnosis.
+        let legacy = json!({"id":diagnosis::NODE,"role":"worker-debugger",
+            "read_only":true,"scope":["."],"dependencies":[],"objective":"Diagnose build failure"});
+        db.execute(
+            "INSERT INTO runtime_nodes VALUES ('t',1,?,'worker-debugger','Diagnose build failure',
+             '[]','[\".\"]','execution','pending',NULL,NULL)",
+            [diagnosis::NODE],
+        )?;
+        db.execute(
+            "UPDATE runtime_nodes SET dependencies_json=json_array(?) WHERE task_id='t' AND node_id='base'",
+            [diagnosis::NODE],
+        )?;
+        db.execute(
+            "UPDATE runtime_tasks SET plan_json=json_insert(
+                json_set(plan_json,'$.tasks[0].dependencies',json_array(?)),
+                '$.tasks[#]',json(?)) WHERE task_id='t'",
+            (diagnosis::NODE, legacy.to_string()),
+        )?;
         execution_baseline_tx(db, "t", &baseline())
     })?;
     let gate = claim(&store, &owner, diagnosis::NODE)?;

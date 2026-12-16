@@ -551,6 +551,31 @@ pub fn desktop_checkout_on(
         .transpose()
 }
 
+/// Verify a recorded native worktree binding from the file-state card.
+///
+/// Decode the recorded checkout for display, including the witness shape.
+pub fn recorded_worktree_json(plan: &Value, witness: &Value) -> CoreResult<Worktree> {
+    recorded_worktree(plan, witness).map(|(worktree, _)| worktree)
+}
+
+/// Verify the same filesystem witness used by command admission.
+pub fn verify_recorded_json(
+    logical: &Path,
+    plan: &Value,
+    witness: &Value,
+) -> CoreResult<std::path::PathBuf> {
+    let (worktree, witness) = recorded_worktree(plan, witness)?;
+    worktree.verify(logical, &witness)?;
+    Ok(worktree.path)
+}
+
+fn recorded_worktree(plan: &Value, witness: &Value) -> CoreResult<(Worktree, Witness)> {
+    Ok((
+        serde_json::from_value(plan.clone())?,
+        serde_json::from_value(witness.clone())?,
+    ))
+}
+
 pub fn desktop_draft_for_checkout(
     db: &Connection,
     project: &str,

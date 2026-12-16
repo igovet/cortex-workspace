@@ -68,59 +68,43 @@ fn names(s: &Store, refs: &[String]) -> Vec<String> {
 }
 
 #[test]
+fn a_failed_writer_holds_dependencies_and_overlapping_writes() {
+    let (_project, store, owner) = setup();
+    store.write(|db| {
+        node(db, "t", "failed", "worker-backend-dev", &["src/**"], &[])?;
+        node(db, "t", "dependent", "worker-backend-dev", &["docs/dependent.md"], &["failed"])?;
+        node(db, "t", "overlap", "worker-backend-dev", &["src/main.rs"], &[])?;
+        node(db, "t", "independent", "worker-backend-dev", &["docs/independent.md"], &[])?;
+        db.execute(
+            "UPDATE runtime_nodes SET status='failed',assignment_ref='failed-attempt' WHERE node_id='failed'",
+            [],
+        )?;
+
+        let claims = claim_ready_tx(db, "t", &owner, "native-host", &Allow)?;
+        assert_eq!(claims.len(), 1);
+        assert_eq!(db.query_row(
+            "SELECT node_id FROM runtime_nodes WHERE assignment_ref=?",
+            [&claims[0]], |row| row.get::<_, String>(0),
+        )?, "independent");
+        db.execute(
+            "UPDATE runtime_nodes SET status='completed',result_json='{}' WHERE node_id='independent'",
+            [],
+        )?;
+        assert!(claim_ready_tx(db, "t", &owner, "native-host", &Allow)?.is_empty());
+
+        db.execute("UPDATE runtime_nodes SET status='completed' WHERE node_id='failed'", [])?;
+        let ready = claim_obstacles_tx(db, "t", NativePolicy::default().now_seconds)?;
+        assert_eq!(ready.iter().filter(|item| item["reason"] == "claimable").count(), 2);
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
 fn peer_messages_bind_both_tasks_and_reply_without_owner_steering() {
     let (_p, store, _) = setup();
     check_peer_messages(&store, "text");
 }
 
-#[test]
-fn peer_file_bodies_round_trip_in_inbox_and_prompt() {
-    let project = Project::new();
-    let key = project.key();
-    drop(cortex_core::store::executor::StoreExecutor::open_workspace(key.clone()).unwrap());
-    let store = Store::open_for_workspace_retention(key.clone()).unwrap();
-    TaskMachine::new(&store)
-        .create("t", "goal", "owner")
-        .unwrap();
-    check_peer_messages(&store, "blob");
-    let files = std::fs::read_dir(store.key().directory().join("history-jsonl"))
-        .unwrap()
-        .filter(|entry| {
-            entry
-                .as_ref()
-                .unwrap()
-                .file_name()
-                .to_string_lossy()
-                .starts_with("peer-")
-        })
-        .count();
-    assert_eq!(files, 2);
-    drop(store);
-    let store = Store::open_for_workspace_retention(key).unwrap();
-    let recipient = cortex_core::channels::Identity {
-        task: "t".into(),
-        attempt: "attempt-t".into(),
-        principal: "thread-t".into(),
-        epoch: 1,
-        role: "coordinator".into(),
-        profile: None,
-        stage: Some("planning".into()),
-        read_only: false,
-        assignment: None,
-        session: Some("reopened".into()),
-    };
-    let inbox = store
-        .read(|db| read_peer_coordination(db, &recipient, &json!({"action":"inbox"})))
-        .unwrap();
-    assert_eq!(inbox["messages"][0]["body"], "Ready.");
-    let prepared = store
-        .read(|db| prepare_handoff(db, &recipient, "channel-t"))
-        .unwrap();
-    let pending = store
-        .write(|db| handoff_tx(db, &recipient, "channel-t", prepared))
-        .unwrap();
-    assert_eq!(pending[0]["body"], "Ready.");
-}
 
 fn check_peer_messages(store: &Store, storage_type: &str) {
     use cortex_core::channels::Identity;
@@ -1079,49 +1063,8 @@ fn infrastructure_window_has_capped_delays_and_resets_after_a_long_gap() {
         1
     );
 }
-// Mirrors tests/test_runtime_task_machine.py::test_lost_unprovisioned_reservation_is_retried_bounded.
 #[test]
-fn unprovisioned_worker_loss_has_windowed_budget_and_fresh_assignment_ids() {
-    let (_p, s, o) = setup();
-    s.write(|db| node(db, "t", "n", "worker-backend-dev", &["src"], &[]))
-        .unwrap();
-    let mut ids = Vec::new();
-    for now in [0.0, 0.2, 0.4] {
-        let a = claim_ready(&s, "t", &o, "coord", &Allow)
-            .unwrap()
-            .pop()
-            .unwrap();
-        ids.push(a.clone());
-        let outcome = s.write(|db| {
-            retry_lost_tx(
-                db,
-                "t",
-                &RetryObservation {
-                    assignment: &a,
-                    attempt: None,
-                    process: ProcessObservation::Unknown,
-                    now,
-                    window: RetryWindow {
-                        first_delay: 0.0,
-                        max_delay: 0.0,
-                        window: 0.3,
-                    },
-                },
-            )
-        });
-        // A streak longer than the window is an infrastructure loss, never the
-        // model's failure: it keeps retrying (bounded per node lineage, then an
-        // infrastructure wait), never `worker_retry_limit`.
-        outcome.unwrap();
-    }
-    assert_eq!(
-        ids.iter().collect::<std::collections::BTreeSet<_>>().len(),
-        3
-    );
-}
-// Mirrors tests/test_engine_retry_window.py::test_a_worker_engine_failure_waits_out_its_delay_and_the_chat_shows_it.
-#[test]
-fn durable_retry_deadline_prevents_immediate_claim_after_restart() {
+fn an_unprovisioned_lost_claim_stays_retired_after_reopen() {
     let (p, s, o) = setup();
     s.write(|db| node(db, "t", "n", "worker-backend-dev", &["src"], &[]))
         .unwrap();
@@ -1129,7 +1072,6 @@ fn durable_retry_deadline_prevents_immediate_claim_after_restart() {
         .unwrap()
         .pop()
         .unwrap();
-    let now = chrono::Utc::now().timestamp_micros() as f64 / 1e6;
     s.write(|db| {
         retry_lost_tx(
             db,
@@ -1138,7 +1080,7 @@ fn durable_retry_deadline_prevents_immediate_claim_after_restart() {
                 assignment: &a,
                 attempt: None,
                 process: ProcessObservation::Unknown,
-                now,
+                now: 1.0,
                 window: RetryWindow::default(),
             },
         )
@@ -1150,15 +1092,15 @@ fn durable_retry_deadline_prevents_immediate_claim_after_restart() {
         .unwrap()
         .is_empty());
     assert!(s
-        .write(|db| NativePolicy {
-            now_seconds: now + 5.0
-        }
-        .may_claim(db, "t", "n"))
+        .read(|db| Ok(db.query_row(
+            "SELECT status='failed' AND assignment_ref=? FROM runtime_nodes WHERE node_id='n'",
+            [&a],
+            |row| row.get::<_, bool>(0),
+        )?))
         .unwrap());
 }
-// Mirrors tests/test_worker_wait_continuation.py::test_late_answers_cannot_revive_stopped_or_replaced_workers,\n// applying the same exact-identity/unknown-outcome refusal to recovery.py::retry_lost.
 #[test]
-fn retry_needs_exact_absence_and_refuses_ambiguous_mutation_or_published_result() {
+fn retirement_requires_confirmed_exit_and_preserves_a_published_result() {
     let (_p, s, _) = setup();
     s.write(|db| {
         node(db, "t", "n", "worker-backend-dev", &["src"], &[])?;
@@ -1183,7 +1125,6 @@ fn retry_needs_exact_absence_and_refuses_ambiguous_mutation_or_published_result(
             "lost_worker_termination_unconfirmed"
         );
     }
-    s.write(|db|{db.execute("INSERT INTO runtime_requests VALUES ('t','cmd','c','command_run','digest','{\"complete\":false}')",[])?;Ok(())}).unwrap();
     let retry = |s: &Store| {
         s.write(|db| {
             retry_lost_tx(
@@ -1199,37 +1140,16 @@ fn retry_needs_exact_absence_and_refuses_ambiguous_mutation_or_published_result(
             )
         })
     };
-    assert_eq!(
-        retry(&s).unwrap_err().code(),
-        "lost_worker_action_outcome_unknown"
-    );
     s.write(|db| {
-        db.execute(
-            "UPDATE runtime_requests SET result_json='{\"complete\":true}'",
-            [],
-        )?;
-        Ok(())
-    })
-    .unwrap();
-    // A finished draft write, as document tools recorded it before `complete` was added, is a
-    // known outcome; a pending one is not.
-    s.write(|db|{db.execute("INSERT INTO runtime_requests VALUES ('t','draft','c','draft_write','digest','{\"status\":\"pending\"}')",[])?;Ok(())}).unwrap();
-    assert_eq!(
-        retry(&s).unwrap_err().code(),
-        "lost_worker_action_outcome_unknown"
-    );
-    s.write(|db|{db.execute("UPDATE runtime_requests SET result_json='{\"status\":\"complete\",\"result\":{\"outcome\":\"written\"}}' WHERE request_key='draft'",[])?;
         db.execute("INSERT INTO task_events(task_id,event_type,assignment_ref,dedup_key,payload_json,origin,created_at)
-            VALUES ('t','worker_result','xa','r','{}','runtime','now')",[])?;Ok(())}).unwrap();
+            VALUES ('t','worker_result','xa','r','{}','runtime','now')",[])?;
+        Ok(())
+    }).unwrap();
     assert_eq!(retry(&s).unwrap_err().code(), "lost_worker_result_changed");
 }
-/// Production stores held lost workers for the owner (`lost_worker_action_outcome_unknown`)
-/// although every receipt of the attempt was settled with a known end: commands the
-/// owner stopped (`owner_stopped`, signal 9) and commands that provably never launched
-/// (`not_started`, `no_supervisor_bound`). Those no longer block a retry. A receipt
-/// settled only because its process is gone, with no observed end, still blocks.
+/// Settlement without an observed outcome still requires reconciliation.
 #[test]
-fn lost_worker_retry_ignores_settled_receipts_with_a_known_end_only() {
+fn settled_command_receipts_require_a_known_end_to_authorize_reuse() {
     let known = [
         json!({"complete":false,"settled":true,"exit_code":null,"signal":9,"failure":"owner_stopped"}),
         json!({"complete":false,"settled":true,"exit_code":null,"signal":9,"failure":"output_incomplete"}),
@@ -1253,59 +1173,12 @@ fn lost_worker_retry_ignores_settled_receipts_with_a_known_end_only() {
         json!({"complete":false,"settled":true,"outcome_unknown":true,"settled_by":"owner_retry"}),
         json!({"complete":false,"settled":true,"outcome":"not_started"}),
     ];
-    for (receipt, retried) in known
+    for (receipt, known) in known
         .iter()
         .map(|r| (r, true))
         .chain(unknown.iter().map(|r| (r, false)))
     {
-        assert_eq!(action_outcome_known(receipt), retried, "{receipt}");
-        let (_p, s, _) = setup();
-        s.write(|db| {
-            node(db, "t", "n", "worker-backend-dev", &["src"], &[])?;
-            bind(db, "t", "n", "a", "xa", "c")?;
-            db.execute(
-                "INSERT INTO runtime_requests VALUES ('t','owner-stop','c','command_run','digest','{\"complete\":true}')",
-                [],
-            )?;
-            db.execute(
-                "INSERT INTO runtime_requests VALUES ('t','cmd','c','command_run','digest',?)",
-                [receipt.to_string()],
-            )?;
-            Ok(())
-        })
-        .unwrap();
-        let outcome = s.write(|db| {
-            retry_lost_tx(
-                db,
-                "t",
-                &RetryObservation {
-                    assignment: "a",
-                    attempt: Some("xa"),
-                    process: ProcessObservation::ConfirmedExited,
-                    now: 1.0,
-                    window: RetryWindow::default(),
-                },
-            )
-        });
-        if retried {
-            outcome.unwrap_or_else(|e| panic!("{receipt}: {}", e.code()));
-            let status: String = s
-                .read(|db| {
-                    Ok(db.query_row(
-                        "SELECT status FROM runtime_nodes WHERE node_id='n'",
-                        [],
-                        |r| r.get(0),
-                    )?)
-                })
-                .unwrap();
-            assert_eq!(status, "pending", "{receipt}");
-        } else {
-            assert_eq!(
-                outcome.unwrap_err().code(),
-                "lost_worker_action_outcome_unknown",
-                "{receipt}"
-            );
-        }
+        assert_eq!(action_outcome_known(receipt), known, "{receipt}");
     }
 }
 // Mirrors tests/test_runtime_task_machine.py::test_scope_overlap_never_treats_a_wildcard_prefix_as_a_directory.
@@ -1716,6 +1589,102 @@ fn sealed_verification_can_run_before_the_canonical_writer_releases() {
                 |row| row.get(0),
             )?;
             assert_eq!(state, "VERIFYING");
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn scoped_verification_allows_disjoint_writers_and_reserves_all_inputs() {
+    let (_project, store, _) = setup();
+    TaskMachine::new(&store)
+        .create("u", "writer", "owner")
+        .unwrap();
+    store
+        .write(|db| {
+            let plan = json!({"verification":[["wc","-l","inputs/count.txt"]]});
+            db.execute(
+                "UPDATE runtime_tasks SET state='VERIFYING', plan_json=? WHERE task_id='t'",
+                [plan.to_string()],
+            )?;
+            db.execute(
+                "UPDATE runtime_tasks SET state='EXECUTING', revision=1 WHERE task_id='u'",
+                [],
+            )?;
+            node(db, "t", "review", "worker-code-reviewer", &[], &[])?;
+            db.execute(
+                "UPDATE runtime_nodes SET status='completed', stage='review', assignment_ref='approved'
+                 WHERE task_id='t' AND node_id='review'",
+                [],
+            )?;
+            event_tx(
+                db,
+                "t",
+                "REVIEW_PACKET",
+                json!({"assignment_ref":"approved","binding":{
+                    "kind":"task_files","paths":["reviewed.txt"]
+                }}),
+            )?;
+            node(db, "u", "active", "worker-backend-dev", &["other.txt"], &[])?;
+            bind(db, "u", "active", "a", "x", "c")?;
+            assert!(review_writer_tx(db, "t")?.is_none());
+            node(db, "u", "check_input", "worker-backend-dev", &["inputs"], &[])?;
+            node(db, "u", "review_input", "worker-backend-dev", &["reviewed.txt"], &[])?;
+            node(db, "u", "disjoint", "worker-backend-dev", &["elsewhere"], &[])?;
+            let policy = NativePolicy::default();
+            assert!(!policy.may_claim(db, "u", "check_input")?);
+            assert!(!policy.may_claim(db, "u", "review_input")?);
+            assert!(policy.may_claim(db, "u", "disjoint")?);
+
+            for path in ["inputs/*", "reviewed.txt", "."] {
+                db.execute(
+                    "UPDATE runtime_nodes SET scope_json=? WHERE task_id='u' AND node_id='active'",
+                    [json!([path]).to_string()],
+                )?;
+                assert_eq!(review_writer_tx(db, "t")?.unwrap()["holder_task"], "u");
+            }
+            db.execute(
+                "UPDATE runtime_nodes SET scope_json='[\"other.txt\"]'
+                 WHERE task_id='u' AND node_id='active'",
+                [],
+            )?;
+            db.execute(
+                "UPDATE runtime_tasks SET plan_json=? WHERE task_id='t'",
+                [json!({"verification":[["wc","-l","inputs/count.txt"],["npm","test"]]}).to_string()],
+            )?;
+            assert_eq!(review_writer_tx(db, "t")?.unwrap()["holder_task"], "u");
+            db.execute(
+                "UPDATE runtime_tasks SET plan_json=? WHERE task_id='t'",
+                [plan.to_string()],
+            )?;
+            db.execute(
+                "INSERT INTO runtime_requests VALUES
+                 ('t','older','native-verifier','native_verification_intent','digest',?)",
+                [json!({"revision":1}).to_string()],
+            )?;
+            assert_eq!(review_writer_tx(db, "t")?.unwrap()["holder_task"], "u");
+            db.execute(
+                "INSERT INTO runtime_requests VALUES
+                 ('t','older','native-verifier-finish','native_verification_finished','digest','{}')",
+                [],
+            )?;
+            assert!(review_writer_tx(db, "t")?.is_none());
+            db.execute(
+                "INSERT INTO runtime_requests VALUES
+                 ('t','sealed','native-verifier','native_verification_intent','digest',?)",
+                [json!({"revision":1,"scoped_copy":true}).to_string()],
+            )?;
+            assert!(review_writer_tx(db, "t")?.is_none());
+            event_tx(db, "t", "SCOPED_VERIFICATION_FALLBACK", json!({"revision":0}))?;
+            assert!(review_writer_tx(db, "t")?.is_none());
+            event_tx(db, "t", "SCOPED_VERIFICATION_FALLBACK", json!({"revision":1}))?;
+            assert_eq!(review_writer_tx(db, "t")?.unwrap()["holder_task"], "u");
+            db.execute(
+                "UPDATE runtime_tasks SET state='RECONCILING', plan_json=? WHERE task_id='t'",
+                [plan.to_string()],
+            )?;
+            event_tx(db, "t", "VERIFICATION_PASSED", json!({"revision":1}))?;
+            assert_eq!(write_conflict_tx(db, "t")?.unwrap()["holder_task"], "u");
             Ok(())
         })
         .unwrap();
@@ -3247,11 +3216,12 @@ fn dependency_coordinator_restart_reconciles_exact_attempt_before_repair() {
 }
 
 #[test]
-fn interrupted_review_upgrade_restores_only_the_stopped_reviewer() {
+fn interrupted_review_upgrade_returns_the_retired_attempt_to_its_coordinator() {
     use cortex_core::lifecycle::{automatic, domain};
     for scenario in [
         "prior",
         "resolved",
+        "resolved_bound",
         "current",
         "steering",
         "question",
@@ -3275,6 +3245,10 @@ fn interrupted_review_upgrade_restores_only_the_stopped_reviewer() {
             let slot=reserve_tx(db,&Reservation{task:"t",connection:"engine",assignment:Some("a"),
                 attempt:"attempt",kind:ReservationKind::Worker,connection_limit:1})?.unwrap();
             assert!(settle_tx(db,&slot,ProcessObservation::ConfirmedExited)?);
+            if scenario=="resolved_bound" {
+                db.execute("UPDATE runtime_tasks SET plan_json='{}'",[])?;
+                event_tx(db,"t","REVIEW_STARTED",json!({"assignment_ref":"a","binding":"checkout","revision_digest":"b".repeat(64)}))?;
+            }
             assert!(record_attempt_ending_tx(db,"t","a","attempt","native_service_stopped","runtime_restart",&json!({}))?);
             event_tx(db,"t","TASK_STATE_CHANGED",json!({"previous":"PAUSED","state":"PAUSED","blocker":"native_outside_outcome_unknown"}))?;
             db.execute("INSERT INTO runtime_requests VALUES ('t','r',?,'outside_command','-',?)",
@@ -3282,9 +3256,11 @@ fn interrupted_review_upgrade_restores_only_the_stopped_reviewer() {
             assert!(automatic::continue_unsettled_tx(db,"t","native_outside_outcome_unknown")?);
             event_tx(db,"t","NATIVE_RECOVERY_REQUIRED",json!({"reason":"native_outside_outcome_unknown","previous":"REVIEWING","continued":true,"replayed":false}))?;
             let owed=automatic::owed(db,"t")?.unwrap();
+            assert_eq!(owed.evidence["strategy"], "reconcile_effects");
+            assert_eq!(owed.evidence["switch_coordinator"], false);
             assert_eq!(owed.evidence["unknown_effects"].as_array().unwrap().len(),1);
             match scenario {
-                "resolved"=>{db.execute("UPDATE runtime_requests SET result_json=? WHERE request_key='r'",[json!({"settled":true,"complete":true,"exit_code":0}).to_string()])?;}
+                "resolved"|"resolved_bound"=>{db.execute("UPDATE runtime_requests SET result_json=? WHERE request_key='r'",[json!({"settled":true,"complete":true,"exit_code":0}).to_string()])?;}
                 "question"=>{db.execute("INSERT INTO pending_questions(id,task_id,dedup_key,text,options_json,status,created_at)
                     VALUES('q','t','q','Confirm?','[]','open','now')",[])?;}
                 "pause"=>{db.execute("UPDATE runtime_tasks SET state='PAUSED',blocker='owner_paused'",[])?;}
@@ -3299,6 +3275,14 @@ fn interrupted_review_upgrade_restores_only_the_stopped_reviewer() {
                 return Ok(());
             }
             let resumed=automatic::resume_tx(db,"t",owed.event)?;
+            if scenario=="resolved_bound" {
+                assert!(resumed.is_none());
+                let decision=automatic::owed(db,"t")?.expect("coordinator decides the interrupted review");
+                assert_eq!(decision.evidence["strategy"],automatic::TECHNICAL_CONSULTATION);
+                assert_eq!(decision.evidence["reason"],"runtime_restart");
+                assert!(db.query_row("SELECT status='cancelled' AND assignment_ref='a' FROM runtime_nodes WHERE node_id='review'",[],|r|r.get::<_,bool>(0))?);
+                return Ok(());
+            }
             if matches!(scenario,"pause"|"question") {
                 assert!(resumed.is_none());
                 assert_eq!(domain::task_tx(db,"t")?.0,if scenario=="pause" {cortex_core::TaskState::Paused} else {cortex_core::TaskState::Recovering});
@@ -3308,15 +3292,13 @@ fn interrupted_review_upgrade_restores_only_the_stopped_reviewer() {
             assert!(evidence["unknown_effects"].is_null());
             if scenario=="resolved" {assert!(evidence["uncertainty"].is_null());}
             else {assert_eq!(evidence["uncertainty"][0]["request"],"r");}
+            assert_eq!(domain::task_tx(db,"t")?,(cortex_core::TaskState::Planning,2));
             if matches!(scenario,"prior"|"resolved"){
-                assert_eq!(evidence["resume"],"reviewing");
-                assert_eq!(domain::task_tx(db,"t")?,(cortex_core::TaskState::Reviewing,2));
-                retry_lost_tx(db,"t",&RetryObservation{assignment:"a",attempt:Some("attempt"),process:ProcessObservation::ConfirmedExited,now:1.,window:RetryWindow::default()})?;
-                assert!(db.query_row("SELECT status='pending' AND assignment_ref IS NULL FROM runtime_nodes WHERE node_id='review'",[],|r|r.get::<_,bool>(0))?);
-            } else {
-                assert_ne!(evidence["resume"],"reviewing");
-                assert!(db.query_row("SELECT status='cancelled' FROM runtime_nodes WHERE node_id='review'",[],|r|r.get::<_,bool>(0))?);
+                assert_eq!(evidence["worker_ending"]["attempt_id"],"attempt");
+                assert_eq!(evidence["worker_ending"]["failure_class"],"runtime_restart");
             }
+            assert!(db.query_row("SELECT status='cancelled' AND assignment_ref='a' FROM runtime_nodes WHERE node_id='review'",[],|r|r.get::<_,bool>(0))?);
+            assert!(!db.query_row("SELECT EXISTS(SELECT 1 FROM runtime_events WHERE type='ASSIGNMENT_RETRIED')",[],|r|r.get::<_,bool>(0))?);
             assert!(automatic::resume_tx(db,"t",owed.event)?.is_none());
             assert!(db.query_row("SELECT status='completed' AND result_json='{}' FROM runtime_nodes WHERE revision=2 AND node_id='delivered'",[],|r|r.get::<_,bool>(0))?);
             Ok(())

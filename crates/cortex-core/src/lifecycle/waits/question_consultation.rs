@@ -9,8 +9,8 @@ use crate::{
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use serde_json::{json, Value};
 
-const REQUESTED: &str = "WORKER_QUESTION_CONSULTATION_REQUESTED";
-const SETTLED: &str = "WORKER_QUESTION_CONSULTATION_SETTLED";
+pub(crate) const REQUESTED: &str = "WORKER_QUESTION_CONSULTATION_REQUESTED";
+pub(crate) const SETTLED: &str = "WORKER_QUESTION_CONSULTATION_SETTLED";
 
 pub fn request(
     db: &Transaction<'_>,

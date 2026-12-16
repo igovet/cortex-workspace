@@ -197,6 +197,7 @@ it("opens a 22,000-row conversation on its latest part in a bounded number of re
   long(svc, 22_000);
   const { session, texts } = open(svc.s, PAGE_SCREEN);
   await vi.waitFor(() => expect(texts().at(-1)).toBe("Reply 21999."), { timeout: 4000 });
+  await vi.waitFor(() => expect(session()?.historyEarlier?.state).toBe("available"));
   // At most four pages, every one of them from the end backwards: never the 220 pages of a read from the beginning.
   expect(svc.reads.length).toBeLessThanOrEqual(4);
   expect(svc.reads.every(r => r.operation === "history.tail")).toBe(true);
@@ -613,7 +614,7 @@ it("keeps the confirmed tail visible while the complete reply loads past the dee
   expect(root.querySelector(".timeline")?.textContent).not.toContain("A reply starts in earlier history.");
 });
 
-it("includes a reply across the cold-window boundary before revealing a phone-sized conversation", async () => {
+it("reveals the phone-sized tail before assembling a reply across the cold-window boundary", async () => {
   const svc = service({ tail: false });
   for (let i = 0; i < 300; i++) svc.add("user", `Old message ${i}`);
   for (let i = 0; i < 22; i++) svc.add("assistant", `Reply fragment ${i}. `);
@@ -621,12 +622,12 @@ it("includes a reply across the cold-window boundary before revealing a phone-si
   svc.add("system", "Display update: progress"); // Latest raw page alone does not fill the viewport.
   const { texts } = open(svc.s, () => 12);
   await vi.waitFor(() => expect(texts().at(-1)).toBe("Recent owner message 12"));
+  await vi.waitFor(() => expect(texts().find(text => text.startsWith("Reply fragment 0."))).toContain("Reply fragment 21."));
   expect(svc.limits).toEqual([12, 12, 12, 12]);
-  expect(texts().find(text => text.startsWith("Reply fragment 0."))).toContain("Reply fragment 21.");
   expect(texts()).not.toContain("Old message 0");
 });
 
-it("stops a sparse-history search when its tab closes and resumes the retained cursor on reopen", async () => {
+it("stops a sparse-history search when its tab closes and starts a fresh tail read on reopen", async () => {
   const svc = service({ tail: false,  decisionRevision: "a".repeat(64) });
   svc.add("user", "Before the reply");
   svc.add("assistant", "Retained reply beyond worker activity");
@@ -643,12 +644,12 @@ it("stops a sparse-history search when its tab closes and resumes the retained c
     release();
     await flush();
     expect(svc.reads).toHaveLength(calls);
-    expect(texts()).toEqual(["Owner tail"]);
+    expect(texts()).toEqual([]);
     const reopen = store.interest("p", "facts", "task-1", true);
     try {
       await vi.waitFor(() => expect(texts()).toEqual(["Before the reply", "Retained reply beyond worker activity", "Owner tail"]));
-      expect(svc.reads[calls]).toEqual({ operation: "history.earlier", cursor: at });
-      expect(svc.reads.slice(calls)).toHaveLength(2);
+      expect(svc.reads[calls]).toEqual({ operation: "history.earlier", cursor: null });
+      expect(svc.reads.slice(calls).length).toBeLessThanOrEqual(22);
     } finally { reopen(); }
   } finally { release(); close(); }
 });
@@ -1197,19 +1198,17 @@ it.each([false, true])("reopens a historical bookmark in a 10,000-row chat with 
   await vi.waitFor(() => expect(texts().at(-1)).toBe("After 9498"), { timeout: 8000 });
   store.rememberConversation("p", "task-1", "execution", following ? undefined : anchor.id);
   close();
-  await vi.waitFor(() => expect(texts().length).toBeLessThanOrEqual(300));
-  expect(texts()).toContain(following ? "After 9498" : "Before 450");
-  expect(session()?.historyRead?.state).not.toBe("loading");
+  await vi.waitFor(() => expect(texts()).toEqual([]));
+  expect(session()?.historyRead?.state).toBe("loading");
 
   const calls = svc.reads.length;
   let reopen = store.interest("p", "facts", "task-1", true);
   try {
     await vi.waitFor(() => expect(texts()).toContain(following ? "After 9498" : "Before 450"), { timeout: 4000 });
     const restoreCalls = svc.reads.slice(calls);
-    // The retained page is immediately usable; a bounded cursor-based catch-up may run afterward.
-    expect(restoreCalls.length).toBeLessThanOrEqual(1);
-    expect(restoreCalls.every(r => r.operation === (following ? "history.page" : "history.earlier"))).toBe(true);
-    expect(session()?.historyEarlier?.state).toBe("available");
+    expect(restoreCalls[0]).toEqual({operation:"history.tail",
+      cursor:following ? null : expect.stringMatching(/^nt1\.\d+\.\d+$/)});
+    await vi.waitFor(() => expect(session()?.historyEarlier?.state).toBe("available"));
     const oldest = texts()[0];
     store.loadEarlierHistory("task-1");
     await vi.waitFor(() => expect(texts()[0]).not.toBe(oldest));
@@ -1217,25 +1216,26 @@ it.each([false, true])("reopens a historical bookmark in a 10,000-row chat with 
     if (!following) {
       expect(texts()).not.toContain("After 9498");
       expect(session()?.historyLater?.state).toBe("available");
-      const newest = texts().at(-1);
       const unblock = svc.holdForward();
       const beforeForward = svc.reads.length;
-      let forwardCursor: string | null = null;
       store.loadLaterHistory("task-1");
       try {
         await vi.waitFor(() => expect(svc.reads).toHaveLength(beforeForward + 1));
         expect(svc.reads.at(-1)).toMatchObject({operation:"history.page", cursor:expect.stringMatching(/^nt1\.\d+\.\d+$/)});
-        forwardCursor = svc.reads[beforeForward].cursor;
+        store.rememberConversation("p", "task-1", "execution", anchor.id);
         reopen();
+        await vi.waitFor(() => expect(texts()).toEqual([]));
         reopen = store.interest("p", "facts", "task-1", true);
         await vi.waitFor(() => expect(session()?.historyLater?.state).toBe("available"));
       } finally { unblock(); }
       await flush();
-      expect(texts().at(-1)).toBe(newest);
+      expect(texts()).toContain("Before 450");
+      expect(texts()).not.toContain("After 9498");
+      const restoredNewest = texts().at(-1);
       const forwardCalls = svc.reads.length;
       store.loadLaterHistory("task-1");
-      await vi.waitFor(() => expect(texts().at(-1)).not.toBe(newest));
-      expect(svc.reads.slice(forwardCalls)).toEqual([{operation:"history.page", cursor:forwardCursor}]);
+      await vi.waitFor(() => expect(texts().at(-1)).not.toBe(restoredNewest));
+      expect(svc.reads.slice(forwardCalls)).toEqual([{operation:"history.page", cursor:expect.stringMatching(/^nt1\.\d+\.\d+$/)}]);
       expect(texts()).toContain("Before 450");
       store.loadLaterHistory("task-1", true);
       await vi.waitFor(() => expect(texts().at(-1)).toBe("After 9498"));
@@ -1396,14 +1396,15 @@ it.each([[[]], [["12"]], [["8", "9", "20"]], [["1", "13", "40"]]] as string[][][
   mixed(raw); mixed(assembled);
   const a = open(raw.s, PAGE_SCREEN);
   await vi.waitFor(() => expect(a.texts().at(-1)).toBe("Thanks"));
-  await vi.waitFor(() => expect(a.session()?.historyEarlier).toBeUndefined());
+  await vi.waitFor(() => expect(a.timeline().filter(e => e.kind === "decision")).toHaveLength(positions.length));
+  expect(a.session()?.historyEarlier).toBeUndefined();
   const expected = a.timeline();
   expect(expected.filter(e => e.kind === "decision")).toHaveLength(positions.length);
   dispose?.();
   const b = open(assembled.s, PAGE_SCREEN);
   await vi.waitFor(() => expect(b.texts().at(-1)).toBe("Thanks"));
+  await vi.waitFor(() => expect(b.timeline()).toEqual(expected));
   expect(b.session()?.historyEarlier).toBeUndefined();
-  expect(b.timeline()).toEqual(expected);
   // One request, however the rows are stored, and fewer rows than the raw route has to hold.
   expect(assembled.reads).toEqual([{ operation: "history.tail", cursor: null }]);
   expect(raw.reads.length).toBeGreaterThanOrEqual(1);
@@ -1456,59 +1457,53 @@ it("renders the initial messages while the decision snapshot is pending", async 
   const card = wireDecision({decisionId:"q", questionId:"q", executionId:"execution", conversationSequence:"1", conversationTieBreaker:"q"});
   const svc = service({decisionRevision:"a".repeat(64), decisions:[card]});
   svc.add("user", "Initial message");
+  svc.add("assistant", "Newest reply");
   const release = svc.holdDecisions();
   const { texts, session } = open(svc.s, () => 20);
   try {
-    await vi.waitFor(() => expect(texts()).toContain("Initial message"));
+    await vi.waitFor(() => expect(texts()).toEqual(["Initial message", "Newest reply"]));
     expect(session()?.decisions).toEqual([]);
   } finally { release(); }
   await vi.waitFor(() => expect(session()?.decisions).toHaveLength(1));
 });
 
-it("keeps a cached conversation visible while catching up without serializing its rows on close", async () => {
-  const svc = service({decisionRevision:"a".repeat(64)});
-  for (let i = 0; i < 80; i++) svc.add("user", `Cached message ${i}`);
-  const port = createRealPort({ transport:svc.s.transport, actorId:"owner", registry:true, firstWindow:() => 100 });
-  port.declareConversationViews();
-  const store = createRoot(d => { dispose = d; return createWorkspaceStore(port); });
-  const texts = () => store.state().sessions.find(s => s.taskId === "task-1")?.timeline.flatMap(e => e.kind === "said" ? [e.text] : []) ?? [];
-  const close = store.interest("p", "facts", "task-1", true);
-  await vi.waitFor(() => expect(texts()).toContain("Cached message 79"));
-  const stringify = vi.spyOn(JSON, "stringify");
-  close(); await new Promise<void>(resolve => queueMicrotask(resolve));
-  expect(stringify.mock.calls.some(([value]) => !!value && typeof value === "object" && "historyId" in value)).toBe(false);
-  stringify.mockRestore();
+it("drops a parked chat, reads the selected chat from disk and ignores the parked chat's pending reply", async () => {
+  const svc = service({decisionRevision:"a".repeat(64), secondTask:true});
+  svc.add("assistant", "Reply visible only in chat A");
+  const {store, texts, session} = open(svc.s, PAGE_SCREEN, true);
+  const closeA = store.interest("p", "facts", "task-1", true);
+  await vi.waitFor(() => expect(texts()).toContain("Reply visible only in chat A"));
+  await vi.waitFor(() => expect(svc.s.calls.some(call => call.operation === "decisions.list")).toBe(true));
+  await flush();
+
   const release = svc.holdForward();
-  svc.add("user", "New after return"); svc.changed();
-  const reopen = store.interest("p", "facts", "task-1", true);
+  svc.add("assistant", "Delayed update only in chat A");
+  svc.changed();
+  let closeB = () => {};
   try {
     await vi.waitFor(() => expect(svc.reads.some(r => r.operation === "history.page")).toBe(true));
-    expect(texts()).toContain("Cached message 79");
-    expect(texts()).not.toContain("New after return");
-  } finally { release(); }
-  await vi.waitFor(() => expect(texts()).toContain("New after return"));
-  reopen();
-});
+    closeA();
+    closeB = store.interest("p", "facts", "task-2", true);
+    await vi.waitFor(() => expect(session()?.historyRead?.state).toBe("loading"));
+    const messagesInB = () => store.state().sessions.find(s => s.taskId === "task-2")?.timeline
+      .flatMap(row => row.kind === "said" || row.kind === "cortex" ? [row.text] : []);
+    await vi.waitFor(() => expect(messagesInB()).toEqual(["Chat B message"]));
+    expect(texts()).toEqual([]);
 
-it("evicts an oversized full window after appended rows increase its accounted size", async () => {
-  const svc = service({decisionRevision:"a".repeat(64)});
-  svc.add("user", "Initial text");
-  const {store, texts, session} = open(svc.s, PAGE_SCREEN, true);
-  const close = store.interest("p", "facts", "task-1", true);
-  await vi.waitFor(() => expect(texts()).toContain("Initial text"));
-  for (let i = 0; i < 3600; i++) svc.add("user", `large ${i} ` + "x".repeat(400));
-  svc.changed();
-  try {
-    await vi.waitFor(() => expect(texts().some(t => t.startsWith("large 3599 "))).toBe(true), {timeout:10000});
-  } catch (error) {
-    console.info("history-eviction-diagnostic", JSON.stringify({read:session()?.historyRead, rows:texts().length, calls:svc.reads.length, last:svc.reads.at(-1)}));
-    throw error;
-  }
-  close();
-  await vi.waitFor(() => expect(texts().length).toBeLessThanOrEqual(300));
-  expect(texts().some(t => t.startsWith("large 3599 "))).toBe(true);
-  expect(session()?.historyEarlier?.state).toBe("available");
-}, 15000);
+    const requests = svc.reads.length;
+    closeB();
+    const reopenA = store.interest("p", "facts", "task-1", true);
+    try {
+      // The old forward read is still held. Returning must start directly
+      // from the latest disk page and work independently of that request.
+      await vi.waitFor(() => expect(texts().join(" ")).toContain("Delayed update only in chat A"));
+      expect(svc.reads[requests]).toEqual({operation:"history.tail", cursor:null});
+      expect(messagesInB()).toEqual([]);
+    } finally { reopenA(); }
+  } finally { closeA(); closeB(); release(); }
+  await flush();
+  expect(texts()).toEqual([]);
+});
 
 it("measures a fragmented cold conversation and a return after switching", async () => {
   const svc = service({decisionRevision:"a".repeat(64), secondTask:true});
@@ -1576,7 +1571,7 @@ async function stalls<T>(run: () => Promise<T>) {
   try { const value = await run(); return { value, ms: performance.now() - began, worst }; } finally { clearInterval(timer); }
 }
 
-it("opens a sparse-tail chat in few reads, and returns to it from another chat with no read of the tail", async () => {
+it("opens a sparse-tail chat in few reads, and reads the tail again when returning from another chat", async () => {
   // MEASURE_RAW=1 reads the same chat through a service without history.tail, as before the assembled read.
   const svc = service({ decisionRevision: "a".repeat(64), secondTask: true, earlierDelay: 5, ...(process.env.MEASURE_RAW ? { tail: false } : {}) });
   for (let i = 0; i < 3000; i++) svc.add("user", `Old message ${i}`);
@@ -1608,12 +1603,12 @@ it("opens a sparse-tail chat in few reads, and returns to it from another chat w
     returnRequests: svc.reads.length - back, refused: svc.refused.length }));
 });
 
-it("keeps a bounded neighbourhood of a chat scrolled back over thousands of rows without a pause, and returns with one catch-up read", async () => {
+it("releases thousands of rows on close and returns with one tail read", async () => {
   const svc = service({ decisionRevision: "a".repeat(64), secondTask: true, earlierDelay: 5 });
   for (let i = 0; i < 6000; i++) svc.add(i % 3 === 0 ? "user" : "assistant", i % 3 === 0 ? `Message ${i}` : `Reply fragment ${i}. `);
   const { store, session, texts } = open(svc.s, PAGE_SCREEN, true);
-  let close = store.interest("p", "facts", "task-1", true);
-  await vi.waitFor(() => expect(texts().length).toBeGreaterThan(0), { timeout: 8000 });
+  const close = store.interest("p", "facts", "task-1", true);
+  await vi.waitFor(() => expect(session()?.historyEarlier?.state).toBe("available"), { timeout: 8000 });
   for (let i = 0; i < 40 && session()?.historyEarlier?.state === "available"; i++) { const n = texts().length; store.loadEarlierHistory("task-1"); await vi.waitFor(() => expect(texts().length).toBeGreaterThan(n), { timeout: 4000 }); }
   const loaded = texts().length;
   const leaving = await stalls(async () => { close(); });

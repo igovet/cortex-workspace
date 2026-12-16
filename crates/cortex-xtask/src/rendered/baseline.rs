@@ -316,7 +316,7 @@ pub(super) fn fixture_store(j: &J, project: &Path) -> Res<PathBuf> {
     use crate::installed::native::query;
     match query(&anchor, "PRAGMA application_id; PRAGMA user_version;")?.as_str() {
         "1129467218\n12001" => j.channel.store_db(&j.home, &project),
-        "1129467218\n12" => {
+        "1129467218\n12" | "1129467218\n13" | "1129467218\n14" => {
             require(
                 matches!(j.channel.store_destination(&j.home, &project).join("cortex.sqlite3").symlink_metadata(),
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound),

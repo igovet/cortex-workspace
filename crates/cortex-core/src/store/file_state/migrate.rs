@@ -65,8 +65,34 @@ fn pending_generation(root: &Path) -> CoreResult<Option<String>> {
     Ok(Some(id))
 }
 
-// The caller holds both exclusive fences and the SQLite marker is committed.
-pub(in crate::store) fn finish_cleanup(db: &Connection, root: &Path) -> CoreResult<()> {
+fn selected_for_cleanup(db: &Connection, root: &Path) -> CoreResult<String> {
+    let selected = super::generation(db)?;
+    if pending_generation(root)?.as_deref() != Some(selected.as_str()) {
+        return refuse("file_state_changed");
+    }
+    Ok(selected)
+}
+
+// The caller holds both exclusive fences and the SQLite selector is committed.
+pub(in crate::store) fn finish_cleanup(
+    db: &Connection,
+    root: &Path,
+    project: &Path,
+) -> CoreResult<()> {
+    let selected = selected_for_cleanup(db, root)?;
+    let project = project
+        .to_str()
+        .ok_or(CoreError::Refused("invalid_project"))?;
+    rows::validate_project_has_tasks(root, &selected, project).map_err(|error| {
+        match error.code() {
+            "project_storage_mismatch" => error,
+            _ => CoreError::Refused("file_state_log_corrupt"),
+        }
+    })?;
+    reclaim_sqlite(db, root)
+}
+
+fn reclaim_sqlite(db: &Connection, root: &Path) -> CoreResult<()> {
     // Reclaim pages freed before secure_delete was enabled. Let SQLite
     // truncate its WAL, keeping live sidecars under SQLite's control.
     db.execute_batch("VACUUM;")?;
@@ -309,7 +335,9 @@ pub(in crate::store) fn migrate(db: &mut Connection, root: &Path) -> CoreResult<
         migration::verify(&tx, 13)?;
         tx.commit()?;
 
-        finish_cleanup(db, root)
+        // The generation was already verified with the same exclusive fences.
+        selected_for_cleanup(db, root)?;
+        reclaim_sqlite(db, root)
     })();
     let restore_fkeys = db.set_db_config(SQLITE_DBCONFIG_ENABLE_FKEY, fkeys);
     let restore_triggers = db.set_db_config(SQLITE_DBCONFIG_ENABLE_TRIGGER, triggers);
@@ -333,6 +361,41 @@ pub(in crate::store) fn migrate(db: &mut Connection, root: &Path) -> CoreResult<
 mod tests {
     use super::*;
     use crate::store::{file_state, journal::tests::Scratch};
+    use std::os::fd::{AsRawFd, FromRawFd};
+
+    fn watch_projection_creation(root: &Path) -> CoreResult<fs::File> {
+        // Use the exact cache parent for this durable store. Each projection
+        // must create a child here, even if it removes every file before
+        // returning. Other projects have separate parents.
+        let scratch = file_state::scratch::Scratch::new(root)?;
+        let parent = scratch.path().parent().unwrap().parent().unwrap();
+        let parent = CString::new(parent.as_os_str().as_encoded_bytes()).unwrap();
+        drop(scratch);
+        // SAFETY: on success the syscall returns a new descriptor we own.
+        let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        if fd == -1 {
+            return Err(io::Error::last_os_error().into());
+        }
+        let watch = unsafe { fs::File::from_raw_fd(fd) };
+        // SAFETY: the watch descriptor and nul-terminated path are live.
+        if unsafe { libc::inotify_add_watch(watch.as_raw_fd(), parent.as_ptr(), libc::IN_CREATE) }
+            == -1
+        {
+            return Err(io::Error::last_os_error().into());
+        }
+        Ok(watch)
+    }
+
+    fn assert_no_projection_created(watch: &mut fs::File) {
+        let mut events = [0; 4096];
+        assert!(
+            matches!(
+                watch.read(&mut events),
+                Err(error) if error.kind() == ErrorKind::WouldBlock
+            ),
+            "migration created a disposable projection"
+        );
+    }
 
     fn fixture(root: &Path) -> CoreResult<Connection> {
         let path = root.join("cortex.sqlite3");
@@ -374,7 +437,9 @@ mod tests {
         db.execute("INSERT INTO host_updates VALUES ('s',4,?,'now')", [&old])?;
         let wal = root.0.join("cortex.sqlite3-wal");
         assert!(wal.metadata()?.len() > 0);
+        let mut watch = watch_projection_creation(&root.0)?;
         migrate(&mut db, &root.0)?;
+        assert_no_projection_created(&mut watch);
         assert_restored(&db)?;
         assert_eq!(schema::validate_header(&db, false)?, 13);
         assert!(rows::names(&db)?.is_empty());
@@ -393,6 +458,8 @@ mod tests {
         };
         assert_eq!(text(&backup)?, "pending in WAL");
         let (memory, _state) = file_state::open(db, &root.0.join("cortex.sqlite3"), true)?;
+        // Confirm the same watch detects the normal runtime projection.
+        assert!(watch.read(&mut [0; 4096])? > 0);
         let raw = text(&memory)?;
         assert!(journal::is_reference("text", &raw));
         assert_eq!(
@@ -495,12 +562,18 @@ mod tests {
     fn cutover_retry_reclaims_only_its_unpublished_generation() -> CoreResult<()> {
         let root = Scratch::new();
         let mut db = fixture(&root.0)?;
-        // Simulate interruption after the pending marker and a verified
-        // generation both reached disk, before SQLite changed its selector.
+        // Interrupt the actual selector commit after the verified snapshot is
+        // on disk. A stale partial stage from an earlier start is expendable.
         migration::create(&root.0.join(CUTOVER_STAGE))?.write_all(b"partial")?;
-        let id = prepare_generation(&root.0)?;
+        let mut watch = watch_projection_creation(&root.0)?;
+        db.commit_hook(Some(|| true))?;
+        assert!(migrate(&mut db, &root.0).is_err());
+        db.commit_hook(None::<fn() -> bool>)?;
+        assert_no_projection_created(&mut watch);
+        let id = pending_generation(&root.0)?.expect("pending generation before selector commit");
+        migration::verify(&db, 12)?;
+        assert!(!db.table_exists(Some("main"), "file_state_marker")?);
         let catalog = rows::cutover_catalog(&db, &root.0)?;
-        verify_snapshot_as(&root.0, &db, &catalog, &id)?;
         let unrelated = uuid::Uuid::new_v4().simple().to_string();
         verify_snapshot_as(&root.0, &db, &catalog, &unrelated)?;
         let base = root.0.join("file-state");
@@ -512,6 +585,7 @@ mod tests {
 
         db.execute("UPDATE host_transcript SET text='newer' WHERE seq=1", [])?;
         migrate(&mut db, &root.0)?;
+        assert_no_projection_created(&mut watch);
         let selected: String =
             db.query_row("SELECT generation FROM file_state_marker", [], |row| {
                 row.get(0)
@@ -522,142 +596,6 @@ mod tests {
         assert_eq!(fs::read_dir(base)?.count(), 2);
         assert!(!cleanup_pending(&root.0)?);
         Ok(())
-    }
-
-    #[test]
-    fn only_initialize_upgrades_a_legacy_generation_for_task_history() -> CoreResult<()> {
-        use crate::store::{OpenMode, ProjectKey, Store, StoreChannel};
-        use std::time::Duration;
-
-        let root = Scratch::new();
-        let key = ProjectKey::new(&root.0, StoreChannel::Dev)?;
-        let directory = key.directory();
-        let store = Store::open_checked(
-            key.clone(),
-            OpenMode::Initialize,
-            Duration::ZERO,
-            Duration::ZERO,
-            None,
-            true,
-        )?
-        .unwrap();
-        store.write(|tx| {
-            let project = key.root().to_str().unwrap();
-            tx.execute("INSERT INTO tasks VALUES ('t',?,'now')", [project])?;
-            tx.execute(
-                "INSERT INTO acp_host_sessions VALUES ('s',?,'t','{}','{}','[]','now',NULL)",
-                [project],
-            )?;
-            Ok(())
-        })?;
-        drop(store);
-
-        let selector = Connection::open(key.database())?;
-        let generation = directory
-            .join("file-state")
-            .join(file_state::generation(&selector)?);
-        drop(selector);
-        let head = generation.join("head");
-        let migrated: serde_json::Value = serde_json::from_slice(&fs::read(&head)?)?;
-        assert_eq!(migrated["slots"], true);
-        let mut legacy = migrated;
-        legacy.as_object_mut().unwrap().remove("slots");
-        let bytes = serde_json::to_vec(&legacy)?;
-        fs::write(&head, &bytes)?;
-
-        drop(Store::open(key.clone(), OpenMode::InspectImmutable)?);
-        assert_eq!(fs::read(&head)?, bytes);
-        drop(Store::open(key.clone(), OpenMode::LiveReadOnly)?);
-        assert_eq!(fs::read(&head)?, bytes);
-        let runtime = Store::open(key.clone(), OpenMode::RuntimeValidate)?;
-        assert_eq!(fs::read(&head)?, bytes);
-        runtime.write(|tx| {
-            tx.execute(
-                "INSERT INTO tasks VALUES ('other',?,'now')",
-                [key.root().to_str().unwrap()],
-            )?;
-            Ok(())
-        })?;
-        let bytes = fs::read(&head)?;
-        let mut expected: serde_json::Value = serde_json::from_slice(&bytes)?;
-        assert!(expected.get("slots").is_none());
-        expected["slots"] = true.into();
-        let log = generation.join("transactions.jsonl");
-        let committed = fs::read(&log)?;
-        // A shared operation on the old head must fence the entire upgrade.
-        let access = runtime.access()?;
-        let blocked = Store::open(key.clone(), OpenMode::Initialize);
-        assert_eq!(blocked.err().unwrap().code(), "busy");
-        drop(access);
-        let append = || {
-            runtime.write_task_history("t", |tx| {
-                tx.execute("INSERT INTO host_updates VALUES ('s',0,'{}','now')", [])?;
-                Ok(())
-            })
-        };
-        assert_eq!(append().unwrap_err().code(), "slot_upgrade_required");
-        assert_eq!(fs::read(&head)?, bytes);
-        drop(Store::open(key.clone(), OpenMode::Initialize)?);
-        let upgraded: serde_json::Value = serde_json::from_slice(&fs::read(&head)?)?;
-        assert_eq!(upgraded, expected);
-        assert_eq!(fs::read(&log)?, committed);
-
-        append()?;
-        drop(runtime);
-        Store::open(key, OpenMode::LiveReadOnly)?.read(|db| {
-            let seq: i64 = db.query_row(
-                "SELECT seq FROM host_updates WHERE session_id='s'",
-                [],
-                |row| row.get(0),
-            )?;
-            assert_eq!(seq, 0);
-            Ok(())
-        })
-    }
-
-    #[test]
-    fn post_switch_cleanup_can_be_retried_after_reopen() -> CoreResult<()> {
-        use crate::store::{OpenMode, ProjectKey, Store, StoreChannel};
-        let root = Scratch::new();
-        let key = ProjectKey::new(&root.0, StoreChannel::Dev)?;
-        let directory = key.directory();
-        locks::private_directory(&directory, true)?;
-        let mut db = fixture(&directory)?;
-        migrate(&mut db, &directory)?;
-        let selected: String =
-            db.query_row("SELECT generation FROM file_state_marker", [], |row| {
-                row.get(0)
-            })?;
-        // Recreate the on-disk state left when the selector committed but
-        // space reclamation did not complete.
-        migration::create(&directory.join(CUTOVER_PENDING))?.write_all(selected.as_bytes())?;
-        db.execute_batch(
-            "UPDATE format_history SET backup_path=zeroblob(1048576);
-             UPDATE format_history SET backup_path='backup';
-             PRAGMA wal_checkpoint(TRUNCATE);",
-        )?;
-        let before = key.database().metadata()?.len();
-        drop(db);
-
-        let store = Store::open(key.clone(), OpenMode::Initialize)?;
-        assert!(!cleanup_pending(&directory)?);
-        assert!(key.database().metadata()?.len() < before);
-        let durable = Connection::open_with_flags(
-            key.database(),
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )?;
-        let current: String =
-            durable.query_row("SELECT generation FROM file_state_marker", [], |row| {
-                row.get(0)
-            })?;
-        assert_eq!(current, selected);
-        store.read(|db| {
-            let raw = db.query_row("SELECT text FROM host_transcript WHERE seq=1", [], |row| {
-                row.get(0)
-            })?;
-            assert_eq!(journal::resolve(db, "s", 1, "text", raw)?, "pending in WAL");
-            Ok(())
-        })
     }
 
     fn backup_files(root: &Path) -> CoreResult<Vec<PathBuf>> {

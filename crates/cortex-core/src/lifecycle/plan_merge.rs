@@ -551,7 +551,7 @@ mod tests {
         assert_eq!(context["files"][0]["path"], "src/x.rs");
         // A union beyond a bound keeps the nodes apart instead of dropping context.
         let mut c = node("c", "worker-general", &["src/x.rs"], &["a"]);
-        c["context"] = json!({"facts":(0..crate::plan_context::MAX_FACTS).map(|n| format!("f{n}")).collect::<Vec<_>>()});
+        c["context"] = json!({"files":(0..crate::plan_context::MAX_FILES).map(|n| json!({"path":format!("f{n}")})).collect::<Vec<_>>()});
         let (plan, records) = run(vec![a, c]);
         assert_eq!(ids(&plan).len(), 2);
         assert!(records.is_empty());

@@ -4,11 +4,14 @@
 //! another process. A projection can always be discarded and rebuilt.
 mod activity;
 pub(super) use activity::HistoryStore;
+mod durable;
+pub(super) use durable::{convert_legacy, upgrade as upgrade_durable};
 mod history_reclaim;
 mod log;
 mod migrate;
 mod purge;
-mod rows;
+pub(super) mod rows;
+pub(super) use rows::materialized_draft;
 mod scratch;
 use super::{history_files, locks::AccessLock, schema, Store};
 use crate::{error::refuse, CoreError, CoreResult};
@@ -150,10 +153,16 @@ fn verify_snapshot_as(
     let expected = log::measure(source, source_catalog)?;
     let cursor = log::create_snapshot(root, id, source, source_catalog, expected.0)?;
     let verify = (|| -> CoreResult<()> {
-        let file = scratch::Scratch::new(root)?;
-        let db = scratch_db(&file, true)?;
-        let catalog = rows::Catalog::load(&db)?;
-        bootstrap(&file, &db, root, id, &catalog)?;
+        // The source is frozen for the cutover. Verify the actual committed
+        // bytes via the same digest and record decoder used for recovery.
+        let empty = log::Cursor::default();
+        let changes = log::changes(root, id, &empty)?
+            .ok_or(CoreError::Refused("file_state_verification_failed"))?;
+        let verified = changes.read(|record| match record {
+            log::Payload::Snapshot(input) => source_catalog.verify_snapshot(source, input),
+            log::Payload::Delta(_) => refuse("file_state_verification_failed"),
+        })?;
+        let db = source;
         // SQLite's foreign_key_check does not cover the history views.
         if db.prepare("PRAGMA foreign_key_check")?.exists([])?
             || db
@@ -165,7 +174,7 @@ fn verify_snapshot_as(
                        (SELECT 1 FROM acp_host_sessions s WHERE s.session_id=h.session_id)",
                 )?
                 .exists([])?
-            || log::measure(&db, &catalog)? != expected
+            || verified != cursor
         {
             return refuse("file_state_verification_failed");
         }
@@ -181,8 +190,40 @@ fn verify_snapshot_as(
 // One disposable projection per physical store in this process. Each lane
 // retains its own SQL connection, TEMP triggers and read transaction. A weak
 // entry never keeps an idle project or a removed store alive.
+#[derive(Default)]
 struct Position {
-    file: scratch::Scratch,
+    publication_keys: std::sync::Arc<Mutex<rows::draft_keys::DraftKeys>>,
+    pending_commands: std::sync::Arc<Mutex<rows::restore::RecoveryReader>>,
+    exit_watch: std::sync::Arc<Mutex<rows::exit_watch::ExitWatch>>,
+    history_reader: std::sync::Arc<Mutex<rows::history_read::HistoryReader>>,
+    draft_board: std::sync::Arc<Mutex<rows::board::DraftBoardReader>>,
+    receipt_writer: rows::receipt_write::ReceiptWriter,
+    worker_authority: std::sync::Arc<Mutex<rows::permissions::WorkerAuthorityReaders>>,
+    plan: Option<rows::plan::PlanReader>,
+    display:
+        std::collections::VecDeque<(String, std::sync::Arc<Mutex<rows::display::DisplayReader>>)>,
+    materializer: std::sync::Arc<Mutex<rows::materialize::Materializer>>,
+    draft: Option<std::sync::Arc<Mutex<rows::draft::DraftReader>>>,
+    commands: Option<rows::commands::CommandReader>,
+    report: std::sync::Arc<Mutex<Option<rows::report::ReportReader>>>,
+    report_create: std::sync::Arc<Mutex<rows::report_create::DraftCreationReader>>,
+    notifications: Option<rows::notifications::NotificationReader>,
+    status: std::collections::VecDeque<rows::task_status::StatusReader>,
+    events: Option<rows::events::EventReader>,
+    questions: Option<rows::questions::QuestionReader>,
+    sessions: std::sync::Arc<Mutex<rows::sessions::SessionReader>>,
+    assignments: std::collections::VecDeque<rows::assignments::AssignmentReader>,
+    verification: Option<rows::review::VerificationReader>,
+    binding: Option<(String, rows::binding::Binding, log::Cursor)>,
+    id: String,
+    callbacks: CallbackShared,
+}
+
+// SQL replay can scan the entire generation. It must not hold the file
+// readers' cache lock while unrelated tasks are admitting work.
+#[derive(Default)]
+struct CallbackPosition {
+    file: Option<scratch::Scratch>,
     id: String,
     // The local writer temporarily owns the cursor while publishing. Readers
     // can still query the committed WAL snapshot, but must not replay the new
@@ -190,16 +231,17 @@ struct Position {
     cursor: Option<log::Cursor>,
 }
 type Shared = std::sync::Arc<Mutex<Option<Position>>>;
+type CallbackShared = std::sync::Arc<Mutex<Option<CallbackPosition>>>;
 
 struct Publication<'a> {
-    shared: &'a Shared,
+    shared: &'a CallbackShared,
     id: String,
     cursor: log::Cursor,
 }
 
 impl<'a> Publication<'a> {
     // The caller holds .file-state.lock across refresh, BEGIN and publication.
-    fn begin(shared: &'a Shared) -> CoreResult<Self> {
+    fn begin(shared: &'a CallbackShared) -> CoreResult<Self> {
         let mut current = shared
             .lock()
             .map_err(|_| CoreError::Refused("storage_unavailable"))?;
@@ -249,17 +291,20 @@ fn shared(path: &Path) -> CoreResult<Shared> {
 }
 
 struct Replica {
-    catalog: rows::Catalog,
+    callbacks: CallbackShared,
+    catalog: Option<rows::Catalog>,
     selector: Connection,
     shared: Shared,
 }
 pub(super) struct State {
+    #[cfg(test)]
+    pub(super) forbid_projection: bool,
     replica: Mutex<Replica>,
     // Access is serialized by Store.connection. After a competing writer
     // exhausts one wait, probe the real lock without sleeping on every job.
     contended: AtomicBool,
 }
-fn generation(db: &Connection) -> CoreResult<String> {
+pub(super) fn generation(db: &Connection) -> CoreResult<String> {
     let id: String = db.query_row(
         "SELECT generation FROM file_state_marker WHERE singleton=1",
         [],
@@ -271,9 +316,14 @@ fn generation(db: &Connection) -> CoreResult<String> {
     Ok(id)
 }
 impl Replica {
+    fn catalog(&self) -> CoreResult<&rows::Catalog> {
+        self.catalog
+            .as_ref()
+            .ok_or(CoreError::Refused("storage_unavailable"))
+    }
     fn refresh(&self, db: &Connection, root: &Path) -> CoreResult<()> {
         let mut current = self
-            .shared
+            .callbacks
             .lock()
             .map_err(|_| CoreError::Refused("storage_unavailable"))?;
         let pos = current
@@ -290,75 +340,124 @@ impl Replica {
                 *cursor = log::Cursor::default();
             }
         }
-        replay(db, root, &pos.id, cursor, &self.catalog)
+        replay(db, root, &pos.id, cursor, self.catalog()?)
     }
 }
-pub(super) fn open(
-    disk: Connection,
-    path: &Path,
-    read_only: bool,
-) -> CoreResult<(Connection, State)> {
+// Open the selector and validate the committed membership without creating
+// a SQL working copy. A direct reader never needs the legacy callback path.
+pub(super) fn select(disk: Connection, path: &Path, project: Option<&str>) -> CoreResult<State> {
     let root = path.parent().ok_or(CoreError::Refused("invalid_project"))?;
     let shared = shared(path)?;
-    let mut current = shared
-        .lock()
-        .map_err(|_| CoreError::Refused("storage_unavailable"))?;
     let id = generation(&disk)?;
-    let (db, catalog) = if let Some(pos) = current.as_mut() {
-        let db = scratch_db(&pos.file, false)?;
-        let catalog = rows::Catalog::load(&db)?;
-        if let Some(cursor) = pos.cursor.as_mut() {
-            if pos.id != id {
-                pos.id = id;
-                *cursor = log::Cursor::default();
-            }
-            replay(&db, root, &pos.id, cursor, &catalog)?;
-        }
-        (db, catalog)
-    } else {
-        let file = scratch::Scratch::new(root)?;
-        let db = scratch_db(&file, true)?;
-        let catalog = rows::Catalog::load(&db)?;
-        let cursor = bootstrap(&file, &db, root, &id, &catalog)?;
-        // Load once before enabling concurrent snapshots. No second multi-GB
-        // WAL is needed to bootstrap an empty disposable cache.
-        let mode: String = db.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
-        if mode != "wal" {
-            return refuse("storage_unavailable");
-        }
-        *current = Some(Position {
-            file,
-            id,
-            cursor: Some(cursor),
+    let callbacks = {
+        let mut current = shared
+            .lock()
+            .map_err(|_| CoreError::Refused("storage_unavailable"))?;
+        let pos = current.get_or_insert_with(|| Position {
+            id: id.clone(),
+            ..Default::default()
         });
-        (db, catalog)
+        if pos.id != id {
+            pos.id.clone_from(&id);
+        }
+        if let Some(project) = project {
+            let (mut binding, mut cursor) = match pos.binding.take() {
+                Some((old, binding, cursor)) if old == id => (binding, cursor),
+                _ => Default::default(),
+            };
+            if let Some(next) = rows::scan_changes(root, &id, &cursor, &mut binding, |_| Ok(()))? {
+                cursor.advance(next);
+            } else if cursor.position().0 == 0 {
+                return refuse("file_state_log_corrupt");
+            }
+            binding.validate(project)?;
+            pos.binding = Some((id, binding, cursor));
+        }
+        pos.callbacks.clone()
     };
-    drop(current);
-    let replica = Replica {
-        catalog,
-        selector: disk,
-        shared,
-    };
-    let logical = path
-        .to_str()
-        .ok_or(CoreError::Refused("invalid_project"))?
-        .to_owned();
-    db.create_scalar_function(
-        "cortex_store_path",
-        0,
-        FunctionFlags::SQLITE_UTF8,
-        move |_| Ok(logical.clone()),
-    )?;
-    if !read_only {
-        replica.catalog.install(&db)?;
+    Ok(State {
+        #[cfg(test)]
+        forbid_projection: false,
+        replica: Mutex::new(Replica {
+            callbacks,
+            catalog: None,
+            selector: disk,
+            shared,
+        }),
+        contended: AtomicBool::new(false),
+    })
+}
+
+impl State {
+    pub(super) fn callback_connection(
+        &self,
+        path: &Path,
+        read_only: bool,
+    ) -> CoreResult<Connection> {
+        #[cfg(test)]
+        if self.forbid_projection {
+            return refuse("projection_forbidden");
+        }
+        let root = path.parent().ok_or(CoreError::Refused("invalid_project"))?;
+        let mut replica = self
+            .replica
+            .lock()
+            .map_err(|_| CoreError::Refused("storage_unavailable"))?;
+        let id = generation(&replica.selector)?;
+        let mut current = replica
+            .callbacks
+            .lock()
+            .map_err(|_| CoreError::Refused("storage_unavailable"))?;
+        let pos = current.get_or_insert_with(CallbackPosition::default);
+        let (db, catalog) = if let Some(file) = pos.file.as_ref() {
+            let db = scratch_db(file, false)?;
+            let catalog = rows::Catalog::load(&db)?;
+            if let Some(cursor) = pos.cursor.as_mut() {
+                if pos.id != id {
+                    pos.id = id;
+                    *cursor = log::Cursor::default();
+                }
+                replay(&db, root, &pos.id, cursor, &catalog)?;
+            }
+            (db, catalog)
+        } else {
+            let file = scratch::Scratch::new(root)?;
+            let db = scratch_db(&file, true)?;
+            let catalog = rows::Catalog::load(&db)?;
+            let cursor = bootstrap(&file, &db, root, &id, &catalog)?;
+            let mode: String = db.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
+            if mode != "wal" {
+                return refuse("storage_unavailable");
+            }
+            pos.file = Some(file);
+            pos.id = id;
+            pos.cursor = Some(cursor);
+            (db, catalog)
+        };
+        drop(current);
+        let logical = path
+            .to_str()
+            .ok_or(CoreError::Refused("invalid_project"))?
+            .to_owned();
+        db.create_scalar_function(
+            "cortex_store_path",
+            0,
+            FunctionFlags::SQLITE_UTF8,
+            move |_| Ok(logical.clone()),
+        )?;
+        if !read_only {
+            catalog.install(&db)?;
+        }
+        replica.catalog = Some(catalog);
+        Ok(db)
     }
-    Ok((
-        db,
-        State {
-            replica: Mutex::new(replica),
-            contended: AtomicBool::new(false),
-        },
-    ))
+}
+
+#[cfg(test)]
+fn open(disk: Connection, path: &Path, read_only: bool) -> CoreResult<(Connection, State)> {
+    let state = select(disk, path, None)?;
+    let db = state.callback_connection(path, read_only)?;
+    Ok((db, state))
 }
 
 #[derive(Default)]
@@ -398,13 +497,51 @@ impl Deltas {
                 .replica
                 .lock()
                 .map_err(|_| CoreError::Refused("storage_unavailable"))?;
-            self.drain(&replica.catalog, tx)?;
+            self.drain(replica.catalog()?, tx)?;
         }
         Ok(())
     }
 }
 
 impl Store {
+    /// Read the coordinator's current plan from the committed file generation.
+    /// A legacy store has no file generation. Keep one incremental reader per
+    /// project and never hold the publication mutex through a log scan.
+    pub fn file_plan(&self, task: &str) -> CoreResult<Option<serde_json::Value>> {
+        let Some(state) = &self.file_state else {
+            return Ok(None);
+        };
+        let _access = self.access()?;
+        let (shared, id) = {
+            let replica = state
+                .replica
+                .lock()
+                .map_err(|_| CoreError::Refused("storage_unavailable"))?;
+            (replica.shared.clone(), generation(&replica.selector)?)
+        };
+        let mut reader = shared
+            .lock()
+            .map_err(|_| CoreError::Refused("storage_unavailable"))?
+            .as_mut()
+            .and_then(|pos| pos.plan.take())
+            .unwrap_or_default();
+        let root = self
+            .key
+            .root()
+            .to_str()
+            .ok_or(CoreError::Refused("invalid_project"))?;
+        let result = reader.read(&self.key.directory(), &id, root, task)?;
+        if let Some(position) = shared
+            .lock()
+            .map_err(|_| CoreError::Refused("storage_unavailable"))?
+            .as_mut()
+            .filter(|pos| pos.id == id && pos.plan.is_none())
+        {
+            position.plan = Some(reader);
+        }
+        Ok(Some(result))
+    }
+
     // A format upgrade can change the schema without replacing the inode.
     // The caller holds the shared access lock until its operation ends.
     fn check_legacy_connection(&self, db: &Connection) -> CoreResult<()> {
@@ -470,7 +607,7 @@ impl Store {
             .replica
             .lock()
             .map_err(|_| CoreError::Refused("storage_unavailable"))?;
-        changes.drain(&replica.catalog, &tx)?;
+        changes.drain(replica.catalog()?, &tx)?;
         if changes.parts.is_empty() {
             return Ok(tx.commit()?);
         }
@@ -480,7 +617,7 @@ impl Store {
         {
             return refuse("file_state_foreign_key");
         }
-        let mut publication = Publication::begin(&replica.shared)?;
+        let mut publication = Publication::begin(&replica.callbacks)?;
         log::publish_routed(
             &root,
             &publication.id,
@@ -506,13 +643,13 @@ impl Store {
             .replica
             .lock()
             .map_err(|_| CoreError::Refused("storage_unavailable"))?;
-        purge::finish(&replica.selector, &root)?;
+        purge::finish(&replica.selector, &root, self.key.root())?;
         // The replacement snapshot includes the entire transaction and checks
         // foreign keys without serializing an intermediate delta.
-        replica.catalog.discard(&tx)?;
-        let mut publication = Publication::begin(&replica.shared)?;
+        replica.catalog()?.discard(&tx)?;
+        let mut publication = Publication::begin(&replica.callbacks)?;
         let next = purge::prepare(&root, &publication.id, journals)?;
-        let cursor = verify_snapshot_as(&root, &tx, &replica.catalog, &next)?;
+        let cursor = verify_snapshot_as(&root, &tx, replica.catalog()?, &next)?;
         log::mark_switch(&root, &publication.id)?;
         let changed = replica.selector.execute(
             "UPDATE file_state_marker SET generation=? WHERE singleton=1 AND generation=?",
@@ -527,6 +664,14 @@ impl Store {
             publication.cursor = cursor;
         }
         drop(publication);
+        if let Some(position) = replica
+            .shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+        {
+            position.id.clone_from(&next);
+        }
         let cleanup_error = purge::finish_verified(&replica.selector, &root, &next).err();
         Ok(projection_error.or(cleanup_error))
     }
@@ -812,14 +957,21 @@ mod tests {
             let replica = state.replica.lock().unwrap();
             let (reader, lane) = open(Connection::open(&path)?, &path, true)?;
             let lane = lane.replica.lock().unwrap();
+            {
+                // A cold callback reader can hold its replay lock for the
+                // entire log. Direct file readers on another lane stay live.
+                let _replay = replica.callbacks.lock().unwrap();
+                assert!(lane.shared.try_lock().is_ok());
+                assert!(lane.callbacks.try_lock().is_err());
+            }
             for (index, task) in ["a", "b"].into_iter().enumerate() {
                 let tx = writer.transaction()?;
                 tx.execute("INSERT INTO tasks VALUES (?, '/fixture', 'now')", [task])?;
-                let (_, delta) = replica.catalog.take_routed(&tx)?;
-                let mut publication = Publication::begin(&replica.shared)?;
-                assert!(replica.shared.try_lock().is_ok());
+                let (_, delta) = replica.catalog()?.take_routed(&tx)?;
+                let mut publication = Publication::begin(&replica.callbacks)?;
+                assert!(replica.callbacks.try_lock().is_ok());
                 assert!(matches!(
-                    Publication::begin(&replica.shared),
+                    Publication::begin(&replica.callbacks),
                     Err(CoreError::Refused("busy"))
                 ));
                 // First publish a legacy inline delta, then a routed one.

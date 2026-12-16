@@ -1,9 +1,11 @@
 //! Informational reads of registered Workspace projects; never a report-input receipt.
 use cortex_core::{
-    channels::Identity, store::documents::Publisher, CoreError, CoreResult, OpenMode, Store,
+    CoreError, CoreResult, OpenMode, Store,
+    channels::Identity,
+    store::documents::{FormatReportLookup, Publisher},
 };
-use rusqlite::{params, Connection, OptionalExtension};
-use serde_json::{json, Value};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, path::Path};
 
@@ -39,42 +41,70 @@ pub(crate) fn read_report_content(
             continue;
         }
         crate::project_guard::check(&project.canonical_root)?;
-        let other = if key.checkout_root() == store.key().checkout_root() {
-            None
+        let page_request = (
+            args["cursor"].as_str(),
+            args["start"].as_u64(),
+            args["limit"].as_u64().unwrap_or(4000) as usize,
+        );
+        let cold = if key.checkout_root() == store.key().checkout_root() {
+            store.file_related_report(
+                &project.project_id,
+                &crate::actor(),
+                &report_id,
+                page_request,
+            )?
         } else {
-            match Store::open(key.clone(), OpenMode::LiveReadOnly) {
-                Ok(other) => Some(other),
+            match Store::materialized_report(
+                key.clone(),
+                &project.project_id,
+                &crate::actor(),
+                &report_id,
+                page_request,
+            ) {
+                Ok(result) => result,
                 Err(e) if crate::local::store_missing(&key, &e) => continue,
                 Err(e) => return Err(e),
             }
         };
-        let source = other.as_ref().unwrap_or(store);
-        let root = project.canonical_root.to_str().ok_or(UNAVAILABLE)?;
-        let opened: Option<(String, String)> =
-            source.read(|db| {
-                Ok(db.query_row(
-            "SELECT project_root,activated_by FROM workspace_projects WHERE project_id=?",
-            [&project.project_id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?)
-            })?;
-        match opened {
-            Some((path, actor)) if path == root && actor == crate::actor() => {}
-            Some(_) => return Err(UNAVAILABLE),
-            None => continue,
-        }
-        let task: Option<String> = source.read(|db| Ok(db.query_row(
-            "SELECT r.task_id FROM reports r JOIN tasks t ON t.id=r.task_id WHERE r.id=? AND t.project_root=? AND r.kind IN ('report','pipeline')",
-            (&report_id,root), |r| r.get(0)).optional()?))?;
-        let Some(task) = task else { continue };
-        let (page, sequence) = Publisher::new(source).committed_report_page(
-            &task,
-            &report_id,
-            args["cursor"].as_str(),
-            args["start"].as_u64(),
-            args["limit"].as_u64().unwrap_or(4000) as usize,
-        )?;
-        let mut value = crate::native_documents::published_report_value(
-            source, &task, &report_id, page, sequence,
-        )?;
+        let mut value = match cold {
+            FormatReportLookup::File(None) => continue,
+            FormatReportLookup::File(Some((metadata, page))) => {
+                crate::native_documents::direct_report_page_value(&report_id, page, metadata)?
+            }
+            FormatReportLookup::Legacy => {
+                let other = if key.checkout_root() == store.key().checkout_root() {
+                    None
+                } else {
+                    match Store::open(key.clone(), OpenMode::LiveReadOnly) {
+                        Ok(other) => Some(other),
+                        Err(e) if crate::local::store_missing(&key, &e) => continue,
+                        Err(e) => return Err(e),
+                    }
+                };
+                let source = other.as_ref().unwrap_or(store);
+                let root = project.canonical_root.to_str().ok_or(UNAVAILABLE)?;
+                let opened: Option<(String, String)> = source.read(|db| {
+                    Ok(db.query_row(
+                        "SELECT project_root,activated_by FROM workspace_projects WHERE project_id=?",
+                        [&project.project_id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?)
+                })?;
+                match opened {
+                    Some((path, actor)) if path == root && actor == crate::actor() => {}
+                    Some(_) => return Err(UNAVAILABLE),
+                    None => continue,
+                }
+                let task: Option<String> = source.read(|db| Ok(db.query_row(
+                    "SELECT r.task_id FROM reports r JOIN tasks t ON t.id=r.task_id WHERE r.id=? AND t.project_root=? AND r.kind IN ('report','pipeline')",
+                    (&report_id,root), |r| r.get(0)).optional()?))?;
+                let Some(task) = task else { continue };
+                let (cursor, start, count) = page_request;
+                let (page, sequence) = Publisher::new(source)
+                    .committed_report_page(&task, &report_id, cursor, start, count)?;
+                crate::native_documents::published_report_value(
+                    source, &task, &report_id, page, sequence,
+                )?
+            }
+        };
         value["source_attachments"] = json!([]);
         if found.is_some() {
             return Err(CoreError::Refused("report_project_required"));
@@ -569,7 +599,7 @@ pub(super) fn read(
 mod tests {
     use super::*;
     use cortex_core::{
-        lifecycle::TaskMachine, store::documents::Publication, ProjectKey, StoreChannel,
+        ProjectKey, StoreChannel, lifecycle::TaskMachine, store::documents::Publication,
     };
     use std::{fs, os::unix::fs::DirBuilderExt, path::PathBuf};
 

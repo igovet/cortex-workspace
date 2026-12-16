@@ -22,7 +22,7 @@ const HISTORY_JSONL_DIR: &str = "history-jsonl";
 // Their deletions must run before the corresponding session is removed.
 fn purge_relations(store: &Store, db: &Connection) -> CoreResult<BTreeSet<String>> {
     let mut names = schema::tables(db)?;
-    if store.file_state.is_some() {
+    if store.file_state.is_some() || names.contains("history_roots") {
         names.insert("host_transcript".into());
         names.insert("host_updates".into());
     }
@@ -564,10 +564,7 @@ impl Store {
         if (metadata.dev(), metadata.ino()) != self.identity {
             return refuse("storage_replaced");
         }
-        let mut db = self
-            .connection
-            .lock()
-            .map_err(|_| CoreError::Refused("storage_unavailable"))?;
+        let mut db = self.callback_db()?;
         let _file = self.file_write_guard(&mut db, false)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let exists: bool = tx.query_row(

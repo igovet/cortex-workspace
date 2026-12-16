@@ -207,6 +207,10 @@ pub fn registered_wait(db: &Connection, task: &str) -> CoreResult<Option<&'stati
     {
         return Ok(None);
     }
+    activity_wait(db, task)
+}
+
+fn activity_wait(db: &Connection, task: &str) -> CoreResult<Option<&'static str>> {
     let open_question: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM pending_questions WHERE task_id=? AND status='open')",
         [task],
@@ -265,7 +269,13 @@ pub fn check(db: &Connection, task: &str, now: i64) -> CoreResult<Check> {
     let (state, _) = domain::task_tx(db, task)?;
     if !matches!(
         state,
-        TaskState::Planning | TaskState::Executing | TaskState::Reviewing | TaskState::Verifying
+        TaskState::Planning
+            | TaskState::Reconciling
+            | TaskState::PlanReady
+            | TaskState::AnswerReady
+            | TaskState::Executing
+            | TaskState::Reviewing
+            | TaskState::Verifying
     ) {
         return Ok(Check::Quiet("state"));
     }
@@ -301,6 +311,9 @@ pub fn check(db: &Connection, task: &str, now: i64) -> CoreResult<Check> {
         idle < IDLE_SECS && state == TaskState::Executing && released_dependency(db, task)?;
     if idle < IDLE_SECS && !changed_write_holder && !released_dependency {
         return Ok(Check::NotBefore(IDLE_SECS - idle));
+    }
+    if !effects_clear(db, task)? {
+        return Ok(Check::Quiet("unresolved_effects"));
     }
     let attempts: i64 = db.query_row(
         &format!("SELECT count(*) FROM runtime_events WHERE task_id=? AND type='{EVENT}' AND id>?"),
@@ -360,11 +373,14 @@ pub const INTERRUPTION_EVENT: &str = "TASK_INTERRUPTION_CONTINUED";
 pub const INTERRUPTION_GRACE_SECS: i64 = 20;
 /// Continuations of interruptions within this window that count as repeats.
 pub const INTERRUPTION_WINDOW_SECS: i64 = 30 * 60;
-/// From this many continuations within the window the runtime takes the next rung of
-/// the strategy ladder (replan, then an escalated or fallback route) instead.
-pub const INTERRUPTION_REPEATS: i64 = 3;
-/// The stop reason of an interruption that keeps repeating.
-pub const REPEATED_REASON: &str = "turn_interrupted_repeatedly";
+pub(super) fn effects_clear(db: &Connection, task: &str) -> CoreResult<bool> {
+    use super::effects::{assess, Purpose, Verdict};
+    match super::automatic::require_processes_gone(db, task) {
+        Err(crate::CoreError::Refused("lost_worker_termination_unconfirmed")) => return Ok(false),
+        result => result?,
+    }
+    Ok(assess(db, task, Purpose::Delivery)? != Verdict::Blocked)
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Interruption {
@@ -375,8 +391,6 @@ pub enum Interruption {
     NotBefore(i64),
     /// Continue through the ordinary retry path from the recorded state.
     Continue { reason: String, repeats: i64 },
-    /// Interrupted again and again: the next rung of the strategy ladder.
-    Escalate { reason: String, repeats: i64 },
 }
 
 /// Whether the task is an interrupted turn waiting for nobody: RECOVERING with no owed
@@ -391,16 +405,17 @@ pub fn interruption(db: &Connection, task: &str, now: i64) -> CoreResult<Interru
     {
         return Ok(Interruption::None);
     }
-    let (blocker, open_question, unsettled): (Option<String>, bool, bool) = db.query_row(
-        "SELECT blocker,
-           EXISTS(SELECT 1 FROM pending_questions WHERE task_id=?1 AND status='open'),
-           EXISTS(SELECT 1 FROM delegation_provisioning WHERE task_id=?1 AND status!='terminated')
-             OR EXISTS(SELECT 1 FROM capacity_reservations WHERE task_id=?1 AND state!='released')
-         FROM runtime_tasks WHERE task_id=?1",
+    let blocker: Option<String> = db.query_row(
+        "SELECT blocker FROM runtime_tasks WHERE task_id=?",
         [task],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        |row| row.get(0),
     )?;
-    if open_question || unsettled || !obstacles::open_actions(db, task)?.is_empty() {
+    if blocker
+        .as_deref()
+        .is_some_and(|reason| !matches!(reason, "" | "turn_interrupted" | "runtime_restart"))
+        || activity_wait(db, task)?.is_some()
+        || !effects_clear(db, task)?
+    {
         return Ok(Interruption::None);
     }
     let idle = liveness::idle_seconds(db, task, now)?;
@@ -418,53 +433,25 @@ pub fn interruption(db: &Connection, task: &str, now: i64) -> CoreResult<Interru
     let reason = blocker
         .filter(|b| !b.is_empty())
         .unwrap_or_else(|| "turn_interrupted".to_owned());
-    Ok(if repeats >= INTERRUPTION_REPEATS {
-        Interruption::Escalate { reason, repeats }
-    } else {
-        Interruption::Continue { reason, repeats }
-    })
+    Ok(Interruption::Continue { reason, repeats })
 }
 
-/// Records the runtime's own continuation of an interrupted turn when it is still due
-/// under the writer, the same transition as the owner's Continue (`retry`): effects whose
-/// outcome stayed unknown are recorded as settled-unknown (never as success; the next
-/// coordinator re-verifies them) and the turn boundary is recorded (`TURN_INTERRUPTED`).
-/// A repeated interruption instead takes the next rung of the strategy ladder through the
-/// ordinary stop ([`REPEATED_REASON`]), which owes a coordinator continuation.
-/// Returns the recorded payload (`action` is `continue` or `escalate`).
+/// Admit the main coordinator while retaining the graph and its existing evidence.
 pub fn continue_interruption_tx(
     db: &Transaction<'_>,
     task: &str,
     now: i64,
 ) -> CoreResult<Option<Value>> {
-    let (action, reason, repeats) = match interruption(db, task, now)? {
-        Interruption::Continue { reason, repeats } => ("continue", reason, repeats),
-        Interruption::Escalate { reason, repeats } => ("escalate", reason, repeats),
-        _ => return Ok(None),
-    };
-    let acknowledged = if action == "continue" {
-        db.execute(
-            "UPDATE runtime_requests SET result_json=json_set(CASE WHEN json_valid(result_json) THEN result_json ELSE '{}' END,
-                '$.settled',1,'$.outcome_unknown',1,'$.settled_by','runtime_continue','$.settled_at',?)
-             WHERE task_id=? AND operation IN ('outside_command','outside_write','command_run','project_write','project_edit','project_mkdir','project_delete','project_skill_link','draft_write','external_call')
-             AND json_extract(result_json,'$.complete') IS NOT 1 AND json_extract(result_json,'$.status') IS NOT 'complete' AND json_extract(result_json,'$.settled') IS NOT 1",
-            (crate::now(), task),
-        )?
-    } else {
-        0
+    let Interruption::Continue { reason, repeats } = interruption(db, task, now)? else {
+        return Ok(None);
     };
     let payload = json!({
-        "action": action,
+        "action": "continue",
         "reason": reason,
         "repeats": repeats + 1,
         "window_seconds": INTERRUPTION_WINDOW_SECS,
-        "acknowledged_unknown_effects": acknowledged,
     });
     event_tx(db, task, INTERRUPTION_EVENT, payload.clone())?;
-    if action == "continue" {
-        domain::interrupt_tx(db, task)?;
-    } else {
-        domain::stop_tx(db, task, REPEATED_REASON)?;
-    }
+    domain::settle_recovery_tx(db, task, TaskState::Planning)?;
     Ok(Some(payload))
 }

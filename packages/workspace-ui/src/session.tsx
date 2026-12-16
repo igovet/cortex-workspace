@@ -21,9 +21,9 @@ import { Action, ActionBar, Page, StatusLane, Whole, type StripItem } from "./la
 import { TaskActions, TaskWorkDetails, taskWhyId, titleBlock } from "./task-chrome";
 import { inConflict, mergeControls, repoOf, sentence, stale, taskCheckout } from "./review-model";
 import type { Route } from "./router";
-import { ANSWERED_TEXT, age, attemptsSpentOn, automaticFinishTarget, clock, finishHandoff, humanStatus, ownerHold, queuedSquash, queuedSquashLine, releasedSquash, replanStopping, reviewDeadEnd, sprintRoute, stopReason, type OwnerHold } from "./selectors";
+import { EXTERNAL_STOP_DETAIL_DELAY, EXTERNAL_STOP_LABEL, stoppingForExternalClose, ANSWERED_TEXT, age, attemptsSpentOn, automaticFinishTarget, clock, finishHandoff, humanStatus, ownerHold, queuedSquash, queuedSquashLine, releasedSquash, replanStopping, reviewDeadEnd, sprintRoute, stopReason, type OwnerHold } from "./selectors";
 import { inTask, plainReason } from "./status-text";
-import { dispatchFace, dispatchReason, runtimeMergeNotice, attemptsByNode, closeBlocked, contextOf, coordinatorLine, duration, elapsedOf, isFinished, messageDelivery, reviewLine, workersOutcome, phases, resumeState, sessionModel, taskSettings, tokens, unconfirmedState, verificationFace, workerLabel, workerState, workingNow, actorWorking, actorLine, type SessionModel } from "./session-model";
+import { externalExitDetail, dispatchFace, dispatchReason, runtimeMergeNotice, attemptsByNode, closeBlocked, contextOf, coordinatorLine, duration, elapsedOf, isFinished, messageDelivery, reviewLine, workersOutcome, phases, resumeState, sessionModel, taskSettings, tokens, unconfirmedState, verificationFace, workerLabel, workerState, workingNow, actorWorking, actorLine, type SessionModel } from "./session-model";
 import { externalWaiters, stateChip } from "./session-model";
 import { ComposerStatus, stateWords, type ComposerStatusProps, type StatusTone } from "./composer-status";
 import { until } from "./external-wait-model";
@@ -31,9 +31,9 @@ import { CORTEX, ExternalWaitLine, Pill, StopCommand, VERIFICATION, WorkerPane, 
 import { TaskOwnerActions } from "./owner-actions";
 import { SpendLine } from "./task-spend";
 import { createOpenState, Fold, TextSteps } from "./feed";
-import { ActivityRead, ConversationAttempt, ConversationTeam, ConversationVerification, createActivityRead } from "./conversation-attempt";
+import { ActivityRead, ConversationAttempt, ConversationTeam, ConversationVerification } from "./conversation-attempt";
 import { groupTeams } from "./team-runs";
-import { createSteady } from "./transient-face";
+import { createPersisting, createSteady } from "./transient-face";
 import "./conversation.css";
 
 import { ResultText, resultPreview } from "./result-text";
@@ -87,6 +87,7 @@ const useTicker = () => {
 /** What the task is doing, in words. No percentage is made up: a phase or the last recorded fact, and the plan's real count. */
 export function progressLine(m: SessionModel, includePlan = true) {
   if (m.view.unknown) return "Last recorded activity";
+  if (stoppingForExternalClose(m.view.task)) return EXTERNAL_STOP_LABEL;
   const now = phases(m).find(p => p.state === "now")?.label.replace(/\s+\d+\/\d+$/, "");
   const plan = includePlan && m.planRevision !== undefined && m.planTotal ? `${m.planDone} of ${m.planTotal} steps done` : "";
   return [now ?? m.view.fact.text, plan].filter(Boolean).join(", ");
@@ -311,39 +312,52 @@ function PlanStepReader(props: { m: SessionModel; nodeId?: string; onPick: (id: 
 type PlanDetail = NonNullable<SessionModel["session"]["plan"]>;
 const withPlan = (m: SessionModel, plan: PlanDetail): SessionModel => ({ ...m, session: { ...m.session, plan } });
 
-function PlanRead(props: { m: SessionModel; children: (plan: Accessor<PlanDetail>) => JSX.Element }) {
-  const ws = useWs();
-  const identity = createMemo(() => JSON.stringify([props.m.view.id, props.m.view.task.executionId, props.m.planRevision]));
-  return <Show when={props.m.view.task.workerPlanSummary} fallback={
-    <Show when={props.m.session.plan}>{props.children}</Show>
-  }>
-    <Show when={identity()} keyed>{key =>
-      <RemotePlanRead cacheKey={key} taskId={props.m.view.id} revision={props.m.planRevision!}
-        version={props.m.view.task.workerPlanSummary?.version} done={props.m.planDone} workers={props.m.workers} read={ws.store.readTaskPlan}>
-        {props.children}
-      </RemotePlanRead>}
-    </Show>
+/** The visible task's popup and conversation fold share one read of the current plan. */
+function createPlanRead(model: Accessor<SessionModel | null>, active: Accessor<boolean>) {
+  const { readTaskPlan } = useWs().store;
+  const key = createMemo(() => {
+    const m = active() ? model() : null;
+    const summary = m?.view.task.workerPlanSummary;
+    if (!m || !summary) return;
+    const { id, task, machine } = m.view;
+    const version = summary.version ?? [summary.done, summary.total, m.workers.filter(w => w.node && !w.stale).map(w => w.id).sort()];
+    return JSON.stringify([machine.id, id, task.executionId, summary.revision, version]);
+  });
+  const [detail, setDetail] = createSignal<{ key: string; plan?: PlanDetail }>();
+  const [retry, setRetry] = createSignal(0);
+  createEffect(on([key, retry], ([current]) => {
+    setDetail(undefined);
+    if (!current) return;
+    const { id, task } = model()!.view;
+    const { revision, version } = task.workerPlanSummary!;
+    let disposed = false;
+    onCleanup(() => { disposed = true; });
+    const read = async () => {
+      try {
+        const plan = await readTaskPlan?.(id);
+        if (!plan || plan.revision !== revision || (version !== undefined && (plan.version === undefined || plan.version < version)))
+          throw new Error("Plan changed.");
+        if (!disposed && key() === current) setDetail({ key: current, plan });
+      } catch {
+        if (!disposed && key() === current) setDetail({ key: current });
+      }
+    };
+    void read();
+  }));
+  const current = () => { const result = detail(); return result?.key === key() ? result : undefined; };
+  return { detail: () => current()?.plan, error: () => !!current() && !current()?.plan, load: async () => { setRetry(n => n + 1); } };
+}
+
+type PlanReadState = ReturnType<typeof createPlanRead>;
+
+function PlanRead(props: { m: SessionModel; read: PlanReadState; children: (plan: Accessor<PlanDetail>) => JSX.Element }) {
+  return <Show when={props.m.view.task.workerPlanSummary} fallback={<Show when={props.m.session.plan}>{props.children}</Show>}>
+    <ActivityRead read={props.read} label="Loading plan…" failure="Plan could not be loaded.">{props.children}</ActivityRead>
   </Show>;
 }
 
-function RemotePlanRead(props: {
-  cacheKey: string; taskId: string; revision: number; version?: number; done: number; workers: Worker[];
-  read: ((taskId: string) => Promise<PlanDetail | null>) | undefined;
-  children: (plan: Accessor<PlanDetail>) => JSX.Element;
-}) {
-  const assignments = createMemo(() => props.workers.filter(w => w.node && !w.stale).map(w => w.id).join("\0"));
-  const version = createMemo(() => props.version ?? `legacy:${props.done}:${assignments()}`);
-  const read = createActivityRead(async () => {
-    const plan = await props.read?.(props.taskId);
-    if (!plan || plan.revision !== props.revision || (props.version !== undefined && (plan.version === undefined || plan.version < props.version)))
-      throw new Error("Plan changed.");
-    return plan;
-  }, () => false, version, () => `plan:${props.cacheKey}`);
-  return <ActivityRead read={read} label="Loading plan…" failure="Plan could not be loaded.">{props.children}</ActivityRead>;
-}
-
-function Plan(props: { m: SessionModel }) {
-  return <PlanRead m={props.m}>{plan => <PlanBody m={withPlan(props.m, plan())} />}</PlanRead>;
+function Plan(props: { m: SessionModel; read: PlanReadState }) {
+  return <PlanRead m={props.m} read={props.read}>{plan => <PlanBody m={withPlan(props.m, plan())} />}</PlanRead>;
 }
 
 function PlanBody(props: { m: SessionModel }) {
@@ -375,7 +389,7 @@ function PlanBody(props: { m: SessionModel }) {
  * composer, so it never covers a message or the Latest control, reads "done N of M". It opens a list of the steps with their
  * state; a step opens its full detail.
  */
-function PlanMenu(props: { m: SessionModel }) {
+function PlanMenu(props: { m: SessionModel; read: PlanReadState }) {
   const menu = () => `m-plan-${props.m.view.id}`;
   const [detail, setDetail] = createSignal<{ nodeId: string; plan: PlanDetail }>();
   let trigger: HTMLButtonElement | undefined;
@@ -383,7 +397,9 @@ function PlanMenu(props: { m: SessionModel }) {
   const version = () => props.m.view.task.workerPlanSummary?.version ?? props.m.session.plan?.version;
   const current = (plan: PlanDetail) => {
     const expected = version();
-    return plan.revision === props.m.planRevision && (expected === undefined || (plan.version !== undefined && plan.version >= expected));
+    return plan.revision === props.m.planRevision
+      && (expected === undefined || (plan.version !== undefined && plan.version >= expected))
+      && (!props.m.view.task.workerPlanSummary || props.read.detail() === plan);
   };
   // Focus returns to the plan button, which stays in place, when the step dialog closes.
   const open = (nodeId: string, plan: PlanDetail, el: Element) => {
@@ -404,7 +420,7 @@ function PlanMenu(props: { m: SessionModel }) {
     <Pop lazy id={menu()} class="pop-up ws-plan-pop" align="up" label="Task plan">
       <div class="wt-h"><I n="list" s={14} class="faint" />Plan<span class="r tnum">{planProgress(props.m)}</span></div>
       <PlanWait m={props.m} />
-      <PlanRead m={props.m}>{plan => <>
+      <PlanRead m={props.m} read={props.read}>{plan => <>
       <Show when={plan().note}><p class="ws-plan-pop-note">{plan().note}</p></Show>
       <ol class="ws-plan-pop-list"><For each={plan().nodes}>{(n, i) => {
         const f = () => planStepFace(n, planWorker(props.m, n));
@@ -506,7 +522,7 @@ export const leadWorker = (m: SessionModel): Worker | undefined => m.running.fin
  * The task's lead worker and the control for the full team and plan, outside the scrolling feed.
  * Sprint planning keeps its own Workers view and menu.
  */
-function TeamBar(props: { m: SessionModel; questionWaiting: boolean; now: number; pick: string; onPick: (key: string) => void }) {
+function TeamBar(props: { m: SessionModel; planRead: PlanReadState; questionWaiting: boolean; now: number; pick: string; onPick: (key: string) => void }) {
   const ws = useWs();
   const menu = () => `m-team-${props.m.view.id}`;
   const planning = usePlanningSprint();
@@ -532,6 +548,7 @@ function TeamBar(props: { m: SessionModel; questionWaiting: boolean; now: number
   const phone = () => ws.shell.kind === "phone";
   // The capsule above the input: the lead worker while one is at work, otherwise the coordinator's own state.
   const liveStatus = (): ComposerStatusProps | undefined => {
+    if (stoppingForExternalClose(props.m.view.task)) return { tone: "waiting", who: "Cortex", what: EXTERNAL_STOP_LABEL };
     if (props.questionWaiting) return { tone: "waiting", who: planning() ? "Planner" : "Coordinator", what: "waiting for your answer" };
     const w = props.m.view.workerAdmissionPending ? undefined : lead();
     if (w && !isFinished(w)) {
@@ -554,7 +571,7 @@ function TeamBar(props: { m: SessionModel; questionWaiting: boolean; now: number
   // A capsule that would come and go within a moment is not drawn, and one drawn stays; its slot keeps its height meanwhile.
   const status = createSteady(liveStatus, { showAfter: 250 });
   const counters = () => <>
-    <Show when={hasPlan() && !planning()}><PlanMenu m={props.m} /></Show>
+    <Show when={hasPlan() && !planning()}><PlanMenu m={props.m} read={props.planRead} /></Show>
     <Show when={hasWorkers() || (planning() && hasPlan())}><button type="button" class="btn btn-sm ws-team-all"
       popovertarget={planning() ? menu() : undefined} aria-haspopup={planning() ? "dialog" : undefined}
       aria-controls={planning() ? undefined : workDockId(props.m.view.id)}
@@ -569,7 +586,7 @@ function TeamBar(props: { m: SessionModel; questionWaiting: boolean; now: number
     <Show when={planning()}><Pop lazy id={menu()} class="pop-up ws-team-pop" align="right" label={menuLabel()}>
       <div class="wt-h"><I n={menuIcon()} s={14} class="faint" />{hasWorkers() ? "Workers" : "Task plan"}<span class="r">{where()}<Show when={props.m.view.task.checkout.branch}>, <span class="mono">{props.m.view.task.checkout.branch}</span></Show></span></div>
       <Show when={hasPlan()}>
-        <LazyDetails class="ws-team-plan" open summary={<summary><I n="list" s={14} class="faint" />Plan<span class="r">{planProgress(props.m)}</span></summary>}><Plan m={props.m} /></LazyDetails>
+        <LazyDetails class="ws-team-plan" open summary={<summary><I n="list" s={14} class="faint" />Plan<span class="r">{planProgress(props.m)}</span></summary>}><Plan m={props.m} read={props.planRead} /></LazyDetails>
       </Show>
       <Show when={hasWorkers()}>
         <div class="ws-team-list" role="tablist" aria-orientation="vertical" aria-label="Workers">
@@ -1094,7 +1111,11 @@ function ConversationStatus(props: { m: SessionModel; stranded: boolean }) {
     const wait = model().view.filesWait;
     return wait && !ownerWaiting() && (!recovery() || model().mode === "automatic") ? wait : undefined;
   });
-  const fact = createSteady(() => !recovery() && !ownerWaiting() && !externalWaiters(model()).length && !model().running.length ? model().view.waitFact?.text : undefined);
+  const fact = createSteady(() => {
+    const wait = model().view.waitFact;
+    return !recovery() && !ownerWaiting() && (wait?.scheduling || (!externalWaiters(model()).length && !model().running.length))
+      ? wait?.text : undefined;
+  });
   const terminal = () => ["done", "closed_unverified", "failed", "cancelled"].includes(model().view.task.status);
   return <div class="ws-status-slot" data-active={terminal() ? undefined : ""}>
     <Keyed each={external() ?? []} by={w => w.id}>{w => <ExternalWaitLine wait={w().externalWait!} />}</Keyed>
@@ -1326,6 +1347,8 @@ export function Conversation(props: {
   // The first-view cache avoids flashing a skeleton on refresh. It cannot authorize feed content for a different execution.
   const loading = () => first.loading() || (!!props.model() && !attested() && !unreachable(ws) && conversationReadOf(m().session)?.state !== "failed");
   const runtimeVisible = () => attested() && !loading();
+  const planRead = createPlanRead(props.model, () => visibleScreen() && !props.hidden && factsReady()
+    && ((!props.sprintFeed && !planning()) || opened.is("accepted-plan")));
   const confirmedExecution = createMemo<string | undefined>(previous => runtimeVisible() ? historyKey() : previous);
   const keepOwnerActions = () => runtimeVisible() || (confirmedExecution() !== undefined && confirmedExecution() === historyKey());
   const saved = props.sprintFeed?.saved(runtimeVisible, ids);
@@ -1592,7 +1615,7 @@ export function Conversation(props: {
     // A reply or message that arrives at the end of the feed, for a reader who is at its end, rises into place.
     if (scroller) onCleanup(watchArrivals(scroller, () => follow.following() && !props.model()?.session.historyLater, () => ids().at(-1)));
   });
-  const team = () => <Show when={!props.sprintFeed && runtimeVisible() && factsReady()}><TeamBar m={m()} questionWaiting={questionInDock()} now={props.now} pick={props.pick} onPick={props.onPick} /></Show>;
+  const team = () => <Show when={!props.sprintFeed && runtimeVisible() && factsReady()}><TeamBar m={m()} planRead={planRead} questionWaiting={questionInDock()} now={props.now} pick={props.pick} onPick={props.onPick} /></Show>;
   const [submittedQuestions, setSubmittedQuestions] = createSignal<ReadonlySet<string>>(new Set());
   const onSubmitting = (ids: string[], submitted: boolean) => setSubmittedQuestions(current => {
     const next = new Set(current);
@@ -1636,7 +1659,7 @@ export function Conversation(props: {
         <Earlier m={m()} />
         <Show when={factsReady() && m().planRevision !== undefined}>
           <Fold text={`Plan · ${planProgress(m())}`} open={opened.is("accepted-plan")} onToggle={() => opened.toggle("accepted-plan")}>
-            {() => <Plan m={m()} />}
+            {() => <Plan m={m()} read={planRead} />}
           </Fold>
         </Show>
         <windowed.Feed onMeasure={syncHistory}>{id => <>{saved?.before(id)}<Switch>
@@ -2003,6 +2026,9 @@ export function TaskPage(props: { id: string }) {
   // The runtime continues the task by itself: say so, so the owner does not look for a button that is not needed.
   const recovering: StripItem = { id: "recovering", tone: "info", icon: <I n="loader" s={14} class="spin" />, get text() { return `Recovering automatically. ${run()?.why ?? ""}`; } };
   // A pause or a recovery whose stop or process exit is not confirmed: Resume and Continue stay off and this says why.
+  const externalStopping = () => stoppingForExternalClose(m().view.task);
+  const externalStopShown = createPersisting(externalStopping, EXTERNAL_STOP_DETAIL_DELAY);
+  const externalStop: StripItem = { id: "external-stop", tone: "warn", role: "status", icon: <I n="loader" s={14} class="spin st-warn" />, get text() { return externalExitDetail(m().view); } };
   const evidence: StripItem = { id: "evidence", tone: "warn", icon: <I n="hourglass" s={14} class="st-warn" />, get text() { return `${run()?.text ?? ""}. ${run()?.why ?? ""}`; } };
   // A cancelled or failed run is final: say it is not resumed, instead of leaving the owner to look for Resume.
   const final: StripItem = { id: "final", tone: "info", icon: <I n="x-circle" s={14} class="faint" />, get text() { return run()?.why ?? ""; } };
@@ -2086,7 +2112,8 @@ export function TaskPage(props: { id: string }) {
     ...(["offline", "unconfirmed"].includes(m().mode) ? [offline] : []),
     ...(heldShown() ? [interrupted] : []),
     ...(run()?.kind === "automatic" && m().view.task.observedPhase === "recovery" && m().view.task.status === "working" ? [recovering] : []),
-    ...(run()?.kind === "evidence" && (m().mode === "paused" || m().mode === "live") ? [evidence] : []),
+    ...(externalStopping() ? (externalStopShown() ? [externalStop] : [])
+      : run()?.kind === "evidence" && (m().mode === "paused" || m().mode === "live") ? [evidence] : []),
     ...(run()?.kind === "final" && (m().mode === "ended" || (m().mode === "review" && m().view.task.status === "failed")) ? [final] : []),
     ...(queuedSquash(m().view.task) ? [queuedMerge] : releasedSquash(m().view.task) ? [releasedMerge] : []),
     ...(m().view.task.notVerifiedByCortex && m().view.task.closedAs === "as_is" ? [unverified] : []),

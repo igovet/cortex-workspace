@@ -1551,13 +1551,14 @@ mod tests {
     fn relocation_upgrades_format11_in_project_home_and_retains_both_backups() {
         let fixture = Fixture::new(true);
         let old = fixture.key().anchor_directory();
+        super::super::tests::make_format12(&old.join(DATABASE));
         let db = sql(&old.join(DATABASE), false).unwrap();
         db.pragma_update(None, "user_version", 11).unwrap();
         drop(db);
         let store = fixture.open().unwrap();
         store
             .read(|db| {
-                verify(db, 12)?;
+                verify(db, 14)?;
                 assert_eq!(
                     db.query_row("SELECT count(*) FROM format_history", [], |r| r
                         .get::<_, i64>(0))?,

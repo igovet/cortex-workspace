@@ -491,23 +491,29 @@ pub(crate) fn catalogue_layer(text: &str, dir: &Path) -> Result<String, &'static
 /// [`CODEX_CONFIG`] (inherited by this launcher), into that table. A session launch
 /// (one that hands over relays) therefore refuses unless that config is exactly
 /// [`CODEX_DISABLED_FEATURES`], each `false`; any other launch may omit it, but a
-/// present one must have that exact shape.
+/// present one must have that exact shape. The only other keys are the private
+/// instruction file and the route model passed to the adapter's thread config.
 fn thread_features(session: bool) -> io::Result<()> {
     let raw = match std::env::var_os(CODEX_CONFIG) {
         None if !session => return Ok(()),
         None => return Err(invalid()),
         Some(raw) => raw.into_string().map_err(|_| invalid())?,
     };
+    validate_thread_config(&raw)
+}
+
+fn validate_thread_config(raw: &str) -> io::Result<()> {
     if raw.len() > 8192 {
         return Err(invalid());
     }
-    let data: Value = serde_json::from_str(&raw).map_err(|_| invalid())?;
+    let data: Value = serde_json::from_str(raw).map_err(|_| invalid())?;
     let object = data.as_object().ok_or_else(invalid)?;
     let features = object
         .get("features")
         .and_then(Value::as_object)
         .ok_or_else(invalid)?;
     let instruction_file = object.get("model_instructions_file");
+    let model = object.get("model");
     if instruction_file.is_some_and(|v| {
         !v.as_str().is_some_and(|s| {
             let path = Path::new(s);
@@ -516,7 +522,12 @@ fn thread_features(session: bool) -> io::Result<()> {
                     .file_name()
                     .is_some_and(|n| n == "model-instructions.md")
         })
-    }) || object.len() != 1 + usize::from(instruction_file.is_some())
+    }) || model.is_some_and(|value| {
+        !value
+            .as_str()
+            .is_some_and(cortex_engine::environment::valid_codex_model)
+    }) || object.len()
+        != 1 + usize::from(instruction_file.is_some()) + usize::from(model.is_some())
         || features.len() != CODEX_DISABLED_FEATURES.len()
         || !CODEX_DISABLED_FEATURES
             .iter()
@@ -632,6 +643,27 @@ mod tests {
             serde_json::json!({"features":{"multi_agent":false,"multi_agent_v2":false,"plugins":false,
                 "hooks":false,"apps":false,"shell_tool":false,"view_image":false}})
         );
+    }
+
+    #[test]
+    fn thread_config_allows_only_the_route_model_with_the_existing_guards() {
+        use serde_json::json;
+        let defaults = cortex_engine::environment::codex_thread_config();
+        let mut config: serde_json::Value = serde_json::from_str(&defaults).unwrap();
+        config["model_instructions_file"] = json!("/fixture/model-instructions.md");
+        config["model"] = json!("gpt-6.2-sol");
+        assert!(super::validate_thread_config(&config.to_string()).is_ok());
+
+        for invalid_model in [json!(""), json!("model\nother"), json!(null), json!(2)] {
+            let mut invalid_config = config.clone();
+            invalid_config["model"] = invalid_model;
+            assert!(super::validate_thread_config(&invalid_config.to_string()).is_err());
+        }
+        config["features"]["plugins"] = json!(true);
+        assert!(super::validate_thread_config(&config.to_string()).is_err());
+        config["features"]["plugins"] = json!(false);
+        config["model_provider"] = json!("other");
+        assert!(super::validate_thread_config(&config.to_string()).is_err());
     }
 
     #[test]

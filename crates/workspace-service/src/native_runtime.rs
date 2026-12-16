@@ -356,26 +356,6 @@ pub fn stderr_tail(redacted: &str) -> String {
     let start = chars.len().saturating_sub(ENDING_STDERR_CHARS);
     chars[start..].iter().collect()
 }
-/// Whether the owner paused or stopped the task after this attempt started. The
-/// attempt's first delivery is its start; a pause recorded earlier belongs to an
-/// earlier attempt. Only the owner's control counts: the runtime's own pauses record
-/// `initiator: runtime`.
-fn owner_pause_after_attempt(
-    db: &rusqlite::Connection,
-    task: &str,
-    attempt: &str,
-) -> CoreResult<bool> {
-    Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM runtime_events p WHERE p.task_id=?1 AND p.type='OWNER_TASK_PAUSED'
-         AND coalesce(json_extract(p.payload_json,'$.initiator'),'owner')='owner'
-         AND p.id>coalesce((SELECT min(id) FROM runtime_events WHERE task_id=?1 AND type='NATIVE_ATTEMPT_DELIVERY'
-            AND json_extract(payload_json,'$.attempt')=?2),
-          (SELECT max(id) FROM runtime_events WHERE task_id=?1)))",
-        (task, attempt),
-        |r| r.get(0),
-    )?)
-}
-
 /// Whether the owner committed a pause or stop of this attempt after it started. The
 /// runtime settles an owner Pause/Stop by cancelling the task pump, so the attempt ends
 /// through the same batch cancellation a service stop uses. Shutdown fences new owner
@@ -399,7 +379,7 @@ fn owner_cancel_committed(
         .optional()?
         .flatten();
     match attempt {
-        Some(attempt) => owner_pause_after_attempt(db, task, &attempt),
+        Some(attempt) => Ok(cortex_core::scheduler::retry::owner_pause_during_attempt(db, task, &attempt)?.is_some()),
         None => Ok(false),
     }
 }
@@ -439,7 +419,7 @@ pub fn worker_ending_facts(
         (task, channel),
         |r| r.get(0),
     )?;
-    let paused = owner_pause_after_attempt(db, task, attempt)?;
+    let pause = cortex_core::scheduler::retry::owner_pause_during_attempt(db, task, attempt)?;
     let last_failure: Option<String> = db
         .query_row(
             "SELECT coalesce(json_extract(result_json,'$.failure'),json_extract(result_json,'$.reply.structuredContent.failure'))
@@ -456,7 +436,7 @@ pub fn worker_ending_facts(
     Ok(
         json!({"refused_results":refused,"drift_refusals":drift,"last_refusal":last,
         "runtime_cancel":if cancelled {json!("read_only_permission")} else {Value::Null},
-        "degenerate":degenerate,"owner_paused":paused,"sandbox_unavailable":sandbox}),
+        "degenerate":degenerate,"owner_paused":pause.is_some(),"owner_pause_event":pause,"sandbox_unavailable":sandbox}),
     )
 }
 /// The failure class of a worker attempt that ended without an accepted result, from
@@ -632,9 +612,9 @@ fn unconfirmed_guidance_preemption_is_local_worker_loss() {
 fn owner_stop_evidence_is_ordered_and_owner_only() {
     let db = rusqlite::Connection::open_in_memory().unwrap();
     db.execute_batch(
-        "CREATE TABLE trusted_channels (channel_id TEXT PRIMARY KEY, task_id TEXT NOT NULL, attempt_id TEXT);
+        "CREATE TABLE trusted_channels (channel_id TEXT PRIMARY KEY, task_id TEXT NOT NULL, role TEXT DEFAULT 'worker', assignment_id TEXT, attempt_id TEXT);
          CREATE TABLE runtime_events (id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL,
-             type TEXT NOT NULL, payload_json TEXT NOT NULL);",
+             type TEXT NOT NULL, actor TEXT DEFAULT 'runtime', payload_json TEXT NOT NULL);",
     )
     .unwrap();
     db.execute(
@@ -787,18 +767,13 @@ pub(crate) struct Runtime {
 
 const CORRECT_INITIAL_PLANNING: &str = "The previous coordinator turn ended without a recorded plan, answer, or question. Do not repeat its prose. Submit a supported plan for the work, use answer_submit only for an evidence-backed informational answer, or ask a structured question if the owner must supply information or make a decision. Do not claim missing work or evidence is complete.";
 
-/// Prompt for the coordinator continuation boundary. Planning is a plan revision
-/// boundary (including after an accepted replan); `replan_request` is only a
-/// recovery/escalation action and must not be suggested again from PLANNING.
+/// Fallback for an engine that needs a fresh context. A loaded coordinator
+/// receives Continue and the new facts through the session delivery boundary.
 pub(crate) fn coordinator_continuation_prompt(state: &str) -> String {
-    let action = if state == "PLANNING" {
-        "You are at a planning boundary. For a bounded informational request whose answer you can establish now, use answer_submit while the Direct route is eligible. If new observations are needed, delegate their collection in a plan. Assign host-only observations to an eligible worker on the current access mode, with an explicit observation-only objective. Reserve only the paths a step actually writes. Give archive-only checks their own step after the archive is built. Streamed prose does not settle the request. Read the relevant retained reports and page sources on demand until the evidence needed for the remaining work is complete, then submit plan_submit for the remaining outcomes. Do not send replan_request: this turn already follows an accepted planning/replan transition. The same plan preserves applicable completed work and must include every unresolved verification command."
-    } else {
-        "After verification passes, a retained not_run or unverified check alone does not mean an outcome is unfinished. Replan for a check only if the owner requested it or the unchecked change puts the requested result at real risk. Otherwise, when all outcomes are met, disclose each remaining check in not_verified with its concrete blocker. For any unresolved outcome, do not synthesize: continue with replan_request and a plan that delivers the remaining outcomes (the capsule's plan_summary.outcomes lists every outcome verbatim; keep each by its id)."
-    };
-    format!(
-        "Continue from the retained-state capsule. First compare the verified work with the original goal, the owner's messages and every plan outcome. Reconcile with synthesis_submit only when every outcome is done; {action} When an earlier step captured screenshots but could not inspect them, preserve the successful capture and plan a separate read-only review of the exact retained PNG files. A successful screen capture alone leaves the visual inspection unresolved. When only the owner can observe a required result, immediately use user_question_request with the exact action and observation needed. After a refused submission correct the indicated field and resubmit without posting a prose summary. Ask a structured user question only for a decision about the work itself (never about runtime failures, retries or limits) and keep working on everything it does not block, propose a scoped repair plan for failing project code and keep each unresolved verification command in it (plan_summary.required_verification lists their argv verbatim; the runtime appends any you leave out). Use verification_submit only to correct the verification procedure or rerun the reviewed work. Never certify missing evidence."
-    )
+    if state == "PLANNING" {
+        return "Continue from the retained-state capsule. Choose the next action. Use plan_submit when the remaining work needs a plan. Do not send replan_request during planning. Keep completed work and resolve unknown action outcomes before repeating anything.".into();
+    }
+    "Continue from the retained-state capsule. Compare the verified result with the owner’s requirements. After verification passes, a retained not_run or unverified check alone does not mean an outcome is unfinished. Replan for a check only if the owner requested it or the unchecked change puts the requested result at real risk. Otherwise, when all outcomes are met, disclose each remaining check in not_verified with its concrete blocker. For any unresolved outcome, do not synthesize: continue with replan_request and a plan that delivers the remaining outcomes (the capsule's plan_summary.outcomes lists every outcome verbatim; keep each by its id).".into()
 }
 struct Pump {
     cancel: watch::Sender<bool>,
@@ -868,8 +843,6 @@ impl Runtime {
         workspace_state: Option<PathBuf>,
         shutdown: Option<watch::Sender<bool>>,
     ) -> CoreResult<(Self, String)> {
-        use rusqlite::OptionalExtension;
-
         if key.checkout_root() != root {
             return Err(CoreError::Refused("project_context_conflict"));
         }
@@ -888,27 +861,9 @@ impl Runtime {
         }
         *host.routes.write().unwrap() = Some(routes.clone());
         let project = project.to_owned();
-        let root = root.to_string_lossy().into_owned();
         let project_id = host
             .executor
-            .write(move |db| {
-                let actor = actor();
-                db.execute(
-                    "INSERT OR IGNORE INTO workspace_projects VALUES (?,?,?, ?,1)",
-                    (&project, &root, &actor, cortex_core::now()),
-                )?;
-                // Incoming ACP has no caller-supplied project ID. Reuse the
-                // unique root's registration only for the same local actor.
-                // Workspace opens still require their exact project ID.
-                db.query_row(
-                    "SELECT project_id FROM workspace_projects
-                     WHERE project_root=? AND activated_by=? AND (? OR project_id=?)",
-                    (&root, &actor, shared, &project),
-                    |r| r.get::<_, String>(0),
-                )
-                .optional()?
-                .ok_or(CoreError::Refused("project_context_conflict"))
-            })?
+            .publication(move |store| store.activate_workspace_project(&project, &actor(), shared))?
             .blocking_recv()
             .map_err(|_| CoreError::Refused("native_host_closed"))??;
         let (stop, _) = watch::channel(false);
@@ -1151,6 +1106,10 @@ impl Runtime {
                 CoreError::CompletionRevisionDrift(drift) => {
                     CoreError::CompletionRevisionDrift(drift.clone())
                 }
+                CoreError::CompletionGap { code, detail } => CoreError::CompletionGap {
+                    code,
+                    detail: detail.clone(),
+                },
                 _ => CoreError::Refused(error.code()),
             };
             let state = match self.host.executor.write(move |db| {
@@ -1292,6 +1251,7 @@ impl Runtime {
         }
         Ok(())
     }
+    #[allow(clippy::too_many_arguments)]
     async fn drive(
         &self,
         task: &str,
@@ -1300,6 +1260,7 @@ impl Runtime {
         route: SessionRoute,
         cancelled: watch::Receiver<bool>,
         merge_handoff: Option<String>,
+        automatic_prefix: Option<usize>,
     ) -> CoreResult<()> {
         if *self.stop.borrow() {
             return Err(CoreError::Refused("native_service_stopped"));
@@ -1352,23 +1313,195 @@ impl Runtime {
                 None,
                 Some(request),
                 None,
+                None,
             )
             .await
             .map(|_| ())
         } else {
-            self.turn(
-                task,
-                owner,
-                SessionRole::Coordinator,
-                route,
-                &goal,
-                cancelled.clone(),
-            )
-            .await
+            self.turn_with_accepted_plan(task, owner, route, &goal, cancelled.clone(), 0, automatic_prefix)
+                .await
+                .map(|_| ())
         };
         turn?;
         self.progress(task, owner, cancelled).await
     }
+    /// Keep ownership of the original engine turn and any worker batch that starts
+    /// after its accepted plan. Neither future is dropped while it owns a process.
+    #[allow(clippy::too_many_arguments)]
+    async fn turn_with_accepted_plan(
+        &self,
+        task: &str,
+        owner: &OwnerEpoch,
+        route: SessionRoute,
+        prompt: &str,
+        cancelled: watch::Receiver<bool>,
+        failed_through: i64,
+        automatic_prefix: Option<usize>,
+    ) -> CoreResult<i64> {
+        let t = task.to_owned();
+        let (state, revision) = self
+            .host
+            .executor
+            .read_store(move |store| store.runtime_task_status(&t))?
+            .await
+            .map_err(|_| CoreError::Refused("native_host_closed"))??;
+        let turn = self.turn_input(
+            task,
+            owner,
+            SessionRole::Coordinator,
+            route,
+            prompt,
+            cancelled.clone(),
+            automatic_prefix,
+        );
+        if state != TaskState::Planning {
+            turn.await?;
+            return Ok(failed_through);
+        }
+        let (turn_done, done) = watch::channel(false);
+        let coordinator = async {
+            let result = turn.await;
+            turn_done.send_replace(true);
+            result
+        };
+        // Keep both concurrent driver futures out of the parent poll frame.
+        let workers = self.start_accepted_plan(task, owner, cancelled, done, revision, failed_through);
+        let (turn, workers) = tokio::join!(Box::pin(coordinator), Box::pin(workers));
+        turn?;
+        workers
+    }
+
+    async fn start_accepted_plan(
+        &self,
+        task: &str,
+        owner: &OwnerEpoch,
+        cancelled: watch::Receiver<bool>,
+        mut coordinator_done: watch::Receiver<bool>,
+        previous_revision: i64,
+        failed_through: i64,
+    ) -> CoreResult<i64> {
+        let mut accepted_revision = None;
+        while !*coordinator_done.borrow() && !*cancelled.borrow() && !*self.stop.borrow() {
+            let signals = self.idle_signals(&cancelled);
+            if accepted_revision.is_none() {
+                accepted_revision = self
+                    .accepted_plan_handoff(
+                        task,
+                        owner,
+                        &cancelled,
+                        &coordinator_done,
+                        previous_revision,
+                    )
+                    .await?;
+            }
+            if let Some(revision) = accepted_revision {
+                if *cancelled.borrow() || *self.stop.borrow() {
+                    break;
+                }
+                self.take_queued(task).await?;
+                let step = self
+                    .host
+                    .advance_accepted_plan(task.to_owned(), owner.clone(), revision, failed_through)
+                    .await?;
+                match step {
+                    DriverStep::Dispatch {
+                        state,
+                        revision,
+                        assignments,
+                    } => {
+                        crate::native_pipeline::publish(&self.host.executor, task, None).await;
+                        return self
+                            .run_worker_batch(
+                                task,
+                                owner,
+                                cancelled,
+                                failed_through,
+                                state == TaskState::Executing,
+                                revision,
+                                assignments,
+                                Some(coordinator_done),
+                            )
+                            .await;
+                    }
+                    DriverStep::Wait { .. } | DriverStep::Recheck { .. } => {}
+                    // The handoff can only start existing execution work. A decision,
+                    // observation or later phase goes back to the regular driver.
+                    _ => return Ok(failed_through),
+                }
+            }
+            tokio::select! {
+                _ = coordinator_done.changed() => {},
+                _ = signals.wait(Duration::from_millis(150), None, accepted_revision.is_some()) => {},
+            }
+        }
+        Ok(failed_through)
+    }
+
+    async fn accepted_plan_handoff(
+        &self,
+        task: &str,
+        owner: &OwnerEpoch,
+        cancelled: &watch::Receiver<bool>,
+        coordinator_done: &watch::Receiver<bool>,
+        previous_revision: i64,
+    ) -> CoreResult<Option<i64>> {
+        let t = task.to_owned();
+        let candidate = self.host.executor.read(move |db| {
+            use rusqlite::OptionalExtension;
+            Ok(db
+                .query_row(
+                    "SELECT t.revision,c.channel_id,c.attempt_id FROM runtime_tasks t
+                 JOIN runtime_requests r ON r.task_id=t.task_id AND r.operation='plan_submit'
+                 JOIN trusted_channels c ON c.channel_id=r.actor AND c.task_id=t.task_id
+                 WHERE t.task_id=? AND t.state='PLAN_READY' AND t.revision>?
+                   AND json_extract(r.result_json,'$.state')='PLAN_READY'
+                   AND json_extract(r.result_json,'$.revision')=t.revision
+                   AND c.revoked_at IS NULL
+                 LIMIT 1",
+                    (&t, previous_revision),
+                    |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                        ))
+                    },
+                )
+                .optional()?)
+        });
+        let Some((revision, channel, attempt)) = (match candidate {
+            Err(error) if error.code() == "busy" => None,
+            result => result?
+                .await
+                .map_err(|_| CoreError::Refused("native_host_closed"))??,
+        }) else {
+            return Ok(None);
+        };
+        let t = task.to_owned();
+        let o = owner.clone();
+        let done = coordinator_done.clone();
+        let interrupted = cancelled.clone();
+        let stop = self.stop.subscribe();
+        let fenced = self.host.executor.write(move |db| {
+            if *done.borrow() || *interrupted.borrow() || *stop.borrow() {
+                return Ok(false);
+            }
+            use cortex_core::lifecycle::{plan, progress};
+            if !plan::handoff_coordinator_tx(db, &t, &o, revision, &channel, &attempt)? {
+                return Ok(false);
+            }
+            progress::spend_tx(db, &t, progress::PROGRESS_BUDGET)?;
+            Ok(true)
+        });
+        match fenced {
+            Err(error) if error.code() == "busy" => Ok(None),
+            result => Ok(result?
+                .await
+                .map_err(|_| CoreError::Refused("native_host_closed"))??
+                .then_some(revision)),
+        }
+    }
+
     /// The owner's queued messages for this task (the machine's `product.message`
     /// queue) are taken by the service, window open or not, when the task is at a
     /// boundary of the coordinator's work: each is recorded as a boundary message under
@@ -1504,10 +1637,11 @@ impl Runtime {
         }
         // SessionDriver rebuilds the capsule on its serial writer lane immediately
         // before delivery; never reuse a snapshot captured before replacement.
-        let mut goal=String::from("Coordinator recovery on a new engine session. The prior process has a confirmed terminal observation. Do not replay commands, permissions or claimed deliveries. Continue from the fresh retained-state capsule. Missing outcomes remain unresolved. Keep repairs, prerequisites and evidence in tasks and checks for existing outcomes. Add only results requested by the owner. Continue the same plan. Read current_nodes and their reports. Link repairs to affected steps and preserve unrelated completed work. Keep every goal outcome, listed verbatim in the capsule's plan_summary.outcomes: repeat each id with its exact statement, or send only the id and the runtime fills the recorded statement. Verification commands that are still owed (the capsule's plan_summary.required_verification, argv verbatim) are appended to the plan by the runtime when left out; list them yourself with the same argv.");
+        let mut goal = String::from("Coordinator recovery on a new engine session. Continue from the retained-state capsule. Preserve completed work. Check unknown command outcomes before repeating actions. Choose what to do next.");
+        let prefix = goal.len();
         goal.push_str(&self.recovery_failure_guidance(task).await?);
         let route = self.coordinator_route(task, None).await?;
-        self.drive(task, owner, &goal, route, cancelled, None).await
+        self.drive(task, owner, &goal, route, cancelled, None, Some(prefix)).await
     }
 
     /// Point the coordinator at durable failed reports. These are historical
@@ -1623,6 +1757,20 @@ impl Runtime {
             }
             if let Some(outputs) = outputs {
                 goal.push_str(&format!("\nRequired sprint output evidence is unresolved for the current revision (runtime facts): {outputs}. Assign each declared output to one worker to publish and submit it in the new revision, then obtain independent review and verification. Keep the previous reports and use their findings to avoid repeating completed work."));
+            }
+            let failures = db.prepare(
+                "SELECT e.payload_json FROM runtime_events e JOIN runtime_nodes n ON n.task_id=e.task_id
+                    AND n.assignment_ref=json_extract(e.payload_json,'$.assignment_ref')
+                 JOIN runtime_tasks t ON t.task_id=n.task_id AND t.revision=n.revision
+                 WHERE e.task_id=? AND e.type='WORKER_FAILED' AND e.actor='runtime'
+                    AND json_extract(e.payload_json,'$.coordinator_recovery')=1
+                    AND coalesce(json_extract(e.payload_json,'$.reason'),'')!='worker_refusal'
+                 ORDER BY e.id DESC LIMIT 8",
+            )?.query_map([&task], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            if !failures.is_empty() {
+                goal.push_str("\nThe runtime retained these failed assignments for your strategy decision. Preserve independent completed work and applicable review and verification. Before proposing another attempt, identify the changed input or requirement and which prior result it invalidates. Check the bound reports and command receipts, and reconcile unknown delivery from its recorded outcome before issuing another command. Choose a permitted recovery plan or explain the specific prerequisite you still need. Failed assignments (runtime data): ");
+                goal.push_str(&format!("{failures:?}"));
             }
             let refusals = db.prepare(
                 "SELECT e.payload_json FROM runtime_events e JOIN runtime_nodes n ON n.task_id=e.task_id
@@ -2072,17 +2220,16 @@ impl Runtime {
                     // Continue on the task's coordinator regardless of mode or steering.
                     // Resolve it before recording delivery of any owner messages.
                     self.take_queued(task).await?;
-                    let (role, route) = match recipient {
-                        driver_step::Recipient::Coordinator => (
-                            SessionRole::Coordinator,
-                            self.coordinator_route(task, None).await?,
-                        ),
+                    let route = match recipient {
+                        driver_step::Recipient::Coordinator => {
+                            self.coordinator_route(task, None).await?
+                        }
                     };
                     let t = task.to_owned();
                     let o = owner.clone();
                     let stopped = self.stop.subscribe();
                     let interrupted = cancelled.clone();
-                    let decision = self
+                    let (decision, pending_phase) = self
                         .host
                         .executor
                         .write(move |db| {
@@ -2091,13 +2238,16 @@ impl Runtime {
                             if *stopped.borrow() || *interrupted.borrow() {
                                 return Err(CoreError::Refused("native_service_stopped"));
                             }
-                            driver_step::prepare_continuation_tx(
+                            let decision = driver_step::prepare_continuation_tx(
                                 db,
                                 &t,
                                 &o,
                                 (state, revision),
                                 input.as_ref(),
-                            )
+                            )?;
+                            let pending_phase = matches!(&decision, Continuation::Prompt { state: TaskState::Planning, .. })
+                                && cortex_core::lifecycle::completion::pending_phase(db, &t)?.is_some();
+                            Ok((decision, pending_phase))
                         })?
                         .await
                         .map_err(|_| CoreError::Refused("native_host_closed"))??;
@@ -2118,7 +2268,9 @@ impl Runtime {
                         Continuation::Prompt { state, initial } => (state, initial),
                     };
                     let continuation_state = continuation_state.as_str();
-                    let mut prompt = if initial
+                    let mut prompt = if pending_phase {
+                        String::from("Continue from the retained-state capsule. Assess the completed work and pending_phase. Choose start_review or start_verification for the ready phase, or revise the remaining work if it changed. Read the current task context if the decision is missing.")
+                    } else if initial
                         == cortex_core::lifecycle::automatic::InitialPlanning::CorrectOnce
                     {
                         format!(
@@ -2127,13 +2279,21 @@ impl Runtime {
                     } else {
                         coordinator_continuation_prompt(continuation_state)
                     };
-                    if continuation_state != "RECONCILING" {
+                    let prefix = (pending_phase || initial != cortex_core::lifecycle::automatic::InitialPlanning::CorrectOnce).then_some(prompt.len());
+                    if !pending_phase && continuation_state != "RECONCILING" {
                         prompt.push_str(&self.recovery_failure_guidance(task).await?);
                     }
-                    let turn = self
-                        .turn(task, owner, role, route, &prompt, cancelled.clone())
-                        .await;
-                    turn?;
+                    failed_through = self
+                        .turn_with_accepted_plan(
+                            task,
+                            owner,
+                            route,
+                            &prompt,
+                            cancelled.clone(),
+                            failed_through,
+                            prefix,
+                        )
+                        .await?;
                     continue;
                 }
                 DriverStep::Dispatch {
@@ -2143,272 +2303,402 @@ impl Runtime {
                 } => (state == TaskState::Executing, revision, assignments),
                 _ => unreachable!("idle decisions are consumed before publication"),
             };
-            // Claimed workers of one batch run their turns concurrently, each with its own
-            // session, channel, write reservation and result. Local failures settle on
-            // their claim. System errors, a stale plan and cancellation stop the batch.
-            let (batch, batch_cancelled) = watch::channel(false);
-            let stale = std::sync::atomic::AtomicBool::new(false);
-            let order = Arc::new(WorkerLaunchOrder::default());
-            let turn = |assignment: Value| {
-                let ticket = order.push(
-                    assignment["assignment_ref"].as_str().unwrap().into(),
-                    self.host.capacity_changed.clone(),
-                );
-                let stop = batch_cancelled.clone();
-                let batch = &batch;
-                let stale = &stale;
-                async move {
-                    if *stop.borrow() {
-                        return Ok(());
-                    }
-                    let result = self
-                        .run_assignment(task, owner, &assignment, stop, ticket)
-                        .await;
-                    self.settle_batch_turn(task, revision, result, batch, stale)
-                        .await
-                }
-            };
-            let mut turns: FuturesUnordered<_> = assignments.into_iter().map(turn).collect();
-            let mut parent = cancelled.clone();
-            let mut first: Option<CoreError> = None;
-            let mut check_steering = execution;
-            let mut steering_read_busy = false;
-            let mut started_through = 0;
-            let mut live_steer = None;
-            let wake = self.wake.notified();
-            let dependency_changed = self.host.dependency_changed.notified();
-            tokio::pin!(wake, dependency_changed);
-            wake.as_mut().enable();
-            dependency_changed.as_mut().enable();
-            let mut obstacle_tick = tokio::time::interval(std::time::Duration::from_secs(1));
-            obstacle_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            let mut rechecking = None;
-            let mut live_decision = None;
-            let mut live_handoff = None;
-            let mut live_peer = None;
-            let mut check_peer = execution;
-            let mut check_handoff = execution;
-            let mut refill: Option<futures::future::BoxFuture<'_, CoreResult<Vec<Value>>>> = None;
-            let mut service_stop = self.stop.subscribe();
-            let mut check_decision = true;
-            while !turns.is_empty()
-                || live_steer.is_some()
-                || live_decision.is_some()
-                || live_handoff.is_some()
-                || live_peer.is_some()
-                || refill.is_some()
-            {
-                if *parent.borrow() || *self.stop.borrow() {
-                    batch.send_replace(true);
-                }
-                if check_steering
-                    && live_steer.is_none()
-                    && live_decision.is_none()
-                    && live_handoff.is_none()
-                    && live_peer.is_none()
-                    && !turns.is_empty()
-                    && !*batch_cancelled.borrow()
-                {
-                    check_steering = false;
-                    steering_read_busy = false;
-                    match self
-                        .active_steering_watermark(task, revision, failed_through)
-                        .await
-                    {
-                        Ok(Some(at)) if at > failed_through => {
-                            started_through = at;
-                            live_steer = Some(Box::pin(self.steer_running(
-                                task,
-                                owner,
-                                batch_cancelled.clone(),
-                                failed_through,
-                                at,
-                            )));
-                        }
-                        Ok(_) => {}
-                        Err(error) if error.code() == "busy" => steering_read_busy = true,
-                        Err(error) => {
-                            eprintln!(
-                                "workspace-service: could not check active steering ({})",
-                                error.code()
-                            );
-                        }
-                    }
-                }
-                if check_decision
-                    && live_decision.is_none()
-                    && live_steer.is_none()
-                    && live_handoff.is_none()
-                    && live_peer.is_none()
-                    && !turns.is_empty()
-                    && !*batch_cancelled.borrow()
-                {
-                    check_decision = false;
-                    live_decision = Some(Box::pin(self.serve_owner_decision(
-                        task,
-                        owner,
-                        batch_cancelled.clone(),
-                    )));
-                }
-                if check_handoff
-                    && execution
-                    && live_handoff.is_none()
-                    && live_decision.is_none()
-                    && live_steer.is_none()
-                    && live_peer.is_none()
-                    && !*batch_cancelled.borrow()
-                {
-                    check_handoff = false;
-                    live_handoff = Some(Box::pin(self.serve_handoff(
-                        task,
-                        owner,
-                        batch_cancelled.clone(),
-                    )));
-                }
-                if check_peer
-                    && !turns.is_empty()
-                    && live_peer.is_none()
-                    && live_steer.is_none()
-                    && live_decision.is_none()
-                    && live_handoff.is_none()
-                    && !*batch_cancelled.borrow()
-                {
-                    check_peer = false;
-                    live_peer = Some(Box::pin(self.serve_peer_coordination(
-                        task,
-                        owner,
-                        batch_cancelled.clone(),
-                    )));
-                }
-                let result = tokio::select! {
-                    biased;
-                    Ok(()) = parent.changed(), if !*batch_cancelled.borrow() => continue,
-                    Ok(()) = service_stop.changed(), if !*batch_cancelled.borrow() => continue,
-                    result = async { live_steer.as_mut().unwrap().await }, if live_steer.is_some() => {
-                        live_steer = None;
-                        check_steering = true;
-                        match result {
-                            Ok(TurnOutcome::SteeringConfirmed) => {}
-                            Ok(TurnOutcome::SteeringUnconfirmed | TurnOutcome::Ordinary) => {
-                                failed_through = started_through;
-                            }
-                            Err(error) => {
-                                failed_through = started_through;
-                                eprintln!("workspace-service: active steering did not settle ({})", error.code());
-                            }
-                        }
-                        Ok(())
-                    },
-                    result = async { live_decision.as_mut().unwrap().await }, if live_decision.is_some() => {
-                        live_decision = None;
-                        check_steering = true;
-                        if let Err(error) = result {
-                            eprintln!("workspace-service: owner decision did not settle ({})", error.code());
-                        }
-                        Ok(())
-                    },
-                    result = async { live_handoff.as_mut().unwrap().await }, if live_handoff.is_some() => {
-                        live_handoff = None;
-                        if let Err(error) = result {
-                            eprintln!("workspace-service: handoff did not settle ({})", error.code());
-                        }
-                        Ok(())
-                    },
-                    _ = async { live_peer.as_mut().unwrap().await }, if live_peer.is_some() => {
-                        live_peer = None;
-                        Ok(())
-                    },
-                    _ = &mut wake, if execution && !*batch_cancelled.borrow()
-                        && !turns.is_empty() && live_steer.is_none() => {
-                        wake.set(self.wake.notified());
-                        wake.as_mut().enable();
-                        check_steering = true;
-                        check_handoff = true;
-                        Ok(())
-                    },
-                    _ = &mut dependency_changed, if execution && !*batch_cancelled.borrow() => {
-                        dependency_changed.set(self.host.dependency_changed.notified());
-                        dependency_changed.as_mut().enable();
-                        check_handoff = true;
-                        Ok(())
-                    },
-                    _ = obstacle_tick.tick(), if !*batch_cancelled.borrow()
-                        && !turns.is_empty() && rechecking.is_none() => {
-                        if execution {
-                            rechecking = Some(Box::pin(self.recheck_obstacles(task)));
-                        }
-                        // Retry a rejected read admission, not an unconfirmed prompt.
-                        check_steering |= steering_read_busy;
-                        check_decision = true;
-                        check_handoff |= execution;
-                        check_peer |= execution;
-                        continue;
-                    },
-                    result = async { rechecking.as_mut().unwrap().await }, if rechecking.is_some() => {
-                        rechecking = None;
-                        if let Err(error) = result {
-                            // A probe/read failure cannot revoke unrelated worker turns.
-                            eprintln!("workspace-service: obstacle recheck did not settle ({})", error.code());
-                        }
-                        Ok(())
-                    },
-                    result = async { refill.as_mut().unwrap().await }, if refill.is_some() => {
-                        refill = None;
-                        match result {
-                            Ok(next) => {
-                                if !*parent.borrow() && !*batch_cancelled.borrow() && !*self.stop.borrow() {
-                                    turns.extend(next.into_iter().map(turn));
-                                }
-                            }
-                            Err(error) => {
-                                first = Some(error);
-                                batch.send_replace(true);
-                            }
-                        }
-                        continue;
-                    },
-                    Some(result) = turns.next() => {
-                        check_decision = true;
-                        check_handoff = execution;
-                        result
-                    },
-                };
-                if let Err(error) = result {
-                    if first
-                        .as_ref()
-                        .is_none_or(|e| e.code() == "native_task_interrupted")
-                    {
-                        first = Some(error);
-                    }
-                    batch.send_replace(true);
-                }
-                if execution
-                    && !turns.is_empty()
-                    && refill.is_none()
-                    && !*batch_cancelled.borrow()
-                    && !*parent.borrow()
-                    && !*self.stop.borrow()
-                {
-                    refill = Some(Box::pin(self.refill_when_available(
-                        task,
-                        owner,
-                        revision,
-                        batch_cancelled.clone(),
-                    )));
-                }
-            }
-            if stale.load(std::sync::atomic::Ordering::SeqCst)
-                && first
-                    .as_ref()
-                    .is_some_and(|e| e.code() == "native_task_interrupted")
-            {
-                first = None;
-            }
-            if let Some(error) = first {
-                return Err(error);
-            }
+            failed_through = self
+                .run_worker_batch(
+                    task,
+                    owner,
+                    cancelled.clone(),
+                    failed_through,
+                    execution,
+                    revision,
+                    assignments,
+                    None,
+                )
+                .await?;
         }
     }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_worker_batch(
+        &self,
+        task: &str,
+        owner: &OwnerEpoch,
+        cancelled: watch::Receiver<bool>,
+        mut failed_through: i64,
+        execution: bool,
+        revision: i64,
+        assignments: Vec<Value>,
+        mut coordinator_done: Option<watch::Receiver<bool>>,
+    ) -> CoreResult<i64> {
+        // Claimed workers of one batch run their turns concurrently, each with its own
+        // session, channel, write reservation and result. Local failures settle on
+        // their claim. System errors, a stale plan and cancellation stop the batch.
+        let (batch, batch_cancelled) = watch::channel(false);
+        let stale = std::sync::atomic::AtomicBool::new(false);
+        let order = Arc::new(WorkerLaunchOrder::default());
+        let turn = |assignment: Value| {
+            let ticket = order.push(
+                assignment["assignment_ref"].as_str().unwrap().into(),
+                self.host.capacity_changed.clone(),
+            );
+            let stop = batch_cancelled.clone();
+            let batch = &batch;
+            let stale = &stale;
+            async move {
+                if *stop.borrow() {
+                    return Ok(());
+                }
+                let result = self
+                    .run_assignment(task, owner, &assignment, stop, ticket)
+                    .await;
+                self.settle_batch_turn(task, revision, result, batch, stale)
+                    .await
+            }
+        };
+        let mut turns: FuturesUnordered<_> = assignments.into_iter().map(turn).collect();
+        let mut parent = cancelled.clone();
+        let mut first: Option<CoreError> = None;
+        let mut check_steering = execution;
+        let mut steering_read_busy = false;
+        let mut started_through = 0;
+        let mut live_steer = None;
+        let wake = self.wake.notified();
+        let dependency_changed = self.host.dependency_changed.notified();
+        tokio::pin!(wake, dependency_changed);
+        wake.as_mut().enable();
+        dependency_changed.as_mut().enable();
+        let mut obstacle_tick = tokio::time::interval(std::time::Duration::from_secs(1));
+        obstacle_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut rechecking = None;
+        let mut live_decision = None;
+        let mut live_handoff = None;
+        let mut live_peer = None;
+        let mut live_results = None;
+        let mut check_results = execution;
+        let mut last_results_attempt = 0;
+        let mut check_peer = execution;
+        let mut check_handoff = execution;
+        let mut refill: Option<futures::future::BoxFuture<'_, CoreResult<Vec<Value>>>> = None;
+        let mut service_stop = self.stop.subscribe();
+        let mut check_decision = true;
+        while !turns.is_empty()
+            || live_steer.is_some()
+            || live_decision.is_some()
+            || live_handoff.is_some()
+            || live_peer.is_some()
+            || live_results.is_some()
+            || refill.is_some()
+        {
+            if *parent.borrow() || *self.stop.borrow() {
+                batch.send_replace(true);
+            }
+            let coordinator_available = coordinator_done.as_ref().is_none_or(|done| *done.borrow());
+            if coordinator_available
+                && check_steering
+                && live_steer.is_none()
+                && live_decision.is_none()
+                && live_handoff.is_none()
+                && live_peer.is_none()
+                && live_results.is_none()
+                && !turns.is_empty()
+                && !*batch_cancelled.borrow()
+            {
+                check_steering = false;
+                steering_read_busy = false;
+                match self
+                    .active_steering_watermark(task, revision, failed_through)
+                    .await
+                {
+                    Ok(Some(at)) if at > failed_through => {
+                        started_through = at;
+                        live_steer = Some(Box::pin(self.steer_running(
+                            task,
+                            owner,
+                            batch_cancelled.clone(),
+                            failed_through,
+                            at,
+                        )));
+                    }
+                    Ok(_) => {}
+                    Err(error) if error.code() == "busy" => steering_read_busy = true,
+                    Err(error) => {
+                        eprintln!(
+                            "workspace-service: could not check active steering ({})",
+                            error.code()
+                        );
+                    }
+                }
+            }
+            if coordinator_available
+                && check_decision
+                && live_decision.is_none()
+                && live_steer.is_none()
+                && live_handoff.is_none()
+                && live_peer.is_none()
+                && live_results.is_none()
+                && !turns.is_empty()
+                && !*batch_cancelled.borrow()
+            {
+                check_decision = false;
+                live_decision = Some(Box::pin(self.serve_owner_decision(
+                    task,
+                    owner,
+                    batch_cancelled.clone(),
+                )));
+            }
+            if coordinator_available
+                && check_handoff
+                && execution
+                && live_handoff.is_none()
+                && live_decision.is_none()
+                && live_steer.is_none()
+                && live_peer.is_none()
+                && live_results.is_none()
+                && !*batch_cancelled.borrow()
+            {
+                check_handoff = false;
+                live_handoff = Some(Box::pin(self.serve_handoff(
+                    task,
+                    owner,
+                    batch_cancelled.clone(),
+                )));
+            }
+            if coordinator_available
+                && check_peer
+                && !turns.is_empty()
+                && live_peer.is_none()
+                && live_steer.is_none()
+                && live_decision.is_none()
+                && live_handoff.is_none()
+                && live_results.is_none()
+                && !*batch_cancelled.borrow()
+            {
+                check_peer = false;
+                live_peer = Some(Box::pin(self.serve_peer_coordination(
+                    task,
+                    owner,
+                    batch_cancelled.clone(),
+                )));
+            }
+            if coordinator_available
+                && check_results
+                && execution
+                && !turns.is_empty()
+                && !*batch_cancelled.borrow()
+                && live_steer.is_none()
+                && live_decision.is_none()
+                && live_handoff.is_none()
+                && live_peer.is_none()
+                && live_results.is_none()
+            {
+                check_results = false;
+                match self.worker_results(task, revision).await {
+                    Ok(Some(reports)) if reports.through > last_results_attempt => {
+                        last_results_attempt = reports.through;
+                        live_results = Some(Box::pin(self.serve_worker_results(
+                            task, owner, revision, reports, batch_cancelled.clone(),
+                        )));
+                    }
+                    Ok(_) => {}
+                    Err(error) if error.code() == "busy" => {}
+                    Err(error) => {
+                        eprintln!("workspace-service: could not read worker reports ({})", error.code());
+                    }
+                }
+            }
+            let result = tokio::select! {
+                biased;
+                Ok(()) = parent.changed(), if !*batch_cancelled.borrow() => continue,
+                Ok(()) = service_stop.changed(), if !*batch_cancelled.borrow() => continue,
+                _ = async { coordinator_done.as_mut().unwrap().changed().await },
+                    if !coordinator_available && !*batch_cancelled.borrow() => continue,
+                result = async { live_steer.as_mut().unwrap().await }, if live_steer.is_some() => {
+                    live_steer = None;
+                    check_steering = true;
+                    match result {
+                        Ok(TurnOutcome::SteeringConfirmed) => {}
+                        Ok(TurnOutcome::SteeringUnconfirmed | TurnOutcome::Ordinary) => {
+                            failed_through = started_through;
+                        }
+                        Err(error) => {
+                            failed_through = started_through;
+                            eprintln!("workspace-service: active steering did not settle ({})", error.code());
+                        }
+                    }
+                    Ok(())
+                },
+                result = async { live_decision.as_mut().unwrap().await }, if live_decision.is_some() => {
+                    live_decision = None;
+                    check_steering = true;
+                    if let Err(error) = result {
+                        eprintln!("workspace-service: owner decision did not settle ({})", error.code());
+                    }
+                    Ok(())
+                },
+                result = async { live_handoff.as_mut().unwrap().await }, if live_handoff.is_some() => {
+                    live_handoff = None;
+                    if let Err(error) = result {
+                        eprintln!("workspace-service: handoff did not settle ({})", error.code());
+                    }
+                    Ok(())
+                },
+                _ = async { live_peer.as_mut().unwrap().await }, if live_peer.is_some() => {
+                    live_peer = None;
+                    Ok(())
+                },
+                result = async { live_results.as_mut().unwrap().await }, if live_results.is_some() => {
+                    live_results = None;
+                    check_results = true;
+                    if let Err(error) = result {
+                        if matches!(error.code(), "worker_results_not_current" | "session_already_provisioned") {
+                            // Admission changed before launch. Recheck on the next
+                            // wake after owner steering or capacity has settled.
+                            last_results_attempt = 0;
+                            check_results = false;
+                        } else {
+                            eprintln!("workspace-service: worker report turn did not settle ({})", error.code());
+                        }
+                    }
+                    Ok(())
+                },
+                _ = &mut wake, if execution && !*batch_cancelled.borrow()
+                    && !turns.is_empty() && live_steer.is_none() => {
+                    wake.set(self.wake.notified());
+                    wake.as_mut().enable();
+                    check_steering = true;
+                    check_handoff = true;
+                    check_results = true;
+                    Ok(())
+                },
+                _ = &mut dependency_changed, if execution && !*batch_cancelled.borrow() => {
+                    dependency_changed.set(self.host.dependency_changed.notified());
+                    dependency_changed.as_mut().enable();
+                    check_handoff = true;
+                    Ok(())
+                },
+                _ = obstacle_tick.tick(), if !*batch_cancelled.borrow()
+                    && !turns.is_empty() && rechecking.is_none() => {
+                    if execution {
+                        rechecking = Some(Box::pin(self.recheck_obstacles(task)));
+                    }
+                    // Retry a rejected read admission, not an unconfirmed prompt.
+                    check_steering |= steering_read_busy;
+                    check_decision = true;
+                    check_handoff |= execution;
+                    check_peer |= execution;
+                    check_results |= execution;
+                    continue;
+                },
+                result = async { rechecking.as_mut().unwrap().await }, if rechecking.is_some() => {
+                    rechecking = None;
+                    if let Err(error) = result {
+                        // A probe/read failure cannot revoke unrelated worker turns.
+                        eprintln!("workspace-service: obstacle recheck did not settle ({})", error.code());
+                    }
+                    Ok(())
+                },
+                result = async { refill.as_mut().unwrap().await }, if refill.is_some() => {
+                    refill = None;
+                    match result {
+                        Ok(next) => {
+                            if !*parent.borrow() && !*batch_cancelled.borrow() && !*self.stop.borrow() {
+                                turns.extend(next.into_iter().map(turn));
+                            }
+                        }
+                        Err(error) => {
+                            first = Some(error);
+                            batch.send_replace(true);
+                        }
+                    }
+                    continue;
+                },
+                Some(result) = turns.next() => {
+                    check_decision = true;
+                    check_handoff = execution;
+                    check_results = execution;
+                    result
+                },
+            };
+            if let Err(error) = result {
+                if first
+                    .as_ref()
+                    .is_none_or(|e| e.code() == "native_task_interrupted")
+                {
+                    first = Some(error);
+                }
+                batch.send_replace(true);
+            }
+            if execution
+                && !turns.is_empty()
+                && refill.is_none()
+                && !*batch_cancelled.borrow()
+                && !*parent.borrow()
+                && !*self.stop.borrow()
+            {
+                refill = Some(Box::pin(self.refill_when_available(
+                    task,
+                    owner,
+                    revision,
+                    batch_cancelled.clone(),
+                )));
+            }
+        }
+        if stale.load(std::sync::atomic::Ordering::SeqCst)
+            && first
+                .as_ref()
+                .is_some_and(|e| e.code() == "native_task_interrupted")
+        {
+            first = None;
+        }
+        if let Some(error) = first {
+            return Err(error);
+        }
+        Ok(failed_through)
+    }
+
+    async fn worker_results(
+        &self,
+        task: &str,
+        revision: i64,
+    ) -> CoreResult<Option<cortex_core::lifecycle::worker_results::Batch>> {
+        let task = task.to_owned();
+        self.host.executor.read(move |db| {
+            cortex_core::lifecycle::worker_results::pending(db, &task, revision)
+        })?.await.map_err(|_| CoreError::Refused("native_host_closed"))?
+    }
+
+    async fn serve_worker_results(
+        &self,
+        task: &str,
+        owner: &OwnerEpoch,
+        revision: i64,
+        batch: cortex_core::lifecycle::worker_results::Batch,
+        cancelled: watch::Receiver<bool>,
+    ) -> CoreResult<()> {
+        let route = self.coordinator_route(task, None).await?;
+        let source = cortex_core::lifecycle::worker_results::source(batch.through);
+        let reports = json!({
+            "revision":revision,"source_request":source,"expected_plan":batch.plan_digest,"reports":batch.reports,
+        });
+        let prompt = format!(
+            "Read the new reports relevant to your next decision with read_report. Independent work continues. \
+             If these reports require a change to the remaining work, use steer_plan with targeted changes, the supplied \
+             source_request and expected_plan. Preserve applicable completed and running work and change only what the \
+             new evidence affects. If the current plan should continue while you wait for more evidence, end the turn \
+             without a mutation. Do not send a completion message.\n\nWorker reports (runtime facts):\n{reports}"
+        );
+        self.turn_once(
+            task,
+            owner,
+            SessionRole::WorkerResults { revision, after: batch.after, through: batch.through },
+            route,
+            &prompt,
+            cancelled,
+            None,
+        ).await?;
+        Ok(())
+    }
+
     async fn active_steering_watermark(
         &self,
         task: &str,
@@ -2530,7 +2820,11 @@ impl Runtime {
         prompt: &str,
         cancelled: watch::Receiver<bool>,
     ) -> CoreResult<Option<String>> {
-        let route = self.coordinator_route(task, None).await?;
+        let route = if request_key.starts_with("stop:") {
+            self.stored_coordinator_route(task, None).await?
+        } else {
+            self.coordinator_route(task, None).await?
+        };
         let turn = self
             .turn_once(
                 task,
@@ -2924,7 +3218,7 @@ impl Runtime {
              When the snapshot includes a confirmed scope reduction, submit a full amendment for unclaimed exclusions and preserve completed work. If excluded work is running, stop only that worker and bring the change to ordinary planning. When a scope reduction still needs confirmation, bring it to ordinary planning. Unclaimed excluded work can be cancelled with a full amendment that defers the outcome pending that confirmation. Leave independent work running. \
              Distinguish the scope of a diagnostic procedure from an observed access refusal. A prerequisite introduced by a worker needs independent grounds. \
              Keep unaffected work running. Do not claim worker instructions were applied from a queue receipt alone.",
-            cancelled, None, None, Some(input)).await
+            cancelled, None, None, Some(input), None).await
     }
 
     /// Close one worker turn of a batch. Every exit path, including a failed state read,
@@ -2951,7 +3245,7 @@ impl Runtime {
             Ok::<_, CoreError>(
                 self.host
                     .executor
-                    .write(move |db| cortex_core::lifecycle::domain::task_tx(db, &t))?
+                    .read_store(move |store| store.runtime_task_status(&t))?
                     .await
                     .map_err(|_| CoreError::Refused("native_host_closed"))??,
             )
@@ -3303,7 +3597,7 @@ impl Runtime {
                                 "NATIVE_WORKER_ROUTE_BLOCKED",
                                 probe,
                             )?;
-                            cortex_core::scheduler::retry::fail_parallel_claim_tx(
+                            cortex_core::scheduler::retry::retire_worker_claim_tx(
                                 db, &t, revision, &a, reason,
                             )
                         })?
@@ -3417,7 +3711,7 @@ impl Runtime {
                 }
             }
         }
-        // A degenerate worker turn is replaced by the ordinary lost-worker path.
+        // A degenerate turn has already recorded its ending for coordinator recovery.
         match result {
             Err(error) if error.code() == "native_turn_degenerate" => Ok(()),
             Err(error) if cortex_core::lifecycle::automatic::route_blocked(error.code()) => {
@@ -3433,7 +3727,7 @@ impl Runtime {
                         if !Self::current_worker_claim(db, &t, revision, &a)? {
                             return Ok(true);
                         }
-                        cortex_core::scheduler::retry::fail_parallel_claim_tx(
+                        cortex_core::scheduler::retry::retire_worker_claim_tx(
                             db, &t, revision, &a, reason,
                         )
                     })?
@@ -3473,11 +3767,9 @@ impl Runtime {
                 self.host
                     .executor
                     .write(move |db| {
-                        use cortex_core::lifecycle::{domain, event_tx};
+                        use cortex_core::lifecycle::event_tx;
                         cortex_core::ownership::check_tx(db, &t, &o)?;
-                        if domain::task_tx(db, &t)? != (cortex_core::TaskState::Executing, revision)
-                            || !Self::current_worker_claim(db, &t, revision, &a)?
-                        {
+                        if !Self::current_worker_claim(db, &t, revision, &a)? {
                             return Ok(());
                         }
                         event_tx(
@@ -3490,14 +3782,9 @@ impl Runtime {
                                 "budget":budget,
                             }),
                         )?;
-                        if cortex_core::scheduler::retry::fail_parallel_claim_tx(
+                        cortex_core::scheduler::retry::retire_worker_claim_tx(
                             db, &t, revision, &a, reason,
-                        )? {
-                            return Ok(());
-                        }
-                        if !domain::return_to_coordinator_tx(db, &t, reason)? {
-                            domain::stop_tx(db, &t, reason)?;
-                        }
+                        )?;
                         Ok(())
                     })?
                     .await
@@ -3692,6 +3979,33 @@ impl Runtime {
         merge_handoff: Option<String>,
         pull: Option<(String, String, Value)>,
     ) -> CoreResult<()> {
+        self.install_continuation(task, owner, prompt, route, merge_handoff, pull, None).await
+    }
+
+    /// Only driver-generated recovery text can be replaced by a delta. Explicit
+    /// owner input and Git handoffs always retain their own delivery contract.
+    pub(super) async fn continue_automatically(
+        self: &Arc<Self>,
+        task: String,
+        owner: OwnerEpoch,
+        prompt: String,
+        route: SessionRoute,
+    ) -> CoreResult<()> {
+        let prefix = prompt.len();
+        self.install_continuation(task, owner, prompt, route, None, None, Some(prefix)).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn install_continuation(
+        self: &Arc<Self>,
+        task: String,
+        owner: OwnerEpoch,
+        prompt: String,
+        route: SessionRoute,
+        merge_handoff: Option<String>,
+        pull: Option<(String, String, Value)>,
+        automatic_prefix: Option<usize>,
+    ) -> CoreResult<()> {
         let (cancel, cancelled) = watch::channel(false);
         let (done, finished) = watch::channel(false);
         if pull.is_some() {
@@ -3711,6 +4025,7 @@ impl Runtime {
                     route,
                     cancelled.clone(),
                     merge_handoff,
+                    automatic_prefix,
                 );
                 tokio::pin!(drive);
                 if let Some((_, _, merge)) = &pull {

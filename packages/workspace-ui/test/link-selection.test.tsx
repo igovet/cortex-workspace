@@ -88,6 +88,39 @@ function move(target: Element, clientX: number) {
   return target.dispatchEvent(new MouseEvent("mousemove", { bubbles: true, cancelable: true, buttons: 1, clientX }));
 }
 
+it("opens a workspace route on mouse release and preserves drag selection in its label", () => {
+  const go = vi.fn();
+  const root = document.body.appendChild(document.createElement("div"));
+  const unmount = render(() => <WsContext.Provider value={{go} as unknown as Ws}>
+    <A to="/task"><span>Active task</span></A>
+  </WsContext.Provider>, root);
+  const label = root.querySelector("span")!, text = label.firstChild!;
+  Object.defineProperty(document, "caretRangeFromPoint", { configurable: true, value: (x: number) => {
+    const range = document.createRange();
+    range.setStart(text, x < 20 ? 0 : 6);
+    return range;
+  } });
+  const stop = installLinkSelection(document, async () => true);
+  dispose = () => { stop(); unmount(); Reflect.deleteProperty(document, "caretRangeFromPoint"); };
+
+  pointer(label, "pointerdown", { clientX: 10 });
+  pointer(label, "pointerup", { clientX: 10 });
+  click(label);
+  expect(go).toHaveBeenCalledExactlyOnceWith("/task");
+
+  pointer(label, "pointerdown", { clientX: 10 });
+  expect(move(label, 30)).toBe(false);
+  pointer(label, "pointerup", { clientX: 30 });
+  expect(click(label)).toBe(false);
+  expect(String(document.getSelection())).toBe("Active");
+  expect(go).toHaveBeenCalledTimes(1);
+
+  pointer(label, "pointerdown", { clientX: 10 });
+  pointer(label, "pointerup", { clientX: 10 });
+  click(label);
+  expect(go).toHaveBeenCalledTimes(2);
+});
+
 it("selects forward and backward from a nested link label and swallows the drag release, even after collapsing", () => {
   document.body.innerHTML = '<p><a href="#path"><code>path.ts</code></a> after</p>';
   const link = document.querySelector("a")!, label = link.firstElementChild!, paragraph = link.parentElement!;

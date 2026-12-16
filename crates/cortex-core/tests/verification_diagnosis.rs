@@ -96,7 +96,7 @@ fn count(s: &Store, task: &str, kind: &str) -> i64 {
 }
 
 #[test]
-fn the_second_failure_of_one_scenario_assigns_a_diagnosis_before_the_fix() {
+fn repeated_failure_is_bound_to_coordinator_plan_without_inserting_a_worker() {
     let (_p, store, task) = start();
     store
         .write(|db| {
@@ -127,7 +127,7 @@ fn the_second_failure_of_one_scenario_assigns_a_diagnosis_before_the_fix() {
     assert_eq!(count(&store, &task, diagnosis::REQUIRED), 1);
     store
         .write(|db| {
-            assert!(diagnosis::open(db, &task)?.is_some());
+            let input = diagnosis::open(db, &task)?.unwrap();
             db.execute(
                 "UPDATE runtime_tasks SET state='PLANNING' WHERE task_id=?",
                 [&task],
@@ -147,18 +147,22 @@ fn the_second_failure_of_one_scenario_assigns_a_diagnosis_before_the_fix() {
             )?;
             let stored: Value = serde_json::from_str(&stored).unwrap();
             let tasks = stored["tasks"].as_array().unwrap();
-            assert_eq!(tasks[0]["id"], diagnosis::NODE);
-            assert_eq!(tasks[0]["read_only"], true);
-            let work = tasks.iter().find(|t| t["id"] == "work").unwrap();
-            assert_eq!(work["dependencies"][0], diagnosis::NODE);
+            assert_eq!(tasks.len(), 1);
+            assert_eq!(tasks[0]["id"], "work");
+            assert_eq!(tasks[0]["dependencies"], json!([]));
             let nodes: i64 = db.query_row(
                 "SELECT count(*) FROM runtime_nodes WHERE task_id=? AND revision=? AND node_id=?",
                 (&task, revision, diagnosis::NODE),
                 |r| r.get(0),
             )?;
-            assert_eq!(nodes, 1);
-            // The diagnosis is assigned: nothing is owed any more, and the scenario is
-            // diagnosed once even when it fails again.
+            assert_eq!(nodes, 0);
+            let binding: String = db.query_row(
+                "SELECT json_extract(payload_json,'$.repeated_verification_failure_events')
+                 FROM runtime_events WHERE task_id=? AND type='PLAN_ACCEPTED' ORDER BY id DESC LIMIT 1",
+                [&task],
+                |r| r.get(0),
+            )?;
+            assert_eq!(serde_json::from_str::<Value>(&binding)?, input["events"]);
             assert!(diagnosis::open(db, &task)?.is_none());
             let third = failed(
                 db,
@@ -172,7 +176,7 @@ fn the_second_failure_of_one_scenario_assigns_a_diagnosis_before_the_fix() {
             Ok(())
         })
         .unwrap();
-    assert_eq!(count(&store, &task, diagnosis::ASSIGNED), 1);
+    assert_eq!(count(&store, &task, "VERIFICATION_DIAGNOSIS_ASSIGNED"), 0);
 }
 
 #[test]

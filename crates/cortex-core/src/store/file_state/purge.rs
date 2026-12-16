@@ -10,7 +10,7 @@ use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
-    io::{self, ErrorKind, Write},
+    io::{ErrorKind, Write},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
@@ -138,16 +138,21 @@ fn unlink_journals(root: &Path, journals: &[Journal]) -> CoreResult<()> {
 
 /// Run under the exclusive access fence. The selected generation and journal
 /// identities decide what survived the switch, even when cleanup was partial.
-pub(in crate::store) fn finish(db: &Connection, root: &Path) -> CoreResult<()> {
-    reconcile(db, root, None)
+pub(in crate::store) fn finish(db: &Connection, root: &Path, project: &Path) -> CoreResult<()> {
+    reconcile(db, root, None, Some(project))
 }
 
 /// The replacement snapshot was fully verified under the same exclusive fences.
 pub(super) fn finish_verified(db: &Connection, root: &Path, verified: &str) -> CoreResult<()> {
-    reconcile(db, root, Some(verified))
+    reconcile(db, root, Some(verified), None)
 }
 
-fn reconcile(db: &Connection, root: &Path, verified: Option<&str>) -> CoreResult<()> {
+fn reconcile(
+    db: &Connection,
+    root: &Path,
+    verified: Option<&str>,
+    project: Option<&Path>,
+) -> CoreResult<()> {
     let path = root.join(PENDING);
     if !exists(&path)? {
         return remove_stage(root);
@@ -169,17 +174,16 @@ fn reconcile(db: &Connection, root: &Path, verified: Option<&str>) -> CoreResult
         return refuse("file_state_changed");
     }
     if verified != Some(selected.as_str()) {
-        // Opening the files only checks the published length. Read through
-        // the committed head to verify every digest and referenced segment
-        // before any destructive cleanup.
-        let initial = log::Cursor::default();
-        let changes = log::changes(root, &selected, &initial)?
-            .ok_or(CoreError::Refused("file_state_log_corrupt"))?;
-        changes.read(|payload| {
-            if let log::Payload::Snapshot(reader) = payload {
-                io::copy(reader, &mut io::sink())?;
+        // Validate the selected history and its checkout bindings before
+        // deleting the only other generation or unlinking any journals.
+        let project = project
+            .and_then(Path::to_str)
+            .ok_or(CoreError::Refused("invalid_project"))?;
+        super::rows::validate_project_has_tasks(root, &selected, project).map_err(|error| {
+            match error.code() {
+                "project_storage_mismatch" => error,
+                _ => CoreError::Refused("file_state_log_corrupt"),
             }
-            Ok(())
         })?;
     }
     remove_stage(root)?;
@@ -207,6 +211,8 @@ fn remove_stage(root: &Path) -> CoreResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    const SNAP: &[u8] = br#"{"snapshot":true,"tables":[],"sequences":null}"#;
+    const DELTA: &[u8] = br#"{"snapshot":false,"tables":[],"sequences":null}"#;
     use crate::store::journal::tests::Scratch;
 
     #[test]
@@ -215,7 +221,7 @@ mod tests {
         let scratch = Scratch::new();
         let root = &scratch.0;
         let old = uuid::Uuid::new_v4().simple().to_string();
-        log::create(root, &old, b"{}")?;
+        log::create(root, &old, SNAP)?;
         let db = Connection::open_in_memory()?;
         db.execute_batch("CREATE TABLE file_state_marker(singleton,generation)")?;
         db.execute("INSERT INTO file_state_marker VALUES (1,?)", [&old])?;
@@ -225,8 +231,8 @@ mod tests {
         migration::create(&journal)?.write_all(b"old body")?;
 
         let next = prepare(root, &old, std::slice::from_ref(&journal))?;
-        let mut cursor = log::create(root, &next, b"{}")?;
-        log::append_routed(root, &next, &mut cursor, Some("retained"), b"{}")?;
+        let mut cursor = log::create(root, &next, SNAP)?;
+        log::append_routed(root, &next, &mut cursor, Some("retained"), DELTA)?;
         log::mark_switch(root, &old)?;
         db.execute("UPDATE file_state_marker SET generation=?", [&next])?;
         let base = root.join("file-state");
@@ -234,14 +240,14 @@ mod tests {
         let selected_log = remaining.join("transactions.jsonl");
         let saved = fs::read(&selected_log)?;
         let mut damaged = saved.clone();
-        let payload = damaged.windows(2).position(|bytes| bytes == b"{}").unwrap();
-        damaged[payload + 1] = b']';
+        let payload = damaged.windows(2).position(|bytes| bytes == b"[]").unwrap();
+        damaged[payload + 1] = b'}';
         fs::write(&selected_log, damaged)?;
         let old_log = base.join(&old).join("transactions.jsonl");
         let prior = fs::read(&old_log)?;
         let marker = fs::read(root.join(PENDING))?;
         assert_eq!(
-            finish(&db, root).unwrap_err().code(),
+            finish(&db, root, root).unwrap_err().code(),
             "file_state_log_corrupt"
         );
         assert_eq!(fs::read(&old_log)?, prior);
@@ -252,13 +258,13 @@ mod tests {
         let segment = remaining.join(format!("task-{}.jsonl", crate::digest(b"retained")));
         let moved = root.join("retained-segment");
         fs::rename(&segment, &moved)?;
-        assert!(finish(&db, root).is_err());
+        assert!(finish(&db, root, root).is_err());
         assert_eq!(fs::read(&old_log)?, prior);
         assert_eq!(fs::read(&journal)?, b"old body");
         assert_eq!(fs::read(root.join(PENDING))?, marker);
 
         fs::rename(moved, segment)?;
-        finish(&db, root)?;
+        finish(&db, root, root)?;
         assert!(!base.join(old).exists());
         assert!(!journal.exists());
         assert!(!pending(root)?);
@@ -272,8 +278,8 @@ mod tests {
         let root = &scratch.0;
         let old = uuid::Uuid::new_v4().simple().to_string();
         let unrelated = uuid::Uuid::new_v4().simple().to_string();
-        log::create(root, &old, b"{}")?;
-        log::create(root, &unrelated, b"{}")?;
+        log::create(root, &old, SNAP)?;
+        log::create(root, &unrelated, SNAP)?;
         let base = root.join("file-state");
         let dir = root.join(JOURNALS);
         locks::private_directory(&dir, true)?;
@@ -288,16 +294,16 @@ mod tests {
         db.execute("INSERT INTO file_state_marker VALUES (1,?)", [&old])?;
 
         let unpublished = prepare(root, &old, &paths)?;
-        log::create(root, &unpublished, b"{}")?;
+        log::create(root, &unpublished, SNAP)?;
         log::mark_switch(root, &old)?;
-        finish(&db, root)?;
+        finish(&db, root, root)?;
         assert!(!base.join(unpublished).exists());
         assert!(!base.join(&old).join("switch").exists());
         assert!(paths.iter().all(|path| path.exists()));
         assert!(!pending(root)?);
 
         let next = prepare(root, &old, &paths)?;
-        log::create(root, &next, b"{}")?;
+        log::create(root, &next, SNAP)?;
         log::mark_switch(root, &old)?;
         db.execute("UPDATE file_state_marker SET generation=?", [&next])?;
         let retired = base.join(format!(".{old}.retired"));
@@ -306,8 +312,8 @@ mod tests {
         fs::remove_file(&paths[0])?;
         fs::rename(&paths[1], dir.join("former-body"))?;
         migration::create(&paths[1])?.write_all(b"unrelated body")?;
-        finish(&db, root)?;
-        finish(&db, root)?;
+        finish(&db, root, root)?;
+        finish(&db, root, root)?;
         assert!(!retired.exists());
         assert!(base.join(next).exists());
         assert!(base.join(unrelated).exists());

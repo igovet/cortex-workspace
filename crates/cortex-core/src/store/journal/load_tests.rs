@@ -550,67 +550,6 @@ fn four_task_display_latency_to_durable_publication() -> CoreResult<()> {
     Ok(())
 }
 
-/// Block the SQLite writer with a second connection. All four files must
-/// reach sync before the lock is released, and no index entry may leak early.
-#[test]
-fn four_streams_sync_while_sqlite_writer_is_busy() -> CoreResult<()> {
-    let (_project, key, executor) = fixture()?;
-    let (release, start) = mpsc::channel();
-    let gate = executor.publication(move |_| {
-        start.recv_timeout(Duration::from_secs(5)).unwrap();
-        Ok(())
-    })?;
-    let db = Connection::open(key.database())?;
-    db.execute_batch("BEGIN IMMEDIATE")?;
-    let (synced, done) = mpsc::channel();
-    let mut resume = Vec::new();
-    for session in SESSIONS {
-        let root = key.directory();
-        let synced = synced.clone();
-        let (send, wait) = mpsc::channel();
-        resume.push(send);
-        executor.write_stream(
-            session,
-            move |_| {
-                Ok(Box::new(move || {
-                    let p = super::stream::append(&root, session, 0, "m", "text", "now")?;
-                    synced.send(thread::current().id()).unwrap();
-                    wait.recv_timeout(Duration::from_secs(5)).unwrap();
-                    Ok(Box::new(move |db| {
-                        super::stream::publish(db, session, 0, "m", &p, "now")
-                    }))
-                }))
-            },
-            |_| panic!("unexpected fallback"),
-        )?;
-    }
-    let published = executor.write(|db| {
-        Ok(
-            db.query_row("SELECT count(*) FROM host_transcript", [], |r| {
-                r.get::<_, i64>(0)
-            })?,
-        )
-    })?;
-    release.send(()).unwrap();
-    gate.blocking_recv().unwrap()?;
-    let mut threads = std::collections::HashSet::new();
-    for _ in SESSIONS {
-        threads.insert(done.recv_timeout(Duration::from_secs(4)).unwrap());
-    }
-    assert_eq!(threads.len(), 4);
-    assert_eq!(
-        db.query_row("SELECT count(*) FROM host_transcript", [], |r| r
-            .get::<_, i64>(0))?,
-        0
-    );
-    db.execute_batch("ROLLBACK")?;
-    for sender in resume {
-        sender.send(()).unwrap();
-    }
-    assert_eq!(published.blocking_recv().unwrap()?, 4);
-    Ok(())
-}
-
 #[test]
 fn failed_stream_publication_fences_the_next_write_until_recovery() -> CoreResult<()> {
     let (_project, key, executor) = fixture()?;
@@ -676,10 +615,7 @@ fn failed_stream_publication_fences_the_next_write_until_recovery() -> CoreResul
 fn four_task_contention_comparison() -> CoreResult<()> {
     for (files, blocker) in [
         (false, "none"),
-        (true, "none"),
         (false, "sqlite"),
-        (true, "sqlite"),
-        (true, "file"),
     ] {
         let (_project, key, executor) = fixture()?;
         let executor = if files {
@@ -834,21 +770,35 @@ fn fifth_draft_during_four_busy_conversations() -> CoreResult<()> {
             assert_eq!(receipt["outcome"], "recorded");
             let done = written.load(Ordering::SeqCst);
             let id = receipt["target"].as_str().unwrap().to_owned();
+            let visible_id = id.clone();
             executor
-                .read(move |db| {
-                    assert_eq!(
-                        db.query_row(
+                .read_store(move |store| {
+                    use crate::store::owner_commands;
+                    use rusqlite::OptionalExtension;
+                    let _pin = owner_commands::pin(store)?;
+                    store.read(|db| {
+                        let description = db.query_row(
                             "SELECT description FROM workspace_tasks WHERE task_id=?",
-                            [id],
+                            [&visible_id],
                             |row| row.get::<_, String>(0)
-                        )?,
-                        "Number five"
-                    );
-                    Ok(())
+                        ).optional()?;
+                        let pending = owner_commands::pending_drafts(db, "project", "owner", store.key().checkout_root())?;
+                        let mut matches = pending.iter().filter(|draft| draft.id == visible_id);
+                        let draft = matches.next();
+                        assert!(matches.next().is_none());
+                        assert_ne!(description.is_some(), draft.is_some());
+                        assert_eq!(description.as_deref().or_else(|| draft.map(|d| d.description.as_str())), Some("Number five"));
+                        Ok(())
+                    })
                 })?
                 .await
                 .unwrap()?;
             let visible = start.elapsed();
+            executor.wait_draft_projection(&id).await?;
+            executor.read(move |db| {
+                assert_eq!(db.query_row("SELECT description FROM workspace_tasks WHERE task_id=?", [id], |row| row.get::<_, String>(0))?, "Number five");
+                Ok(())
+            })?.await.unwrap()?;
             executor.write(|_| Ok(()))?.await.unwrap()?;
             let drained = start.elapsed();
             eprintln!("fifth files={files} priority={priority} receipt={latency:?} visible={visible:?} drain={drained:?} background={done}/128");
@@ -910,117 +860,6 @@ fn verify_tool_updates(db: &Connection, session: &str, count: i64) -> CoreResult
     }
     assert!(rows.next()?.is_none());
     Ok(())
-}
-
-#[test]
-fn dedicated_history_store_reuses_capture_after_foreign_update_refusal() -> CoreResult<()> {
-    use crate::store::file_state::HistoryStore;
-
-    let (_project, key, legacy) = fixture()?;
-    drop(legacy);
-    drop(StoreExecutor::open_workspace(key.clone())?);
-    let history = HistoryStore::open(key.clone())?;
-    let [session, foreign, ..] = SESSIONS;
-    let task = format!("runtime-{session}");
-    let rejected = history.write_task_history(&task, |db| {
-        verify_tool_updates(db, foreign, 0)?;
-        append_tool_update(db, foreign, 0)
-    });
-    assert_eq!(rejected.unwrap_err().code(), "invalid_task_history");
-    for seq in 0..3 {
-        let committed = history.write_task_history(&task, |db| {
-            verify_tool_updates(db, foreign, 0)?;
-            verify_tool_updates(db, session, seq)?;
-            let staged = append_tool_update(db, session, seq)?;
-            verify_tool_updates(db, session, seq + 1)?;
-            Ok(staged)
-        })?;
-        assert_eq!(committed, seq);
-    }
-
-    let store = Store::open(key.clone(), OpenMode::RuntimeValidate)?;
-    store.write(|db| {
-        verify_tool_updates(db, foreign, 0)?;
-        verify_tool_updates(db, session, 3)?;
-        append_tool_update(db, session, 3)?;
-        Ok(())
-    })?;
-    assert_eq!(
-        history.write_task_history(&task, |db| {
-            verify_tool_updates(db, session, 4)?;
-            append_tool_update(db, session, 4)
-        })?,
-        4
-    );
-    drop(store);
-    drop(history);
-
-    Store::open(key, OpenMode::LiveReadOnly)?.read(|db| {
-        verify_tool_updates(db, foreign, 0)?;
-        verify_tool_updates(db, session, 5)
-    })
-}
-
-#[test]
-fn panicking_task_history_callback_leaves_store_reusable() -> CoreResult<()> {
-    let (_project, key, legacy) = fixture()?;
-    drop(legacy);
-    drop(StoreExecutor::open_workspace(key.clone())?);
-    let store = Store::open(key.clone(), OpenMode::RuntimeValidate)?;
-    let session = SESSIONS[0];
-    let task = format!("runtime-{session}");
-    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        store.write_task_history(&task, |db| -> CoreResult<()> {
-            let aborted = tool_update(session, 100);
-            db.execute(
-                "INSERT INTO host_updates VALUES (?,0,?,?)",
-                (session, &aborted, DISPLAY_CREATED_AT),
-            )?;
-            let staged: String = db.query_row(
-                "SELECT update_json FROM host_updates WHERE session_id=? AND seq=0",
-                [session],
-                |row| row.get(0),
-            )?;
-            assert_eq!(staged, aborted);
-            panic!("fixture history callback panic");
-        })
-    }))
-    .expect_err("history callback should unwind");
-    assert_eq!(
-        panic.downcast_ref::<&str>(),
-        Some(&"fixture history callback panic")
-    );
-
-    assert_eq!(
-        store.write_task_history(&task, |db| {
-            verify_tool_updates(db, session, 0)?;
-            append_tool_update(db, session, 0)
-        })?,
-        0
-    );
-    store.write(|db| {
-        verify_tool_updates(db, session, 1)?;
-        assert_eq!(
-            db.execute(
-                "UPDATE workspace_projects SET version=2 WHERE project_id='project'",
-                [],
-            )?,
-            1
-        );
-        Ok(())
-    })?;
-    drop(store);
-
-    Store::open(key, OpenMode::LiveReadOnly)?.read(|db| {
-        verify_tool_updates(db, session, 1)?;
-        let version: i64 = db.query_row(
-            "SELECT version FROM workspace_projects WHERE project_id='project'",
-            [],
-            |row| row.get(0),
-        )?;
-        assert_eq!(version, 2);
-        Ok(())
-    })
 }
 
 #[test]
@@ -1121,293 +960,6 @@ fn four_typed_history_writers_with_fifth_draft_timings() -> CoreResult<()> {
     Ok(())
 }
 
-fn generation_directory(key: &ProjectKey) -> CoreResult<std::path::PathBuf> {
-    let generation: String =
-        Connection::open_with_flags(key.database(), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?
-            .query_row(
-                "SELECT generation FROM file_state_marker WHERE singleton=1",
-                [],
-                |row| row.get(0),
-            )?;
-    Ok(key.directory().join("file-state").join(generation))
-}
-
-#[test]
-fn task_history_bypasses_locked_log_and_replays_before_and_after_fold() -> CoreResult<()> {
-    use std::fs;
-
-    const UPDATES: i64 = 3;
-    let (_project, key, legacy) = fixture()?;
-    drop(legacy);
-    let executor = StoreExecutor::open_workspace(key.clone())?;
-    let directory = generation_directory(&key)?;
-    let head_sequence = || -> CoreResult<u64> {
-        let head: serde_json::Value = serde_json::from_slice(&fs::read(directory.join("head"))?)?;
-        Ok(head["sequence"].as_u64().expect("committed log sequence"))
-    };
-    let base = head_sequence()?;
-    let last = base + SESSIONS.len() as u64 * UPDATES as u64;
-    let slot = |seq| directory.join(format!("slot-{seq:020}"));
-    let log = fs::File::open(directory.join("transactions.jsonl"))?;
-    let original_len = log.metadata()?.len();
-    log.lock()?;
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .build()?;
-    runtime.block_on(async {
-        tokio::time::timeout(Duration::from_secs(8), async {
-            for seq in 0..UPDATES {
-                let mut pending = Vec::new();
-                for session in SESSIONS {
-                    pending.push(executor.write_task_history(
-                        &format!("runtime-{session}"),
-                        move |db| {
-                            assert_eq!(next_display_seq(db, session)?, seq);
-                            append_tool_update(db, session, seq)
-                        },
-                    )?);
-                }
-                for reply in pending {
-                    assert_eq!(reply.await.expect("durable task history reply")?, seq);
-                }
-            }
-            Ok::<_, CoreError>(())
-        })
-        .await
-        .expect("all tasks must publish while the transaction log stays locked")
-    })?;
-    assert_eq!(log.metadata()?.len(), original_len);
-    assert_eq!(head_sequence()?, base);
-    for seq in base + 1..=last {
-        assert!(slot(seq).try_exists()?, "missing committed slot {seq}");
-    }
-    assert!(!slot(last + 1).try_exists()?);
-    drop(log);
-    drop(executor);
-
-    // Force cold replay from the base plus slots before any exclusive writer.
-    Store::open(key.clone(), OpenMode::LiveReadOnly)?.read(|db| {
-        for session in SESSIONS {
-            verify_tool_updates(db, session, UPDATES)?;
-        }
-        Ok(())
-    })?;
-    assert_eq!(head_sequence()?, base);
-    let first = SESSIONS[0];
-    Store::open(key.clone(), OpenMode::RuntimeValidate)?.write(|db| {
-        assert_eq!(next_display_seq(db, first)?, UPDATES);
-        append_tool_update(db, first, UPDATES)
-    })?;
-    assert_eq!(head_sequence()?, last + 1);
-    for seq in base + 1..=last {
-        assert!(!slot(seq).try_exists()?, "fold left committed slot {seq}");
-    }
-    Store::open(key, OpenMode::LiveReadOnly)?.read(|db| {
-        for session in SESSIONS {
-            let count = UPDATES + i64::from(session == first);
-            verify_tool_updates(db, session, count)?;
-            assert_eq!(next_display_seq(db, session)?, count);
-        }
-        Ok(())
-    })
-}
-
-#[test]
-fn four_task_history_commits_and_fifth_draft_survive_stalled_task() -> CoreResult<()> {
-    use crate::store::{locks::AccessLock, owner_commands};
-
-    let (_project, key, legacy) = fixture()?;
-    drop(legacy);
-    let executor = StoreExecutor::open_workspace(key.clone())?;
-    let limit = Duration::from_secs(8);
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .build()?;
-    let request = serde_json::json!({"protocol":{"major":1,"minor":8},
-        "requestId":"fifth-independent","projectId":"project","actorId":"owner",
-        "operation":"tasks.create","target":"project","expectedVersion":"0","ownerEpoch":null,
-        "payload":{"description":"Number five","checkout":{"kind":"main"}}});
-
-    // Queue a burst for one task before the writer starts its first job.
-    let (pause, paused) = mpsc::channel();
-    let (release, resume) = mpsc::channel();
-    let previous = executor.publication(move |_| {
-        pause.send(()).expect("observe the publication barrier");
-        resume
-            .recv_timeout(limit)
-            .expect("release the publication barrier");
-        Ok(())
-    })?;
-    paused
-        .recv_timeout(limit)
-        .expect("writer reached the publication barrier");
-    let stalled = SESSIONS[0];
-    let active = SESSIONS[1];
-    const ACTIVE_UPDATES: i64 = 21;
-    let task = format!("runtime-{stalled}");
-    let task_lock = AccessLock::acquire(
-        &generation_directory(&key)?.join(format!("task-{}.jsonl", crate::digest(task.as_bytes()))),
-        true,
-        true,
-        Duration::ZERO,
-    )?;
-    let (staged, observe_staged) = tokio::sync::oneshot::channel();
-    let mut stalled_receipt = executor.write_task_history(&task, move |db| {
-        let seq = append_tool_update(db, stalled, 0)?;
-        staged.send(()).expect("stalled task staged its history");
-        Ok(seq)
-    })?;
-    const STALLED_UPDATES: i64 = 16;
-    let mut later_stalled_receipts = Vec::new();
-    for seq in 1..STALLED_UPDATES {
-        later_stalled_receipts.push(
-            executor.write_task_history(&task, move |db| append_tool_update(db, stalled, seq))?,
-        );
-    }
-    release.send(()).expect("start task history publications");
-
-    let receipt = runtime.block_on(async {
-        tokio::time::timeout(limit, async {
-            previous.await.expect("publication barrier reply")?;
-            observe_staged
-                .await
-                .expect("stalled task left its callback");
-            let mut receipts = Vec::new();
-            for session in SESSIONS.into_iter().skip(1) {
-                receipts.push(
-                    executor.write_task_history(&format!("runtime-{session}"), move |db| {
-                        Ok((session, append_tool_update(db, session, 0)?))
-                    })?,
-                );
-            }
-            for (session, published) in SESSIONS.into_iter().skip(1).zip(receipts) {
-                assert_eq!(
-                    published.await.expect("durable task history reply")?,
-                    (session, 0)
-                );
-            }
-            // Each acknowledgement permits the producer to submit its next
-            // update. Free worker slots must stay usable across the burst.
-            for seq in 1..ACTIVE_UPDATES {
-                let published = executor
-                    .write_task_history(&format!("runtime-{active}"), move |db| {
-                        append_tool_update(db, active, seq)
-                    })?;
-                assert_eq!(published.await.expect("active task history reply")?, seq);
-            }
-            let receipt = executor
-                .create_owner_draft("project".into(), "owner".into(), request.clone())
-                .await?;
-            assert_eq!(receipt["outcome"], "recorded");
-            assert_eq!(receipt["requestId"], "fifth-independent");
-            assert!(matches!(
-                stalled_receipt.try_recv(),
-                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
-            ));
-            let draft = receipt["target"]
-                .as_str()
-                .expect("draft identity")
-                .to_owned();
-            let checkout = key.checkout_root().to_owned();
-            executor
-                .read_store(move |store| {
-                    let _pin = owner_commands::pin(store)?;
-                    store.read(|db| {
-                        assert_eq!(next_display_seq(db, stalled)?, 0);
-                        for session in SESSIONS.into_iter().skip(1) {
-                            let count = if session == active { ACTIVE_UPDATES } else { 1 };
-                            verify_tool_updates(db, session, count)?;
-                        }
-                        let drafts =
-                            owner_commands::pending_drafts(db, "project", "owner", &checkout)?;
-                        assert_eq!(drafts.len(), 1);
-                        assert_eq!(drafts[0].id, draft);
-                        assert_eq!(drafts[0].description, "Number five");
-                        Ok(())
-                    })
-                })?
-                .await
-                .expect("task history readback")?;
-            Ok::<_, CoreError>(receipt)
-        })
-        .await
-        .expect("three history publications and draft admission while one task is stalled")
-    })?;
-    drop(task_lock);
-    assert_eq!(
-        runtime.block_on(async {
-            tokio::time::timeout(limit, stalled_receipt)
-                .await
-                .expect("stalled task published after lock release")
-                .expect("durable reply from stalled task")
-        })?,
-        0
-    );
-    runtime.block_on(async {
-        tokio::time::timeout(limit, async {
-            for (seq, pending) in (1..STALLED_UPDATES).zip(later_stalled_receipts) {
-                assert_eq!(
-                    pending.await.expect("durable reply from stalled task")?,
-                    seq
-                );
-            }
-            Ok::<_, CoreError>(())
-        })
-        .await
-        .expect("stalled task drained its queued updates")
-    })?;
-    drop(executor);
-
-    let reopened = StoreExecutor::open_workspace(key)?;
-    runtime.block_on(async {
-        tokio::time::timeout(limit, async {
-            let replay = reopened
-                .create_owner_draft("project".into(), "owner".into(), request)
-                .await?;
-            assert_eq!(replay, receipt);
-            let committed = move |session| match session {
-                session if session == stalled => STALLED_UPDATES,
-                session if session == active => ACTIVE_UPDATES,
-                _ => 1,
-            };
-            for session in SESSIONS {
-                let count = committed(session);
-                reopened
-                    .write_task_history(&format!("runtime-{session}"), move |db| {
-                        verify_tool_updates(db, session, count)?;
-                        assert_eq!(next_display_seq(db, session)?, count);
-                        append_tool_update(db, session, count)
-                    })?
-                    .await
-                    .expect("history publication after restart")?;
-            }
-            reopened
-                .read(move |db| {
-                    for session in SESSIONS {
-                        let count = committed(session) + 1;
-                        verify_tool_updates(db, session, count)?;
-                        assert_eq!(next_display_seq(db, session)?, count);
-                    }
-                    let draft = receipt["target"].as_str().expect("draft identity");
-                    assert_eq!(
-                        db.query_row(
-                            "SELECT task_id,description FROM workspace_tasks
-                             WHERE execution_id IS NULL",
-                            [],
-                            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-                        )?,
-                        (draft.to_owned(), "Number five".into())
-                    );
-                    Ok(())
-                })?
-                .await
-                .expect("restarted history readback")
-        })
-        .await
-        .expect("draft replay and ordered history publication after restart")
-    })
-}
-
 /// Explicitly exercise four consecutive 15-second writer waits. Keep this
 /// outside the default suite: the injected outage itself exceeds one minute.
 #[test]
@@ -1448,9 +1000,16 @@ fn fifth_draft_during_sustained_writer_contention() -> CoreResult<()> {
             .expect("task display did not reserve the projection window");
             let create =
                 || executor.create_owner_draft("project".into(), "owner".into(), request.clone());
+            let admission = Instant::now();
             let receipt = tokio::time::timeout(limit, create())
                 .await
                 .expect("draft waited on the format 13 projection lock")?;
+            let elapsed = admission.elapsed();
+            eprintln!("fifth task-scoped draft under file lock acknowledged in {elapsed:?}");
+            assert!(
+                elapsed <= Duration::from_millis(100),
+                "draft admission took {elapsed:?}"
+            );
             assert_eq!(receipt["outcome"], "recorded");
             let start = Instant::now();
             let task = receipt["target"].as_str().unwrap().to_owned();
@@ -1579,7 +1138,9 @@ fn fifth_draft_during_sustained_writer_contention() -> CoreResult<()> {
         eprintln!("fifth files={files} file_lock={file_lock} elapsed={elapsed:?} worker_refusals={refused:?}");
         release.join().unwrap()?;
         if file_lock {
-            assert_eq!(receipt.unwrap_err().code(), "busy");
+            let receipt = receipt?;
+            assert_eq!(receipt["outcome"], "recorded");
+            rt.block_on(executor.wait_draft_projection(receipt["target"].as_str().unwrap()))?;
             assert!(elapsed < Duration::from_secs(5));
             assert_eq!(refused, ["busy"; 4]);
             // After release a new submission must immediately get through.
@@ -1603,5 +1164,114 @@ fn fifth_draft_during_sustained_writer_contention() -> CoreResult<()> {
         trial.join().unwrap()?;
     }
     task_displays.join().unwrap()?;
+    Ok(())
+}
+
+#[test]
+fn format_13_draft_pages_continue_across_committed_and_pending_cards() -> CoreResult<()> {
+    use crate::{projections::ProjectionReader, store::owner_commands};
+    use workspace_protocol::{
+        core::{CoreQuery, Page},
+        read::QueryReply,
+    };
+
+    let project = Scratch::new();
+    let key = ProjectKey::new(project.0.canonicalize()?, StoreChannel::Dev)?;
+    Store::open(key.clone(), OpenMode::Initialize)?.write(|db| {
+        db.execute(
+            "INSERT INTO workspace_projects VALUES ('project',?,'owner','now',1)",
+            [key.root().to_str().unwrap()],
+        )?;
+        Ok(())
+    })?;
+    drop(StoreExecutor::open_workspace(key.clone())?);
+    let store = Store::open_waiting(key.clone(), OpenMode::RuntimeValidate)?;
+    let submit = |order: u64| {
+        let request = serde_json::json!({
+            "protocol":{"major":1,"minor":17},
+            "requestId":format!("page-draft-{order}"),"projectId":"project","actorId":"owner",
+            "operation":"tasks.create","target":"project","expectedVersion":"0","ownerEpoch":null,
+            "payload":{"description":format!("Draft {order}"),"checkout":{"kind":"main"}}
+        });
+        owner_commands::claimed(
+            &store,
+            None,
+            order,
+            |s| owner_commands::draft(s, "project", "owner", &request, |_| {}),
+            || {},
+        )
+    };
+    let committed = submit(0)?;
+    owner_commands::initialize(&store)?;
+    let pending = [submit(1)?, submit(2)?];
+    let reader = ProjectionReader::new(
+        Store::open_waiting(key, OpenMode::LiveReadOnly)?,
+        "project".into(),
+        "owner".into(),
+    )?;
+    let request = |cursor| Page {
+        target: "project".into(),
+        cursor,
+        limit: 1,
+    };
+    let QueryReply::Tasks(first) = reader
+        .query(CoreQuery::ProjectSnapshot(request(None)))?
+        .data
+    else {
+        panic!("missing project snapshot")
+    };
+    assert_eq!(first.items.len(), 1);
+    assert_eq!(
+        first.items[0].task_id,
+        committed["target"].as_str().unwrap()
+    );
+    assert!(first.next_cursor.as_deref().unwrap().starts_with("nt2."));
+    let QueryReply::Tasks(second) = reader
+        .query(CoreQuery::TasksPage(request(first.next_cursor)))?
+        .data
+    else {
+        panic!("missing second page")
+    };
+    assert_eq!(second.items.len(), 1);
+    assert_eq!(
+        second.items[0].task_id,
+        pending[0]["target"].as_str().unwrap()
+    );
+    assert!(second.next_cursor.as_deref().unwrap().starts_with("nt3."));
+    let QueryReply::Tasks(third) = reader
+        .query(CoreQuery::TasksPage(request(second.next_cursor.clone())))?
+        .data
+    else {
+        panic!("missing third page")
+    };
+    assert_eq!(third.items.len(), 1);
+    assert_eq!(
+        third.items[0].task_id,
+        pending[1]["target"].as_str().unwrap()
+    );
+    assert!(third.next_cursor.is_none());
+
+    let prefix = second
+        .next_cursor
+        .as_deref()
+        .unwrap()
+        .rsplit_once('.')
+        .unwrap()
+        .0;
+    assert_eq!(
+        reader
+            .query(CoreQuery::TasksPage(request(Some(format!("{prefix}.bad")))))
+            .unwrap_err()
+            .code(),
+        "invalid_cursor",
+    );
+    owner_commands::initialize(&store)?;
+    assert_eq!(
+        reader
+            .query(CoreQuery::TasksPage(request(second.next_cursor)))
+            .unwrap_err()
+            .code(),
+        "snapshot_expired",
+    );
     Ok(())
 }

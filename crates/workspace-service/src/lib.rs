@@ -991,7 +991,7 @@ impl Service {
         );
     }
     async fn activate_inner(&self, id: &str, engine_proc: &Path) -> io::Result<Value> {
-        self.start_runtime(id, engine_proc, false).await
+        Box::pin(self.start_runtime(id, engine_proc, false)).await
     }
     async fn start_runtime(
         &self,
@@ -1105,13 +1105,13 @@ impl Service {
                 Ok(mut runtime) => {
                     runtime.workspace_updates = Some(self.events.clone());
                     let runtime = Arc::new(runtime);
-                    match runtime.recover_from(engine_proc).await {
+                    match Box::pin(runtime.recover_from(engine_proc)).await {
                         // An answered stop question whose relaunch a restart interrupted
                         // is resumed, never left in RECOVERING. A failure to relaunch
                         // leaves an explicit, stoppable task, not a failed project.
                         Ok(()) => {
                             let _ = runtime.recover_pull_resolution(id).await;
-                            let _ = runtime.continue_owed_tasks().await;
+                            let _ = Box::pin(runtime.continue_owed_tasks()).await;
                             Ok(runtime)
                         }
                         Err(error) => Err(local::core_failure(error)),
@@ -1527,6 +1527,7 @@ impl Service {
         Ok(())
     }
     pub async fn serve(self: Arc<Self>) -> io::Result<()> {
+        let _cpu_sampler = native_resources::start_cpu_sampling();
         self.serve_with_retention_clock(SystemTime::now).await
     }
 
@@ -1759,10 +1760,11 @@ impl Service {
                             closed?;
                             return Ok(());
                         }
-                        result = self.dispatch(&request.method, request.params) => result,
+                        result = Box::pin(self.dispatch(&request.method, request.params)) => result,
                     }
                 }
-                _ => self.dispatch(&request.method, request.params).await,
+                // Keep the largest RPC future out of every connection frame.
+                _ => Box::pin(self.dispatch(&request.method, request.params)).await,
             };
             if stopping && result.is_ok() && !self.stopping.swap(true, Ordering::SeqCst) {
                 // Shutdown belongs to the service, even if the requester disappears

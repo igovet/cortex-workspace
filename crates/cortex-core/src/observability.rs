@@ -127,7 +127,7 @@ fn elapsed(start: &str, end: &str) -> Option<u64> {
     (end >= start).then(|| (end - start).num_milliseconds() as u64)
 }
 
-fn derived(
+pub(crate) fn derived(
     category: &str,
     outcome: &str,
     begin: (String, String),
@@ -221,6 +221,22 @@ fn task_timings_tx(db: &Connection, task: &str) -> CoreResult<TaskTimings> {
     worker_intervals(db, task, &mut intervals)?;
     handoff_intervals(db, task, &mut intervals)?;
     early_handoff_intervals(db, task, &mut intervals)?;
+    Ok(finish_timings(
+        task,
+        state,
+        claims,
+        review_cycles_by_risk(db, task)?,
+        intervals,
+    ))
+}
+
+pub(crate) fn finish_timings(
+    task: &str,
+    state: String,
+    claims: BTreeMap<String, Option<(String, i64)>>,
+    review_cycles_by_risk: BTreeMap<String, u64>,
+    mut intervals: Vec<Timing>,
+) -> TaskTimings {
     intervals.sort_by(|a, b| (&a.ended_at, &a.source).cmp(&(&b.ended_at, &b.source)));
     let mut totals = BTreeMap::<String, u64>::new();
     for interval in &mut intervals {
@@ -233,13 +249,13 @@ fn task_timings_tx(db: &Connection, task: &str) -> CoreResult<TaskTimings> {
         let total = totals.entry(interval.category.clone()).or_default();
         *total = total.saturating_add(interval.duration_ms);
     }
-    Ok(TaskTimings {
+    TaskTimings {
         task_id: task.into(),
         state,
         phase_totals_ms: totals,
-        review_cycles_by_risk: review_cycles_by_risk(db, task)?,
+        review_cycles_by_risk,
         intervals,
-    })
+    }
 }
 
 fn review_cycles_by_risk(db: &Connection, task: &str) -> CoreResult<BTreeMap<String, u64>> {

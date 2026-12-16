@@ -14,6 +14,7 @@ fn format11_requires_migration_on_reads_and_writes_verified_private_backup() {
     let s = p.open();
     TaskMachine::new(&s).create("t", "goal", "owner").unwrap();
     drop(s);
+    make_format12(&p.key().database());
     let db = Connection::open(p.key().database()).unwrap();
     db.execute_batch("PRAGMA user_version=11; CREATE TABLE hook_events(id TEXT); INSERT INTO hook_events VALUES ('retired');").unwrap();
     drop(db);
@@ -69,6 +70,7 @@ fn format11_requires_migration_on_reads_and_writes_verified_private_backup() {
 fn migration_failure_rolls_back_schema_and_retains_backup() {
     let p = Project::new();
     drop(p.open());
+    make_format12(&p.key().database());
     let db = Connection::open(p.key().database()).unwrap();
     db.execute_batch("PRAGMA user_version=11; CREATE TRIGGER fail_migration BEFORE INSERT ON format_history BEGIN SELECT RAISE(ABORT,'injected'); END;").unwrap();
     drop(db);
@@ -136,10 +138,19 @@ fn columns(db: &Connection, table: &str) -> Vec<String> {
 fn rows(db: &Connection, table: &str, columns: &[String]) -> Vec<Vec<Value>> {
     let quote = |name: &str| format!("\"{}\"", name.replace('"', "\"\""));
     let projection = columns.iter().map(|name| quote(name)).collect::<Vec<_>>();
+    // The format-14 history tables are file-backed views: no rowid, file order.
+    let view: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='view' AND name=?)",
+            [table],
+            |row| row.get(0),
+        )
+        .unwrap();
     db.prepare(&format!(
-        "SELECT {} FROM {} ORDER BY rowid",
+        "SELECT {} FROM {}{}",
         projection.join(","),
-        quote(table)
+        quote(table),
+        if view { "" } else { " ORDER BY rowid" }
     ))
     .unwrap()
     .query_map([], |row| {
@@ -216,7 +227,7 @@ fn genuine_python_format11_migrates_without_losing_data() {
     let backup_path: String = store
         .read(|db| {
             use cortex_core::store::schema;
-            assert_eq!(schema::validate_header(db, false)?, 12);
+            assert_eq!(schema::validate_header(db, false)?, 14);
             let original_tables = schema::tables(&original)?;
             let migrated_tables = schema::tables(db)?;
             let retired = [
@@ -295,6 +306,7 @@ fn unsupported_format11_shape_rolls_back_without_rewriting_main_database() {
         let p = Project::new();
         drop(p.open());
         let key = p.key();
+        make_format12(&key.database());
         let db = Connection::open(key.database()).unwrap();
         if pending_wal {
             db.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)

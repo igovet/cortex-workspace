@@ -114,7 +114,7 @@ fn validate_result_with(
         return Err(CoreError::Refused("native_summary_required"));
     }
     let title = title(args)?;
-    if title.trim().is_empty() || title.chars().count() > 200 {
+    if title.trim().is_empty() {
         return Err(CoreError::Refused("invalid_publication"));
     }
     // This marker is runtime-owned metadata. A model cannot claim that its
@@ -2695,7 +2695,7 @@ pub(super) fn submission_refusal(
         "inline_report_contains_draft_marker" => "Remove the Cortex draft ID header and submit the complete Markdown, or supply the exact report_id of a report published by this attempt.",
         "native_inline_report_required" => "The report must be the complete Markdown report, or the exact report_id of a report published by this attempt.",
         "native_summary_required" => "The summary must not be empty.",
-        "invalid_publication" => "The report title must be 1 to 200 characters.",
+        "invalid_publication" => "The report title must not be empty.",
         "invalid_check_retraction" if reviewer => "Remove invocation_error. For REQUEST_CHANGES, retain the original failed check with its own tool_call_ref and list the corrected invocation as a separate check with a distinct name and its own receipt. A passed outcome requires verified evidence for that invocation. Explain the changed expectation and keep each actionable finding in findings. The original remains failed. Required checks and any claim about expected behavior need their own supporting evidence.",
         "invalid_check_retraction" | "invalid_check_supersession" => "The cited correction is not eligible. It applies only to a failed check whose run is a mistaken invocation of your own (a standalone python/python3 -c probe for invocation_error, or a mistyped command line for command_correction), when corrected_by is the tool_call_ref of a passed check with exactly the same name, cited by no other correction, whose run is the same operation, cwd and profile, came later in this attempt and whose argv is a recognised correction of the failed one, with no other later unresolved or failed run of the failed command. A genuine nonzero observation is a real failed check: retain its receipt. Repeat it only when its effects are known and safe; otherwise submit assignment_outcome \"failed\" with a concrete blocker. A separate replacement never passes the original check.",
         "result_report_not_owned" => "The report_id must name a report this attempt published.",

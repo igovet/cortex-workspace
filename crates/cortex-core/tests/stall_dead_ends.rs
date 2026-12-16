@@ -201,7 +201,7 @@ fn exhausted_checkpoints_route_together_after_temporary_settlement() {
 }
 
 /// The runtime already replanned this node's dependency dead end once (since the
-/// owner's last input): the next one goes to the owner.
+/// owner's last input): the next one requires a coordinator delivery decision.
 fn replanned_once(db: &Transaction<'_>) -> CoreResult<()> {
     event_tx(
         db,
@@ -269,6 +269,30 @@ fn a_repeated_dependency_dead_end_routes_its_checkpoint_once() {
             assert_eq!(facts["details"]["undelivered"][0]["id"],"pin_pilot_visuals");
             assert_eq!(facts["tried"].as_array().unwrap().len(),2);
             assert!(facts["blocked"].as_str().unwrap().contains("waits on a dependency"));
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn a_legacy_dependency_without_checkpoint_details_reaches_the_coordinator() {
+    let (_project, store, owner) = setup();
+    store
+        .write(|db| {
+            replanned_once(db)?;
+            node(db, "pin_pilot_visuals")?;
+            let mut wait = json!({"wait_id":"legacy","task_id":"t","revision":1,
+                "node_id":"pin_pilot_visuals","kind":"dependency","status":"parked"});
+            lifecycle::waits::change_tx(db, &mut wait)?;
+            exhaust_current(db, &owner, "legacy")?;
+            assert!(dependency::no_progress_tx(db, "t")?);
+            let facts = delivery(db)?;
+            assert_eq!(facts["details"]["dependency"]["wait_id"], "legacy");
+            assert!(facts["details"]["dependency"]["checkpoint"].is_null());
+            assert_eq!(
+                facts["details"]["undelivered"][0]["id"],
+                "pin_pilot_visuals"
+            );
             Ok(())
         })
         .unwrap();
@@ -361,12 +385,36 @@ fn the_stall_watchdog_uses_one_technical_stop_then_routes_the_graph() {
             assert!(stall::detect_tx(db, "t", again, stall::STALL_SECS)?);
             let facts=delivery(db)?;
             assert_eq!(facts["reason"],"stall");
-            assert_eq!(facts["details"]["graph"]["ready_unassigned"],json!(["second_orphan"]));
+            // A technical consultation has no authority to drop the previous
+            // unfinished node. Both steps still need the coordinator's decision.
+            assert_eq!(facts["details"]["graph"]["ready_unassigned"],json!(["orphan", "second_orphan"]));
             assert_eq!(facts["details"]["undelivered"][0]["statement"],"objective");
             assert_eq!(open_questions(db)?, 0);
             // The delivery decision is itself the recorded state.
             assert!(!stall::stalled(db, "t", again + 3600, stall::STALL_SECS)?);
             assert!(!stall::detect_tx(db, "t", again + 3600, stall::STALL_SECS)?);
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn a_retry_timer_is_a_waker_even_without_a_driver() {
+    let (_project, store, _owner) = setup();
+    store
+        .write(|db| {
+            node(db, "delayed")?;
+            let later = chrono::Utc::now().timestamp() + stall::STALL_SECS + 60;
+            event_tx(
+                db,
+                "t",
+                "ASSIGNMENT_RETRIED",
+                json!({"revision":1,"node":"delayed","retry_not_before":later + 60}),
+            )?;
+            assert!(!stall::stalled(db, "t", later, stall::STALL_SECS)?);
+            assert!(!stall::detect_tx(db, "t", later, stall::STALL_SECS)?);
+            assert!(lifecycle::liveness::recover_tx(db, "t", later)?.is_none());
+            assert!(stall::stalled(db, "t", later + 60, stall::STALL_SECS)?);
             Ok(())
         })
         .unwrap();
@@ -484,7 +532,7 @@ fn parked_blocker(db: &Transaction<'_>, id: &str, blocker: &str) -> CoreResult<(
 }
 
 #[test]
-fn a_blocker_the_runtime_repaired_is_released_without_coordinator_or_owner_question() {
+fn refusal_in_checkpoint_prose_does_not_authorize_restarting_the_worker() {
     let (_project, store, _owner) = setup();
     store
         .write(|db| {
@@ -493,44 +541,14 @@ fn a_blocker_the_runtime_repaired_is_released_without_coordinator_or_owner_quest
                 "ww_fixed",
                 "outside_command npm run build:node returned shared_file_proposal_only before execution",
             )?;
-            assert!(!dependency::no_progress_tx(db, "t")?, "no owner question");
-            assert!(dependency::pending(db, "t")?.is_none(), "no coordinator turn");
-            let open: i64 = db.query_row(
-                "SELECT count(*) FROM pending_questions WHERE task_id='t' AND status='open'",
-                [],
-                |r| r.get(0),
-            )?;
-            assert_eq!(open, 0);
-            assert!(
-                dependency::awaiting_decision(db, "t", 1)?.is_empty(),
-                "the pending node is no longer held back"
+            assert!(!dependency::no_progress_tx(db, "t")?);
+            assert_eq!(dependency::pending(db, "t")?.unwrap()["wait_id"], "ww_fixed");
+            assert_eq!(
+                dependency::awaiting_decision(db, "t", 1)?,
+                vec!["pin_pilot_visuals".to_owned()]
             );
-            let released: i64 = db.query_row(
-                "SELECT count(*) FROM runtime_events WHERE task_id='t' AND type=?",
-                [dependency::RUNTIME_RELEASED_EVENT],
-                |r| r.get(0),
-            )?;
-            assert_eq!(released, 1);
-            // Only once per node: the same blocker again takes the normal route.
-            let mut again = json!({"wait_id":"ww_again","task_id":"t","revision":1,
-                "node_id":"pin_pilot_visuals","kind":"dependency","status":"parked",
-                "checkpoint":{"blocker_evidence":"outside_command shared_file_proposal_only"}});
-            lifecycle::waits::change_tx(db, &mut again)?;
-            assert!(!dependency::release_runtime_fixed_tx(db, "t")?);
-            assert!(dependency::pending(db, "t")?.is_some());
-            Ok(())
-        })
-        .unwrap();
-}
-
-#[test]
-fn an_unrelated_blocker_is_not_released_by_the_runtime() {
-    let (_project, store, _owner) = setup();
-    store
-        .write(|db| {
-            parked_blocker(db, "ww_other", "needs the producer's design report")?;
-            assert!(!dependency::release_runtime_fixed_tx(db, "t")?);
-            assert!(dependency::pending(db, "t")?.is_some());
+            assert_eq!(open_questions(db)?, 0);
+            assert!(reports(db)?.is_empty());
             Ok(())
         })
         .unwrap();

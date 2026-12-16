@@ -125,7 +125,7 @@ updates leave the board’s read marks unchanged.
 
 In the webview, opening a started task can show the first available history messages while the backward search and decision read continue. Decision cards wait for matching confirmation. Worker and result facts load separately; their controls wait for that read without delaying the conversation. The conversation opens at the bottom. Scroll up to load older history without losing your place. If the first window cuts through the only reply, Workspace reads farther back. If the reply still doesn't fit, it points to earlier history rather than showing the reply with its beginning missing.
 
-Recently closed conversations keep a bounded cache of confirmed history. Large conversations keep nearby pages around the reading position when possible, or around the latest messages if the feed was following. Returning shows the retained view while it checks the cursor; older or newer pages remain available. The client accounts for page size as history arrives, not by serializing the conversation when switching away. Cache limits can evict a conversation, and an individual page too large for the budget falls back to a later reload.
+Switching away releases the conversation rows. Workspace keeps a reading position and a cursor when available. Returning loads the latest messages or restores the bookmarked page from storage. Older and newer pages remain available on demand.
 
 A cached board or a header that already knows about a question is not a
 conversation read. With Workspace wire 1.12 or later, replies, tool groups,
@@ -856,7 +856,7 @@ evidence, not rendered GUI, installed archive or real-account qualification.
 
 Native workspace-service activation takes the scheduler and Core lifetime
 fences and converts eligible format-12 stores before any recovery writes.
-[Workspace format 13](../project/storage.md#workspace-format-13)
+[Workspace format 14](../project/storage.md#workspace-format-14)
 For each nonterminal Python-owned task, one transaction advances the CAS owner
 epoch, records `NATIVE_TASK_ADOPTED`, revokes old channels and moves matching
 desktop execution/wait bindings to the new epoch. Original `TASK_CREATED`
@@ -1915,7 +1915,9 @@ Code for available checkout files and allow copying the path. Explicit links
 in a Markdown file preview offer these actions from the context menu. A
 preview's relative file links use the document folder inside its checkout.
 
-Double-click a word or triple-click a paragraph on a desktop text link to select
+Workspace navigation links, including New task and the task list, open on
+mouse release. Dragging selects their text without navigating.
+On a desktop content link, double-click a word or triple-click a paragraph to select
 it. A plain mouse click on drawn link text opens the link after the desktop’s
 configured double-click interval (400 ms in browser-only shells). A click on a
 link’s non-text area opens it immediately when text hit testing is available.
@@ -2443,8 +2445,7 @@ cannot be waived by that acknowledgement.
 <a id="storage-retention"></a>
 Maintenance runs once when a local project is activated and then every 60 minutes while the service runs (a service-owned loop, separate from sprint execution; passes are coalesced and never overlap). Done records are eligible for archive after the machine's
 auto-archive interval `autoArchiveDays` (default seven days). A done record is archived without a question, with its work kept; a record saved with the retired archive-question fields loads as an ordinary Done or archived task and shows no question. Archive retention `retentionDays` defaults to 30 days, counted from the archive time (except a Done task newly archived by sprint closure, which counts from its completion time plus the auto-archive delay; see [closing sprints](#editing-saved-tasks-and-closing-sprints)), and is machine-configurable. The background purge is on by default (`automaticArchivePurge`: `true`) and can be switched off; the manual "Run cleanup now" is independent of that switch. Scheduled purge requires archived state (previously Done), an affirmative closure (merged, closed as-is by the owner, cancelled or closed externally) and a verified linked execution whose runtime state is COMPLETED, FAILED or CANCELLED. Paused, blocked, executing, awaiting-decision, unclosed, unlinked or ambiguous records, loaded sessions and unsettled attempts, processes or reservations are never purged, and eligibility and age are rechecked at the deletion fence. A scheduled pass never forces, and a transient refusal is retried at a later pass without writing a blocker. Unreferenced attachment files are swept by the same pass after `unreferencedAttachmentRetentionDays` (default 1). Runtime deletion reuses the existing exclusive-lock,
-journaled retention cleanup. Format-13 purge verifies and publishes a
-replacement generation. Older format-12 maintenance reports SQLite
+journaled retention cleanup. Maintenance reports SQLite
 checkpoint and vacuum outcomes. Storage shows a persistent count of purged
 records with failed space reclamation, including explicit purges, and a
 per-maintenance-run count.
@@ -2964,7 +2965,8 @@ One rule (`resumeState` in `packages/workspace-ui/src/session-model.ts`, read fr
 
 | Situation | Status shown | Action |
 | --- | --- | --- |
-| Owner Stop | Paused by you | Resume (versioned) |
+| Owner Stop awaiting confirmation | Stopping… with details after five seconds | Resume stays disabled. The open task rechecks its card every three seconds until confirmation. |
+| Owner Stop confirmed | Paused by you | Resume (versioned) |
 | Interrupted turn or recovery hold waiting for the owner | Interrupted or Stopped, waits for you | Continue, or send a message |
 | Safe automatic recovery (worker lost, service restart) | Recovering automatically | None; the service continues from the recorded state and replays nothing |
 | Owned process exit or effect unconfirmed | Waiting for exit evidence, or for processes to stop | None; the reason is shown, and Resume and Continue stay off, also on a paused task |

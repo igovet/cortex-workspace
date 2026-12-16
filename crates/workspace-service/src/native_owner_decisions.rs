@@ -49,21 +49,20 @@ impl Drop for Guard {
     fn drop(&mut self) {
         if self.armed {
             let (task, id) = (self.task.clone(), self.id.clone());
-            let _ = self.executor.write(move |db| {
-                // A pause or stop ends the turn first; name that rather than the turn end.
-                let state: Option<String> = db
-                    .query_row(
-                        "SELECT state FROM runtime_tasks WHERE task_id=?",
-                        [&task],
-                        |r| r.get(0),
-                    )
-                    .ok();
-                let reason = match state.as_deref() {
-                    Some("PAUSED") => "task_paused",
-                    Some("CANCELLED" | "COMPLETED" | "FAILED") => "task_stopped",
-                    _ => "engine_request_ended",
-                };
-                pd::withdraw_tx(db, &task, &id, reason)
+            let _ = self.executor.publication(move |store| {
+                if let Some(changed) = store.file_withdraw_permission(&task, &id, None)? {
+                    return Ok(changed);
+                }
+                store.write(|db| {
+                    let state: Option<String> = db
+                        .query_row(
+                            "SELECT state FROM runtime_tasks WHERE task_id=?",
+                            [&task],
+                            |r| r.get(0),
+                        )
+                        .ok();
+                    pd::withdraw_tx(db, &task, &id, pd::waiter_drop_reason(state.as_deref()))
+                })
             });
         }
     }
@@ -154,17 +153,33 @@ pub(crate) async fn ask_bounded(
         tokio::time::sleep(POLL).await;
         let c = credential.clone();
         let (t, q) = (task.clone(), id.clone());
-        let seen = recv(executor.read(move |db| {
-            let state = pd::state_tx(db, &q)?;
-            let live = channels::authenticate(db, &c.channel_id, c.secret(), true).is_ok();
-            let task_state: Option<String> = db
-                .query_row(
-                    "SELECT state FROM runtime_tasks WHERE task_id=?",
-                    [&t],
-                    |r| r.get(0),
-                )
-                .ok();
-            Ok((state, live, task_state))
+        let seen = recv(executor.read_store(move |store| {
+            if let Some(question) = store.file_pending_question(&t, &q)? {
+                match question {
+                    None => return Ok((None, false, None)),
+                    Some(question)
+                        if question.dedup_key.starts_with(pd::DEDUP_PREFIX)
+                            && question.status != "open" =>
+                    {
+                        return Ok((Some((question.status, question.answer)), false, None));
+                    }
+                    Some(_) => {}
+                }
+            }
+            // An open question also needs the current channel and task state
+            // from the same snapshot used to decide whether to withdraw it.
+            store.read(|db| {
+                let state = pd::state_tx(db, &q)?;
+                let live = channels::authenticate(db, &c.channel_id, c.secret(), true).is_ok();
+                let task_state: Option<String> = db
+                    .query_row(
+                        "SELECT state FROM runtime_tasks WHERE task_id=?",
+                        [&t],
+                        |r| r.get(0),
+                    )
+                    .ok();
+                Ok((state, live, task_state))
+            })
         })?)
         .await?;
         let (state, live, task_state) = seen;
@@ -198,8 +213,15 @@ pub(crate) async fn ask_bounded(
         };
         if let Some(reason) = reason {
             let (t, q) = (task.clone(), id.clone());
-            recv(executor.write(move |db| pd::withdraw_tx(db, &t, &q, reason))?).await?;
+            let withdrawn = recv(executor.publication(move |store| {
+                if let Some(changed) = store.file_withdraw_permission(&t, &q, Some(reason))? {
+                    return Ok(changed);
+                }
+                store.write(|db| pd::withdraw_tx(db, &t, &q, reason))
+            })?)
+            .await;
             guard.armed = false;
+            withdrawn?;
             return Ok(Owner::Withdrawn(reason.into()));
         }
     }

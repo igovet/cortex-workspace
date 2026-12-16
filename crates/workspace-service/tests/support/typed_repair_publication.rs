@@ -755,10 +755,12 @@ fn refused_repair_publication_raises_the_coordinator_requirement_immediately() -
     })?;
     assert_eq!(required["node"], "_fix_1_guide");
     assert_eq!(required["blocker"]["kind"], "other_role_work");
-    assert!(required["blocker"]["detail"]
-        .as_str()
-        .unwrap()
-        .contains("guide v1"));
+    assert!(
+        required["blocker"]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("guide v1")
+    );
     assert_eq!(count("DELIVERABLE_OUTPUT_OWNERSHIP_CONFLICT"), 1);
     // A repeated pass raises nothing new.
     assert!(!store.write(|db| {
@@ -912,9 +914,10 @@ fn blocked_repair_routes_conflicting_publication_to_one_writer() -> CoreResult<(
     );
     let refs = assignment["predecessor_reports"].as_array().unwrap();
     assert!(refs.iter().any(|r| r["report_id"] == prior["report_id"]));
-    assert!(refs
-        .iter()
-        .any(|r| r["report_id"] == corrected["report_id"]));
+    assert!(
+        refs.iter()
+            .any(|r| r["report_id"] == corrected["report_id"])
+    );
     let writer = Worker::start(&store, task, publisher)?;
     let original = writer.call(
         &store,
@@ -1034,10 +1037,10 @@ fn blocked_repair_routes_conflicting_publication_to_one_writer() -> CoreResult<(
         "# Review of corrected bytes\n\nThe writing-skills v1 report {} matches the corrected Markdown for both consumers.\n",
         publication["report_id"].as_str().unwrap()
     );
-    for section in cortex_core::assignment_brief::skeleton("worker-code-reviewer", "review")
-        ["sections"]
-        .as_array()
-        .unwrap()
+    for section in
+        cortex_core::assignment_brief::skeleton("worker-code-reviewer", "review")["sections"]
+            .as_array()
+            .unwrap()
     {
         report.push_str(&format!(
             "\n{}\n\nChecked the revised handoff.\n",

@@ -157,7 +157,9 @@ export function installLinkSelection(doc: Document, copyText: (text: string) => 
       const link = linkAt(event.target);
       if (!link || link !== mouseLink || event.button !== 0 || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
       cancelActivation();
-      if (!mouseText) return;
+      // Workspace navigation acts on release. The pointer gesture still
+      // extends a selection and cancels activation when it was a drag.
+      if (!mouseText || link.hasAttribute("data-workspace-navigation")) return;
       if (event.detail >= 2 && !selectedRanges(doc).some(range => range.intersectsNode(link))) {
         const caret = caretAt(doc, event.clientX, event.clientY), selection = doc.getSelection();
         if (selection && caret && link.contains(caret.node)) {

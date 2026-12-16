@@ -119,11 +119,11 @@ impl Runtime {
             .read(move |db| watchdog::check(db, &t, now))?
             .await
             .map_err(|_| CoreError::Refused("native_host_closed"))??;
-        match check {
+        let (attempt, expected_state) = match check {
             watchdog::Check::Quiet(_) => return Ok(None),
             watchdog::Check::NotBefore(wait) => return Ok(Some(wait)),
-            watchdog::Check::Due { .. } => {}
-        }
+            watchdog::Check::Due { attempt, state, .. } => (attempt, state),
+        };
         if self.busy(task).await {
             return Ok(Some(watchdog::IDLE_SECS));
         }
@@ -146,35 +146,35 @@ impl Runtime {
             }
         }
         // The same serial lane as every other background control.
-        let Some(serial) = self.background_control().await else {
+        let Some(_serial) = self.background_control().await else {
             return Ok(Some(watchdog::IDLE_SECS));
         };
         let (t, o, now) = (task.to_owned(), owner.clone(), unix_seconds());
-        let attempt_due = self
-            .host
-            .executor
-            .read(move |db| watchdog::check(db, &t, now))?
-            .await
-            .map_err(|_| CoreError::Refused("native_host_closed"))??;
-        let watchdog::Check::Due { attempt, .. } = attempt_due else {
-            return Ok(None);
-        };
+        if self.busy(task).await
+            || self.driven(task).await != driven
+            || self.archive_fenced(task, true).await?
+        {
+            return Ok(Some(watchdog::IDLE_SECS));
+        }
         let action = match (driven, attempt) {
             (true, 1) => "wake",
             (true, _) => "restart_driver",
             (false, _) => "resume",
         };
-        let t = task.to_owned();
         let fired = self
             .host
             .executor
             .write(move |db| {
                 cortex_core::ownership::check_tx(db, &t, &o)?;
+                if !matches!(watchdog::check(db, &t, now)?,
+                    watchdog::Check::Due { attempt: current, state, .. } if current == attempt && state == expected_state)
+                {
+                    return Ok(None);
+                }
                 watchdog::record_tx(db, &t, now, action, driven)
             })?
             .await
             .map_err(|_| CoreError::Refused("native_host_closed"))??;
-        drop(serial);
         let Some(fired) = fired else {
             return Ok(None);
         };
@@ -199,6 +199,16 @@ impl Runtime {
                     );
                 }
             }
+            _ if matches!(fired["state"].as_str(), Some("PLANNING" | "RECONCILING")) => {
+                let route = self.coordinator_route(task, None).await?;
+                self.continue_automatically(
+                    task.to_owned(),
+                    owner.clone(),
+                    "Continue from the retained task state.".to_owned(),
+                    route,
+                )
+                .await?;
+            }
             _ => self.resume_task(task.to_owned(), owner.clone()).await?,
         }
         Ok(Some(watchdog::gap_after(attempt)))
@@ -207,8 +217,7 @@ impl Runtime {
     /// An interrupted turn (an engine exit, a service restart, a stalled driver or any
     /// other runtime-side interrupt) that left the task RECOVERING with nobody owed to
     /// act never waits for the owner: after a short grace the runtime continues it
-    /// through the owner's Continue transition and the ordinary coordinator relaunch,
-    /// and a repeated interruption takes the next rung of the strategy ladder. Each
+    /// through the ordinary coordinator relaunch with the retained graph. Each
     /// decision records `TASK_INTERRUPTION_CONTINUED`. Returns seconds until the next look
     /// is owed, if any.
     pub(super) async fn continue_interrupted(
@@ -237,29 +246,28 @@ impl Runtime {
         if self.archive_fenced(task, true).await? {
             return Ok(None);
         }
-        let Some(serial) = self.background_control().await else {
+        let Some(_serial) = self.background_control().await else {
             return Ok(Some(watchdog::INTERRUPTION_GRACE_SECS));
         };
         let (t, o, now) = (task.to_owned(), owner.clone(), unix_seconds());
+        if self.driven(task).await
+            || self.busy(task).await
+            || self.archive_fenced(task, true).await?
+        {
+            return Ok(Some(watchdog::INTERRUPTION_GRACE_SECS));
+        }
         let recorded = self
             .host
             .executor
             .publication(move |store| {
                 store.write(|db| {
                     cortex_core::ownership::check_tx(db, &t, &o)?;
-                    if !matches!(
-                        watchdog::interruption(db, &t, now)?,
-                        watchdog::Interruption::Escalate { .. }
-                    ) {
-                        // The same availability check as the owner's Continue.
-                        cortex_core::deliverables::require_available(store, db, &t)?;
-                    }
+                    cortex_core::deliverables::require_available(store, db, &t)?;
                     watchdog::continue_interruption_tx(db, &t, now)
                 })
             })?
             .await
             .map_err(|_| CoreError::Refused("native_host_closed"))?;
-        drop(serial);
         let recorded = match recorded {
             Ok(Some(recorded)) => recorded,
             Ok(None) => return Ok(None),
@@ -277,29 +285,14 @@ impl Runtime {
             recorded["action"].as_str().unwrap_or("continue"),
             recorded["repeats"]
         );
-        if recorded["action"] == "escalate" {
-            self.follow_continuation(task.to_owned()).await;
-            return Ok(None);
-        }
         let route = self.coordinator_route(task, None).await?;
-        let t = task.to_owned();
-        let goal: String = self
-            .host
-            .executor
-            .read(move |db| {
-                Ok(db.query_row(
-                    "SELECT goal FROM runtime_tasks WHERE task_id=?",
-                    [&t],
-                    |r| r.get(0),
-                )?)
-            })?
-            .await
-            .map_err(|_| CoreError::Refused("native_host_closed"))??;
-        let prompt = format!(
-            "{goal}\n\nContinue from the retained task state. The previous turn was interrupted; the runtime continues it."
-        );
-        self.continue_task(task.to_owned(), owner.clone(), prompt, route)
-            .await?;
+        self.continue_automatically(
+            task.to_owned(),
+            owner.clone(),
+            "Continue from the interrupted turn.".to_owned(),
+            route,
+        )
+        .await?;
         Ok(None)
     }
 

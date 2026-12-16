@@ -121,7 +121,7 @@ pub fn recovered_command_outcome(
     Ok(unknown.then(|| unknown_outcome(reference, operation)))
 }
 
-fn unknown_outcome(reference: &str, operation: &str) -> Value {
+pub(crate) fn unknown_outcome(reference: &str, operation: &str) -> Value {
     json!({"state":"unknown","tool_call_ref":reference,"operation":operation,
         "complete":false,"settled":false,"exit_code":null,"failure":"command_outcome_unknown"})
 }

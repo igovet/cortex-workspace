@@ -4,7 +4,7 @@
 
 
 Each logical project and channel has a private home store. Active Workspace
-projects keep publication metadata in the format-13 transaction log. Published
+projects keep publication metadata in the format-14 SQLite database. Published
 Markdown bodies live alongside it. Each task has one real
 `pipeline.md`, newest edition first, with older editions below. The runtime alone
 publishes generated pipeline editions, binding the durable file installation to
@@ -189,9 +189,9 @@ approving review, complete passing runtime verification on the same project revi
 synthesis, and observed absence of all worker engines. File drift, truncated output,
 missing publication or unknown process liveness blocks completion.
 
-Workspace activation converts populated format-12 stores under exclusive locks
+Workspace activation converts populated format-12 and format-13 stores to format 14 under exclusive locks
 and retains a private backup. Live runtime validation reads committed state
-under shared access and performs no migration or schema repair. Format-12 live
+under shared access and performs no migration or schema repair. Live
 reads permit normal SQLite sidecar housekeeping. See [storage modes](../../project/storage.md). Historical storage
 relations can be inspected but do not reactivate model-owned delegation,
 integration or acceptance routes.

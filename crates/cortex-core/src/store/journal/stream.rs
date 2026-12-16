@@ -2,19 +2,32 @@
 //! The scheduler owner serializes appends per session. A complete line is
 //! committed even if the process exits before publishing its SQLite index.
 use super::{cache, files, Pointer, INVALID, MAX_RECORD};
-use crate::{digest, store::Store, CoreError, CoreResult};
+use crate::{
+    digest,
+    store::{
+        executor::LiveTarget,
+        file_state::{self, rows::session_tail::SessionTail, HistoryStore},
+        OpenMode, Store,
+    },
+    CoreError, CoreResult,
+};
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeMap,
     fs::File,
     io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
     os::unix::fs::{FileExt, MetadataExt},
     path::Path,
+    time::Duration,
 };
 
 pub const PREFIX: &str = "\u{1e}cortex-stream-v1:";
 const KIND: &str = "agent_message";
+const RECOVERY_SESSION_PAGE: usize = 64;
+const RECOVERY_GROUP_BATCH: usize = 64;
+const RECOVERY_BATCH_BYTES: usize = 1024 * 1024;
 
 pub(in crate::store) fn name(session: &str) -> String {
     digest(format!("agent_message\0{session}").as_bytes())
@@ -103,6 +116,10 @@ fn decode_range(bytes: &[u8], session: &str) -> CoreResult<Message<String>> {
         len += line.len();
     }
     Ok(message)
+}
+
+pub(in crate::store) fn validate_pointer(raw: &str) -> CoreResult<()> {
+    parse(raw).map(drop)
 }
 
 fn parse(raw: &str) -> CoreResult<Pointer> {
@@ -366,55 +383,289 @@ fn indexed_end(db: &Connection, file: &File, session: &str) -> CoreResult<u64> {
     verified_end(file, session, seq, &raw, &id, &at)
 }
 
-fn tail(store: &Store, root: &Path, session: &str) -> CoreResult<Vec<Group>> {
-    let (mut file, size) = match files::locked_writer(root, &name(session), false) {
-        Err(CoreError::Refused("jsonl_body_missing")) => return Ok(Vec::new()),
-        other => other?,
-    };
-    let mut offset = store.read(|db| indexed_end(db, &file, session))?;
-    let mut pending: Vec<Group> = Vec::new();
-    if offset == size {
-        return Ok(pending);
-    }
-    file.seek(SeekFrom::Start(offset))?;
-    let mut reader = BufReader::new(&file);
+fn scan_tail(
+    file: &File,
+    session: &str,
+    mut offset: u64,
+    size: u64,
+    mut group: impl FnMut(Group) -> CoreResult<()>,
+) -> CoreResult<u64> {
+    let mut input = file;
+    input.seek(SeekFrom::Start(offset))?;
+    let mut reader = BufReader::new(input);
+    let mut pending: Option<Group> = None;
     let mut line = Vec::new();
     while offset < size {
         line.clear();
         reader
             .by_ref()
-            .take(MAX_RECORD as u64 + 1)
+            .take((MAX_RECORD as u64 + 1).min(size - offset))
             .read_until(b'\n', &mut line)?;
         if line.len() > MAX_RECORD || line.is_empty() {
             return Err(INVALID);
         }
         if !line.ends_with(b"\n") {
-            // Only an unterminated suffix past the verified index is torn.
-            // Never separate it with a newline and turn it into a record.
-            file.set_len(offset)?;
             break;
         }
         let record = decode(&line, session)?;
         if record.continuation_offset.is_some() {
-            let g = pending.last().ok_or(INVALID)?;
+            let g = pending.as_ref().ok_or(INVALID)?;
             record.check_continuation(g.len, g.seq, &g.id, &g.at)?;
             if line.len() > MAX_RECORD - g.len {
                 return Err(INVALID);
             }
         } else {
-            pending.push(Group::new(
+            if let Some(previous) = pending.take() {
+                group(previous)?;
+            }
+            pending = Some(Group::new(
                 offset,
                 record.seq,
                 record.message_id,
                 record.created_at,
             ));
         }
-        pending.last_mut().ok_or(INVALID)?.include(&line);
+        pending.as_mut().ok_or(INVALID)?.include(&line);
         offset += line.len() as u64;
+    }
+    if let Some(last) = pending {
+        group(last)?;
+    }
+    Ok(offset)
+}
+
+fn validate_tail(
+    file: &File,
+    session: &str,
+    start: u64,
+    size: u64,
+    mut last_seq: i64,
+) -> CoreResult<(u64, i64)> {
+    let end = scan_tail(file, session, start, size, |row| {
+        if last_seq.checked_add(1) != Some(row.seq) {
+            return Err(CoreError::Refused("history_stream_sequence_conflict"));
+        }
+        last_seq = row.seq;
+        Ok(())
+    })?;
+    Ok((end, last_seq))
+}
+
+fn recover_session(
+    store: &Store,
+    root: &Path,
+    session: &str,
+    direct: Option<(&SessionTail, &HistoryStore)>,
+) -> CoreResult<()> {
+    let (file, size) = match files::locked_writer(root, &name(session), false) {
+        Err(CoreError::Refused("jsonl_body_missing")) if direct.is_none() => return Ok(()),
+        other => other?,
+    };
+    let tail = if let Some((tail, _)) = direct {
+        let start = published_end(&file, session, tail)?;
+        (start != size).then_some((start, tail.last_seq))
+    } else {
+        store.read(|db| {
+            let start = indexed_end(db, &file, session)?;
+            if start == size {
+                return Ok(None);
+            }
+            if start > size {
+                return Err(INVALID);
+            }
+            let last_seq = db.query_row(
+                "SELECT max(
+                coalesce((SELECT max(seq) FROM host_transcript WHERE session_id=?1),-1),
+                coalesce((SELECT max(seq) FROM host_updates WHERE session_id=?1),-1))",
+                [session],
+                |row| row.get::<_, i64>(0),
+            )?;
+            Ok(Some((start, last_seq)))
+        })?
+    };
+    let Some((start, last_seq)) = tail else {
+        return Ok(());
+    };
+
+    // Validate the entire tail before making any prefix visible. The same
+    // file lock covers both passes and prevents appending to the verified tail.
+    let (end, _) = validate_tail(&file, session, start, size, last_seq)?;
+    if end < size {
+        // Only an unterminated suffix past the verified index is torn.
+        file.set_len(end)?;
     }
     // A previous process may have died before syncing a complete last line.
     file.sync_data()?;
-    Ok(pending)
+
+    let mut batch = Vec::with_capacity(RECOVERY_GROUP_BATCH);
+    let mut bytes = 0;
+    let task_history = direct.and_then(|(tail, history)| {
+        tail.task
+            .as_deref()
+            .filter(|task| !task.is_empty())
+            .map(|task| (task, history))
+    });
+    let publish_batch = |rows: &mut Vec<Group>| -> CoreResult<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        if let Some((task, history)) = task_history {
+            let ranges = rows
+                .iter()
+                .map(|row| {
+                    Ok((
+                        LiveTarget {
+                            session: session.to_owned(),
+                            seq: row.seq,
+                            message_id: row.id.clone(),
+                        },
+                        row.pointer()?,
+                        row.at.clone(),
+                    ))
+                })
+                .collect::<CoreResult<Vec<_>>>()?;
+            match history.publish_live_ranges(task, || ranges) {
+                Ok(()) => {
+                    rows.clear();
+                    return Ok(());
+                }
+                // A legacy generation can lack slots until its next
+                // initializing open. No independent head was published.
+                Err(CoreError::Refused("slot_upgrade_required")) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        store.write(|db| {
+            for row in rows.iter() {
+                publish(db, session, row.seq, &row.id, &row.pointer()?, &row.at)?;
+            }
+            Ok(())
+        })?;
+        rows.clear();
+        Ok(())
+    };
+    let scanned = scan_tail(&file, session, start, end, |row| {
+        // A whole group crosses the boundary together, even when its
+        // continuations exceed the batch target. The record cap still applies.
+        if batch.len() == RECOVERY_GROUP_BATCH || bytes + row.len > RECOVERY_BATCH_BYTES {
+            publish_batch(&mut batch)?;
+            bytes = 0;
+        }
+        bytes += row.len;
+        batch.push(row);
+        Ok(())
+    })?;
+    if scanned != end {
+        return Err(INVALID);
+    }
+    publish_batch(&mut batch)
+}
+
+fn inspect_file_streams<T>(
+    key: crate::ProjectKey,
+    visit: impl FnOnce(&Path, BTreeMap<String, SessionTail>) -> CoreResult<T>,
+) -> CoreResult<Option<T>> {
+    let selector = Store::open_selector(
+        key,
+        OpenMode::LiveReadOnly,
+        Duration::from_secs(2),
+        Duration::from_secs(15),
+    )?;
+    if selector.version != file_state::VERSION {
+        return Ok(None);
+    }
+    let root = selector.key.directory();
+    let id = file_state::generation(&selector.db)?;
+    let project = selector
+        .key
+        .root()
+        .to_str()
+        .ok_or(CoreError::Refused("invalid_project"))?;
+    let tails = file_state::rows::session_tail::session_tails(&root, &id, project)?;
+    visit(&root, tails).map(Some)
+}
+
+fn published_end(file: &File, session: &str, tail: &SessionTail) -> CoreResult<u64> {
+    let Some(pointer) = &tail.pointer else {
+        return Ok(0);
+    };
+    verified_end(
+        file,
+        session,
+        pointer.seq,
+        &pointer.raw,
+        &pointer.message_id,
+        &pointer.created_at,
+    )
+}
+
+/// Cold, read-only inspection of committed session positions. Verify the last
+/// published stream group against its journal before reporting its position.
+/// Format-12 stores use ordinary recovery.
+pub fn inspect_published_streams(
+    key: crate::ProjectKey,
+) -> CoreResult<Option<BTreeMap<String, i64>>> {
+    inspect_file_streams(key, |root, tails| {
+        tails
+            .into_iter()
+            .map(|(session, tail)| {
+                if tail.pointer.is_some() {
+                    let file = files::reader(root, &name(&session))?;
+                    published_end(&file, &session, &tail)?;
+                }
+                Ok((session, tail.last_seq))
+            })
+            .collect()
+    })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct StreamRecovery {
+    pub published_seq: i64,
+    pub recoverable_seq: i64,
+    pub torn_suffix: bool,
+}
+
+/// Inspect unpublished chat stream groups without materializing a SQL
+/// projection. Call under the scheduler owner fence for a settled observation.
+/// Only affected sessions are returned. This read does not truncate or publish.
+/// Format-12 stores use ordinary recovery.
+pub fn inspect_stream_recovery(
+    key: crate::ProjectKey,
+) -> CoreResult<Option<BTreeMap<String, StreamRecovery>>> {
+    discover_stream_recovery(key, |_, recovery| recovery)
+}
+
+fn discover_stream_recovery<T>(
+    key: crate::ProjectKey,
+    affected: impl Fn(SessionTail, StreamRecovery) -> T,
+) -> CoreResult<Option<BTreeMap<String, T>>> {
+    inspect_file_streams(key, |root, tails| {
+        let mut recovery = BTreeMap::new();
+        for (session, tail) in tails {
+            let file = match files::reader(root, &name(&session)) {
+                Err(CoreError::Refused("jsonl_body_missing")) if tail.pointer.is_none() => continue,
+                other => other?,
+            };
+            file.try_lock_shared().map_err(|error| match error {
+                std::fs::TryLockError::WouldBlock => CoreError::Refused("history_stream_busy"),
+                std::fs::TryLockError::Error(error) => error.into(),
+            })?;
+            let start = published_end(&file, &session, &tail)?;
+            let size = file.metadata()?.len();
+            if start == size {
+                continue;
+            }
+            let (end, last_seq) = validate_tail(&file, &session, start, size, tail.last_seq)?;
+            let result = StreamRecovery {
+                published_seq: tail.last_seq,
+                recoverable_seq: last_seq,
+                torn_suffix: end < size,
+            };
+            recovery.insert(session, affected(tail, result));
+        }
+        Ok(recovery)
+    })
 }
 
 /// Called on the writer lane after acquiring the scheduler lease, before
@@ -426,23 +677,39 @@ pub(in crate::store) fn recover(store: &Store) -> CoreResult<()> {
     if !root.join("history-jsonl").try_exists()? {
         return Ok(());
     }
-    let sessions = store.read(|db| {
-        let mut stmt = db.prepare("SELECT session_id FROM acp_host_sessions")?;
-        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
-        Ok(rows.collect::<Result<Vec<_>, _>>()?)
-    })?;
-    for session in sessions {
-        let pending = tail(store, &root, &session)?;
-        if !pending.is_empty() {
-            store.write(|db| {
-                for row in pending {
-                    publish(db, &session, row.seq, &row.id, &row.pointer()?, &row.at)?;
-                }
-                Ok(())
-            })?;
+    if store.file_state.is_some() {
+        let affected = discover_stream_recovery(store.key().clone(), |tail, _| tail)?
+            .ok_or(CoreError::Refused("unsupported_storage"))?;
+        if !affected.is_empty() {
+            let history = HistoryStore::open(store.key().clone())?;
+            for (session, tail) in &affected {
+                recover_session(store, &root, session, Some((tail, &history)))?;
+            }
         }
+        return Ok(());
     }
-    Ok(())
+    let mut after = None::<String>;
+    loop {
+        let sessions = store.read(|db| {
+            let sql = if after.is_some() {
+                "SELECT session_id FROM acp_host_sessions WHERE session_id > ?1 ORDER BY session_id LIMIT ?2"
+            } else {
+                "SELECT session_id FROM acp_host_sessions ORDER BY session_id LIMIT ?2"
+            };
+            let mut stmt = db.prepare(sql)?;
+            let rows = stmt.query_map((after.as_deref(), RECOVERY_SESSION_PAGE as i64), |row| {
+                row.get::<_, String>(0)
+            })?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        })?;
+        for session in &sessions {
+            recover_session(store, &root, session, None)?;
+        }
+        if sessions.len() < RECOVERY_SESSION_PAGE {
+            return Ok(());
+        }
+        after = sessions.into_iter().last();
+    }
 }
 
 #[cfg(test)]
@@ -680,5 +947,37 @@ mod tests {
             Ok(())
         })?;
         Ok(())
+    }
+
+    #[test]
+    fn recovery_reads_sessions_after_the_first_page() -> CoreResult<()> {
+        let (_project, store, _) = setup()?;
+        store.write(|db| {
+            for index in 0..RECOVERY_SESSION_PAGE {
+                db.execute(
+                    "INSERT INTO acp_host_sessions VALUES (?,'/fixture',NULL,'{}','{}','[]','now',NULL)",
+                    [format!("before-s-{index:04}")],
+                )?;
+            }
+            Ok(())
+        })?;
+        append(
+            &store.key().directory(),
+            "s",
+            0,
+            "last",
+            "after the first page",
+            "now",
+        )?;
+        recover(&store)?;
+        store.read(|db| {
+            let count: i64 = db.query_row(
+                "SELECT count(*) FROM host_transcript WHERE session_id='s' AND seq=0",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(count, 1);
+            Ok(())
+        })
     }
 }

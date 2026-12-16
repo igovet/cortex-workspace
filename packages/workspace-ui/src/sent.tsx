@@ -1,7 +1,9 @@
-import { Match, Show, Switch } from "solid-js";
+import { createEffect, Match, onCleanup, Show, Switch, useContext } from "solid-js";
 import { AttachChips } from "./composer";
 import { useWs } from "./ctx";
+import { ScreenActive } from "./freshness";
 import { I, Keyed } from "./kit";
+import { Strip } from "./layout";
 import { CopySource } from "./message-copy";
 import { ResultText } from "./result-text";
 import { humanStatus } from "./selectors";
@@ -30,13 +32,31 @@ function SentStatus(props: { e: Sending }) {
 export function SentMessages(props: { place: SendPlace; worker?: boolean }) {
   const ws = useWs();
   const shown = () => ws.store.sends.shown(props.place);
-  return <Keyed each={shown()} by={e => e.key}>{e => <Show when={props.worker} fallback={<>
-    <div class={`mine${e().state === "failed" ? " ws-sent-bad" : ""}`} data-sent={e().state}><ResultText breaks text={e().text} /><AttachChips files={e().attachments} open /></div>
-    <div class="mine-meta ws-sent-meta"><SentStatus e={e()} /><CopySource text={e().text} /></div>
-  </>}>
-    <div class={`me${e().state === "failed" ? " bad" : ""}`} data-sent={e().state}>
-      <div class="b"><ResultText breaks text={e().text} /><AttachChips files={e().attachments} open /></div>
-      <div class="ms"><SentStatus e={e()} /><CopySource text={e().text} /></div>
-    </div>
-  </Show>}</Keyed>;
+  // A recorded message's saved task card may not have reopened. The message itself is delivered: this is a separate
+  // notice, never a failed send, and it offers only reading the task again, never sending the words again.
+  const taskId = () => props.place.kind === "task" ? props.place.taskId : null;
+  const warning = () => { const id = taskId(); return id === null ? undefined : ws.store.savedCardWarning(id); };
+  const onView = useContext(ScreenActive);
+  createEffect(() => { const id = taskId(); if (id !== null && !onView()) ws.store.dismissSavedCardWarning(id); });
+  onCleanup(() => { const id = taskId(); if (id !== null) ws.store.dismissSavedCardWarning(id); });
+  return <>
+    <Keyed each={shown()} by={e => e.key}>{e => <Show when={props.worker} fallback={<>
+      <div class={`mine${e().state === "failed" ? " ws-sent-bad" : ""}`} data-sent={e().state}><ResultText breaks text={e().text} /><AttachChips files={e().attachments} open /></div>
+      <div class="mine-meta ws-sent-meta"><SentStatus e={e()} /><CopySource text={e().text} /></div>
+    </>}>
+      <div class={`me${e().state === "failed" ? " bad" : ""}`} data-sent={e().state}>
+        <div class="b"><ResultText breaks text={e().text} /><AttachChips files={e().attachments} open /></div>
+        <div class="ms"><SentStatus e={e()} /><CopySource text={e().text} /></div>
+      </div>
+    </Show>}</Keyed>
+    <Show when={warning()}>{w => <Strip class="ws-saved-card" role="alert" tone="warn" icon={<I n="alert" s={14} class="st-warn" />}
+      action={<>
+        <button type="button" class="btn btn-line btn-sm" onClick={() => void ws.store.refreshProjectFacts(w().projectId, false, w().taskId)}>Refresh</button>
+        <button type="button" class="btn btn-sm" onClick={() => ws.store.dismissSavedCardWarning(w().taskId)}>Dismiss</button>
+      </>}>
+      {w().outcome === "refused"
+        ? "Your message was delivered, but the saved task card could not be reopened, so it may still show its earlier review state. Refresh reads the task again."
+        : "Your message was delivered. Whether the saved task card was reopened could not be confirmed. Refresh reads the task again."}
+    </Strip>}</Show>
+  </>;
 }

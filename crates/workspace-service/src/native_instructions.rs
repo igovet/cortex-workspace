@@ -136,6 +136,8 @@ pub(crate) fn supports(stage: Option<&str>, name: &str) -> bool {
         | "user_question_request"
         | "answer_submit"
         | "plan_submit"
+        | "start_review"
+        | "start_verification"
         | "handoff_retry"
         | "list_route_options"
         | "synthesis_submit"
@@ -317,9 +319,12 @@ pub(crate) fn compose(name: &str, stage: Option<&str>, engine: EngineKind) -> Co
     }
     text.push_str(&p.body);
     if tools.iter().any(|tool| tool["name"] == "plan_submit") {
-        text.push_str("\n## Native capability boundary\n\nCall only tools advertised on this channel. Never substitute native engine mutations or invented receipts.\n\nYour tools_discover lists only your channel. For even a single file or directory change, use plan_submit to assign a general worker the authorized paths and a check. Carry any owner requirement to use project tools into the assignment. The worker can use project_write, project_edit or project_mkdir within its permissions. Their absence here is expected and does not block planning.\n");
+        text.push_str("\n## Native capability boundary\n\nCall only tools advertised on this channel. Never substitute native engine mutations or invented receipts.\n\nYour tools_discover lists only your channel. For even a single file or directory change, use plan_submit to assign a general worker the authorized paths and a check. Carry any owner requirement to use project tools into the assignment. The worker can use project_write, project_edit or project_mkdir within its permissions. Their absence here is expected and does not block planning. When plan_submit returns PLAN_READY, end this turn immediately so Cortex can start the assignments.\n");
     } else {
         text.push_str("\n## Native capability boundary\n\nOnly the tools advertised on this channel are available. Report a missing capability; never replace it with native engine mutations or invented receipts.\n");
+    }
+    if tools.iter().any(|tool| tool["name"] == "start_review") {
+        text.push_str("\nUse start_review or start_verification for a ready phase. End the turn on acceptance.\n");
     }
     if tools.iter().any(|tool| tool["name"] == "outside_command") {
         text.push_str("\nFor an in-scope host operation that needs outside_command, call it directly; in Workspace Auto that includes probes and dependency installs in a linked checkout. The runtime evaluates each request under the current access mode: report a refusal as returned and respect a denial.\n");
@@ -344,6 +349,9 @@ pub(crate) fn compose(name: &str, stage: Option<&str>, engine: EngineKind) -> Co
     }
     if tools.iter().any(|tool| tool["name"] == "external_job_wait") {
         text.push_str("\nObserving an existing external operation: Use external_job_wait for the verified source and exact run when its producer updates a supported status artifact on its own, then end the turn once Cortex confirms the wait. If the only evidence is an unsupported snapshot or would need you to keep polling, keep the observations and request a revised observation route. In-progress status alone is not a failure, and the producer's status is an observation, not verification.\n");
+    }
+    if tools.iter().any(|tool| tool["name"] == "list_route_options") {
+        text.push_str("\nChoose the team, order and parallelism. Check list_route_options for MCP grants by role and checkout. Specify tools, scope and evidence. Workers confirm availability. On failure check prior outcomes, decide the next action and explain changed inputs. Retain valid work, scope review to changes and show evidence per requirement.\n");
     }
     let discovery = if engine == EngineKind::Claude {
         "`mcp__cortex__tools_discover`"
@@ -395,6 +403,8 @@ pub(crate) fn compose(name: &str, stage: Option<&str>, engine: EngineKind) -> Co
             "external_job_wait",
             "project_read",
             "project_edit",
+            "start_review",
+            "start_verification",
             "plan_submit",
             "steer_plan",
             "steer_worker",
@@ -540,7 +550,12 @@ mod tests {
             let prompt = compose("orchestrator", None, engine).unwrap();
             assert!(prompt.contains(guidance));
             assert!(prompt.contains("tools_discover lists only your channel"));
+            let handoff = "When plan_submit returns PLAN_READY, end this turn immediately";
+            assert!(prompt.contains(handoff));
             let steering = Some(cortex_core::lifecycle::steering::ACTIVE_STAGE);
+            assert!(!compose("orchestrator", steering, engine)
+                .unwrap()
+                .contains(handoff));
             assert!(!compose("orchestrator", steering, engine)
                 .unwrap()
                 .contains(guidance));
@@ -557,7 +572,7 @@ mod tests {
         assert!(signature.contains("recommended=integer 1..8"));
         assert_eq!(
             signature
-                .matches("[string | {label=string 1..1000, detail?=string 1..1000}]")
+                .matches("[string | {label=string >= 1, detail?=string >= 1}]")
                 .count(),
             2
         );
@@ -1006,7 +1021,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join("|");
         assert!(plan.contains(&format!("competencies=[{choices}]")));
-        assert!(plan.contains("base_sufficiency_reason?=string 1..600"));
+        assert!(plan.contains("base_sufficiency_reason?=string >= 1"));
         assert!(plan.contains("required for competencies=[]"));
         assert!(plan.contains("objective=string"));
         assert!(plan.contains("Technical writing uses documentation"));

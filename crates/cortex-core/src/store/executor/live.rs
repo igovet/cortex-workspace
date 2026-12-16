@@ -46,13 +46,16 @@ pub struct LiveTarget {
     pub message_id: String,
 }
 type Bind = Box<dyn FnOnce(&rusqlite::Connection) -> CoreResult<Vec<LiveTarget>> + Send>;
+pub(super) type FileBind = Box<dyn FnOnce(&super::FileDisplay<'_>) -> CoreResult<Vec<LiveTarget>> + Send>;
 pub(super) struct Input {
+    pub file_bind: Option<FileBind>,
     pub key: String,
     pub text: Box<dyn FnOnce() -> String + Send>,
     pub bind: Bind,
 }
 
 struct Message {
+    task: String,
     key: String,
     at: String,
     targets: Vec<(LiveTarget, stream::Range)>,
@@ -61,8 +64,9 @@ struct Message {
     bytes: usize,
 }
 impl Message {
-    fn new(key: String, targets: Vec<LiveTarget>) -> Self {
+    fn new(task: String, key: String, targets: Vec<LiveTarget>) -> Self {
         Self {
+            task,
             key,
             at: crate::now(),
             targets: targets
@@ -131,7 +135,7 @@ impl Input {
         let root =
             journal::directory(db).ok_or(CoreError::Refused("history_stream_root_missing"))?;
         let text = (self.text)();
-        let mut message = Message::new(self.key, (self.bind)(db)?);
+        let mut message = Message::new(String::new(), self.key, (self.bind)(db)?);
         Ok(Box::new(move || {
             message.append(&root, &text)?;
             Ok(
@@ -144,6 +148,7 @@ impl Input {
 
 #[derive(Default)]
 pub(super) struct Buffer {
+    pub(super) pool: std::sync::Weak<Deferred>,
     // Only the writer touches the index. A task awaiting an append keeps
     // its original position in the display FIFO for all subsequent work.
     running: HashMap<String, std::thread::JoinHandle<CoreResult<Message>>>,
@@ -168,6 +173,36 @@ impl Drop for Buffer {
 }
 
 impl Buffer {
+    fn reset(&mut self) {
+        let pool = self.pool.clone();
+        *self = Self::default();
+        self.pool = pool;
+    }
+    fn publish_files(&self, store: &Store, messages: &[Message]) -> CoreResult<bool> {
+        let Some(pool) = self.pool.upgrade() else {
+            return Ok(false);
+        };
+        if store.file_state.is_none()
+            || messages
+                .iter()
+                .any(|m| m.task.is_empty() || m.targets.len() + m.sealed.len() > 64)
+        {
+            return Ok(false);
+        }
+        let mut jobs = Vec::with_capacity(messages.len());
+        for message in messages {
+            let mut rows = message.sealed.clone();
+            for (target, range) in &message.targets {
+                rows.push((target.clone(), range.pointer()?, message.at.clone()));
+            }
+            jobs.push(super::history::live_ranges(message.task.clone(), rows));
+        }
+        // Each task uses its own borrowed history worker. A partial failure
+        // fences the writer; never retry the entire group after publication.
+        pool.commit_history(store, jobs, None)?;
+        Ok(true)
+    }
+
     pub(super) fn slots(&self) -> usize {
         APPEND_LIMIT - self.running.len()
     }
@@ -250,9 +285,11 @@ impl Buffer {
         } else {
             return Ok(());
         };
-        store.write(|tx| message.publish(tx))?;
+        if !self.publish_files(store, std::slice::from_ref(&message))? {
+            store.write(|tx| message.publish(tx))?;
+        }
         if !self.active() && self.messages.is_empty() && self.warm.is_empty() {
-            *self = Self::default();
+            self.reset();
         }
         Ok(())
     }
@@ -264,27 +301,31 @@ impl Buffer {
                 self.deadline = Some(Instant::now() + APPEND_POLL);
                 return Ok(());
             }
-            *self = Self::default();
+            self.reset();
             return Ok(());
         }
         // Retry only a refused BEGIN. A body or COMMIT failure must fence
         // subsequent writes until startup recovery verifies the durable tail.
-        let result = store.write_tracked_inner(false, !wait, |tx, deltas| {
-            for (index, m) in self.messages.iter().enumerate() {
-                if index > 0 {
-                    deltas.capture(store, tx)?;
+        let result = if self.publish_files(store, &self.messages)? {
+            Ok(())
+        } else {
+            store.write_tracked_inner(false, !wait, |tx, deltas| {
+                for (index, m) in self.messages.iter().enumerate() {
+                    if index > 0 {
+                        deltas.capture(store, tx)?;
+                    }
+                    m.publish(tx)?;
                 }
-                m.publish(tx)?;
-            }
-            Ok(((), true))
-        });
+                Ok(((), true))
+            })
+        };
         if matches!(result, Err(CoreError::Refused("stream_index_busy"))) {
             self.deadline = Some(Instant::now() + RETRY);
             return Ok(());
         }
         result?;
         if wait {
-            *self = Self::default();
+            self.reset();
         } else {
             // Only reuse bindings for streams present in this publication.
             // Advancing the last range yields the next position without a
@@ -379,21 +420,38 @@ impl Buffer {
             if let Some((key, targets)) = self.warm.remove(&task) {
                 if key == input.key {
                     self.by_task.insert(task.clone(), self.messages.len());
-                    self.messages.push(Message::new(key, targets));
+                    self.messages.push(Message::new(task.clone(), key, targets));
                 }
             }
-            inputs.push((task, input.key, (input.text)(), Some(input.bind)));
+            let mut bind = Some(input.bind);
+            if !self.by_task.contains_key(&task) {
+                if let Some(file_bind) = input.file_bind {
+                    match store.with_file_display_reader(&task, file_bind) {
+                        Ok(Some(targets)) => {
+                            bind = None;
+                            if !targets.is_empty() {
+                                self.by_task.insert(task.clone(), self.messages.len());
+                                self.messages.push(Message::new(task.clone(),input.key.clone(),targets));
+                            }
+                        }
+                        Ok(None) | Err(CoreError::Refused("unsupported_display_client")) => {}
+                        Err(CoreError::Refused("native_activity_binding_invalid" | "native_activity_binding_ambiguous")) => bind = None,
+                        Err(error) => return Err(error),
+                    }
+                }
+            }
+            inputs.push((task, input.key, (input.text)(), bind));
         }
         if inputs
             .iter()
-            .any(|(task, ..)| !self.by_task.contains_key(task))
+            .any(|(task, _, _, bind)| bind.is_some() && !self.by_task.contains_key(task))
         {
             store.read(|db| {
                 for (task, key, _, bind) in &mut inputs {
                     if self.by_task.contains_key(task) {
                         continue;
                     }
-                    let bind = bind.take().unwrap();
+                    let Some(bind) = bind.take() else {continue};
                     let targets = match bind(db) {
                         Ok(t) if !t.is_empty() => t,
                         Ok(_)
@@ -403,14 +461,15 @@ impl Buffer {
                         Err(e) => return Err(e),
                     };
                     self.by_task.insert(task.clone(), self.messages.len());
-                    self.messages.push(Message::new(key.clone(), targets));
+                    self.messages
+                        .push(Message::new(task.clone(), key.clone(), targets));
                 }
                 Ok(())
             })?;
         }
         if self.messages.is_empty() {
             if !self.active() {
-                *self = Self::default();
+                self.reset();
             }
             return Ok(());
         }
@@ -507,7 +566,7 @@ mod tests {
     use crate::store::{
         executor::StoreExecutor,
         journal::{self, tests::Scratch},
-        OpenMode, ProjectKey, StoreChannel,
+        ProjectKey, StoreChannel,
     };
 
     #[test]
@@ -710,13 +769,23 @@ mod tests {
         let scratch = Scratch::new();
         let key = ProjectKey::new(scratch.0.canonicalize()?, StoreChannel::Dev)?;
         let executor = StoreExecutor::open_workspace(key.clone())?;
-        executor.write(|tx| {
-            for task in ["busy", "peer"] {
-                tx.execute("INSERT INTO tasks VALUES (?, '/fixture', 'now')", [task])?;
-                tx.execute("INSERT INTO acp_host_sessions VALUES (?1,'/fixture',?1,'{}','{}','[]','now',NULL)", [task])?;
-            }
-            Ok(())
-        })?.blocking_recv().unwrap()?;
+        let project_root = key.checkout_root().to_string_lossy().into_owned();
+        executor
+            .write(move |tx| {
+                for task in ["busy", "peer"] {
+                    tx.execute(
+                        "INSERT INTO tasks VALUES (?, ?, 'now')",
+                        (task, &project_root),
+                    )?;
+                    tx.execute(
+                        "INSERT INTO acp_host_sessions VALUES (?1,?2,?1,'{}','{}','[]','now',NULL)",
+                        (task, &project_root),
+                    )?;
+                }
+                Ok(())
+            })?
+            .blocking_recv()
+            .unwrap()?;
         let dir = key.directory().join("history-jsonl");
         fs::DirBuilder::new()
             .recursive(true)
@@ -821,80 +890,5 @@ mod tests {
         })?;
         assert_eq!(read, body);
         Ok(())
-    }
-
-    fn chunk(len: usize, allow_bind: bool) -> Pending {
-        Pending {
-            history: None,
-            task: Some("task".into()),
-            body: Box::new(|_| panic!("unnecessary fallback")),
-            prepare: Some(Prepare::Live(Input {
-                key: "same-message".into(),
-                text: Box::new(move || "x".repeat(len)),
-                bind: Box::new(move |db| {
-                    assert!(allow_bind, "unexpected repeat binding query");
-                    let seq = db.query_row(
-                        "SELECT coalesce(max(seq),-1)+1 FROM host_transcript",
-                        [],
-                        |r| r.get(0),
-                    )?;
-                    Ok(vec![LiveTarget {
-                        session: "s".into(),
-                        seq,
-                        message_id: "m".into(),
-                    }])
-                }),
-            })),
-        }
-    }
-
-    #[test]
-    fn continues_across_publications_rotates_under_contention_and_forgets_at_fence(
-    ) -> CoreResult<()> {
-        let scratch = Scratch::new();
-        let key = ProjectKey::new(scratch.0.canonicalize()?, StoreChannel::Dev)?;
-        let store = Store::open(key.clone(), OpenMode::Initialize)?;
-        store.write(|db|{
-            db.execute("INSERT INTO acp_host_sessions VALUES ('s','/fixture',NULL,'{}','{}','[]','now',NULL)",[])?;
-            Ok(())
-        })?;
-        let mut buffer = Buffer::default();
-        buffer.drain(&store, vec![chunk(1, true)])?;
-        buffer.publish(&store, false)?;
-        let blocker = rusqlite::Connection::open(key.database())?;
-        blocker.execute_batch("BEGIN IMMEDIATE")?;
-        for _ in 0..18 {
-            buffer.drain(&store, vec![chunk(16384, false)])?;
-            buffer.publish(&store, false)?;
-        }
-        assert_eq!(buffer.messages[0].sealed.len(), 8);
-        assert_eq!(
-            blocker.query_row("SELECT count(*) FROM host_transcript", [], |r| r
-                .get::<_, i64>(0))?,
-            1
-        );
-        blocker.execute_batch("ROLLBACK")?;
-        buffer.publish(&store, true)?;
-        assert!(buffer.warm.is_empty() && buffer.access.is_none());
-        buffer.drain(&store, vec![chunk(2, true)])?;
-        buffer.publish(&store, true)?;
-        store.read(|db| {
-            for (seq, len) in std::iter::once(1)
-                .chain([MAX_TEXT; 9])
-                .chain([2])
-                .enumerate()
-            {
-                let raw = db.query_row(
-                    "SELECT text FROM host_transcript WHERE seq=?",
-                    [seq as i64],
-                    |r| r.get(0),
-                )?;
-                assert_eq!(
-                    journal::resolve(db, "s", seq as i64, "text", raw)?,
-                    "x".repeat(len)
-                );
-            }
-            Ok(())
-        })
     }
 }

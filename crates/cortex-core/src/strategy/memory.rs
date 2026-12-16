@@ -1,10 +1,13 @@
 //! Relevance, freshness and delivery budget for fact memory.
-use crate::{store::fact_memory, CoreResult};
+use crate::{
+    store::fact_memory::{self, Fact},
+    CoreResult,
+};
 use rusqlite::Connection;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
-const MAX_SCOPES: usize = 16;
+pub(crate) const MAX_SCOPES: usize = 16;
 const CANDIDATES: i64 = 24;
 pub const BRIEF_BYTES: usize = 2048;
 
@@ -15,24 +18,31 @@ pub fn select(
     task: &str,
     scope: &[String],
     covers: impl Fn(&str, &str) -> bool,
+    current_sha256: impl FnMut(&str) -> Option<String>,
+    budget: usize,
+) -> CoreResult<Option<Value>> {
+    select_with(
+        task,
+        scope,
+        covers,
+        current_sha256,
+        budget,
+        |exact, pattern, limit| fact_memory::recent(db, exact, pattern, limit),
+    )
+}
+
+pub(crate) fn select_with(
+    task: &str,
+    scope: &[String],
+    covers: impl Fn(&str, &str) -> bool,
     mut current_sha256: impl FnMut(&str) -> Option<String>,
     budget: usize,
+    mut recent: impl FnMut(Option<&str>, &str, i64) -> CoreResult<Vec<Fact>>,
 ) -> CoreResult<Option<Value>> {
     let mut candidates = BTreeMap::new();
     for scope in scope.iter().take(MAX_SCOPES) {
-        // Restrict the index lookup to the literal part. The exact runtime
-        // matcher below handles directory boundaries and the wildcard grammar.
-        let (exact, pattern) = if scope == "." {
-            (None, "*".to_owned())
-        } else if let Some(wildcard) = scope.find(['*', '?']) {
-            (None, format!("{}*", scope[..wildcard].replace('[', "[[]")))
-        } else {
-            (
-                Some(scope.as_str()),
-                format!("{}/*", scope.replace('[', "[[]")),
-            )
-        };
-        for fact in fact_memory::recent(db, exact, &pattern, CANDIDATES)? {
+        let (exact, pattern) = query_pattern(scope);
+        for fact in recent(exact, &pattern, CANDIDATES)? {
             if covers(scope, &fact.path) {
                 candidates.insert(fact.sequence, fact);
             }
@@ -74,6 +84,18 @@ pub fn select(
         return Ok(None);
     }
     Ok(Some(envelope(&delivered)?))
+}
+
+/// Restrict the lookup to the literal prefix. The exact runtime matcher
+/// handles directory boundaries and the wildcard grammar.
+pub(crate) fn query_pattern(scope: &str) -> (Option<&str>, String) {
+    if scope == "." {
+        (None, "*".to_owned())
+    } else if let Some(wildcard) = scope.find(['*', '?']) {
+        (None, format!("{}*", scope[..wildcard].replace('[', "[[]")))
+    } else {
+        (Some(scope), format!("{}/*", scope.replace('[', "[[]")))
+    }
 }
 
 fn envelope(facts: &[Value]) -> CoreResult<Value> {

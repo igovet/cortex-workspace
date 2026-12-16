@@ -50,6 +50,8 @@ function machine(options: { attachments?: boolean; started?: boolean; product?: 
     "machine.call": message => {
       const { op, params } = message as { op: string; params?: Sent & { action?: string; message?: Partial<Message>; messageId?: string; attachments?: boolean } };
       if (op === "product.read") return { ok: true, result: params?.attachments ? options.saved ?? [] : product };
+      // A sprint lookup reads product.board with its sprintId; the service answers the same saved sprints.
+      if (op === "product.board") return { ok: true, result: product };
       if (op === "product.message" && params?.action === "add") { product.messages.push(params.message!); return { ok: true, result: {} }; }
       if (op === "product.message" && params?.action === "remove") { product.messages = product.messages.filter(m => m.id !== params.messageId); return { ok: true, result: {} }; }
       if (op === "product.sprint" && params?.action === "create") { product.sprints.push({ id: "sp", projectId: "p", description: params.description, attachments: params.attachments, title: "S", planning: "planning", runMode: "manual", targetBranch: null, conversation: [], plan: null, materializedVersion: null, taskIds: [], queueState: "idle", pauseReason: null }); return { ok: true, result: { sprintId: "sp" } }; }

@@ -295,6 +295,63 @@ async fn combined_board_snapshot_confirms_saved_membership() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn mixed_board_confirms_started_and_draft_owner_fields() {
+    let (_scratch, service, runtime, project) = planning_fixture("mixed-board").await;
+    let p = project.clone();
+    let (active, draft) = runtime
+        .host
+        .executor
+        .owner_publication(move |store| {
+            let create = |request, title| {
+                cortex_core::workspace::create_draft(store, &p, &actor(), &json!({
+                    "protocol":{"major":1,"minor":17},"requestId":request,"projectId":p,
+                    "actorId":actor(),"operation":"tasks.create","target":p,"expectedVersion":"0",
+                    "ownerEpoch":null,"payload":{"description":"Board description","draftTitle":title,
+                        "checkout":{"kind":"main"}}
+                }))
+            };
+            let active = create("mixed-active", "Active title")?.receipt;
+            let draft = create("mixed-draft", "Draft title")?.receipt;
+            let started = cortex_core::workspace::start_native(store, &p, &actor(), &json!({
+                "protocol":{"major":1,"minor":17},"requestId":"mixed-start","projectId":p,
+                "actorId":actor(),"operation":"tasks.start","target":active["target"],
+                "expectedVersion":active["entityVersion"],"ownerEpoch":null,"payload":{}
+            }))?;
+            let task = started["task"].as_str().unwrap();
+            store.write(|db| {
+                db.execute(
+                    "INSERT INTO runtime_events(task_id,type,actor,payload_json,created_at)
+                     VALUES(?1,'NATIVE_TASK_SETTINGS','runtime',?2,'2026-01-01T00:00:00Z'),
+                     (?1,'NATIVE_ACCESS_SWITCHED','runtime','{\"mode\":\"development\"}','2026-01-01T00:00:01Z')",
+                    (task, json!({"settings":{"language":"ro","mode":"guarded"}}).to_string()),
+                )?;
+                Ok(())
+            })?;
+            Ok((active["target"].as_str().unwrap().to_owned(), draft["target"].as_str().unwrap().to_owned()))
+        })
+        .await
+        .unwrap();
+    let reply = service
+        .native_board_snapshot(json!({
+            "protocol":{"major":2,"mapping":2},"requestId":"mixed-board","projectId":project,
+            "operation":"tasks.board","payload":{"id":project}
+        }))
+        .await
+        .unwrap();
+    let items = reply["projection"]["data"]["value"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert!(items.iter().any(|row| row["taskId"] == active && row["executionId"].is_string()));
+    assert!(items.iter().any(|row| row["taskId"] == draft && row["executionId"].is_null()));
+    let tasks = &reply["boardProduct"]["tasks"];
+    assert_eq!(tasks[&active]["title"], "Active title");
+    assert_eq!(tasks[&active]["settings"]["language"], "ro");
+    assert_eq!(tasks[&active]["settings"]["mode"], "development");
+    assert_eq!(tasks[&draft]["title"], "Draft title");
+    assert_eq!(reply["boardProduct"], call(&service, "product.board", &project, json!({})).await);
+    service.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn sprint_planner_identity_is_public_with_the_draft_before_the_sprint_link() {
     let (_scratch, service, runtime, project) = planning_fixture("planner-identity").await;
     let sprint_id = task_sprint(

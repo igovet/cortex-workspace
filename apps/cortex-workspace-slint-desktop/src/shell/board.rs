@@ -26,7 +26,7 @@ use std::collections::BTreeMap;
 use workspace_client_core::{
     model::ConflictState,
     store::{
-        selectors::{awaits_owner, card_fact, ColumnId},
+        selectors::{awaits_owner, card_fact, ColumnId, Fact},
         TaskView,
     },
     views::board::{card_action, card_age, machine_board, CardActionKind, MachineBoard},
@@ -217,7 +217,18 @@ fn branch(view: &TaskView) -> String {
 }
 
 fn card(view: &TaskView, motion_key: String, title_lines: i32, slot: &Slot, now: i64) -> BoardCard {
-    let fact = card_fact(view);
+    const DRAFT_SAVED: &str = "Draft saved. Creating task…";
+    let pending = view.task.presentation.draft_pending == Some(true);
+    let fact = if pending {
+        Fact {
+            text: DRAFT_SAVED.into(),
+            tone: "st-run",
+            icon: "loader",
+            spin: true,
+        }
+    } else {
+        card_fact(view)
+    };
     let action = card_action(view);
     let bad = conflicted(view);
     BoardCard {
@@ -240,11 +251,11 @@ fn card(view: &TaskView, motion_key: String, title_lines: i32, slot: &Slot, now:
             .map(|a| a.label.as_str())
             .unwrap_or_default()
             .into(),
-        action_enabled: action
-            .as_ref()
-            .is_some_and(|a| a.kind == CardActionKind::Go),
+        action_enabled: !pending
+            && action.as_ref().is_some_and(|a| a.kind == CardActionKind::Go),
         action_line: action.as_ref().is_some_and(|a| a.line),
         action_reason: match action.as_ref().map(|a| a.kind) {
+            Some(_) if pending => DRAFT_SAVED.into(),
             Some(CardActionKind::Go) | None => Default::default(),
             Some(_) => RUN_REASON.into(),
         },
@@ -576,6 +587,46 @@ mod tests {
         // tick (`I n="check"`) for a closed task's "Done".
         assert_eq!(card("t4").fact_icon.as_str(), "merge");
         assert_eq!(mark("check"), "check");
+    }
+
+    #[test]
+    fn a_saved_draft_card_returns_to_its_normal_state_when_created() {
+        let mut demo = seed::demo();
+        let mut draft = seed::task("draft", "alpha", "Write release notes", "draft", None);
+        draft.execution_id = None;
+        draft.presentation.draft_pending = Some(true);
+        demo.boards[0].1.push(draft);
+
+        let mut motion = BoardMotion::default();
+        let saved = board(&client(&demo), None, 0, &mut motion)
+            .cards
+            .into_iter()
+            .find(|card| card.key == "draft")
+            .unwrap();
+        assert_eq!(saved.fact.as_str(), "Draft saved. Creating task…");
+        assert!(saved.fact_working);
+        assert_eq!(saved.fact_tone, StatusKind::Running);
+        assert_eq!(saved.action.as_str(), "Start");
+        assert!(!saved.action_enabled);
+        assert_eq!(saved.action_reason, saved.fact);
+
+        demo.boards[0]
+            .1
+            .last_mut()
+            .unwrap()
+            .presentation
+            .draft_pending = None;
+        let created = board(&client(&demo), None, 0, &mut motion)
+            .cards
+            .into_iter()
+            .find(|card| card.key == "draft")
+            .unwrap();
+        assert_eq!(created.motion_key, saved.motion_key);
+        assert_eq!(created.fact.as_str(), "Draft, ready to start");
+        assert!(!created.fact_working);
+        assert_eq!(created.action.as_str(), "Start");
+        assert!(!created.action_enabled);
+        assert_eq!(created.action_reason.as_str(), RUN_REASON);
     }
 
     #[test]

@@ -51,6 +51,13 @@ fn main() {
 /// which can hold a stopping service until systemd's SIGKILL. After an orderly stop the
 /// runtime is released within `RELEASE_BOUND` and the process exits.
 fn service_main() {
+    // Opt-in storage queue counters for load measurements (no SQL text or ids).
+    if cortex_core::store::telemetry::enabled() {
+        std::thread::spawn(|| loop {
+            std::thread::sleep(std::time::Duration::from_secs(10));
+            eprintln!("storage telemetry: {:?}", cortex_core::store::telemetry::snapshot());
+        });
+    }
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

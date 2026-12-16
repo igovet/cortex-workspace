@@ -221,6 +221,13 @@ fn phase_graph(
         ready.retain(|candidate| Some(candidate) == node.as_ref());
         node
     } else {
+        if stage == "execution"
+            && nodes
+                .iter()
+                .any(|node| node.stage == "execution" && node.status == "failed")
+        {
+            hold_failed_scope(db, task, revision, &mut ready)?;
+        }
         None
     };
     Ok(ReadyGraph {
@@ -230,6 +237,64 @@ fn phase_graph(
         held_ready,
         conflict_node,
     })
+}
+
+/// A failed writer may have left partial changes. Keep overlapping writers
+/// and scoped reviews on this revision behind its recovery decision.
+fn hold_failed_scope(
+    db: &Connection,
+    task: &str,
+    revision: i64,
+    ready: &mut Vec<String>,
+) -> CoreResult<()> {
+    if ready.is_empty() {
+        return Ok(());
+    }
+    let rows = db
+        .prepare(
+            "SELECT node_id,role,stage,status,scope_json,assignment_ref FROM runtime_nodes
+             WHERE task_id=? AND revision=? AND ((stage='execution' AND status='failed')
+                OR (stage IN ('execution','outcome_review') AND status='pending'))",
+        )?
+        .query_map((task, revision), |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, Option<String>>(5)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut failed_scope = Vec::new();
+    let mut candidates = Vec::new();
+    for (node, role, stage, status, scope, assignment) in rows {
+        if status != "failed" && !ready.contains(&node) {
+            continue;
+        }
+        let scoped_review = stage == crate::lifecycle::outcome_review::STAGE;
+        if !scoped_review && policy::node_read_only(db, task, revision, &node, &role, &stage)? {
+            continue;
+        }
+        let scope = policy::effective_scope_tx(db, task, assignment.as_deref(), &scope)?;
+        if status == "failed" {
+            failed_scope.extend(scope);
+        } else {
+            candidates.push((node, scope));
+        }
+    }
+    let blocked: BTreeSet<_> = candidates
+        .into_iter()
+        .filter_map(|(node, scope)| {
+            scope
+                .iter()
+                .any(|path| failed_scope.iter().any(|failed| policy::overlaps(path, failed)))
+                .then_some(node)
+        })
+        .collect();
+    ready.retain(|node| !blocked.contains(node));
+    Ok(())
 }
 
 fn unfinished(node: &Node) -> bool {
@@ -357,6 +422,106 @@ pub struct ClaimBatch {
     pub measured_priority: bool,
 }
 
+enum BookingCheckout {
+    Canonical,
+    Review(policy::ReviewSnapshot),
+    Assignment {
+        shared_peer: Option<String>,
+        ordinary_isolation: bool,
+        dirty_batch: Option<String>,
+    },
+}
+
+struct BookingCheckpoint {
+    predecessor: String,
+    epoch: i64,
+    checkpoint: Value,
+}
+
+/// One admitted node and the effects that must commit with its running state.
+/// Apply it before admitting the next node, whose scope and checkout checks
+/// must see this booking.
+struct ClaimBooking<'a> {
+    task: &'a str,
+    revision: i64,
+    node: &'a str,
+    assignment: String,
+    checkout: BookingCheckout,
+    proposals: Vec<policy::SharedProposalFile>,
+    retry_checkpoint: Option<BookingCheckpoint>,
+}
+
+impl ClaimBooking<'_> {
+    fn assignment_ref(task: &str, channel: &str, revision: i64, node: &str, retry: i64) -> String {
+        let key = format!("runtime:{revision}:{node}:{retry}");
+        crate::digest(format!("{task}|{channel}|{key}").as_bytes())
+    }
+
+    fn event_payload(&self) -> Value {
+        json!({"node":self.node,"assignment_ref":self.assignment,"revision":self.revision})
+    }
+
+    fn checkout_event(&self) -> Option<(&'static str, Value)> {
+        match &self.checkout {
+            BookingCheckout::Canonical => None,
+            BookingCheckout::Review(selection) => {
+                let mut payload = self.event_payload();
+                if let policy::ReviewSnapshot::Retry { deferral, changed } = selection {
+                    payload["retry_after_deferral"] = json!(deferral);
+                    payload["input_changed"] = json!(changed);
+                }
+                Some(("REVIEW_WORKTREE_SELECTED", payload))
+            }
+            BookingCheckout::Assignment {
+                shared_peer,
+                ordinary_isolation,
+                dirty_batch,
+            } => {
+                let mut payload = self.event_payload();
+                payload["shared_peer_node"] = json!(shared_peer);
+                payload["ordinary_isolation"] = json!(ordinary_isolation);
+                payload["sprint_dirty_batch"] = json!(dirty_batch);
+                Some(("ASSIGNMENT_WORKTREE_SELECTED", payload))
+            }
+        }
+    }
+}
+
+fn book_claim_tx(db: &Transaction<'_>, booking: &ClaimBooking<'_>) -> CoreResult<()> {
+    let (task, revision, node, assignment) = (
+        booking.task,
+        booking.revision,
+        booking.node,
+        &booking.assignment,
+    );
+    db.execute(
+        "UPDATE runtime_nodes SET status='running',assignment_ref=? WHERE task_id=? AND revision=? AND node_id=?",
+        (assignment, task, revision, node),
+    )?;
+    event_tx(db, task, "ASSIGNMENT_CREATED", booking.event_payload())?;
+    if let Some((kind, payload)) = booking.checkout_event() {
+        event_tx(db, task, kind, payload)?;
+    }
+    if !booking.proposals.is_empty() {
+        policy::retain_proposal_scope(db, task, revision, node, assignment, &booking.proposals)?;
+    }
+    policy::peer_yield::claimed_tx(db, task, node, assignment)?;
+    if let Some(retry) = &booking.retry_checkpoint {
+        crate::workspace::worktrees::assignments::rebind_checkpoint(
+            db,
+            task,
+            revision,
+            node,
+            &retry.predecessor,
+            assignment,
+            retry.epoch,
+            &retry.checkpoint,
+        )?;
+    }
+    crate::lifecycle::waits::dependency::consume(db, task, revision, node, assignment)?;
+    crate::lifecycle::waits::external_job_watch::consume(db, task, revision, node, assignment)
+}
+
 /// Optional ordering hints submitted by the coordinator. A lower value has
 /// precedence. Nodes without a hint retain the scheduler's measured
 /// longest-remaining-chain order.
@@ -413,17 +578,34 @@ pub fn claim_ready_batch_tx(
     {
         return Ok(ClaimBatch::default());
     }
-    let nodes = revision_nodes(db, task, revision)?;
+    let mut nodes = revision_nodes(db, task, revision)?;
     let used:i64=db.query_row("SELECT COUNT(*) FROM (
             SELECT coalesce(assignment_ref,'node:'||node_id) FROM runtime_nodes WHERE task_id=? AND revision=? AND status='running'
             UNION SELECT coalesce(p.idempotency_key,'attempt:'||r.attempt_id) FROM capacity_reservations r
             LEFT JOIN delegation_provisioning p ON p.attempt_id=r.attempt_id
             WHERE r.task_id=? AND r.kind='worker' AND r.state IN ('reserved','ambiguous'))",(task,revision,task),|r|r.get(0))?;
-    let mut slots = worker_limit().saturating_sub(used).max(0);
+    let plan: Value = serde_json::from_str(plan.as_deref().unwrap_or("{}"))?;
+    let limit = if stage == "execution" {
+        worker_limit().min(plan["max_parallel_workers"].as_i64().unwrap_or(i64::MAX))
+    } else {
+        worker_limit()
+    };
+    let mut slots = limit.saturating_sub(used).max(0);
     if slots == 0 {
         return Ok(ClaimBatch::default());
     }
-    let plan: Value = serde_json::from_str(plan.as_deref().unwrap_or("{}"))?;
+    // Stable graph ties follow the current plan. A full amendment can change
+    // the order without replacing the identities of existing node rows.
+    if let Some(tasks) = plan["tasks"].as_array() {
+        let positions: BTreeMap<_, _> = tasks
+            .iter()
+            .enumerate()
+            .filter_map(|(index, node)| Some((node["id"].as_str()?, index)))
+            .collect();
+        nodes.sort_by_key(|(node, _)| {
+            positions.get(node.id.as_str()).copied().unwrap_or(usize::MAX)
+        });
+    }
     let estimates = duration_estimates(db, &nodes, &plan)?;
     let ReadyGraph {
         nodes,
@@ -543,7 +725,11 @@ pub fn claim_ready_batch_tx(
                 }
                 RetryCheckout::Blocked => continue,
                 RetryCheckout::Ready(assignment, epoch, checkpoint) => {
-                    retry_checkpoint = Some((assignment, epoch, checkpoint));
+                    retry_checkpoint = Some(BookingCheckpoint {
+                        predecessor: assignment,
+                        epoch,
+                        checkpoint,
+                    });
                 }
             }
             true
@@ -617,58 +803,28 @@ pub fn claim_ready_batch_tx(
         let retry:i64=db.query_row("SELECT count(*) FROM runtime_events WHERE task_id=?
                 AND type IN ('ASSIGNMENT_RETRIED','REVIEW_EVIDENCE_RETURNED','REVIEW_WORKTREE_DEFERRED')
                 AND json_extract(payload_json,'$.node')=? AND json_extract(payload_json,'$.revision')=?",(task,&node,revision),|r|r.get(0))?;
-        let key = format!("runtime:{revision}:{node}:{retry}");
-        let assignment = crate::digest(format!("{task}|{channel}|{key}").as_bytes());
-        db.execute("UPDATE runtime_nodes SET status='running',assignment_ref=? WHERE task_id=? AND revision=? AND node_id=?",
-                (&assignment,task,revision,&node))?;
-        event_tx(
-            db,
-            task,
-            "ASSIGNMENT_CREATED",
-            json!({"node":node,"assignment_ref":assignment,"revision":revision}),
-        )?;
-        if let Some(selection) = review_checkout {
-            let mut selected = json!({"node":node,"assignment_ref":assignment,"revision":revision});
-            if let self::policy::ReviewSnapshot::Retry { deferral, changed } = selection {
-                selected["retry_after_deferral"] = json!(deferral);
-                selected["input_changed"] = json!(changed);
-            }
-            event_tx(db, task, "REVIEW_WORKTREE_SELECTED", selected)?;
+        let checkout = if let Some(selection) = review_checkout {
+            BookingCheckout::Review(selection)
         } else if isolated {
-            event_tx(
-                db,
-                task,
-                "ASSIGNMENT_WORKTREE_SELECTED",
-                json!({"node":node,"assignment_ref":assignment,"revision":revision,
-                    "shared_peer_node":shared_peer,"ordinary_isolation":ordinary_isolation,
-                    "sprint_dirty_batch":dirty_batch}),
-            )?;
-        }
-        if !proposals.is_empty() {
-            self::policy::retain_proposal_scope(db, task, revision, node, &assignment, &proposals)?;
-        }
-        self::policy::peer_yield::claimed_tx(db, task, &node, &assignment)?;
-        if let Some((predecessor, epoch, checkpoint)) = retry_checkpoint {
-            crate::workspace::worktrees::assignments::rebind_checkpoint(
-                db,
-                task,
-                revision,
-                node,
-                &predecessor,
-                &assignment,
-                epoch,
-                &checkpoint,
-            )?;
-        }
-        crate::lifecycle::waits::dependency::consume(db, task, revision, &node, &assignment)?;
-        crate::lifecycle::waits::external_job_watch::consume(
-            db,
+            BookingCheckout::Assignment {
+                shared_peer,
+                ordinary_isolation,
+                dirty_batch,
+            }
+        } else {
+            BookingCheckout::Canonical
+        };
+        let booking = ClaimBooking {
             task,
             revision,
-            &node,
-            &assignment,
-        )?;
-        claimed.push(assignment);
+            node,
+            assignment: ClaimBooking::assignment_ref(task, channel, revision, node, retry),
+            checkout,
+            proposals,
+            retry_checkpoint,
+        };
+        book_claim_tx(db, &booking)?;
+        claimed.push(booking.assignment);
         slots -= 1;
     }
     Ok(ClaimBatch {
@@ -841,6 +997,57 @@ pub fn settle_tx(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn booking_preserves_claim_identity_and_checkout_event_fields() {
+        let assignment = crate::digest(b"task|native-host|runtime:7:node:2");
+        let mut booking = ClaimBooking {
+            task: "task",
+            revision: 7,
+            node: "node",
+            assignment: ClaimBooking::assignment_ref("task", "native-host", 7, "node", 2),
+            checkout: BookingCheckout::Canonical,
+            proposals: Vec::new(),
+            retry_checkpoint: None,
+        };
+        assert_eq!(
+            booking.event_payload(),
+            json!({"node":"node","assignment_ref":assignment,"revision":7})
+        );
+        assert_eq!(booking.checkout_event(), None);
+
+        booking.checkout = BookingCheckout::Review(policy::ReviewSnapshot::Initial);
+        assert_eq!(
+            booking.checkout_event(),
+            Some(("REVIEW_WORKTREE_SELECTED", booking.event_payload()))
+        );
+        booking.checkout = BookingCheckout::Review(policy::ReviewSnapshot::Retry {
+            deferral: 31,
+            changed: "snapshot",
+        });
+        assert_eq!(
+            booking.checkout_event(),
+            Some((
+                "REVIEW_WORKTREE_SELECTED",
+                json!({"node":"node","assignment_ref":assignment,"revision":7,
+                    "retry_after_deferral":31,"input_changed":"snapshot"})
+            ))
+        );
+
+        booking.checkout = BookingCheckout::Assignment {
+            shared_peer: Some("peer".into()),
+            ordinary_isolation: true,
+            dirty_batch: None,
+        };
+        assert_eq!(
+            booking.checkout_event(),
+            Some((
+                "ASSIGNMENT_WORKTREE_SELECTED",
+                json!({"node":"node","assignment_ref":assignment,"revision":7,
+                    "shared_peer_node":"peer","ordinary_isolation":true,"sprint_dirty_batch":null})
+            ))
+        );
+    }
 
     #[test]
     fn worker_limit_is_optional_and_preserves_explicit_ceilings() {

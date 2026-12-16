@@ -1,4 +1,4 @@
-//! Engine turn delivery, retry, and outcome evidence.
+//! Engine turn delivery and outcome evidence.
 use super::*;
 use crate::native_owner_controls::{TurnInput, GUIDANCE_PREEMPTION_UNCONFIRMED};
 use crate::native_route_hold::{Attempt as RouteAttempt, RouteKey, LIMITED};
@@ -17,6 +17,7 @@ fn role_name(role: &SessionRole) -> &'static str {
     match role {
         SessionRole::Coordinator => "coordinator",
         SessionRole::ActiveSteering => "active_steering",
+        SessionRole::WorkerResults { .. } => "worker_results",
         SessionRole::PeerCoordination { .. } => "peer_coordination",
         SessionRole::OwnerDecision { .. } => "owner_decision",
         SessionRole::Handoff { .. } => "handoff",
@@ -62,6 +63,7 @@ impl Runtime {
     /// Retry an uncommitted coordinator turn once in a fresh session with
     /// the original authority and route. A second watchdog trip returns
     /// the evidence for a scoped decision before any model switch.
+    #[cfg(test)]
     pub(super) async fn turn(
         &self,
         task: &str,
@@ -71,18 +73,34 @@ impl Runtime {
         prompt: &str,
         cancelled: watch::Receiver<bool>,
     ) -> CoreResult<()> {
+        self.turn_input(task, owner, role, route, prompt, cancelled, None).await
+    }
+
+    // Only the driver can mark an automatic prefix. Never infer one from
+    // owner text, even when it happens to match a recovery instruction.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn turn_input(
+        &self,
+        task: &str,
+        owner: &OwnerEpoch,
+        role: SessionRole,
+        route: SessionRoute,
+        prompt: &str,
+        cancelled: watch::Receiver<bool>,
+        automatic_prefix: Option<usize>,
+    ) -> CoreResult<()> {
         let before = self.turn_marker(task).await?;
         let first = self
-            .turn_once(
+            .turn_once_scoped(
                 task,
                 owner,
                 role.clone(),
                 route.clone(),
                 prompt,
                 cancelled.clone(),
-                None,
+                None, None, None, automatic_prefix,
             )
-            .await;
+            .await.map(|_| ());
         let result = self.keep_committed_turn(task, &before, first).await;
         if !matches!(&result, Err(error) if error.code() == "native_turn_degenerate") {
             return result;
@@ -92,8 +110,8 @@ impl Runtime {
             return Ok(());
         }
         let retry = self
-            .turn_once(task, owner, role, route, prompt, cancelled, None)
-            .await;
+            .turn_once_scoped(task, owner, role, route, prompt, cancelled, None, None, None, automatic_prefix)
+            .await.map(|_| ());
         self.keep_committed_turn(task, &before, retry).await
     }
 
@@ -205,7 +223,7 @@ impl Runtime {
         launch: Option<LaunchTicket>,
     ) -> CoreResult<()> {
         self.turn_once_scoped(
-            task, owner, role, route, prompt, cancelled, launch, None, None,
+            task, owner, role, route, prompt, cancelled, launch, None, None, None,
         )
         .await
         .map(|_| ())
@@ -216,13 +234,14 @@ impl Runtime {
         &self,
         task: &str,
         owner: &OwnerEpoch,
-        mut role: SessionRole,
+        role: SessionRole,
         mut route: SessionRoute,
         prompt: &str,
         cancelled: watch::Receiver<bool>,
         mut launch: Option<LaunchTicket>,
         merge_handoff: Option<&str>,
         steering: Option<SteeringSnapshot>,
+        automatic_prefix: Option<usize>,
     ) -> CoreResult<TurnOutcome> {
         // A Pull resolver can use normal runtime turns only under its one
         // live, bound driver. A restart cannot replay this Git authorization.
@@ -245,6 +264,7 @@ impl Runtime {
         let scoped_coordination = matches!(
             role,
             SessionRole::PeerCoordination { .. }
+                | SessionRole::WorkerResults { .. }
                 | SessionRole::DependencyHandoff { .. }
                 | SessionRole::SharedConflict { .. }
                 | SessionRole::TechnicalRecovery { .. }
@@ -380,7 +400,6 @@ impl Runtime {
                 prompt.push_str(&format!("\n\n{instruction}"));
             }
         }
-        let order = launch.as_ref().map(LaunchTicket::order);
         let mut tried_alternate_account = false;
         let mut start_retried = false;
         loop {
@@ -404,9 +423,11 @@ impl Runtime {
                 &mut attempt,
                 merge_handoff,
                 steering,
+                automatic_prefix,
             ))
             .await;
-            if !start_retried
+            if matches!(role, SessionRole::Coordinator)
+                && !start_retried
                 && !*self.stop.borrow()
                 && !*cancelled.borrow()
                 && matches!(&result, Err(error) if error.code() == crate::native_sessions::TURN_START_TIMEOUT)
@@ -484,50 +505,10 @@ impl Runtime {
             if *self.stop.borrow() || *cancelled.borrow() {
                 return Ok(TurnOutcome::Ordinary);
             }
-            let channel = attempt
-                .refused_channel
-                .take()
-                .expect("confirmed provider refusal");
-            if let SessionRole::Worker { assignment } = &mut role {
-                let t = task.to_owned();
-                let o = owner.clone();
-                let old = assignment.clone();
-                let result = self
-                    .host
-                    .executor
-                    .write(move |db| {
-                        cortex_core::scheduler::replace_provider_refused_claim_tx(
-                            db, &t, &o, &old, &channel,
-                        )
-                    })?
-                    .await
-                    .map_err(|_| CoreError::Refused("native_host_closed"))?;
-                match result {
-                    Ok(new) => {
-                        if let Ok(mut brief) = serde_json::from_str::<Value>(&prompt) {
-                            if brief.is_object() && brief["assignment_ref"] == json!(*assignment) {
-                                brief["assignment_ref"] = json!(new);
-                                prompt = brief.to_string();
-                            }
-                        }
-                        if let Ok(mut brief) = serde_json::from_str::<Value>(&prompt) {
-                            if brief["assignment_ref"].as_str() == Some(assignment.as_str()) {
-                                brief["assignment_ref"] = json!(new);
-                                prompt = brief.to_string();
-                            }
-                        }
-                        *assignment = new;
-                        let order = order.clone().unwrap_or_default();
-                        launch = Some(
-                            order.push(assignment.clone(), self.host.capacity_changed.clone()),
-                        );
-                    }
-                    // A durable pause, replan, or result wins over a retry.
-                    Err(error) if error.code() == "native_provider_retry_claim_changed" => {
-                        return Ok(TurnOutcome::Ordinary)
-                    }
-                    Err(error) => return Err(error),
-                }
+            if matches!(role, SessionRole::Worker { .. }) {
+                // The exact refusal and confirmed exit are already durable.
+                // Reconcile this claim without starting a replacement turn.
+                return Ok(TurnOutcome::Ordinary);
             }
         }
     }
@@ -538,31 +519,14 @@ impl Runtime {
         assignment: &str,
         checkout: &std::path::Path,
     ) -> Option<Value> {
-        use cortex_core::strategy::memory;
         let (task, assignment, checkout) =
             (task.to_owned(), assignment.to_owned(), checkout.to_owned());
         self.host
             .executor
-            .read(move |db| {
-                let scope: String = db.query_row(
-                    "SELECT scope_json FROM runtime_nodes WHERE task_id=? AND assignment_ref=?",
-                    (&task, &assignment),
-                    |r| r.get(0),
-                )?;
-                let scope = cortex_core::scheduler::policy::effective_scope_tx(
-                    db,
-                    &task,
-                    Some(&assignment),
-                    &scope,
-                )?;
-                memory::select(
-                    db,
-                    &task,
-                    &scope,
-                    crate::native_project::scope_covers,
-                    |path| crate::native_project::memory_sha256(&checkout, path),
-                    memory::BRIEF_BYTES,
-                )
+            .read_store(move |store| {
+                store.worker_fact_memory(&task, &assignment, |path| {
+                    crate::native_project::memory_sha256(&checkout, path)
+                })
             })
             .ok()?
             .await
@@ -583,6 +547,7 @@ impl Runtime {
         attempt: &mut RouteAttempt,
         merge_handoff: Option<&str>,
         steering: Option<SteeringSnapshot>,
+        automatic_prefix: Option<usize>,
     ) -> CoreResult<TurnOutcome> {
         if self.archive_fenced(task, true).await? {
             return Err(CoreError::Refused("task_archived"));
@@ -617,6 +582,7 @@ impl Runtime {
         let peer_turn = matches!(
             role,
             SessionRole::DependencyHandoff { .. }
+                | SessionRole::WorkerResults { .. }
                 | SessionRole::PeerCoordination { .. }
                 | SessionRole::SharedConflict { .. }
         );
@@ -695,7 +661,7 @@ impl Runtime {
                     self.guidance.lock().await.remove(a);
                     self.host.worker_stops.lock().await.remove(a);
                     // A start the service stop cut short is the runtime's restart: the
-                    // next service retries the node on the same route.
+                    // next service reconciles the prior attempt.
                     if error.code() == "native_service_stopped" || *stop.borrow() {
                         if let Err(recorded) = self.record_start_stopped(task, a).await {
                             eprintln!(
@@ -718,7 +684,7 @@ impl Runtime {
                         return Err(error)
                     }
                     // A worker start failure that ended only its own attempt: the
-                    // lost-worker path retries or reroutes this node while the batch's
+                    // execution sweep records it for recovery while the batch's
                     // other workers and their commands keep running.
                     "native_worker_stopped_before_launch"
                     | "engine_authentication_required_before_work"
@@ -753,12 +719,7 @@ impl Runtime {
         }
         // Cheap early checks of what this worker changes; dropped when the turn ends.
         let _early = match &driver.early_writer {
-            Some(writer) => {
-                let sender = self.guidance.lock().await.get(&writer.assignment).cloned();
-                self.host
-                    .start_early_checks(task, owner, writer, sender)
-                    .await
-            }
+            Some(writer) => self.host.start_early_checks(task, owner, writer).await,
             None => None,
         };
         if let Some(snapshot) = steering {
@@ -874,7 +835,7 @@ impl Runtime {
             fallback?;
             return Ok(TurnOutcome::Ordinary);
         }
-        if let Some(deadline) = technical_start {
+        if let Some(deadline) = driver.technical_delivery_deadline {
             let reply_budget =
                 budget.unwrap_or_else(|| self.routes.technical_recovery_timeout(&self.host.root));
             let result = if *stop.borrow_and_update() || *cancelled.borrow() {
@@ -930,7 +891,7 @@ impl Runtime {
             tokio::select! {
                 // The prompt loop includes every continuation and races cancellation.
                 result = Box::pin(async {
-                    let mut handled_refusal = if is_worker { driver.event_cursor().await? } else { 0 };
+                    let mut handled_refusal = driver.event_cursor().await?;
                     let mut continuations = 0;
                     let mut worker_prompt = None;
                     if let (Some(assignment), Ok(mut brief)) = (&assignment, serde_json::from_str::<Value>(prompt)) {
@@ -950,6 +911,8 @@ impl Runtime {
                                     && brief["node_review_repair"].is_null() && brief["review_evidence_continuation"].is_null()
                                 {
                                     brief["objective"] = json!("Inspect the staged resolution against both sides within your assigned scope. Report evidence and any remaining defects for independent review and verification. Do not modify the index, run a merge, commit or invoke Workspace Finish. Cortex handles those actions after the required checks. Completing this inspection does not certify the pending outcome.");
+                                    brief.as_object_mut().unwrap().remove("objective_source");
+                                    brief.as_object_mut().unwrap().remove("command_citations");
                                     brief["merge_inspection"] = json!(true);
                                 }
                                 brief["active_task_merge"] = context;
@@ -971,7 +934,13 @@ impl Runtime {
                     }
                     let delivered_at = tokio::time::Instant::now();
                     self.guided_prompt(
-                        &driver, TurnInput::Prompt(worker_prompt.as_deref().unwrap_or(&scoped_prompt).into()),
+                        &driver, match automatic_prefix {
+                            Some(len) if !is_worker && merge_handoff.is_none() => {
+                                let suffix = scoped_prompt.get(len..).ok_or(CoreError::Refused("native_state_changed"))?;
+                                TurnInput::Continuation(&scoped_prompt, suffix)
+                            }
+                            _ => TurnInput::Prompt(worker_prompt.as_deref().unwrap_or(&scoped_prompt).into()),
+                        },
                         &mut guidance, is_worker,
                     ).await?;
                     if let Some(request) = merge_handoff {
@@ -1009,6 +978,7 @@ impl Runtime {
                                 return Ok("worker_refusal");
                             }
                             _ if driver.worker_refused() => return Ok("worker_refusal"),
+                            SessionWait::CoordinatorPlanHandedOff => return Ok("turn_ended"),
                             SessionWait::QuestionWriterRetiring => return Ok("question_writer_retiring"),
                             SessionWait::DependencyCheckpoint => return Ok("dependency_checkpoint"),
                             // The worker has asked the runtime to watch the job: end the
@@ -1083,7 +1053,7 @@ impl Runtime {
                                     // A worker process that dies while its question is open is
                                     // noticed now, not when the answer arrives. The turn ends
                                     // and the exited process is settled; the lost-worker path
-                                    // then replaces the assignment and retires its wait.
+                                    // then reconciles the assignment and its wait.
                                     _ = driver.process_exited(), if is_worker => return Ok("process_exited"),
                                     next = driver.coordinator_guidance(true), if is_worker && !external_job => {
                                         driver.forward_coordinator_guidance(next?).await?;
@@ -1093,10 +1063,10 @@ impl Runtime {
                                     }
                                 }
                             },
-                            _ if is_worker => {
+                            _ => {
                                 let next=tokio::select!{
-                                    result=driver.command_continuation(handled_refusal, continuations < COMMAND_CONTINUATIONS)=>result?,
-                                    _=driver.process_exited()=>return Ok("process_exited"),
+                                    result=driver.command_continuation(handled_refusal, is_worker && continuations < COMMAND_CONTINUATIONS)=>result?,
+                                    _=driver.process_exited(), if is_worker =>return Ok("process_exited"),
                                 };
                                 if *shutdown.borrow() {
                                     // Same overlap as above: this continuation can win the
@@ -1117,9 +1087,8 @@ impl Runtime {
                                 now.continuations_left =
                                     Some(COMMAND_CONTINUATIONS.saturating_sub(continuations) as u64);
                                 let message = turn_limits::attach(&message, &now);
-                                self.guided_prompt(&driver, TurnInput::Prompt(message.into()), &mut guidance, true).await?;
+                                self.guided_prompt(&driver, TurnInput::Prompt(message.into()), &mut guidance, is_worker).await?;
                             }
-                            _ => break,
                         }
                     }
                     Ok("turn_ended")
@@ -1147,8 +1116,15 @@ impl Runtime {
         }
         let diagnostics = driver.diagnostics();
         let channel = driver.channel_id().to_owned();
-        let retryable_prompt =
-            matches!(&turn, Err(error) if error.code() == "native_turn_outcome_unknown");
+        let handed_off = if matches!(&turn, Err(error) if !matches!(
+            error.code(), "native_service_stopped" | "native_task_interrupted"
+        )) {
+            driver.coordinator_plan_handed_off().await
+        } else {
+            Ok(false)
+        };
+        let retryable_prompt = matches!(&turn, Err(error) if error.code() == "native_turn_outcome_unknown")
+            && !matches!(&handed_off, Ok(true));
         let prompt_failure = match &turn {
             Err(CoreError::PromptOutcomeUnknown(failure)) => Some(*failure),
             _ => None,
@@ -1245,23 +1221,20 @@ impl Runtime {
             self.host.worker_stops.lock().await.remove(&a);
         }
         settled?;
+        // An accepted plan can already have running workers. Once this exact
+        // channel's cleanup settles, its reply failure cannot start another turn.
+        if handed_off? {
+            return Ok(TurnOutcome::Ordinary);
+        }
         if attempt.refused_channel.is_some() && !*worker_cancelled.borrow() {
             return Err(CoreError::Refused(LIMITED));
         }
-        // Worker endings are consumed by the worker retry path. A coordinator
-        // interruption instead reaches the task driver, unless the turn committed
-        // a checkpoint (checked by `keep_committed_turn`).
-        if let Err(e) = turn {
-            if !is_worker
-                || !matches!(
-                    e.code(),
-                    "native_turn_outcome_unknown"
-                        | "engine_authentication_required_before_work"
-                        | GUIDANCE_PREEMPTION_UNCONFIRMED
-                )
-            {
-                return Err(e);
-            }
+        // A confirmed worker exit belongs to its assignment. The execution
+        // sweep consumes its ending after effects settle, while siblings continue.
+        if !is_worker
+            || matches!(&turn, Err(error) if matches!(error.code(), "native_service_stopped" | "native_task_interrupted"))
+        {
+            turn?;
         }
         Ok(TurnOutcome::Ordinary)
     }

@@ -244,12 +244,12 @@ pub(super) fn register_fixture_store(
     home: &Path,
     project: &Path,
     channel: &Channel,
-    file_state: bool,
+    core_reader: bool,
 ) -> Res<()> {
     let mut stores = fixture_stores()
         .lock()
         .map_err(|_| "fixture store registry unavailable")?;
-    if !file_state {
+    if !core_reader {
         stores.remove(db);
         return Ok(());
     }
@@ -286,7 +286,7 @@ fn fixture_reader(db: &Path) -> Res<Option<Arc<Store>>> {
     };
     require(
         store.owner == unsafe { libc::getuid() },
-        "format-13 fixture evidence requires the store owner",
+        "format-13+ fixture evidence requires the store owner",
     )?;
     let mut reader = store
         .reader

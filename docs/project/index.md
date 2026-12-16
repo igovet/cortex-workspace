@@ -24,7 +24,7 @@ Task conversations, sprint planning conversations and worker activity follow the
 - [Gotchas](gotchas.md)
 - [Known orchestration issues (open)](known-issues.md)
 - [Storage and recovery](storage.md)
-- [Storage format 12 migration and rollback](format-migration.md)
+- [Storage format migration and rollback](format-migration.md)
 - [Security boundary audit](security.md)
 - [Verification](verification.md)
 - [Automated test matrix and CI](test-matrix.md)

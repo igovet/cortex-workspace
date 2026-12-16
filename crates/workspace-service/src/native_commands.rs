@@ -11,7 +11,7 @@ use cortex_core::{
     channels::{self, Credential, Identity},
     lifecycle::{self, waits},
     scheduler::policy,
-    store::executor::StoreExecutor,
+    store::{executor::StoreExecutor, CommandObservationEvent},
     CoreError, CoreResult, Store,
 };
 use cortex_engine::engine::PermissionDecision;
@@ -842,6 +842,8 @@ const OUTSIDE_DRAIN_GRACE: Duration = Duration::from_secs(2);
 enum ParkState {
     /// Still waiting for launch admission; the call has not answered.
     Queued,
+    /// The initial intent exists, but the supervisor still needs final admission.
+    Preparing,
     /// The call answered "queued, will run"; the command keeps its admission place.
     Parked,
     /// Admission cleared before the call parked it.
@@ -855,7 +857,7 @@ pub(super) struct Park {
     /// The stop signal of the parked command's running entry; its admission wait
     /// observes it, so the owner (or the runtime) can stop a queued command.
     pub(super) cancel: watch::Sender<bool>,
-    origin: StopOrigin,
+    pub(super) origin: StopOrigin,
 }
 
 impl Park {
@@ -944,7 +946,7 @@ const QUEUED_MESSAGE: &str = "This command is queued for launch admission (host 
 /// [`cortex_engine::broker::COMMAND_PARK_MARGIN`] before the call's launch budget runs
 /// out, the call answers `state: queued` with the command's `tool_call_ref` instead of
 /// failing with `command_request_expired_before_start`: the request is parked (it keeps
-/// waiting for admission up to the admission bound), a queued receipt and
+/// waiting with memory waits excluded from the admission bound), a queued receipt and
 /// `NATIVE_COMMAND_QUEUED` are recorded, and the command is a running entry, so
 /// `command_wait` and the end-of-turn continuation (`NATIVE_COMMAND_PENDING_REPLY`)
 /// deliver its settled receipt. A parked launch that never starts settles its receipt
@@ -972,21 +974,22 @@ where
     let mut job = tokio::spawn(launch);
     let remaining = park.request.remaining();
     if remaining <= cortex_engine::broker::COMMAND_PARK_MARGIN {
-        // A budget this short leaves nothing to park for: the launch answers as before.
-        return job
-            .await
-            .map_err(|_| CoreError::Refused("command_outcome_unknown"))?;
-    }
-    let wait = remaining - cortex_engine::broker::COMMAND_PARK_MARGIN;
-    tokio::select! {
-        joined = &mut job => {
-            return joined.map_err(|_| CoreError::Refused("command_outcome_unknown"))?;
+        // Preparation may have consumed the margin. Keep ordinary short
+        // requests bounded, but park promptly on an observed memory wait.
+        tokio::select! {
+            joined = &mut job => return joined.map_err(|_| CoreError::Refused("command_outcome_unknown"))?,
+            _ = park.request.wait_for_memory_observation() => {}
         }
-        _ = tokio::time::sleep(wait) => {}
+    } else {
+        tokio::select! {
+            joined = &mut job => return joined.map_err(|_| CoreError::Refused("command_outcome_unknown"))?,
+            _ = tokio::time::sleep(remaining - cortex_engine::broker::COMMAND_PARK_MARGIN) => {}
+        }
     }
     let bound = crate::native_resources::command_admission_bound();
     let mut state = park.state.lock().await;
-    if *state != ParkState::Queued || !park.request.park(bound) {
+    let preparing = *state == ParkState::Preparing;
+    if !(preparing || *state == ParkState::Queued) || !park.request.park(bound) {
         // Admission already cleared (the launch answers as before), or the request was
         // already cancelled or expired (the launch refuses itself).
         drop(state);
@@ -994,7 +997,7 @@ where
             .await
             .map_err(|_| CoreError::Refused("command_outcome_unknown"))?;
     }
-    let flight = Flight::new(&reference);
+    let flight = (!preparing).then(|| Flight::new(&reference));
     let (done, finished) = watch::channel(false);
     running.lock().await.insert(
         reference.clone(),
@@ -1016,17 +1019,32 @@ where
         if channels::authenticate(db, &c.channel_id, c.secret(), true)? != i {
             return Err(CoreError::Refused("channel_or_access_changed"));
         }
-        db.execute(
-            "INSERT INTO runtime_requests VALUES (?,?,?,'command_run',?,?)",
-            (
-                &i.task,
-                &k,
-                &c.channel_id,
-                &hash,
-                json!({"complete":false,"tool_call_ref":r,"argv":argv,"launch_phase":"queued"})
-                    .to_string(),
-            ),
-        )?;
+        if preparing {
+            // The first gate already wrote the intent. Only the exact unlaunched
+            // command can become queued at the second gate.
+            if db.execute(
+                "UPDATE runtime_requests SET result_json=json_set(result_json,'$.launch_phase','queued')
+                 WHERE task_id=? AND actor=? AND request_key=? AND operation='command_run'
+                 AND digest=? AND json_extract(result_json,'$.tool_call_ref')=?
+                 AND json_extract(result_json,'$.handle') IS NULL
+                 AND json_extract(result_json,'$.settled') IS NOT 1",
+                (&i.task, &c.channel_id, &k, &hash, &r),
+            )? != 1 {
+                return Err(CoreError::Refused("command_outcome_unknown"));
+            }
+        } else {
+            db.execute(
+                "INSERT INTO runtime_requests VALUES (?,?,?,'command_run',?,?)",
+                (
+                    &i.task,
+                    &k,
+                    &c.channel_id,
+                    &hash,
+                    json!({"complete":false,"tool_call_ref":r,"argv":argv,"launch_phase":"queued"})
+                        .to_string(),
+                ),
+            )?;
+        }
         lifecycle::event_tx(
             db,
             &i.task,
@@ -1649,7 +1667,12 @@ pub(super) async fn outside_capture(
         }
         crate::native_resources::check_wire_launch(waiting.wire_cancel.as_ref())?;
         launch.released();
-        input.write_all(b"go\n").await?;
+        input
+            .write_all(
+                crate::native_command_supervisor::release_message(waiting.wire_cancel.as_ref())
+                    .as_bytes(),
+            )
+            .await?;
         permit.released();
         *launched = true;
         drop(input);
@@ -1892,12 +1915,12 @@ pub(super) fn supervise_outside(
         &spec.status,
         &json!({"ref":spec.reference,"supervisor":owner,"state":"ready"}),
     )?;
-    let mut status = match supervisor::handshake(input, json!({"ready":owner})) {
+    let mut status = match supervisor::release_handshake(input, json!({"ready":owner}), spec.launch_deadline_ns) {
         Err(_) => json!({"launched":false,"failure":"command_not_started","cause":"call_ended_before_release",
             "output_complete":false}),
-        Ok(()) if scratch.is_err() => json!({"launched":false,"failure":"command_not_started",
+        Ok(_) if scratch.is_err() => json!({"launched":false,"failure":"command_not_started",
             "cause":"scratch_create_failed","output_complete":false}),
-        Ok(()) => tokio::runtime::Builder::new_current_thread().enable_all().build()?
+        Ok(deadline) => tokio::runtime::Builder::new_current_thread().enable_all().build()?
             .block_on(async {
                 let not_started = |cause: &str| json!({"launched":false,"failure":"command_not_started",
                         "cause":cause,"output_complete":false});
@@ -1930,7 +1953,7 @@ pub(super) fn supervise_outside(
                 for (name, value) in &outside.build_env {
                     cmd.env(name, value);
                 }
-                let (gate, mut spawned) = gated_payload(cmd, spec.launch_deadline_ns)?;
+                let (gate, mut spawned) = gated_payload(cmd, deadline)?;
                 let pid = tokio::select! {
                     pid = payload_pid(&gate) => match pid {
                         Ok(pid) => pid,
@@ -2718,14 +2741,12 @@ async fn retain_process(
     let identity = process_identity(pid);
     let task = task.to_owned();
     let reference = reference.to_owned();
-    recv(executor.write(move |db| {
-        lifecycle::event_tx(
-            db,
+    recv(executor.publication(move |store| {
+        store.append_command_observation(
             &task,
-            "NATIVE_COMMAND_PROCESS",
+            CommandObservationEvent::Process,
             json!({"ref":reference,"process_identity":identity}),
-        )?;
-        Ok(())
+        )
     })?)
     .await
 }
@@ -2734,6 +2755,9 @@ async fn retain_process(
 /// successful command or a safe process-group stop target. Do not signal a PID
 /// which could have been recycled, and never launch the payload again.
 pub(super) fn recover_commands(store: &Store) -> CoreResult<()> {
+    if !store.needs_command_observation(OUTSIDE_LAUNCH_PROTOCOL)? {
+        return Ok(());
+    }
     store.write(|db| {
         let rows = db.prepare("SELECT task_id,request_key,actor,result_json FROM runtime_requests
             WHERE operation IN ('command_run','outside_command','project_git') AND (operation!='project_git' OR json_type(result_json,'$.checkout')='object') AND json_extract(result_json,'$.settled') IS NOT 1 AND json_extract(result_json,'$.complete') IS NOT 1")?
@@ -3047,7 +3071,7 @@ mod recovery_tests {
 
     #[tokio::test]
     async fn queued_outside_command_never_launches_after_cancellation_or_scope_change_or_expiry() {
-        for reason in ["wire", "scope", "deadline"] {
+        for reason in ["wire", "scope", "deadline", "parked_stop"] {
             let project = ScratchDir::create(&std::env::temp_dir()).unwrap();
             let root = project.0.clone();
             let key = ProjectKey::new(&root, StoreChannel::Dev).unwrap();
@@ -3067,8 +3091,13 @@ mod recovery_tests {
             let ns = format!("cortex.test.{}", crate::native_effects::identity().unwrap());
             let held = crate::native_resources::hold_command_cycle_for_test(&ns);
             let running = Running::default();
-            let (_owner, cancelled) = watch::channel(false);
+            let (owner, cancelled) = watch::channel(false);
+            let stop_origin = StopOrigin::default();
             let (wire, wire_cancel) = watch::channel(false);
+            let request = cortex_engine::broker::CommandRequest::new(
+                wire_cancel,
+                Duration::from_secs(if reason == "deadline" { 2 } else { 8 }),
+            );
             let args = json!({"argv":["/usr/bin/touch","effect"],"request_key":"queued"});
             let mut launched = false;
             let command = crate::native_resources::COMMAND_NAMESPACE_FIXTURE.scope(
@@ -3080,16 +3109,13 @@ mod recovery_tests {
                     root.clone(),
                     &args,
                     "auto",
-                    (cancelled, Default::default()),
+                    (cancelled, stop_origin.clone()),
                     None,
                     false,
                     OutsideWait {
                         dispatch_approval: None,
                         started: None,
-                        wire_cancel: Some(cortex_engine::broker::CommandRequest::new(
-                            wire_cancel,
-                            Duration::from_secs(if reason == "deadline" { 2 } else { 8 }),
-                        )),
+                        wire_cancel: Some(request.clone()),
                         rule: "outside_command".into(),
                         decider: "mode:auto".into(),
                     },
@@ -3100,7 +3126,7 @@ mod recovery_tests {
                 loop {
                     let wait = recv(executor.read(|db| Ok(db.query_row(
                         "SELECT EXISTS(SELECT 1 FROM runtime_events
-                            WHERE type='NATIVE_RESOURCE_WAITING' AND json_extract(payload_json,'$.reason')='command_launch_cycle')",
+                            WHERE type='NATIVE_RESOURCE_WAITING' AND json_extract(payload_json,'$.reason')='memory_reserve')",
                         [], |r| r.get::<_, bool>(0),
                     )?)).unwrap()).await.unwrap();
                     if wait {
@@ -3108,7 +3134,20 @@ mod recovery_tests {
                     }
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
+                if matches!(reason, "scope" | "parked_stop") {
+                    assert!(request.park(Duration::from_millis(200)));
+                    wire.send_replace(true);
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    assert_eq!(request.refusal(), None);
+                }
                 match reason {
+                    "parked_stop" => {
+                        crate::native_owner_controls::request_stop(
+                            &owner,
+                            &stop_origin,
+                            StopReason::OwnerStopped,
+                        );
+                    }
                     "wire" => {
                         wire.send_replace(true);
                     }
@@ -3141,6 +3180,7 @@ mod recovery_tests {
             assert_eq!(
                 result.unwrap_err().code(),
                 match reason {
+                    "parked_stop" => "owner_stopped",
                     "wire" => "command_cancelled_before_start",
                     "scope" => "channel_or_access_changed",
                     "deadline" => "command_request_expired_before_start",
@@ -4381,12 +4421,6 @@ pub(super) async fn execute(
             json!(admission_started.elapsed().as_millis() as u64),
         );
         let reference = tail_reference;
-        // Whether the call already answered "queued": the queued receipt then becomes
-        // this launch's intent.
-        let parked = match &tail_park {
-            Some(park) => park.admitted().await?,
-            None => false,
-        };
         let id = format!("lo_{}", &crate::native_effects::identity()?[..12]);
         let file = format!("{id}.bin");
         let out = create_command_output(&output_dir, &file)?;
@@ -4431,6 +4465,19 @@ pub(super) async fn execute(
         let started_checkout = checkout.clone();
         let started_cwd = cwd.clone();
         let _flight = Flight::new(&reference);
+        // Serialize the intent with parking. Once committed, a later memory
+        // wait can park this same receipt until the supervisor's final gate.
+        let mut state = match &tail_park {
+            Some(park) => {
+                let state = park.state.lock().await;
+                if *park.cancel.borrow() {
+                    return Err(CoreError::Refused(requested_stop(&park.origin).code()));
+                }
+                Some(state)
+            }
+            None => None,
+        };
+        let parked = state.as_deref() == Some(&ParkState::Parked);
         let initial_fence = fence.clone();
         let work_set = recv(executor.write(move |db| {
             if let Some(fence) = initial_fence {
@@ -4490,6 +4537,12 @@ pub(super) async fn execute(
             lifecycle::worker_checks::work_set_tx(db, &i.task, i.assignment.as_deref(), &scopes)
         })?)
         .await?;
+        if let Some(state) = state.as_deref_mut() {
+            if !parked {
+                *state = ParkState::Preparing;
+            }
+        }
+        drop(state);
         if name == "command_run" || linked {
             drop(out);
             let (args_copy, argv_copy) = (args.clone(), argv.clone());
@@ -4534,6 +4587,7 @@ pub(super) async fn execute(
                 permit,
                 fence,
                 wire_cancel,
+                tail_park,
                 phases,
             )
             .await;

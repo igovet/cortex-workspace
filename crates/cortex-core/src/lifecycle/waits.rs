@@ -23,6 +23,7 @@ pub use command::{
     check_command_lease_tx, command_receipt, command_wait_history, has_settled_command,
     recovered_command_outcome, refresh_command_tx, request_command_tx, CommandReceipt,
 };
+pub(crate) use command::unknown_outcome;
 pub use external_job::{
     external_job_probe_version, external_job_wait_history, observe_external_job_probe_tx,
     observe_external_job_source_tx, observe_external_job_tx, request_external_job_renewing_tx,
@@ -268,20 +269,16 @@ pub fn question_description(form: &Value, headline: &str) -> CoreResult<Option<S
     };
     let description = value
         .as_str()
-        .filter(|text| !text.trim().is_empty() && text.chars().count() <= 4000)
+        .filter(|text| !text.trim().is_empty())
         .ok_or(CoreError::Refused("invalid_question_description"))?;
-    if headline.chars().count() > 240 || headline.contains(['\n', '\r']) {
+    if headline.contains(['\n', '\r']) {
         return refuse("invalid_question_headline");
-    }
-    // Older ACP clients render the heading and description in one field.
-    if headline.encode_utf16().count() + 2 + description.encode_utf16().count() > 4000 {
-        return refuse("invalid_question_description");
     }
     Ok(Some(description.to_owned()))
 }
 
 /// A replacement session may collect an answer for this exact unfinished node.
-fn restart_question(w: &Value) -> bool {
+pub(crate) fn restart_question(w: &Value) -> bool {
     (w["kind"].is_null() || w["kind"] == "question")
         && w["question_id"].is_string()
         && w["continuation_required"] == true
@@ -563,16 +560,16 @@ pub fn option_label(option: &Value) -> Option<&str> {
     option.as_str().or_else(|| option["label"].as_str())
 }
 
-pub(super) fn valid_question_option(option: &Value, max_label: usize) -> bool {
-    let bounded = |s: &str, max| !s.trim().is_empty() && s.chars().count() <= max;
-    option_label(option).is_some_and(|s| bounded(s, max_label))
+pub(super) fn valid_question_option(option: &Value) -> bool {
+    let nonblank = |text: &str| !text.trim().is_empty();
+    option_label(option).is_some_and(nonblank)
         && option.as_object().is_none_or(|o| {
             o.keys()
                 .all(|k| matches!(k.as_str(), "label" | "detail" | "recommended" | "after"))
                 && o.get("recommended").is_none_or(|value| value == true)
                 && o.get("after").is_none_or(|value| value == "pause")
                 && o.get("detail")
-                    .is_none_or(|d| d.as_str().is_some_and(|s| bounded(s, 1000)))
+                    .is_none_or(|d| d.as_str().is_some_and(nonblank))
         })
 }
 
@@ -590,18 +587,43 @@ fn validate_forms(forms: &[QuestionForm]) -> CoreResult<()> {
     }
     for f in forms {
         if f.question.trim().is_empty()
-            || f.question.chars().count() > 8000
             || f.options.len() < 2
             || f.options.len() > 8
-            || f.options
-                .iter()
-                .any(|o| !valid_question_option(o, if o.is_object() { 1000 } else { 8000 }))
+            || f.options.iter().any(|o| !valid_question_option(o))
         {
             return refuse("invalid_question_form");
         }
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn question_prose_can_exceed_length_guidance() {
+        let headline = "Which option best meets the requirement? ".repeat(7);
+        let detail = "Compare the documented options. ".repeat(150);
+        let description = json!({"description": &detail});
+        assert_eq!(
+            question_description(&description, &headline).unwrap(),
+            Some(detail)
+        );
+
+        let question = QuestionForm {
+            question: "Which of the documented options should we use? ".repeat(200),
+            description: None,
+            options: vec![
+                json!({"label": "Keep the current option. ".repeat(50),
+                      "detail": "Preserve the current behavior. ".repeat(50)}),
+                json!("Use the new option"),
+            ],
+        };
+        assert!(validate_forms(&[question]).is_ok());
+    }
+}
+
 /// Match ordinary questions within the same task and owner-decision window.
 /// Question text, description, topic, and ordered option labels and details are exact. A
 /// recommendation is presentation metadata and does not change an option.
@@ -820,9 +842,8 @@ pub fn request_tx_bound(
 ) -> CoreResult<Value> {
     request_tx_bound_topics(db, task, channel, key, forms, &[])
 }
-/// `request_tx_bound` with each form's optional short `topic` label (1 to 24
-/// characters), kept with the question in the wait record and its question
-/// event, where the decision projection and batch question forms read it.
+/// `request_tx_bound` with each form's optional topic label. The wait record and
+/// question event retain it for the decision projection and batch question forms.
 pub fn request_tx_bound_topics(
     db: &Transaction<'_>,
     task: &str,
@@ -982,10 +1003,7 @@ fn request_question(
     validate_forms(forms)?;
     let valid_topics = |forms: &[QuestionForm], topics: &[Option<String>]| {
         topics.len() <= forms.len()
-            && topics
-                .iter()
-                .flatten()
-                .all(|t| !t.trim().is_empty() && t.chars().count() <= 24)
+            && topics.iter().flatten().all(|t| !t.trim().is_empty())
     };
     if !valid_topics(forms, topics) {
         return refuse("question_topic_invalid");

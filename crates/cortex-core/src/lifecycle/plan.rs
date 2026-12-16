@@ -8,6 +8,8 @@ use crate::{
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
+mod handoff;
+pub use handoff::{coordinator_handed_off, handoff_coordinator_tx};
 mod outcome_source;
 pub(crate) mod recovery_execution;
 pub use recovery_execution::{record_execution_inputs_tx, reopened_execution, ReopenedManifest};
@@ -20,7 +22,6 @@ pub const PLANNABLE_ROLES: [&str; 2] = ["explorer", "general"];
 /// from the finished workers' reports. Changes (the default) keep every gate.
 pub const ANSWER: &str = "answer";
 pub const CHANGES: &str = "changes";
-pub const MISSING_PIECE_MAX: usize = 1000;
 /// Answer plans one owner message may start: the first, then one more that names
 /// the piece the first could not establish.
 pub const MAX_ANSWER_PLANS: i64 = 2;
@@ -139,8 +140,6 @@ fn validated_competencies(value: &Value) -> CoreResult<BTreeSet<&str>> {
     }
     Ok(ids)
 }
-
-pub const BASE_SUFFICIENCY_REASON_MAX: usize = 600;
 
 fn validate_competency_decision(node: &Value) -> CoreResult<()> {
     let selected = node
@@ -365,9 +364,8 @@ pub(crate) fn outcome_id(v: &Value) -> Option<&str> {
                 .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
     })
 }
-fn blank(v: &Value, max: usize) -> bool {
-    v.as_str()
-        .is_none_or(|s| s.trim().is_empty() || s.chars().count() > max)
+fn blank(v: &Value) -> bool {
+    v.as_str().is_none_or(|s| s.trim().is_empty())
 }
 pub fn check_outcome_limit(existing: usize, proposed: usize) -> CoreResult<()> {
     if proposed > MAX_OUTCOMES {
@@ -416,11 +414,11 @@ fn validate_outcomes(
         // An entry without a statement refers to an outcome of the plan in force by its
         // id; acceptance fills the recorded statement (`carry_outcomes`).
         let statement = outcome.get("statement").filter(|v| !v.is_null());
-        if !ids.insert(id.to_owned()) || statement.is_some_and(|s| blank(s, 1000)) {
+        if !ids.insert(id.to_owned()) || statement.is_some_and(blank) {
             return refuse("invalid_plan_outcome");
         }
         match outcome.get("deferred").filter(|v| !v.is_null()) {
-            Some(reason) if blank(reason, 1000) => {
+            Some(reason) if blank(reason) => {
                 return refuse("plan_outcome_deferral_reason_required")
             }
             Some(_) => {
@@ -784,7 +782,7 @@ pub fn outcome_diagnosis(plan: &Value) -> Value {
         "uncovered":pick(&|o, id| !delivered.contains(id) && !deferred(o)),
         "unknown_delivers":unknown,
         "delivered_and_deferred":pick(&|o, id| delivered.contains(id) && deferred(o)),
-        "deferral_reason_missing":pick(&|o, _| deferred(o) && blank(&o["deferred"], 1000)),
+        "deferral_reason_missing":pick(&|o, _| deferred(o) && blank(&o["deferred"])),
         "defined_outcome_ids":ids,
     })
 }
@@ -1192,11 +1190,13 @@ fn steerable_plan_retains_coordinator_execution_controls() {
         "tasks": [],
         "verification": [],
         "execution_mode": "collaborative",
+        "max_parallel_workers": 2,
         "runtime_fusion": false,
         "review_policy": {"intermediate": true}
     });
     let editable = steerable_plan(&stored).unwrap();
     assert_eq!(editable["execution_mode"], "collaborative");
+    assert_eq!(editable["max_parallel_workers"], 2);
     assert_eq!(editable["runtime_fusion"], false);
     assert_eq!(editable["review_policy"]["intermediate"], true);
 }
@@ -1678,10 +1678,7 @@ fn validate_inner(
         if !answer {
             return refuse("plan_missing_piece_unexpected");
         }
-        if piece
-            .as_str()
-            .is_none_or(|s| s.trim().is_empty() || s.chars().count() > MISSING_PIECE_MAX)
-        {
+        if blank(piece) {
             return refuse("invalid_plan_missing_piece");
         }
     }
@@ -1695,6 +1692,13 @@ fn validate_inner(
         value
             .as_str()
             .is_none_or(|mode| !matches!(mode, "fast" | "collaborative" | "deep"))
+    }) {
+        return refuse("invalid_plan_fields");
+    }
+    if obj.get("max_parallel_workers").is_some_and(|value| {
+        value
+            .as_u64()
+            .is_none_or(|limit| !(1..=MAX_NODES as u64).contains(&limit))
     }) {
         return refuse("invalid_plan_fields");
     }
@@ -1717,6 +1721,7 @@ fn validate_inner(
                 // submitted by the coordinator by default.
                 "runtime_fusion",
                 "execution_mode",
+                "max_parallel_workers",
             ]
             .contains(&k.as_str())
         })
@@ -1727,7 +1732,9 @@ fn validate_inner(
         let Some(policy) = policy.as_object() else {
             return refuse("invalid_review_policy");
         };
-        if policy.keys().any(|key| key != "intermediate")
+        if policy
+            .keys()
+            .any(|key| !matches!(key.as_str(), "intermediate" | "nodes"))
             || policy
                 .get("intermediate")
                 .is_some_and(|value| !value.is_boolean())
@@ -1859,11 +1866,7 @@ fn validate_inner(
             let model = model
                 .as_str()
                 .ok_or(CoreError::Refused("invalid_plan_node"))?;
-            if model != "auto"
-                && n["model_reason"]
-                    .as_str()
-                    .is_none_or(|s| s.is_empty() || s.chars().count() > 300)
-            {
+            if model != "auto" && blank(&n["model_reason"]) {
                 return refuse("model_reason_required");
             }
         } else if n.get("model_reason").is_some() {
@@ -1887,7 +1890,7 @@ fn validate_inner(
         )?;
         let objective = n["objective"]
             .as_str()
-            .filter(|s| !s.is_empty() && s.chars().count() <= 8000)
+            .filter(|s| !s.trim().is_empty())
             .ok_or(CoreError::Refused("invalid_node_objective"))?;
         if directs_worker_to_sprint_read(objective)
             && !prior_plan.is_some_and(|prior| {
@@ -1953,11 +1956,7 @@ fn validate_inner(
             normalized["tasks"][index]["competencies"] = json!(ids);
         }
         if let Some(reason) = n.get("base_sufficiency_reason") {
-            if n.get("competencies").is_none()
-                || reason.as_str().is_none_or(|text| {
-                    text.trim().is_empty() || text.chars().count() > BASE_SUFFICIENCY_REASON_MAX
-                })
-            {
+            if n.get("competencies").is_none() || blank(reason) {
                 return refuse("invalid_plan_base_sufficiency_reason");
             }
         }
@@ -1969,6 +1968,21 @@ fn validate_inner(
         });
     }
     scheduler::dependency_ready(&graph, "execution")?;
+    if let Some(selected) = plan["review_policy"].get("nodes") {
+        let nodes = selected
+            .as_array()
+            .ok_or(CoreError::Refused("invalid_review_policy"))?;
+        let mut unique = BTreeSet::new();
+        if !intermediate_reviews_enabled(plan)
+            || nodes.len() > MAX_NODES
+            || nodes.iter().any(|node| {
+                node.as_str()
+                    .is_none_or(|id| !unique.insert(id) || !graph.iter().any(|n| n.id == id))
+            })
+        {
+            return refuse("invalid_review_policy");
+        }
+    }
     let ids = validate_outcomes(plan, allow_legacy_verification, finish_handoff)?;
     super::scope_reduction::validate_bindings(plan, &ids)?;
     super::outcome_readiness::validate_plan(plan)?;
@@ -2046,6 +2060,7 @@ pub fn steerable_plan(stored: &Value) -> CoreResult<Value> {
         "missing_piece",
         "runtime_fusion",
         "execution_mode",
+        "max_parallel_workers",
         "review_policy",
     ] {
         if let Some(value) = stored.get(key) {
@@ -2168,6 +2183,12 @@ pub(super) fn validate_amended_graph(
 /// below still checks outcome coverage, dependencies and all locked work.
 fn overlay_active_changes(stored: &Value, changes: &Value) -> CoreResult<Value> {
     let mut plan = steerable_plan(stored)?;
+    if let Some(policy) = changes.get("review_policy") {
+        plan["review_policy"] = policy.clone();
+    }
+    if let Some(limit) = changes.get("max_parallel_workers") {
+        plan["max_parallel_workers"] = limit.clone();
+    }
     let runtime_ids = runtime_node_ids(plan_nodes(stored)?);
     let tasks = plan["tasks"].as_array_mut().unwrap();
     let mut touched = BTreeSet::new();
@@ -2288,7 +2309,12 @@ pub fn amend_active_tx(db: &Transaction<'_>, task: &str, args: &Value) -> CoreRe
     // Amendments keep the coordinator's declared execution boundary unless the
     // coordinator explicitly changes it. Runtime inference must not silently
     // change depth or re-enable node fusion during a partial edit.
-    for key in ["execution_mode", "runtime_fusion", "review_policy"] {
+    for key in [
+        "execution_mode",
+        "max_parallel_workers",
+        "runtime_fusion",
+        "review_policy",
+    ] {
         if proposal.get(key).is_none() {
             if let Some(value) = old.get(key) {
                 proposal[key] = value.clone();
@@ -2527,7 +2553,12 @@ pub fn amend_active_tx(db: &Transaction<'_>, task: &str, args: &Value) -> CoreRe
             old[super::scope_reduction::CHECK_BINDINGS] = bindings.clone();
         }
     }
-    for key in ["execution_mode", "runtime_fusion", "review_policy"] {
+    for key in [
+        "execution_mode",
+        "max_parallel_workers",
+        "runtime_fusion",
+        "review_policy",
+    ] {
         if let Some(value) = next.get(key) {
             old[key] = value.clone();
         }
@@ -2563,6 +2594,9 @@ pub fn amend_active_tx(db: &Transaction<'_>, task: &str, args: &Value) -> CoreRe
             "UPDATE runtime_tasks SET plan_json=? WHERE task_id=?",
             (&updated, task),
         )?;
+        if old["review_policy"] != original_plan["review_policy"] {
+            super::node_review::apply_policy_tx(db, task, revision, &old)?;
+        }
         let strategy = crate::strategy::select_plan(db, task, &old)?;
         let mut amendment = json!({"revision":revision,"plan":old,
             "source_request":args["source_request"],"plan_digest":digest,"nodes":changes,"strategy":strategy});
@@ -2750,11 +2784,48 @@ pub fn accept_observed_tx(
     model_hints: &Value,
     manifest: Option<&ReopenedManifest>,
 ) -> CoreResult<Value> {
+    accept_submission_tx(
+        db,
+        task,
+        actor,
+        key,
+        &json!({"request_key":key,"plan":plan}),
+        model_hints,
+        manifest,
+    )
+}
+
+/// Keep the old digest for ordinary submissions. A prospective decision is
+/// part of the idempotent request, never a field of the worker plan.
+pub fn accept_submission_tx(
+    db: &Transaction<'_>,
+    task: &str,
+    actor: &str,
+    key: &str,
+    submission: &Value,
+    model_hints: &Value,
+    manifest: Option<&ReopenedManifest>,
+) -> CoreResult<Value> {
+    let plan = &submission["plan"];
+    let next = submission.get("next_phase");
+    if submission["request_key"] != key
+        || submission
+            .as_object()
+            .is_none_or(|o| o.len() != 2 + usize::from(next.is_some()))
+        || next.is_some_and(|v| !matches!(v.as_str(), Some("review" | "verification")))
+    {
+        return refuse("invalid_arguments");
+    }
+    let payload = if next.is_some() { submission } else { plan };
     // A read-only sprint planning task's study names no commands: the runtime
     // verifies its deliverable, the submitted plan (see `sprint_planning`).
     // An id-only outcome entry keeps that outcome of the plan in force with its recorded
     // statement; the receipt still binds the plan exactly as submitted.
-    request_tx(db, task, actor, key, "plan_submit", plan, || {
+    request_tx(db, task, actor, key, "plan_submit", payload, || {
+        let coordinator = super::completion::coordinator_channel(db, task, actor)?;
+        if next.is_some() && !coordinator {
+            return refuse("channel_authority_refused");
+        }
         let inputs = recovery_execution::compare(db, task, manifest)?;
         let mut canonical = validate_compared_submission(db, task, plan, &inputs)?;
         let (state, revision) = domain::task_tx(db, task)?;
@@ -2825,11 +2896,18 @@ pub fn accept_observed_tx(
             && !super::sprint_planning::enabled(db, task)?
             && crate::deliverables::runtime_contract(db, task)?.is_none();
         let merges = if ordinary_changes && canonical["runtime_fusion"] == true {
-            let keep: BTreeSet<String> = plan_in_force(db, task)?
+            let mut keep: BTreeSet<String> = plan_in_force(db, task)?
                 .iter()
                 .flat_map(|p| p["tasks"].as_array().cloned().unwrap_or_default())
                 .filter_map(|n| n["id"].as_str().map(str::to_owned))
                 .collect();
+            keep.extend(
+                canonical["review_policy"]["nodes"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|n| n.as_str().map(str::to_owned)),
+            );
             super::plan_merge::normalize(&mut canonical, &keep)
         } else {
             Vec::new()
@@ -2908,19 +2986,9 @@ pub fn accept_observed_tx(
         }) {
             return refuse("retained_execution_unbound");
         }
-        // A scenario that failed verification again owes a diagnosis before another fix
-        // is chosen: a runtime-owned read-only diagnostic worker runs first and every task
-        // of the plan waits on it (`diagnosis`). It never replaces the coordinator's tasks.
+        // Keep the exact repeated-failure input attached to the coordinator's
+        // plan without changing its assignments or dependency edges.
         let diagnosis = super::diagnosis::open(db, task)?;
-        if let Some(open) = &diagnosis {
-            for n in proposed.iter_mut().filter(|n| pending(n)) {
-                n["dependencies"]
-                    .as_array_mut()
-                    .unwrap()
-                    .insert(0, json!(super::diagnosis::NODE));
-            }
-            proposed.insert(0, super::diagnosis::node(open));
-        }
         let explicit = explicit_consultation(db, task, revision - 1)?;
         let automatic = super::automatic::consultation(db, task, revision - 1)?;
         let (escalation, additional_recovery) = match (explicit, automatic) {
@@ -3052,6 +3120,19 @@ pub fn accept_observed_tx(
         }
         let warnings = policy::plan_scope_warnings(db, task, &stored)?;
         let mut accepted = json!({"revision":revision,"plan":stored,"strategy":strategy,"outcome_order_contract":1});
+        if coordinator {
+            accepted["coordinator_phases"] = json!(true);
+        }
+        if let Some(next) = next {
+            accepted["next_phase"] = next.clone();
+            accepted["channel_id"] = json!(actor);
+            accepted["request_key"] = json!(key);
+            accepted["request_digest"] = json!(super::request_digest("plan_submit", payload)?);
+            accepted["proposal_digest"] = json!(super::request_digest("plan_submit", plan)?);
+        }
+        if let Some(diagnosis) = diagnosis {
+            accepted["repeated_verification_failure_events"] = diagnosis["events"].clone();
+        }
         if let Some(previous) = previous {
             accepted["nodes"] = recovery_execution::changes(
                 db,
@@ -3090,15 +3171,6 @@ pub fn accept_observed_tx(
             scope["applied_revision"] = json!(revision);
             event_tx(db, task, super::scope_reduction::APPLIED, scope)?;
         }
-        if let Some(open) = &diagnosis {
-            event_tx(
-                db,
-                task,
-                super::diagnosis::ASSIGNED,
-                json!({"revision":revision,"node":super::diagnosis::NODE,
-                    "required_events":open["events"],"scenarios":open["scenarios"]}),
-            )?;
-        }
         if !kept_verification.is_empty() {
             event_tx(
                 db,
@@ -3109,7 +3181,11 @@ pub fn accept_observed_tx(
         }
         domain::state_tx(db, task, TaskState::PlanReady, None)?;
         let mut reply = json!({"revision":revision,"state":"PLAN_READY","model_hints":model_hints,
+            "next_action":"End this turn now. Cortex schedules the accepted assignments.",
             "question_guidance":"Ask unresolved owner decisions before submitting the plan, while PLANNING, or when the runtime returns the task to RECONCILING."});
+        if let Some(next) = next {
+            reply["next_phase"] = next.clone();
+        }
         if !retained.is_empty() {
             reply["retained_execution"] = json!(retained.keys().collect::<Vec<_>>());
         }

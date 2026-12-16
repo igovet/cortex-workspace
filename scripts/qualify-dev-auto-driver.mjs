@@ -614,7 +614,9 @@ async function scenario(projectId) {
         events = snapshot.events
           .filter(row => ["NATIVE_COORDINATOR_ROUTE", "NATIVE_COORDINATOR_ESCALATED", "NATIVE_TASK_SETTINGS"].includes(row.type))
           .map(row => ({ id: row.id, task_id: row.task_id, type: row.type, payload: JSON.parse(row.payload_json) }));
-      } else if (version === 12) {
+      } else if (version === 12 || version === 14) {
+        // Formats 12 and 14 keep runtime tasks and events in compact SQLite tables; format 14 history
+        // (host_transcript/host_updates) needs the Core index and is not read here.
         tasks = db.prepare("SELECT task_id, state FROM runtime_tasks ORDER BY created_at").all();
         // Route pins and task settings only: route metadata and the resolution with its reason, no credentials or task text.
         events = db.prepare("SELECT id, task_id, type, payload_json FROM runtime_events WHERE type IN ('NATIVE_COORDINATOR_ROUTE','NATIVE_COORDINATOR_ESCALATED','NATIVE_TASK_SETTINGS') ORDER BY id").all()

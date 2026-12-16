@@ -17,15 +17,123 @@ use std::{
 const LIMIT: usize = 4;
 const CLOSED: CoreError = CoreError::Refused("storage_executor_closed");
 type Single = Box<dyn FnOnce(&HistoryStore, &str, &AtomicBool) -> CoreResult<()> + Send>;
+type UpdateRow = (String, i64, String, String);
+type PrepareRows =
+    Box<dyn FnOnce(&rusqlite::Connection, &[UpdateRow]) -> CoreResult<Vec<UpdateRow>> + Send>;
+type FilePrepare =
+    Box<dyn FnOnce(&FileDisplay<'_>, &[UpdateRow]) -> CoreResult<Vec<UpdateRow>> + Send>;
+type Binding = (
+    String,
+    String,
+    String,
+    Option<String>,
+    Vec<(String, i64, bool)>,
+);
+pub struct FileDisplay<'a>(
+    pub(in crate::store) &'a crate::store::file_state::rows::display::DisplayReader,
+);
+impl FileDisplay<'_> {
+    pub fn previous_message(&self,task:&str,channel:&str,session:&str,seq:i64)->CoreResult<Option<String>> {
+        self.0.previous_message(task,channel,session,seq)
+    }
+    pub fn prior(
+        &self,
+        task: &str,
+        attempt: &str,
+        call: &str,
+    ) -> CoreResult<Option<(String, i64, String, bool)>> {
+        self.0.prior(task, attempt, call)
+    }
+    pub fn snapshot(&self, task: &str, channel: &str, engine_session: &str) -> CoreResult<Binding> {
+        self.0.snapshot(task, channel, engine_session)
+    }
+}
 pub(super) enum Job {
+    File(tokio::sync::OwnedSemaphorePermit, bool, FilePrepare),
     Acknowledged(Single),
     Display(tokio::sync::OwnedSemaphorePermit, super::DeferredBody),
+    Prepared(tokio::sync::OwnedSemaphorePermit, bool, PrepareRows),
 }
 
 impl Job {
     fn group(self, task: &str, queued: &mut VecDeque<Pending>) -> Single {
         let (permit, body) = match self {
             Self::Acknowledged(run) => return run,
+            Self::File(permit, _, body) => {
+                let mut batch = vec![(permit, body)];
+                while batch.len() < super::DISPLAY_SLICE {
+                    let Some(index) = queued
+                        .iter()
+                        .position(|row| row.task.as_deref() == Some(task))
+                    else {
+                        break;
+                    };
+                    if !matches!(queued[index].history, Some(Self::File(_, false, _))) {
+                        break;
+                    }
+                    if let Some(Self::File(permit, _, body)) = queued.remove(index).unwrap().history
+                    {
+                        batch.push((permit, body));
+                    }
+                }
+                return Box::new(move |store, task, closing| {
+                    retry_before_prepare(closing, batch, |batch| {
+                        store.write_file_rows(task, |db| {
+                            let mut rows = Vec::new();
+                            for (_permit, prepare) in batch.take().unwrap() {
+                                match prepare(db, &rows) {
+                                    Ok(more) => rows.extend(more),
+                                    Err(CoreError::Refused(
+                                        "native_activity_binding_invalid"
+                                        | "native_activity_binding_ambiguous",
+                                    )) => {}
+                                    Err(error) => return Err(error),
+                                }
+                            }
+                            Ok(rows)
+                        })
+                    })
+                });
+            }
+            Self::Prepared(permit, _, body) => {
+                let mut batch = vec![(permit, body)];
+                while batch.len() < super::DISPLAY_SLICE {
+                    let Some(index) = queued
+                        .iter()
+                        .position(|row| row.task.as_deref() == Some(task))
+                    else {
+                        break;
+                    };
+                    // A split result resolves its announcement from the committed
+                    // journal. Finish preceding rows before computing that result.
+                    if !matches!(queued[index].history, Some(Self::Prepared(_, false, _))) {
+                        break;
+                    }
+                    if let Some(Self::Prepared(permit, _, body)) =
+                        queued.remove(index).unwrap().history
+                    {
+                        batch.push((permit, body));
+                    }
+                }
+                return Box::new(move |store, task, closing| {
+                    retry_before_prepare(closing, batch, |batch| {
+                        store.write_update_rows(task, |db| {
+                            let mut rows = Vec::new();
+                            for (_permit, prepare) in batch.take().unwrap() {
+                                match prepare(db, &rows) {
+                                    Ok(more) => rows.extend(more),
+                                    Err(CoreError::Refused(
+                                        "native_activity_binding_invalid"
+                                        | "native_activity_binding_ambiguous",
+                                    )) => {}
+                                    Err(error) => return Err(error),
+                                }
+                            }
+                            Ok(rows)
+                        })
+                    })
+                });
+            }
             Self::Display(permit, body) => (permit, body),
         };
         // One display can write the primary session and its mirror. Never
@@ -46,7 +154,7 @@ impl Job {
             }
         }
         Box::new(move |store, task, closing| {
-            write(store, task, closing, None, |tx| {
+            write(store, task, closing, |tx| {
                 for (_permit, body) in batch {
                     let before = tx.total_changes();
                     match body(tx) {
@@ -246,15 +354,25 @@ fn write<T>(
     store: &HistoryStore,
     task: &str,
     closing: &AtomicBool,
-    mut waiting_since: Option<Instant>,
     body: impl FnOnce(&rusqlite::Transaction<'_>) -> CoreResult<T>,
 ) -> CoreResult<T> {
-    let mut body = Some(body);
+    retry_before_prepare(closing, body, |body| {
+        store.write_task_history(task, |tx| body.take().unwrap()(tx))
+    })
+}
+
+fn retry_before_prepare<T, P>(
+    closing: &AtomicBool,
+    prepared: P,
+    mut attempt: impl FnMut(&mut Option<P>) -> CoreResult<T>,
+) -> CoreResult<T> {
+    let mut waiting_since = None;
+    let mut body = Some(prepared);
     loop {
-        let result = store.write_task_history(task, |tx| body.take().unwrap()(tx));
+        let result = attempt(&mut body);
         if body.is_some() && matches!(&result, Err(error) if error.code() == "busy") {
-            // Acknowledged jobs can report a pre-callback refusal. Retain
-            // already queued display updates until shutdown starts its wait.
+            // The producer has not yet run. Retain admitted rows during
+            // lock contention and bound only shutdown. Never repeat a body.
             if closing.load(Ordering::Acquire) {
                 waiting_since.get_or_insert_with(Instant::now);
             }
@@ -269,7 +387,7 @@ fn write<T>(
 }
 
 impl StoreExecutor {
-    fn task_history_available(&self) -> bool {
+    pub fn task_history_available(&self) -> bool {
         self.writer.workspace
             && self
                 .readers
@@ -299,7 +417,7 @@ impl StoreExecutor {
             Job::Acknowledged(Box::new(move |store, task, closing| {
                 let _permit = permit;
                 let mut prepared = false;
-                let result = write(store, task, closing, Some(Instant::now()), |tx| {
+                let result = write(store, task, closing, |tx| {
                     let value = body(tx)?;
                     prepared = true;
                     Ok(value)
@@ -315,6 +433,47 @@ impl StoreExecutor {
             })),
         )?;
         Ok(recv)
+    }
+
+    /// Publish already journaled tool rows. The producer receives previous
+    /// rows in this group to allocate the next position without SQL inserts.
+    pub async fn write_file_display_async(
+        &self,
+        task: &str,
+        needs_prior: bool,
+        body: impl FnOnce(&FileDisplay<'_>, &[UpdateRow]) -> CoreResult<Vec<UpdateRow>> + Send + 'static,
+    ) -> CoreResult<u64> {
+        if !self.task_history_available() {
+            return Err(CoreError::Refused("unsupported_storage"));
+        }
+        let permit = self.acquire_history_permit().await?;
+        self.writer
+            .defer_history(task, Job::File(permit, needs_prior, Box::new(body)))
+    }
+
+    pub async fn write_prepared_display_async(
+        &self,
+        task: &str,
+        needs_prior: bool,
+        body: impl FnOnce(&rusqlite::Connection, &[UpdateRow]) -> CoreResult<Vec<UpdateRow>>
+            + Send
+            + 'static,
+    ) -> CoreResult<u64> {
+        if !self.task_history_available() {
+            return self
+                .write_display_async(task, move |tx| {
+                    let rows = body(tx, &[])?;
+                    let mut insert = tx.prepare("INSERT INTO host_updates VALUES (?,?,?,?)")?;
+                    for row in rows {
+                        insert.execute(row)?;
+                    }
+                    Ok(())
+                })
+                .await;
+        }
+        let permit = self.acquire_history_permit().await?;
+        self.writer
+            .defer_history(task, Job::Prepared(permit, needs_prior, Box::new(body)))
     }
 
     /// The producer has already staged this task's update. Invalidated
@@ -333,43 +492,18 @@ impl StoreExecutor {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{
-        store::{journal::tests::Scratch, locks::AccessLock},
-        StoreChannel,
-    };
-
-    #[test]
-    fn history_receipt_busy_before_callback_keeps_writer_available() -> CoreResult<()> {
-        let project = Scratch::new();
-        let key = ProjectKey::new(project.0.canonicalize()?, StoreChannel::Dev)?;
-        let executor = StoreExecutor::open_workspace(key.clone())?;
-        let guard = AccessLock::acquire(
-            &key.directory().join(".file-state.lock"),
-            false,
-            true,
-            Duration::ZERO,
-        )?;
-        let receipt = executor.write_task_history("blocked", |_| -> CoreResult<()> {
-            panic!("busy history callback ran")
-        })?;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .build()?;
-        runtime.block_on(async {
-            let error = tokio::time::timeout(Duration::from_secs(5), receipt)
-                .await
-                .expect("unbounded history lock wait")
-                .unwrap()
-                .unwrap_err();
-            assert_eq!(error.code(), "busy");
-            drop(guard);
-            executor
-                .write_task_history("released", |_| Ok(()))?
-                .await
-                .unwrap()
-        })
+pub(super) fn live_ranges(
+    task: String,
+    ranges: Vec<(live::LiveTarget, String, String)>,
+) -> Pending {
+    Pending {
+        task: Some(task),
+        prepare: None,
+        body: Box::new(|_| Err(CLOSED)),
+        history: Some(Job::Acknowledged(Box::new(move |store, task, closing| {
+            retry_before_prepare(closing, ranges, |ranges| {
+                store.publish_live_ranges(task, || ranges.take().unwrap())
+            })
+        }))),
     }
 }

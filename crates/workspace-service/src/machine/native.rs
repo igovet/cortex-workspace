@@ -150,14 +150,19 @@ pub fn product_path(state: &Path, project: &str) -> Result<PathBuf> {
     }
     Ok(state.join("product").join(format!("{project}.json")))
 }
-pub fn product(state: &Path, project: &str) -> Result<Value> {
+fn saved_product(state: &Path, project: &str) -> Result<Value> {
     let mut saved = settings::read_json(&product_path(state, project)?, json!({}))?;
     super::sprint_materialize::resolve_publication(project, &mut saved)?;
-    normalize_product(state, project, saved)
+    Ok(saved)
+}
+
+pub fn product(state: &Path, project: &str) -> Result<Value> {
+    normalize_product(state, project, saved_product(state, project)?)
 }
 
 pub(crate) mod board_snapshot {
     use super::*;
+    use cortex_core::projections::FileCardFacts;
     use cortex_core::{lifecycle::release_qualification, CoreError, CoreResult, ProjectKey, Store};
     use std::{collections::BTreeMap, fs::File};
 
@@ -217,6 +222,164 @@ pub(crate) mod board_snapshot {
         sources
     }
 
+    fn event_payload(event: &Value) -> CoreResult<Value> {
+        Ok(serde_json::from_str(
+            event["payload_json"]
+                .as_str()
+                .ok_or(CoreError::Refused("unsupported_storage"))?,
+        )?)
+    }
+
+    fn id(event: &Value) -> Option<i64> {
+        event["id"].as_i64()
+    }
+
+    fn selected_event<'a>(
+        facts: &'a FileCardFacts,
+        task: &str,
+        keys: &[&str],
+    ) -> Option<&'a Value> {
+        facts
+            .rows("runtime_events", task)
+            .filter(|row| row["type"].as_str().is_some_and(|kind| keys.contains(&kind)))
+            .max_by_key(|event| id(event))
+    }
+
+    fn workspace_path<'a>(facts: &'a FileCardFacts, task: &str) -> Option<&'a Path> {
+        facts
+            .rows("task_workspaces", task)
+            .next()
+            .and_then(|row| row["workspace_root"].as_str())
+            .map(Path::new)
+    }
+
+    fn worktree_plan(
+        facts: &FileCardFacts,
+        task: &str,
+        start: &Value,
+    ) -> CoreResult<Option<(Value, Value)>> {
+        if start["state"] != "bound" || start["intent_version"] != 1 {
+            return Ok(None);
+        }
+        let mut rework = None;
+        for event in facts.rows("runtime_events", task).rev() {
+            if event["type"] != "TASK_REOPENED" {
+                continue;
+            }
+            let mut payload = event_payload(event)?;
+            if payload["origin"] == "owner_rework" && payload["worktree"].is_object() {
+                rework = Some((payload["worktree"].take(), payload["worktreeWitness"].take()));
+                break;
+            }
+        }
+        let (plan, witness) = match rework {
+            Some(values) => values,
+            None => {
+                let parse = |field: &str| {
+                    let raw = start[field]
+                        .as_str()
+                        .ok_or(CoreError::Refused("worktree_binding_invalid"))?;
+                    Ok::<Value, CoreError>(serde_json::from_str(raw)?)
+                };
+                (parse("plan_json")?, parse("witness_json")?)
+            }
+        };
+        if workspace_path(facts, task) != plan["path"].as_str().map(Path::new) {
+            return Err(CoreError::Refused("worktree_binding_invalid"));
+        }
+        Ok(Some((plan, witness)))
+    }
+
+    fn file_owned_worktree(
+        facts: &FileCardFacts,
+        task: &str,
+    ) -> Option<cortex_core::workspace::worktrees::Worktree> {
+        let start = facts.rows("native_worktree_starts", task).next()?;
+        let (plan, witness) = worktree_plan(facts, task, start).ok()??;
+        cortex_core::workspace::worktrees::recorded_worktree_json(&plan, &witness).ok()
+    }
+
+    fn file_checkout(
+        facts: &FileCardFacts,
+        row: &Value,
+        task: &str,
+        root: &Path,
+    ) -> Option<PathBuf> {
+        if row["project_root"].as_str().map(Path::new) != Some(root)
+            || row["owner_epoch"].as_i64().is_none()
+            || row["owner_epoch"] != row["execution_epoch"]
+            || facts.rows("pending_deletions", task).next().is_some()
+        {
+            return None;
+        }
+        let Some(start) = facts.rows("native_worktree_starts", task).next() else {
+            return Some(root.to_owned());
+        };
+        let Some((plan, witness)) = worktree_plan(facts, task, start).ok()? else {
+            return workspace_path(facts, task)
+                .is_none_or(|workspace| workspace == root)
+                .then(|| root.to_owned());
+        };
+        if !start["close_cleanup"].is_null() {
+            let cleanup: Value = serde_json::from_str(start["close_cleanup"].as_str()?).ok()?;
+            if cleanup["status"] != "retained" || cleanup["afterMerge"] != true {
+                return None;
+            }
+        }
+        cortex_core::workspace::worktrees::verify_recorded_json(root, &plan, &witness).ok()
+    }
+
+    fn file_release(
+        row: &Value,
+        facts: &FileCardFacts,
+        record: &mut Value,
+        source: Option<&str>,
+    ) -> CoreResult<()> {
+        let Some(task) = row["runtime_task_id"].as_str() else {
+            if row["execution_id"].is_null() {
+                if let Ok(policy) = serde_json::from_value::<release_qualification::Policy>(
+                    row["draft_options"]["release"].clone(),
+                ) {
+                    record["releaseQualification"] = release_qualification::draft_status(policy);
+                }
+            }
+            return Ok(());
+        };
+        let Some(event) = selected_event(facts, task, &["RELEASE_QUALIFICATION_REQUIRED"]) else {
+            return Ok(());
+        };
+        let policy = serde_json::from_value(event_payload(event)?)?;
+        let run = selected_event(facts, task, &["RELEASE_QUALIFICATION_OBSERVED"])
+            .map(event_payload)
+            .transpose()?;
+        let context = selected_event(
+            facts,
+            task,
+            &[
+                "PLAN_ACCEPTED",
+                "TASK_REOPENED",
+                "TASK_OWNER_REACQUIRED",
+                "OWNER_TASK_RESOLVED",
+                "USER_FORCE_FINISHED",
+            ],
+        )
+        .and_then(id)
+        .unwrap_or_default();
+        let revision = row["revision"]
+            .as_i64()
+            .ok_or(CoreError::Refused("unsupported_storage"))?;
+        record["releaseQualification"] = json!(release_qualification::status_from_facts(
+            Some(policy),
+            run,
+            selected_event(facts, task, &["RELEASE_QUALIFICATION_STARTED"]).and_then(id),
+            revision,
+            row["owner_epoch"].as_i64(),
+            context,
+            source,
+        )?);
+        Ok(())
+    }
+
     pub(crate) struct SavedProduct {
         path: PathBuf,
         file: Option<File>,
@@ -229,6 +392,195 @@ pub(crate) mod board_snapshot {
             let (value, file) = settings::read_json_snapshot(&path, json!({}))
                 .map_err(|e| CoreError::Refused(e.code))?;
             Ok(Self { path, file, value })
+        }
+
+        pub(crate) fn check_current(&self) -> CoreResult<()> {
+            if settings::json_snapshot_is_current(&self.path, self.file.as_ref())
+                .map_err(|e| CoreError::Refused(e.code))?
+            {
+                Ok(())
+            } else {
+                Err(CoreError::Refused("snapshot_expired"))
+            }
+        }
+
+        pub(crate) fn file(
+            mut self,
+            rows: &[Value],
+            pending: &[cortex_core::projections::PendingBoardDraft],
+            facts: &FileCardFacts,
+            root: &Path,
+            state: &Path,
+            project: &str,
+            branches: &super::super::task_branches::Branches,
+        ) -> CoreResult<Option<Value>> {
+            use super::super::{sprint_materialize, task_branches, task_rework};
+            let root_text = root
+                .to_str()
+                .ok_or(CoreError::Refused("invalid_project"))?;
+            if !self.value.is_object() {
+                return Err(CoreError::Refused("state_unreadable"));
+            }
+            sprint_materialize::resolve_file_publication(
+                root_text,
+                &crate::actor(),
+                &mut self.value,
+                || facts.rows("workspace_requests", project).collect(),
+                |task| facts.task_project(task),
+                |task| {
+                    rows.iter()
+                        .find(|row| row["task_id"] == task)
+                        .and_then(|row| row["version"].as_i64())
+                },
+                project,
+            )?;
+            let mut product = normalize_product_with_migration(state, project, self.value, false)
+                .map_err(|e| CoreError::Refused(e.code))?;
+            if !product["tasks"].is_object() || !product["sprints"].is_array() {
+                return Err(CoreError::Refused("state_unreadable"));
+            }
+            task_rework::project_file_board(
+                rows,
+                facts,
+                root_text,
+                project,
+                &mut product,
+                |task| file_owned_worktree(facts, task),
+            )?;
+            crate::native_owner_controls::project_board_owner_fields_file(rows, facts, &mut product)?;
+            let mut folders = Vec::new();
+            for row in rows {
+                let task = row["task_id"]
+                    .as_str()
+                    .ok_or(CoreError::Refused("unsupported_storage"))?;
+                let runtime = row["runtime_task_id"].as_str();
+                let record = &mut product["tasks"][task];
+                let options = &row["draft_options"];
+                if options["ambiguous"] == true
+                    || (!options["checkout"]["kind"].is_null()
+                        && !options["checkout"]["kind"].is_string())
+                    || (!options["checkout"]["existingBranch"].is_null()
+                        && !options["checkout"]["existingBranch"].is_string())
+                {
+                    return Err(CoreError::Refused("unsupported_storage"));
+                }
+                task_branches::project_file_card(
+                    row,
+                    record,
+                    branches,
+                    root,
+                    runtime.and_then(|task| workspace_path(facts, task)),
+                    || file_owned_worktree(facts, runtime?),
+                );
+                if let Some((execution, runtime)) = row["execution_id"].as_str().zip(runtime) {
+                    if selected_event(facts, runtime, &["RELEASE_QUALIFICATION_REQUIRED"]).is_some() {
+                        if let Some(folder) = file_checkout(facts, row, runtime, root) {
+                            folders.push((execution.to_owned(), folder));
+                        }
+                    }
+                }
+            }
+            let sources = if folders.is_empty() {
+                Sources::new()
+            } else {
+                tokio::runtime::Handle::current().block_on(observations(folders))
+            };
+            for row in rows {
+                let task = row["task_id"]
+                    .as_str()
+                    .ok_or(CoreError::Refused("unsupported_storage"))?;
+                let source = row["execution_id"]
+                    .as_str()
+                    .and_then(|execution| sources.get(execution))
+                    .and_then(|(folder, digest)| {
+                        let runtime = row["runtime_task_id"].as_str()?;
+                        (file_checkout(facts, row, runtime, root).as_ref() == Some(folder))
+                            .then_some(digest.as_deref())
+                            .flatten()
+                    });
+                if let Some(record) = product["tasks"].get_mut(task) {
+                    file_release(row, facts, record, source)?;
+                }
+            }
+            super::project_pending_drafts(&mut product, pending, branches, root);
+            Ok(Some(board_product(product)))
+        }
+
+        pub(crate) fn drafts(
+            self,
+            rows: &[Value],
+            pending: &[cortex_core::projections::PendingBoardDraft],
+            root: &Path,
+            state: &Path,
+            project: &str,
+            branches: &super::super::task_branches::Branches,
+        ) -> CoreResult<Option<Value>> {
+            if !self.value.is_object() || self.value.get("sprintMaterializationInFlight").is_some()
+            {
+                return Ok(None);
+            }
+            if !settings::json_snapshot_is_current(&self.path, self.file.as_ref())
+                .map_err(|e| CoreError::Refused(e.code))?
+            {
+                return Err(CoreError::Refused("snapshot_expired"));
+            }
+            let mut product = normalize_product(state, project, self.value)
+                .map_err(|e| CoreError::Refused(e.code))?;
+            if !product["tasks"].is_object() || !product["sprints"].is_array() {
+                return Ok(None);
+            }
+            for row in rows {
+                let task = row["task_id"]
+                    .as_str()
+                    .ok_or(CoreError::Refused("unsupported_storage"))?;
+                let record = &mut product["tasks"][task];
+                let options = &row["draft_options"];
+                if (!record.is_null() && !record.is_object())
+                    || record["archive"].is_object()
+                    || !record["reworkEvent"].is_null()
+                    || matches!(
+                        record["status"].as_str(),
+                        Some("done" | "closed_unverified")
+                    )
+                    || options["ambiguous"] == true
+                    || (!options["title"].is_null() && !options["title"].is_string())
+                    || (!options["checkout"]["kind"].is_null()
+                        && !options["checkout"]["kind"].is_string())
+                    || (!options["checkout"]["existingBranch"].is_null()
+                        && !options["checkout"]["existingBranch"].is_string())
+                {
+                    return Ok(None);
+                }
+                if record.is_null() {
+                    *record = json!({});
+                }
+                if options["settingsPresent"] == true {
+                    record["settings"] = options["settings"].clone();
+                }
+                if options["settingsPresent"] == true || options["title"].is_string() {
+                    if let Some(settings) = record["settings"].as_object_mut() {
+                        settings.entry("model").or_insert_with(|| json!(""));
+                        settings.entry("effort").or_insert_with(|| json!(""));
+                    }
+                }
+                if let Some(title) = options["title"].as_str() {
+                    record["title"] = json!(title);
+                    record["titleState"] = json!("user");
+                }
+                super::super::task_branches::project_draft(
+                    record,
+                    branches,
+                    root,
+                    &options["checkout"],
+                );
+                if let Ok(policy) = serde_json::from_value::<release_qualification::Policy>(
+                    options["release"].clone(),
+                ) {
+                    record["releaseQualification"] = release_qualification::draft_status(policy);
+                }
+            }
+            super::project_pending_drafts(&mut product, pending, branches, root);
+            Ok(Some(board_product(product)))
         }
 
         pub(crate) fn project(
@@ -307,6 +659,9 @@ fn project_pending_drafts(
         if !record.is_object() {
             *record = json!({});
         }
+        // Only the pinned command is visible in this snapshot. The next
+        // board built from a materialized task omits the pending marker.
+        record["draftPending"] = json!(true);
         if let Some(title) = payload["draftTitle"].as_str() {
             record["title"] = json!(title.trim());
             record["titleState"] = json!("user");
@@ -414,6 +769,36 @@ pub fn supported(op: &str) -> bool {
             | "product.attachment"
     )
 }
+/// Fresh saved sprint fields for a command that needs its planning or checkout
+/// binding. Task and repository projections do not participate in this read.
+pub(super) fn sprint_board(state: &Path, project: &str, params: &Value) -> Result<Value> {
+    let sprint_id = params["sprintId"]
+        .as_str()
+        .filter(|id| workspace_protocol::core::identity(id).is_ok())
+        .ok_or_else(|| refuse("invalid_sprint", "Unknown sprint."))?;
+    let saved =
+        normalize_product_with_migration(state, project, saved_product(state, project)?, false)?;
+    let sprints = saved["sprints"]
+        .as_array()
+        .ok_or_else(|| refuse("state_unreadable", "Could not read the saved sprints."))?;
+    let sprint: Vec<_> = sprints
+        .iter()
+        .find(|sprint| sprint["id"] == sprint_id)
+        .map(|sprint| {
+            json!({
+                "id": sprint["id"],
+                "archivedAt": sprint["archivedAt"],
+                "checkout": sprint["checkout"],
+                "planning": sprint["planning"],
+                "planningTaskId": sprint["planningTaskId"],
+                "planningFailure": sprint["planningFailure"],
+            })
+        })
+        .into_iter()
+        .collect();
+    Ok(json!({"tasks":{},"sprints":sprint,"messages":[]}))
+}
+
 pub(super) async fn board(
     root: Option<&Path>,
     project: &str,

@@ -30,7 +30,7 @@ pub const RECOVERY_EVENT: &str = "TASK_LIVENESS_RECOVERY";
 pub const STOP_PREFIX: &str = "liveness_";
 
 /// Events that show the task moved on, which restarts the recovery count.
-const PROGRESS: &[&str] = &[
+pub(crate) const PROGRESS: &[&str] = &[
     "NATIVE_ATTEMPT_DELIVERY",
     "WORKER_COMPLETED",
     "PLAN_ACCEPTED",
@@ -66,6 +66,10 @@ pub enum Due {
 /// The verdict for a task whose process holds no live driver. The caller decides
 /// liveness of the driver; everything here is read from the store.
 pub fn verdict(db: &Connection, task: &str) -> CoreResult<Verdict> {
+    verdict_at(db, task, chrono::Utc::now().timestamp())
+}
+
+pub(super) fn verdict_at(db: &Connection, task: &str, now: i64) -> CoreResult<Verdict> {
     let (state, revision) = domain::task_tx(db, task)?;
     let covered = matches!(
         state,
@@ -114,6 +118,29 @@ pub fn verdict(db: &Connection, task: &str) -> CoreResult<Verdict> {
     if state == TaskState::Executing && super::waits::external_job_watch::parked(db, task)? {
         // The runtime's own prober wakes a parked external-job watch.
         return Ok(Verdict::Waiting("external_job_watch"));
+    }
+    if crate::scheduler::policy::peer_task_wait::held(db, task)?
+        || crate::scheduler::policy::peer_yield::held(db, task)?
+    {
+        return Ok(Verdict::Waiting("peer_task"));
+    }
+    if matches!(state, TaskState::Executing | TaskState::Reviewing) {
+        if super::admission::write_blocker_tx(db, task)?.is_some() {
+            return Ok(Verdict::Waiting("write_access"));
+        }
+        let stage = if state == TaskState::Executing {
+            "execution"
+        } else {
+            "review"
+        };
+        if crate::scheduler::policy::ready_retry_deadline_tx(db, task, revision, stage, now as f64)?
+            .is_some()
+        {
+            return Ok(Verdict::Waiting("retry_timer"));
+        }
+    }
+    if let Some(wait) = super::scheduling_watchdog::registered_wait(db, task)? {
+        return Ok(Verdict::Waiting(wait));
     }
     let graph = nodes(db, task, revision)?;
     Ok(Verdict::Violation(match state {
@@ -299,7 +326,7 @@ pub fn due(db: &Connection, task: &str, now: i64) -> CoreResult<Due> {
 /// violate the invariant, `Some(0)` when a recovery is due now. The caller decides whether
 /// a live driver exists; this reads only indexed rows of the one task.
 pub fn next_due(db: &Connection, task: &str, now: i64) -> CoreResult<Option<i64>> {
-    if !matches!(verdict(db, task)?, Verdict::Violation(_)) {
+    if !matches!(verdict_at(db, task, now)?, Verdict::Violation(_)) {
         return Ok(None);
     }
     Ok(Some(match due(db, task, now)? {
@@ -311,7 +338,7 @@ pub fn next_due(db: &Connection, task: &str, now: i64) -> CoreResult<Option<i64>
 /// The SQL that the periodic liveness check runs, for the query-plan regression test.
 pub const ACTIVE_TASKS_SQL: &str = "SELECT runtime_tasks.task_id,o.owner_ref,o.epoch FROM runtime_tasks
                          JOIN task_owners o USING(task_id)
-                         WHERE runtime_tasks.state IN ('PLANNING','EXECUTING','RECOVERING','REVIEWING','VERIFYING','RECONCILING')
+                         WHERE runtime_tasks.state IN ('PLANNING','PLAN_READY','ANSWER_READY','EXECUTING','RECOVERING','REVIEWING','VERIFYING','RECONCILING')
                          ORDER BY runtime_tasks.rowid";
 
 /// Records one recovery: the event (reason, graph, attempt, whether the owner can see
@@ -320,16 +347,28 @@ pub const ACTIVE_TASKS_SQL: &str = "SELECT runtime_tasks.task_id,o.owner_ref,o.e
 /// when the stop is refused, so a refusal is spaced by the same backoff and never loops.
 /// `None` when the task no longer violates the invariant or the next recovery is not due.
 pub fn recover_tx(db: &Transaction<'_>, task: &str, now: i64) -> CoreResult<Option<Value>> {
-    let Verdict::Violation(reason) = verdict(db, task)? else {
+    let Verdict::Violation(reason) = verdict_at(db, task, now)? else {
         return Ok(None);
     };
     let Due::Now { attempt } = due(db, task, now)? else {
         return Ok(None);
     };
     let idle = idle_seconds(db, task, now)?;
+    if !super::scheduling_watchdog::effects_clear(db, task)? {
+        return Ok(None);
+    }
+    let action = match reason {
+        "ready_node_unassigned"
+        | "execution_finished_without_transition"
+        | "review_without_reviewer"
+        | "verification_without_runner" => "resume_driver",
+        "reconciliation_without_coordinator" => "continue",
+        _ => "handoff",
+    };
     let escalated = attempt > ESCALATE_AFTER;
     let payload = json!({
         "reason": reason,
+        "action": action,
         "attempt": attempt,
         "escalated": escalated,
         "idle_seconds": idle,
@@ -337,6 +376,9 @@ pub fn recover_tx(db: &Transaction<'_>, task: &str, now: i64) -> CoreResult<Opti
         "next_gap_seconds": gap_after(attempt),
     });
     event_tx(db, task, RECOVERY_EVENT, payload.clone())?;
+    if action != "handoff" {
+        return Ok(Some(payload));
+    }
     db.execute_batch("SAVEPOINT liveness_stop")?;
     match domain::stop_tx(db, task, &format!("{STOP_PREFIX}{reason}")) {
         Ok(_) => db.execute_batch("RELEASE liveness_stop")?,
@@ -374,6 +416,10 @@ pub fn exposed(db: &Connection, task: &str) -> CoreResult<Option<Value>> {
     let Some(payload) = latest.and_then(|p| serde_json::from_str::<Value>(&p).ok()) else {
         return Ok(None);
     };
+    Ok(Some(exposed_payload(&payload)))
+}
+
+pub(crate) fn exposed_payload(payload: &Value) -> Value {
     let reason = payload["reason"].as_str().unwrap_or("no_live_attempt");
     let attempt = payload["attempt"].as_i64().unwrap_or(1);
     let escalated = payload["escalated"] == true;
@@ -388,9 +434,9 @@ pub fn exposed(db: &Connection, task: &str) -> CoreResult<Option<Value>> {
             describe(reason)
         )
     };
-    Ok(Some(json!({
+    json!({
         "reason": reason, "attempt": attempt, "owner": escalated, "text": text,
-    })))
+    })
 }
 
 fn describe(reason: &str) -> &'static str {

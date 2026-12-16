@@ -138,6 +138,7 @@ fn pair_values(pair: &str) -> Vec<String> {
 const TAG_MAGIC: &[u8; 8] = b"CWXtag02";
 const TAG_LIMIT: usize = 65536;
 
+#[derive(PartialEq)]
 struct Tags {
     key: [u8; 32],
     // An unknown length identifies tags from the original exact-argument format.
@@ -294,8 +295,11 @@ fn tags(base: &Path, project: &Path, values: &[String], add: bool) -> CoreResult
     }
     Ok(found)
 }
+#[derive(PartialEq)]
 pub(super) struct PublicationGuard(Option<Tags>);
 impl PublicationGuard {
+    #[cfg(test)]
+    pub(super) fn empty_for_test() -> Self { Self(None) }
     pub(super) fn load(project: &Path) -> CoreResult<Self> {
         let base = config_path()?;
         // Most projects have no registrations. Avoid logical-project lookup on that path.

@@ -1123,10 +1123,11 @@ case "$line" in
                     : > "$0/first-guidance-$1"
                     held_prompt=$id
                     continue ;;
-                *'Runtime early check failed for fixture'*)
-                    : > "$0/early-check-$1"
-                    held_prompt=$id
-                    continue ;;
+                *'obsolete diagnostic'*) exit 32 ;;
+                *'Runtime early check failed for fixture'*'private diagnostic'*'Owner guidance (not authority to expand scope): use final guidance'*)
+                    printf 'prompt\n' >> "$0/delivered-$1"
+                    : > "$0/early-check-$1" ;;
+                *'Runtime early check failed for fixture'*) exit 33 ;;
                 *'Owner guidance (not authority to expand scope): use final guidance'*|*'Coordinator guidance, oldest first'*)
                     printf 'prompt\n' >> "$0/delivered-$1" ;;
                 *'Your turn ended, but this assignment has no recorded result yet.'*) ;;
@@ -1932,15 +1933,6 @@ async fn coordinator_owner_language_survives_answer_reconciliation_and_steering(
 enum GuidanceSource {
     Owner,
     Coordinator,
-    EarlyCheck,
-}
-
-const EARLY_NOTE: &str = "Runtime early check failed for fixture (private diagnostic)";
-
-async fn early_guidance(runtime: &Runtime, assignment: &str) {
-    runtime.guidance.lock().await[assignment]
-        .try_send(json!({"runtime_note":true,"requestId":null,"text":EARLY_NOTE}))
-        .unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1954,12 +1946,7 @@ async fn steering_guidance_unconfirmed_coordinator_cancel_is_assignment_local() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn steering_guidance_unconfirmed_cancel_records_unsent_early_check() {
-    guidance_recovery(GuidanceSource::EarlyCheck, false, true).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn steering_guidance_unconfirmed_review_cancel_uses_review_retry() {
+async fn steering_guidance_unconfirmed_review_cancel_requires_coordinator_recovery() {
     guidance_recovery(GuidanceSource::Owner, true, true).await;
 }
 
@@ -2134,8 +2121,6 @@ async fn guidance_recovery(source: GuidanceSource, review: bool, settle_command:
     if coordinator {
         assert!(guidance_id.is_some());
         runtime.host.guidance_changed.notify_waiters();
-    } else if source == GuidanceSource::EarlyCheck {
-        early_guidance(&runtime, &assignment).await;
     } else {
         owner_guidance(&runtime, &attempt, "fixture-guide", "use final guidance").await;
     }
@@ -2213,18 +2198,13 @@ async fn guidance_recovery(source: GuidanceSource, review: bool, settle_command:
         .unwrap();
     command_done.send_replace(true);
     runtime.host.commands.lock().await.remove(COMMAND);
-    tokio::select! {
-        result = &mut run => panic!("a targeted guidance cancel ended the batch: {result:?}"),
-        _ = guidance_fixture_until("the replacement prompt", async || {
-            root.join(format!("reentered-{node}")).exists()
-        }) => {},
-    }
+    guidance_fixture_until("the retained failed assignment", async || {
+        guidance_events(&runtime, "WORKER_FAILED").await.iter().any(|e| e["node"] == node)
+    }).await;
+    assert!(!root.join(format!("reentered-{node}")).exists());
     let cancelled = std::fs::read_to_string(root.join(format!("cancels-{node}"))).unwrap();
     assert_eq!(cancelled, "cancel\n");
     assert!(!root.join(format!("delivered-{node}")).exists());
-    let renewed = guidance_target(&runtime, node).await;
-    assert_ne!(renewed.0, assignment);
-    assert_ne!(renewed.1, attempt);
     let preemption = guidance_events(&runtime, "NATIVE_GUIDANCE_PREEMPTION").await;
     assert_eq!(preemption.len(), 1);
     assert_eq!(preemption[0]["attempt"], attempt);
@@ -2233,13 +2213,14 @@ async fn guidance_recovery(source: GuidanceSource, review: bool, settle_command:
     assert!(preemption[0]["original_prompt"].is_null());
     assert!(preemption[0]["original_stop_reason"].is_null());
     assert_eq!(preemption[0]["replacement_ready"], false);
-    let retry = guidance_events(&runtime, "ASSIGNMENT_RETRIED").await;
-    assert_eq!(retry.len(), 1, "{retry:?}");
-    assert_eq!(retry[0]["node"], node);
-    assert_eq!(retry[0]["previous_assignment"], assignment);
-    assert_eq!(retry[0]["failure_class"], "worker_lost");
+    assert!(guidance_events(&runtime, "ASSIGNMENT_RETRIED").await.is_empty());
+    let failed = guidance_events(&runtime, "WORKER_FAILED").await;
+    let failed = failed.iter().find(|e| e["node"] == node).unwrap();
+    assert_eq!(failed["assignment_ref"], assignment);
+    assert_eq!(failed["attempt_id"], attempt);
+    assert_eq!(failed["failure_class"], "worker_lost");
     assert_eq!(
-        retry[0]["ending"]["cause"],
+        failed["ending"]["cause"],
         "native_guidance_preemption_unconfirmed"
     );
     if let Some(id) = guidance_id {
@@ -2249,22 +2230,6 @@ async fn guidance_recovery(source: GuidanceSource, review: bool, settle_command:
         assert_eq!(evidence[0]["guidance_id"], id);
         assert_eq!(evidence[0]["outcome"], "unconfirmed");
         assert_eq!(evidence[0]["attempt"], attempt);
-    } else if source == GuidanceSource::EarlyCheck {
-        let digest = crate::native_project::digest(EARLY_NOTE.as_bytes());
-        assert_eq!(preemption[0]["source"], "early_check");
-        assert_eq!(preemption[0]["note_sha256"], digest);
-        assert!(preemption[0]["request"].is_null());
-        assert!(!preemption[0].to_string().contains("private diagnostic"));
-        let notes = guidance_events(&runtime, "NATIVE_EARLY_CHECK_GUIDANCE_SETTLED").await;
-        assert_eq!(notes.len(), 1);
-        assert_eq!(notes[0]["note_sha256"], digest);
-        assert_eq!(notes[0]["attempt"], attempt);
-        assert_eq!(notes[0]["attempted"], false);
-        assert_eq!(notes[0]["delivered"], false);
-        assert!(!notes[0].to_string().contains("private diagnostic"));
-        assert!(guidance_events(&runtime, "NATIVE_GUIDANCE_SETTLED")
-            .await
-            .is_empty());
     } else {
         assert_eq!(preemption[0]["source"], "owner");
         let evidence = guidance_events(&runtime, "NATIVE_GUIDANCE_SETTLED").await;
@@ -2303,48 +2268,44 @@ async fn guidance_recovery(source: GuidanceSource, review: bool, settle_command:
         .await
         .unwrap()
         .unwrap();
-    if let Some(sibling) = sibling {
+    if let Some(ref sibling) = sibling {
         let live = guidance_target(&runtime, "other").await;
-        assert_eq!(live.2, sibling);
-        std::fs::write(root.join("release-other"), "").unwrap();
-        guidance_fixture_until("the sibling's normal reply", async || {
-            guidance_events(&runtime, "NATIVE_TURN_SETTLED")
-                .await
-                .iter()
-                .any(|e| e["channel_id"] == sibling && e["stop_reason"] == "end_turn")
-        })
-        .await;
+        assert_eq!(live.2, *sibling);
+        assert!(!run.is_finished());
+        assert!(guidance_events(&runtime, "NATIVE_DRIVER_STOPPED").await.is_empty());
     } else {
-        assert_eq!(guidance_events(&runtime, "REVIEW_STARTED").await.len(), 2);
+        assert_eq!(guidance_events(&runtime, "REVIEW_STARTED").await.len(), 1);
     }
-    assert!(guidance_events(&runtime, "NATIVE_DRIVER_STOPPED")
-        .await
-        .is_empty());
-    assert!(!run.is_finished());
     stop.send_replace(true);
-    assert_eq!(
-        end_provider_turn(run).await.unwrap_err().code(),
-        "native_task_interrupted"
-    );
+    let result = end_provider_turn(run).await;
+    if sibling.is_some() {
+        assert_eq!(result.unwrap_err().code(), "native_task_interrupted");
+    }
     runtime.shutdown().await;
     drop(runtime);
     std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn steering_guidance_cancelled_owner_prompt_is_not_delivered() {
+async fn steering_guidance_early_checks_coalesce_without_preempting_owner_prompt() {
     let (runtime, owner, task, root) = guidance_fixture(false).await;
+    // Parallel fixtures share task "t" and the scheduler's deterministic claim
+    // identity. Give this writer its own node in the process-wide check registry.
+    runtime.host.executor.write(|db| {
+        db.execute("UPDATE runtime_nodes SET node_id='early-check-worker' WHERE task_id='t' AND node_id='next'", [])?;
+        Ok(())
+    }).unwrap().await.unwrap().unwrap();
     let claims = runtime
         .host
         .refill_execution(task.clone(), owner.clone(), 1)
         .await
         .unwrap();
     let assignment = claims[0]["assignment_ref"].as_str().unwrap().to_owned();
-    assert_eq!(claims[0]["node"], "next");
+    assert_eq!(claims[0]["node"], "early-check-worker");
     let (_stop, cancelled) = watch::channel(false);
     let job = {
         let (runtime, owner, assignment) = (runtime.clone(), owner.clone(), assignment.clone());
-        let route = CapacityPeer.route(&root, "next").unwrap();
+        let route = CapacityPeer.route(&root, "early-check-worker").unwrap();
         tokio::spawn(async move {
             runtime
                 .turn_once(
@@ -2359,45 +2320,62 @@ async fn steering_guidance_cancelled_owner_prompt_is_not_delivered() {
                 .await
         })
     };
-    entered(&root, "next").await;
-    let (_, attempt, _, _) = guidance_target(&runtime, "next").await;
+    entered(&root, "early-check-worker").await;
+    let (observed, attempt, channel, _) = guidance_target(&runtime, "early-check-worker").await;
     owner_guidance(&runtime, &attempt, "first-guide", "hold first guidance").await;
     guidance_fixture_until("the first owner guidance prompt", async || {
-        root.join("first-guidance-next").exists()
+        root.join("first-guidance-early-check-worker").exists()
     })
     .await;
-    early_guidance(&runtime, &assignment).await;
-    guidance_fixture_until("the early check note", async || {
-        root.join("early-check-next").exists()
-    })
-    .await;
+    assert_eq!(assignment, observed);
+    let checks = crate::native_early_checks::shared();
+    for output in [
+        "obsolete diagnostic 1",
+        "obsolete diagnostic 2",
+        "obsolete diagnostic 3",
+        "private diagnostic",
+    ] {
+        checks.fixture_failure(&assignment, &channel, output);
+    }
     owner_guidance(&runtime, &attempt, "second-guide", "use final guidance").await;
     end_provider_turn(job).await.unwrap();
     assert_eq!(
-        std::fs::read_to_string(root.join("cancels-next")).unwrap(),
-        "cancel\ncancel\ncancel\n"
+        std::fs::read_to_string(root.join("cancels-early-check-worker")).unwrap(),
+        "cancel\ncancel\n"
     );
     assert_eq!(
-        std::fs::read_to_string(root.join("delivered-next")).unwrap(),
+        std::fs::read_to_string(root.join("delivered-early-check-worker")).unwrap(),
         "prompt\n"
     );
     let attempts = guidance_events(&runtime, "NATIVE_GUIDANCE_PREEMPTION").await;
-    assert_eq!(attempts.len(), 3);
-    assert!(attempts.iter().all(|e| e["cancel_sent"] == true
+    assert!(root.join("early-check-early-check-worker").exists());
+    assert_eq!(attempts.len(), 2);
+    assert!(attempts.iter().all(|e| e["source"] == "owner"
+        && e["cancel_sent"] == true
         && e["original_prompt"] == "turn_returned"
         && e["original_stop_reason"] == "cancelled"));
-    assert_eq!(attempts[1]["source"], "early_check");
     assert_eq!(attempts[1]["replacement_ready"], true);
     let notes = guidance_events(&runtime, "NATIVE_EARLY_CHECK_GUIDANCE_SETTLED").await;
     assert_eq!(notes.len(), 1);
     assert_eq!(
         notes[0]["note_sha256"],
-        crate::native_project::digest(EARLY_NOTE.as_bytes())
+        crate::native_project::digest(
+            crate::native_early_checks::note_text(
+                "fixture",
+                &["check".into()],
+                "private diagnostic"
+            )
+            .as_bytes()
+        )
     );
     assert_eq!(notes[0]["attempt"], attempt);
+    assert_eq!(notes[0]["channel_id"], channel);
     assert_eq!(notes[0]["attempted"], true);
-    assert_eq!(notes[0]["delivered"], false);
-    assert_eq!(notes[0]["preempted"], true);
+    assert_eq!(notes[0]["delivered"], true);
+    assert!(!notes[0].to_string().contains("private diagnostic"));
+    assert!(guidance_events(&runtime, "ASSIGNMENT_RETRIED")
+        .await
+        .is_empty());
     let evidence = guidance_events(&runtime, "NATIVE_GUIDANCE_SETTLED").await;
     assert_eq!(evidence.len(), 2);
     assert_eq!(evidence[0]["request"], "first-guide");
@@ -2407,7 +2385,7 @@ async fn steering_guidance_cancelled_owner_prompt_is_not_delivered() {
     assert_eq!(evidence[1]["preempted"], false);
     assert_eq!(evidence[1]["delivered"], true);
     assert!(evidence.iter().all(|e| e["attempt"] == attempt));
-    assert_eq!(starts(&root), ["next"]);
+    assert_eq!(starts(&root), ["early-check-worker"]);
     runtime.shutdown().await;
     drop(runtime);
     std::fs::remove_dir_all(root).unwrap();
@@ -2624,7 +2602,7 @@ async fn guidance_reader_backpressure(question: bool) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_native_auth_refusal_excludes_only_the_failed_connection_before_redispatch() {
+async fn a_native_auth_refusal_is_retained_without_redispatch() {
     struct AuthRoutes;
     impl NativeRoutes for AuthRoutes {
         fn route(&self, root: &Path, label: &str) -> CoreResult<SessionRoute> {
@@ -2660,27 +2638,22 @@ async fn a_native_auth_refusal_excludes_only_the_failed_connection_before_redisp
     for failure in ["handshake-next", "refuse-next"] {
         let (runtime, owner, task, root) = fixture_with_routes(Arc::new(AuthRoutes)).await;
         provider_error(&root, failure, -32000, Value::Null);
-        std::fs::write(root.join("release-other"), "").unwrap();
         let batch = CapacityBatch::new();
-        for label in ["next", "other"] {
-            let step = runtime
-                .host
-                .advance(task.clone(), owner.clone())
-                .await
-                .unwrap();
-            let result = step["assignments"].as_array().unwrap();
-            assert_eq!(result.len(), 1, "{label}: {step}");
-            let claim = &result[0];
-            let ticket = batch.order.push(
-                claim["assignment_ref"].as_str().unwrap().into(),
-                runtime.host.capacity_changed.clone(),
-            );
-            runtime
-                .run_assignment(&task, &owner, claim, batch.batch.subscribe(), ticket)
-                .await
-                .unwrap();
-        }
-        assert_eq!(starts(&root), ["next", "other"]);
+        let step = runtime.host.advance(task.clone(), owner.clone()).await.unwrap();
+        let claim = &step["assignments"][0];
+        let ticket = batch.order.push(
+            claim["assignment_ref"].as_str().unwrap().into(),
+            runtime.host.capacity_changed.clone(),
+        );
+        runtime
+            .run_assignment(&task, &owner, claim, batch.batch.subscribe(), ticket)
+            .await
+            .unwrap();
+        runtime.host.refill_execution(task.clone(), owner.clone(), 1).await.unwrap();
+        let ended = guidance_events(&runtime, "WORKER_FAILED").await;
+        assert_eq!(ended[0]["assignment_ref"], claim["assignment_ref"]);
+        assert_eq!(ended[0]["failure_class"], "authorization_loss");
+        assert_eq!(starts(&root), ["next"]);
         runtime.shutdown().await;
         drop(runtime);
         std::fs::remove_dir_all(root).unwrap();
@@ -2772,67 +2745,50 @@ async fn later_ticket_polled_first_leaves_the_only_provider_slot_for_its_predece
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn provider_hold_retries_handshake_and_first_prompt_on_same_route_without_blocking_sibling() {
-    let (runtime, owner, task, root) = fixture().await;
-    one_provider_slot(&root);
-    let limiter = crate::native_slots::limiter_of(&root);
-    let claims = capacity_claims(&runtime, &owner, &task).await;
-    let batch = CapacityBatch::new();
-    provider_error(
-        &root,
-        "handshake-next",
-        -32603,
-        json!({"codexErrorInfo":"rateLimitExceeded","retryAfterSeconds":1800}),
-    );
-    let next = provider_turn(&runtime, &owner, &claims[0], &batch, false);
-    observe_provider_wait(&runtime, 1, RATE_WAIT).await;
-    assert_eq!(starts(&root), ["next"]);
-    assert_eq!(limiter.usage("provider:codex-acp").0, 0);
-    // A different model can use the same one-slot connection and provider.
-    let other = provider_turn(&runtime, &owner, &claims[3], &batch, true);
-    entered(&root, "other").await;
-    assert_eq!(starts(&root), ["next", "other"]);
-    assert_eq!(limiter.usage("provider:codex-acp").0, 1);
-    std::fs::write(root.join("release-other"), "").unwrap();
-    end_provider_turn(other).await.unwrap();
+async fn provider_refusal_holds_the_route_without_replaying_the_failed_claim() {
+    for refusal in ["handshake-next", "refuse-next"] {
+        let (runtime, owner, task, root) = fixture().await;
+        one_provider_slot(&root);
+        let limiter = crate::native_slots::limiter_of(&root);
+        let claims = capacity_claims(&runtime, &owner, &task).await;
+        let batch = CapacityBatch::new();
+        provider_error(
+            &root,
+            refusal,
+            -32603,
+            json!({"codexErrorInfo":"rateLimitExceeded","retryAfterSeconds":1800}),
+        );
+        let next = provider_turn(&runtime, &owner, &claims[0], &batch, false);
+        end_provider_turn(next).await.unwrap();
+        assert_eq!(starts(&root), ["next"]);
+        assert_eq!(limiter.usage("provider:codex-acp").0, 0);
 
-    // The first probe reaches prompt and is temporarily refused again.
-    std::fs::remove_file(root.join("handshake-next")).unwrap();
-    provider_error(
-        &root,
-        "refuse-next",
-        -32603,
-        json!({"codexErrorInfo":"usageLimitExceeded","retryAfterSeconds":1800,
-            "message":"untrusted provider prose"}),
-    );
-    std::fs::write(root.join("notice-next"), "").unwrap();
-    expire_provider_route(&runtime);
-    observe_provider_wait(&runtime, 2, QUOTA_WAIT).await;
-    assert_eq!(starts(&root), ["next", "other", "next"]);
-    assert_eq!(limiter.usage("provider:codex-acp").0, 0);
+        // A distinct claim observes the hold. A sibling on another model can proceed.
+        let second = provider_turn(&runtime, &owner, &claims[1], &batch, false);
+        observe_provider_wait(&runtime, 1, RATE_WAIT).await;
+        let other = provider_turn(&runtime, &owner, &claims[3], &batch, true);
+        entered(&root, "other").await;
+        std::fs::write(root.join("release-other"), "").unwrap();
+        end_provider_turn(other).await.unwrap();
 
-    // An additional same-route assignment waits rather than launching.
-    let second = provider_turn(&runtime, &owner, &claims[1], &batch, false);
-    observe_provider_wait(&runtime, 3, QUOTA_WAIT).await;
-    assert_eq!(starts(&root), ["next", "other", "next"]);
-    std::fs::remove_file(root.join("refuse-next")).unwrap();
-    for label in ["next", "second"] {
-        std::fs::write(root.join(format!("release-{label}")), "").unwrap();
+        std::fs::remove_file(root.join(refusal)).unwrap();
+        std::fs::write(root.join("release-second"), "").unwrap();
+        expire_provider_route(&runtime);
+        end_provider_turn(second).await.unwrap();
+        assert_eq!(provider_wait_facts(&runtime).await, (1, None));
+        assert_eq!(starts(&root), ["next", "other", "second"]);
+        let (refusals, retries) = runtime.host.executor.read(|db| Ok(db.query_row(
+            "SELECT count(*) FILTER (WHERE type='NATIVE_PROVIDER_ROUTE_REFUSED'),
+                    count(*) FILTER (WHERE type='NATIVE_PROVIDER_RETRY_CLAIMED')
+             FROM runtime_events WHERE task_id='t'",
+            [], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        )?)).unwrap().await.unwrap().unwrap();
+        assert_eq!((refusals, retries), (1, 0));
+        tokio::task::spawn_blocking(move || drop(runtime))
+            .await
+            .unwrap();
+        std::fs::remove_dir_all(root).unwrap();
     }
-    expire_provider_route(&runtime);
-    end_provider_turn(next).await.unwrap();
-    end_provider_turn(second).await.unwrap();
-    assert_eq!(provider_wait_facts(&runtime).await, (3, None));
-    assert_eq!(starts(&root), ["next", "other", "next", "next", "second"]);
-    let retries = runtime.host.executor.read(|db| Ok(db.query_row(
-        "SELECT count(*) FROM runtime_events WHERE task_id='t' AND type='NATIVE_PROVIDER_RETRY_CLAIMED'",
-        [], |row| row.get::<_, i64>(0),
-    )?)).unwrap().await.unwrap().unwrap();
-    assert_eq!(retries, 2);
-    tokio::task::spawn_blocking(move || drop(runtime))
-        .await
-        .unwrap();
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2870,9 +2826,10 @@ async fn provider_hold_extension_blocks_probe_waiting_for_local_slot() {
     assert_eq!(starts(&root), ["next"]);
 
     // The still-running request extends the hold before releasing its slot.
-    // Both the probe and the refused worker's new claim must now wait.
+    // The existing probe must wait. The refused worker has no replacement claim.
     std::fs::write(root.join("release-next"), "").unwrap();
-    observe_provider_wait(&runtime, 2, QUOTA_WAIT).await;
+    end_provider_turn(running).await.unwrap();
+    observe_provider_wait(&runtime, 1, QUOTA_WAIT).await;
     assert_eq!(starts(&root), ["next"]);
     let other = provider_turn(&runtime, &owner, &claims[3], &batch, true);
     entered(&root, "other").await;
@@ -2884,9 +2841,8 @@ async fn provider_hold_extension_blocks_probe_waiting_for_local_slot() {
     std::fs::write(root.join("release-second"), "").unwrap();
     expire_provider_route(&runtime);
     end_provider_turn(probe).await.unwrap();
-    end_provider_turn(running).await.unwrap();
-    assert_eq!(starts(&root), ["next", "other", "second", "next"]);
-    assert_eq!(provider_wait_facts(&runtime).await, (2, None));
+    assert_eq!(starts(&root), ["next", "other", "second"]);
+    assert_eq!(provider_wait_facts(&runtime).await, (1, None));
     let assignment = claims[1]["assignment_ref"].as_str().unwrap().to_owned();
     let admitted = runtime
         .host
@@ -2926,6 +2882,8 @@ async fn provider_hold_cancellation_and_durable_pause_prevent_retry_after_expiry
             json!({"codexErrorInfo":"rateLimitExceeded","retryAfterSeconds":1800}),
         );
         let next = provider_turn(&runtime, &owner, &claims[0], &batch, false);
+        end_provider_turn(next).await.unwrap();
+        let second = provider_turn(&runtime, &owner, &claims[1], &batch, false);
         observe_provider_wait(&runtime, 1, RATE_WAIT).await;
         if pause {
             runtime
@@ -2946,7 +2904,7 @@ async fn provider_hold_cancellation_and_durable_pause_prevent_retry_after_expiry
             batch.batch.send_replace(true);
         }
         expire_provider_route(&runtime);
-        end_provider_turn(next).await.unwrap();
+        end_provider_turn(second).await.unwrap();
         assert_eq!(provider_wait_facts(&runtime).await, (1, None));
         assert_eq!(starts(&root), ["next"]);
         tokio::task::spawn_blocking(move || drop(runtime))
@@ -3087,6 +3045,71 @@ async fn provider_hold_resumes_a_coordinator_on_its_original_route() {
     tokio::task::spawn_blocking(move || drop(runtime))
         .await
         .unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn handed_off_coordinator_keeps_its_original_prompt_until_the_reply() {
+    let (runtime, owner, task, root) = fixture().await;
+    runtime
+        .host
+        .executor
+        .write(|db| {
+            db.execute("UPDATE runtime_tasks SET state='PLANNING' WHERE task_id='t'", [])?;
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
+    let mut route = CapacityPeer.route(&root, "coordinator").unwrap();
+    route
+        .launch
+        .args
+        .extend(["fixture-model".into(), "read-only".into()]);
+    let (_cancel, cancelled) = watch::channel(false);
+    let job = {
+        let (runtime, owner, task) = (runtime.clone(), owner.clone(), task.clone());
+        tokio::spawn(async move {
+            runtime
+                .turn(&task, &owner, SessionRole::Coordinator, route, "plan the work", cancelled)
+                .await
+        })
+    };
+    entered(&root, "coordinator").await;
+    let channel = runtime.host.executor.write(move |db| {
+        let (channel, attempt): (String, String) = db.query_row(
+            "SELECT channel_id,attempt_id FROM trusted_channels WHERE task_id='t' AND role='coordinator'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        db.execute("UPDATE runtime_tasks SET state='PLAN_READY',revision=2 WHERE task_id='t'", [])?;
+        db.execute(
+            "INSERT INTO runtime_requests VALUES ('t','fixture-plan',?,'plan_submit','fixture',json_object('state','PLAN_READY','revision',2))",
+            [&channel],
+        )?;
+        assert!(cortex_core::lifecycle::plan::handoff_coordinator_tx(db, "t", &owner, 2, &channel, &attempt)?);
+        db.execute("UPDATE runtime_tasks SET state='EXECUTING' WHERE task_id='t'", [])?;
+        Ok(channel)
+    }).unwrap().await.unwrap().unwrap();
+    // Let the actual ACP process monitor poll the now-revoked channel while
+    // the peer still has its only prompt open.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!job.is_finished());
+    std::fs::write(root.join("release-coordinator"), "").unwrap();
+    end_provider_turn(job).await.unwrap();
+    let settled: i64 = runtime.host.executor.read(move |db| {
+        Ok(db.query_row(
+            "SELECT count(*) FROM runtime_events WHERE task_id='t' AND type='NATIVE_TURN_SETTLED'
+                AND json_extract(payload_json,'$.channel_id')=? AND json_extract(payload_json,'$.stop_reason')='end_turn'",
+            [&channel],
+            |row| row.get(0),
+        )?)
+    }).unwrap().await.unwrap().unwrap();
+    assert_eq!(settled, 1);
+    assert_eq!(starts(&root), ["coordinator"]);
+    runtime.shutdown().await;
+    drop(runtime);
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -3261,7 +3284,7 @@ async fn provider_hold_does_not_replay_partial_or_hard_and_untyped_refusals() {
         let next = provider_turn(&runtime, &owner, &claims[0], &batch, false);
         let result = end_provider_turn(next).await;
         let handshake = file == "handshake-next";
-        assert_eq!(result.is_err(), handshake);
+        result.unwrap();
         assert_eq!(provider_wait_facts(&runtime).await, (0, None));
         assert_eq!(starts(&root), ["next"]);
         if handshake {
@@ -3491,13 +3514,16 @@ async fn worker_refusal_offline() {
             expected.into_iter().collect::<Vec<_>>(),
             "{stop}"
         );
-        if matches!(expected, Some("acp_refusal" | "codex_warning")) {
-            assert_eq!((prompts, failed, retried), (1, 1, 0), "{expected:?}");
-        } else if stop == "foreign-session" {
-            assert_eq!((prompts, failed, retried), (1, 0, 1), "{stop}");
+        // An ordinary unfinished turn also retains its claim for recovery.
+        // Only a verified refusal short-circuits the in-turn follow-up prompts.
+        let expected_prompts = if matches!(expected, Some("acp_refusal" | "codex_warning"))
+            || stop == "foreign-session"
+        {
+            1
         } else {
-            assert_eq!((prompts, failed, retried), (3, 0, 1), "{stop}");
-        }
+            3
+        };
+        assert_eq!((prompts, failed, retried), (expected_prompts, 1, 0), "{stop} {expected:?}");
     }
 }
 
@@ -3625,7 +3651,7 @@ async fn worker_release_keeps_an_already_completed_result() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn prompt_failure_survives_managed_shutdown_and_worker_retry() {
+async fn prompt_failure_survives_managed_shutdown_for_coordinator_recovery() {
     use rusqlite::OptionalExtension;
 
     let mut categories = Vec::new();
@@ -3716,13 +3742,13 @@ async fn prompt_failure_survives_managed_shutdown_and_worker_retry() {
             .await
             .unwrap();
 
-        // The real refill path uses the settled attempt to decide the retry.
+        // The real refill path uses the settled attempt to retain failure evidence.
         runtime
             .host
             .refill_execution(task.clone(), owner.clone(), 1)
             .await
             .unwrap();
-        let (failed, ended, retry, changes, settled, class_at_release) = runtime
+        let (failed, ended, recovery, changes, settled, class_at_release) = runtime
             .host
             .executor
             .read(move |db| {
@@ -3751,7 +3777,7 @@ async fn prompt_failure_survives_managed_shutdown_and_worker_retry() {
                 Ok((
                     serde_json::from_str::<Value>(&failure)?,
                     payload("ATTEMPT_ENDED")?,
-                    payload("ASSIGNMENT_RETRIED")?,
+                    payload("WORKER_FAILED")?,
                     payload("NATIVE_WRITER_TURN_CHANGES")?,
                     settled,
                     db.query_row("SELECT class FROM ending_at_release JOIN released_workers USING(task,assignment,attempt)", [], |r| {
@@ -3769,12 +3795,12 @@ async fn prompt_failure_survives_managed_shutdown_and_worker_retry() {
 
         assert_eq!(
             class_at_release.as_deref(),
-            retry["failure_class"].as_str(),
+            recovery["failure_class"].as_str(),
             "{reply}"
         );
         assert_eq!(failed["ending"], ended["ending"], "{reply}");
-        assert_eq!(failed["ending"], retry["ending"], "{reply}");
-        assert_eq!(retry["observed_session"], "saved", "{reply}");
+        assert_eq!(failed["ending"], recovery["ending"], "{reply}");
+        assert_eq!(recovery["coordinator_recovery"], true, "{reply}");
         let ending = &failed["ending"];
         assert_eq!(ending["transport_close"], transport, "{reply}: {ending}");
         assert_eq!(ending["exit"], "signal:15", "{reply}: {ending}");
@@ -3788,7 +3814,6 @@ async fn prompt_failure_survives_managed_shutdown_and_worker_retry() {
             );
             assert_eq!(failed["failure_class"], "authorization_loss");
             assert_eq!(ending["auth_replay_safe"], true);
-            assert_eq!(retry["auth_retry"], true);
             assert!(settled.is_none());
             assert!(!failed.to_string().contains("untrusted provider prose"));
         } else if category.is_empty() {
@@ -3801,7 +3826,7 @@ async fn prompt_failure_survives_managed_shutdown_and_worker_retry() {
             );
         } else {
             assert_eq!(failed["error"], "native_turn_outcome_unknown", "{reply}");
-            assert_eq!(retry["failure_class"], "transport_failure", "{reply}");
+            assert_eq!(recovery["failure_class"], "transport_failure", "{reply}");
             categories.push((
                 category,
                 ending["prompt_failure"].as_str().map(str::to_owned),
@@ -4083,6 +4108,116 @@ async fn local_capacity_queue_cancellation_or_pause_prevents_launch_after_releas
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn accepted_plan_starts_worker_while_coordinator_prompt_drains() {
+    let (runtime, owner, task, root) = fixture_with_routes(Arc::new(CapacityPeer)).await;
+    runtime
+        .host
+        .executor
+        .write(|db| {
+            db.execute("DELETE FROM runtime_nodes WHERE task_id='t'", [])?;
+            db.execute(
+                "UPDATE runtime_tasks SET state='PLANNING',revision=0 WHERE task_id='t'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
+    // This fixture exposes read-only engine mode for both the coordinator and the explorer.
+    std::fs::write(root.join("observe-owner-language"), "").unwrap();
+    let (_stop, cancelled) = watch::channel(false);
+    let joined = {
+        let (runtime, task, owner) = (runtime.clone(), task.clone(), owner.clone());
+        tokio::spawn(async move {
+            let route = runtime.coordinator_route(&task, None).await?;
+            runtime
+                .turn_with_accepted_plan(
+                    &task,
+                    &owner,
+                    route,
+                    "Initial language fixture",
+                    cancelled,
+                    0,
+                    None,
+                )
+                .await
+        })
+    };
+    entered(&root, "orchestrator").await;
+
+    let coordinator = runtime
+        .host
+        .executor
+        .write(|db| {
+            let channel: String = db.query_row(
+                "SELECT channel_id FROM trusted_channels WHERE task_id='t' AND role='coordinator'",
+                [],
+                |row| row.get(0),
+            )?;
+            let accepted = cortex_core::lifecycle::plan::accept_tx(
+                db,
+                "t",
+                &channel,
+                "fixture-plan",
+                &json!({
+                    "deliverable":"answer", "verification":[],
+                    "outcomes":[{"id":"answer","statement":"The input is described"}],
+                    "tasks":[{"id":"other","role":"explorer","objective":"Read the input",
+                        "dependencies":[],"scope":["."],"model":"auto","delivers":["answer"],
+                        "competencies":[],"base_sufficiency_reason":"Only reads and reports."}]
+                }),
+            )?;
+            assert_eq!(accepted["state"], "PLAN_READY");
+            Ok(channel)
+        })
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
+
+    // The coordinator deliberately has no release file. The worker must get its own
+    // prompt through ordinary dispatch before the coordinator can respond.
+    entered(&root, "other").await;
+    assert!(!joined.is_finished());
+    assert_eq!(starts(&root), ["orchestrator", "other"]);
+    runtime
+        .host
+        .executor
+        .read(move |db| {
+            assert!(cortex_core::lifecycle::plan::coordinator_handed_off(
+                db,
+                "t",
+                &coordinator
+            )?);
+            let (phase, channel_fenced): (String, bool) = db.query_row(
+                "SELECT p.status,c.revoked_at IS NOT NULL FROM delegation_provisioning p
+             JOIN trusted_channels c USING(channel_id) WHERE p.task_id='t' AND c.channel_id=?",
+                [&coordinator],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            assert_eq!((phase.as_str(), channel_fenced), ("ready", true));
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
+
+    std::fs::write(root.join("release-orchestrator"), "").unwrap();
+    std::fs::write(root.join("release-other"), "").unwrap();
+    tokio::time::timeout(FIXTURE_PROGRESS_BOUND, joined)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    runtime.shutdown().await;
+    drop(runtime);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn local_capacity_queue_keeps_the_live_scheduler_batch_running() {
     let (runtime, owner, task, root) = fixture_with_routes(Arc::new(CapacityPeer)).await;
     seed_capacity_nodes(&runtime).await;
@@ -4169,9 +4304,12 @@ async fn local_capacity_queue_keeps_the_live_scheduler_batch_running() {
     assert_eq!(live, 1);
     assert!(!run.is_finished() && !prompt_entered("third"));
 
-    // The fake peer ended its turn without submitting a result. Refill replaces
-    // it under a fresh claim, behind the siblings already queued on this route.
-    observe_waits(&runtime, 3).await;
+    // The fake peer ended without a result. Refill records the failed claim
+    // for the coordinator and leaves the existing capacity wait in place.
+    guidance_fixture_until("the failed peer's retained claim", async || {
+        guidance_events(&runtime, "WORKER_FAILED").await.iter().any(|e| e["node"] == "next")
+    }).await;
+    assert_eq!(capacity_wait_count(&runtime).await, (2, true));
     stop.send_replace(true);
     let end = tokio::time::timeout(std::time::Duration::from_secs(8), run)
         .await
@@ -4185,18 +4323,20 @@ async fn local_capacity_queue_keeps_the_live_scheduler_batch_running() {
     let mut seen = starts(&root);
     seen.sort();
     assert_eq!(seen, ["next", "other", "second"]);
-    assert_eq!(capacity_wait_count(&runtime).await, (3, false));
+    assert_eq!(capacity_wait_count(&runtime).await, (2, false));
 
-    let (retries, waits, reserved) = runtime.host.executor.read(|db| {
-        let retries = db.prepare(
-            "SELECT json_extract(e.payload_json,'$.node'),
-                    json_extract(e.payload_json,'$.previous_assignment'), n.assignment_ref
-             FROM runtime_events e JOIN runtime_nodes n ON n.task_id=e.task_id
-               AND n.revision=json_extract(e.payload_json,'$.revision')
-               AND n.node_id=json_extract(e.payload_json,'$.node')
-             WHERE e.task_id='t' AND e.type='ASSIGNMENT_RETRIED'",
-        )?.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?
-            .collect::<Result<Vec<_>, _>>()?;
+    let (retained, retries, waits, reserved) = runtime.host.executor.read(|db| {
+        let retained: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM runtime_nodes n JOIN runtime_events e USING(task_id)
+             WHERE n.task_id='t' AND n.revision=1 AND n.node_id='next' AND n.status='failed'
+               AND e.type='WORKER_FAILED' AND json_extract(e.payload_json,'$.coordinator_recovery')=1
+               AND n.assignment_ref=json_extract(e.payload_json,'$.assignment_ref'))",
+            [], |r| r.get(0),
+        )?;
+        let retries: i64 = db.query_row(
+            "SELECT count(*) FROM runtime_events WHERE task_id='t' AND type='ASSIGNMENT_RETRIED'",
+            [], |r| r.get(0),
+        )?;
         let waits = db.prepare(
             "SELECT coalesce(n.node_id,''), e.type, coalesce(json_extract(e.payload_json,'$.outcome'),'')
              FROM runtime_events e LEFT JOIN runtime_nodes n ON n.task_id=e.task_id AND n.revision=1
@@ -4209,13 +4349,10 @@ async fn local_capacity_queue_keeps_the_live_scheduler_batch_running() {
             "SELECT count(*) FROM capacity_reservations WHERE task_id='t' AND state!='released'",
             [], |r| r.get(0),
         )?;
-        Ok((retries, waits, reserved))
+        Ok((retained, retries, waits, reserved))
     }).unwrap().await.unwrap().unwrap();
-    let [(node, previous, replacement)] = retries.as_slice() else {
-        panic!("expected one retried assignment, got {retries:?}");
-    };
-    assert_eq!(node, "next");
-    assert_ne!(previous, replacement);
+    assert!(retained);
+    assert_eq!(retries, 0);
     const WAIT: &str = "NATIVE_WORKER_CAPACITY_WAITING";
     const END: &str = "NATIVE_WORKER_CAPACITY_WAIT_ENDED";
     assert_eq!(
@@ -4224,8 +4361,6 @@ async fn local_capacity_queue_keeps_the_live_scheduler_batch_running() {
             .map(|(node, event, outcome)| (node.as_str(), event.as_str(), outcome.as_str()))
             .collect::<Vec<_>>(),
         [
-            ("next", WAIT, ""),
-            ("next", END, "native_task_interrupted"),
             ("second", WAIT, ""),
             ("second", END, "admitted"),
             ("third", WAIT, ""),
@@ -4403,7 +4538,7 @@ async fn refill_busy_keeps_live_workers_and_claims_one_replacement() {
 /// sibling attempt as a runtime restart and giving a running command an `owner_stopped`
 /// receipt. A start failure whose process confirmably exited ends only its own attempt:
 /// the sibling worker and its command keep running, the task stays EXECUTING, and the
-/// lost-worker path dispatches the node again.
+/// coordinator receives the failed attempt after independent work settles.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_worker_session_start_timeout_ends_only_its_own_attempt() {
     use crate::native_owner_controls::RunningCommand;
@@ -4534,23 +4669,23 @@ async fn a_worker_session_start_timeout_ends_only_its_own_attempt() {
         .await
         .iter()
         .all(|e| e["cause"] == crate::native_sessions::WORKER_START_FAILED));
-    // The lost-worker path dispatches the node again while the sibling still runs.
-    std::fs::remove_file(root.join("hang-new-next")).unwrap();
-    tokio::time::timeout(FIXTURE_PROGRESS_BOUND, async {
-        while !root.join("entered-next").exists() {
+    // The failed claim remains bound for the coordinator while the sibling runs.
+    let failed = tokio::time::timeout(FIXTURE_PROGRESS_BOUND, async {
+        loop {
+            let failures = events("WORKER_FAILED").await;
+            if let Some(failed) = failures.into_iter().find(|e| e["node"] == "next") {
+                break failed;
+            }
             runtime.wake.notify_waiters();
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
     })
     .await
-    .expect("the failed worker was not dispatched again");
-    let retried = events("ASSIGNMENT_RETRIED").await;
-    assert!(
-        retried
-            .iter()
-            .any(|r| r["node"] == "next" && r["failure_class"] == "engine_failure"),
-        "{retried:?}"
-    );
+    .expect("the failed attempt was not retained for recovery");
+    assert_eq!(failed["assignment_ref"], ended["assignment_ref"]);
+    assert_eq!(failed["failure_class"], "engine_failure", "{failed}");
+    assert!(events("ASSIGNMENT_RETRIED").await.is_empty());
+    assert!(!root.join("entered-next").exists());
     assert!(!*command_stopped.borrow());
     assert!(!run.is_finished());
     // A stop the runtime genuinely makes records its own origin, never the owner.
@@ -4806,8 +4941,8 @@ async fn local_capacity_queue_does_not_queue_the_top_level_start_cap() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn strict_kind_route_refusal_is_audited_and_waits_without_launching() {
-    use cortex_core::lifecycle::{automatic, domain};
+async fn strict_kind_route_refusal_keeps_failed_claim_without_launching() {
+    use cortex_core::lifecycle::automatic;
 
     struct BlockedRoutes;
     impl NativeRoutes for BlockedRoutes {
@@ -4843,31 +4978,32 @@ async fn strict_kind_route_refusal_is_audited_and_waits_without_launching() {
     let order = Arc::new(WorkerLaunchOrder::default());
     let ticket = order.push(assignment_ref.into(), runtime.host.capacity_changed.clone());
     let (_stop, cancelled) = watch::channel(false);
-    let refusal = runtime
+    runtime
         .run_assignment(&task, &owner, assignment, cancelled, ticket)
-        .await;
-    assert_eq!(
-        refusal.unwrap_err().code(),
-        automatic::NO_MODEL_LISTED_FOR_WORK_KIND
-    );
+        .await
+        .unwrap();
 
     runtime
         .host
         .executor
-        .write(move |db| {
-            assert_eq!(
-                domain::stop_tx(db, &task, automatic::NO_MODEL_LISTED_FOR_WORK_KIND)?,
-                cortex_core::TaskState::Recovering
-            );
-            let owed = automatic::owed(db, &task)?.expect("durable route wait");
-            assert!(owed.external);
-            assert_eq!(owed.evidence["strategy"], "retry_unblocked");
-            let probe = &owed.evidence["worker_route"];
-            // The owner sees the recorded code (a review block reads as its own code).
-            assert_eq!(
-                automatic::projection(db, &task)?.unwrap()["pause"]["reason"],
-                automatic::NO_MODEL_LISTED_FOR_WORK_KIND
-            );
+        .read(move |db| {
+            let (status, bound): (String, String) = db.query_row(
+                "SELECT status,assignment_ref FROM runtime_nodes WHERE task_id=? AND node_id='next'",
+                [&task], |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            let payload = |event| -> CoreResult<Value> {
+                let raw: String = db.query_row(
+                    "SELECT payload_json FROM runtime_events WHERE task_id=? AND type=?",
+                    (&task, event), |row| row.get(0),
+                )?;
+                Ok(serde_json::from_str(&raw)?)
+            };
+            assert_eq!(status, "failed");
+            let failed = payload("WORKER_FAILED")?;
+            assert_eq!(failed["assignment_ref"], bound);
+            assert_eq!(failed["reason"], automatic::NO_MODEL_LISTED_FOR_WORK_KIND);
+            assert_eq!(failed["coordinator_recovery"], true);
+            let probe = payload("NATIVE_WORKER_ROUTE_BLOCKED")?;
             assert_eq!(probe["escalated"], false);
             assert_eq!(probe["work_kind_block"]["work_kind"], "operations");
             assert_eq!(probe["work_kind_block"]["target_tier"], "standard");

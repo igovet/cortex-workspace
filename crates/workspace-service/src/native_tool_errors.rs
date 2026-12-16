@@ -203,6 +203,7 @@ fn hint(code: &str) -> &'static str {
 /// fallback is never evidence that an adapter-supplied code is known.
 pub(crate) fn known_hint(code: &str) -> Option<&'static str> {
     Some(match code {
+        "stale_phase_decision" | "phase_decision_not_expected" => "The phase shown for this turn is no longer available. Read task_get_context and reassess. Wait for a fresh coordinator turn before starting a changed phase.",
         "handoff_approach_unchanged" => "Change the assignment to resolve the recorded blocker. Specify the new approach and what remains, or hand the work to a role that can perform the prerequisite.",
         "credential_in_publication" => "Private credential material was detected. Use the registered reference and resubmit the complete clean text. The proposed publication was refused.",
         "credential_scan_incomplete" => "The private credential check could not cover this text within its limit. Use a smaller complete submission.",
@@ -274,7 +275,7 @@ pub(crate) fn known_hint(code: &str) -> Option<&'static str> {
         "invalid_replan_operation" => "Use replan_request, scope_request or escalation_request with their advertised fields.",
         "answer_plan_replan_limit" => "The investigation for this question already ran twice. Answer the owner now with answer_submit from the retained reports and list in not_verified what could not be established.",
         "plan_missing_piece_unexpected" => "Remove plan.missing_piece. It is allowed only on the second answer plan for the same question with plan.deliverable set to answer. Omitting plan.deliverable means changes.",
-        "invalid_plan_missing_piece" => "Set plan.missing_piece to nonblank text of at most 1000 characters describing what the first answer plan could not establish.",
+        "invalid_plan_missing_piece" => "Set plan.missing_piece to nonblank text describing what the first answer plan could not establish.",
         "answer_plan_missing_piece_required" => "An answer plan already ran for this question. Another one is allowed once, only for a piece it could not establish: set plan.missing_piece to that piece, or answer with answer_submit and list the gaps in not_verified.",
         "answer_plan_read_only" => "The plan in force only investigates the owner's question, so nothing may be written. Read, inspect and report findings; the coordinator answers the owner.",
         "invalid_plan_deliverable" => "plan.deliverable is answer or changes.",
@@ -352,11 +353,11 @@ pub(crate) fn known_hint(code: &str) -> Option<&'static str> {
         "command_wait_already_requested" => "This command already has a retained wait. A new request cannot resume it again.",
         "worker_waiting_for_answer" => "A question from this assignment is still open. End the turn; the runtime resumes it with the answer.",
         "invalid_question_batch" | "invalid_question_form" => "Ask 1 to 8 self-contained questions, each with 2 to 8 distinct options.",
-        "invalid_question_headline" => "Use one line of at most 240 characters for a question with a description.",
-        "invalid_question_description" => "Supply a nonblank description. The headline, blank line and description together must fit in 4000 UTF-16 code units.",
+        "invalid_question_headline" => "Use one line for a question with a description.",
+        "invalid_question_description" => "Supply a nonblank description.",
         "technical_recovery_question_recommended" => "Set question.recommended to one of the action ids this recovery request admits, or omit it.",
-        "technical_recovery_question_text" => "Use one nonblank line of at most 240 characters for question.text.",
-        "technical_recovery_question_option_text" => "Each question.options[] label (and detail, when given) must be nonblank and at most 1000 characters.",
+        "technical_recovery_question_text" => "Use one nonblank line for question.text.",
+        "technical_recovery_question_option_text" => "Each question.options[] label and any supplied detail must be nonblank.",
         "technical_recovery_question_duplicate_labels" => "Give each question.options[] entry a distinct label.",
         "consultation_same_approach" => "Explain the changed premise and concrete next step. For technical_delivery_scope, cite one exact facts.references entry. If a necessary input is missing, use the offered owner question about that input.",
         "question_recommendation_invalid" => "Set recommended to the 1-based position of one of this question's options.",
@@ -376,7 +377,7 @@ pub(crate) fn known_hint(code: &str) -> Option<&'static str> {
         "directory_required" => "The path is a directory; this operation deletes one regular file only.",
         "file_outcome_unknown" | "command_outcome_unknown" | "outside_outcome_unknown" | "project_effect_outcome_unknown" | "native_draft_write_outcome_unknown" => "An earlier identical request has no settled outcome. Do not repeat it. Inspect the current state and report the uncertainty.",
         "command_output_create_failed" => "The private output file could not be created before launch. No command was started by this attempt.",
-        "metadata_only_requires_credential_file" => "For an ordinary file or directory omit metadata_only and property_names from project_read. Use metadata_only=true only for credential files.",
+        "metadata_only_requires_credential_file" => "For an ordinary file or directory omit metadata_only and property_names from project_read. During review, read the exact .env.example template as ordinary text. Use metadata_only=true only for credential files.",
         "credential_review_metadata_required" => "Review credential files with project_read and metadata_only=true. Optional property_names checks presence only. Do not request values.",
         "unknown_command_ref" => "Use only an exact command reference returned on this channel. For historical citations, use read_report or explicitly authorized read_large_output pages. Do not probe other old references or relaunch to obtain a handle. Reconcile uncertain effects before continuing.",
         "invalid_source_ref" | "unknown_source_ref" => "Use the exact source_ref from this task's list_sources or the exact capsule constraint ID followed by :constraint. For owner_steering IDs, keep the steering: prefix. Refs from other tasks are not readable here. A runtime event id (for example the id of a handoff or verification event in the recovery context) is a correlation id, not a source_ref: read a report with read_report (report_id), a retained large output with read_large_output (large_output_id), and use the evidence references listed with that event.",
@@ -384,13 +385,13 @@ pub(crate) fn known_hint(code: &str) -> Option<&'static str> {
         "invalid_plan_competencies" => "competencies is an array of at most 4 distinct ids from the advertised enum. Send [] only together with base_sufficiency_reason.",
         "plan_competencies_required" => "Every new or edited task states competencies: 1 to 4 ids from the advertised enum, or [] with a base_sufficiency_reason sentence.",
         "plan_base_sufficiency_reason_required" => "A task with competencies [] needs base_sufficiency_reason: one concrete sentence on why the base role alone suffices. Or select 1 to 4 competencies.",
-        "invalid_plan_base_sufficiency_reason" => "base_sufficiency_reason is one nonblank sentence of at most 600 characters and only accompanies competencies.",
+        "invalid_plan_base_sufficiency_reason" => "Supply nonblank base_sufficiency_reason text alongside competencies.",
         "runtime_reserved_role" => "Review, verification and consultation roles belong to the runtime. Plan explorer for read-only investigation or general for implementation.",
         "unknown_worker_role" | "plan_requires_base_role" => "Use role explorer (read-only investigation) or general (implementation) and select competencies to specialize the work.",
         "verification_required" => "plan.verification needs 1 to 16 commands, each an argv array of literal strings. Send [] only for an answer plan or a read-only sprint planning task.",
         "verification_trivial_command" => "A verification command only prints, reads, lists or searches, so its exit status proves nothing. Use the project's documented check (test runner, build, linter, type checker), or test -f / grep -q.",
         "verification_compound_command" => "A verification command is one inline shell script that chains several checks (joined by &&, ;, | or ||), and one receipt verifies one check. List each check as its own argv in plan.verification, for example [[\"npx\",\"tsc\",\"--noEmit\"],[\"npx\",\"vitest\",\"run\"]]; setup (umask, cd, export, set) may stay in front of a single check, as [\"bash\",\"-c\",\"umask 022 && cargo test\"].",
-        "invalid_review_policy" => "Use only the boolean intermediate in review_policy. Set it to true when any outcome declares ready_action. Final review remains mandatory for changes.",
+        "invalid_review_policy" => "Set intermediate=true for a ready_action or a nodes selection. List each selected execution node ID once. Final review remains mandatory for changes.",
         "invalid_plan_fields" => "Check plan_submit's advertised plan properties. Supply tasks, verification and outcomes. Omitted deliverable means changes. Use missing_piece only on the second answer plan for the same question.",
         "invalid_plan_size" => "plan.tasks needs 1 to 64 tasks.",
         "invalid_plan_node" => "Each task accepts only the advertised properties. model_reason goes only with model; read_only, test_first_baseline and isolate are booleans; model, role and objective are strings.",
@@ -401,9 +402,9 @@ pub(crate) fn known_hint(code: &str) -> Option<&'static str> {
         "worker_tool_unavailable" => "The execution channel cannot use this tool. Perform coordinator-only reads before dispatch and supply their facts via context or required_reports. Leave service-owned actions to the runtime.",
         "required_report_unavailable" => "Use the exact report_id and sha256 of one immutable report from this task, or use from_node for a direct dependency.",
         "required_report_section_unavailable" => "This section extends past the immutable report. Use a valid character range or omit section to require the whole report.",
-        "model_reason_required" => "A non-auto model needs model_reason of 1 to 300 characters. Use model \"auto\" and omit model_reason unless the owner asked for that exact route.",
+        "model_reason_required" => "A non-auto model needs nonblank model_reason text. Use model \"auto\" and omit model_reason unless the owner asked for that exact route.",
         "duplicate_or_invalid_node" => "Task ids are unique: a letter, then letters, digits, '_' or '-', at most 64 characters.",
-        "invalid_node_objective" => "objective is 1 to 8000 Unicode code points. Shorten it without dropping requirements.",
+        "invalid_node_objective" => "Set objective to nonblank text describing the assignment.",
         "worker_requires_coordinator_sprint_read" => "Read the sprint result as coordinator. Give the worker verified facts and source references in its objective, or name project files it can read within its assignment.",
         "invalid_assignment_scope" => "scope is 1 to 64 nonblank project-relative paths or globs per task.",
         "forbidden_assignment_scope" => "Scope entries are project-relative: no leading '/', backslash or '..' segment.",
@@ -668,6 +669,9 @@ pub(crate) fn core_detail(error: &CoreError) -> Option<Value> {
     }
     let code = error.code();
     let value = match error {
+        CoreError::CompletionGap { detail, .. } => json!({
+            "code":code,"recorded":false,"completion_gap":detail
+        }),
         CoreError::MissingParentOutsideAssignmentScope { depth } => {
             let mut value = structured(code, field(code));
             value["parent_depth"] = json!(depth);
@@ -699,13 +703,9 @@ pub(crate) fn core_detail(error: &CoreError) -> Option<Value> {
             actual,
         } => json!({
             "code":code,"field":format!("plan.tasks[{node}].{field}"),"limit":limit,"actual":actual,
-            "limits":{"files":cortex_core::plan_context::MAX_FILES,"facts":cortex_core::plan_context::MAX_FACTS,
-                "decisions":cortex_core::plan_context::MAX_DECISIONS,"avoid":cortex_core::plan_context::MAX_AVOID,
-                "path_chars":cortex_core::plan_context::MAX_PATH,"lines_chars":cortex_core::plan_context::MAX_LINES,
-                "why_chars":cortex_core::plan_context::MAX_WHY,"fact_chars":cortex_core::plan_context::MAX_FACT,
-                "decision_chars":cortex_core::plan_context::MAX_DECISION,"avoid_chars":cortex_core::plan_context::MAX_AVOID_ITEM,
-                "total_chars":cortex_core::plan_context::MAX_TOTAL},
-            "hint":"Shorten the node context to the listed limits; keep the most decision-relevant findings. Put long material in a report the node reads instead."
+            "limits":{"files":cortex_core::plan_context::MAX_FILES,
+                "path_chars":cortex_core::plan_context::MAX_PATH,"lines_chars":cortex_core::plan_context::MAX_LINES},
+            "hint":"Adjust the indicated file reference or file count. Text lengths are guidance only."
         }),
         CoreError::PlanOutcomeLimit {
             existing,

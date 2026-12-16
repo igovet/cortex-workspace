@@ -2,11 +2,11 @@
 //! identity; this in-process API is not an authentication or containment boundary.
 //! Mirrors store.py:227-280,946-989,1116-1123,1202-1242,1250-1321,1512-1598.
 use super::{
-    OpenMode, Store,
     locks::{self, AccessLock},
-    publication::{self, Identity, PublicationIntent, file_digest},
+    publication::{self, file_digest, Identity, PublicationIntent},
+    OpenMode, Store,
 };
-use crate::{CoreError, CoreResult, error::refuse};
+use crate::{error::refuse, CoreError, CoreResult};
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -16,6 +16,299 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
+
+pub use super::file_state::rows::report::CommittedReport;
+
+/// Distinguish a legacy selector from a format-13 report lookup.
+pub enum FormatReportLookup {
+    Legacy,
+    File(Option<(CommittedReport, ContentPage)>),
+}
+
+/// A query against one current report generation. The outer option denotes
+/// whether the store has a direct reader.
+pub enum FileReportTarget {
+    Missing,
+    Found { task: String, kind: String },
+}
+
+impl Store {
+    pub fn file_report_target(
+        &self,
+        task: &str,
+        id: Option<&str>,
+    ) -> CoreResult<Option<(String, FileReportTarget)>> {
+        self.file_reports(|reader| {
+            let pipeline;
+            let id = match id {
+                Some(id) => id,
+                None => {
+                    pipeline = reader
+                        .pipeline(task)
+                        .ok_or(CoreError::Refused("pipeline_missing"))?;
+                    &pipeline
+                }
+            };
+            let target = match reader.target(id) {
+                Some((task, kind)) => FileReportTarget::Found {
+                    task: task.into(),
+                    kind: kind.into(),
+                },
+                None => FileReportTarget::Missing,
+            };
+            Ok((id.into(), target))
+        })
+    }
+
+    pub fn file_report_project(&self, project: &str, actor: &str) -> CoreResult<Option<bool>> {
+        let checkout = self
+            .key()
+            .checkout_root()
+            .to_str()
+            .ok_or(CoreError::Refused("invalid_project"))?;
+        self.file_reports(|reader| {
+            Ok(reader.project_matches(project, checkout, actor) == Some(true))
+        })
+    }
+
+    pub fn file_related_report(
+        &self,
+        project: &str,
+        actor: &str,
+        id: &str,
+        request: (Option<&str>, Option<u64>, usize),
+    ) -> CoreResult<FormatReportLookup> {
+        let checkout = self
+            .key()
+            .checkout_root()
+            .to_str()
+            .ok_or(CoreError::Refused("invalid_project"))?;
+        match self.file_reports(|reader| reader.related(project, checkout, actor, id))? {
+            None => Ok(FormatReportLookup::Legacy),
+            Some(None) => Ok(FormatReportLookup::File(None)),
+            Some(Some(report)) => {
+                let page = report.content(&self.key().directory(), id, request)?;
+                Ok(FormatReportLookup::File(Some((report, page))))
+            }
+        }
+    }
+
+    pub fn file_report_page(
+        &self,
+        task: &str,
+        id: &str,
+        recover: bool,
+        request: (Option<&str>, Option<u64>, usize),
+    ) -> CoreResult<Option<(CommittedReport, ContentPage)>> {
+        self.direct_report_page(task, id, recover, false, request)
+    }
+
+    fn direct_report_page(
+        &self,
+        task: &str,
+        id: &str,
+        recover: bool,
+        immutable_only: bool,
+        request: (Option<&str>, Option<u64>, usize),
+    ) -> CoreResult<Option<(CommittedReport, ContentPage)>> {
+        if self.file_state.is_none() {
+            return Ok(None);
+        }
+        let publisher = Publisher::new(self);
+        let _lock = if recover {
+            limit(request.2, REPORT_PAGE_CHARS)?;
+            publisher.prepare_report_read(task)?
+        } else {
+            None
+        };
+        let report = self
+            .file_reports(|reader| {
+                reader
+                    .latest(id)
+                    .filter(|report| {
+                        report.task_id == task && (!immutable_only || report.kind == "report")
+                    })
+                    .ok_or(CoreError::Refused("not_found"))
+            })?
+            .ok_or(CoreError::Refused("unsupported_storage"))?;
+        let page = report.content(&self.key().directory(), id, request)?;
+        Ok(Some((report, page)))
+    }
+
+    pub fn file_report_catalogue(
+        &self,
+        task: Option<&str>,
+        project_binding: &str,
+        cursor: Option<&str>,
+        count: usize,
+    ) -> CoreResult<Option<(Vec<(CommittedReport, String)>, Option<String>)>> {
+        self.direct_report_catalogue(task, project_binding, cursor, count, false)
+    }
+
+    fn direct_report_catalogue(
+        &self,
+        task: Option<&str>,
+        project_binding: &str,
+        cursor: Option<&str>,
+        count: usize,
+        immutable_only: bool,
+    ) -> CoreResult<Option<(Vec<(CommittedReport, String)>, Option<String>)>> {
+        if self.file_state.is_none() {
+            return Ok(None);
+        }
+        limit(count, 100)?;
+        let publisher = Publisher::new(self);
+        let _lock = match task {
+            Some(task) if !immutable_only => publisher.prepare_report_read(task)?,
+            _ => None,
+        };
+        self.file_reports(|reader| {
+            let (prefix, token) = match task {
+                Some(task) => ("cl", binding(task)),
+                None => ("lp", project_binding.into()),
+            };
+            let ceiling = || reader.ceiling(task);
+            let parse_number = |raw: &str| match task {
+                Some(_) => {
+                    i64::try_from(parse(raw)?).map_err(|_| CoreError::Refused("invalid_cursor"))
+                }
+                None => raw
+                    .parse()
+                    .map_err(|_| CoreError::Refused("invalid_cursor")),
+            };
+            let (before, high) = if let Some(cursor) = cursor {
+                let parts: Vec<_> = cursor.split('.').collect();
+                if parts.len() != 4 || parts[0] != prefix || parts[1] != token {
+                    return refuse("invalid_cursor");
+                }
+                let before = parse_number(parts[2])?;
+                let high = parse_number(parts[3])?;
+                if before < 1
+                    || high < 0
+                    || before > high.saturating_add(1)
+                    || (task.is_some() && high > ceiling())
+                {
+                    return refuse("invalid_cursor");
+                }
+                (before, high)
+            } else {
+                let high = ceiling();
+                (high.saturating_add(1), high)
+            };
+            let mut rows = reader.catalogue(task, high, before, count + 1, immutable_only);
+            let more = rows.len() > count;
+            rows.truncate(count);
+            let encode = |value: i64| match task {
+                Some(_) => number(value as u64),
+                None => value.to_string(),
+            };
+            let next = more.then(|| {
+                format!(
+                    "{prefix}.{token}.{}.{}",
+                    encode(rows.last().unwrap().0.sequence),
+                    encode(high)
+                )
+            });
+            Ok((rows, next))
+        })
+    }
+}
+
+impl CommittedReport {
+    pub fn metadata(&self) -> CoreResult<ReportMetadata> {
+        Ok(ReportMetadata {
+            report_id: self.report_id.clone(),
+            kind: self.kind.clone(),
+            title: self.title.clone(),
+            summary: self.summary.clone(),
+            author: self.author.clone(),
+            sha256: self.digest.clone(),
+            size_bytes: self.size_bytes as u64,
+            source_revision: self.source_revision,
+            artifacts: serde_json::from_str(&self.artifacts_json)?,
+        })
+    }
+
+    fn content(
+        &self,
+        directory: &Path,
+        id: &str,
+        (cursor, start, count): (Option<&str>, Option<u64>, usize),
+    ) -> CoreResult<ContentPage> {
+        if cursor.is_some() && start.is_some() {
+            return refuse("invalid_arguments");
+        }
+        limit(count, REPORT_PAGE_CHARS)?;
+        let directory = report_task_directory(directory, &self.task_id)?;
+        committed_page(
+            &self.task_id,
+            id,
+            cursor,
+            count,
+            &directory,
+            start,
+            (&self.filename, &self.kind, &self.digest),
+        )
+    }
+}
+
+fn report_task_directory(directory: &Path, task: &str) -> CoreResult<PathBuf> {
+    safe(task)?;
+    let dir = directory.join(task);
+    if dir.symlink_metadata().is_ok() {
+        locks::private_directory(&dir, false)?;
+    }
+    Ok(dir)
+}
+
+impl Store {
+    /// Read a report from one committed file generation without opening the
+    /// SQL projection. A legacy selector still needs its regular reader.
+    pub fn materialized_report(
+        key: super::ProjectKey,
+        project_id: &str,
+        actor: &str,
+        report_id: &str,
+        page_request: (Option<&str>, Option<u64>, usize),
+    ) -> CoreResult<FormatReportLookup> {
+        use super::file_state::{generation, rows::report::materialized_report, VERSION};
+        let selector = Self::open_selector(
+            key,
+            OpenMode::LiveReadOnly,
+            Duration::from_secs(2),
+            Duration::from_secs(15),
+        )?;
+        if selector.version != VERSION {
+            return Ok(FormatReportLookup::Legacy);
+        }
+        let root = selector
+            .key
+            .root()
+            .to_str()
+            .ok_or(CoreError::Refused("invalid_project"))?;
+        let checkout = selector
+            .key
+            .checkout_root()
+            .to_str()
+            .ok_or(CoreError::Refused("invalid_project"))?;
+        let directory = selector.key.directory();
+        let generation = generation(&selector.db)?;
+        let Some(report) = materialized_report(
+            &directory,
+            &generation,
+            root,
+            checkout,
+            project_id,
+            actor,
+            report_id,
+        )?
+        else {
+            return Ok(FormatReportLookup::File(None));
+        };
+        let page = report.content(&directory, report_id, page_request)?;
+        Ok(FormatReportLookup::File(Some((report, page))))
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Draft {
@@ -150,10 +443,12 @@ fn request_key(key: &str) -> CoreResult<()> {
     Ok(())
 }
 fn metadata(meta: &Publication<'_>) -> CoreResult<()> {
-    for (text, max) in [(meta.title, 200), (meta.summary, 320), (meta.author, 120)] {
-        if text.trim().is_empty() || text.chars().count() > max {
-            return refuse("invalid_publication");
-        }
+    if [meta.title, meta.summary, meta.author]
+        .iter()
+        .any(|text| text.trim().is_empty())
+        || meta.author.chars().count() > 120
+    {
+        return refuse("invalid_publication");
     }
     let Some(artifacts) = meta.artifacts.as_array() else {
         return refuse("invalid_publication");
@@ -273,6 +568,44 @@ fn record_edition(
     } else {
         None
     };
+    let (published, filename) = install_edition(dir, kind, markdown, meta, journal, &existing)?;
+    let report_id = &published.report_id;
+    let size = published.size_bytes;
+    if existing.is_none() {
+        db.execute(
+            "INSERT INTO reports VALUES (?,?,?,?,?)",
+            (&report_id, task, kind, &filename, crate::now()),
+        )?;
+    }
+    let size_bytes = i64::try_from(size).map_err(|_| CoreError::Refused("document_too_large"))?;
+    let sha256 = &published.sha256;
+    db.execute(
+        "INSERT INTO editions(report_id,title,summary,author,updated_at,digest,size_bytes) VALUES (?,?,?,?,?,?,?)",
+        (&report_id, meta.title, meta.summary, meta.author, crate::now(), sha256, size_bytes),
+    )?;
+    db.execute(
+        "INSERT INTO report_provenance VALUES (?,?,?)",
+        (
+            db.last_insert_rowid(),
+            meta.source_revision,
+            serde_json::to_string(&meta.artifacts)?,
+        ),
+    )?;
+    db.execute(
+        "INSERT INTO task_changes(task_id,kind,reference,created_at) VALUES (?,'report',?,?)",
+        (task, &report_id, crate::now()),
+    )?;
+    Ok(published)
+}
+
+fn install_edition(
+    dir: &Path,
+    kind: &str,
+    markdown: &str,
+    meta: &Publication<'_>,
+    journal: &mut Option<PathBuf>,
+    existing: &Option<(String, String)>,
+) -> CoreResult<(Published, String)> {
     if kind == "pipeline" && existing.is_none() {
         // A prior attempt may have created the task directory and stopped
         // before persisting its parent entry. Fence each first edition.
@@ -302,55 +635,58 @@ fn record_edition(
     intent.install(dir)?;
     publication::checkpoint("after_install");
     let size = fs::metadata(dir.join(&filename))?.len();
-    if existing.is_none() {
-        db.execute(
-            "INSERT INTO reports VALUES (?,?,?,?,?)",
-            (&report_id, task, kind, &filename, crate::now()),
-        )?;
-    }
-    let size_bytes = i64::try_from(size).map_err(|_| CoreError::Refused("document_too_large"))?;
-    let sha256 = intent.digest();
-    db.execute(
-        "INSERT INTO editions(report_id,title,summary,author,updated_at,digest,size_bytes) VALUES (?,?,?,?,?,?,?)",
-        (&report_id, meta.title, meta.summary, meta.author, crate::now(), sha256, size_bytes),
-    )?;
-    db.execute(
-        "INSERT INTO report_provenance VALUES (?,?,?)",
-        (
-            db.last_insert_rowid(),
-            meta.source_revision,
-            serde_json::to_string(&meta.artifacts)?,
-        ),
-    )?;
-    db.execute(
-        "INSERT INTO task_changes(task_id,kind,reference,created_at) VALUES (?,'report',?,?)",
-        (task, &report_id, crate::now()),
-    )?;
-    Ok(Published {
-        report_id,
-        sha256: sha256.to_owned(),
-        size_bytes: size,
-        source_revision: meta.source_revision,
-        artifacts: meta.artifacts.clone(),
-    })
+    Ok((
+        Published {
+            report_id,
+            sha256: intent.digest().to_owned(),
+            size_bytes: size,
+            source_revision: meta.source_revision,
+            artifacts: meta.artifacts.clone(),
+        },
+        filename,
+    ))
 }
 
 impl<'a> Publisher<'a> {
     pub fn new(store: &'a Store) -> Self {
         Self { store }
     }
+    fn prepare_report_read(
+        &self,
+        task: &str,
+    ) -> CoreResult<Option<(Option<AccessLock>, Option<AccessLock>)>> {
+        if matches!(
+            self.store.mode,
+            OpenMode::LiveReadOnly | OpenMode::InspectImmutable
+        ) {
+            return Ok(None);
+        }
+        let lock = self.lock(false)?;
+        let dir = report_task_directory(&self.store.key().directory(), task)?;
+        self.reconcile_locked(task, &dir)?;
+        Ok(Some(lock))
+    }
     fn directory(&self, task: &str, create: bool) -> CoreResult<PathBuf> {
         safe(task)?;
-        self.store.read(|db| {
-            if !db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM tasks WHERE id=?)",
-                [task],
-                |r| r.get::<_, bool>(0),
-            )? {
+        if let Some(bound) = self
+            .store
+            .file_reports(|reader| Ok(reader.has_task(task)))?
+        {
+            if !bound {
                 return refuse("task_not_bound");
             }
-            Ok(())
-        })?;
+        } else {
+            self.store.read(|db| {
+                if !db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM tasks WHERE id=?)",
+                    [task],
+                    |r| r.get::<_, bool>(0),
+                )? {
+                    return refuse("task_not_bound");
+                }
+                Ok(())
+            })?;
+        }
         let dir = self.store.key().directory().join(task);
         if create || dir.symlink_metadata().is_ok() {
             locks::private_directory(&dir, create)?;
@@ -390,9 +726,12 @@ impl<'a> Publisher<'a> {
         id: &str,
         published_ok: bool,
     ) -> CoreResult<(PathBuf, String, String)> {
-        let row: Option<(String,String,String,String,String,Option<String>)> = self.store.read(|db| Ok(db.query_row(
+        let row = match self.store.file_reports(|reader| Ok(reader.draft(id)))? {
+            Some(row) => row,
+            None => self.store.read(|db| Ok(db.query_row(
             "SELECT task_id,owner_thread_id,path,kind,template,published_report_id FROM drafts WHERE id=?",
-            [id],|r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).optional()?))?;
+            [id],|r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).optional()?))?,
+        };
         let Some((t, o, p, k, template, published)) = row else {
             return refuse("draft_not_found");
         };
@@ -438,8 +777,7 @@ impl<'a> Publisher<'a> {
                 if self.store.read_lane {
                     return refuse("storage_read_lane");
                 }
-                self.store
-                    .read(|db| PublicationIntent::reconcile(dir, &path, db))?;
+                self.reconcile_intent(dir, &path, false)?;
             } else if publication::scratch_name(name) {
                 staging.push(path);
             }
@@ -460,14 +798,18 @@ impl<'a> Publisher<'a> {
         if removed_staging {
             locks::sync_directory(dir)?;
         }
-        let pending: Vec<(String, String, String)> = self.store.read(|db| {
-            Ok(db
+        let pending: Vec<(String, String, String)> =
+            match self.store.file_reports(|r| Ok(r.pending_sources(task)))? {
+                Some(pending) => pending,
+                None => self.store.read(|db| {
+                    Ok(db
                 .prepare(
                     "SELECT draft_id,path,digest FROM pending_source_deletions WHERE task_id=?",
                 )?
                 .query_map([task], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
                 .collect::<Result<_, _>>()?)
-        })?;
+                })?,
+            };
         if self.store.read_lane && !pending.is_empty() {
             return refuse("storage_read_lane");
         }
@@ -492,6 +834,9 @@ impl<'a> Publisher<'a> {
                 fs::remove_file(&path)?;
                 locks::sync_directory(path.parent().unwrap())?;
             }
+            if self.store.finish_source_delete(task, &id, &path, &digest)? {
+                continue;
+            }
             self.store.write(|db| {
                 db.execute(
                     "DELETE FROM pending_source_deletions WHERE task_id=? AND draft_id=?",
@@ -502,9 +847,11 @@ impl<'a> Publisher<'a> {
         }
         // Verify the mutable pipeline before further mutation. Immutable report
         // bodies are checked on their own read, not rescanned on catalogue reads.
-        let files: Vec<(String,String)> = self.store.read(|db| Ok(db.prepare(
+        let files: Vec<(String,String)> = match self.store.file_reports(|r|Ok(r.pipeline_digests(task)))? {
+          Some(files)=>files,
+          None=>self.store.read(|db| Ok(db.prepare(
             "SELECT r.filename,e.digest FROM reports r JOIN editions e ON e.report_id=r.id WHERE r.task_id=? AND r.kind='pipeline' AND e.sequence=(SELECT max(sequence) FROM editions WHERE report_id=r.id)")?
-            .query_map([task],|r|Ok((r.get(0)?,r.get(1)?)))?.collect::<Result<_,_>>()?))?;
+            .query_map([task],|r|Ok((r.get(0)?,r.get(1)?)))?.collect::<Result<_,_>>()?))?,};
         for (file, digest) in files {
             safe(&file)?;
             if file_digest(&dir.join(file))? != digest {
@@ -541,9 +888,16 @@ impl<'a> Publisher<'a> {
         let scope = serde_json::to_string(&(task, OWNER))?;
         let draft_hash =
             crate::digest(serde_json::to_string(&(task, OWNER, "pipeline"))?.as_bytes());
-        let legacy = self
-            .store
-            .read(|db| replay::<Draft>(db, &scope, "create_draft", key, &draft_hash))?;
+        let legacy =
+            match self
+                .store
+                .file_delivery::<Draft>(&scope, "create_draft", key, &draft_hash)?
+            {
+                Some(old) => old,
+                None => self
+                    .store
+                    .read(|db| replay::<Draft>(db, &scope, "create_draft", key, &draft_hash))?,
+            };
         if let Some(draft) = legacy {
             self.reconcile(task)?;
             if draft.draft_path.symlink_metadata().is_ok() {
@@ -580,11 +934,23 @@ impl<'a> Publisher<'a> {
             locks::private_directory(&dir, true)?;
         }
         self.reconcile_locked(task, &dir)?;
-        if let Some(old) = self
+        let old = match self
             .store
-            .read(|db| replay(db, &scope, OPERATION, key, &hash))?
+            .file_delivery::<Published>(&scope, OPERATION, key, &hash)?
         {
+            Some(old) => old,
+            None => self
+                .store
+                .read(|db| replay(db, &scope, OPERATION, key, &hash))?,
+        };
+        if let Some(old) = old {
             return Ok(old);
+        }
+        if self.store.file_state.is_some() {
+            return self.file_edition(
+                task, &dir, "pipeline", markdown, &meta, None, &scope, OPERATION, key, &hash,
+                &content,
+            );
         }
         let mut journal = None;
         let result = self.store.write(|db| {
@@ -598,6 +964,96 @@ impl<'a> Publisher<'a> {
         result
     }
 
+    // The publication lock spans file installation, commit and reconciliation.
+    // A failed sync cannot tell us whether the new head is visible. Always
+    // resolve the intent from the committed prefix, including on failure.
+    fn file_edition(
+        &self,
+        task: &str,
+        dir: &Path,
+        kind: &str,
+        markdown: &str,
+        meta: &Publication<'_>,
+        draft: Option<(&str, &str, &str)>,
+        scope: &str,
+        operation: &str,
+        key: &str,
+        hash: &str,
+        content: &str,
+    ) -> CoreResult<Published> {
+        if matches!(
+            self.store.mode,
+            OpenMode::InspectImmutable | OpenMode::LiveReadOnly
+        ) {
+            return refuse("inspection_read_only");
+        }
+        if self.store.read_lane {
+            return refuse("storage_read_lane");
+        }
+        let previous = if kind == "pipeline" {
+            self.store
+                .file_reports(|reader| {
+                    let Some(id) = reader.pipeline(task) else {
+                        return Ok(None);
+                    };
+                    let edition = reader
+                        .latest(&id)
+                        .ok_or(CoreError::Refused("publication_integrity_failed"))?;
+                    Ok(Some((id, edition.digest)))
+                })?
+                .ok_or(CoreError::Refused("unsupported_storage"))?
+        } else {
+            None
+        };
+        let mut journal = None;
+        let result = (|| {
+            let (published, _) =
+                install_edition(dir, kind, markdown, meta, &mut journal, &previous)?;
+            publication::checkpoint("before_commit");
+            self.store.commit_report_edition(
+                task,
+                kind,
+                &published,
+                meta,
+                previous.as_ref().map(|(_, digest)| digest.as_str()),
+                draft,
+                scope,
+                operation,
+                key,
+                hash,
+                content,
+            )?;
+            Ok(published)
+        })();
+        self.finish_edition(dir, journal, draft.is_none() && result.is_ok())?;
+        if draft.is_some() && result.is_ok() {
+            self.reconcile_locked(task, dir)?;
+        }
+        result
+    }
+
+    fn reconcile_intent(&self, dir: &Path, path: &Path, defer: bool) -> CoreResult<()> {
+        if self.store.file_state.is_some() {
+            return PublicationIntent::reconcile_using(
+                dir,
+                path,
+                !defer,
+                |id, digest, filename| {
+                    self.store
+                        .file_reports(|r| Ok(r.committed(id, digest, filename)))?
+                        .ok_or(CoreError::Refused("unsupported_storage"))
+                },
+            );
+        }
+        self.store.read(|db| {
+            if defer {
+                PublicationIntent::reconcile_completed(dir, path, db)
+            } else {
+                PublicationIntent::reconcile(dir, path, db)
+            }
+        })
+    }
+
     fn finish_edition(
         &self,
         dir: &Path,
@@ -606,13 +1062,7 @@ impl<'a> Publisher<'a> {
     ) -> CoreResult<()> {
         publication::checkpoint("after_commit");
         if let Some(path) = journal {
-            self.store.read(|db| {
-                if defer_committed_cleanup_sync {
-                    PublicationIntent::reconcile_completed(dir, &path, db)
-                } else {
-                    PublicationIntent::reconcile(dir, &path, db)
-                }
-            })?;
+            self.reconcile_intent(dir, &path, defer_committed_cleanup_sync)?;
         }
         publication::checkpoint("after_cleanup");
         Ok(())
@@ -648,6 +1098,31 @@ impl<'a> Publisher<'a> {
             "draft-reports"
         });
         locks::private_directory(&drafts, true)?;
+        if self.store.file_state.is_some() {
+            let id = format!("d_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+            let draft = Draft {
+                draft_path: drafts.join(format!("{id}.md")),
+                kind: if templ == "pipeline" {
+                    "pipeline"
+                } else {
+                    "report"
+                }
+                .into(),
+                markdown: marker(&id) + body,
+                draft_id: id,
+            };
+            return self.store.file_create_draft(
+                super::file_state::rows::report_create::DraftCreation {
+                    task,
+                    owner,
+                    template: templ,
+                    scope: &scope,
+                    key,
+                    hash: &hash,
+                    draft: &draft,
+                },
+            );
+        }
         let mut staged = None;
         let result=self.store.write(|db| {
             if let Some(old)=replay(db,&scope,"create_draft",key,&hash)? {return Ok(old);}
@@ -683,6 +1158,12 @@ impl<'a> Publisher<'a> {
         // Atomic editors may replace the inode; ownership/path, not the old
         // inode, is the authority (store.py:956-989).
         let m = path.symlink_metadata()?;
+        if self
+            .store
+            .update_draft_inode(task, owner, id, &path, m.dev() as i64, m.ino() as i64)?
+        {
+            return Ok(());
+        }
         self.store.write(|db| {
             db.execute(
                 "UPDATE drafts SET device=?,inode=? WHERE id=?",
@@ -731,23 +1212,27 @@ impl<'a> Publisher<'a> {
             ))?
             .as_bytes(),
         );
-        if let Some(old) = self
-            .store
-            .read(|db| replay::<Published>(db, &scope, "write_report", key, &hash))?
-        {
-            let saved: (String, String, String, String) =
-                self.store.read(|db| {
-                    Ok(db.query_row(
-                "SELECT path,published_digest,task_id,owner_thread_id FROM drafts WHERE id=?",
-                [id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?)
-                })?;
-            if saved.2 != task || saved.3 != owner {
+        let settled = match self.store.file_report_replay(id, &scope, key, &hash)? {
+            Some(settled) => settled,
+            None => self.store.read(|db| {
+                let Some(old) = replay::<Published>(db, &scope, "write_report", key, &hash)? else {
+                    return Ok(None);
+                };
+                Ok(Some(db.query_row(
+                    "SELECT path,published_digest,task_id,owner_thread_id FROM drafts WHERE id=?",
+                    [id],
+                    |row| Ok((old, row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )?))
+            })?,
+        };
+        if let Some((old, path, digest, saved_task, saved_owner)) = settled {
+            if saved_task != task || saved_owner != owner {
                 return refuse("draft_not_owned");
             }
-            let path = PathBuf::from(&saved.0);
+            let path = PathBuf::from(path);
             if path.symlink_metadata().is_ok() {
                 let (path, _, _) = self.draft(task, owner, id, true)?;
-                if file_digest(&path)? != saved.1 {
+                if file_digest(&path)? != digest {
                     return refuse("draft_conflict");
                 }
                 fs::remove_file(&path)?;
@@ -770,6 +1255,24 @@ impl<'a> Publisher<'a> {
         }
         check(&markdown)?;
         let content = crate::digest(markdown.as_bytes());
+        if self.store.file_state.is_some() {
+            let path = source
+                .to_str()
+                .ok_or(CoreError::Refused("invalid_draft_path"))?;
+            return self.file_edition(
+                task,
+                &dir,
+                &kind,
+                &markdown,
+                &meta,
+                Some((id, owner, path)),
+                &scope,
+                "write_report",
+                key,
+                &hash,
+                &content,
+            );
+        }
         let mut journal = None;
         let result = self.store.write(|db| {
             let result = record_edition(db, task, &dir, &kind, &markdown, &meta, &mut journal)?;
@@ -799,11 +1302,29 @@ impl<'a> Publisher<'a> {
         count: usize,
     ) -> CoreResult<Vec<String>> {
         limit(count, 100)?;
+        if let Some(ids) = self
+            .store
+            .file_reports(|reader| Ok(reader.own_drafts(task, owner, after, count)))?
+        {
+            return Ok(ids);
+        }
         self.store.read(|db| Ok(db.prepare("SELECT id FROM drafts WHERE task_id=? AND owner_thread_id=? AND published_report_id IS NULL AND id>? ORDER BY id LIMIT ?")?
             .query_map((task,owner,after,count as i64),|r|r.get(0))?.collect::<Result<_,_>>()?))
     }
     pub fn list(&self, task: &str, cursor: Option<&str>, count: usize) -> CoreResult<Catalogue> {
         limit(count, 100)?;
+        if let Some((rows, next_cursor)) =
+            self.store
+                .file_report_catalogue(Some(task), "", cursor, count)?
+        {
+            return Ok(Catalogue {
+                reports: rows
+                    .iter()
+                    .map(|(report, _)| report.metadata())
+                    .collect::<CoreResult<_>>()?,
+                next_cursor,
+            });
+        }
         let _lock = self.lock(false)?;
         let dir = self.directory(task, false)?;
         self.reconcile_locked(task, &dir)?;
@@ -818,6 +1339,18 @@ impl<'a> Publisher<'a> {
         count: usize,
     ) -> CoreResult<Catalogue> {
         limit(count, 100)?;
+        if let Some((rows, next_cursor)) =
+            self.store
+                .direct_report_catalogue(Some(task), "", cursor, count, true)?
+        {
+            return Ok(Catalogue {
+                reports: rows
+                    .iter()
+                    .map(|(report, _)| report.metadata())
+                    .collect::<CoreResult<_>>()?,
+                next_cursor,
+            });
+        }
         self.catalogue(task, cursor, count, true)
     }
     fn catalogue(
@@ -864,6 +1397,12 @@ impl<'a> Publisher<'a> {
         cursor: Option<&str>,
         count: usize,
     ) -> CoreResult<(ContentPage, i64)> {
+        if let Some((report, page)) =
+            self.store
+                .file_report_page(task, id, true, (cursor, None, count))?
+        {
+            return Ok((page, report.sequence));
+        }
         if self.store.mode == OpenMode::LiveReadOnly {
             return self.committed_report_page(task, id, cursor, None, count);
         }
@@ -884,6 +1423,12 @@ impl<'a> Publisher<'a> {
         start: Option<u64>,
         count: usize,
     ) -> CoreResult<(ContentPage, i64)> {
+        if let Some((report, page)) =
+            self.store
+                .file_report_page(task, id, false, (cursor, start, count))?
+        {
+            return Ok((page, report.sequence));
+        }
         if cursor.is_some() && start.is_some() {
             return refuse("invalid_arguments");
         }
@@ -900,6 +1445,12 @@ impl<'a> Publisher<'a> {
         cursor: Option<&str>,
         count: usize,
     ) -> CoreResult<ContentPage> {
+        if let Some((_, page)) =
+            self.store
+                .direct_report_page(task, id, false, true, (cursor, None, count))?
+        {
+            return Ok(page);
+        }
         limit(count, REPORT_PAGE_CHARS)?;
         let dir = self.directory(task, false)?;
         self.published_page(task, id, cursor, count, &dir, true, None)
@@ -913,6 +1464,12 @@ impl<'a> Publisher<'a> {
         start: u64,
         count: usize,
     ) -> CoreResult<ContentPage> {
+        if let Some((_, page)) =
+            self.store
+                .direct_report_page(task, id, false, true, (None, Some(start), count))?
+        {
+            return Ok(page);
+        }
         limit(count, REPORT_PAGE_CHARS)?;
         let dir = self.directory(task, false)?;
         self.published_page(task, id, None, count, &dir, true, Some(start))
@@ -973,43 +1530,16 @@ impl<'a> Publisher<'a> {
         let Some((filename, kind, digest, sequence)) = row else {
             return refuse("not_found");
         };
-        safe(&filename)?;
-        let positioned = start
-            .map(|start| {
-                Ok::<_, CoreError>(format!(
-                    "cr.{}.{}.{}.{}",
-                    binding(task),
-                    id.strip_prefix("r_")
-                        .ok_or(CoreError::Refused("invalid_cursor"))?,
-                    digest
-                        .get(..12)
-                        .ok_or(CoreError::Refused("file_conflict"))?,
-                    number(start)
-                ))
-            })
-            .transpose()?;
-        page(
+        committed_page(
             task,
             id,
-            "cr",
-            &dir.join(filename),
-            Some(&digest),
-            cursor.or(positioned.as_deref()),
+            cursor,
             count,
-            if kind == "pipeline" {
-                "cursor_stale"
-            } else {
-                "invalid_cursor"
-            },
+            dir,
+            start,
+            (&filename, &kind, &digest),
         )
         .map(|page| (page, sequence))
-        .map_err(|error| {
-            if error.code() == "invalid_utf8" {
-                CoreError::Refused("file_conflict")
-            } else {
-                error
-            }
-        })
     }
     pub fn read_draft(
         &self,
@@ -1034,6 +1564,53 @@ impl<'a> Publisher<'a> {
         )
     }
 }
+fn committed_page(
+    task: &str,
+    id: &str,
+    cursor: Option<&str>,
+    count: usize,
+    dir: &Path,
+    start: Option<u64>,
+    edition: (&str, &str, &str),
+) -> CoreResult<ContentPage> {
+    let (filename, kind, digest) = edition;
+    safe(filename)?;
+    let positioned = start
+        .map(|start| {
+            Ok::<_, CoreError>(format!(
+                "cr.{}.{}.{}.{}",
+                binding(task),
+                id.strip_prefix("r_")
+                    .ok_or(CoreError::Refused("invalid_cursor"))?,
+                digest
+                    .get(..12)
+                    .ok_or(CoreError::Refused("file_conflict"))?,
+                number(start)
+            ))
+        })
+        .transpose()?;
+    page(
+        task,
+        id,
+        "cr",
+        &dir.join(filename),
+        Some(digest),
+        cursor.or(positioned.as_deref()),
+        count,
+        if kind == "pipeline" {
+            "cursor_stale"
+        } else {
+            "invalid_cursor"
+        },
+    )
+    .map_err(|error| {
+        if error.code() == "invalid_utf8" {
+            CoreError::Refused("file_conflict")
+        } else {
+            error
+        }
+    })
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1054,6 +1631,56 @@ mod tests {
             artifacts: serde_json::json!([]),
         }
     }
+    #[test]
+    fn file_draft_pages_enforce_owner_and_cursor_after_cutover() -> CoreResult<()> {
+        let scratch = crate::store::journal::tests::Scratch::new();
+        let key = key(&scratch.0);
+        let legacy = Store::open(key.clone(), OpenMode::Initialize)?;
+        TaskMachine::new(&legacy).create("t", "goal", "owner")?;
+        let drafts = Publisher::new(&legacy);
+        drafts.create_pipeline_draft("t", "owner", "first")?;
+        drafts.create_pipeline_draft("t", "owner", "second")?;
+        let expected = drafts.own_drafts("t", "owner", "", 10)?;
+        assert_eq!(expected.len(), 2);
+        let page = drafts.read_draft("t", "owner", &expected[0], None, 64)?;
+        drop(legacy);
+        let store = Store::open_checked(
+            key,
+            OpenMode::Initialize,
+            Duration::ZERO,
+            Duration::ZERO,
+            None,
+            true,
+        )?
+        .unwrap();
+        let drafts = Publisher::new(&store);
+        assert_eq!(drafts.own_drafts("t", "owner", "", 1)?, expected[..1]);
+        assert_eq!(
+            drafts.own_drafts("t", "owner", &expected[0], 1)?,
+            expected[1..]
+        );
+        assert!(drafts.own_drafts("t", "other", "", 10)?.is_empty());
+        assert!(matches!(
+            drafts.read_draft("t", "other", &expected[0], None, 64),
+            Err(CoreError::Refused("draft_not_owned"))
+        ));
+        assert_eq!(
+            drafts
+                .read_draft("t", "owner", &expected[0], None, 64)?
+                .markdown,
+            page.markdown
+        );
+        store.write(|db| {
+            db.execute(
+                "UPDATE drafts SET owner_thread_id='other' WHERE id=?",
+                [&expected[0]],
+            )?;
+            Ok(())
+        })?;
+        assert_eq!(drafts.own_drafts("t", "owner", "", 10)?, expected[1..]);
+        Ok(())
+    }
+
     #[test]
     fn publication_crash_child() {
         let Ok(root) = std::env::var("CORTEX_CORE_PUBLICATION_CRASH_ROOT") else {

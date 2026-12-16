@@ -1068,6 +1068,13 @@ impl crate::Service {
                     return Ok(json!({"ok":true,"result":files}));
                 }
                 if call.op == "workers" {
+                    if call.params["planDetail"] == true {
+                        let plan = runtime
+                            .owner_plan(call.project_id.as_deref().unwrap(), root, call.params)
+                            .await
+                            .map_err(|e| failure(e.code()))?;
+                        return Ok(json!({"ok":true,"result":plan}));
+                    }
                     // Worker rows alone: the saved overlay, its Git facts, the folder
                     // observation and the result reviews are product facts a worker read
                     // never returns. The project/store binding is still enforced first.
@@ -1083,13 +1090,6 @@ impl crate::Service {
                         .await
                         .map_err(|_| failure("machine_tool_failed"))?
                         .map_err(|e| failure(e.code()))?;
-                    if call.params["planDetail"] == true {
-                        let plan = runtime
-                            .owner_plan(call.project_id.as_deref().unwrap(), call.params)
-                            .await
-                            .map_err(|e| failure(e.code()))?;
-                        return Ok(json!({"ok":true,"result":plan}));
-                    }
                     if call.params.get("verificationRun").is_some() {
                         let page = runtime
                             .owner_verification_run(
@@ -1262,6 +1262,28 @@ impl crate::Service {
         if let Some(root) = &root {
             crate::project_guard::check(root)?;
         }
+        if call.op == "product.board" && call.params.get("sprintId").is_none() {
+            if let Some(project) = &call.project_id {
+                match self.product_board_for_project(project).await {
+                    Ok(Some(product)) => {
+                        return Ok(native::envelope(Ok(product)));
+                    }
+                    Ok(None) => {}
+                    Err(error)
+                        if matches!(
+                            error.to_string().as_str(),
+                            "project_inactive" | "board_too_large" | "page_too_large"
+                        ) => {}
+                    Err(error) => {
+                        return Ok(json!({
+                            "ok": false,
+                            "code": error.to_string(),
+                            "message": "Could not read the project board."
+                        }));
+                    }
+                }
+            }
+        }
         // Reads, settings and repository inspections answer the owner's screen and start
         // no task process: they run at the session's disk priority (`io_priority`), and
         // they have no deadline (`owner_read`). Manual Accept also waits for its
@@ -1302,9 +1324,9 @@ impl crate::Service {
         let background_fetch = call.op == "git" && call.params["action"] == "fetch_background";
         let sprint_link = call.op == "product.task" && call.params["action"] == "sprint";
         // A newly saved draft can be on the board before its SQL row exists.
-        // Wait only for that draft, outside the machine lock and link slots.
-        // The link still validates editability in its own transaction.
-        if sprint_link {
+        // Wait only for that draft, before taking an action slot or machine
+        // lock. Each action still checks its own preconditions after the wait.
+        if call.op == "product.task" {
             if let (Some(project), Some(task)) =
                 (call.project_id.as_ref(), call.params["taskId"].as_str())
             {
@@ -1402,6 +1424,8 @@ impl crate::Service {
                             } else if call.op == "product.task" && call.params["action"] == "archive" {
                                 let root = root.as_deref().ok_or_else(|| native::refuse("project_required", "Unknown project."))?;
                                 task_actions::run_archive(root, project, &state, &call.params, archive_runtime.as_ref()).await
+                            } else if call.op == "product.board" && call.params.get("sprintId").is_some() {
+                                native::sprint_board(&state, project, &call.params)
                             } else if call.op == "product.board" {
                                 native::board(root.as_deref(), project, &state, &config, board_reader).await
                             } else if probe {

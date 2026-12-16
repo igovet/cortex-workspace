@@ -326,6 +326,7 @@ async fn marketplace_install_appends_exactly_one_and_attaches_explicit_role_gran
         loaded
             .attach(
                 &channel,
+                false,
                 EngineKind::Codex,
                 &root,
                 &[],
@@ -430,6 +431,7 @@ async fn marketplace_install_appends_exactly_one_and_attaches_explicit_role_gran
         .unwrap()
         .attach(
             &channel,
+            false,
             EngineKind::Codex,
             &root,
             &[],
@@ -458,6 +460,7 @@ async fn marketplace_install_appends_exactly_one_and_attaches_explicit_role_gran
     loaded
         .attach(
             &channel,
+            false,
             EngineKind::Codex,
             &root,
             &[],
@@ -601,6 +604,7 @@ exec {} {} --offline --package={} "$1" "$2" "$3" "$4" "$5" "$6" fixture"#,
         .unwrap()
         .attach(
             &channel,
+            false,
             EngineKind::Claude,
             &project,
             &[],
@@ -822,6 +826,7 @@ async fn marketplace_real_npx_cold_filesystem_probe_save_attach_and_read() {
         .unwrap()
         .attach(
             &channel,
+            false,
             EngineKind::Claude,
             &project,
             &[],
@@ -1140,6 +1145,7 @@ read -r line
             .unwrap()
             .attach(
                 &channel,
+                false,
                 EngineKind::Claude,
                 &project,
                 &[],

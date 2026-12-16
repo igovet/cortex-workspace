@@ -34,10 +34,11 @@ responsibility boundary](../features/orchestration/index.md#responsibility-bound
 - `crates/cortex-core` owns the store, lifecycle, scheduler, routing, recovery
   context and report publication. Each logical project and channel has a
   private store with transactional state and outbox records. Workspace stores
-  them in format-13 transaction files with disposable disk-backed SQL
-  projections and a companion conversation index per projection. Core also
-  supports direct format-12 SQLite opens and verified migration from format 11.
-  Draft, report and pipeline publication uses file intents and request receipts.
+  compact relational state in one durable SQLite database (format 14) and the
+  conversation history in an append-only `history.index` file beside it. Core
+  also reads format-12 SQLite stores read-only and migrates format 11, 12 and 13
+  stores to 14. Draft, report and pipeline publication uses file intents and
+  request receipts.
   [Core storage](storage.md#rust-core-storage-domain)
 - `crates/cortex-engine`: outgoing engine sessions, the brokered MCP gateway, permission policy, tool schema catalogue (`schema::catalogue`), and the `cortex-mcp-relay` relay.
 - `crates/workspace-service`: the window-independent native execution host (`native_*` modules), configuration readers and the owner/maintenance machine tools.
@@ -85,21 +86,28 @@ The desktop service selects the Rust Core for native-owned projects. It hosts on
 
 Core [execution](../../crates/cortex-core/src/lifecycle/execution.rs) settles review and reserves assignments. Both a full pass and a refill use the same [worker recovery](../../crates/cortex-core/src/lifecycle/worker_recovery.rs), [admission checks](../../crates/cortex-core/src/lifecycle/admission.rs) and scheduler. A refill returns only new reservations. A repair enters execution again before its first claim so pending input can change what runs.
 
-Format 13 has an ordered transaction prefix per project. A transaction
-whose changes all belong to one task can refer to a synced task segment.
-Independent live text uses up to four concurrent append slots, one per
-active task. The writer collects finished appends and can publish their
-indexes while other slots are still running. Mixed display batches and
-ordered barriers still use the shared commit ordering.
-Eligible worker tool activity publishes through numbered slots after the
-journal and task segment sync. Different tasks can publish concurrently.
-Readers project the contiguous slot tail in order, and the next exclusive
-publication folds it into the transaction file before committing new deltas.
-Eligible plain owner commands can be recorded during an independent display
-or task-bound SQL batch. The project writer applies the
-durable command records under the current lease and checkout binding before
-they enter the normal draft or steering flow.
-[Storage and commit order](storage.md#workspace-format-13)
+Format 14 orders every commit through SQLite's write lock. History pages
+append to `history.index` and sync in the commit hook before the new roots
+commit. Independent live text and eligible worker tool activity publish typed
+rows in task-scoped batches; mixed display batches and ordered barriers still
+use the shared commit ordering. Eligible plain owner commands can be recorded
+during an independent display or task-bound SQL batch. The project writer
+applies the durable command records under the current lease and checkout
+binding before they enter the normal draft or steering flow.
+[Storage and commit order](storage.md#workspace-format-14)
+
+A coordinator with a confirmed delivery cursor receives new facts through
+the [continuation path](../../crates/cortex-core/src/coordinator_delta.rs).
+An explicit pause stays in force until Resume. An idle active conversation
+can continue when no driver, live attempt, unresolved command or other wait
+owns the next action. Reports that arrive during an active turn remain beyond
+the current delivery boundary.
+
+The [phase decision](../../crates/cortex-core/src/lifecycle/completion/phase.rs)
+records a coordinator request to start review or verification without
+replacing the plan. The driver validates that request against the live graph
+before consuming it. The runtime still owns admission, permissions, required
+independence and the final evidence checks.
 
 The host obtains checkout observations outside the write transaction and runs bounded read-only verification commands. The [driver](../../crates/workspace-service/src/native_driver.rs) passes observations to Core lifecycle transactions and returns a typed [DriverStep](../../crates/cortex-core/src/lifecycle/driver_step.rs) to the [runtime](../../crates/workspace-service/src/native_runtime.rs). The step distinguishes dispatch, waiting, further observation, shared-conflict handling, rechecking, coordinator continuation, hold and stop. The [JSON view](../../crates/workspace-service/src/native_step_view.rs) serves callers of the public advance operations. It cannot be submitted as a decision.
 

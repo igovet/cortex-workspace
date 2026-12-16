@@ -93,6 +93,17 @@ pub fn advance_tx(
     use crate::workspace::worktrees::assignments as checkouts;
     let checkout_decision = state == TaskState::Executing
         && (checkouts::pending_disposition(db, t)? || checkouts::required_disposition(db, t)?);
+    if !active && lifecycle::automatic::deferred_technical_stop(db, t)? {
+        if !checkout_wait
+            && !checkout_decision
+            && lifecycle::automatic::resume_deferred_stop_tx(db, t)?
+        {
+            return Ok(ExecutionStep::Continue);
+        }
+        if !checkout_wait && !checkout_decision {
+            return Ok(wait(Some(revision), WaitReason::Preserved));
+        }
+    }
     if !active
         && !restart_question
         && !checkout_wait
@@ -110,6 +121,9 @@ pub fn advance_tx(
             // An owner message that arrived during the planning turn applies
             // before the plan starts: back to the coordinator with it.
             if lifecycle::steering::apply_pending_tx(db, t)? {
+                return Ok(ExecutionStep::Continue);
+            }
+            if completion::resume_phase_tx(db, t, revision)? {
                 return Ok(ExecutionStep::Continue);
             }
             let recovering = completion::begin_checkout_recovery_tx(db, t, e)?;
@@ -191,6 +205,9 @@ pub fn advance_tx(
             let coordinator_stopped = domain::coordinator_stop_pending(db, t)?;
             let owner_stopped = !failed && !active && domain::owner_stopped_work_is_idle_tx(db, t)?;
             if coordinator_stopped && !active {
+                if !handoff_settled(db, t)? {
+                    return Ok(wait(None, WaitReason::Obstacle));
+                }
                 let reason = "worker_stopped_by_coordinator";
                 if !domain::return_to_coordinator_tx(db, t, reason)? {
                     domain::stop_tx(db, t, reason)?;
@@ -231,11 +248,33 @@ pub fn advance_tx(
                         || admission::write_blocker_tx(db, t)?.is_some()
                         || lifecycle::waits::external_job_watch::parked(db, t)?
                         || lifecycle::waits::dependency::decision_stalled(db, t)?);
+                // A graph-wide return cancels pending dependents. Keep the
+                // failed sibling's recovery evidence on this revision until
+                // the owner decision or scheduled outage recheck settles.
                 if !independent
-                    && !parked
-                        .iter()
-                        .any(|(_, class, _)| class == lifecycle::obstacles::OWNER_DECISION)
+                    && !parked.iter().any(|(_, class, _)| {
+                        matches!(
+                            class.as_str(),
+                            lifecycle::obstacles::OWNER_DECISION
+                                | lifecycle::obstacles::EXTERNAL_OUTAGE
+                        )
+                    })
                 {
+                    if !handoff_settled(db, t)? {
+                        return Ok(wait(None, WaitReason::Obstacle));
+                    }
+                    let recovery = worker_recovery::coordinator_recovery(
+                        db,
+                        t,
+                        revision,
+                        "execution",
+                    )?;
+                    if let Some(failure) = recovery.filter(|_| !refusal) {
+                        if !return_after_worker_ending_tx(db, t, &failure)? {
+                            return Ok(wait(None, WaitReason::Obstacle));
+                        }
+                        return Ok(ExecutionStep::Continue);
+                    }
                     if refusal {
                         match lifecycle::automatic::settle_unknown_effects_tx(db, t) {
                             Ok(_) => {}
@@ -316,26 +355,29 @@ pub fn advance_tx(
             // sibling); the group must settle as a whole.
             let review_status: String = db.query_row(
                 "WITH latest AS (
-            SELECT node_id FROM runtime_nodes n JOIN runtime_tasks t USING(task_id)
+            SELECT n.node_id,n.revision FROM runtime_nodes n JOIN runtime_tasks t USING(task_id)
             WHERE n.task_id=? AND n.revision=t.revision AND n.stage='review'
             ORDER BY n.rowid DESC LIMIT 1
         ), group_id AS (
             SELECT json_extract(e.payload_json,'$.slice_group') AS id
             FROM runtime_events e, latest
             WHERE e.task_id=? AND e.type='REVIEW_RERUN'
+              AND json_extract(e.payload_json,'$.revision')=latest.revision
               AND json_extract(e.payload_json,'$.rerun')=latest.node_id
             ORDER BY e.id DESC LIMIT 1
         ), members AS (
             SELECT n.status FROM runtime_nodes n JOIN runtime_tasks t USING(task_id)
             WHERE n.task_id=? AND n.revision=t.revision AND n.stage='review'
               AND (n.node_id=(SELECT node_id FROM latest)
-                OR (json_type((SELECT id FROM group_id))='text' AND EXISTS(
+                OR (typeof((SELECT id FROM group_id))='text' AND EXISTS(
                   SELECT 1 FROM runtime_events e
                   WHERE e.task_id=n.task_id AND e.type='REVIEW_RERUN'
+                    AND json_extract(e.payload_json,'$.revision')=n.revision
                     AND json_extract(e.payload_json,'$.rerun')=n.node_id
                     AND json_extract(e.payload_json,'$.slice_group')=(SELECT id FROM group_id)
                     AND e.id=(SELECT max(e2.id) FROM runtime_events e2
                       WHERE e2.task_id=e.task_id AND e2.type='REVIEW_RERUN'
+                        AND json_extract(e2.payload_json,'$.revision')=n.revision
                         AND json_extract(e2.payload_json,'$.rerun')=n.node_id
                         AND json_extract(e2.payload_json,'$.slice_group')=(SELECT id FROM group_id))
                 )))
@@ -352,10 +394,13 @@ pub fn advance_tx(
                 if review_status == "completed" {
                     review::advance_tx(db, t)?;
                 } else if review_status == "failed" {
-                    if lifecycle::obstacles::retry_review_diagnostic_tx(db, t)? {
-                        return Ok(ExecutionStep::Continue);
-                    }
-                    if lifecycle::obstacles::park_failed_review_tx(db, t)? {
+                    if let Some(failure) =
+                        worker_recovery::coordinator_recovery(db, t, revision, "review")?
+                    {
+                        if !return_after_worker_ending_tx(db, t, &failure)? {
+                            return Ok(wait(None, WaitReason::Obstacle));
+                        }
+                    } else if lifecycle::obstacles::park_failed_review_tx(db, t)? {
                         if !lifecycle::obstacles::retry_unblocked_tx(db, t)?.is_empty() {
                             // A pending review reserves the checkout again. Observe its
                             // new manifest only after that reservation is committed.
@@ -398,6 +443,66 @@ pub fn advance_tx(
         checkout_wait,
         checkout_decision,
     }))
+}
+
+/// A released worker slot alone does not settle a provision or a command.
+fn handoff_settled(db: &Transaction<'_>, task: &str) -> CoreResult<bool> {
+    let settled = lifecycle::automatic::require_processes_gone(db, task)
+        .and_then(|()| lifecycle::effects::require_commands_settled(db, task));
+    match settled {
+        Ok(()) => Ok(true),
+        Err(CoreError::Refused(
+            "lost_worker_termination_unconfirmed" | "native_command_outcome_pending",
+        )) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// The graph is idle. Record only effects whose process settlement is known
+/// before giving the coordinator authority to decide any further work.
+fn return_after_worker_ending_tx(
+    db: &Transaction<'_>,
+    task: &str,
+    failure: &Value,
+) -> CoreResult<bool> {
+    if !handoff_settled(db, task)? {
+        return Ok(false);
+    }
+    match lifecycle::automatic::settle_unknown_effects_tx(db, task) {
+        Ok(_) => {}
+        Err(error) if error.code() == "native_command_outcome_pending" => return Ok(false),
+        Err(error) => return Err(error),
+    }
+    // Older stores retained the exact ending under a generic outer reason.
+    let reason = match (failure["reason"].as_str(), failure["failure_class"].as_str()) {
+        (Some("worker_attempt_lost"), Some(cause @ ("owner_paused" | "runtime_restart"))) => cause,
+        (reason, _) => reason.unwrap_or("worker_attempt_lost"),
+    };
+    if matches!(reason, "owner_paused" | "runtime_restart")
+        && lifecycle::automatic::offer_interrupted_review_tx(db, task, failure)?
+    {
+        return Ok(true);
+    }
+    if !domain::return_to_coordinator_for_tx(
+        db, task, reason, None, json!({"worker_ending": failure}),
+    )? {
+        let (_, revision) = domain::task_tx(db, task)?;
+        let key = lifecycle::loop_guard::key("stop", "", reason);
+        let history = lifecycle::loop_guard::history(db, task, &key, false)?;
+        lifecycle::automatic::delivery::stage_tx(
+            db,
+            task,
+            &history,
+            json!({
+                "reason":reason,
+                "tried":["Recorded failed worker attempts and retained independent results.",
+                    "Reached the coordinator return limit for the current instructions."],
+                "blocked":"The outstanding work needs a changed approach or delivery input.",
+                "details":{"undelivered":lifecycle::stall::unfinished(db, task, revision, None)?}
+            }),
+        )?;
+    }
+    Ok(true)
 }
 
 /// Refill only the released slots. Existing running assignments belong to the
@@ -452,8 +557,8 @@ pub enum Finish {
     Publish { step: DriverStep, synthesis: String },
 }
 
-/// The host records any transcript in the same commit. A changed verification
-/// input needs another pass, never a coordinator turn for an obsolete phase.
+/// The host records any transcript in the same commit. Changed verification
+/// inputs route to the current decision boundary before publication.
 pub fn finish_tx(
     store: &crate::Store,
     db: &Transaction<'_>,
@@ -546,9 +651,15 @@ pub fn finish_tx(
     match certification {
         // Older versions could leave an unpublished runtime draft behind.
         // Preserve the history and request a coordinator result on this revision.
-        Err(CoreError::Refused(
-            "coordinator_synthesis_required" | "outcome_provider_unconfirmed",
-        )) => {
+        Err(error)
+            if matches!(
+                error.code(),
+                "coordinator_synthesis_required" | "outcome_provider_unconfirmed"
+            ) =>
+        {
+            if matches!(error, CoreError::CompletionGap { .. }) {
+                completion::record_driver_stop_tx(db, t, &error)?;
+            }
             db.execute(
                 "UPDATE runtime_tasks SET synthesis=NULL WHERE task_id=?",
                 [t],

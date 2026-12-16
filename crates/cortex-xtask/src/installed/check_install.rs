@@ -45,7 +45,7 @@ fn store_fingerprint(anchor: &Path, database: &Path) -> Res<StoreFingerprint> {
         .uid();
     let generation_files =
         match super::native::query_disk(database, "PRAGMA user_version;")?.as_str() {
-            "12" => BTreeMap::new(),
+            "12" | "14" => BTreeMap::new(),
             "13" => {
                 let generation = super::native::query_disk(
                     database,

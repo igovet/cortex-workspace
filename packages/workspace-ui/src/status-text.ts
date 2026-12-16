@@ -14,14 +14,20 @@ export const GENERIC_STATUS = "This step stopped for a reason the app cannot des
 
 // Measured reasons are produced by launch admission, with fixed source labels
 // and numeric measurements. Keep arbitrary transport text out of the wait badge.
-const MEASURED_RESOURCE = /^(?:Waiting for stable memory readings \(2 s\); last measurement: )?Memory (?:at (?:host|destination cgroup|cgroup ancestor \d{1,4}|configured command scope): \d{1,14}\.\d (?:MiB available, \d{1,14}\.\d MiB reserve|% of hard limit \(95% launch threshold\))|PSI at (?:host|destination cgroup|cgroup ancestor \d{1,4}): (?:full|some) \d{1,3}\.\d{2}% ≥ \d{1,2}%)$/;
+const MEASURED_RESOURCE = /^(?:Waiting for (?:stable memory readings \(2 s\)|memory pressure to clear); last measurement: )?Memory (?:at (?:host|destination cgroup|cgroup ancestor \d{1,4}|configured command scope): \d{1,14}\.\d(?: MiB available, \d{1,14}\.\d MiB reserve|% used including startup reservations \(80% launch threshold\)|% of hard limit \(95% launch threshold\))|PSI at (?:host|destination cgroup|cgroup ancestor \d{1,4}): (?:full|some) \d{1,3}\.\d{2}% ≥ \d{1,2}%)$/;
 
 export function resourceWaitLabel(reason: string | undefined): string | undefined {
   if (reason && MEASURED_RESOURCE.test(reason)) return reason;
   switch (reason) {
+    case "memory_reserve":
+    case "memory_psi":
+    case "memory_hard_limit":
+    case "memory_recovering":
     case "memory_critical":
     case "memory_headroom":
     case "waiting_for_memory": return "Waiting for memory";
+    case "cpu_busy":
+    case "waiting_for_cpu": return "Waiting for CPU usage to fall below 80%";
     case "engine_start_slot":
     case "waiting_for_engine_start_slot": return "Waiting for another engine to start";
     case "heavy_command_slot":
@@ -243,6 +249,15 @@ export function plainReason(value: string | null | undefined, fallback = ""): st
   if (coded) return coded;
   if (BARE_CODE.test(text) || /^[a-z]+:[a-z0-9_]+$/.test(text) || DETAILED.test(text)) return fallback || GENERIC_STATUS;
   return scrubCodes(text);
+}
+
+/** Older services format the watchdog notice in the task's language. Keep its recorded step names. */
+export function schedulingWaitLabel(reason: string): string {
+  const producer = /^Шаг «(.+)» ждёт шаг «(.+)», у которого нет активного исполнителя · (\d+) мин\.$/.exec(reason);
+  if (producer) return `Step “${producer[1]}” is waiting for step “${producer[2]}”, which has no active worker · ${producer[3]} min`;
+  const dependency = /^Шаг «(.+)» ждёт зависимость, исполнитель не назначен · (\d+) мин\.$/.exec(reason);
+  if (dependency) return `Step “${dependency[1]}” is waiting for a dependency with no assigned producer · ${dependency[2]} min`;
+  return plainReason(reason.replace(/ · (\d+) мин\.$/, " · $1 min"));
 }
 
 /** The same text for a place inside the task, where "Open the task for details" points nowhere. */

@@ -365,6 +365,41 @@ fn competencies_are_bounded_and_bound_to_the_exact_execution_assignment() {
         .unwrap();
 }
 #[test]
+fn plan_retains_long_descriptions_and_reasons() {
+    let mut submitted = proposal();
+    submitted["tasks"][0]["model"] = json!("owner-selected");
+    submitted["tasks"][0]["model_reason"] = json!("я".repeat(301));
+    submitted["tasks"][0]["objective"] = json!("文".repeat(8001));
+    submitted["tasks"][0]["competencies"] = json!([]);
+    submitted["tasks"][0]["base_sufficiency_reason"] = json!("я".repeat(601));
+    submitted["outcomes"][0]["statement"] = json!("文".repeat(1001));
+    submitted["outcomes"].as_array_mut().unwrap().push(json!({
+        "id": "push",
+        "statement": "Publish the changes.",
+        "deferred": "я".repeat(1001)
+    }));
+
+    let validated = plan::validate(&submitted).unwrap();
+    for field in ["model_reason", "objective", "base_sufficiency_reason"] {
+        assert_eq!(validated["tasks"][0][field], submitted["tasks"][0][field]);
+    }
+    assert_eq!(validated["outcomes"], submitted["outcomes"]);
+    assert_eq!(
+        plan::outcome_diagnosis(&validated)["deferral_reason_missing"],
+        json!([])
+    );
+
+    for (field, code) in [
+        ("model_reason", "model_reason_required"),
+        ("objective", "invalid_node_objective"),
+    ] {
+        let mut invalid = submitted.clone();
+        invalid["tasks"][0][field] = json!(" \t\n");
+        assert_eq!(plan::validate(&invalid).unwrap_err().code(), code);
+    }
+}
+
+#[test]
 fn every_goal_outcome_is_delivered_or_deferred_with_a_reason() {
     let base = proposal();
     let refused = |p: &Value| plan::validate(p).unwrap_err().code();
@@ -1269,7 +1304,10 @@ fn a_repair_plan_carries_forward_only_outcomes_an_approved_review_delivered() {
     assert_eq!(inherited[0]["plan_revision"], 1);
     // Only the inherited outcome: b still needs a delivering task.
     assert_eq!(
-        code(&repair(json!([entry("b", "r_aaaaaaaaaaaa")]), json!(["a"])), "k9"),
+        code(
+            &repair(json!([entry("b", "r_aaaaaaaaaaaa")]), json!(["a"])),
+            "k9"
+        ),
         "plan_carry_forward_unbound"
     );
     assert_eq!(code(&carry_a, "k10"), "accepted");
@@ -1345,7 +1383,10 @@ fn a_carried_outcome_with_a_wrong_or_missing_report_ref_is_bound_by_the_runtime(
             })
             .unwrap();
         assert_eq!(stored["carried_outcomes"][0]["id"], "a");
-        assert_eq!(stored["carried_outcomes"][0]["report_ref"], "r_aaaaaaaaaaaa");
+        assert_eq!(
+            stored["carried_outcomes"][0]["report_ref"],
+            "r_aaaaaaaaaaaa"
+        );
         assert_eq!(stored["carried_outcomes"][0]["review_node"], "_review_1");
     }
 }
@@ -1447,36 +1488,21 @@ fn node_context_is_accepted_within_bounds_and_refused_with_exact_limits() {
         plan["tasks"][0]["context"] = context;
         plan::validate(&plan)
     };
-    assert!(matches!(
-        refused(json!({"facts":(0..13).map(|n| format!("f{n}")).collect::<Vec<_>>()})),
-        Err(cortex_core::CoreError::PlanContextLimit {
-            node: 0,
-            limit: 12,
-            actual: 13,
-            ..
-        })
-    ));
-    assert!(matches!(
-        refused(json!({"decisions":["x".repeat(401)]})),
-        Err(cortex_core::CoreError::PlanContextLimit {
-            limit: 400,
-            actual: 401,
-            ..
-        })
-    ));
-    assert!(refused(json!({"facts":(0..12).map(|_| "y".repeat(400)).collect::<Vec<_>>()})).is_ok());
-    assert!(matches!(
-        refused(
-            json!({"facts":(0..12).map(|_| "y".repeat(400)).collect::<Vec<_>>(),
-            "decisions":(0..4).map(|_| "z".repeat(400)).collect::<Vec<_>>(),
-            "avoid":(0..8).map(|_| "w".repeat(240)).collect::<Vec<_>>()})
-        ),
-        Err(cortex_core::CoreError::PlanContextLimit {
-            limit: 6000,
-            actual: 8320,
-            ..
-        })
-    ));
+    for field in ["facts","decisions","avoid"] {
+        assert!(refused(json!({(field):(0..20).map(|i|format!("{i}{}", "я".repeat(900))).collect::<Vec<_>>()})).is_ok());
+        assert!(refused(json!({(field):[" "]})).is_err());
+    }
+    assert!(refused(json!({"files":[{"path":"file","why":"x".repeat(7000)}]})).is_ok());
+    assert!(matches!(refused(json!({"files":(0..13).map(|n| json!({"path":format!("f{n}")})).collect::<Vec<_>>()})),
+        Err(cortex_core::CoreError::PlanContextLimit { limit:12,actual:13,.. })));
+    assert!(refused(json!({"files":[{"path":"x".repeat(513)}]})).is_err());
+    assert!(refused(json!({"facts":["я".repeat(417), "文".repeat(24000)]})).is_ok());
+    assert!(refused(json!({"facts":["  "]})).is_err());
+    assert!(refused(json!({"facts":[17]})).is_err());
+    let first = json!({"facts":["я".repeat(417)]});
+    let second = json!({"facts":["文".repeat(24000)]});
+    let merged = cortex_core::plan_context::union(&first,&second).unwrap().unwrap();
+    assert_eq!(merged["facts"],json!([first["facts"][0],second["facts"][0]]));
     assert!(refused(json!({"unknown":[]})).is_err());
     assert!(refused(json!({"files":[{"why":"no path"}]})).is_err());
 }
@@ -1599,10 +1625,26 @@ fn owed_dist_scenario(
     s.write(|db| plan::accept_tx(db, "t", "c", "k1", &proposal()))
         .unwrap();
     let dist: Vec<Value> = vec![
-        json!(["bash", "dist/cortex-pr12-gate-20261210/verify.sh", "--baseline"]),
-        json!(["bash", "dist/cortex-pr12-gate-20261210/verify.sh", "--diagnose-launch"]),
-        json!(["python3", "-I", "dist/cortex-pr12-gate-20261210/selftest.py"]),
-        json!(["python3", "-I", "dist/cortex-pr12-recheck-20261210/verify-candidate.py"]),
+        json!([
+            "bash",
+            "dist/cortex-pr12-gate-20261210/verify.sh",
+            "--baseline"
+        ]),
+        json!([
+            "bash",
+            "dist/cortex-pr12-gate-20261210/verify.sh",
+            "--diagnose-launch"
+        ]),
+        json!([
+            "python3",
+            "-I",
+            "dist/cortex-pr12-gate-20261210/selftest.py"
+        ]),
+        json!([
+            "python3",
+            "-I",
+            "dist/cortex-pr12-recheck-20261210/verify-candidate.py"
+        ]),
     ];
     let mut all = dist.clone();
     all.push(json!(["bash", "test-all.sh"]));
@@ -1776,7 +1818,11 @@ fn an_accepted_plan_that_already_carries_a_retired_check_drops_it_before_verific
         )?;
         let dropped = cortex_core::lifecycle::owner_retirement::retire_tx(db, "t")?;
         assert_eq!(dropped.len(), 3);
-        let plan: String = db.query_row("SELECT plan_json FROM runtime_tasks WHERE task_id='t'", [], |r| r.get(0))?;
+        let plan: String = db.query_row(
+            "SELECT plan_json FROM runtime_tasks WHERE task_id='t'",
+            [],
+            |r| r.get(0),
+        )?;
         let plan: Value = serde_json::from_str(&plan).unwrap();
         assert_eq!(
             plan["verification"],
@@ -1839,6 +1885,7 @@ fn coordinator_settings_survive_admission_amendment_and_ordered_claims() {
     planning(&store);
     let mut submitted = chain();
     submitted["execution_mode"] = json!("fast");
+    submitted["max_parallel_workers"] = json!(1);
     submitted["runtime_fusion"] = json!(false);
     submitted["review_policy"] = json!({"intermediate":false});
     submitted["tasks"][0]["priority"] = json!(8);
@@ -1878,6 +1925,7 @@ fn coordinator_settings_survive_admission_amendment_and_ordered_claims() {
     };
     let mut amendment = snapshot();
     assert_eq!(amendment["plan"]["execution_mode"], "fast");
+    assert_eq!(amendment["plan"]["max_parallel_workers"], 1);
     assert_eq!(amendment["plan"]["tasks"][2]["priority"], 20);
     amendment["plan"]["review_policy"]["intermediate"] = json!(true);
     amendment["plan"]["execution_mode"] = json!("collaborative");
@@ -1919,7 +1967,7 @@ fn coordinator_settings_survive_admission_amendment_and_ordered_claims() {
             .iter()
             .map(|(node, _)| node.as_str())
             .collect::<Vec<_>>(),
-        ["guide", "pin"]
+        ["guide"]
     );
     assert_eq!(
         claims,
@@ -1933,6 +1981,23 @@ fn coordinator_settings_survive_admission_amendment_and_ordered_claims() {
             .code(),
         "active_plan_node_already_claimed"
     );
+    store
+        .write(|db| {
+            let policy = scheduler::policy::NativePolicy::default();
+            assert!(scheduler::claim_ready_tx(db, "t", &owner, "native-host", &policy)?.is_empty());
+            let raised = json!({"expected_plan":active["expected_plan"],
+                "changes":{"max_parallel_workers":2}});
+            plan::amend_active_tx(db, "t", &raised)?;
+            let claims = scheduler::claim_ready_tx(db, "t", &owner, "native-host", &policy)?;
+            let pin: String = db.query_row(
+                "SELECT assignment_ref FROM runtime_nodes WHERE task_id='t' AND node_id='pin'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(claims, [pin]);
+            Ok(())
+        })
+        .unwrap();
 }
 
 #[test]
@@ -1993,13 +2058,84 @@ fn coordinator_rank_decides_which_ready_writer_claims_a_shared_scope() {
 }
 
 #[test]
+fn full_plan_amendment_controls_ready_node_order_when_ranks_tie() {
+    use cortex_core::{lifecycle::completion, scheduler};
+
+    let project = Project::new();
+    let store = project.open();
+    let owner = TaskMachine::new(&store)
+        .create("t", "goal", "owner")
+        .unwrap();
+    planning(&store);
+    let mut submitted = proposal();
+    submitted["tasks"][0]["priority"] = json!(1);
+    let mut peer = submitted["tasks"][0].clone();
+    peer["id"] = json!("peer");
+    submitted["tasks"].as_array_mut().unwrap().push(peer);
+    store
+        .write(|db| {
+            plan::accept_tx(db, "t", "c", "plan", &submitted)?;
+            completion::execution_baseline_tx(
+                db,
+                "t",
+                &completion::EvidenceSnapshot {
+                    project_digest: Some("a".repeat(64)),
+                    ..Default::default()
+                },
+            )?;
+            let raw: String = db.query_row(
+                "SELECT plan_json FROM runtime_tasks WHERE task_id='t'",
+                [],
+                |row| row.get(0),
+            )?;
+            let mut editable = plan::steerable_plan(&serde_json::from_str(&raw)?)?;
+            editable["tasks"].as_array_mut().unwrap().swap(0, 1);
+            plan::amend_active_tx(
+                db,
+                "t",
+                &json!({"expected_plan":format!("{:x}",sha2::Sha256::digest(raw.as_bytes())),
+                    "plan":editable}),
+            )?;
+            let claims = scheduler::claim_ready_tx(
+                db,
+                "t",
+                &owner,
+                "native-host",
+                &scheduler::policy::NativePolicy::default(),
+            )?;
+            let (node, assignment): (String, String) = db.query_row(
+                "SELECT node_id,assignment_ref FROM runtime_nodes WHERE task_id='t' AND status='running'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            assert_eq!(node, "peer");
+            assert_eq!(claims, [assignment]);
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
 fn coordinator_plan_checks_types_and_enforces_risk_floor() {
     let mut submitted = proposal();
     for (field, invalid) in [
         ("runtime_fusion", json!(null)),
         ("execution_mode", json!("direct")),
+        ("max_parallel_workers", json!(0)),
+        ("max_parallel_workers", json!(65)),
+        ("max_parallel_workers", json!(1.5)),
+        ("max_parallel_workers", json!("1")),
         ("review_policy", json!({"intermediate":"false"})),
         ("review_policy", json!({"final":false})),
+        ("review_policy", json!({"nodes":["n"]})),
+        (
+            "review_policy",
+            json!({"intermediate":true,"nodes":["missing"]}),
+        ),
+        (
+            "review_policy",
+            json!({"intermediate":true,"nodes":["n","n"]}),
+        ),
     ] {
         let mut bad = submitted.clone();
         bad[field] = invalid;
@@ -2040,4 +2176,68 @@ fn coordinator_plan_checks_types_and_enforces_risk_floor() {
             .unwrap(),
         Some(cortex_core::strategy::Mode::Deep)
     );
+}
+
+#[test]
+fn ready_plan_handoff_fences_only_the_submitting_turn_after_effects_settle() {
+    use cortex_core::channels::{self, Principal};
+    let project = Project::new();
+    let store = project.open();
+    let owner = TaskMachine::new(&store)
+        .create("t", "Work", "owner")
+        .unwrap();
+    planning(&store);
+    store.write(|db| {
+        let c = channels::issue_tx(db, "t", &owner, Principal::Coordinator)?;
+        channels::bind_session_tx(db, &c, "session")?;
+        let i = channels::authenticate(db, &c.channel_id, c.secret(), true)?;
+        plan::accept_tx(db, "t", &c.channel_id, "submit", &proposal())?;
+        let handoff = |revision, channel: &str, attempt: &str| {
+            plan::handoff_coordinator_tx(db, "t", &owner, revision, channel, attempt)
+        };
+        assert!(!handoff(0, &c.channel_id, &i.attempt)?);
+        assert!(!handoff(1, "other", &i.attempt)?);
+        assert!(!handoff(1, &c.channel_id, "other")?);
+        db.execute("INSERT INTO runtime_requests VALUES ('t','edit',?,'project_edit','d','{}')", [&c.channel_id])?;
+        assert!(!handoff(1, &c.channel_id, &i.attempt)?);
+        assert!(!handoff(1, &c.channel_id, &i.attempt)?);
+        db.execute("DELETE FROM runtime_requests WHERE request_key='edit'", [])?;
+        db.execute("INSERT INTO runtime_requests VALUES ('t','command',?,'command_run','d',?)",
+            (&c.channel_id, json!({"tool_call_ref":"active-command","complete":false,"settled":false}).to_string()))?;
+        assert!(!handoff(1, &c.channel_id, &i.attempt)?);
+        assert!(!handoff(1, &c.channel_id, &i.attempt)?);
+        db.execute("UPDATE runtime_requests SET result_json=? WHERE request_key='command'",
+            [json!({"tool_call_ref":"active-command","complete":true,"settled":true,"exit_code":0}).to_string()])?;
+        db.execute("INSERT INTO pending_questions(id,task_id,dedup_key,text,created_at) VALUES('q','t','q','question','now')", [])?;
+        assert!(!handoff(1, &c.channel_id, &i.attempt)?);
+        db.execute("UPDATE pending_questions SET status='answered' WHERE id='q'", [])?;
+        let offered = |channel: &str| cortex_core::lifecycle::event_tx(db, "t",
+            "NATIVE_EXTERNAL_MCP_OFFERED", json!({"channel_id":channel,
+                "servers":[{"server":"owner-lookup","tools":1}]}));
+        let same_channel = offered(&c.channel_id)?;
+        assert!(!handoff(1, &c.channel_id, &i.attempt)?);
+        db.execute("DELETE FROM runtime_events WHERE id=?", [same_channel])?;
+        offered("another-channel")?;
+        assert!(handoff(1, &c.channel_id, &i.attempt)?);
+        assert!(plan::coordinator_handed_off(db, "t", &c.channel_id)?);
+        assert!(!handoff(1, &c.channel_id, &i.attempt)?);
+        assert!(channels::authenticate(db, &c.channel_id, c.secret(), true).is_err());
+        let status: String = db.query_row("SELECT status FROM delegation_provisioning WHERE channel_id=?", [&c.channel_id], |r| r.get(0))?;
+        assert_eq!(status, "ready");
+        let reasons = db.prepare(
+            "SELECT json_extract(payload_json,'$.reason') FROM runtime_events
+             WHERE task_id='t' AND type='PLAN_COORDINATOR_HANDOFF_WAITING'
+               AND json_extract(payload_json,'$.channel_id')=?1
+               AND json_extract(payload_json,'$.attempt')=?2
+               AND json_extract(payload_json,'$.revision')=1 ORDER BY id",
+        )?.query_map((&c.channel_id, &i.attempt), |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(reasons, [
+            "task_effect_unsettled_or_outcome_unconfirmed",
+            "coordinator_command_outcome_unconfirmed",
+            "owner_question",
+            "external_mcp_offered",
+        ]);
+        Ok(())
+    }).unwrap();
 }

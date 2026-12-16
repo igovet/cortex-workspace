@@ -73,6 +73,9 @@ pub(super) struct Pending {
 }
 
 impl Pending {
+    // Segment payloads are independent files. Keep fsync parallelism bounded so
+    // a large maintenance batch cannot create an unbounded thread fan-out.
+    const SYNC_WORKERS: usize = 8;
     /// Only typed writers have shared project access. Lock the actual
     /// payload descriptor before inspecting or removing an uncommitted tail.
     pub(super) fn stage_task(
@@ -158,8 +161,31 @@ impl Pending {
     }
 
     pub(super) fn sync(&self, directory: &File) -> CoreResult<()> {
-        for (file, _) in self.files.values() {
-            file.sync_data()?;
+        let files = self
+            .files
+            .values()
+            .map(|(file, _)| file)
+            .collect::<Vec<_>>();
+        if files.len() <= 1 {
+            if let Some(file) = files.first() {
+                file.sync_data()?;
+            }
+        } else {
+            let workers = files.len().min(Self::SYNC_WORKERS);
+            std::thread::scope(|scope| -> CoreResult<()> {
+                let mut handles = Vec::with_capacity(workers);
+                for chunk in files.chunks(files.len().div_ceil(workers)) {
+                    handles.push(std::thread::Builder::new().spawn_scoped(scope, move || {
+                        chunk.iter().try_for_each(|file| file.sync_data())
+                    })?);
+                }
+                for handle in handles {
+                    handle
+                        .join()
+                        .map_err(|_| crate::CoreError::Refused("storage_unavailable"))??;
+                }
+                Ok(())
+            })?;
         }
         // A directory entry can also be left by an interrupted first append.
         if self.first_append {

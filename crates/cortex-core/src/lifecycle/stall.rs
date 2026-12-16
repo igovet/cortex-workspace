@@ -3,10 +3,9 @@
 //! an owner-visible question. `liveness` finds an active task with no live attempt and
 //! recovers it; this module is the last guard behind it: a task that, with no live
 //! driver in its process, records nothing for the threshold and shows the owner no open
-//! question is a dead end, never a wait. It records `STALL_DETECTED` and tries the
-//! runtime's next strategy: once per owner input it hands the task to the ordinary
-//! technical stop (`task_stalled`, the strategy ladder and a fresh continuation). A
-//! stall that recurs after that goes to the delivery decision when safe.
+//! question is a dead end, never a wait. It records `STALL_DETECTED` and uses the
+//! ordinary technical stop (`task_stalled`) once per owner input. A refused stop or
+//! a recurrent stall goes to the coordinator's delivery decision when safe.
 //! The caller decides whether the
 //! task has a live driver in this process.
 use super::{automatic, domain, event_tx, liveness, waits};
@@ -175,7 +174,7 @@ pub fn stalled(db: &Connection, task: &str, now: i64, threshold: i64) -> CoreRes
     // retry-limit hold) that already shows the owner who acts next.
     if state == TaskState::Executing
         && !matches!(
-            liveness::verdict(db, task)?,
+            liveness::verdict_at(db, task, now)?,
             liveness::Verdict::Violation(_)
         )
     {
@@ -194,8 +193,10 @@ pub fn detect_tx(db: &Transaction<'_>, task: &str, now: i64, threshold: i64) -> 
         return Ok(false);
     }
     let (state, revision) = domain::task_tx(db, task)?;
+    if !replanning_ready(db, task, |_| false)? {
+        return Ok(false);
+    }
     let idle = liveness::idle_seconds(db, task, now)?;
-    // The runtime's next strategy, once per owner input: the ordinary technical stop.
     let stopped_before: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=?1 AND type=?2
            AND json_extract(payload_json,'$.action')='technical_stop'
@@ -205,44 +206,47 @@ pub fn detect_tx(db: &Transaction<'_>, task: &str, now: i64, threshold: i64) -> 
         (task, STALL_EVENT),
         |r| r.get(0),
     )?;
-    if !replanning_ready(db, task, |_| false)? {
-        return Ok(false);
-    }
     let graph = liveness::graph_state(db, task)?;
-    let mut stopped = false;
-    if !stopped_before {
+    let (stopped, refusal) = if stopped_before {
+        (false, None)
+    } else {
         db.execute_batch("SAVEPOINT stall_stop")?;
         match domain::stop_tx(db, task, STALL_REASON) {
             Ok(_) => {
                 db.execute_batch("RELEASE stall_stop")?;
-                stopped = true;
+                (true, None)
             }
-            Err(_) => db.execute_batch("ROLLBACK TO stall_stop; RELEASE stall_stop")?,
+            Err(error) => {
+                db.execute_batch("ROLLBACK TO stall_stop; RELEASE stall_stop")?;
+                match error {
+                    CoreError::Refused(code) => (false, Some(code)),
+                    other => return Err(other),
+                }
+            }
         }
-    }
+    };
     event_tx(
         db,
         task,
         STALL_EVENT,
         json!({"state":state.as_str(),"revision":revision,"idle_seconds":idle,
             "threshold_seconds":threshold,"graph":graph,
-            "action":if stopped {"technical_stop"} else if stopped_before {"delivery_decision"} else {"runtime_pause"}}),
+            "action":if stopped {"technical_stop"} else {"delivery_decision"},
+            "technical_stop_refusal":refusal}),
     )?;
     if stopped {
         return Ok(true);
-    }
-    if !stopped_before {
-        return crate::scheduler::retry::stall_pause_tx(db, task, "", "stall");
     }
     crate::scheduler::retry::stall_delivery_tx(
         db,
         task,
         "",
         "stall",
-        Some(json!({
+        json!({
             "revision":revision,"state":state,"idle_seconds":idle,"threshold_seconds":threshold,
-            "graph":graph,"undelivered":unfinished(db, task, revision, None)?
-        })),
+            "graph":graph,"undelivered":unfinished(db, task, revision, None)?,
+            "technical_stop_refusal":refusal
+        }),
     )
 }
 

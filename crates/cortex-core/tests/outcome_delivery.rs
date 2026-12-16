@@ -602,6 +602,8 @@ fn exercise_issue_closure(legacy_plan: bool) {
     fs::write(edited, "fixed\n").unwrap();
     let missing_check = readiness(&store, 41, &snapshot);
     assert_eq!(missing_check["state"], "verification_pending");
+    assert_eq!(missing_check["missing_verification"], json!([required_check(41)]));
+    assert_eq!(missing_check["verified_checks"], json!([]));
     assert!(provider.observed(41).is_none());
     assert_eq!(event_count(&store, "VERIFICATION_PASSED"), 0);
     let (binding, request) = dispatch_close(&store, &provider, 38, &snapshot, started);

@@ -56,6 +56,33 @@ type Pending = Arc<Mutex<HashMap<u64, PendingCall>>>;
 struct PendingCall {
     reply: oneshot::Sender<Result<(Value, bool)>>,
     prompt: Option<PromptActivity>,
+    load_session: Option<String>,
+}
+
+// The numeric RPC code alone also covers other missing resources. Bind
+// the adapter's typed error to this exact session/load request.
+fn missing_session(load_session: Option<&str>, error: &Value) -> bool {
+    load_session.is_some_and(|id| {
+        !id.is_empty()
+            && error["code"].as_i64() == Some(-32002)
+            && error["data"]["sessionId"].as_str() == Some(id)
+            && error["data"].get("uri").is_none()
+    })
+}
+
+#[test]
+fn session_loss_requires_the_exact_load_request_and_matching_typed_resource() {
+    let missing = json!({"code":-32002,"data":{"sessionId":"saved"}});
+    assert!(missing_session(Some("saved"), &missing));
+    assert!(!missing_session(None, &missing));
+    assert!(!missing_session(Some("other"), &missing));
+    for error in [
+        json!({"code":-32002,"message":"Session not found: saved"}),
+        json!({"code":-32002,"data":{"uri":"saved","sessionId":"saved"}}),
+        json!({"code":-32603,"data":{"sessionId":"saved"}}),
+    ] {
+        assert!(!missing_session(Some("saved"), &error));
+    }
 }
 
 struct PromptActivity {
@@ -102,6 +129,20 @@ impl PromptActivity {
     // an item/message ID. This is a display observation, not provider metadata.
     fn observe_codex_warning(&mut self, params: &Value) {
         let update = &params["update"];
+        if update["sessionUpdate"] == "notice" {
+            if update["severity"] == "warning"
+                && matches!(
+                    update["title"].as_str(),
+                    Some(
+                        "This request has been flagged for possible cybersecurity risk."
+                            | "This content was flagged for possible biological risk."
+                    )
+                )
+            {
+                self.anonymous_text = Some(self.anonymous_text.is_none());
+            }
+            return;
+        }
         if update["sessionUpdate"] != "agent_message_chunk"
             || update.get("messageId").is_some()
             || update["content"]["type"] != "text"
@@ -483,6 +524,7 @@ impl Session {
     }
 }
 pub struct Engine {
+    kind: crate::environment::EngineKind,
     inner: Arc<Inner>,
     events: AsyncMutex<mpsc::Receiver<Event>>,
     process: JoinHandle<Result<i32>>,
@@ -662,7 +704,17 @@ impl Inner {
                     mcp_calls: HashMap::new(),
                     mcp_display: HashMap::new(),
                 });
-            p.insert(id, PendingCall { reply: tx, prompt });
+            let load_session = (method == "session/load")
+                .then(|| params["sessionId"].as_str().map(str::to_owned))
+                .flatten();
+            p.insert(
+                id,
+                PendingCall {
+                    reply: tx,
+                    prompt,
+                    load_session,
+                },
+            );
         }
         let _guard = PendingGuard {
             pending: self.pending.clone(),
@@ -693,7 +745,27 @@ impl Engine {
         policy: Arc<dyn PermissionPolicy>,
         instructions: Option<&std::path::Path>,
     ) -> Result<Self> {
+        Self::launch_with_model_config(spec, policy, instructions, None).await
+    }
+
+    /// The caller supplies the authorized Codex route model before the adapter
+    /// builds the App Server request for a new or retained thread.
+    pub async fn launch_with_model_config(
+        spec: LaunchSpec,
+        policy: Arc<dyn PermissionPolicy>,
+        instructions: Option<&std::path::Path>,
+        codex_model: Option<&str>,
+    ) -> Result<Self> {
         policy.authority().await?;
+        if codex_model.is_some_and(|model| {
+            spec.engine != crate::environment::EngineKind::Codex
+                || !crate::environment::valid_codex_model(model)
+        }) {
+            return Err(crate::environment::invalid(
+                "model",
+                "invalid_codex_route_model",
+            ));
+        }
         let mut env = spec.launch_environment()?;
         if instructions.is_some_and(|path| {
             !matches!(
@@ -726,24 +798,27 @@ impl Engine {
             }
             None => None,
         };
-        if let Some(path) = instructions {
-            let path = confinement
+        let instructions = instructions.map(|path| {
+            confinement
                 .as_ref()
-                .map_or_else(|| path.to_path_buf(), |c| c.view_path(path));
+                .map_or_else(|| path.to_path_buf(), |view| view.view_path(path))
+        });
+        if let Some(path) = &instructions {
             if spec.engine == crate::environment::EngineKind::OpenCode {
                 let base = env.get("OPENCODE_CONFIG_CONTENT").ok_or_else(|| {
                     crate::environment::invalid("opencode_config", "missing_runtime_config")
                 })?;
-                let content = crate::environment::opencode_config_with_instructions(base, &path)?;
+                let content = crate::environment::opencode_config_with_instructions(base, path)?;
                 env.insert("OPENCODE_CONFIG_CONTENT".into(), content);
-            } else {
-                let mut config: Value =
-                    serde_json::from_str(&crate::environment::codex_thread_config()).map_err(
-                        |_| crate::environment::invalid("codex_config", "invalid_runtime_config"),
-                    )?;
-                config["model_instructions_file"] = json!(path);
-                env.insert(crate::environment::CODEX_CONFIG.into(), config.to_string());
             }
+        }
+        if spec.engine == crate::environment::EngineKind::Codex
+            && (instructions.is_some() || codex_model.is_some())
+        {
+            env.insert(
+                crate::environment::CODEX_CONFIG.into(),
+                crate::environment::codex_thread_config_with(instructions.as_deref(), codex_model),
+            );
         }
         let mut command = match &confinement {
             Some(view) => {
@@ -1054,7 +1129,11 @@ impl Engine {
                     let call = reader_inner.pending.lock().unwrap().remove(&id);
                     if let Some(call) = call {
                         let result = if let Some(e) = v.get("error") {
-                            let mut error = Error::from_rpc(kind, e);
+                            let mut error = if missing_session(call.load_session.as_deref(), e) {
+                                Error::Refused("load_session_not_found")
+                            } else {
+                                Error::from_rpc(kind, e)
+                            };
                             if kind == crate::environment::EngineKind::Claude
                                 && matches!(error, Error::Rpc(-32000))
                             {
@@ -1110,6 +1189,7 @@ impl Engine {
             }
         });
         Ok(Self {
+            kind,
             inner,
             events: AsyncMutex::new(event_rx),
             process,
@@ -1155,7 +1235,9 @@ impl Engine {
             .inner
             .call(
                 "initialize",
-                json!({"protocolVersion":1,"clientCapabilities":{}}),
+                json!({"protocolVersion":1,"clientCapabilities": if self.kind == crate::environment::EngineKind::Codex {
+                    json!({"session":{"notices":{}}})
+                } else { json!({}) }}),
                 Some(deadline),
             )
             .await?;
@@ -1262,6 +1344,11 @@ impl Engine {
             .unwrap_or_default();
         match reply {
             Ok(r) => {
+                // ACP load usually omits the id. If an adapter returns one,
+                // never associate a different history with the requested id.
+                if r.get("sessionId").is_some_and(|id| id != session_id) {
+                    return Err(Error::Refused("load_session_id_mismatch"));
+                }
                 state.store(0, Ordering::SeqCst);
                 self.inner.creation_unknown.store(false, Ordering::SeqCst);
                 Ok((
@@ -1275,7 +1362,10 @@ impl Engine {
                 ))
             }
             Err(error) => {
-                if matches!(error, Error::Rpc(_)) {
+                if matches!(
+                    error,
+                    Error::Rpc(_) | Error::Refused("load_session_not_found")
+                ) {
                     // Answered with a refusal: nothing was loaded and the process is
                     // as it was. Forget the id so `session/new` starts clean.
                     self.inner.sessions.lock().unwrap().remove(session_id);

@@ -919,3 +919,288 @@ fn the_stable_instructions_digest_is_read_from_the_configuration() {
         (Some("full"), Some("stable"))
     );
 }
+
+mod coordinator {
+    use super::*;
+    use cortex_core::{
+        channels::{self, Principal},
+        coordinator_resume::{claim_tx, Candidate},
+        ownership,
+        ports::ProcessObservation,
+        scheduler::{self, Reservation, ReservationKind},
+    };
+
+    fn provision(
+        db: &Transaction<'_>,
+        owner: &ownership::OwnerEpoch,
+    ) -> CoreResult<(channels::Credential, String, String)> {
+        let c = channels::issue_tx(db, "t", owner, Principal::Coordinator)?;
+        let attempt = channels::authenticate(db, &c.channel_id, c.secret(), false)?.attempt;
+        let slot = scheduler::reserve_tx(
+            db,
+            &Reservation {
+                task: "t",
+                connection: "conn",
+                assignment: None,
+                attempt: &attempt,
+                kind: ReservationKind::Coordinator,
+                connection_limit: 1,
+            },
+        )?
+        .unwrap();
+        Ok((c, attempt, slot))
+    }
+
+    fn replacement(db: &Transaction<'_>) -> CoreResult<(String, String)> {
+        db.execute("UPDATE runtime_tasks SET state='PLANNING'", [])?;
+        let owner = ownership::OwnerEpoch {
+            owner: "owner".into(),
+            epoch: 1,
+        };
+        let (old, attempt, slot) = provision(db, &owner)?;
+        configure_and_close(db, &old, &attempt, &slot, "session")?;
+        let next = ownership::acquire_tx(db, "t", "new-owner", Some(owner.epoch))?;
+        let (new, _, _) = provision(db, &next)?;
+        Ok((old.channel_id, new.channel_id))
+    }
+
+    fn configure_and_close(
+        db: &Transaction<'_>,
+        old: &channels::Credential,
+        attempt: &str,
+        slot: &str,
+        session: &str,
+    ) -> CoreResult<()> {
+        channels::bind_session_tx(db, old, session)?;
+        event_tx(
+            db,
+            "t",
+            "NATIVE_ACCESS_MODE_CONFIRMED",
+            json!({
+                "channel_id":old.channel_id,"mode":"read-only","access":"guarded","session":session
+            }),
+        )?;
+        // The record from before ordinary_coordinator was added.
+        event_tx(
+            db,
+            "t",
+            session_resume::CONFIGURED,
+            json!({
+                "channel_id":old.channel_id,"session":session,"engine_session_ref":format!("native:{attempt}:{session}"),
+                "engine":"codex-acp","model":"old-model","assignment":null,"profile":null,"read_only":false,
+                "cwd":"/work","worktree":null,"instructions_sha256":"before-update"
+            }),
+        )?;
+        channels::revoke_tx(db, &old.channel_id)?;
+        db.execute(
+            "UPDATE delegation_provisioning SET status='terminated' WHERE channel_id=?",
+            [&old.channel_id],
+        )?;
+        scheduler::settle_tx(db, slot, ProcessObservation::ConfirmedExited)?;
+        Ok(())
+    }
+
+    fn claim(db: &Transaction<'_>, channel: &str) -> CoreResult<Result<Candidate, &'static str>> {
+        claim_tx(
+            db,
+            "t",
+            channel,
+            "codex-acp",
+            "/work",
+            None,
+            "same",
+            false,
+            None,
+            "conn",
+        )
+    }
+
+    #[test]
+    fn legacy_session_survives_owner_change_once_and_returns_previous_model() {
+        let (_p, s) = setup();
+        let (_, new) = s.write(replacement).unwrap();
+        s.write(|db| {
+            assert_eq!(
+                claim_tx(db, "t", &new, "opencode", "/work", None, "same", false, None, "conn")?,
+                Err("engine_changed")
+            );
+            assert_eq!(
+                claim_tx(
+                    db,
+                    "t",
+                    &new,
+                    "codex-acp",
+                    "/other",
+                    None,
+                    "same",
+                    false,
+                    None,
+                    "conn"
+                )?,
+                Err("checkout_changed")
+            );
+            assert_eq!(
+                claim_tx(
+                    db,
+                    "t",
+                    &new,
+                    "codex-acp",
+                    "/work",
+                    None,
+                    "same",
+                    true,
+                    None,
+                    "conn"
+                )?,
+                Err("access_changed")
+            );
+            assert_eq!(
+                claim(db, &new)?,
+                Ok(Candidate {
+                    session: "session".into(),
+                    model: "old-model".into(),
+                    instructions_changed: true,
+                })
+            );
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            s.write(|db| claim(db, &new)).unwrap(),
+            Err("session_already_continued")
+        );
+    }
+
+    #[test]
+    fn interrupted_load_allows_one_retry_per_wait_and_only_the_latest_session_survives() {
+        let (_p, s) = setup();
+        let (_, new) = s.write(replacement).unwrap();
+        let owner = ownership::OwnerEpoch {
+            owner: "new-owner".into(),
+            epoch: 2,
+        };
+        let waiting = |db: &Transaction<'_>| {
+            event_tx(
+                db,
+                "t",
+                "COORDINATOR_SESSION_WAITING",
+                json!({"channel_id":new,"session":"session","phase":"session_load","reason":"load_timeout"}),
+            )
+        };
+        s.write(|db| {
+            assert_eq!(claim(db, &new)?.unwrap().session, "session");
+            waiting(db)?;
+            assert_eq!(claim(db, &new)?.unwrap().session, "session");
+            assert_eq!(claim(db, &new)?, Err("session_already_continued"));
+            waiting(db)?;
+            channels::revoke_tx(db, &new)?;
+            db.execute(
+                "UPDATE delegation_provisioning SET status='terminated' WHERE channel_id=?",
+                [&new],
+            )?;
+            let slot: String = db.query_row(
+                "SELECT reservation_id FROM capacity_reservations WHERE state='reserved'",
+                [],
+                |r| r.get(0),
+            )?;
+            scheduler::settle_tx(db, &slot, ProcessObservation::ConfirmedExited)?;
+            Ok(())
+        })
+        .unwrap();
+        s.write(|db| {
+            let (retry, attempt, slot) = provision(db, &owner)?;
+            assert_eq!(claim(db, &retry.channel_id)?.unwrap().session, "session");
+            // A confirmed loss during this retry leads to a replacement session.
+            configure_and_close(db, &retry, &attempt, &slot, "replacement")?;
+            let (next, _, _) = provision(db, &owner)?;
+            assert_eq!(claim(db, &next.channel_id)?.unwrap().session, "replacement");
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn restart_reclaims_only_a_settled_unbound_undelivered_coordinator_load() {
+        let (p, s) = setup();
+        let (_, holder) = s.write(replacement).unwrap();
+        s.write(|db| {
+            assert_eq!(claim(db, &holder)?.unwrap().session, "session");
+            assert_eq!(claim(db, &holder)?, Err("session_already_continued"));
+            Ok(())
+        })
+        .unwrap();
+        // The service disappeared after claiming the load. No WAITING event
+        // was written. Reopen, apply process settlement, then change owner.
+        drop(s);
+        let s = p.open();
+        s.write(|db| {
+            let (attempt, slot): (String, String) = db.query_row(
+                "SELECT c.attempt_id,r.reservation_id FROM trusted_channels c
+                 JOIN capacity_reservations r USING(task_id,attempt_id) WHERE c.channel_id=?",
+                [&holder], |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            channels::revoke_tx(db, &holder)?;
+            db.execute("UPDATE delegation_provisioning SET status='terminated' WHERE channel_id=?", [&holder])?;
+            scheduler::settle_tx(db, &slot, ProcessObservation::ConfirmedExited)?;
+            let owner = ownership::acquire_tx(db, "t", "restarted", Some(2))?;
+            let (next, _, _) = provision(db, &owner)?;
+            for change in [
+                "UPDATE capacity_reservations SET release_observation='termination_unconfirmed' WHERE attempt_id=?",
+                "UPDATE delegation_provisioning SET engine_session_ref='session' WHERE attempt_id=?",
+                "UPDATE delegation_provisioning SET step='ready' WHERE attempt_id=?",
+                "UPDATE trusted_channels SET revoked_at=NULL WHERE attempt_id=?",
+                "UPDATE delegation_provisioning SET owner_epoch=1 WHERE attempt_id=?",
+                "UPDATE capacity_reservations SET connection_id='other' WHERE attempt_id=?",
+            ] {
+                db.execute_batch("SAVEPOINT inconsistent")?;
+                assert_eq!(db.execute(change, [&attempt])?, 1);
+                assert_eq!(claim(db, &next.channel_id)?, Err("session_already_continued"), "{change}");
+                db.execute_batch("ROLLBACK TO inconsistent; RELEASE inconsistent")?;
+            }
+            db.execute_batch("SAVEPOINT delivered")?;
+            event_tx(db, "t", "NATIVE_ATTEMPT_DELIVERY", json!({"attempt":attempt}))?;
+            assert_eq!(claim(db, &next.channel_id)?, Err("session_already_continued"));
+            db.execute_batch("ROLLBACK TO delivered; RELEASE delivered")?;
+            assert_eq!(claim(db, &next.channel_id)?.unwrap().session, "session");
+            assert_eq!(claim(db, &next.channel_id)?, Err("session_already_continued"));
+            Ok(())
+        }).unwrap();
+    }
+
+    #[test]
+    fn special_session_or_uncertain_predecessor_cannot_be_loaded() {
+        let (_p, s) = setup();
+        s.write(|db| {
+            let (old, new) = replacement(db)?;
+            db.execute(
+                "UPDATE trusted_channels SET revoked_at=NULL WHERE channel_id=?",
+                [&old],
+            )?;
+            assert!(claim(db, &new)?.is_err());
+            channels::revoke_tx(db, &old)?;
+            db.execute(
+                "UPDATE capacity_reservations SET state='ambiguous' WHERE state='released'",
+                [],
+            )?;
+            assert!(claim(db, &new)?.is_err());
+            db.execute(
+                "UPDATE capacity_reservations SET state='released' WHERE state='ambiguous'",
+                [],
+            )?;
+            db.execute(
+                "INSERT INTO runtime_requests VALUES ('t','key',?,'command_run','d','{}')",
+                [&old],
+            )?;
+            assert_eq!(claim(db, &new)?, Err("unresolved_effects"));
+            event_tx(
+                db,
+                "t",
+                "NATIVE_ACTIVE_STEER_CHANNEL",
+                json!({"channel_id":old}),
+            )?;
+            assert_eq!(claim(db, &new)?, Err("no_saved_session"));
+            Ok(())
+        })
+        .unwrap();
+    }
+}

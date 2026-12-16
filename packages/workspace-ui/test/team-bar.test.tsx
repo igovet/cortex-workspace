@@ -66,6 +66,53 @@ const openPlan = async () => {
   return pop;
 };
 
+type PlanReply = Awaited<ReturnType<NonNullable<WorkspacePort["readTaskPlan"]>>>;
+const planAt = (version: number, title: string): NonNullable<PlanReply> => ({
+  revision: 1, version, note: "", nodes: [{ id: "step", title, who: "general", workerId: null }],
+});
+
+it("reads one current plan before opening and shares it between the popup and timeline", async () => {
+  const state = world([]);
+  state.tasks[0].workerPlanSummary = { revision: 1, version: 12, done: 0, total: 1 };
+  const reads: string[] = [];
+  const p = await mount(state, undefined, undefined, async id => { reads.push(id); return planAt(12, "Check access"); });
+  expect(reads).toEqual(["t"]);
+  expect(document.querySelector(".ws-plan-pop-step")).toBeNull();
+
+  const streamed = structuredClone(state);
+  streamed.sessions[0].timeline.push({ id: "c2", kind: "cortex", text: "Working on the check.", streaming: true });
+  p.emit(projection("2", streamed)); await settle();
+  const pop = await openPlan();
+  expect(pop.querySelector(".ws-plan-pop-step")?.textContent).toContain("Check access");
+  [...document.querySelectorAll<HTMLButtonElement>(".timeline button")].find(b => b.textContent?.includes("Plan · 0 of 1 done"))!.click();
+  await settle();
+  expect(document.querySelector(".timeline .ws-plan-node")?.textContent).toContain("Check access");
+  expect(reads).toEqual(["t"]);
+});
+
+it("drops a parked task plan and ignores a late reply from its previous view", async () => {
+  const state = world([]);
+  state.tasks[0].workerPlanSummary = { revision: 1, version: 12, done: 0, total: 1 };
+  const replies: ((value: PlanReply) => void)[] = [];
+  const p = await mount(state, undefined, undefined, () => new Promise(resolve => replies.push(resolve)));
+  expect(replies).toHaveLength(1);
+  const taskTab = document.querySelector<HTMLButtonElement>(".ws-tab-name")!;
+  document.querySelector<HTMLButtonElement>('button[aria-label="New tab"]')!.click(); await settle();
+  const updated = structuredClone(state);
+  updated.tasks[0].workerPlanSummary!.version = 13;
+  p.emit(projection("2", updated)); await settle();
+  expect(replies).toHaveLength(1);
+
+  taskTab.click(); await settle();
+  expect(replies).toHaveLength(2);
+  const pop = await openPlan();
+  replies[0](planAt(12, "Old access check")); await settle();
+  expect(pop.textContent).toContain("Loading plan");
+  expect(pop.querySelector(".ws-plan-pop-step")).toBeNull();
+  replies[1](planAt(13, "Current access check")); await settle();
+  expect(pop.querySelector(".ws-plan-pop-step")?.textContent).toContain("Current access check");
+});
+
 it("shows the plan as a button above the composer with its progress and lists the steps with their state", async () => {
   const state = world([worker({ id: "w", status: "completed", result: { summary: "Page built", checks: [] } as never }), worker({ id: "w2", role: "backend-dev" })]);
   state.tasks[0].workerPlan = { revision: 2, note: "Page first", nodes: [

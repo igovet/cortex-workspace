@@ -42,6 +42,7 @@ const RESTART_CENSUS_FEATURE: &str = "workspace-service/restart-census";
 /// Set for the `cargo` step: a build of the service tests without the registry then fails
 /// the full `native_desktop` run instead of reporting the restart journeys as not run.
 const REQUIRE_RESTART_JOURNEYS: &str = "CORTEX_REQUIRE_RESTART_JOURNEYS";
+const LIFECYCLE_CARGO_PASSES: &str = "CORTEX_LIFECYCLE_CARGO_PASSES";
 /// The `build` step preserves the service it produced under the Cargo target directory and
 /// records its SHA-256 there, so the later `ui` step starts exactly those bytes even when
 /// another development build replaces the mutable `target/debug/workspace-service`.
@@ -757,6 +758,11 @@ fn run_steps(root: &Path, options: &Options, receipt: Option<&Path>) -> Res<i32>
     let caller_workers = std::env::var_os("VITEST_MAX_WORKERS");
     let start = Instant::now();
     let mut failed = false;
+    let reuse_lifecycle = receipt.is_none()
+        && options.only.is_empty()
+        && options.skip.is_empty()
+        && options.affected.is_none();
+    let mut lifecycle_passes = None;
     for (index, step) in selected.iter().enumerate() {
         println!(
             "Step {}: {} ({})",
@@ -795,6 +801,12 @@ fn run_steps(root: &Path, options: &Options, receipt: Option<&Path>) -> Res<i32>
             .env("CARGO_TARGET_DIR", step_target)
             .env("CORTEX_WORKSPACE_CHANNEL", "dev");
         command.env_remove("CORTEX_LIFECYCLE_EVIDENCE");
+        command.env_remove(LIFECYCLE_CARGO_PASSES);
+        if step.name == "lifecycle" {
+            if let Some(path) = &lifecycle_passes {
+                command.env(LIFECYCLE_CARGO_PASSES, path);
+            }
+        }
         if let Some(receipt) = receipt {
             // A package must not consume binaries or embedded manifest paths
             // from a mutable development checkout, even with a shared cache.
@@ -873,6 +885,15 @@ fn run_steps(root: &Path, options: &Options, receipt: Option<&Path>) -> Res<i32>
             .is_some_and(|(_, missing)| !missing.is_empty())
         {
             code = 1;
+        }
+        if reuse_lifecycle && step.name == "cargo" && code == 0 {
+            if let Some(diagnostics) = &diagnostics {
+                let path = scratch.0.join("lifecycle-cargo-passes");
+                let passes = diagnostics.lifecycle.confirmed().collect::<Vec<_>>().join("\n");
+                if fs::write(&path, passes).is_ok() {
+                    lifecycle_passes = Some(path);
+                }
+            }
         }
         // Preserve the build product for UI qualification, separate from the
         // mutable development binary at `target/debug/workspace-service`.

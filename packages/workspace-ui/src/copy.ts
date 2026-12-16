@@ -2,6 +2,9 @@
  * Words that depend on what is behind the screen. These are the production words: true of a real machine, or empty where
  * nothing needs saying. The demo entry replaces them with its own, so simulated data always says it is simulated.
  */
+export const DRAFT_SAVED = "Draft saved. Creating task…";
+export const DRAFT_CREATED = "Draft created.";
+
 /** A request has left this control; this copy never claims that it succeeded. */
 export const REQUESTING = {
   create_task: "Requesting task creation…",

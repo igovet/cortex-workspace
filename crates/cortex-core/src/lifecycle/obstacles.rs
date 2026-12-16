@@ -14,13 +14,15 @@
 //!   The runtime parks the exact failed execution node while its siblings continue.
 //!   A coordinator decision turn comes before any question to the owner.
 //! - `external_outage`: a built-in public endpoint is down or unreachable (DNS,
-//!   refused or timed-out connection, 5xx, 429). The runtime waits without model calls and
+//!   refused or timed-out connection, 5xx, 429). Execution network failures can
+//!   use a scoped coordinator decision before a wait, and an unresolved or spent
+//!   handoff returns for ordinary recovery. During a wait, the runtime
 //!   rechecks the host itself with backoff ([`BACKOFF`]; a rate limit from a host it
 //!   may not probe, or a checkout another actor keeps changing, is waited for by time
 //!   alone, [`TIMER`]); `EXTERNAL_WAIT_STARTED`,
 //!   `EXTERNAL_WAIT_RECHECKED` and `EXTERNAL_WAIT_ENDED` record it, and the parked
 //!   work resumes once a recheck succeeds.
-//! - `technical`: everything else, which continues on the strategy ladder. A
+//! - `technical`: everything else, which returns for a coordinator decision. A
 //!   failed access-related operation is first marked `coordinator_required` and
 //!   handed to the coordinator. Only a confirmed indispensable owner action can
 //!   park the task for the owner.
@@ -47,7 +49,7 @@ pub const OWNER_DECISION_STOP: &str = "owner_decision_required";
 /// repeated at 30 minutes for as long as the outage lasts.
 pub const BACKOFF: [i64; 5] = [60, 120, 300, 600, 1800];
 /// A node whose host answered again but which failed on it again this many times is
-/// no longer treated as an outage: the work itself fails (strategy ladder).
+/// no longer eligible for another automatic outage wait.
 const OUTAGE_REPEAT_LIMIT: i64 = 3;
 /// The probe kind of a wait the runtime ends by time alone: a destination it may not
 /// contact (an unlisted host that rate limits, a checkout another actor keeps
@@ -1610,14 +1612,16 @@ pub fn classify_failed_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
             continue;
         }
         let signals = node_signals(db, task, &assignment)?;
-        let worker_refusal: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=? AND type='WORKER_FAILED'
-             AND actor='runtime' AND json_extract(payload_json,'$.assignment_ref')=?
-             AND json_extract(payload_json,'$.reason')='worker_refusal')",
+        let (worker_refusal, owner_paused, worker_lost): (bool, bool, bool) = db.query_row(
+            "SELECT coalesce(max(json_extract(payload_json,'$.reason')='worker_refusal'),0),
+                    coalesce(max(json_extract(payload_json,'$.coordinator_recovery')=1 AND json_extract(payload_json,'$.failure_class')='owner_paused'),0),
+                    coalesce(max(json_extract(payload_json,'$.coordinator_recovery')=1),0)
+             FROM runtime_events WHERE task_id=? AND type='WORKER_FAILED'
+             AND actor='runtime' AND json_extract(payload_json,'$.assignment_ref')=?",
             (task, &assignment),
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
-        let mediation = if worker_refusal {
+        let mediation = if worker_refusal || worker_lost {
             None
         } else {
             super::waits::mediation::for_failed_assignment(db, task, &assignment, revision)?
@@ -1627,6 +1631,18 @@ pub fn classify_failed_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
                 TECHNICAL,
                 "worker_refusal",
                 "The worker turn was held; do not retry the blocked step.".into(),
+            )
+        } else if owner_paused {
+            Classification::new(
+                TECHNICAL,
+                "owner_paused",
+                "The owner paused this worker before it completed its assignment.".into(),
+            )
+        } else if worker_lost {
+            Classification::new(
+                TECHNICAL,
+                "worker_attempt_lost",
+                "The worker attempt ended before completing its assignment.".into(),
             )
         } else if mediation.is_some() {
             Classification::new(
@@ -1701,17 +1717,28 @@ pub fn classify_failed_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
                 ),
             );
         }
-        // One scoped choice per node and revision. Provider limits, including
-        // timer-only holds, and repeated outages keep their runtime backoff.
+        // A scoped diagnosis is available once per node and revision. A spent
+        // diagnosis returns through ordinary recovery with its outage evidence.
+        // Provider holds, including timer-only holds, retain bounded backoff.
         let diagnose_outage = found.class == EXTERNAL_OUTAGE
-            && matches!(found.rule, "network_unreachable" | "server_error")
-            && !db.query_row(
+            && matches!(found.rule, "network_unreachable" | "server_error");
+        if diagnose_outage {
+            let spent: bool = db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=?
                  AND type IN ('HANDOFF_COORDINATOR_REQUIRED','ASSIGNMENT_RETRIED')
                  AND json_extract(payload_json,'$.revision')=? AND json_extract(payload_json,'$.node')=?
                  AND (type='HANDOFF_COORDINATOR_REQUIRED' OR json_extract(payload_json,'$.handoff')=1))",
-                (task, revision, &node), |r| r.get::<_, bool>(0))?;
-        let obstacle = if diagnose_outage {
+                (task, revision, &node), |r| r.get(0))?;
+            if spent {
+                found.class = TECHNICAL;
+                found.rule = "outage_diagnosis_spent";
+                found.detail = format!(
+                    "The work failed on {} after a scoped recovery turn. The coordinator must choose the next approach.",
+                    found.host.as_deref().unwrap_or("the host")
+                );
+            }
+        }
+        let obstacle = if diagnose_outage && found.class == EXTERNAL_OUTAGE {
             found.coordinator_required = true;
             found.detail = format!(
                 "{} is unavailable. Check for an authorized alternative before waiting.",
@@ -2160,13 +2187,14 @@ fn latest_failed_review(db: &Connection, task: &str) -> CoreResult<Option<(i64, 
     let row: Option<(String, String)> = db
         .query_row(
             "WITH latest AS (
-            SELECT node_id FROM runtime_nodes
+            SELECT node_id,revision FROM runtime_nodes
             WHERE task_id=? AND revision=? AND stage='review'
             ORDER BY rowid DESC LIMIT 1
          ), group_id AS (
             SELECT json_extract(e.payload_json,'$.slice_group') AS id
             FROM runtime_events e, latest
             WHERE e.task_id=? AND e.type='REVIEW_RERUN'
+              AND json_extract(e.payload_json,'$.revision')=latest.revision
               AND json_extract(e.payload_json,'$.rerun')=latest.node_id
             ORDER BY e.id DESC LIMIT 1
          )
@@ -2174,13 +2202,15 @@ fn latest_failed_review(db: &Connection, task: &str) -> CoreResult<Option<(i64, 
          WHERE n.task_id=? AND n.revision=? AND n.stage='review'
            AND n.status='failed' AND n.assignment_ref IS NOT NULL
            AND (n.node_id=(SELECT node_id FROM latest)
-             OR (json_type((SELECT id FROM group_id))='text' AND EXISTS(
+             OR (typeof((SELECT id FROM group_id))='text' AND EXISTS(
                SELECT 1 FROM runtime_events e
                WHERE e.task_id=n.task_id AND e.type='REVIEW_RERUN'
+                 AND json_extract(e.payload_json,'$.revision')=n.revision
                  AND json_extract(e.payload_json,'$.rerun')=n.node_id
                  AND json_extract(e.payload_json,'$.slice_group')=(SELECT id FROM group_id)
                  AND e.id=(SELECT max(e2.id) FROM runtime_events e2
                    WHERE e2.task_id=e.task_id AND e2.type='REVIEW_RERUN'
+                     AND json_extract(e2.payload_json,'$.revision')=n.revision
                      AND json_extract(e2.payload_json,'$.rerun')=n.node_id
                      AND json_extract(e2.payload_json,'$.slice_group')=(SELECT id FROM group_id))
              )))
@@ -2190,150 +2220,6 @@ fn latest_failed_review(db: &Connection, task: &str) -> CoreResult<Option<(i64, 
         )
         .optional()?;
     Ok(row.map(|(node, assignment)| (revision, node, assignment)))
-}
-
-/// Retry an ordinary review when its own observation failed on the reviewed
-/// checkout and no implementation finding or outside prerequisite is outstanding.
-/// The failed observation stays in history. A fresh assignment must review the
-/// current packet before any verdict can bind.
-pub fn retry_review_diagnostic_tx(db: &Transaction<'_>, task: &str) -> CoreResult<bool> {
-    let Some((revision, node, assignment)) = latest_failed_review(db, task)? else {
-        return Ok(false);
-    };
-    let (node, assignment) = (node.as_str(), assignment.as_str());
-    if super::sprint_planning::is_plan_review(node)
-        || super::sprint_impact::is_revision_review(node)
-    {
-        return Ok(false);
-    }
-    let found = classify(&node_signals(db, task, assignment)?);
-    if super::review::checkout_drift_tx(db, task, assignment)?.is_some() || found.class != TECHNICAL
-    {
-        return Ok(false);
-    }
-    let previous: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=? AND type='ASSIGNMENT_RETRIED'
-          AND json_extract(payload_json,'$.revision')=?
-          AND json_extract(payload_json,'$.reason')='review_diagnostic_failed')",
-        (task, revision),
-        |r| r.get(0),
-    )?;
-    if previous {
-        return Ok(false);
-    }
-    let raw: Option<String> = db.query_row(
-        "SELECT result_json FROM runtime_nodes WHERE task_id=? AND revision=? AND node_id=?
-         AND assignment_ref=? AND stage='review' AND status='failed'",
-        (task, revision, node, assignment),
-        |r| r.get(0),
-    )?;
-    let Some(raw) = raw else { return Ok(false) };
-    let result: Value = serde_json::from_str(&raw)?;
-    if result["verdict"] != "INCOMPLETE"
-        || result["findings"]
-            .as_array()
-            .is_some_and(|items| !items.is_empty())
-        || !result["not_covered"].as_array().is_some_and(|items| {
-            !items.is_empty()
-                && items.iter().all(|item| {
-                    matches!(
-                        item["blocker"].as_str(),
-                        Some("missing_access" | "tool_unavailable")
-                    )
-                })
-        })
-    {
-        return Ok(false);
-    }
-    let failures: Vec<_> = result["checks"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|check| check["outcome"] == "failed" && !super::worker_checks::resolved(check))
-        .collect();
-    let [check] = failures.as_slice() else {
-        return Ok(false);
-    };
-    let Some(reference) = check["tool_call_ref"].as_str().filter(|id| !id.is_empty()) else {
-        return Ok(false);
-    };
-    let Some(digest) = result["project_digest"].as_str().filter(|d| d.len() == 64) else {
-        return Ok(false);
-    };
-    let Some(review_digest) = result["review_digest"].as_str().filter(|d| d.len() == 64) else {
-        return Ok(false);
-    };
-    // The failed result was submitted against its original input binding. If it
-    // reported a blocked required file, changing a diagnostic will not substitute
-    // for that file's coverage.
-    let unchanged: bool = db.query_row(
-        "SELECT coalesce(count(*)>0 AND min(json_extract(payload_json,'$.revision_digest'))=?3
-          AND max(json_extract(payload_json,'$.revision_digest'))=?3,0)
-         FROM runtime_events WHERE task_id=?1 AND type='REVIEW_STARTED'
-          AND json_extract(payload_json,'$.assignment_ref')=?2",
-        (task, assignment, review_digest),
-        |r| r.get(0),
-    )?;
-    let packet_repairable: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM runtime_events e
-         WHERE e.id=(SELECT max(id) FROM runtime_events WHERE task_id=?1 AND type='REVIEW_PACKET'
-          AND json_extract(payload_json,'$.assignment_ref')=?2)
-         AND NOT EXISTS(SELECT 1 FROM json_each(e.payload_json,'$.packet.changed_files.files') f,
-            json_each(?3,'$.not_covered') g WHERE json_extract(f.value,'$.required')=1
-            AND json_extract(f.value,'$.path')=json_extract(g.value,'$.item')))",
-        (task, assignment, &raw),
-        |r| r.get(0),
-    )?;
-    if !unchanged || !packet_repairable || check["evidence_strength"] != "verified" {
-        return Ok(false);
-    }
-    let receipts = db
-        .prepare(
-            "SELECT r.result_json FROM runtime_requests r JOIN trusted_channels c
-           ON c.channel_id=r.actor AND c.task_id=r.task_id
-         JOIN delegation_provisioning p ON p.task_id=c.task_id AND p.attempt_id=c.attempt_id
-         WHERE r.task_id=? AND p.idempotency_key=? AND r.operation='command_run'
-           AND json_extract(r.result_json,'$.tool_call_ref')=? LIMIT 2",
-        )?
-        .query_map((task, assignment, reference), |r| r.get::<_, String>(0))?
-        .collect::<Result<Vec<_>, _>>()?;
-    let [receipt] = receipts.as_slice() else {
-        return Ok(false);
-    };
-    let receipt: Value = serde_json::from_str(receipt)?;
-    let argv: Vec<String> = serde_json::from_value(receipt["argv"].clone()).unwrap_or_default();
-    if receipt["revision_digest"] != digest
-        || receipt["profile"] != "read_only"
-        || !receipt["exit_code"].as_i64().is_some_and(|code| code != 0)
-        || receipt["complete"] != true
-        || !super::completion::diagnostic_command(&argv)
-        || receipt["output_truncated"] != false
-        || !receipt["failure"].is_null()
-    {
-        return Ok(false);
-    }
-    let failed = Failed {
-        node: node.into(),
-        assignment: assignment.into(),
-        class: TECHNICAL.into(),
-        obstacle: None,
-    };
-    if !retry_failed_tx(
-        db,
-        task,
-        &failed,
-        None,
-        json!({
-            "reason":"review_diagnostic_failed","previous_check":reference
-        }),
-    )? {
-        return Ok(false);
-    }
-    db.execute(
-        "UPDATE runtime_nodes SET objective=objective||? WHERE task_id=? AND revision=? AND node_id=?",
-        ("\nThe previous review ended after a diagnostic command failed. Start with the current review packet and obtain the missing evidence with a different approach, such as direct project reads or narrow read-only searches over relevant project paths. Keep private runtime paths out of searches. Complete independent review against the accepted goal and report remaining evidence gaps.", task, revision, node),
-    )?;
-    Ok(true)
 }
 
 /// A failed node of the current revision with its classification.
@@ -2764,8 +2650,24 @@ pub fn classify_stop(
                     };
                     let found =
                         settle_repeats_tx(db, task, classify(&signals), review.as_deref(), None)?;
-                    return Ok((found.require_access_diagnosis(), review));
+                    let mut found = found.require_access_diagnosis();
+                    if kind == "missing_access" && found.class == TECHNICAL {
+                        found.coordinator_required = true;
+                    }
+                    return Ok((found, review));
                 }
+            }
+            if let Some(gap) = blocked.iter().find(|gap| {
+                gap["blocker"] == "tool_unavailable"
+                    && gap.get("private_handoff_excluded").is_none()
+            }) {
+                let mut found = Classification::new(
+                    TECHNICAL,
+                    "review_evidence_missing",
+                    clip(gap["item"].as_str().unwrap_or_default(), DETAIL_CHARS),
+                );
+                found.coordinator_required = true;
+                return Ok((found, review));
             }
             if let Some((item, answer)) = answered {
                 return Ok((
@@ -2812,9 +2714,24 @@ pub fn classify_stop(
                     Ok((c, Some(node)))
                 }
                 Some((node, assignment)) => {
-                    let found = classify(&node_signals(db, task, &assignment)?);
-                    let found = settle_repeats_tx(db, task, found, Some(&node), Some(&assignment))?;
-                    Ok((found.require_access_diagnosis(), Some(node)))
+                    let signals = node_signals(db, task, &assignment)?;
+                    let found = settle_repeats_tx(
+                        db,
+                        task,
+                        classify(&signals),
+                        Some(&node),
+                        Some(&assignment),
+                    )?;
+                    let mut found = found.require_access_diagnosis();
+                    if found.class == TECHNICAL
+                        && matches!(
+                            signals.blocker_kind.as_deref(),
+                            Some("tool_unavailable" | "missing_access")
+                        )
+                    {
+                        found.coordinator_required = true;
+                    }
+                    Ok((found, Some(node)))
                 }
                 None => Ok(technical()),
             }

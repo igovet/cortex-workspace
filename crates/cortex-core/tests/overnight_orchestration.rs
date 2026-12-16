@@ -452,7 +452,6 @@ fn overnight_tasks_preserve_independent_work_during_question_session_loss_and_ve
             )
         })
         .unwrap();
-    // Inject a retry observation time so the deadline elapses without a sleep.
     let now = (chrono::Utc::now().timestamp() - 10) as f64;
     let retry_observation = |process| retry::RetryObservation {
         assignment: &stale,
@@ -496,11 +495,40 @@ fn overnight_tasks_preserve_independent_work_during_question_session_loss_and_ve
             )
         })
         .unwrap();
+    assert!(claims(&store, "verification", &verifier).is_empty());
+    store
+        .write(|db| {
+            assert!(domain::return_to_coordinator_tx(
+                db,
+                "verification",
+                "worker_attempt_lost"
+            )?);
+            Ok(())
+        })
+        .unwrap();
+    TaskMachine::new(&store)
+        .transition(
+            "verification",
+            &verifier,
+            "recover-planning",
+            TaskState::Planning,
+            None,
+            &FoundationGuards,
+        )
+        .unwrap();
+    store.write(|db| {
+        plan::accept_tx(db, "verification", "coordinator", "recovery-plan", &with_goal(&json!({
+            "tasks": [{"id":"inspect","role":"backend-dev","objective":"Inspect current verification evidence after the lost worker",
+                "scope":["verify.txt"],"dependencies":[],"read_only":true}],
+            "verification":[CHECK]
+        })))?;
+        completion::execution_baseline_tx(db, "verification", &measured)
+    }).unwrap();
     let replacement = only_claim(&store, "verification", &verifier);
     assert_ne!(replacement, stale);
     let replacement_worker = connect(&store, "verification", &verifier, &replacement);
     eprintln!(
-        "Unconfirmed exit to replacement connection {:?} (retry deadline injected)",
+        "Unconfirmed exit to coordinator-approved connection {:?}",
         recovery_started.elapsed()
     );
     let verification_report = report(
@@ -595,7 +623,7 @@ fn overnight_tasks_preserve_independent_work_during_question_session_loss_and_ve
     );
     let retries = event_count(&store, "verification", "ASSIGNMENT_RETRIED");
     let reruns = event_count(&store, "verification", "VERIFICATION_RERUN");
-    assert_eq!((retries, reruns), (1, 1));
+    assert_eq!((retries, reruns), (0, 1));
     eprintln!(
         "Worker retries {retries}, verification reruns {reruns}, check start to failure record {:?}",
         rerun_started.elapsed()
@@ -631,14 +659,14 @@ fn overnight_tasks_preserve_independent_work_during_question_session_loss_and_ve
             .collect::<Result<std::collections::BTreeSet<_>, _>>()?;
         assert_eq!(reports, [peer_report, foreign_report, writer_report, verification_report].into_iter().collect());
         let mut events = db.prepare("SELECT task_id,type,created_at FROM runtime_events WHERE type IN
-            ('TASK_SCHEDULING_WAIT_STALE','WORKER_WRITE_SCOPE_YIELDED','WORKER_WRITE_SCOPE_RECLAIMED','WORKER_COMPLETED','REVIEW_WORKTREE_SELECTED','ASSIGNMENT_RETRIED','VERIFICATION_RERUN','VERIFICATION_FAILED') ORDER BY id")?;
+            ('TASK_SCHEDULING_WAIT_STALE','WORKER_WRITE_SCOPE_YIELDED','WORKER_WRITE_SCOPE_RECLAIMED','WORKER_COMPLETED','REVIEW_WORKTREE_SELECTED','WORKER_FAILED','RETURNED_TO_COORDINATOR','VERIFICATION_RERUN','VERIFICATION_FAILED') ORDER BY id")?;
         let timeline = events.query_map([], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?)))?
             .collect::<Result<Vec<_>, _>>()?;
         assert!(timeline.iter().all(|(_,_,time)| chrono::DateTime::parse_from_rfc3339(time).is_ok()));
         for (task, expected) in [
             ("writer", &["WORKER_WRITE_SCOPE_YIELDED", "WORKER_WRITE_SCOPE_RECLAIMED", "WORKER_COMPLETED", "REVIEW_WORKTREE_SELECTED"][..]),
             ("peer", &["TASK_SCHEDULING_WAIT_STALE", "WORKER_COMPLETED", "WORKER_COMPLETED"][..]),
-            ("verification", &["ASSIGNMENT_RETRIED", "WORKER_COMPLETED", "VERIFICATION_RERUN", "VERIFICATION_FAILED"][..]),
+            ("verification", &["WORKER_FAILED", "RETURNED_TO_COORDINATOR", "WORKER_COMPLETED", "VERIFICATION_RERUN", "VERIFICATION_FAILED"][..]),
         ] {
             let observed: Vec<_> = timeline.iter().filter(|(id, _, _)| id == task)
                 .map(|(_, kind, _)| kind.as_str()).collect();

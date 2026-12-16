@@ -66,14 +66,16 @@ pub fn calls(db: &Connection, session: &str, u: &Value) -> Vec<Value> {
     if !is_script(u) {
         return Vec::new();
     }
-    let parsed = super::code_mode_calls_for_update(u);
     let terminal = matches!(field(u, "status"), Some("completed" | "failed"));
     // A display read must never fail because the runtime tables are absent or unreadable.
     let linked = field(u, "toolCallId")
         .and_then(|call| linked(db, session, call, terminal).ok())
         .unwrap_or_default();
-    let mut out = linked;
-    for call in parsed {
+    merge_calls(u, linked)
+}
+
+pub(super) fn merge_calls(u: &Value, mut out: Vec<Value>) -> Vec<Value> {
+    for call in super::code_mode_calls_for_update(u) {
         let tool = call["tool"].as_str().unwrap_or("");
         if RECORDED.contains(&tool)
             && call.get("server").is_none()
@@ -162,47 +164,55 @@ fn linked(db: &Connection, session: &str, call: &str, terminal: bool) -> CoreRes
     let mut out: Vec<Value> = vec![];
     for (kind, payload) in rows {
         let p: Value = serde_json::from_str(&payload).unwrap_or(Value::Null);
-        let entry = match kind.as_str() {
-            "NATIVE_COMMAND_STARTED" => {
-                let argv = match p["argv"].as_array() {
-                    Some(a) => Some(a.clone()),
-                    None => field(&p, "ref").and_then(|r| finished_argv(db, &task, r)),
-                };
-                let mut e = json!({"tool":"command_run","source":"linked"});
-                if let Some(reference) =
-                    field(&p, "ref").filter(|r| r.starts_with("native-command:") && r.len() <= 256)
-                {
-                    e["toolCallRef"] = json!(reference);
-                }
-                if let Some(text) = argv.and_then(|a| argv_text(&a)) {
-                    e["command"] = json!(clip(&text));
-                }
-                e
-            }
-            "REPORT_PAGE_READ" => {
-                let mut e = json!({"tool":"read_report","source":"linked"});
-                if let Some(id) = field(&p, "report_id") {
-                    e["ref"] = json!(clip(id));
-                }
-                e
-            }
-            _ => {
-                let tool = match field(&p, "operation") {
-                    Some(t @ ("project_write" | "project_edit")) => t,
-                    _ => "project_write",
-                };
-                let mut e = json!({"tool":tool,"source":"linked"});
-                if let Some(path) = field(&p, "path") {
-                    e["path"] = json!(clip(path));
-                }
-                e
-            }
-        };
+        let entry = linked_entry(&kind, &p, |reference| finished_argv(db, &task, reference));
         if out.last() != Some(&entry) {
             out.push(entry);
         }
     }
     Ok(out)
+}
+
+pub(super) fn linked_entry(
+    kind: &str,
+    p: &Value,
+    finished_argv: impl FnOnce(&str) -> Option<Vec<Value>>,
+) -> Value {
+    match kind {
+        "NATIVE_COMMAND_STARTED" => {
+            let argv = match p["argv"].as_array() {
+                Some(a) => Some(a.clone()),
+                None => field(p, "ref").and_then(|r| finished_argv(r)),
+            };
+            let mut e = json!({"tool":"command_run","source":"linked"});
+            if let Some(reference) =
+                field(p, "ref").filter(|r| r.starts_with("native-command:") && r.len() <= 256)
+            {
+                e["toolCallRef"] = json!(reference);
+            }
+            if let Some(text) = argv.and_then(|a| argv_text(&a)) {
+                e["command"] = json!(clip(&text));
+            }
+            e
+        }
+        "REPORT_PAGE_READ" => {
+            let mut e = json!({"tool":"read_report","source":"linked"});
+            if let Some(id) = field(p, "report_id") {
+                e["ref"] = json!(clip(id));
+            }
+            e
+        }
+        _ => {
+            let tool = match field(p, "operation") {
+                Some(t @ ("project_write" | "project_edit")) => t,
+                _ => "project_write",
+            };
+            let mut e = json!({"tool":tool,"source":"linked"});
+            if let Some(path) = field(p, "path") {
+                e["path"] = json!(clip(path));
+            }
+            e
+        }
+    }
 }
 
 /// The argv a finished command receipt retained, for a start event that did not carry it.

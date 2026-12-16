@@ -5,7 +5,7 @@
 //! the already durable command.
 use super::{CoreError, CoreResult, Deferred, Store, StoreExecutor};
 use crate::store::owner_commands;
-use rusqlite::{functions::FunctionFlags, OptionalExtension};
+use rusqlite::functions::FunctionFlags;
 use std::{
     collections::{HashMap, HashSet},
     sync::{
@@ -15,7 +15,7 @@ use std::{
 };
 
 #[derive(Default)]
-pub(super) struct Gate {
+pub(in crate::store) struct Gate {
     open: AtomicBool,
     window: RwLock<Option<Window>>,
     closed: tokio::sync::Notify,
@@ -23,6 +23,7 @@ pub(super) struct Gate {
 }
 #[derive(Default)]
 struct Window {
+    drafts_only: bool,
     touched: HashSet<String>,
     sealed: bool,
     claims: Mutex<HashSet<Option<String>>>,
@@ -30,6 +31,69 @@ struct Window {
 }
 
 impl Gate {
+    // Called at the draft's FIFO position, with the workspace scheduler lease.
+    // If the shared file lock is busy, commit the request before waiting for
+    // materialization. Later drafts may join, but no prompt or ordered command
+    // can cross this boundary. The first request owns sequence number zero.
+    pub(super) fn ordered_draft(
+        &self,
+        store: &Store,
+        closing: &AtomicBool,
+        job: super::Job,
+    ) -> CoreResult<()> {
+        use crate::store::locks::AccessLock;
+        use std::time::Duration;
+        let path = store.key().directory().join(".file-state.lock");
+        let available = || match AccessLock::acquire(&path, false, true, Duration::ZERO) {
+            Ok(_) => Ok(true),
+            Err(error) if error.code() == "busy" => Ok(false),
+            Err(error) => Err(error),
+        };
+        if store.file_state.is_none() {
+            job(Ok(store));
+            return Ok(());
+        }
+        // A successful lock probe cannot reserve the next Store transaction.
+        // Persist first so contention starting at any point keeps the receipt.
+        let published = std::cell::Cell::new(false);
+        self.during_window(
+            store,
+            None,
+            |window| {
+                owner_commands::claimed(
+                    store,
+                    None,
+                    0,
+                    |s| {
+                        job(Ok(s));
+                        Ok(())
+                    },
+                    || published.set(true),
+                )?;
+                if !published.get() {
+                    return Ok(());
+                }
+                window
+                    .claims
+                    .get_mut()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(None);
+                window.sequence.store(1, Ordering::Relaxed);
+                window.drafts_only = true;
+                Ok(())
+            },
+            || {
+                while published.get() && !available()? {
+                    if closing.load(Ordering::Acquire) {
+                        return Err(CoreError::Refused("storage_executor_closed"));
+                    }
+                    std::thread::sleep(super::DEFER_WINDOW);
+                }
+                Ok(())
+            },
+        )
+    }
+
     // Called only for a standalone history batch once this task's last
     // dispatched row has settled. Any later rows still have display tickets,
     // which admit() checks before reserving a prompt.
@@ -71,7 +135,14 @@ impl Gate {
             {
                 return Some(false);
             }
-            let display = matches!(row.history, Some(super::history::Job::Display(..)));
+            let display = matches!(
+                row.history,
+                Some(
+                    super::history::Job::Display(..)
+                        | super::history::Job::Prepared(..)
+                        | super::history::Job::File(..)
+                )
+            );
             if let Some(remaining) = selected.get_mut(task) {
                 if *remaining == 0 || !display {
                     return Some(false);
@@ -104,10 +175,24 @@ impl Gate {
     }
 
     pub(super) fn install(self: &Arc<Self>, store: &Store) -> CoreResult<()> {
-        let db = store
+        let _access = store.access()?;
+        let slot = store
             .connection
             .lock()
             .map_err(|_| CoreError::Refused("storage_unavailable"))?;
+        if let Some(db) = slot.as_ref() {
+            return self.install_sql(db);
+        }
+        store
+            .owner_gate
+            .set(self.clone())
+            .map_err(|_| CoreError::Refused("storage_unavailable"))
+    }
+
+    pub(in crate::store) fn install_sql(
+        self: &Arc<Self>,
+        db: &rusqlite::Connection,
+    ) -> CoreResult<()> {
         let gate = self.clone();
         db.create_scalar_function(
             "cortex_owner_touch",
@@ -200,6 +285,16 @@ impl Gate {
         display: Option<HashSet<String>>,
         body: impl FnOnce() -> CoreResult<T>,
     ) -> CoreResult<T> {
+        self.during_window(store, display, |_| Ok(()), body)
+    }
+
+    fn during_window<T>(
+        &self,
+        store: &Store,
+        display: Option<HashSet<String>>,
+        prepare: impl FnOnce(&mut Window) -> CoreResult<()>,
+        body: impl FnOnce() -> CoreResult<T>,
+    ) -> CoreResult<T> {
         struct Close<'a>(&'a Gate);
         impl Drop for Close<'_> {
             fn drop(&mut self) {
@@ -214,12 +309,15 @@ impl Gate {
             }
         }
         let _close = Close(self);
-        *self.window.write().unwrap_or_else(|e| e.into_inner()) = Some(Window {
+        let mut active = self.window.write().unwrap_or_else(|e| e.into_inner());
+        let window = active.insert(Window {
             touched: display.unwrap_or_default(),
             ..Window::default()
         });
         self.open.store(true, Ordering::Release);
-        let result = body();
+        let prepared = prepare(window);
+        drop(active);
+        let result = prepared.and_then(|()| body());
         self.open.store(false, Ordering::Release);
         let window = self
             .window
@@ -333,24 +431,20 @@ fn admit<T, F: FnOnce(&Store) -> CoreResult<T>>(
 ) -> CoreResult<Result<T, F>> {
     let gate = &deferred.admission;
     let active = gate.window.read().unwrap_or_else(|e| e.into_inner());
-    let Some(window) = active
-        .as_ref()
-        .filter(|w| !w.sealed && !w.touched.is_empty() && gate.open.load(Ordering::Acquire))
-    else {
+    let Some(window) = active.as_ref().filter(|w| {
+        !w.sealed
+            && gate.open.load(Ordering::Acquire)
+            && if w.drafts_only {
+                execution.is_none()
+            } else {
+                !w.touched.is_empty()
+            }
+    }) else {
         return Ok(Err(body));
     };
     let _access = store.access()?;
     let task = if let Some(execution) = execution {
-        let Some(task) = store.read(|db| {
-            Ok(db
-                .query_row(
-                    "SELECT runtime_task_id FROM workspace_executions WHERE execution_id=?",
-                    [execution],
-                    |r| r.get::<_, String>(0),
-                )
-                .optional()?)
-        })?
-        else {
+        let Some(task) = store.prompt_target(&execution)? else {
             return Ok(Err(body));
         };
         if window.touched.contains(&task) {

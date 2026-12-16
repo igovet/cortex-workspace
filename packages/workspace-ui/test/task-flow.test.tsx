@@ -197,7 +197,7 @@ function planning(options: { decisions: ReturnType<typeof wireDecision>[]; plan?
       const { op } = message as { op: string };
       if (op === "repo.snapshot") return { ok: true, result: null };
       // Every read builds new objects, and the machine's own stamp moves, as on the real service.
-      if (op === "product.read") return { ok: true, result: structuredClone({ tasks: { "task-1": { planning: true } }, sprints: [held.sprint], messages: [] }) };
+      if (op === "product.read" || op === "product.board") return { ok: true, result: structuredClone({ tasks: { "task-1": { planning: true } }, sprints: [held.sprint], messages: [] }) };
       if (op === "workers") return { ok: true, result: [] };
       if (op === "overview") return { ok: true, result: { name: `Desk`, retentionDays: 30, autoArchiveDays: 7, worktreeRoot: "~/t", version: "1", diskMb: ++tick.at, storage: [], cleanup: null, diagnostics: null } };
       if (op === "config.read") return { ok: true, result: { config, connections: [], tokens: {}, usage: [] } };
@@ -548,6 +548,19 @@ describe("the runtime's feed as a conversation", () => {
     ]);
   });
 
+  it("shows an engine-confirmed coordinator recovery notice in the recorded task language", () => {
+    const notice = "Движок не нашёл предыдущую сессию координатора. Cortex открыл новую сессию и продолжает работу по сохранённому состоянию задачи.";
+    expect(entries([
+      row(1, "assistant", "Уточняю оставшиеся шаги."),
+      row(2, "system", notice, { reason: "coordinator_session_recovered" }),
+      row(3, "assistant", "Продолжаю проверку."),
+    ])).toMatchObject([
+      { kind: "cortex", text: "Уточняю оставшиеся шаги." },
+      { kind: "line", text: notice, rule: false },
+      { kind: "cortex", text: "Продолжаю проверку." },
+    ]);
+  });
+
   it("never shows a display update or a machine identifier", () => {
     const text = JSON.stringify(entries([
       row(1, "tool", "mcp__cortex__project_read · pending", { toolStatus: "pending" }),
@@ -750,6 +763,40 @@ it("labels creation in its composer until the real reply arrives", async () => {
   expect(field.value).toBe("Make a new task");
   expect(document.body.textContent).toContain("Task creation refused.");
   expect(s.commands).toHaveLength(1);
+});
+
+it("reports a saved draft before the matching task is materialized", async () => {
+  const s = everything();
+  await mount(s.port, BOARD);
+  s.emit(projection("1", world([task("a")])));
+  await settled();
+  $(".quick")!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+  await settled();
+  write($<HTMLTextAreaElement>('textarea[aria-label="Describe the task"]')!, "Make a new task");
+  button("Save draft").click();
+  const request = s.commands.at(-1)!;
+  expect($("[data-draft-save]")).toBeNull();
+  s.receipt(true, "new-draft");
+  await settled();
+  const saved = () => $<HTMLElement>("[data-draft-save]")!;
+  expect(saved().dataset.requestId).toBe(request.requestId);
+  expect(saved().dataset.taskId).toBe("new-draft");
+  expect(saved().dataset.draftSave).toBe("saved");
+  const card = () => $('.card[data-task="new-draft"]');
+  expect(card()).toBeNull();
+
+  s.emit(projection("2", world([task("a"), task("new-draft", { draftPending: true })])));
+  await settled();
+  expect(saved().dataset.draftSave).toBe("saved");
+  expect(card()?.querySelector(".card-s")?.textContent).toContain("Draft saved. Creating task…");
+  expect(card()?.querySelector(".card-a button")?.getAttribute("aria-disabled")).toBe("true");
+
+  s.emit(projection("3", world([task("a"), task("new-draft")])));
+  await settled();
+  expect(saved().dataset.draftSave).toBe("created");
+  expect(saved().textContent).toContain("Draft created.");
+  expect(card()?.querySelector(".card-s")?.textContent).toContain("Draft, ready to start");
+  expect(card()?.querySelector(".card-a button")?.getAttribute("aria-disabled")).toBeNull();
 });
 
 describe("the one loading system", () => {

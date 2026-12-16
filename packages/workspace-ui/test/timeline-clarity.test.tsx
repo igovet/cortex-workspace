@@ -357,12 +357,16 @@ it("shows a reported failure with its summary, report and checks, and a one-line
   expect(card.querySelector(".rcard-b")?.textContent).toContain("The documentation update remains incomplete.");
   expect(card.textContent).toContain("docs check");
   expect(card.textContent).not.toContain("reported no result");
-  for(const [ended,text] of [["stopped_by_owner","You stopped this worker"],["cancelled_by_coordinator","The coordinator cancelled this worker"],["worker_lost","This worker was lost"],[undefined,"This worker reported no result."]] as const){
+  for(const [ended,text] of [["stopped_by_owner","You stopped this worker"],["cancelled_by_coordinator","The coordinator cancelled this worker"],["worker_lost","Cortex scheduled another attempt."],[undefined,"This worker reported no result."]] as const){
     document.body.innerHTML="";
     const s=withTask(emptyWorkspace(),"Feed task");
     s.tasks[0].status="review"; s.workers=[feedWorker({status:"failed",result:null,endedReason:ended})];
     await mount(`/m/${LOCAL_MACHINE_ID}/t/t/workers/w`,s);
     expect(document.querySelector(".ws-worker-result .rcard-b")?.textContent).toContain(text);
+    if (ended === "worker_lost") {
+      expect(document.querySelector(".ws-worker-result .rcard-h")?.textContent).toContain("Attempt interrupted");
+      expect(document.querySelector(".ws-worker-result")?.textContent).not.toContain("service restarted");
+    }
   }
 });
 

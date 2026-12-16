@@ -3,6 +3,9 @@ use rusqlite::{Connection, OptionalExtension};
 use std::collections::BTreeSet;
 pub const APPLICATION_ID: i64 = 1129467218;
 pub const FORMAT: i64 = 12;
+/// Format 14: one durable database with the history rows in a durable,
+/// append-only `history.index` file (see `history_files`).
+pub const DURABLE: i64 = 14;
 pub const SQL: &str = include_str!("schema.sql");
 // A native task may have a verified linked checkout as its project_root.
 // This is store membership, not Workspace registration or actor authority.
@@ -31,7 +34,11 @@ pub const LARGE_OUTPUT_BLOCKS: &str = "CREATE TABLE IF NOT EXISTS large_output_b
 ) WITHOUT ROWID;";
 pub fn tables(db: &Connection) -> CoreResult<BTreeSet<String>> {
     Ok(db
-        .prepare("SELECT name FROM sqlite_master WHERE type='table'")?
+        // Format 14's file-backed history views stand in for those tables.
+        .prepare(
+            "SELECT name FROM sqlite_master WHERE type='table'
+             OR (type='view' AND name IN ('host_transcript','host_updates'))",
+        )?
         .query_map([], |r| r.get(0))?
         .collect::<Result<_, _>>()?)
 }
@@ -118,6 +125,9 @@ pub fn validate_header(db: &Connection, initialize: bool) -> CoreResult<i64> {
         // A damaged version field must never cause the legacy installer to
         // create empty domain tables beside a committed file generation.
         11 | FORMAT if !db.table_exists(Some("main"), "file_state_marker")? => (),
+        DURABLE
+            if !db.table_exists(Some("main"), "file_state_marker")?
+                && db.table_exists(Some("main"), "history_roots")? => {}
         _ => return refuse("unsupported_storage"),
     }
     Ok(version)
@@ -204,6 +214,20 @@ pub(super) fn is_empty_store(db: &Connection) -> CoreResult<bool> {
         Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
     })? {
         let (name, kind) = table?;
+        // Format 14's file-backed history: empty exactly when every root is 0.
+        if kind == "view" && matches!(name.as_str(), "host_transcript" | "host_updates") {
+            continue;
+        }
+        if name == "history_roots" {
+            if db
+                .query_row("SELECT 1 FROM history_roots WHERE root<>0 LIMIT 1", [], |_| Ok(()))
+                .optional()?
+                .is_some()
+            {
+                return Ok(false);
+            }
+            continue;
+        }
         // Do not execute views or virtual tables just to classify an empty store.
         if kind != "table" {
             return Ok(false);
@@ -281,7 +305,23 @@ pub fn install(db: &Connection) -> CoreResult<()> {
         }
         db.execute_batch(&format!("DROP TRIGGER {name};"))?;
     }
-    db.execute_batch(SQL)?;
+    // In format 14 the history rows are file-backed views; SQLite cannot
+    // index a view, and the file index provides those access paths.
+    let durable = db.table_exists(Some("main"), "history_roots")?;
+    let history_free = |sql: &str| -> String {
+        sql.lines()
+            .filter(|line| {
+                !(line.trim_start().starts_with("CREATE INDEX")
+                    && (line.contains(" ON host_transcript(") || line.contains(" ON host_updates(")))
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    if durable {
+        db.execute_batch(&history_free(SQL))?;
+    } else {
+        db.execute_batch(SQL)?;
+    }
     super::open_commands::install(db)?;
     db.execute_batch(CHECKOUT_ROOTS)?;
     db.execute_batch(crate::workspace::worktrees::SCHEMA)?;
@@ -343,7 +383,11 @@ pub fn install(db: &Connection) -> CoreResult<()> {
         (phase LIKE 'worker_publish:%' OR (phase LIKE 'worker_start:%' AND attempt_id IN
         (SELECT attempt_id FROM attempt_process_registry WHERE terminated_at IS NOT NULL AND termination_reason IS NOT 'timeout_alive')))",[])?;
     legacy_requirements(db)?;
-    db.execute_batch(READ_INDEXES)?;
+    if durable {
+        db.execute_batch(&history_free(READ_INDEXES))?;
+    } else {
+        db.execute_batch(READ_INDEXES)?;
+    }
     // Rebuildable read-side projections. They are never authority and are
     // intentionally absent from immutable/read-only opens.
     db.execute_batch(crate::read_model::SQL)?;
@@ -360,8 +404,9 @@ pub fn install(db: &Connection) -> CoreResult<()> {
     if current("application_id")? != APPLICATION_ID {
         db.pragma_update(None, "application_id", APPLICATION_ID)?;
     }
-    if current("user_version")? != FORMAT {
-        db.pragma_update(None, "user_version", FORMAT)?;
+    let format = if durable { DURABLE } else { FORMAT };
+    if current("user_version")? != format {
+        db.pragma_update(None, "user_version", format)?;
     }
     Ok(())
 }

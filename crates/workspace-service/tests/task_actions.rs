@@ -3831,6 +3831,8 @@ async fn paused_external_close_waits_for_exact_worker_and_keeps_git_and_queue_sa
         cortex_core::lifecycle::event_tx(db, "r1", "TASK_CREATED", json!({"execution_host":"rust"}))?;
         db.execute("INSERT INTO delegation_provisioning(idempotency_key,task_id,assignment_id,attempt_id,role_id,step,status,owner_epoch,created_at,updated_at)
             VALUES ('work-key','r1','worker-fixture','attempt-fixture','backend-dev','ready','active',1,'now','now')", [])?;
+        db.execute("INSERT INTO capacity_reservations VALUES
+            ('slot','connection','r1','worker-fixture','attempt-fixture','worker','reserved','now','now',NULL)", [])?;
         Ok(())
     }).unwrap();
     let board = || {
@@ -3877,12 +3879,44 @@ async fn paused_external_close_waits_for_exact_worker_and_keeps_git_and_queue_sa
     assert_eq!(pending["code"], "external_stop_pending", "{pending}");
     assert_eq!(read_saved(), product);
 
+    // Settlement alone must refresh the paused card without a new runtime event
+    // or a board read. The task state and its last confirmation stay unchanged.
+    let mut events = f.service.subscribe();
     store.write(|db| {
         db.execute("UPDATE delegation_provisioning SET status='terminated' WHERE idempotency_key='work-key'", [])?;
+        db.execute("UPDATE capacity_reservations SET state='released' WHERE reservation_id='slot'", [])?;
         db.execute("INSERT INTO runtime_requests VALUES ('r1','unknown','owner','outside_command','digest','{}')", [])?;
         Ok(())
     }).unwrap();
+    let pushed = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let event = events.recv().await.unwrap();
+            if event["type"] != "native_delta" {
+                continue;
+            }
+            for change in event["batch"]["changes"].as_array().unwrap() {
+                if change["id"] == "t1" && change["baseVersion"] == ambiguous["version"] {
+                    assert!(event["taskChanges"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|scope| { scope["taskId"] == "t1" && scope["card"] == true }));
+                    return change["operation"]["data"]["data"].clone();
+                }
+            }
+        }
+    })
+    .await
+    .expect("missing paused task settlement delta");
+    assert_eq!(pushed["runtimeState"], "PAUSED");
+    assert_eq!(pushed["lastConfirmedAt"], ambiguous["lastConfirmedAt"]);
+    assert!(pushed["waitReason"].is_null());
+    assert!(!pushed["warnings"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("external_close_waiting_for_exit")));
     let settled = task_wire().await;
+    assert_eq!(pushed["version"], settled["version"]);
     let declined = f.call(request(settled["version"].clone())).await;
     assert_eq!(
         declined["code"], "native_outside_outcome_unknown",

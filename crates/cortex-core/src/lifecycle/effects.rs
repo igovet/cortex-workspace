@@ -24,6 +24,8 @@ pub enum Purpose {
     Audit,
     /// A stall handoff requires fenced effects and known command outcomes.
     Delivery,
+    /// Early dispatch after an accepted plan retains strictly bound historical commands.
+    AcceptedPlanHandoff { before: i64 },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -105,7 +107,7 @@ impl Assessment {
             Purpose::Boot => self.execution == Execution::Pending,
             Purpose::CommandSettlement => self.command && self.execution != Execution::Settled,
             Purpose::Replay => self.outcome != ActionDecision::Known,
-            Purpose::Delivery => {
+            Purpose::Delivery | Purpose::AcceptedPlanHandoff { .. } => {
                 self.execution == Execution::Pending
                     || self.command && self.outcome != ActionDecision::Known
             }
@@ -188,7 +190,9 @@ fn scan(
         }
         let before = match purpose {
             Purpose::Recovery => Some(i64::MAX),
-            Purpose::Completion { before } => Some(before),
+            Purpose::Completion { before } | Purpose::AcceptedPlanHandoff { before } => {
+                Some(before)
+            }
             _ => None,
         };
         let mut effect = None;
@@ -225,6 +229,142 @@ fn scan(
 
 pub fn assess(db: &Connection, task: &str, purpose: Purpose) -> CoreResult<Verdict> {
     Ok(scan(db, task, Scope::Task, purpose, Capture::None)?.verdict)
+}
+
+/// Assess the same recovery evidence from rows at one committed file head.
+pub(crate) fn file_recovery_blocked(
+    stored: &crate::projections::FileCardFacts,
+    task: &str,
+) -> CoreResult<bool> {
+    for row in stored.rows("runtime_requests", task) {
+        let operation = row["operation"].as_str().unwrap_or("");
+        if !matches!(
+            operation,
+            "outside_command"
+                | "outside_write"
+                | "command_run"
+                | "project_write"
+                | "project_edit"
+                | "project_mkdir"
+                | "project_delete"
+                | "project_skill_link"
+                | "draft_write"
+                | "external_call"
+        ) {
+            continue;
+        }
+        let raw = row["result_json"].as_str().unwrap_or("");
+        let facts = Assessment::read(operation, raw);
+        if !facts.blocks(Purpose::Recovery) {
+            continue;
+        }
+        if facts.command && facts.execution == Execution::Settled {
+            let actor = row["actor"]
+                .as_str()
+                .ok_or(CoreError::Refused("unsupported_storage"))?;
+            let key = row["request_key"]
+                .as_str()
+                .ok_or(CoreError::Refused("unsupported_storage"))?;
+            let identity = ActionReceipt::effect(actor.into(), key.into(), operation.into(), raw)?;
+            if file_historical_command(stored, task, &identity, raw) {
+                continue;
+            }
+        }
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn file_historical_command(
+    stored: &crate::projections::FileCardFacts,
+    task: &str,
+    effect: &Value,
+    raw: &str,
+) -> bool {
+    let Some((actor, key, operation, call)) = command_identity(effect) else {
+        return false;
+    };
+    let Ok(receipt) = serde_json::from_str::<Value>(raw) else {
+        return false;
+    };
+    if receipt["tool_call_ref"] != call
+        || receipt["settled"] != true
+        || receipt["complete"] != false
+        || !receipt["exit_code"].is_null()
+        || !receipt["signal"].is_null()
+        || !serde_json::from_str::<ActionReceipt>(raw)
+            .is_ok_and(|receipt| receipt.process_settled(operation))
+    {
+        return false;
+    }
+    let Some(channel) = stored.rows("trusted_channels", task).find(|row| {
+        row["channel_id"] == actor
+            && row["role"] == "worker"
+            && !row["revoked_at"].is_null()
+            && row["assignment_id"].is_string()
+            && row["attempt_id"].is_string()
+    }) else {
+        return false;
+    };
+    if !stored.rows("delegation_provisioning", task).any(|row| {
+        row["channel_id"] == channel["channel_id"]
+            && row["attempt_id"] == channel["attempt_id"]
+            && row["idempotency_key"] == channel["assignment_id"]
+            && row["owner_epoch"] == channel["owner_epoch"]
+            && row["status"] == "terminated"
+    }) || !stored.rows("capacity_reservations", task).any(|row| {
+        row["assignment_ref"] == channel["assignment_id"]
+            && row["attempt_id"] == channel["attempt_id"]
+            && row["kind"] == "worker"
+            && row["state"] == "released"
+    }) {
+        return false;
+    }
+    let rev = stored
+        .rows("runtime_tasks", task)
+        .next()
+        .and_then(|row| row["revision"].as_i64())
+        .unwrap_or_default();
+    let events = stored
+        .rows("runtime_events", task)
+        .filter(|row| row["actor"] == "runtime");
+    let payload = |row: &Value| {
+        row["payload_json"]
+            .as_str()
+            .and_then(|body| serde_json::from_str::<Value>(body).ok())
+            .unwrap_or_default()
+    };
+    let accepted = events
+        .clone()
+        .rev()
+        .find(|row| row["type"] == "PLAN_ACCEPTED" && payload(row)["revision"] == rev)
+        .and_then(|row| row["id"].as_i64())
+        .unwrap_or_default();
+    let mut created = events.clone().filter(|row| {
+        row["type"] == "ASSIGNMENT_CREATED"
+            && payload(row)["assignment_ref"] == channel["assignment_id"]
+    });
+    let Some(prior) = created.next() else {
+        return false;
+    };
+    created.next().is_none()
+        && payload(prior)["revision"]
+            .as_i64()
+            .is_some_and(|prior| (1..rev).contains(&prior))
+        && prior["id"].as_i64().is_some_and(|id| id < accepted)
+        && events.clone().any(|row| {
+            row["type"] == "RUNTIME_UNCERTAINTY_RECORDED"
+                && payload(row)["effects"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|effect| {
+                        effect["actor"] == actor
+                            && effect["request"] == key
+                            && effect["operation"] == operation
+                            && effect["tool_call_ref"] == call
+                    })
+        })
 }
 
 pub(super) fn channel_commands_known(db: &Connection, task: &str, actor: &str) -> CoreResult<bool> {
@@ -322,6 +462,31 @@ pub(crate) fn require_commands_settled(db: &Connection, task: &str) -> CoreResul
 
 pub fn has_unsettled_execution_effects(db: &Connection, task: &str) -> CoreResult<bool> {
     Ok(assess(db, task, Purpose::Boot)? == Verdict::Blocked)
+}
+
+/// The same Boot assessment for a task's committed, file-backed receipts.
+pub fn has_unsettled_execution_receipts<'a>(receipts: impl Iterator<Item = &'a Value>) -> bool {
+    receipts
+        .filter_map(|row| row["operation"].as_str().map(|operation| (row, operation)))
+        .filter(|(_, operation)| {
+            matches!(
+                *operation,
+                "outside_command"
+                    | "outside_write"
+                    | "command_run"
+                    | "project_write"
+                    | "project_edit"
+                    | "project_mkdir"
+                    | "project_delete"
+                    | "project_skill_link"
+                    | "draft_write"
+                    | "external_call"
+            )
+        })
+        .any(|(row, operation)| {
+            Assessment::read(operation, row["result_json"].as_str().unwrap_or(""))
+                .blocks(Purpose::Boot)
+        })
 }
 
 pub(super) fn require(db: &Connection, task: &str, purpose: Purpose) -> CoreResult<()> {

@@ -79,6 +79,60 @@ pub fn ordinary_retries_used(
     Ok(used)
 }
 
+/// The owner's pause belongs to this worker only between its authenticated
+/// session configuration (or first delivery) and its recorded ending.
+pub fn owner_pause_during_attempt(
+    db: &Connection,
+    task: &str,
+    attempt: &str,
+) -> CoreResult<Option<i64>> {
+    Ok(db.query_row(
+        "WITH worker AS (SELECT channel_id,assignment_id FROM trusted_channels
+            WHERE task_id=?1 AND role='worker' AND attempt_id=?2),
+         started AS (SELECT min(id) AS id FROM runtime_events e WHERE task_id=?1 AND actor='runtime'
+             AND type IN ('NATIVE_ATTEMPT_DELIVERY','NATIVE_SESSION_CONFIGURED')
+             AND ((type='NATIVE_ATTEMPT_DELIVERY' AND json_extract(payload_json,'$.attempt')=?2)
+               OR (type='NATIVE_SESSION_CONFIGURED' AND EXISTS(SELECT 1 FROM worker w
+                  WHERE w.channel_id=json_extract(e.payload_json,'$.channel_id')
+                    AND w.assignment_id=json_extract(e.payload_json,'$.assignment'))))),
+         ended AS (SELECT min(id) AS id FROM runtime_events e WHERE task_id=?1 AND actor='runtime'
+             AND type='ATTEMPT_ENDED' AND json_extract(payload_json,'$.attempt')=?2)
+         SELECT min(p.id) FROM runtime_events p, started, ended
+         WHERE p.task_id=?1 AND p.actor='runtime' AND p.type='OWNER_TASK_PAUSED'
+           AND coalesce(json_extract(p.payload_json,'$.initiator'),'owner')='owner'
+           AND p.id>started.id AND (ended.id IS NULL OR p.id<ended.id)",
+        (task, attempt), |row| row.get(0),
+    )?)
+}
+
+/// Read older service endings against their ordered journal evidence. Keep
+/// the historical events immutable and bind the corrected handoff to both ids.
+pub(crate) fn interrupted_by_owner(
+    db: &Connection, task: &str, assignment: &str, attempt: &str,
+) -> CoreResult<Option<Value>> {
+    let ending: Option<i64> = db.query_row(
+        "SELECT id FROM runtime_events WHERE task_id=? AND type='ATTEMPT_ENDED' AND actor='runtime'
+           AND json_extract(payload_json,'$.assignment_ref')=? AND json_extract(payload_json,'$.attempt')=?
+           AND json_extract(payload_json,'$.cause')='native_task_interrupted'
+           AND json_extract(payload_json,'$.failure_class')='runtime_restart' ORDER BY id LIMIT 1",
+        (task, assignment, attempt), |row| row.get(0),
+    ).optional()?;
+    let Some(ending) = ending else { return Ok(None) };
+    Ok(owner_pause_during_attempt(db, task, attempt)?.map(|pause|
+        json!({"attempt_ended_event":ending,"owner_pause_event":pause})))
+}
+
+pub(crate) fn apply_owner_pause(failure: &mut Value, evidence: Value) {
+    failure["failure_class"] = json!("owner_paused");
+    if !failure["ending"].is_object() {
+        let recorded = failure["ending"].take();
+        failure["ending"] = json!({"recorded":recorded});
+    }
+    failure["ending"]["origin"] = json!("owner");
+    failure["ending"]["owner_paused"] = json!(true);
+    failure["ending"]["pause_attribution"] = evidence;
+}
+
 /// Classes that are not a failure of the node at all (the owner paused, the runtime
 /// restarted): retried at once and never counted toward [`INFRASTRUCTURE_RETRY_CAP`].
 /// A restart streak has its own bound, [`RESTART_RETRY_CAP`].
@@ -420,55 +474,11 @@ pub fn retry_lost_tx(
     if published {
         return refuse("lost_worker_result_changed");
     }
-    if let Some(attempt) = observed.attempt {
-        if worker_refusal_observed(db, task, assignment, attempt)? {
-            if status == "running" {
-                // This is a terminal observation, not a result or a successful
-                // command receipt. Preserve all prior evidence as recorded.
-                db.execute(
-                    "UPDATE runtime_nodes SET status='failed' WHERE task_id=? AND assignment_ref=?",
-                    (task, assignment),
-                )?;
-                domain::graph_attempt_tx(db, task, assignment, "failed", Some("worker_refusal"))?;
-                let mut refs = db.prepare(
-                    "SELECT DISTINCT p.id FROM runtime_requests r JOIN trusted_channels c
-                        ON c.channel_id=r.actor AND c.task_id=r.task_id
-                     JOIN reports p ON p.task_id=r.task_id AND p.id=json_extract(r.result_json,'$.result.report_id')
-                     WHERE r.task_id=? AND c.assignment_id=? AND c.attempt_id=?
-                       AND r.operation='write_report' AND json_extract(r.result_json,'$.complete')=1
-                     ORDER BY p.created_at DESC,p.id LIMIT 9",
-                )?.query_map((task, assignment, attempt), |r| r.get::<_, String>(0))?
-                    .collect::<Result<Vec<_>, _>>()?;
-                let more_reports = refs.len() > 8;
-                refs.truncate(8);
-                let mut commands = db.prepare(
-                    "SELECT DISTINCT coalesce(json_extract(r.result_json,'$.tool_call_ref'),
-                        json_extract(r.result_json,'$.reply.structuredContent.tool_call_ref')) AS ref
-                     FROM runtime_requests r JOIN trusted_channels c ON c.channel_id=r.actor AND c.task_id=r.task_id
-                     WHERE r.task_id=? AND c.assignment_id=? AND c.attempt_id=?
-                       AND r.operation IN ('command_run','outside_command') AND ref IS NOT NULL
-                     ORDER BY r.rowid DESC LIMIT 9",
-                )?.query_map((task, assignment, attempt), |r| r.get::<_, String>(0))?
-                    .collect::<Result<Vec<_>, _>>()?;
-                let more_commands = commands.len() > 8;
-                commands.truncate(8);
-                event_tx(
-                    db,
-                    task,
-                    "WORKER_FAILED",
-                    json!({
-                        "assignment_ref":assignment,"attempt_id":attempt,"reason":"worker_refusal",
-                        "partial_reports":refs,"more_partial_reports":more_reports,
-                        "command_receipts":commands,"more_command_receipts":more_commands
-                    }),
-                )?;
-                crate::workspace::record_worker_conversation_outcome_tx(
-                    db, task, assignment, attempt,
-                )?;
-            }
-            return Ok(());
-        }
-    }
+    let refusal = observed
+        .attempt
+        .map(|attempt| worker_refusal_observed(db, task, assignment, attempt))
+        .transpose()?
+        .unwrap_or(false);
     let mut wait = waits::current_tx(db, task, assignment)?;
     if wait
         .as_ref()
@@ -480,17 +490,23 @@ pub fn retry_lost_tx(
         Some(w) => waits::preserved_tx(db, w)?,
         None => false,
     };
-    let restart_question = wait
-        .as_ref()
-        .map(|w| waits::restart_question_current(db, w))
-        .transpose()?
-        .unwrap_or(false);
+    let mut restart_question = false;
+    for candidate in waits::projection_tx(db, task)? {
+        if candidate["assignment_ref"] == assignment
+            && candidate["attempt_id"].as_str() == observed.attempt
+            && waits::restart_question_current(db, &candidate)?
+        {
+            restart_question = true;
+            break;
+        }
+    }
     // A restart question must be rebound before continuation is scheduled. If
     // we mark it `continued` here, the replacement request can no longer find
     // the durable card and an answer delivered during the boot/retry race is
     // stranded. The ordinary retry path orphans it and rebinds the same card.
     let continuing = preserved && !restart_question;
-    if continuing
+    if !refusal
+        && continuing
         && !(wait.as_ref().unwrap()["status"] == "ready"
             && waits::valid_tx(db, wait.as_ref().unwrap())?)
     {
@@ -499,12 +515,21 @@ pub fn retry_lost_tx(
     let failure: Option<String> = db
         .query_row(
             "SELECT payload_json FROM task_events WHERE task_id=? AND assignment_ref=?
-        AND event_type='assignment_failed' AND superseded=0 ORDER BY id DESC LIMIT 1",
-            (task, assignment),
+        AND event_type='assignment_failed' AND superseded=0
+        AND (json_extract(payload_json,'$.attempt') IS NULL OR json_extract(payload_json,'$.attempt')=?)
+        ORDER BY id DESC LIMIT 1",
+            (task, assignment, observed.attempt),
             |r| r.get(0),
         )
         .optional()?;
-    let failure: Value = serde_json::from_str(failure.as_deref().unwrap_or("{}"))?;
+    let mut failure: Value = serde_json::from_str(failure.as_deref().unwrap_or("{}"))?;
+    if failure["error"] == "native_task_interrupted" && failure["failure_class"] == "runtime_restart" {
+        if let Some(attempt) = observed.attempt.filter(|id| failure["attempt"].as_str() == Some(*id)) {
+            if let Some(evidence) = interrupted_by_owner(db, task, assignment, attempt)? {
+                apply_owner_pause(&mut failure, evidence);
+            }
+        }
+    }
     let reason = failure["error"].as_str().unwrap_or("");
     let class = failure["failure_class"].as_str().unwrap_or(
         if reason.is_empty() || reason == "recovery_worker_lost" {
@@ -513,6 +538,45 @@ pub fn retry_lost_tx(
             ""
         },
     );
+    let parked_answer = failure["ending"]["cause"] == "question_writer_retiring"
+        && waits::projection_tx(db, task)?.into_iter().any(|w| {
+            w["writer_retiring"] == true
+                && w["assignment_ref"] == assignment
+                && w["attempt_id"].as_str() == observed.attempt
+                && w["revision"] == revision
+                && w["node_id"] == node
+        });
+    // Exact already-authorized continuations and admission waits still use
+    // the scheduling path. A lost turn cannot authorize a replacement turn.
+    if refusal
+        || !(continuing || restart_question || parked_answer || class == "capacity_unavailable")
+    {
+        if status == "running" {
+            if let Some(attempt) = observed.attempt {
+                release_lost_capacity_tx(db, task, attempt)?;
+            }
+            retire_claim_tx(
+                db,
+                task,
+                revision,
+                &node,
+                assignment,
+                observed.attempt,
+                if refusal {
+                    "worker_refusal"
+                } else if observed.attempt.is_some()
+                    && failure["attempt"].as_str() == observed.attempt
+                    && interruption(class)
+                {
+                    class
+                } else {
+                    "worker_attempt_lost"
+                },
+                &failure,
+            )?;
+        }
+        return Ok(());
+    }
     if [
         "refusal",
         "provider_restriction",
@@ -530,25 +594,12 @@ pub fn retry_lost_tx(
     if reason.starts_with("engine_authentication_required:") {
         return refuse("engine_authentication_required");
     }
-    let rows=db.prepare("SELECT payload_json FROM runtime_events WHERE task_id=? AND type='ASSIGNMENT_RETRIED'
-        AND json_extract(payload_json,'$.node')=? AND json_extract(payload_json,'$.revision')=? ORDER BY id")?
-        .query_map((task,&node,revision),|r|r.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?;
-    let retries = rows
-        .iter()
-        .map(|s| Ok(serde_json::from_str::<Value>(s)?))
-        .collect::<CoreResult<Vec<_>>>()?;
-    let auth = class == "authorization_loss" || reason == "authorization_loss";
-    // Attempt-ending facts are retained under `ending`; accept the legacy
-    // top-level shape too. Native auth failures are replay-safe only when the
-    // runtime explicitly recorded that no mutating action was in flight.
-    let auth_replay_safe =
-        failure["auth_replay_safe"] == true || failure["ending"]["auth_replay_safe"] == true;
-    if auth && (!auth_replay_safe || retries.iter().any(|r| r["auth_retry"] == true)) {
-        return refuse("engine_authentication_required");
-    }
-    let route = class == "capacity_unavailable" || failure["route_failure"] == true;
-    let infrastructure = infrastructure_class(class) && !route;
-    let ordinary = retries.iter().filter(|r| ordinary_retry(r)).count();
+    let retries: i64 = db.query_row(
+        "SELECT count(*) FROM runtime_events WHERE task_id=? AND type='ASSIGNMENT_RETRIED'
+         AND json_extract(payload_json,'$.node')=? AND json_extract(payload_json,'$.revision')=?",
+        (task, &node, revision),
+        |row| row.get(0),
+    )?;
     // What the runtime recorded of the lost attempt's engine session: `saved` when its
     // configuration (engine session id) is on record, so the replacement may continue
     // it with `session/load` where the engine advertises it ([`crate::session_resume`]);
@@ -560,28 +611,18 @@ pub fn retry_lost_tx(
             (task, assignment),
             |r| r.get(0),
         )?;
-    let mut retry = json!({"node":node,"revision":revision,"retry":retries.len()+1,"previous_assignment":assignment,
+    let mut retry = json!({"node":node,"revision":revision,"retry":retries+1,"previous_assignment":assignment,
         "observed_session":if session_saved{"saved"}else if provision.is_some(){"absent"}else{"not_provisioned"},"failure_class":class});
     // Why the attempt ended, as the runtime observed it (engine exit, transport close,
     // runtime cancel, owner pause, restart, a bounded redacted stderr tail).
     if failure["ending"].is_object() {
         retry["ending"] = failure["ending"].clone();
     }
-    let mut exhaustion = None;
-    let parked_answer = failure["ending"]["cause"] == "question_writer_retiring"
-        && waits::projection_tx(db, task)?.into_iter().any(|w| {
-            w["writer_retiring"] == true
-                && w["assignment_ref"] == assignment
-                && w["attempt_id"].as_str() == observed.attempt
-                && w["revision"] == revision
-                && w["node_id"] == node
-        });
-    if continuing || parked_answer {
+    if continuing || restart_question || parked_answer {
         retry["owner_wait_continuation"] = json!(true);
-    } else if auth {
-        retry["auth_retry"] = json!(true);
-    } else if route {
-        // Route failures since the owner last resumed a runtime pause of this task.
+    } else {
+        // Waiting for capacity is an admission decision, before a worker can
+        // take a turn. Preserve the existing backoff without changing strategy.
         let since = crate::lifecycle::runtime_pause::last_resume(db, task)?;
         let routed: usize = db.query_row(
             "SELECT count(*) FROM runtime_events WHERE task_id=? AND type='ASSIGNMENT_RETRIED'
@@ -590,20 +631,15 @@ pub fn retry_lost_tx(
             (task, &node, revision, since),
             |r| r.get::<_, i64>(0),
         )? as usize;
-        if auth {
-            return refuse("engine_authentication_required");
-        }
         retry["route_failure"] = json!(true);
         if routed >= INFRASTRUCTURE_RETRY_CAP {
-            // No capacity for this node is an outage, never the model's failure: the
-            // node waits on a growing delay without a rung (no worker_retry_limit).
             let delay = infrastructure_wait(routed - INFRASTRUCTURE_RETRY_CAP);
             retry["infrastructure_wait"] = json!(true);
             retry["retry_not_before"] = json!(observed.now + delay);
             if routed == INFRASTRUCTURE_RETRY_CAP {
                 loop_broken_tx(db, task, &node, class, routed + 1, delay)?;
             }
-            exhaustion = infrastructure_decision_tx(
+            infrastructure_decision_tx(
                 db,
                 task,
                 &node,
@@ -613,87 +649,13 @@ pub fn retry_lost_tx(
                 INFRASTRUCTURE_WAITS_BEFORE_PAUSE,
             )?;
         }
-    } else if infrastructure && interruption(class) {
-        // The owner paused or the runtime restarted: not a failure of the node.
-        retry["failed_at"] = json!(observed.now);
-        retry["retry_not_before"] = json!(observed.now);
-        retry["infrastructure_retry"] = json!(0);
-        if class == "runtime_restart" {
-            // Counted and capped (never toward the lineage budget): the restarts
-            // since the task last progressed. Past the cap the node waits on a growing
-            // delay, then the driver routes the exhausted node after siblings finish.
-            let restarts = restart_retries_without_progress(db, task, &node)?;
-            retry["restart_retry"] = json!(restarts + 1);
-            if restarts >= RESTART_RETRY_CAP {
-                let delay = infrastructure_wait(restarts - RESTART_RETRY_CAP);
-                retry["infrastructure_wait"] = json!(true);
-                retry["retry_not_before"] = json!(observed.now + delay);
-                if restarts == RESTART_RETRY_CAP {
-                    loop_broken_tx(db, task, &node, class, restarts + 1, delay)?;
-                }
-                exhaustion = infrastructure_decision_tx(
-                    db,
-                    task,
-                    &node,
-                    class,
-                    restarts + 1,
-                    restarts - RESTART_RETRY_CAP,
-                    RESTART_WAITS_BEFORE_PAUSE,
-                )?;
-            }
-        }
-    } else if infrastructure {
-        let mut times = retries
-            .iter()
-            .filter_map(|r| r["failed_at"].as_f64())
-            .collect::<Vec<_>>();
-        times.push(observed.now);
-        times.sort_by(f64::total_cmp);
-        let decision = windowed_retry(&times, observed.now, observed.window)?;
-        let lineage = lineage_infrastructure_retries(db, task, &node)?;
-        retry["failed_at"] = json!(observed.now);
-        retry["infrastructure_retry"] = json!(decision.retry_number);
-        retry["lineage_infrastructure_retry"] = json!(lineage + 1);
-        if lineage >= INFRASTRUCTURE_RETRY_CAP {
-            // The lineage's ordinary infrastructure budget is spent (across plan
-            // revisions, not only inside one window): an infrastructure wait without
-            // a rung or a replan, rechecked by the runtime when the delay ends.
-            let delay = infrastructure_wait(lineage - INFRASTRUCTURE_RETRY_CAP);
-            retry["infrastructure_wait"] = json!(true);
-            retry["retry_not_before"] = json!(observed.now + delay);
-            if lineage == INFRASTRUCTURE_RETRY_CAP {
-                loop_broken_tx(db, task, &node, class, lineage + 1, delay)?;
-            }
-            exhaustion = infrastructure_decision_tx(
-                db,
-                task,
-                &node,
-                class,
-                lineage + 1,
-                lineage - INFRASTRUCTURE_RETRY_CAP,
-                INFRASTRUCTURE_WAITS_BEFORE_PAUSE,
-            )?;
-        } else {
-            // A streak that kept failing for a whole window waits the longest
-            // ordinary delay; it is never turned into the model's failure.
-            let delay = if decision.may_retry {
-                decision.delay
-            } else {
-                observed.window.max_delay
-            };
-            retry["retry_not_before"] = json!(observed.now + delay);
-        }
-    } else if ordinary >= ORDINARY_RETRY_CAP {
-        return refuse("worker_retry_limit");
     }
     if let Some(attempt) = observed.attempt {
         let reverify = effects::retry_evidence(db, task, assignment, attempt, class)?;
         if !reverify.is_empty() {
             retry["reverify"] = json!(reverify);
         }
-        // Release is justified by this exact confirmed process observation.
-        db.execute("UPDATE capacity_reservations SET state='released',updated_at=?,release_observation='process_exited'
-            WHERE task_id=? AND attempt_id=? AND state IN ('reserved','ambiguous')",(crate::now(),task,attempt))?;
+        release_lost_capacity_tx(db, task, attempt)?;
     }
     retry["retry_basis"] = retry_basis(assignment, observed.attempt);
     domain::revoke_tx(db, task, Some(assignment))?;
@@ -736,17 +698,18 @@ pub fn retry_lost_tx(
     if changed != 1 {
         return refuse("lost_worker_result_changed");
     }
-    if let Some(report) = exhaustion {
-        // The last wait has already been consumed. Keep this exact node out
-        // of paid dispatch while healthy siblings finish. The driver takes
-        // the retained facts through its ordinary delivery decision at idle.
-        retry["infrastructure_exhausted"] = report;
-        if let Some(record) = retry.as_object_mut() {
-            record.remove("infrastructure_wait");
-            record.remove("retry_not_before");
-        }
-    }
     event_tx(db, task, "ASSIGNMENT_RETRIED", retry)?;
+    Ok(())
+}
+
+/// The exact worker process is confirmed exited. This releases its worker slot;
+/// command processes and their receipts still have their own settlement fence.
+fn release_lost_capacity_tx(db: &Transaction<'_>, task: &str, attempt: &str) -> CoreResult<()> {
+    db.execute(
+        "UPDATE capacity_reservations SET state='released',updated_at=?,release_observation='process_exited'
+         WHERE task_id=? AND attempt_id=? AND state IN ('reserved','ambiguous')",
+        (crate::now(), task, attempt),
+    )?;
     Ok(())
 }
 
@@ -926,6 +889,115 @@ fn worker_refusal_observed(
          AND json_extract(payload_json,'$.observation') IN ('acp_refusal','codex_warning'))",
         (task, assignment, attempt), |r| r.get(0),
     )?)
+}
+
+/// Retire a failed pre-launch or settled claim without changing the graph or
+/// issuing a replacement. The caller has authenticated the current owner.
+pub fn retire_worker_claim_tx(
+    db: &Transaction<'_>,
+    task: &str,
+    revision: i64,
+    assignment: &str,
+    reason: &str,
+) -> CoreResult<bool> {
+    let (state, current_revision) = domain::task_tx(db, task)?;
+    if revision != current_revision || !matches!(state, TaskState::Executing | TaskState::Reviewing)
+    {
+        return Ok(false);
+    }
+    let claim: Option<(String, Option<String>)> = db.query_row(
+        "SELECT n.node_id,p.attempt_id FROM runtime_nodes n LEFT JOIN delegation_provisioning p
+           ON p.task_id=n.task_id AND p.idempotency_key=n.assignment_ref
+         WHERE n.task_id=?1 AND n.revision=?2 AND n.assignment_ref=?3
+           AND n.status='running' AND n.result_json IS NULL
+           AND (p.idempotency_key IS NULL OR (p.status='terminated' AND p.attempt_id IS NOT NULL))
+           AND NOT EXISTS(SELECT 1 FROM capacity_reservations r WHERE r.task_id=?1
+             AND (r.attempt_id=p.attempt_id OR r.assignment_ref=n.assignment_ref) AND r.state!='released')
+           AND NOT EXISTS(SELECT 1 FROM task_stopped s WHERE s.task_id=?1)
+           AND NOT EXISTS(SELECT 1 FROM task_events e WHERE e.task_id=?1 AND e.event_type='worker_result'
+             AND e.superseded=0 AND e.assignment_ref IN (?3,p.attempt_id))",
+        (task, revision, assignment), |r| Ok((r.get(0)?, r.get(1)?)),
+    ).optional()?;
+    let Some((node, attempt)) = claim else {
+        return Ok(false);
+    };
+    if waits::current_tx(db, task, assignment)?.is_some()
+        || effects::claim_blocked(db, task, assignment, attempt.as_deref())?
+    {
+        return Ok(false);
+    }
+    retire_claim_tx(
+        db,
+        task,
+        revision,
+        &node,
+        assignment,
+        attempt.as_deref(),
+        reason,
+        &Value::Null,
+    )?;
+    Ok(true)
+}
+
+fn retire_claim_tx(
+    db: &Transaction<'_>,
+    task: &str,
+    revision: i64,
+    node: &str,
+    assignment: &str,
+    attempt: Option<&str>,
+    reason: &str,
+    failure: &Value,
+) -> CoreResult<()> {
+    // Successful sibling results, prior checks and the failed binding remain
+    // attached to the original graph. Lost command outcomes are reconciled
+    // at the coordinator boundary after independent processes have drained.
+    domain::revoke_tx(db, task, Some(assignment))?;
+    waits::cancel_tx(db, task, Some(assignment), reason, "orphaned")?;
+    domain::graph_attempt_tx(db, task, assignment, "failed", Some(reason))?;
+    db.execute(
+        "UPDATE runtime_nodes SET status='failed' WHERE task_id=? AND revision=? AND node_id=? AND assignment_ref=?",
+        (task, revision, node, assignment),
+    )?;
+    let mut reports = db.prepare(
+        "SELECT DISTINCT p.id FROM runtime_requests r JOIN trusted_channels c
+           ON c.channel_id=r.actor AND c.task_id=r.task_id
+         JOIN reports p ON p.task_id=r.task_id AND p.id=json_extract(r.result_json,'$.result.report_id')
+         WHERE r.task_id=? AND c.assignment_id=? AND c.attempt_id=?
+           AND r.operation='write_report' AND json_extract(r.result_json,'$.complete')=1
+         ORDER BY p.created_at DESC,p.id LIMIT 9",
+    )?.query_map((task, assignment, attempt), |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let more_reports = reports.len() > 8;
+    reports.truncate(8);
+    let mut commands = db.prepare(
+        "SELECT DISTINCT coalesce(json_extract(r.result_json,'$.tool_call_ref'),
+            json_extract(r.result_json,'$.reply.structuredContent.tool_call_ref')) AS ref
+         FROM runtime_requests r JOIN trusted_channels c ON c.channel_id=r.actor AND c.task_id=r.task_id
+         WHERE r.task_id=? AND c.assignment_id=? AND c.attempt_id=?
+           AND r.operation IN ('command_run','outside_command') AND ref IS NOT NULL
+         ORDER BY r.rowid DESC LIMIT 9",
+    )?.query_map((task, assignment, attempt), |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let more_commands = commands.len() > 8;
+    commands.truncate(8);
+    event_tx(
+        db,
+        task,
+        "WORKER_FAILED",
+        json!({
+            "revision":revision,"node":node,"assignment_ref":assignment,"attempt_id":attempt,
+            "reason":reason,"coordinator_recovery":true,
+            "cause":failure["error"],"failure_class":failure["failure_class"],"ending":failure["ending"],
+            "retry_basis":retry_basis(assignment,attempt),
+            "partial_reports":reports,"more_partial_reports":more_reports,
+            "command_receipts":commands,"more_command_receipts":more_commands
+        }),
+    )?;
+    if let Some(attempt) = attempt {
+        crate::workspace::record_worker_conversation_outcome_tx(db, task, assignment, attempt)?;
+    }
+    Ok(())
 }
 
 /// Retire only a known failed claim while another branch can still progress.
@@ -1113,26 +1185,16 @@ fn stall_words(class: &str, ru: bool) -> &'static str {
     }
 }
 
-/// A report alone cannot authorize recovery. The watchdog and the dependency
-/// coordinator supply a current observation through `stall_delivery_tx`.
-pub fn stall_pause_tx(
-    db: &Transaction<'_>,
-    task: &str,
-    node: &str,
-    class: &str,
-) -> CoreResult<bool> {
-    stall_delivery_tx(db, task, node, class, None)
-}
-
+/// Only the watchdog and dependency decision pass their current observations here.
 pub(crate) fn stall_delivery_tx(
     db: &Transaction<'_>,
     task: &str,
     node: &str,
     class: &str,
-    details: Option<Value>,
+    details: Value,
 ) -> CoreResult<bool> {
     use crate::lifecycle::{automatic, loop_guard};
-    let (state, revision) = domain::task_tx(db, task)?;
+    let (state, _) = domain::task_tx(db, task)?;
     if state.terminal() || matches!(state, TaskState::Paused | TaskState::WaitingUser) {
         return Ok(false);
     }
@@ -1154,6 +1216,12 @@ pub(crate) fn stall_delivery_tx(
             "лестница стратегий вплоть до консультации старшего специалиста".into(),
             "ход планирования координатора после консультации".into(),
         ],
+        (_, false) if details["technical_stop_refusal"].is_string() => {
+            vec!["automatic recovery of the idle task".into()]
+        }
+        (_, true) if details["technical_stop_refusal"].is_string() => {
+            vec!["автоматическое восстановление простаивающей задачи".into()]
+        }
         (_, false) => vec![
             "automatic recovery of the idle task".into(),
             "a technical stop that handed the task to its coordinator".into(),
@@ -1163,35 +1231,18 @@ pub(crate) fn stall_delivery_tx(
             "техническая остановка с передачей задачи координатору".into(),
         ],
     };
-    if let Some(details) = details {
-        let history =
-            loop_guard::history(db, task, &loop_key("stall_question", node, class), false)?;
-        let items: Vec<_> = details["undelivered"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|row| row["id"].as_str())
-            .collect();
-        return Ok(automatic::delivery::stage_tx(
-            db,
-            task,
-            &history,
-            json!({"reason":class,"items":items,"tried":tried,
-                "blocked":stall_words(class, ru),"details":details}),
-        )? == TaskState::WaitingUser);
-    }
-    let paused = crate::lifecycle::runtime_pause::pause_tx(
+    let history = loop_guard::history(db, task, &loop_key("stall_question", node, class), false)?;
+    let items: Vec<_> = details["undelivered"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|row| row["id"].as_str())
+        .collect();
+    Ok(automatic::delivery::stage_tx(
         db,
         task,
-        crate::lifecycle::runtime_pause::Report {
-            situation: class.into(),
-            reason: class.into(),
-            node: node_base(node).into(),
-            tried,
-            blocked: stall_words(class, ru).into(),
-            evidence: json!({"class":class,"revision":revision,"state":state.as_str(),
-                "key":loop_key("stall_question", node, class)}),
-        },
-    )?;
-    Ok(paused.is_some())
+        &history,
+        json!({"reason":class,"items":items,"tried":tried,
+            "blocked":stall_words(class, ru),"details":details}),
+    )? == TaskState::WaitingUser)
 }

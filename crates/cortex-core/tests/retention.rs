@@ -306,7 +306,7 @@ fn transaction_worker_stream_reopens_and_purges_with_its_task() {
 }
 
 #[test]
-fn workspace_file_store_purge_retires_old_generation_and_survives_reopen() {
+fn workspace_purge_survives_reopen() {
     let (project, legacy) = setup(true);
     let draft = Publisher::new(&legacy)
         .create_draft("runtime", "owner", "implementation", "create")
@@ -316,20 +316,14 @@ fn workspace_file_store_purge_retires_old_generation_and_survives_reopen() {
 
     let key = project.key();
     drop(StoreExecutor::open_workspace(key.clone()).unwrap());
-    let state_dir = key.directory().join("file-state");
-    let mut generations = fs::read_dir(&state_dir).unwrap();
-    let old_generation = generations.next().unwrap().unwrap().path();
-    assert!(generations.next().is_none());
     let reader = Store::read_for_workspace_retention(key.clone()).unwrap();
     assert_eq!(count(&reader, "workspace_tasks"), 2);
 
     let writer = Store::open_for_workspace_retention(key.clone()).unwrap();
     let result = writer.purge_workspace_task("p", "draft", true).unwrap();
     assert_eq!(result["deleted"], true);
-    assert_eq!(result["vacuum_status"], "not_needed");
+    assert_eq!(result["vacuum_status"], "completed");
     assert!(!draft.exists());
-    assert!(!old_generation.exists());
-    assert_eq!(fs::read_dir(state_dir).unwrap().count(), 1);
     drop(writer);
 
     let reopened = Store::read_for_workspace_retention(key).unwrap();

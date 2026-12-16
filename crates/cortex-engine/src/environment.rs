@@ -64,11 +64,29 @@ pub const CODEX_DISABLED_FEATURES: &[&str] = &[
 /// The `CODEX_CONFIG` value of a launcher-backed Codex launch: exactly
 /// [`CODEX_DISABLED_FEATURES`], each `false`.
 pub fn codex_thread_config() -> String {
+    codex_thread_config_with(None, None)
+}
+
+pub(crate) fn codex_thread_config_with(instructions: Option<&Path>, model: Option<&str>) -> String {
     let features: serde_json::Map<String, serde_json::Value> = CODEX_DISABLED_FEATURES
         .iter()
         .map(|name| ((*name).to_owned(), serde_json::Value::Bool(false)))
         .collect();
-    serde_json::json!({ "features": features }).to_string()
+    let mut config = serde_json::json!({ "features": features });
+    if let Some(path) = instructions {
+        config["model_instructions_file"] = serde_json::json!(path);
+    }
+    if let Some(model) = model {
+        config["model"] = serde_json::json!(model);
+    }
+    config.to_string()
+}
+
+/// A bounded model identifier for the session's Codex configuration map.
+pub fn valid_codex_model(model: &str) -> bool {
+    !model.is_empty()
+        && model.len() <= 512
+        && !model.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 /// The one agent a Cortex OpenCode process runs as (OpenCode's `mode` option).
 pub const OPENCODE_AGENT: &str = "cortex";

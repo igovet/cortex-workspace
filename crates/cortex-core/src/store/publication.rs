@@ -2,7 +2,7 @@
 //! NOT one transaction. Keep the intent until DB publication is confirmed; recovery
 //! checks editions before retaining a replacement or restoring its verified backup.
 use super::locks;
-use crate::{CoreResult, error::refuse};
+use crate::{error::refuse, CoreResult};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -353,6 +353,19 @@ impl PublicationIntent {
         db: &rusqlite::Connection,
         sync_cleanup: bool,
     ) -> CoreResult<()> {
+        Self::reconcile_using(directory, journal, sync_cleanup, |id, digest, name| {
+            Ok(db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM editions e JOIN reports r ON r.id=e.report_id WHERE e.report_id=? AND e.digest=? AND r.filename=?)",
+            (id,digest,name),|r| r.get(0))?)
+        })
+    }
+
+    pub(super) fn reconcile_using(
+        directory: &Path,
+        journal: &Path,
+        sync_cleanup: bool,
+        matches_edition: impl FnOnce(&str, &str, &str) -> CoreResult<bool>,
+    ) -> CoreResult<()> {
         if journal.parent() != Some(directory) {
             return refuse("unsafe_publication_path");
         }
@@ -363,11 +376,7 @@ impl PublicationIntent {
         if let Some(ref s) = intent.backup {
             name(s)?;
         }
-        let committed: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM editions e JOIN reports r ON r.id=e.report_id WHERE e.report_id=? AND e.digest=? AND r.filename=?)",
-            (&intent.report_id, &intent.new_digest, &intent.target),
-            |r| r.get(0),
-        )?;
+        let committed = matches_edition(&intent.report_id, &intent.new_digest, &intent.target)?;
         let target = directory.join(&intent.target);
         // An install interrupted after its backup hard link but before the replacing
         // rename leaves the previous file under both names: drop the extra link.

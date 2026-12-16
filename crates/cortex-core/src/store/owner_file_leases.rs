@@ -24,7 +24,7 @@ const MAX_ACTIVE: usize = 10_000;
 
 // The boot-qualified epoch is copied into each lease row and preserved on
 // renewal. Legacy unqualified epochs are expired, without a format change.
-fn boot_id() -> CoreResult<&'static str> {
+pub(crate) fn boot_id() -> CoreResult<&'static str> {
     static BOOT_ID: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     BOOT_ID
         .get_or_init(|| {

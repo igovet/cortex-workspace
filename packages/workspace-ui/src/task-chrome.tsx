@@ -1,8 +1,9 @@
+import { createPersisting } from "./transient-face";
 import { taskBranch } from "./task-branch";
-import { externalWaiters, recordedCoordinatorRoute } from "./session-model";
+import { externalExitDetail, externalWaiters, recordedCoordinatorRoute } from "./session-model";
 import { createEffect, createMemo, createSignal, Index, on, Show, type JSX } from "solid-js";
 import { capabilityOf, effectiveProfile, taskRenamable, type Activity, type CommandReceipt, type Task, type TaskSpend, type Worker } from "@cortex/workspace-domain";
-import { asOf, automaticAcceptanceHold, clock, dayClock, engineLimits, finishHandoff, humanStatus, nothingToCommit, ownerHold, sameBranch, windowTitle, sprintModeLabel, sprintTitle, type TaskView } from "./selectors";
+import { EXTERNAL_STOP_DETAIL_DELAY, EXTERNAL_STOP_LABEL, stoppingForExternalClose, asOf, automaticAcceptanceHold, clock, dayClock, engineLimits, finishHandoff, humanStatus, nothingToCommit, ownerHold, sameBranch, windowTitle, sprintModeLabel, sprintTitle, type TaskView } from "./selectors";
 import { useWs } from "./ctx";
 import { taskActionsFor } from "./task-actions-model";
 import { TaskMenuButton } from "./task-menu-trigger";
@@ -85,6 +86,7 @@ export function titleBlock(m: SessionModel): string | null {
     if (sameBranch(t, v.target)) return t.integrationFacts?.commitAvailable ? finishBlocked(t) : null;
     return finishBlocked(t);
   }
+  if (stoppingForExternalClose(t)) return null;
   if (m.mode === "ended") return closeBlocked(m);
   if (m.mode === "closed") return archiveBlocked(t, v.machine) ?? null;
   return m.mode === "paused" ? closeBlocked(m) : null;
@@ -218,6 +220,7 @@ export function TaskWorkDetails(props: { m: SessionModel; now: number; progress:
   const checkout = createMemo(() => taskCheckout(ws.store.state(), t()));
   const blocks = () => ws.store.state().tasks.filter(x => x.dependencies.includes(t().id)).length;
   const note = () => {
+    if (stoppingForExternalClose(t())) return "";
     const handed = finishHandoff(t());
     if (handed) return handed.text;
     if (ws.store.mode === "real" && t().conflict !== "none") {
@@ -254,6 +257,9 @@ export function TaskWorkDetails(props: { m: SessionModel; now: number; progress:
         {/* The next step, which the title band no longer shows, unless the note below already names it. */}
         <Show when={chip().next && !attention() && m().mode !== "live" && !String(note() ?? "").includes(chip().next!)}><I n="chevron-right" s={12} class="faint" /><span class="muted">{chip().next}</span></Show></div>
       <Show when={props.progress && props.progress !== chip().text}><div class="cap muted" aria-label="Runtime phase">{props.progress}</div></Show>
+      <Show when={m().view.waitFact?.scheduling && m().view.waitFact?.text}>
+        {text => <div class="cap muted">{text()}</div>}
+      </Show>
       <Show when={attention()} fallback={<Show when={note()}><div class="cap muted">{note()}</div></Show>}>
         {why => <><div class="work-attention" classList={{ "work-attention-preview": !!showDecision() }}>{why()}</div><Show when={showDecision()}>{action =>
           <button type="button" class="btn btn-line btn-sm" onClick={() => action().run()}>{action().label}</button>}</Show></>}
@@ -264,7 +270,7 @@ export function TaskWorkDetails(props: { m: SessionModel; now: number; progress:
     <Show when={t().archive?.stopUnconfirmed || t().archiveHold === "unconfirmed" && t().process === "unknown"}>
       <div class="cap st-warn">{ARCHIVE_STOP_UNCONFIRMED}</div>
     </Show>
-    <Show when={m().view.task.status === "paused" && t().process === "stopped"}>
+    <Show when={m().view.task.status === "paused" && !stoppingForExternalClose(t()) && t().process === "stopped"}>
       <div class="ins-sec"><div class="ins-h"><span>Stop effect</span></div>
         <Kv rows={[["Workers", `Stopped${stoppedAt(m()) === null ? "" : ` at ${clock(stoppedAt(m()))}`}`], ["Checkout", "Untouched"], ["Decisions", open() ? `${open()} still open` : "None open"], ["Queue", `${m().queue.length} kept`]]} /></div>
     </Show>
@@ -362,6 +368,7 @@ export function ExternalDoneDialog(props: { taskId: string | null; how: "externa
     setReviewedExecution(m() ? { executionId: m()!.view.task.executionId ?? null, bound: bound() } : null);
   }));
   const waiting = () => !!m() && externalExitPending(m()!.view);
+  const waitingDetails = createPersisting(waiting, EXTERNAL_STOP_DETAIL_DELAY);
   const reason = () => {
     const model = m();
     if (!model) return "Refresh the task first.";
@@ -391,7 +398,7 @@ export function ExternalDoneDialog(props: { taskId: string | null; how: "externa
     <div class="dlg-b"><p>{props.how === "already_in_target" ? `Already in ${m()?.view.task.integrationFacts?.targetBranch ?? "the target branch"}. ` : ""}Close this task as completed outside the app?</p>
       <p>{bound() ? "Your files, Git history and existing check evidence stay unchanged. The task is marked as done outside the app, and the sprint queue stays paused." : "No acceptance, merge or passing checks will be recorded. Your files and existing check evidence stay unchanged. Finished dependencies can continue in the sprint queue."}</p>
       <Show when={bound() && waiting() && !refused()}>
-        <p role="status">{`Waiting for confirmed exit of ${m()!.view.task.issue}. Check again after it stops.`}</p>
+        <p role="status">{waitingDetails() ? externalExitDetail(m()!.view) : EXTERNAL_STOP_LABEL}</p>
       </Show>
       <Show when={refused()}><p role="status">{refused()}</p></Show>
     </div>

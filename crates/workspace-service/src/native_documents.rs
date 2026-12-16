@@ -1,14 +1,17 @@
 //! Channel-bound publication and bounded discovery over the existing Core domains.
 //! Executed on the serial publication lane; never exposes private store paths as authority.
 use cortex_core::{
-    channels::{self, Credential, Identity},
-    deliverables::{bound_report_for_consumer, BoundReport},
-    lifecycle::{self, waits},
-    store::documents::{Catalogue, ContentPage, Publication, Publisher, ReportMetadata},
     CoreError, CoreResult, Store,
+    channels::{self, Credential, Identity},
+    deliverables::{BoundReport, bound_report_for_consumer},
+    lifecycle::{self, waits},
+    store::documents::{
+        Catalogue, CommittedReport, ContentPage, FileReportTarget, Publication, Publisher,
+        ReportMetadata,
+    },
 };
 use rusqlite::OptionalExtension;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
@@ -263,67 +266,117 @@ fn read_report(
     }
     // Without report_id and cursor the read starts at the newest beginning
     // of this task's current pipeline.
-    let id = if args.get("report_id").is_none() && args.get("cursor").is_none() {
-        store
-            .read(|db| {
-                Ok(db
-                    .query_row(
-                        "SELECT id FROM reports WHERE task_id=? AND kind='pipeline' ORDER BY rowid DESC LIMIT 1",
-                        [&i.task],
-                        |r| r.get::<_, String>(0),
-                    )
-                    .optional()?)
-            })?
-            .ok_or(CoreError::Refused("pipeline_missing"))?
+    let explicit = if args.get("report_id").is_none() && args.get("cursor").is_none() {
+        None
     } else {
-        report_id(args)?
+        Some(report_id(args)?)
     };
-    let (bound, published_task) = store.read(|db| {
-        let local: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM reports WHERE task_id=? AND id=?)",
-            (&i.task, &id),
-            |r| r.get(0),
-        )?;
-        if local {
-            return Ok((None, None));
+    let (id, bound, published_task) = match store
+        .file_report_target(&i.task, explicit.as_deref())?
+    {
+        Some((id, FileReportTarget::Found { task, .. })) if task == i.task => (id, None, None),
+        Some((id, target)) => {
+            // The assignment's deliverable authority is checked against the
+            // channel's SQL transaction, independently of report file reads.
+            let bound = store.read(|db| bound_report_for_consumer(store, db, &i.task, &id))?;
+            let published_task = match target {
+                FileReportTarget::Found { task, kind }
+                    if bound.is_none() && matches!(kind.as_str(), "report" | "pipeline") =>
+                {
+                    Some(task)
+                }
+                _ => None,
+            };
+            (id, bound, published_task)
         }
-        let bound = bound_report_for_consumer(store, db, &i.task, &id)?;
-        if bound.is_some() {
-            return Ok((bound, None));
+        None => {
+            let id = match explicit {
+                Some(id) => id,
+                None => store.read(|db| {
+                    Ok(db.query_row(
+                        "SELECT id FROM reports WHERE task_id=? AND kind='pipeline' ORDER BY rowid DESC LIMIT 1",
+                        [&i.task], |r| r.get::<_, String>(0),
+                    ).optional()?)
+                })?.ok_or(CoreError::Refused("pipeline_missing"))?,
+            };
+            let (bound, published_task) =
+                store.read(|db| {
+                    let local: bool = db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM reports WHERE task_id=? AND id=?)",
+                        (&i.task, &id),
+                        |r| r.get(0),
+                    )?;
+                    if local {
+                        return Ok((None, None));
+                    }
+                    let bound = bound_report_for_consumer(store, db, &i.task, &id)?;
+                    if bound.is_some() {
+                        return Ok((bound, None));
+                    }
+                    let task = db.query_row(
+                    "SELECT task_id FROM reports WHERE id=? AND kind IN ('report','pipeline')",
+                    [&id], |r| r.get::<_, String>(0),
+                ).optional()?;
+                    Ok((None, task))
+                })?;
+            (id, bound, published_task)
         }
-        // Published reports are project-scoped documents. The store is already
-        // private to one project, so a report discovered through the project's
-        // catalogue or related-read surface may be read directly by any
-        // coordinator or worker. Drafts and other private document kinds never
-        // enter this path.
-        let task: Option<String> = db
-            .query_row(
-                "SELECT task_id FROM reports WHERE id=? AND kind IN ('report','pipeline')",
-                [&id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        Ok((None, task))
-    })?;
+    };
     let report_task = bound
         .as_ref()
         .map(|report| report.task_id.as_str())
         .or(published_task.as_deref())
         .unwrap_or(i.task.as_str());
-    let (page, sequence) = if start.is_some() || bound.is_some() || published_task.is_some() {
-        publisher.committed_report_page(report_task, &id, cursor, start, count)?
+    let recover = start.is_none() && bound.is_none() && published_task.is_none();
+    let mut value = if let Some((metadata, page)) =
+        store.file_report_page(report_task, &id, recover, (cursor, start, count))?
+    {
+        if bound.as_ref().is_some_and(|b| page.sha256 != b.sha256) {
+            return Err(CoreError::Refused("deliverable_binding_changed"));
+        }
+        direct_report_page_value(&id, page, metadata)?
     } else {
-        publisher.read_report_edition(report_task, &id, cursor, count)?
+        let (page, sequence) = if recover {
+            publisher.read_report_edition(report_task, &id, cursor, count)?
+        } else {
+            publisher.committed_report_page(report_task, &id, cursor, start, count)?
+        };
+        if bound.as_ref().is_some_and(|b| page.sha256 != b.sha256) {
+            return Err(CoreError::Refused("deliverable_binding_changed"));
+        }
+        let mut value = published_report_value(store, report_task, &id, page, sequence)?;
+        value["source_attachments"] = source_attachments(store, report_task, &id)?;
+        value
     };
-    if bound.as_ref().is_some_and(|b| page.sha256 != b.sha256) {
-        return Err(CoreError::Refused("deliverable_binding_changed"));
-    }
-    let mut value = published_report_value(store, report_task, &id, page, sequence)?;
-    value["source_attachments"] = source_attachments(store, report_task, &id)?;
     if bound.is_none() && published_task.is_some() {
         value["_external_report"] = json!(true);
     }
     Ok((value, bound))
+}
+
+pub(super) fn direct_report_page_value(
+    id: &str,
+    page: ContentPage,
+    report: CommittedReport,
+) -> CoreResult<Value> {
+    let mut value = published_report_page_value(
+        &report.task_id,
+        id,
+        page,
+        json!({
+            "title": report.title,
+            "summary": report.summary,
+            "author": report.author,
+            "kind": report.kind,
+            "size_bytes": report.size_bytes,
+            "source_revision": report.source_revision,
+            "artifacts": report.artifacts_json,
+            "created_at": report.created_at,
+            "updated_at": report.updated_at,
+        }),
+    )?;
+    value["source_attachments"] = serde_json::from_str(&report.source_attachments)?;
+    Ok(value)
 }
 
 pub(super) fn published_report_value(
@@ -333,23 +386,6 @@ pub(super) fn published_report_value(
     content: ContentPage,
     sequence: i64,
 ) -> CoreResult<Value> {
-    let total = content.total_characters as u64;
-    let end = content
-        .next_cursor
-        .as_deref()
-        .map(cortex_core::store::documents::report_cursor_offset)
-        .transpose()?
-        .unwrap_or(total);
-    let start = end
-        .checked_sub(content.markdown.chars().count() as u64)
-        .ok_or(CoreError::Refused("invalid_cursor"))?;
-    let remaining = total
-        .checked_sub(end)
-        .ok_or(CoreError::Refused("invalid_cursor"))?;
-    let mut value = page("report_id", id, content);
-    value["start_character"] = json!(start);
-    value["end_character"] = json!(end);
-    value["remaining_characters"] = json!(remaining);
     let metadata = store.read(|db| {
         Ok(db.query_row(
             "SELECT e.title,e.summary,e.author,r.kind,e.size_bytes,
@@ -369,6 +405,32 @@ pub(super) fn published_report_value(
             },
         )?)
     })?;
+    published_report_page_value(task, id, content, metadata)
+}
+
+pub(super) fn published_report_page_value(
+    task: &str,
+    id: &str,
+    content: ContentPage,
+    metadata: Value,
+) -> CoreResult<Value> {
+    let total = content.total_characters as u64;
+    let end = content
+        .next_cursor
+        .as_deref()
+        .map(cortex_core::store::documents::report_cursor_offset)
+        .transpose()?
+        .unwrap_or(total);
+    let start = end
+        .checked_sub(content.markdown.chars().count() as u64)
+        .ok_or(CoreError::Refused("invalid_cursor"))?;
+    let remaining = total
+        .checked_sub(end)
+        .ok_or(CoreError::Refused("invalid_cursor"))?;
+    let mut value = page("report_id", id, content);
+    value["start_character"] = json!(start);
+    value["end_character"] = json!(end);
+    value["remaining_characters"] = json!(remaining);
     if !matches!(metadata["kind"].as_str(), Some("report" | "pipeline")) {
         return Err(CoreError::Refused("use_read_source"));
     }
@@ -410,27 +472,55 @@ fn read(store: &Store, i: &Identity, name: &str, args: &Value) -> CoreResult<Val
         }
         "list_reports" => {
             let project_scope = args["scope"].as_str() == Some("project");
-            let reports = if project_scope {
-                project_report_list(store, i, cursor, count)?
+            let binding = digest(&serde_json::to_vec(&(
+                &i.task,
+                &i.principal,
+                &i.attempt,
+                i.epoch,
+            ))?);
+            let (metadata, reports_cursor) = if let Some((rows, next)) = store
+                .file_report_catalogue(
+                    (!project_scope).then_some(i.task.as_str()),
+                    &binding[..24],
+                    cursor,
+                    count,
+                )? {
+                let mut metadata = Vec::with_capacity(rows.len());
+                for (report, latest_updated) in rows {
+                    let mut value = serde_json::to_value(report.metadata()?)?;
+                    if project_scope {
+                        value["task_id"] = json!(report.task_id);
+                    }
+                    value["created_at"] = json!(report.created_at);
+                    value["updated_at"] = json!(latest_updated);
+                    value["source_attachments"] = serde_json::from_str(&report.source_attachments)?;
+                    metadata.push(value);
+                }
+                (json!(metadata), next)
             } else {
-                publisher.list(&i.task, cursor, count)?
-            };
-            let mut metadata = serde_json::to_value(&reports.reports)?;
-            for report in metadata.as_array_mut().unwrap() {
-                let (report_task_owned, created, updated) = store.read(|db| Ok(db.query_row(
+                let reports = if project_scope {
+                    project_report_list(store, i, cursor, count)?
+                } else {
+                    publisher.list(&i.task, cursor, count)?
+                };
+                let mut metadata = serde_json::to_value(&reports.reports)?;
+                for report in metadata.as_array_mut().unwrap() {
+                    let (report_task_owned, created, updated) = store.read(|db| Ok(db.query_row(
                     "SELECT r.task_id,r.created_at,e.updated_at FROM reports r JOIN editions e ON e.report_id=r.id
                      WHERE r.id=? ORDER BY e.sequence DESC LIMIT 1",
                     [text(report, "report_id")?], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?)))?))?;
-                let report_task = report_task_owned.as_str();
-                if project_scope {
-                    report["task_id"] = json!(report_task);
+                    let report_task = report_task_owned.as_str();
+                    if project_scope {
+                        report["task_id"] = json!(report_task);
+                    }
+                    report["created_at"] = json!(created);
+                    report["updated_at"] = json!(updated);
+                    let attachments =
+                        source_attachments(store, report_task, text(report, "report_id")?)?;
+                    report["source_attachments"] = attachments;
                 }
-                report["created_at"] = json!(created);
-                report["updated_at"] = json!(updated);
-                let attachments =
-                    source_attachments(store, report_task, text(report, "report_id")?)?;
-                report["source_attachments"] = attachments;
-            }
+                (metadata, reports.next_cursor)
+            };
             let drafts = publisher.own_drafts(
                 &i.task,
                 &i.principal,
@@ -470,7 +560,7 @@ fn read(store: &Store, i: &Identity, name: &str, args: &Value) -> CoreResult<Val
             } else {
                 Value::Null
             };
-            Ok(json!({"reports":metadata,"next_cursor":reports.next_cursor,
+            Ok(json!({"reports":metadata,"next_cursor":reports_cursor,
                 "own_drafts":own_drafts,"drafts_next":drafts_next,
                 "changes":changes,"changes_next":changes_next}))
         }
@@ -575,10 +665,13 @@ pub(super) fn workspace_read_tool(
         if args["report_id"].is_null() && args["cursor"].is_null() {
             return Err(CoreError::Refused("invalid_arguments"));
         }
-        !store.read(|db| Ok(db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM workspace_projects WHERE project_id=? AND project_root=? AND activated_by=?)",
-            (project, store.key().checkout_root().to_str(), crate::actor()), |r| r.get::<_, bool>(0),
-        )?))?
+        !match store.file_report_project(project, &crate::actor())? {
+            Some(matches) => matches,
+            None => store.read(|db| Ok(db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM workspace_projects WHERE project_id=? AND project_root=? AND activated_by=?)",
+                (project, store.key().checkout_root().to_str(), crate::actor()), |r| r.get::<_, bool>(0),
+            )?))?,
+        }
     } else {
         false
     };
@@ -895,7 +988,7 @@ pub(super) fn execute(
                     artifacts: args.get("artifacts").cloned().unwrap_or(json!([])),
                 },
                 |markdown| {
-                    use crate::native_publication_language::{obvious_mismatch, REPORT_LANGUAGE};
+                    use crate::native_publication_language::{REPORT_LANGUAGE, obvious_mismatch};
                     if obvious_mismatch(REPORT_LANGUAGE, markdown) {
                         return Err(CoreError::Refused("publication_language_mismatch"));
                     }
@@ -1265,13 +1358,15 @@ mod tests {
             first_reports[0]["report_id"],
             second["reports"][0]["report_id"]
         );
-        assert!(read(
-            &store,
-            &identity(),
-            "list_reports",
-            &json!({"scope":"project","limit":1,"cursor":"lp.invalid"})
-        )
-        .is_err());
+        assert!(
+            read(
+                &store,
+                &identity(),
+                "list_reports",
+                &json!({"scope":"project","limit":1,"cursor":"lp.invalid"})
+            )
+            .is_err()
+        );
         assert!(published2.report_id != published.report_id);
     }
 }
@@ -1280,8 +1375,8 @@ mod tests {
 mod required_read_tests {
     use super::*;
     use cortex_core::{
-        lifecycle::{completion, plan, FoundationGuards, TaskMachine},
         OpenMode, ProjectKey, StoreChannel, TaskState,
+        lifecycle::{FoundationGuards, TaskMachine, completion, plan},
     };
 
     #[test]
@@ -1447,10 +1542,12 @@ mod required_read_tests {
             json!({"report_id":optional.report_id}),
         )
         .unwrap();
-        assert!(optional_page["markdown"]
-            .as_str()
-            .unwrap()
-            .contains("Optional evidence"));
+        assert!(
+            optional_page["markdown"]
+                .as_str()
+                .unwrap()
+                .contains("Optional evidence")
+        );
         assert_eq!(
             batch_read(
                 &section,
@@ -1462,13 +1559,15 @@ mod required_read_tests {
             "required_report_direct_read"
         );
         // Reading only the end using a real positioned read is not a whole-report chain.
-        assert!(read(
-            &store,
-            &whole,
-            &whole_identity,
-            json!({"report_id":report.report_id,"start":4000})
-        )["next_cursor"]
-            .is_null());
+        assert!(
+            read(
+                &store,
+                &whole,
+                &whole_identity,
+                json!({"report_id":report.report_id,"start":4000})
+            )["next_cursor"]
+                .is_null()
+        );
         assert!(unread(&store, &whole, &whole_identity).is_some());
         let first = read(
             &store,
@@ -1509,12 +1608,16 @@ mod required_read_tests {
         assert_eq!(tail["end_character"], total);
         assert!(tail["next_cursor"].is_null());
         let (_, mixed) = unread(&store, &whole, &whole_identity).unwrap();
-        assert!(mixed
-            .iter()
-            .any(|item| item.contains("whole report: cursor continuation")));
-        assert!(mixed
-            .iter()
-            .any(|item| item.contains("unread characters 0..10")));
+        assert!(
+            mixed
+                .iter()
+                .any(|item| item.contains("whole report: cursor continuation"))
+        );
+        assert!(
+            mixed
+                .iter()
+                .any(|item| item.contains("unread characters 0..10"))
+        );
         let missing = preflight(&whole, &whole_identity);
         assert_eq!(missing[0]["next_cursor"], first["next_cursor"]);
         assert_eq!(
@@ -1591,7 +1694,10 @@ mod required_read_tests {
         assert_eq!(code, "required_reports_unread");
         assert_eq!(
             missing,
-            [format!("{} (whole report: cursor continuation required from character 2000; resume with next_cursor from the last linked page, or restart at character 0 and follow each next_cursor)", report.report_id)]
+            [format!(
+                "{} (whole report: cursor continuation required from character 2000; resume with next_cursor from the last linked page, or restart at character 0 and follow each next_cursor)",
+                report.report_id
+            )]
         );
 
         // Add the missing link after the tail receipt, then reread every page
@@ -1878,16 +1984,18 @@ mod required_read_tests {
             assert!(digest.to_string().chars().count() <= 1_500);
         }
         assert!(unread(&store, &replacement, &replacement_identity).is_none());
-        assert!(crate::native_review_delivery::inline(
-            &store,
-            &replacement,
-            &replacement_identity,
-            store.key().checkout_root(),
-            false,
-            "open_failed_check",
-            &missing,
-        )
-        .is_none());
+        assert!(
+            crate::native_review_delivery::inline(
+                &store,
+                &replacement,
+                &replacement_identity,
+                store.key().checkout_root(),
+                false,
+                "open_failed_check",
+                &missing,
+            )
+            .is_none()
+        );
         assert_eq!(submit().unwrap()["outcome"], "recorded");
         assert_eq!(published_count(), 5);
         drop(store);

@@ -5,6 +5,7 @@ use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
 pub(super) fn supports(n: &str) -> bool {
     matches!(n, "list_sources" | "read_source")
 }
@@ -231,6 +232,176 @@ fn constraint_id(id: &str) -> CoreResult<(i64, bool)> {
     Ok((event_id, steering.is_some()))
 }
 
+use crate::native_command_credential::PublicationGuard;
+
+pub(super) fn assignment_reference(args: &Value) -> bool {
+    matches!(
+        args["source_ref"]
+            .as_str()
+            .and_then(|r| r.split_once(':'))
+            .map(|v| v.0),
+        Some("plan-context" | "plan-objective" | "plan-competency")
+    )
+}
+
+// One authenticated channel, at most one anonymous file per text kind.
+#[derive(Default)]
+pub(super) struct AssignmentFiles(
+    std::sync::Mutex<std::collections::HashMap<String, AssignmentFile>>,
+);
+struct AssignmentFile {
+    task: String,
+    assignment: String,
+    guard: PublicationGuard,
+    meta: Value,
+    file: std::fs::File,
+    len: usize,
+}
+
+fn private_file(dir: &Path) -> CoreResult<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).mode(0o600);
+    #[cfg(target_os = "linux")]
+    if let Ok(file) = options.clone().custom_flags(libc::O_TMPFILE).open(dir) {
+        return Ok(file);
+    }
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let path = dir.join(format!(".assignment-{}-{id}", std::process::id()));
+    let file = options.create_new(true).open(&path)?;
+    std::fs::remove_file(path)?;
+    Ok(file)
+}
+
+impl AssignmentFiles {
+    // The caller re-authenticates the live assignment on every read. A new
+    // policy or a changed publication guard requires full validation again.
+    fn read(
+        &self,
+        dir: &Path,
+        i: &Identity,
+        reference: &str,
+        offset: usize,
+        limit: usize,
+        guard: PublicationGuard,
+        load: impl FnOnce(&PublicationGuard) -> CoreResult<(Value, Vec<u8>)>,
+    ) -> CoreResult<Value> {
+        use std::io::Write;
+        let assignment = i
+            .assignment
+            .as_deref()
+            .filter(|_| i.role == "worker" && i.stage.as_deref() == Some("execution"))
+            .ok_or(CoreError::Refused("unknown_source_ref"))?;
+        let kind = reference
+            .split_once(':')
+            .ok_or(CoreError::Refused("invalid_source_ref"))?
+            .0;
+        let mut files = self
+            .0
+            .lock()
+            .map_err(|_| CoreError::Refused("storage_unavailable"))?;
+        if !files.get(kind).is_some_and(|f| {
+            f.task == i.task
+                && f.assignment == assignment
+                && f.meta["source_ref"] == reference
+                && f.guard == guard
+        }) {
+            let (meta, bytes) = load(&guard)?;
+            let mut file = private_file(dir)?;
+            file.write_all(&bytes)?;
+            files.insert(
+                kind.into(),
+                AssignmentFile {
+                    task: i.task.clone(),
+                    assignment: assignment.into(),
+                    guard,
+                    meta,
+                    file,
+                    len: bytes.len(),
+                },
+            );
+        }
+        let source = files
+            .get_mut(kind)
+            .ok_or(CoreError::Refused("unknown_source_ref"))?;
+        let mut buf = vec![0; limit.min(2048).min(source.len.saturating_sub(offset))];
+        if !buf.is_empty() {
+            source.file.seek(SeekFrom::Start(offset as u64))?;
+            source.file.read_exact(&mut buf)?;
+        }
+        Ok(byte_page(
+            source.meta.clone(),
+            &buf,
+            offset,
+            source.len as u64,
+        ))
+    }
+}
+
+fn assignment_source(
+    db: &Connection,
+    i: &Identity,
+    reference: &str,
+    check_publication: impl FnOnce(&Value) -> CoreResult<()>,
+) -> CoreResult<(Value, Vec<u8>)> {
+    let unknown = || CoreError::Refused("unknown_source_ref");
+    let assignment = i
+        .assignment
+        .as_deref()
+        .filter(|_| i.role == "worker" && i.stage.as_deref() == Some("execution"))
+        .ok_or_else(unknown)?;
+    // The active assignment binds the node. Plan amendments cannot change a
+    // claimed node and the digest binds each continuation to the same bytes.
+    let (kind, _) = reference
+        .split_once(':')
+        .ok_or(CoreError::Refused("invalid_source_ref"))?;
+    let row: Option<(String, Option<String>)> = db
+        .query_row(
+            "SELECT n.node_id, CASE ?3 WHEN 'plan-objective' THEN n.objective ELSE t.plan_json END
+             FROM runtime_tasks t JOIN runtime_nodes n
+               ON n.task_id=t.task_id AND n.revision=t.revision
+             WHERE t.task_id=?1 AND n.assignment_ref=?2 AND n.stage='execution' AND n.status='running'",
+            (&i.task, assignment, kind),
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let (node, raw) = row.ok_or_else(unknown)?;
+    let raw = raw.ok_or_else(unknown)?;
+    use cortex_core::assignment_brief::{
+        competency_reason_source, coordinator_context_source, execution_objective_source,
+    };
+    let value = if kind == "plan-objective" {
+        Value::String(raw)
+    } else {
+        let plan: Value = serde_json::from_str(&raw)?;
+        let mut route = cortex_core::lifecycle::plan::node_routing(&plan, &node);
+        match kind {
+            "plan-context" if route["context"].is_object() => route["context"].take(),
+            "plan-competency" if route["base_sufficiency_reason"].is_string() => {
+                route["base_sufficiency_reason"].take()
+            }
+            _ => return Err(unknown()),
+        }
+    };
+    let body = match value.as_str() {
+        Some(text) => std::borrow::Cow::Borrowed(text),
+        None => std::borrow::Cow::Owned(value.to_string()),
+    };
+    let (actual, digest) = match kind {
+        "plan-objective" => execution_objective_source(&body),
+        "plan-competency" => competency_reason_source(&body),
+        _ => coordinator_context_source(body.as_bytes()),
+    };
+    if actual != reference {
+        return Err(unknown());
+    }
+    check_publication(&value)?;
+    let meta = json!({"source_ref":reference,"kind":kind,"availability":"stored",
+        "sha256":digest,"trust_label":"coordinator_context"});
+    Ok((meta, body.into_owned().into_bytes()))
+}
+
 pub(super) fn execute(
     store: &Store,
     i: &Identity,
@@ -238,6 +409,8 @@ pub(super) fn execute(
     name: &str,
     args: &Value,
     batched: bool,
+    root: &Path,
+    files: &AssignmentFiles,
 ) -> CoreResult<Value> {
     let decision = i.stage.as_deref() == Some(cortex_core::lifecycle::obstacles::DECISION_STAGE);
     if name == "list_sources" {
@@ -290,6 +463,22 @@ pub(super) fn execute(
         .ok_or(CoreError::Refused("invalid_source_ref"))?;
     let offset = args["offset"].as_u64().unwrap_or(0) as usize;
     let limit = args["limit"].as_u64().unwrap_or(65536) as usize;
+    if assignment_reference(args) {
+        let guard = PublicationGuard::load(root)?;
+        return files
+            .read(
+                &store.key().directory(),
+                i,
+                reference,
+                offset,
+                limit,
+                guard,
+                |guard| {
+                    store.read(|db| assignment_source(db, i, reference, |value| guard.check(value)))
+                },
+            )
+            .map(reply);
+    }
     if decision {
         if let Some((id, field @ ("answer" | "question"))) = reference.rsplit_once(':') {
             let question_text = cortex_core::lifecycle::waits::question_text_sql();
@@ -475,6 +664,114 @@ pub(super) fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn assignment_source_pages_preserve_context_and_bind_to_the_execution_assignment() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE runtime_tasks (task_id TEXT, revision INTEGER, plan_json TEXT);
+             CREATE TABLE runtime_nodes (task_id TEXT, revision INTEGER, node_id TEXT,
+               assignment_ref TEXT, stage TEXT, status TEXT, objective TEXT);
+             INSERT INTO runtime_nodes VALUES
+                ('task',1,'mine','my-assignment','execution','running','Mine'),
+                ('task',1,'peer','peer-assignment','execution','running','Peer');",
+        )
+        .unwrap();
+        let plan = json!({"tasks":[
+            {"id":"mine","context":{"facts":["first","\0é🧪русский\n".repeat(4_000)],"decisions":["Keep it"]},"base_sufficiency_reason":"Reason"},
+            {"id":"peer","context":{"facts":["first","peer fact"]}},
+        ]});
+        let body = plan["tasks"][0]["context"].to_string();
+        let (reference, digest) =
+            cortex_core::assignment_brief::coordinator_context_source(body.as_bytes());
+        db.execute(
+            "INSERT INTO runtime_tasks VALUES ('task',1,?)",
+            [plan.to_string()],
+        )
+        .unwrap();
+        let mut identity = Identity {
+            task: "task".into(),
+            attempt: "attempt".into(),
+            principal: "principal".into(),
+            epoch: 1,
+            role: "worker".into(),
+            profile: None,
+            stage: Some("execution".into()),
+            read_only: true,
+            assignment: Some("my-assignment".into()),
+            session: None,
+        };
+        let blocked = assignment_source(&db, &identity, &reference, |value| {
+            assert_eq!(value, &plan["tasks"][0]["context"]);
+            Err(CoreError::Refused("credential_in_publication"))
+        });
+        assert_eq!(blocked.unwrap_err().code(), "credential_in_publication");
+        let allow = |_: &Value| Ok(());
+        let files = AssignmentFiles::default();
+        let dir = std::env::current_dir().unwrap();
+        let read = |identity: &Identity, reference: &str, offset| {
+            files.read(
+                &dir,
+                identity,
+                reference,
+                offset,
+                65536,
+                PublicationGuard::empty_for_test(),
+                |_| {
+                    assert_eq!(offset, 0, "continuation reloaded the full plan");
+                    assignment_source(&db, identity, reference, allow)
+                },
+            )
+        };
+        let mut offset = 0;
+        let mut recovered = Vec::new();
+        loop {
+            let result = read(&identity, &reference, offset).unwrap();
+            let chunk = result["chunk"].as_str().unwrap();
+            match result["encoding"].as_str().unwrap() {
+                "utf-8" => recovered.extend_from_slice(chunk.as_bytes()),
+                "base64" => recovered.extend(
+                    base64::engine::general_purpose::STANDARD
+                        .decode(chunk)
+                        .unwrap(),
+                ),
+                encoding => panic!("unexpected source encoding {encoding}"),
+            }
+            assert!(recovered.len() - offset <= 2_048);
+            assert_eq!(result["total_size"], body.len());
+            assert_eq!(result["sha256"], digest);
+            if let Some(next) = result["next_offset"].as_u64() {
+                assert_eq!(next as usize, recovered.len());
+                offset = next as usize;
+            } else {
+                break;
+            }
+        }
+        assert_eq!(recovered, body.as_bytes());
+        for (reference, expected) in [
+            (
+                cortex_core::assignment_brief::execution_objective_source("Mine").0,
+                "Mine",
+            ),
+            (
+                cortex_core::assignment_brief::competency_reason_source("Reason").0,
+                "Reason",
+            ),
+        ] {
+            let result = read(&identity, &reference, 0).unwrap();
+            assert_eq!(result["chunk"], expected);
+            assert!(result["next_offset"].is_null());
+        }
+        let peer_body = plan["tasks"][1]["context"].to_string();
+        let (peer_reference, _) =
+            cortex_core::assignment_brief::coordinator_context_source(peer_body.as_bytes());
+        assert!(read(&identity, &peer_reference, 0).is_err());
+        identity.assignment = Some("peer-assignment".into());
+        assert!(read(&identity, &reference, 0).is_err());
+        identity.assignment = Some("my-assignment".into());
+        identity.stage = Some("review".into());
+        assert!(read(&identity, &reference, 0).is_err());
+    }
 
     #[test]
     fn every_utf8_split_preserves_source_digest() {

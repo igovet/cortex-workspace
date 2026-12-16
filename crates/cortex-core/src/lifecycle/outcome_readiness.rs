@@ -238,6 +238,11 @@ pub fn check_inputs(result: &Value) -> Vec<Vec<String>> {
         .collect()
 }
 
+struct CheckEvidence {
+    receipts: Vec<Value>,
+    missing: Vec<Vec<String>>,
+}
+
 fn verified_checks(
     db: &Connection,
     task: &str,
@@ -245,14 +250,15 @@ fn verified_checks(
     result: &Value,
     snapshot: &EvidenceSnapshot,
     work_sets: &BTreeMap<Vec<String>, String>,
-) -> CoreResult<Option<Vec<Value>>> {
+) -> CoreResult<CheckEvidence> {
     let mut receipts = Vec::new();
+    let mut missing = Vec::new();
     let mut references = BTreeSet::new();
     let Some(execution_event) = result["execution_event"].as_i64() else {
-        return Ok(None);
+        return Ok(CheckEvidence { receipts, missing: spec.checks.clone() });
     };
     let Some(repair_paths) = super::outcome_review::paths(db, task, spec, execution_event)? else {
-        return Ok(None);
+        return Ok(CheckEvidence { receipts, missing: spec.checks.clone() });
     };
     let sources = verification_sources(db, task, spec, result)?;
     let checks = sources.iter().flat_map(|source| {
@@ -360,10 +366,13 @@ fn verified_checks(
                 break;
             }
         }
-        let Some(found) = found else { return Ok(None) };
-        receipts.push(found);
+        if let Some(found) = found {
+            receipts.push(found);
+        } else {
+            missing.push(argv.clone());
+        }
     }
-    Ok(Some(receipts))
+    Ok(CheckEvidence { receipts, missing })
 }
 
 pub fn status(
@@ -378,24 +387,27 @@ pub fn status(
         .find(|spec| spec.id == outcome)
         .ok_or(CoreError::Refused("outcome_ready_action_unknown"))?;
     let Some((execution_event, event)) = execution(db, task, &spec)? else {
-        return Ok(json!({"state":"repair_pending","outcome":outcome}));
+        return Ok(json!({"state":"repair_pending","outcome":outcome,"node":spec.node}));
     };
     let Some(review_event) =
         super::outcome_review::approved(db, task, &spec, snapshot, execution_event)?
     else {
         return Ok(
-            json!({"state":"review_pending","outcome":outcome,"execution_event":execution_event}),
+            json!({"state":"review_pending","outcome":outcome,"execution_event":execution_event,
+                "report":event["result"]["report_ref"]}),
         );
     };
-    let Some(checks) = verified_checks(db, task, &spec, &event, snapshot, work_sets)? else {
+    let CheckEvidence { receipts, missing } = verified_checks(db, task, &spec, &event, snapshot, work_sets)?;
+    if !missing.is_empty() {
         return Ok(
-            json!({"state":"verification_pending","outcome":outcome,"execution_event":execution_event,"review_event":review_event}),
+            json!({"state":"verification_pending","outcome":outcome,"execution_event":execution_event,
+                "review_event":review_event,"missing_verification":missing,"verified_checks":receipts}),
         );
-    };
+    }
     let source = owner_context(db, task)?.map(|(id, _)| id);
     let evidence = json!({"spec":spec,"execution_event":execution_event,"review_event":review_event,
         "report":event["result"]["report_ref"],"report_digest":event["result"]["report_digest"],
-        "repair_source":event["result"]["project_digest"],"checks":checks});
+        "repair_source":event["result"]["project_digest"],"checks":receipts});
     let binding = crate::digest(&serde_json::to_vec(&evidence)?);
     let latest = latest_action(db, task, outcome)?;
     let settled = latest.as_ref().is_some_and(|(_, action)| {
@@ -1023,6 +1035,7 @@ pub(super) fn require_provider_confirmation(
     task: &str,
     owner_closed_outcomes: &[Value],
 ) -> CoreResult<()> {
+    let mut gaps = Vec::new();
     for spec in specs(db, task)? {
         let mut matching = owner_closed_outcomes
             .iter()
@@ -1035,17 +1048,29 @@ pub(super) fn require_provider_confirmation(
             continue;
         }
         let current = execution(db, task, &spec)?.map(|(id, _)| id);
-        let confirmed = latest_action(db, task, &spec.id)?.is_some_and(|(_, action)| {
+        let latest = latest_action(db, task, &spec.id)?;
+        let confirmed = latest.as_ref().is_some_and(|(_, action)| {
             action["provider_state"] == "CLOSED"
                 && action["repository"] == spec.repository
                 && action["issue"] == spec.issue
                 && current.is_some_and(|event| action["execution_event"] == event)
         });
         if !confirmed {
-            return refuse("outcome_provider_unconfirmed");
+            gaps.push(json!({
+                "id":spec.id,"node":spec.node,"execution_event":current,
+                "last_provider_event":latest.as_ref().map(|(event, _)| event),
+                "last_provider_state":latest.as_ref().map(|(_, action)| &action["provider_state"]),
+                "required":"current_provider_confirmation"
+            }));
         }
     }
-    Ok(())
+    if gaps.is_empty() {
+        return Ok(());
+    }
+    Err(CoreError::CompletionGap {
+        code: "outcome_provider_unconfirmed",
+        detail: json!({"outcome_gaps":gaps}),
+    })
 }
 
 pub fn provider_in_flight(db: &Connection, task: &str, outcome: Option<&str>) -> CoreResult<bool> {

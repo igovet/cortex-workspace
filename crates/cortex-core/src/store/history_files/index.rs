@@ -2,7 +2,8 @@
 //! from the sort keys and the 24-byte branch nodes. A mutation appends only
 //! the changed paths and a new root triple. Old cursors pin their own root
 //! without locking the writer. A failed SQL transaction publishes no root.
-//! This is a disposable replica, never the source of recovery or durability.
+//! Format 14 keeps this file durable beside the database: appends happen only
+//! under SQLite's write lock and are synced before the root commits.
 mod pages;
 use super::Table;
 use crate::{CoreError, CoreResult};
@@ -492,6 +493,30 @@ impl Index {
             }),
         })
     }
+    /// Open the durable index of a format-14 store. Bytes beyond the last
+    /// committed root are unreachable garbage from a failed transaction.
+    pub(crate) fn open(file: File) -> CoreResult<Self> {
+        let end = file.metadata()?.len().max(1);
+        Ok(Self {
+            active: Mutex::new(Active {
+                file: Arc::new(Storage::new(file)),
+                end,
+                baseline: end,
+            }),
+        })
+    }
+    pub(crate) fn sync(&self) -> CoreResult<()> {
+        let file = self.active.lock().map_err(|_| BAD)?.file.clone();
+        file.sync()
+    }
+    // Another connection or process may have appended under its own write
+    // transaction. Never write over, or bound reads below, the file end.
+    fn refresh(active: &mut Active) -> CoreResult<()> {
+        if !active.file.active() {
+            active.end = active.end.max(active.file.len()?);
+        }
+        Ok(())
+    }
     // Only the first replay on an unpublished scratch projection may reuse
     // nodes. A failure during this phase discards the entire scratch file.
     pub(crate) fn begin_bootstrap(&self) {
@@ -508,7 +533,8 @@ impl Index {
         Ok(())
     }
     fn snapshot(&self) -> CoreResult<Tree> {
-        let active = self.active.lock().map_err(|_| BAD)?;
+        let mut active = self.active.lock().map_err(|_| BAD)?;
+        Self::refresh(&mut active)?;
         Ok(Tree {
             file: active.file.clone(),
             end: active.end,
@@ -517,6 +543,7 @@ impl Index {
     }
     fn modify(&self, root: u64, id: i64, row: Option<&[Value]>, insert: bool) -> CoreResult<u64> {
         let mut active = self.active.lock().map_err(|_| BAD)?;
+        Self::refresh(&mut active)?;
         let mut tree = Tree {
             file: active.file.clone(),
             end: active.end,

@@ -349,6 +349,7 @@ pub fn final_outcome_diagnosis(
         .filter_map(|item| plan::outcome_id(&item["id"]))
         .collect();
     let mut seen = BTreeSet::new();
+    let mut duplicates = BTreeSet::new();
     let mut missing_evidence = BTreeSet::new();
     let mut unknown = BTreeSet::new();
     let mut unfinished = BTreeSet::new();
@@ -360,7 +361,9 @@ pub fn final_outcome_diagnosis(
             unknown.insert(id);
             continue;
         }
-        seen.insert(id);
+        if !seen.insert(id) {
+            duplicates.insert(id);
+        }
         if needs_evidence(item) {
             missing_evidence.insert(id);
         } else if item["status"] == "not_done" {
@@ -371,6 +374,7 @@ pub fn final_outcome_diagnosis(
         "plan_outcomes":planned,
         "missing_outcome_ids":expected.difference(&seen).collect::<Vec<_>>(),
         "unknown_outcome_ids":unknown,
+        "duplicate_outcome_ids":duplicates,
         "missing_evidence_for":missing_evidence,
         "not_done_outcome_ids":unfinished,
     }))
@@ -467,12 +471,22 @@ pub fn goal_met(db: &Connection, task: &str, payload: &Value) -> CoreResult<bool
         return Ok(planned.is_none());
     };
     let owner = payload["owner_closed_as_is"] == true;
-    if list.iter().any(|o| o["status"] != "done") && !owner {
-        return Ok(false);
+    let mut ids = BTreeSet::new();
+    for outcome in list {
+        let Some(id) = plan::outcome_id(&outcome["id"]) else {
+            return Ok(false);
+        };
+        if !ids.insert(id)
+            || !matches!(outcome["status"].as_str(), Some("done" | "not_done"))
+            || needs_evidence(outcome)
+            || (outcome["status"] == "not_done" && !owner)
+        {
+            return Ok(false);
+        }
     }
-    Ok(planned.unwrap_or_default().iter().all(|o| {
-        list.iter()
-            .any(|s| s["id"] == o["id"] && (s["status"] == "done" || owner))
+    Ok(planned.is_none_or(|outcomes| {
+        outcomes.len() == ids.len()
+            && outcomes.iter().all(|o| plan::outcome_id(&o["id"]).is_some_and(|id| ids.contains(id)))
     }))
 }
 pub fn disclosed(db: &Connection, task: &str, text: &str, entries: &Value) -> CoreResult<String> {
@@ -3310,15 +3324,10 @@ pub fn close_answer_tx(
     };
     match outcome {
         Ok(()) => Ok(()),
-        Err(CoreError::Refused(
-            gap @ ("sprint_plan_completion_required" | "outcome_provider_unconfirmed"),
-        )) => {
-            event_tx(
-                db,
-                task,
-                "ANSWER_NOT_CERTIFIED",
-                json!({"revision":revision,"reason":gap}),
-            )?;
+        Err(error) if matches!(
+            error.code(), "sprint_plan_completion_required" | "outcome_provider_unconfirmed"
+        ) => {
+            record_answer_revision_refusal(db, task, revision, &error)?;
             db.execute(
                 "UPDATE runtime_tasks SET synthesis=NULL WHERE task_id=?",
                 [task],
@@ -3371,6 +3380,9 @@ fn record_answer_revision_refusal(
     let mut payload = json!({"revision":revision,"reason":error.code()});
     if let CoreError::CompletionRevisionDrift(drift) = error {
         payload["completion_drift"] = drift.clone();
+    }
+    if let CoreError::CompletionGap { detail, .. } = error {
+        payload["completion_gap"] = detail.clone();
     }
     event_tx(db, task, "ANSWER_NOT_CERTIFIED", payload)?;
     Ok(())

@@ -1,6 +1,6 @@
 import { createRoot } from "solid-js";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { emptySession, emptyWorkspace, mapDecision, type ConversationUpdate, type WorkspaceState } from "@cortex/workspace-domain";
+import { emptySession, emptyWorkspace, mapDecision, type ConversationUpdate, type TaskOverlay, type WorkspaceState } from "@cortex/workspace-domain";
 import { createWorkspaceStore } from "../src/store";
 import { flush, projection, scriptedPort, wireDecision, withTask } from "./support";
 import { sessionModel } from "../src/session-model";
@@ -11,6 +11,39 @@ const storeOn = (port: Parameters<typeof createWorkspaceStore>[0], options: Para
 const titles = (state: WorkspaceState) => state.tasks.map(t => t.title);
 
 describe("workspace store", () => {
+  it("polls a visible paused task until exit is confirmed without overlapping reads or fetching history", async () => {
+    const s = scriptedPort(), state = withTask(emptyWorkspace(), "Stopping"), task = state.tasks[0];
+    Object.assign(task, {status:"paused", executionId:"exec", warnings:["external_close_waiting_for_exit"]});
+    let finish!: () => void;
+    const poll = vi.fn((_project: string, _task: string, _execution: string, current: () => boolean) =>
+      new Promise<void>(resolve => { finish = () => {
+        if (current()) s.emit(projection("2", {...state, tasks:[{...task, warnings:[]}]}));
+        resolve();
+      }; }));
+    Object.assign(s.port, {refreshExitWait:poll});
+    const store = storeOn(s.port);
+    await flush();
+    s.emit(projection("1", state));
+    vi.useFakeTimers();
+    const release = store.interest("p", "facts", task.id, true);
+    const queries = vi.spyOn(s.port, "query");
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(poll.mock.calls.map(args => args.slice(0, 3))).toEqual([["p", task.id, "exec"]]);
+    release();
+    finish();
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(store.state().tasks[0].warnings).toContain("external_close_waiting_for_exit");
+    const reopen = store.interest("p", "facts", task.id, true);
+    queries.mockClear();
+    await vi.advanceTimersByTimeAsync(3000);
+    finish();
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(store.state().tasks[0].warnings).toEqual([]);
+    expect(poll).toHaveBeenCalledTimes(2);
+    expect(queries).not.toHaveBeenCalled();
+    reopen();
+  });
+
   it("removes an acknowledged question from the sidebar and session until a new revision arrives", async () => {
     const s = scriptedPort(), store = storeOn(s.port);
     await flush();
@@ -261,6 +294,37 @@ describe("workspace store", () => {
     const receipt = await store.dispatch({ type: "start_task", taskId: "t" }) ;
     expect(receipt).toMatchObject({ ok: false, outcome: "unknown_outcome" });
     expect(store.receipt()?.ok).toBe(false);
+  });
+
+  it("keeps a saved-card warning through reads that say nothing about its task", async () => {
+    const s = scriptedPort(), store = storeOn(s.port);
+    await flush();
+    const state = withTask(emptyWorkspace(), "Saved card"), task = state.tasks[0];
+    task.executionId = "e";
+    s.emit(projection("1", state));
+    const facts = (projectId: string, overlays: Record<string, TaskOverlay>, taskScope?: string[]) => ({ kind: "facts" as const, facts: {
+      projectId, openBranch: "", defaultBranch: "", repo: null, workers: [], reviews: [], overlays, sprints: [], ...(taskScope ? { taskScope } : {}) } });
+    const warn = () => s.emit({ kind: "saved_card_unreconciled", projectId: "p", taskId: task.id, requestId: "r1", outcome: "refused" });
+    warn();
+    expect(store.savedCardWarning(task.id)?.outcome).toBe("refused");
+    // Another project, and this project scoped to another task, carry no record of this card: they say nothing about it.
+    s.emit(facts("other", {}, ["elsewhere"]));
+    expect(store.savedCardWarning(task.id)).toBeDefined();
+    s.emit(facts("p", {}, ["elsewhere"]));
+    expect(store.savedCardWarning(task.id)).toBeDefined();
+    // A read that still reports the saved review state keeps it too.
+    s.emit(facts("p", { [task.id]: { status: "ready_to_merge" } }));
+    expect(store.savedCardWarning(task.id)).toBeDefined();
+    // The owner dismissed it, and no later read brings it back.
+    store.dismissSavedCardWarning(task.id);
+    expect(store.savedCardWarning(task.id)).toBeUndefined();
+    s.emit(facts("p", { [task.id]: { status: "ready_to_merge" } }));
+    expect(store.savedCardWarning(task.id)).toBeUndefined();
+    // A read that covers the task and no longer reports its review state ends it, as a successful reopen does.
+    warn();
+    expect(store.savedCardWarning(task.id)).toBeDefined();
+    s.emit(facts("p", { [task.id]: {} }));
+    expect(store.savedCardWarning(task.id)).toBeUndefined();
   });
 });
 

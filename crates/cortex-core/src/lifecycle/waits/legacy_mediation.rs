@@ -52,6 +52,14 @@ pub(crate) fn card(db: &Connection, task: &str, question: &str) -> CoreResult<Op
     if rows.next()?.is_some() {
         return Err(CoreError::Refused("worker_question_binding_changed"));
     }
+    Ok(Some(from_recorded(version, &mediation, &opening)?))
+}
+
+pub(crate) fn from_recorded(
+    version: i64,
+    mediation: &Value,
+    opening: &Value,
+) -> CoreResult<LegacyCard> {
     let source = &mediation["original_questions"][0];
     let form = QuestionForm {
         question: source["question"]
@@ -75,14 +83,14 @@ pub(crate) fn card(db: &Connection, task: &str, question: &str) -> CoreResult<Op
         .filter(|role| !role.is_empty())
         .unwrap_or("worker")
         .to_owned();
-    Ok(Some(LegacyCard {
+    Ok(LegacyCard {
         version,
         form,
         topic: source["topic"].as_str().map(str::to_owned),
         asked_by,
         source: source.clone(),
         obsolete_options,
-    }))
+    })
 }
 
 impl LegacyCard {

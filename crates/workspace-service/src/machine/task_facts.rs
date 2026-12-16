@@ -1139,11 +1139,6 @@ pub(super) fn result_evidence_db(
     if synthesis.as_deref().is_none_or(str::is_empty) {
         return Err(CoreError::Refused("result_unavailable"));
     }
-    // The legacy projection withholds a result text beyond 32,000 characters with a
-    // content-limit warning; keep that visible unavailability and never accept it.
-    let oversized = synthesis
-        .as_deref()
-        .is_some_and(|s| s.chars().count() > 32000);
     let revision: i64 = db.query_row(
         "SELECT revision FROM runtime_tasks WHERE task_id=?",
         [&task],
@@ -1167,7 +1162,6 @@ pub(super) fn result_evidence_db(
     let accepted_commit_current = accepted_commit
         .is_some_and(|digest| evidence.observed.as_deref() == Some(digest))
         && !evidence.drifted;
-    evidence.warnings |= oversized;
     let answer: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=? AND type='ANSWER_SUBMITTED')",
         [&task],

@@ -69,6 +69,8 @@ fn status_reasons_keep_prose_and_never_expose_known_internal_codes() {
 fn only_measured_and_known_resource_waits_are_shown() {
     for text in [
         "Memory at host: 104.1 MiB available, 128.0 MiB reserve",
+        "Memory at host: 81.2% used including startup reservations (80% launch threshold)",
+        "Waiting for memory pressure to clear; last measurement: Memory PSI at host: full 5.12% ≥ 5%",
         "Memory at configured command scope: 96.2% of hard limit (95% launch threshold)",
         "Waiting for stable memory readings (2 s); last measurement: Memory PSI at cgroup ancestor 100: some 7.30% ≥ 5%",
         "Waiting for a fresh memory sample after another launch (128 MiB startup reserve)",

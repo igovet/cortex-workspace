@@ -4,6 +4,8 @@ pub mod access;
 pub mod assignment_brief;
 pub mod build_cache;
 pub mod channels;
+pub mod coordinator_delta;
+pub mod coordinator_resume;
 pub mod deliverables;
 pub mod error;
 pub mod events;

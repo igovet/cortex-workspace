@@ -118,7 +118,7 @@ fn batches_are_bounded_and_space_is_reclaimed() {
 }
 
 #[test]
-fn unbound_file_store_purge_preserves_store_and_refreshes_open_reader() {
+fn unbound_purge_preserves_store_and_refreshes_open_reader() {
     let project = Project::new();
     let key = project.key();
     drop(StoreExecutor::open_workspace(key.clone()).unwrap());
@@ -134,9 +134,6 @@ fn unbound_file_store_purge_preserves_store_and_refreshes_open_reader() {
 
     let report = writer.purge_unbound_tasks(false, 8, IDLE).unwrap();
     assert_eq!(report.deleted, 1);
-    assert!(key.directory().join("file-state").is_dir());
-    let journals = key.directory().join("history-jsonl");
-    assert_eq!(std::fs::read_dir(journals).unwrap().count(), 1);
     drop(writer);
 
     let reopened = Store::read_for_workspace_retention(key).unwrap();
@@ -147,8 +144,7 @@ fn unbound_file_store_purge_preserves_store_and_refreshes_open_reader() {
 }
 
 #[test]
-fn unbound_file_store_purge_removes_peer_bodies_at_either_endpoint() {
-    use sha2::{Digest, Sha256};
+fn unbound_purge_removes_peer_messages_at_either_endpoint() {
     let project = Project::new();
     let key = project.key();
     let store = project.open();
@@ -176,23 +172,17 @@ fn unbound_file_store_purge_removes_peer_bodies_at_either_endpoint() {
     drop(store);
     drop(StoreExecutor::open_workspace(key.clone()).unwrap());
     let store = Store::open_for_workspace_retention(key.clone()).unwrap();
-    let journal = |id: &str| {
-        let hash = format!("{:x}", Sha256::digest(id.as_bytes()));
-        key.directory()
-            .join("history-jsonl")
-            .join(format!("peer-{hash}.jsonl"))
-    };
-    for id in ["incoming", "outgoing", "unrelated"] {
-        assert!(journal(id).is_file());
-    }
     assert_eq!(
         store.purge_unbound_tasks(false, 8, IDLE).unwrap().deleted,
         1
     );
-    assert!(!journal("incoming").exists());
-    assert!(!journal("outgoing").exists());
-    assert!(journal("unrelated").is_file());
     assert_eq!(count(&store, "peer_messages"), 1);
+    assert_eq!(
+        store
+            .read(|db| Ok(db.query_row("SELECT message_id FROM peer_messages", [], |r| r.get::<_, String>(0))?))
+            .unwrap(),
+        "unrelated"
+    );
 }
 
 #[test]

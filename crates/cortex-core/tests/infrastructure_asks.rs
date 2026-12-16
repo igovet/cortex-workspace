@@ -1,9 +1,5 @@
-//! Restart streaks and persistent infrastructure failures of a worker node. A restart
-//! was retried at once and never counted; a node whose infrastructure failure
-//! persisted waited hourly forever without the owner being told. Both are bounded:
-//! past the budget the runtime decides to keep retrying on a growing delay, and once a
-//! bounded series of waits is used up it requests a grounded delivery decision.
-//! The owner is never asked a process question.
+//! Runtime capacity waits, worker loss handoffs and recovery of persisted
+//! infrastructure holds and owner questions from earlier versions.
 mod support;
 use cortex_core::{
     lifecycle::{event_tx, TaskMachine},
@@ -148,67 +144,33 @@ fn resume(s: &Store) {
     .unwrap();
 }
 
-/// Restarts are counted per node lineage since the task last made progress and
-/// capped; past the cap the node waits on a growing delay, and a bounded series of
-/// those waits leads to a delivery decision, never a process question.
 #[test]
-fn restart_retries_are_counted_capped_and_reset_by_progress() {
-    let (_p, s) = setup();
-    seed_retries(&s, "runtime_restart", 2);
-    lose_node(&s, "1", "runtime_restart", 100.0);
-    let r = events(&s, "ASSIGNMENT_RETRIED").pop().unwrap();
-    assert_eq!(r["restart_retry"], 3, "{r}");
-    assert_eq!(
-        r["retry_not_before"],
-        json!(100.0),
-        "still at once under the cap"
-    );
-    assert!(r["infrastructure_wait"].is_null());
-    assert!(open_questions(&s).is_empty());
-
+fn restart_keeps_attempt_evidence_for_the_coordinator_after_earlier_retries() {
     let (_p, s) = setup();
     seed_retries(&s, "runtime_restart", RESTART_RETRY_CAP);
     lose_node(&s, "1", "runtime_restart", 200.0);
-    let r = events(&s, "ASSIGNMENT_RETRIED").pop().unwrap();
-    assert_eq!(r["restart_retry"], json!(RESTART_RETRY_CAP + 1), "{r}");
-    assert_eq!(r["infrastructure_wait"], true, "{r}");
-    assert_eq!(
-        r["retry_not_before"],
-        json!(200.0 + INFRASTRUCTURE_WAIT_FIRST)
-    );
-    assert_eq!(events(&s, "LOOP_BROKEN").len(), 1);
+    let failed = events(&s, "WORKER_FAILED").pop().unwrap();
+    assert_eq!(failed["assignment_ref"], "a1");
+    assert_eq!(failed["attempt_id"], "x1");
+    assert_eq!(failed["coordinator_recovery"], true);
+    assert_eq!(events(&s, "ASSIGNMENT_RETRIED").len(), RESTART_RETRY_CAP);
+    assert!(events(&s, "LOOP_BROKEN").is_empty());
     assert!(open_questions(&s).is_empty());
-    assert_eq!(events(&s, INFRASTRUCTURE_WAIT_DECIDED).len(), 1);
-    assert_eq!(state(&s), "EXECUTING");
-    for n in 0..RESTART_WAITS_BEFORE_PAUSE {
-        lose_node(&s, &format!("w{n}"), "runtime_restart", 300.0 + n as f64);
-    }
-    assert!(open_questions(&s).is_empty());
-    assert!(s.write(|db| route_exhausted_tx(db, "t")).unwrap());
-    assert_eq!(state(&s), "WAITING_USER");
-    let report = events(&s, "OWNER_ROUTING_QUESTION_REQUESTED")
-        .pop()
-        .unwrap();
-    assert_eq!(report["facts"]["reason"], "runtime_restart");
-    assert_eq!(report["facts"]["items"], json!(["n"]));
+}
 
-    // Progress of the task starts the count again.
-    let (_p, s) = setup();
-    seed_retries(&s, "runtime_restart", RESTART_RETRY_CAP);
+fn legacy_exhausted(s: &Store, id: &str) {
     s.write(|db| {
-        event_tx(
-            db,
-            "t",
-            "TASK_PROGRESS",
-            json!({"kind":"node_completed","node":"other"}),
-        )
-    })
-    .unwrap();
-    lose_node(&s, "1", "runtime_restart", 300.0);
-    let r = events(&s, "ASSIGNMENT_RETRIED").pop().unwrap();
-    assert_eq!(r["restart_retry"], 1, "{r}");
-    assert_eq!(r["retry_not_before"], json!(300.0));
-    assert!(open_questions(&s).is_empty());
+        db.execute(
+            "UPDATE runtime_nodes SET status='pending',assignment_ref=NULL WHERE node_id=?", [id],
+        )?;
+        event_tx(db, "t", "ASSIGNMENT_RETRIED", json!({
+            "node":id, "revision":1, "failure_class":"worker_lost", "infrastructure_exhausted":{
+                "reason":"worker_lost", "tried":["automatic retries","waits"], "blocked":"worker lost",
+                "items":[id], "details":{"key":"legacy","node_id":id,"class":"worker_lost","revision":1}
+            }
+        }))?;
+        Ok(())
+    }).unwrap();
 }
 
 /// Prior stores have a pause immediately after the exhausted retry and
@@ -234,18 +196,7 @@ fn infrastructure_exhaustion_routes_once_after_independent_work() {
     let (_p, s) = setup();
     seed_retries(&s, "worker_lost", INFRASTRUCTURE_RETRY_CAP);
     lose_node(&s, "1", "worker_lost", 1000.0);
-    let r = events(&s, "ASSIGNMENT_RETRIED").pop().unwrap();
-    assert_eq!(r["infrastructure_wait"], true);
-    assert!(open_questions(&s).is_empty());
-    let decided = events(&s, INFRASTRUCTURE_WAIT_DECIDED);
-    assert_eq!(decided.len(), 1);
-    assert_eq!(decided[0]["decided_by"], "runtime");
-    assert_eq!(decided[0]["decision"], "retry_on_growing_delay");
-    for n in 2..=INFRASTRUCTURE_WAITS_BEFORE_PAUSE {
-        lose_node(&s, &n.to_string(), "worker_lost", 1000.0 + 500.0 * n as f64);
-        assert_eq!(state(&s), "EXECUTING", "wait {n} still retries");
-    }
-    lose_node(&s, "last", "worker_lost", 9000.0);
+    legacy_exhausted(&s, "n");
     assert_eq!(state(&s), "EXECUTING");
     assert!(paused_reports(&s).is_empty());
     assert!(open_questions(&s).is_empty());
@@ -303,15 +254,16 @@ fn legacy_infrastructure_pause_can_still_resume() {
         INFRASTRUCTURE_RETRY_CAP + INFRASTRUCTURE_WAITS_BEFORE_PAUSE,
     );
     lose_node(&s, "last", "worker_lost", 9000.0);
+    legacy_exhausted(&s, "n");
     legacy_pause(&s, "n");
     assert!(!s.write(|db| route_exhausted_tx(db, "t")).unwrap());
     // Resume restores the task and starts a fresh infrastructure budget.
     resume(&s);
     assert_eq!(state(&s), "EXECUTING");
     lose_node(&s, "after", "worker_lost", 20000.0);
-    let r = events(&s, "ASSIGNMENT_RETRIED").pop().unwrap();
-    assert_eq!(r["lineage_infrastructure_retry"], 1, "{r}");
-    assert!(r["infrastructure_wait"].is_null());
+    let failed = events(&s, "WORKER_FAILED").pop().unwrap();
+    assert_eq!(failed["assignment_ref"], "aafter");
+    assert_eq!(failed["coordinator_recovery"], true);
     assert_eq!(state(&s), "EXECUTING");
 }
 
@@ -338,6 +290,7 @@ fn resume_clears_only_the_exhausted_nodes_timer() {
     })
     .unwrap();
     lose_node(&s, "last", "worker_lost", 9000.0);
+    legacy_exhausted(&s, "n");
     legacy_pause(&s, "n");
     assert_eq!(state(&s), "PAUSED");
     let deadline = || {
@@ -381,6 +334,7 @@ fn resume_identifies_the_exact_fix_node_even_for_legacy_pause_reports() {
         })
         .unwrap();
         retry(&s, "a", "x", 9000.0);
+        legacy_exhausted(&s, "_fix_1_n");
         legacy_pause(&s, "_fix_1_n");
         assert_eq!(state(&s), "PAUSED");
         let report = paused_reports(&s).pop().unwrap();
@@ -413,11 +367,9 @@ fn resume_identifies_the_exact_fix_node_even_for_legacy_pause_reports() {
     }
 }
 
-/// A stopped service records the engine session each running worker held, and the
-/// retry reports that session as saved (resumable by `session/load` where the engine
-/// advertises it) instead of the fixed `absent` it used to claim.
+/// The service records its worker checkpoint without queuing replacement work.
 #[test]
-fn a_stop_records_the_held_engine_session_and_the_retry_reports_it_saved() {
+fn a_stop_retains_the_held_engine_session_for_recovery() {
     let (_p, s) = setup();
     s.write(|db| {
         running(db, "n", "a1", "x1", "c1")?;
@@ -451,14 +403,11 @@ fn a_stop_records_the_held_engine_session_and_the_retry_reports_it_saved() {
     let checkpoint = events(&s, "ASSIGNMENT_CHECKPOINT_RECORDED").pop().unwrap();
     assert_eq!(checkpoint["engine_session"], "sess-1");
     retry(&s, "a1", "x1", 10.0);
-    let retried = events(&s, "ASSIGNMENT_RETRIED").pop().unwrap();
-    assert_eq!(retried["observed_session"], "saved", "{retried}");
-
-    // A lost attempt that never recorded a session stays `absent`.
-    let (_p, s) = setup();
-    lose_node(&s, "1", "worker_lost", 10.0);
-    let retried = events(&s, "ASSIGNMENT_RETRIED").pop().unwrap();
-    assert_eq!(retried["observed_session"], "absent");
+    assert!(events(&s, "ASSIGNMENT_RETRIED").is_empty());
+    let failed = events(&s, "WORKER_FAILED").pop().unwrap();
+    assert_eq!(failed["assignment_ref"], "a1");
+    assert_eq!(failed["attempt_id"], "x1");
+    assert_eq!(failed["failure_class"], "runtime_restart");
 }
 
 fn node(db: &Transaction<'_>, revision: i64, id: &str, status: &str) {

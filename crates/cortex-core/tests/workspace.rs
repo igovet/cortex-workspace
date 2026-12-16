@@ -2034,7 +2034,7 @@ fn legacy_mediation_card_restores_the_bound_worker_question() {
 }
 
 #[test]
-fn active_execution_and_reports_recover_after_format13_cutover() -> cortex_core::CoreResult<()> {
+fn active_execution_and_reports_recover_after_format14_reopen() -> cortex_core::CoreResult<()> {
     use cortex_core::{
         lifecycle::{domain, skill_proposals},
         store::{
@@ -2086,14 +2086,14 @@ fn active_execution_and_reports_recover_after_format13_cutover() -> cortex_core:
     let prefix = api.read_report(task, &report.report_id, None, 12)?;
     let cursor = prefix.next_cursor.as_deref().unwrap();
 
-    // An older writer saved this message directly in SQLite. Keep an
-    // unanswered decision open across the change of storage authority.
+    // A plain-text message written straight into the history view. Keep an
+    // unanswered decision open across the reopen.
     let session = binding(&old)?.session;
     let legacy = "Already checked the first page.";
     let (seq, question) = old.write(|db| {
         assert_eq!(
             db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?,
-            12
+            14
         );
         let seq: i64 = db.query_row(
             "SELECT 1+max(coalesce((SELECT max(seq) FROM host_transcript WHERE session_id=?1),-1),
@@ -2125,7 +2125,7 @@ fn active_execution_and_reports_recover_after_format13_cutover() -> cortex_core:
     assert_eq!(active.0, TaskState::WaitingUser);
     drop(old);
 
-    // Drop the executor as well so the next open has to replay the files.
+    // Drop the executor as well so the next open is a cold one.
     drop(StoreExecutor::open_workspace(project.key())?);
     {
         let selector = rusqlite::Connection::open_with_flags(
@@ -2134,11 +2134,8 @@ fn active_execution_and_reports_recover_after_format13_cutover() -> cortex_core:
         )?;
         assert_eq!(
             selector.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?,
-            13
+            14
         );
-        assert!(!selector.prepare(
-            "SELECT 1 FROM sqlite_schema WHERE name IN ('runtime_tasks','reports','workspace_executions')",
-        )?.exists([])?);
     }
     let recovered = Store::open(project.key(), OpenMode::RuntimeValidate)?;
     let current = binding(&recovered)?;
@@ -2156,7 +2153,6 @@ fn active_execution_and_reports_recover_after_format13_cutover() -> cortex_core:
             (&session, seq),
             |row| row.get(0),
         )?;
-        assert!(journal::is_reference("text", &reference));
         assert_eq!(
             journal::resolve(db, &session, seq, "text", reference)?,
             legacy

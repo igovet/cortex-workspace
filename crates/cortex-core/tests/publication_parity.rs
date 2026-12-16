@@ -443,7 +443,7 @@ fn inspection_reads_never_reconcile_or_create_files() {
         .collect();
     assert_eq!(names, after);
 }
-#[test] // Python test_invalid_inputs plus write_report metadata bounds in contracts.py:107-112
+#[test]
 fn publication_rejects_invalid_metadata_future_revision_and_bad_markers() {
     let (_p, s) = setup();
     let api = Publisher::new(&s);
@@ -470,11 +470,10 @@ fn publication_rejects_invalid_metadata_future_revision_and_bad_markers() {
             .code(),
         "invalid_source_revision"
     );
-    let over = "😀".repeat(321);
-    let mut long = meta();
-    long.summary = &over;
+    let mut blank = meta();
+    blank.summary = " \n";
     assert_eq!(
-        api.publish("t", "owner", &d.draft_id, "long", long)
+        api.publish("t", "owner", &d.draft_id, "blank", blank)
             .unwrap_err()
             .code(),
         "invalid_publication"
@@ -489,6 +488,19 @@ fn publication_rejects_invalid_metadata_future_revision_and_bad_markers() {
     );
     assert_eq!(count(&s, "reports"), 0);
     assert!(d.draft_path.exists());
+
+    let title = "Long title ".repeat(30);
+    let summary = "Long summary 😀 ".repeat(60);
+    let mut long = meta();
+    long.title = &title;
+    long.summary = &summary;
+    let published = api
+        .publish("t", "owner", &d.draft_id, "long", long)
+        .unwrap();
+    let reports = api.immutable_reports("t", None, 1).unwrap().reports;
+    assert_eq!(reports[0].report_id, published.report_id);
+    assert_eq!(reports[0].title, title);
+    assert_eq!(reports[0].summary, summary);
 }
 #[test] // Python immutable-read and duplicate write-report draft_conflict protections
 fn invalid_utf8_report_and_modified_replayed_draft_fail_closed() {

@@ -1004,7 +1004,7 @@ fn active_sprint_planning_amends_read_only_work_with_empty_verification() {
 }
 
 #[test]
-fn active_diagnosis_gates_new_work_with_or_without_consultation() {
+fn repeated_failure_keeps_amended_dependencies_with_or_without_consultation() {
     use cortex_core::lifecycle::{diagnosis, event_tx};
     for consultation in [false, true] {
         let (_p, s) = setup();
@@ -1030,9 +1030,9 @@ fn active_diagnosis_gates_new_work_with_or_without_consultation() {
         s.write(|db| plan::amend_active_tx(db, &task, &args))
             .unwrap();
         let expected = if consultation {
-            json!(["_consultation", diagnosis::NODE])
+            json!(["_consultation"])
         } else {
-            json!([diagnosis::NODE])
+            json!([])
         };
         assert_eq!(
             one(

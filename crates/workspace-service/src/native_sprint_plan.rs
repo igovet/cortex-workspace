@@ -79,6 +79,7 @@ pub(super) async fn execute(
             root.clone(),
             checkout,
             key.to_owned(),
+            &arguments,
         )
         .await?
     } else {

@@ -2,6 +2,7 @@
 //! route the policy resolves. Nothing here holds the control lock or a store
 //! transaction; the bounded classifier call runs in the admission job.
 use super::*;
+use cortex_core::store::RuntimeRouteEvent;
 use crate::native_routes::{
     auto_policy::{self as auto, Classification, Strategy},
     classify,
@@ -159,7 +160,11 @@ impl Runtime {
         let t = task.to_owned();
         self.host
             .executor
-            .read(move |db| crate::native_route_request::settings_generation(db, &t))?
+            .read_store(move |store| {
+                Ok(store
+                    .latest_runtime_route_event(&t, RuntimeRouteEvent::Settings)?
+                    .map_or(0, |(id, _)| id))
+            })?
             .await
             .map_err(|_| CoreError::Refused("native_host_closed"))?
     }
@@ -169,7 +174,7 @@ impl Runtime {
         let t = task.to_owned();
         self.host
             .executor
-            .read(move |db| crate::native_route_request::task_profile(db, &t))?
+            .read_store(move |store| crate::native_route_request::task_profile(store, &t))?
             .await
             .map_err(|_| CoreError::Refused("native_host_closed"))?
     }

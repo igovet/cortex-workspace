@@ -45,17 +45,7 @@ impl TranscriptTarget {
     fn resolve(&self, store: &Store) -> CoreResult<Option<String>> {
         match self {
             Self::Task(task) => Ok(Some(task.clone())),
-            Self::Prompt(execution) => store.read(|db| {
-                use rusqlite::OptionalExtension;
-                Ok(db
-                    .query_row(
-                        "SELECT runtime_task_id FROM workspace_executions WHERE execution_id=?",
-                        [execution],
-                        |row| row.get::<_, Option<String>>(0),
-                    )
-                    .optional()?
-                    .flatten())
-            }),
+            Self::Prompt(execution) => store.prompt_target(execution),
         }
     }
 }
@@ -99,15 +89,7 @@ fn fences_waiting(key: &ProjectKey) -> CoreResult<Fences> {
 }
 /// True when no task is unfinished, so no scheduler state depends on the lease.
 fn idle(store: &Store) -> bool {
-    store
-        .read(|db| {
-            Ok(db.query_row(
-                "SELECT NOT EXISTS(SELECT 1 FROM runtime_tasks WHERE state NOT IN ('COMPLETED','CANCELLED','FAILED'))",
-                [],
-                |r| r.get::<_, bool>(0),
-            )?)
-        })
-        .unwrap_or(false)
+    store.all_runtime_tasks_finished().unwrap_or(false)
 }
 // An independent draft does not read or settle existing sessions. Between
 // committed batches it may proceed without waiting for their display tails.
@@ -131,8 +113,9 @@ enum Item {
 /// A display-only write committed later, together with others (see
 /// [`StoreExecutor::write_deferred`]).
 type DeferredBody = StreamPublish;
-mod admission;
+pub(in crate::store) mod admission;
 mod history;
+pub use history::FileDisplay;
 mod live;
 mod runnable;
 mod streams;
@@ -245,7 +228,7 @@ impl DeferredState {
         let mut limit = DISPLAY_SLICE;
         while remaining != 0 && jobs.len() < limit {
             let front = &self.displays[0][0];
-            let staged = matches!(front.2.history, Some(history::Job::Display(..)));
+            let staged = matches!(front.2.history, Some(history::Job::Display(..) | history::Job::Prepared(..) | history::Job::File(..)));
             if jobs.len() >= DISPLAY_SLICE && !staged {
                 break;
             }
@@ -650,6 +633,7 @@ mod deferred_tests {
                 job.prepare = Some(Prepare::Live(live::Input {
                     key: "message".into(),
                     text: Box::new(String::new),
+                    file_bind: None,
                     bind: Box::new(|_| unreachable!()),
                 }));
                 state.split_display();
@@ -1103,6 +1087,7 @@ impl Lane {
                         let mut bypasses = 0;
                         let mut carried = runnable::Queue::default();
                         let mut live = live::Buffer::default();
+                        if workspace { live.pool = Arc::downgrade(pending.as_ref().unwrap()); }
                         let mut retry_lease_at: Option<Instant> = None;
                         let display_wait = |retry: Option<Instant>| {
                             let due = pending.as_ref()?.due_in()?;
@@ -1270,7 +1255,10 @@ impl Lane {
                                         }) =>
                                 {
                                     bypasses += 1;
-                                    job(Ok(&store));
+                                    let d = pending.as_ref().unwrap();
+                                    if d.admission.ordered_draft(&store, &d.closing, job).is_err() {
+                                        break;
+                                    }
                                     continue;
                                 }
                                 other => other,
@@ -1312,6 +1300,7 @@ impl Lane {
                                 }
                                 break;
                             }
+                            let ordered_draft = workspace && matches!(work, Work::Draft(_));
                             match work {
                                 Work::Store(job) | Work::Draft(job) | Work::Transcript(_,job) => {
                                     if let Err(error) = retake(&mut lease, true) {
@@ -1328,7 +1317,14 @@ impl Lane {
                                     }
                                     // A Store job may read, or commit several transactions
                                     // before an error. Signal from its actual Store writes.
-                                    job(Ok(&store));
+                                    if ordered_draft {
+                                        let d = pending.as_ref().unwrap();
+                                        if d.admission.ordered_draft(&store, &d.closing, job).is_err() {
+                                            break;
+                                        }
+                                    } else {
+                                        job(Ok(&store));
+                                    }
                                 }
                                 Work::Tx(job) => match retake(&mut lease, true) {
                                     Err(e) => job(Err(e)).1(Ok(())),
@@ -1755,6 +1751,28 @@ impl StoreExecutor {
         })
     }
 
+    /// Publish this task's permission receipt after earlier display jobs.
+    pub fn publish_permission_receipt(
+        &self,
+        task: String,
+        body: impl FnOnce(&Store) -> CoreResult<()> + Send + 'static,
+    ) -> CoreResult<tokio::sync::oneshot::Receiver<CoreResult<()>>> {
+        if !self.writer.workspace || task.is_empty() {
+            return self.publication(body);
+        }
+        let (send, recv) = tokio::sync::oneshot::channel();
+        self.writer.submit(
+            Work::Transcript(
+                TranscriptTarget::Task(task),
+                Box::new(move |store| {
+                    let _ = send.send(store.and_then(body));
+                }),
+            ),
+            false,
+        )?;
+        Ok(recv)
+    }
+
     fn write_after_task_display<T: Send + 'static>(
         &self,
         task: String,
@@ -1792,9 +1810,7 @@ impl StoreExecutor {
     ) -> CoreResult<tokio::sync::oneshot::Receiver<CoreResult<T>>> {
         let task = credential.display_task().to_owned();
         let run = move |store: &Store| {
-            let current = store.read(|db| {
-                crate::channels::authenticate(db, &credential.channel_id, credential.secret(), true)
-            })?;
+            let current = store.channel_identity(&credential, true)?;
             if current.task != credential.display_task() {
                 return refuse("channel_identity_changed");
             }
@@ -1953,6 +1969,28 @@ impl StoreExecutor {
             Some(Prepare::Live(live::Input {
                 key,
                 text: Box::new(text),
+                file_bind: None,
+                bind: Box::new(bind),
+            })),
+            Box::new(fallback),
+        )
+    }
+
+    pub fn write_live_file(
+        &self,
+        task: &str,
+        key: String,
+        text: impl FnOnce() -> String + Send + 'static,
+        file_bind: impl FnOnce(&FileDisplay<'_>) -> CoreResult<Vec<LiveTarget>> + Send + 'static,
+        bind: impl FnOnce(&rusqlite::Connection) -> CoreResult<Vec<LiveTarget>> + Send + 'static,
+        fallback: impl FnOnce(&rusqlite::Transaction<'_>) -> CoreResult<()> + Send + 'static,
+    ) -> CoreResult<u64> {
+        self.writer.defer(
+            Some(task),
+            Some(Prepare::Live(live::Input {
+                key,
+                text: Box::new(text),
+                file_bind: self.task_history_available().then(|| Box::new(file_bind) as live::FileBind),
                 bind: Box::new(bind),
             })),
             Box::new(fallback),

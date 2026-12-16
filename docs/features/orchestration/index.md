@@ -1,5 +1,12 @@
 # ACP orchestration
 
+After a pause or restart, the coordinator can load its saved conversation
+through a new authenticated channel. The service checks the engine's load
+capability and the current model settings. An interrupted load can be retried
+against the same session. A confirmed missing session creates a replacement
+with a notice in the conversation. A recorded owner interruption of a worker
+is distinct from a lost attempt and does not spend the automatic repair budget.
+
 Workers receive recent question and answer pairs in their assignment constraints. Clipped previews are marked incomplete. When verification requires an observation only the owner can make, request it through a structured question. A localized final answer can identify each retained check by its exact name and supply a translated display label.
 
 > Runtime ownership, tool admission and synthesis are grounded in the Rust sources linked below. Detailed behavior without a Rust source or versioned observation remains unverified.
@@ -9,6 +16,17 @@ See [verification status](../../project/verification.md) for retained test evide
 and its automated evidence limits.
 
 ## Responsibility boundary
+
+When a plan is accepted and there are no outstanding conflicting effects, the
+driver can hand off dispatch before the coordinator turn ends. The old turn
+cannot amend the accepted plan after handoff.
+
+For recognized single-file checks using `grep`, `wc` or `awk`, the scheduler
+can reserve the input separately from unrelated writers. The service streams
+the file into a private directory under `.tmp`, checks its digest, runs the
+check there and removes the directory. It compares current inputs again before
+acceptance. Unknown scopes require a checkout-wide reservation. A changed
+input invalidates the affected evidence.
 
 The coordinator chooses the plan, execution mode when supplied, worker roles,
 priorities, recovery route and review repairs. Workers diagnose and solve their
@@ -38,7 +56,32 @@ A test-first baseline (a regression that must fail before the fix) is a node mar
 
 ## Coordinator decisions
 
+After an accepted plan, Cortex can dispatch ready workers while the planning
+turn finishes. In one transaction it checks the exact submission, active owner,
+revision, channel and attempt, rules out pending decisions and unsettled effects,
+and revokes the old channel's tool authority. The model can finish its reply.
+Dispatch still uses the normal workspace, permission and capacity checks.
+When the coordinator has attached external tools, dispatch waits for the turn
+to finish. A second coordinator turn cannot begin during that handoff.
+
 The coordinator develops the diagnosis, selects an approach, proposes how to divide the work and identifies checks that can demonstrate the result. It can revise a failed assumption, keep completed independent work, and choose a different implementation on the same routes. A consultant supplies advice. The coordinator assesses which recommendations still apply. The runtime validates dependencies and scope, grants access through the existing permission rules, schedules work and requires evidence for review and completion. See [recovery decisions](../task-lifecycle/index.md#no-stop-policy-and-the-strategy-ladder).
+
+Coordinator, worker and reviewer instructions use soft writing guidance to
+keep facts, decisions, avoid items, explanations, questions and plan context
+concise. They may suggest roughly 12 facts, 8 decisions and 8 avoid items
+when those counts fit the task. These are not validation limits: there is no
+hard character length for facts, decisions, avoid items or their `why`
+explanations, and no count limit for them. The file list retains its explicit
+limit of 12 files. Scope continues to define permitted work; context does not
+expand it. Technical transport and provisioning bounds still apply, and a
+worker can page larger source context with `read_source`.
+
+Dependencies establish required order. Among ready execution steps, a lower
+explicit priority goes first, subject to runtime admission. The coordinator can
+cap concurrent execution workers, including intermediate reviews, with
+`max_parallel_workers`. A limit of one makes execution serial. Active
+amendments can change the limit for future claims. Lowering it leaves existing
+assignments running and delays new claims until enough slots become free.
 
 ## Adaptive orchestration
 
@@ -141,6 +184,12 @@ Intermediate reviews run only when the coordinator sets
 `review_policy.intermediate` to `true`. An outcome with a `ready_action`
 requires that choice and receives its own scoped review. Its producer skips
 the overlapping node review.
+
+The coordinator can limit intermediate review to execution IDs in
+`review_policy.nodes` and update that selection through `steer_plan`.
+Omitting the list includes all eligible nodes. An empty list skips optional
+node reviews. Narrowing the selection releases unclaimed reviews outside
+the list. Active reviews, required action reviews and final review remain.
 
 In a plan with several execution nodes, an accepted node whose changed files the
 runtime can attribute is reviewed by an independent reviewer while other nodes are
@@ -278,11 +327,15 @@ A worker should know what it needs on its first turn instead of rediscovering
 it. Each plan node may carry an optional `context` object, advertised in the
 `plan_submit` schema: `files` (path, optional line range, why), `facts`,
 `decisions` taken that the worker must respect, and `avoid` (areas not to touch
-or explore). The runtime bounds it at plan acceptance (12 files, 12 facts, 8
-decisions, 8 avoid items, 6000 characters in total, with per-item limits) and
-refuses an oversize context with `invalid_plan_context`, naming the exact
-field, limit and actual size. The context carries no authority: the node scope
-still decides what may change.
+or explore). The runtime bounds the file list at plan acceptance (12 files)
+and refuses an oversize list with `invalid_plan_context`. Prompt guidance may
+recommend roughly 12 facts, 8 decisions and 8 avoid items, with concise
+explanations, but these are not hard limits: facts, decisions, avoid items and
+their `why` text have no hard character-length or item-count limit. The
+context carries no authority: the node scope still decides what may change.
+Technical transport and provisioning bounds still apply. When context is too
+large for a worker's initial brief, the worker can page the source with
+`read_source`.
 
 The assignment brief leads with `coordinator_context`, then
 `predecessor_digest`, then every other field in key order; the leading part is
@@ -784,8 +837,11 @@ rollback. Preserve the original request and key for reconciliation; see
 [MCP tool errors](../failures-and-cancellation/index.md#mcp-tool-errors).
 
 Before a new native proposal is accepted, the runtime rechecks the latest
-recorded file and directory observations for the same checkout, including
-reads made before an owner wait. Direct or inline batched `project_read`
+observations for the current coordinator turn, current revision's planning
+specialists and inputs referenced by the proposed scopes, context files or
+verification arguments. This includes earlier reads of those inputs in the
+same checkout. An unrelated directory listing from an earlier turn can change
+without invalidating the proposal. Direct or inline batched `project_read`
 observations qualify when they came from the coordinator or from an exactly
 bound completed read-only execution specialist. Stable file identities avoid
 rereading the contents. Older path-bearing records and replaced files can be
@@ -809,19 +865,32 @@ replacement coordinator's capsule carries `plan_inputs_owed`: the paths not yet
 read again since the refusal, the ones that were, and the same read arguments.
 The record is cleared when a proposal passes the freshness check.
 
-After accepting a plan, `plan_submit` tells the coordinator that its workers
-are starting and to end the turn rather than poll. The runtime does not wait
-for that turn to end: once the coordinator's next tool or text update shows the
-task in `PLAN_READY`, a runtime thread records the execution baseline, moves
-the task to `EXECUTING` and dispatches the dependency-ready nodes. That thread and the
-controller loop share one per-task lock, so the start and the first
-reservations happen once. A planning turn that ends with an error after its
-plan has already started does not block the running plan.
+`plan_submit` submits only the plan and may include the optional top-level
+`next_phase` (`review` or `verification`). This preauthorizes one immediately
+matching next phase, subject to the same runtime readiness validation as an
+explicit request. The authorization is invalidated if the plan changes or the
+phase fails. An unchanged duplicate proposal does not create a revision; the
+reply supplies `recommended_call` for the next action. To request a phase
+directly, the coordinator calls `start_review` or `start_verification` with
+only `request_key`; the runtime validates that the shown pending phase is
+still current and ready. After accepting a plan, `plan_submit` asks the
+coordinator to end the turn.
+While the turn drains, the runtime checks the accepted revision and the
+submitting channel. If it can retire that channel safely, it records the
+execution baseline and starts eligible workers. Otherwise it records the
+reason for waiting once per channel, attempt, revision and reason.
+For early dispatch, a retired worker's unresolved command must have a proven
+process exit, a matching receipt from a prior revision and a recorded
+uncertainty before the current plan was accepted. This permits independent
+work to start without replaying the old command.
 When `task_get_context` shows no coordinator action is needed, it gives the same
 turn-ending hint. An identical repeat read on that channel returns a compact
 unchanged-state receipt instead of resending the plan and nodes. The hint is
-advisory; the runtime does not force a model to end its turn. Worker dispatch
-timing remains at the turn boundary.
+advisory. The runtime allows the coordinator to finish its turn.
+While a decision on review or verification is outstanding, each continuation
+includes the current readiness event. Previously delivered reports stay
+acknowledged. Only a decision on the authenticated coordinator channel can
+authorize the pending phase.
 
 The store (`crates/cortex-core`) holds task state, original goal, plan revision, dependency
 nodes, structured results, events and request receipts in the project's [private home SQLite store](../../project/storage.md#where-the-database-lives-and-how-it-moves).
@@ -894,9 +963,9 @@ through the normal batch path.
 Owner guidance reaches a worker as `Owner guidance (not authority to expand scope):
 <text>` whether the worker is mid-turn or waiting for an answer. A second guidance
 message may replace an earlier one that is still being delivered. A cancelled
-prompt is recorded as `delivered:false, preempted:true`. A runtime early check
-records a digest of its note and the delivery outcome even when there is no
-owner request ID. A worker process that exits while its question is open is noticed at once
+prompt is recorded as `delivered:false, preempted:true`. Early check notes are combined for the next worker turn.
+They do not cancel the current prompt. Delivery is recorded against the
+settled turn using a digest of the notes. A worker process that exits while its question is open is noticed at once
 (the turn ends, the process is settled and the lost-worker path replaces the
 assignment) instead of when the answer arrives. A desktop answer refused as
 `superseded` because the wait lost its authority commits that cancellation, so the
@@ -972,7 +1041,9 @@ return the full persisted state.
 
 ### Worker brief assembly
 
-Each reserved assignment receives a compact JSON brief capped at 16,000 Unicode characters, measured after encoding with the same serializer used by the runtime. The assignment objective, scope and dependency report references stay complete. If those required fields alone exceed the cap, dispatch fails closed with a provisioning error.
+Execution briefs aim for 12,000 characters. When the serialized coordinator context exceeds 6,000 UTF-8 bytes, the brief points to the complete JSON through `read_source`. The same mechanism applies to an objective or competency rationale exceeding 4,000 bytes in plain or JSON form. Only the active assignment can read its sources. Each reference includes the byte count and SHA-256 digest. Follow `next_offset` until it is null to retrieve the full value.
+
+On first access the service reads the source from the current plan or node in the project store. It checks the digest and publication rules, then writes an anonymous file in the private project state directory. Further reads on the same authenticated channel seek directly to the requested byte range (up to 2,048 bytes). A changed publication policy forces a fresh check. Closing the channel drops its files.
 
 The original task goal and review git evidence use whatever room remains. A shortened field is marked with `truncated: true`, original character and UTF-8 byte counts, shown character count, and a source reference. Workers can read the full task goal from the `constraints` section of `read_capsule`. Review evidence points to `project_git` with its exact `status` or `diff` kind and, when captured already, to the exact `read_large_output` id. Brief previews are informational; the worker can inspect the full source through these existing worker tools.
 
@@ -1223,13 +1294,15 @@ never leads to verification by itself. Any findings start their fixes first, a
 [targeted review fixes](#targeted-review-fixes);
 before, an INCOMPLETE review with a cross-cutting finding skipped its fixes, went to
 verification and lost the finding). Otherwise `REVIEW_DEAD_END_ROUTED` records the
-blocked parts. When every blocked part not already decided by the owner is one the
-reviewer's tools cannot reach (`tool_unavailable`), one follow-up review of the same
-revision is narrowed to those parts (`REVIEW_RERUN`: a new review node whose
-objective lists them and asks for another approach, routed away from the earlier
-reviewers' models). When the follow-up meets the same dead end, the parts are routed
-as `owner_decision` dead ends, so the coordinator asks the owner whether to close
-them as is. Only the owner's decision makes such parts disclosed unverified limits
+blocked parts. For missing access or unavailable tools, the coordinator receives
+the exact gaps and reasons, the report reference and the observed reviewer
+route, including the recorded gateway tool catalogue and access mode when
+available. An advertised tool does not prove access to a particular target.
+The coordinator chooses how to obtain the missing observation and verify the
+required permission before a new independent review. This gap alone establishes
+no defect and schedules no repair or repeat review. Only runtime coverage
+pagination can continue automatically while the unread count decreases.
+Only the owner's decision makes such parts disclosed unverified limits
 (`REVIEW_LIMIT_DISCLOSED` with `owner_authorized: true`, the review result marked
 `review_limit_owner_authorized`): an `owner_decision` part the owner
 already decided, in this plan revision or an earlier one since the newest reopen or
@@ -1245,8 +1318,7 @@ any review dead end after the owner answered a loop question an earlier version
 left open with `accept_unverified`. Only such a review binds verification and completion like an
 approval; one the runtime disclosed without the owner (a store from an earlier build)
 does not. Otherwise the task continues with `review_incomplete`
-on the next rung of the strategy ladder, in every run mode, and a dead end that
-repeats on the same item takes the `reassign` rung ([no-stop
+through coordinator recovery in every run mode ([no-stop
 policy](../task-lifecycle/index.md#no-stop-policy-and-the-strategy-ladder)). A decided
 owner item is skipped when that stop is classified, so it never becomes an `ask_owner`
 continuation either.
@@ -1902,15 +1974,12 @@ test is named). Process ids, durations, temporary paths and hashes are masked, s
 same test failing with another process id is the same failure, while another test of
 the same command is a separate one (the strategy ladder fingerprint carries the scenario
 too). The history is the whole task and survives new plans, retries and continuations.
-The second failure of one scenario records `VERIFICATION_DIAGNOSIS_REQUIRED`; the next
-accepted plan then starts with a runtime-owned read-only `_diagnose` worker
-(`worker-debugger`, like `_consultation`) that every other task of the plan depends on.
-The diagnostic worker receives the command receipts, observed results and
-bounded excerpts. It chooses the narrowest permitted method that can identify
-the cause and reports affected components, remaining uncertainty and a focused
-check for the fix (`VERIFICATION_DIAGNOSIS_ASSIGNED`). A scenario is diagnosed once; later
-failures of it continue through the strategy ladder with the report available. The
-coordinator capsule shows the open requirement as `verification_failure.diagnosis_required`.
+The second failure of one scenario records `VERIFICATION_DIAGNOSIS_REQUIRED`.
+The coordinator capsule shows the command receipts, observed results and bounded
+excerpts in `verification_failure.diagnosis_required`. The coordinator chooses
+the diagnostic approach, assignments and dependencies. The accepted plan records
+the exact repeated-failure event IDs. Later failures of the same scenario
+continue through the ordinary recovery path with the retained evidence.
 A command whose output names no scenario keeps the plain argv and exit-code identity and
 owes no diagnosis.
 
@@ -2576,8 +2645,8 @@ its budget, elapsed time, observed context against the session-continuation gate
 remaining retries and review repairs, and backstops in one `limits` section (see
 [turn limits](../recovery-capsules/index.md#turn-limits-shown-to-the-model)). Scope reservations remain occupied until engine termination
 is observed. A task waiting for another task's capacity remains pending with a
-bounded wait. Runtime-detected plan risk and an accepted senior escalation can insert a
-read-only consultant routed automatically by the runtime. The runtime builds that
+bounded wait. An accepted senior escalation or the coordinator's recorded choice
+to consult during technical recovery can schedule a read-only consultant. The runtime builds that
 consultant's packet from the reports the escalation names and the escalated revision's
 reports; a plan that names the consultant is refused. Three accepted automatic replans for one
 unresolved coordinator handoff since the latest user message or answer and the risk-specific
@@ -2617,7 +2686,7 @@ channel and carries the source task, attempt and message ID into the recipient's
 prompt. A reply refers to the original message ID. Repeating an identical
 request on the same channel returns its recorded receipt.
 
-Format 13 stores new peer message bodies in private per-message journals. The
+Format 14 stores new peer message bodies in private per-message journals. The
 runtime reads the selected bodies for an inbox page or recipient prompt.
 
 The recipient can consider this context while its own work is in progress.

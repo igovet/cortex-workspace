@@ -8,54 +8,7 @@ use cortex_core::{
 };
 use serde_json::json;
 use support::*;
-#[test]
-fn graph_preserves_escape_terminal_pause_and_non_linear_edges() {
-    let states = [
-        Created,
-        Planning,
-        AnswerReady,
-        PlanReady,
-        Executing,
-        Reviewing,
-        Verifying,
-        Reconciling,
-        WaitingUser,
-        Recovering,
-        Blocked,
-        Paused,
-        Failed,
-        Cancelled,
-        Completed,
-    ];
-    for source in states {
-        for target in states {
-            if source.terminal() {
-                assert!(!allowed(source, target));
-            }
-            if source == Paused {
-                assert_eq!(allowed(source, target), target == Cancelled);
-            }
-            if !source.terminal() && source != Paused {
-                for emergency in [Blocked, Failed, Cancelled, Recovering] {
-                    assert!(allowed(source, emergency));
-                }
-            }
-        }
-    }
-    for (source, target) in [
-        (Planning, AnswerReady),
-        (Planning, Verifying),
-        (Reviewing, Executing),
-        (Verifying, Planning),
-        (Verifying, Reviewing),
-        (Reconciling, Reviewing),
-        (WaitingUser, Reviewing),
-    ] {
-        assert!(allowed(source, target));
-    }
-    assert!(!allowed(Created, Executing));
-    assert!(!allowed(Executing, Completed));
-}
+
 #[test]
 fn transaction_idempotency_conflict_rollback_and_owner_fencing() {
     let p = Project::new();

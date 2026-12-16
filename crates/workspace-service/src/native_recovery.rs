@@ -1263,7 +1263,7 @@ impl Runtime {
             .executor
             .read_store(move |store| {
                 Ok(store
-                    .read(crate::native_command_handles::orphans)?
+                    .orphan_commands()?
                     .into_iter()
                     .filter(|(task, actor, key, reference)| {
                         crate::native_command_handles::eligible_for_resettle(
@@ -1606,8 +1606,8 @@ enum RestartResume {
 /// gone, resumes in the same state on the same ladder rung without a new plan
 /// revision: what the gone sessions left with an unknown outcome is settled once for
 /// re-verification (`settled_by: runtime_reverify`), each lost attempt is recorded as
-/// ended by the restart (`runtime_restart`, so its node is retried at once without
-/// escalation), and the fresh attempt re-verifies those effects. A restart that finds
+/// ended by the restart (`runtime_restart`), and the current phase resumes with
+/// its recorded evidence. An interrupted worker requires a coordinator decision. A restart that finds
 /// the task at the same point [`BOOT_RECOVERY_LIMIT`] times without progress pauses
 /// it (`pause_kind: infrastructure`) instead. A command still unsettled, unconfirmed
 /// processes or any other unknown keep the ordinary recovery rules.
@@ -1659,7 +1659,7 @@ fn restart_resume_tx(
         }
         Err(error) => return Err(error),
     };
-    // Each attempt the restart ended without a result: retried as `runtime_restart`.
+    // Record the exact retired attempts for the current phase and its coordinator.
     let lost = restart_lost_attempts_tx(db, task)?;
     record_restart_lost_tx(db, task, &lost, reason, boot)?;
     if resumed > 0 {
@@ -1698,9 +1698,8 @@ fn restart_lost_attempts_tx(
 }
 
 /// Records each of `lost` as ended by the restart (`runtime_restart`): its node is
-/// retried at once on the same route, never counted as a lost route or against the
-/// infrastructure budget, and its saved engine session stays the continuation
-/// candidate. An ending the earlier instance already recorded (an engine crash, a
+/// retained for the coordinator without counting a route loss or spending the
+/// infrastructure retry budget. An ending the earlier instance already recorded (an engine crash, a
 /// refusal) is kept as it was (`record_attempt_ending_tx` writes one ending per
 /// attempt). Returns how many endings this call recorded.
 fn record_restart_lost_tx(
@@ -1729,7 +1728,10 @@ fn record_restart_lost_tx(
 
 fn question_identity(w: &Value) -> Value {
     let members = w["questions"].as_array().map(|questions| {
-        questions.iter().map(|q| &q["question_id"]).collect::<Vec<_>>()
+        questions
+            .iter()
+            .map(|q| &q["question_id"])
+            .collect::<Vec<_>>()
     });
     json!({"wait_id":w["wait_id"],"assignment":w["assignment_ref"],
         "attempt":w["attempt_id"],"session":w["engine_session_ref"],"node":w["node_id"],
@@ -1753,7 +1755,10 @@ fn pending_question_command(
         return Ok(None);
     };
     if call.is_empty()
-        || !matches!(effect["operation"].as_str(), Some("command_run" | "outside_command"))
+        || !matches!(
+            effect["operation"].as_str(),
+            Some("command_run" | "outside_command")
+        )
     {
         return Ok(None);
     }
@@ -1770,7 +1775,8 @@ fn pending_question_command(
         if w["channel_id"] == channel && waits::restart_question_current(db, w)? {
             let digest: String = db.query_row(
                 "SELECT digest FROM runtime_requests WHERE task_id=? AND actor=? AND request_key=?",
-                (task, channel, &command.request_key), |row| row.get(0),
+                (task, channel, &command.request_key),
+                |row| row.get(0),
             )?;
             return Ok(Some(json!({"wait":question_identity(w),"channel":channel,
                 "request":command.request_key,"operation":command.operation,"call":call,"digest":digest})));
@@ -1903,7 +1909,10 @@ fn resume_settled_question_tx(
         None
     };
     for wait in waits {
-        if required.as_ref().is_some_and(|r| r["question_command"]["wait"]["wait_id"] != wait["wait_id"]) {
+        if required
+            .as_ref()
+            .is_some_and(|r| r["question_command"]["wait"]["wait_id"] != wait["wait_id"])
+        {
             continue;
         }
         if !waits::restart_question_current(db, &wait)? {
@@ -1919,7 +1928,10 @@ fn resume_settled_question_tx(
             "review" => TaskState::Reviewing,
             _ => continue,
         };
-        if required.as_ref().is_some_and(|r| r["previous"] != state.as_str()) {
+        if required
+            .as_ref()
+            .is_some_and(|r| r["previous"] != state.as_str())
+        {
             return Ok(None);
         }
         if matches!(
@@ -2044,6 +2056,26 @@ fn recover_task_tx(
             (cortex_core::now(),&task))?;
     let delivery_unknown = waits::active_delivery_unknown_tx(db, task)?;
     waits::recover_session_waits_tx(db, &task)?;
+    // The old coordinator channel was revoked above. Settle its exact open
+    // handoff before a new plan can supersede the failed assignment. This
+    // records the interruption only. Effect and exit barriers still apply.
+    if let Some(trigger) = lifecycle::obstacles::handoff_trigger(db, task)? {
+        let started: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=? AND type='HANDOFF_COORDINATOR_STARTED'
+               AND json_extract(payload_json,'$.node')=? AND json_extract(payload_json,'$.assignment_ref')=?)",
+            (task, &trigger.node, &trigger.assignment),
+            |r| r.get(0),
+        )?;
+        if started {
+            lifecycle::obstacles::fallback_handoff_tx(
+                db,
+                task,
+                &trigger,
+                "handoff_recovered_started",
+                None,
+            )?;
+        }
+    }
     for mut w in waits::projection_tx(db, &task)? {
         // A wait an earlier restart already marked lost is not re-recorded.
         if matches!(w["status"].as_str(), Some("open" | "ready"))
@@ -2190,6 +2222,33 @@ fn recover_task_tx(
     {
         return Ok(None);
     }
+    if !legacy && reason.is_none() && state == TaskState::Recovering {
+        // The continuation service owns an admitted scoped decision, including
+        // settlement of a decision the coordinator recorded before shutdown.
+        if lifecycle::automatic::held(db, task)? {
+            return Ok(None);
+        }
+        // A crash between an ordinary graph handoff and the coordinator's
+        // first turn must not strand that handoff. Its existing driver checks
+        // the owner epoch and reconciles the cancelled assignments again.
+        if held.is_none()
+            && lifecycle::automatic::require_processes_gone(db, task).is_ok()
+            && lifecycle::effects::assess(db, task, lifecycle::effects::Purpose::Delivery)?
+                != lifecycle::effects::Verdict::Blocked
+            && lifecycle::scheduling_watchdog::registered_wait(db, task)?.is_none()
+            && db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM runtime_events r WHERE r.task_id=?1 AND r.actor='runtime'
+              AND r.type='RETURNED_TO_COORDINATOR'
+              AND NOT EXISTS(SELECT 1 FROM runtime_events e WHERE e.task_id=r.task_id AND e.id>r.id
+                AND (e.type IN ('NATIVE_COORDINATOR_CONTINUED','TASK_REOPENED','PLAN_ACCEPTED','PLAN_AMENDED')
+                  OR (e.type='TASK_STATE_CHANGED' AND json_extract(e.payload_json,'$.state')
+                      NOT IN ('RECOVERING','PAUSED')))))
+             AND NOT EXISTS(SELECT 1 FROM pending_questions WHERE task_id=?1 AND status='open')",
+            [task], |r| r.get::<_,bool>(0),
+        )? {
+            return Ok(Some((task.to_owned(), owner, state)));
+        }
+    }
     // A restart is infrastructure: a plan being planned, executed, reviewed or
     // verified resumes in its state on the same rung without a new revision once its
     // processes are confirmed gone ([`restart_resume_tx`]). A verification run the
@@ -2210,9 +2269,10 @@ fn recover_task_tx(
     if let Some(restart_reason) = restart_reason.filter(|r| {
         !legacy
             && match state {
-                TaskState::Planning | TaskState::Executing | TaskState::Reviewing => {
-                    *r != "native_verification_outcome_unknown"
-                }
+                TaskState::Planning
+                | TaskState::Executing
+                | TaskState::Reviewing
+                | TaskState::Reconciling => *r != "native_verification_outcome_unknown",
                 TaskState::Verifying => true,
                 _ => false,
             }
@@ -2235,7 +2295,9 @@ fn recover_task_tx(
             }
             if restart_reason == "native_outside_outcome_unknown"
                 && matches!(state, TaskState::Executing | TaskState::Reviewing)
-                && held.is_none() && !verification_unknown && !control_unknown
+                && held.is_none()
+                && !verification_unknown
+                && !control_unknown
             {
                 question_command = pending_question_command(db, task, &waits)?;
             }
@@ -2423,13 +2485,20 @@ impl Runtime {
                 );
             }
         }
+        let (process_candidates, task_candidates) = self
+            .host
+            .executor
+            .publication(cortex_core::Store::startup_recovery_candidates)?
+            .await
+            .map_err(|_| CoreError::Refused("native_host_closed"))??;
         let root = self.host.root.clone();
         let engine_proc = engine_proc.to_owned();
         // The retired Python host could leave a desktop start as `unknown` after its runtime
         // task had been created. Native starts are written atomically as `claimed` and never
         // `unknown`. When the execution is validly bound to an existing runtime task (same
         // owner epoch, session and project root), the start provably happened: record it.
-        let (mut failures, interrupted) = self
+        let (mut failures, interrupted) = if process_candidates {
+            self
             .host
             .executor
             .write(move |db| {
@@ -2484,10 +2553,14 @@ impl Runtime {
                 Ok((failures, interrupted))
             })?
             .await
-            .map_err(|_| CoreError::Refused("native_host_closed"))??;
+            .map_err(|_| CoreError::Refused("native_host_closed"))??
+        } else {
+            Default::default()
+        };
         let workspace_state = self.host.workspace_state.clone();
         let checkout_root = self.host.root.clone();
-        let (tasks, failures) = self
+        let (tasks, failures) = if task_candidates {
+            self
             .host
             .executor
             .write(move |db| {
@@ -2594,7 +2667,10 @@ impl Runtime {
                 Ok((ready, failures))
             })?
             .await
-            .map_err(|_| CoreError::Refused("native_host_closed"))??;
+            .map_err(|_| CoreError::Refused("native_host_closed"))??
+        } else {
+            (Vec::new(), failures)
+        };
         for (task, code) in failures {
             eprintln!("workspace-service: recovery left task {task} unsettled ({code})");
         }
@@ -2764,13 +2840,16 @@ impl Runtime {
 
     /// Whether any attempt qualifies for the live re-check (one read, no process scan).
     pub(crate) async fn unconfirmed_exits_pending(&self) -> CoreResult<bool> {
-        let attempts = self
-            .host
+        self.host
             .executor
-            .read(|db| unconfirmed_attempts(db))?
+            .read_store(|store| {
+                if !store.exit_recovery_candidates()?.0 {
+                    return Ok(false);
+                }
+                store.read(|db| Ok(!unconfirmed_attempts(db)?.is_empty()))
+            })?
             .await
-            .map_err(|_| CoreError::Refused("native_host_closed"))??;
-        Ok(!attempts.is_empty())
+            .map_err(|_| CoreError::Refused("native_host_closed"))?
     }
 
     /// Settles [`unconfirmed_attempts`] with the same process evidence, writes and
@@ -2795,7 +2874,13 @@ impl Runtime {
         let (attempts, late) = self
             .host
             .executor
-            .read(|db| Ok((unconfirmed_attempts(db)?, late_question_commands(db, None)?)))?
+            .read_store(|store| {
+                let (exits, late) = store.exit_recovery_candidates()?;
+                if !exits && !late {
+                    return Ok((Vec::new(), BTreeMap::new()));
+                }
+                store.read(|db| Ok((unconfirmed_attempts(db)?, late_question_commands(db, None)?)))
+            })?
             .await
             .map_err(|_| CoreError::Refused("native_host_closed"))??;
         let scan_exits = {
@@ -2809,7 +2894,10 @@ impl Runtime {
                     ..ExitRecheck::default()
                 };
             }
-            !attempts.is_empty() && recheck.next.is_none_or(|at| std::time::Instant::now() >= at)
+            !attempts.is_empty()
+                && recheck
+                    .next
+                    .is_none_or(|at| std::time::Instant::now() >= at)
         };
         if !scan_exits && late.is_empty() {
             return Ok(!attempts.is_empty());
@@ -3446,7 +3534,7 @@ mod tests {
     }
 
     // A local ACP handshake only. It never calls a tool, contacts a provider,
-    // or ends a prompt before the test has inspected the replacement.
+    // or ends a prompt before the test has inspected the recovery coordinator.
     struct RestartPeer;
 
     impl crate::native_runtime::NativeRoutes for RestartPeer {
@@ -3456,9 +3544,9 @@ mod tests {
             role: &str,
         ) -> CoreResult<crate::native_sessions::SessionRoute> {
             use cortex_engine::environment::{EngineKind, LaunchSpec};
-            assert_eq!(role, "worker-backend-dev");
+            assert_eq!(role, "orchestrator");
             let script = r#"
-config='[{"id":"model","type":"select","currentValue":"fixture","options":[{"value":"fixture","name":"Fixture"}]},{"id":"mode","type":"select","currentValue":"workspace-write","options":[{"value":"workspace-write","name":"Fixture"}]}]'
+config='[{"id":"model","type":"select","currentValue":"fixture","options":[{"value":"fixture","name":"Fixture"}]},{"id":"mode","type":"select","currentValue":"read-only","options":[{"value":"read-only","name":"Read Only"}]}]'
 while IFS= read -r line; do
     id=${line#*\"id\":}
     id=${id%%,*}
@@ -3467,7 +3555,7 @@ while IFS= read -r line; do
         *'"method":"initialize"'*)
             printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{}}}\n' "$id" ;;
         *'"method":"session/new"'*)
-            printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"replacement-wire-session","configOptions":%s}}\n' "$id" "$config" ;;
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"coordinator-wire-session","configOptions":%s}}\n' "$id" "$config" ;;
         *'"method":"session/set_config_option"'*)
             printf '{"jsonrpc":"2.0","id":%s,"result":{"configOptions":%s}}\n' "$id" "$config" ;;
     esac
@@ -3553,7 +3641,7 @@ done
                         "SELECT EXISTS(SELECT 1 FROM delegation_provisioning p
                             JOIN runtime_events e ON e.task_id=p.task_id AND e.type='NATIVE_SESSION_CONFIGURED'
                                 AND json_extract(e.payload_json,'$.channel_id')=p.channel_id
-                            WHERE p.attempt_id!='old-attempt' AND p.status='ready')",
+                            WHERE p.task_id='t' AND p.role_id='orchestrator' AND p.status='ready')",
                         [], |r| r.get::<_, bool>(0),
                     )?)).unwrap();
                     if ready {
@@ -3566,7 +3654,7 @@ done
                     "SELECT group_concat(type || ':' || coalesce(json_extract(payload_json,'$.reason'),json_extract(payload_json,'$.error'),''))
                      FROM runtime_events WHERE task_id='t'", [], |r| r.get::<_, String>(0),
                 )?));
-                panic!("confirmed exit did not provision a replacement: {events:?}");
+                panic!("confirmed exit did not provision the recovery coordinator: {events:?}");
             });
         }
         store.read(|db| {
@@ -3601,18 +3689,34 @@ done
                         AND json_extract(a.value,'$.attempt')='old-attempt')",
                     [], |r| r.get::<_, bool>(0),
                 )?);
+                assert!(db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM runtime_nodes n
+                     JOIN runtime_events f ON f.task_id=n.task_id AND f.type='WORKER_FAILED'
+                        AND json_extract(f.payload_json,'$.assignment_ref')=n.assignment_ref
+                        AND json_extract(f.payload_json,'$.attempt_id')='old-attempt'
+                        AND json_extract(f.payload_json,'$.failure_class')='runtime_restart'
+                     JOIN runtime_events r ON r.task_id=n.task_id AND r.type='RETURNED_TO_COORDINATOR'
+                        AND r.id>f.id AND json_extract(r.payload_json,'$.reason')='runtime_restart'
+                        AND json_extract(r.payload_json,'$.handoff.assignment_ref')=n.assignment_ref
+                        AND json_extract(r.payload_json,'$.worker_ending.attempt_id')='old-attempt'
+                     WHERE n.task_id='t' AND n.revision=1 AND n.node_id='node'
+                        AND n.assignment_ref='old-assignment' AND n.status='failed')",
+                    [], |r| r.get::<_, bool>(0),
+                )?);
                 let fresh: (String, String, String) = db.query_row(
                     "SELECT p.attempt_id,p.engine_session_ref,ch.channel_id
-                     FROM runtime_nodes n JOIN delegation_provisioning p ON p.idempotency_key=n.assignment_ref
-                     JOIN trusted_channels ch ON ch.channel_id=p.channel_id AND ch.attempt_id=p.attempt_id
+                     FROM delegation_provisioning p
+                     JOIN trusted_channels ch ON ch.task_id=p.task_id
+                        AND ch.channel_id=p.channel_id AND ch.attempt_id=p.attempt_id
                      JOIN runtime_events e ON e.task_id=p.task_id AND e.type='NATIVE_SESSION_CONFIGURED'
                         AND json_extract(e.payload_json,'$.engine_session_ref')='native:'||p.attempt_id||':'||p.engine_session_ref
                         AND json_extract(e.payload_json,'$.channel_id')=ch.channel_id
-                     WHERE n.task_id='t' AND n.revision=1 AND n.node_id='node' AND p.status='ready' AND ch.revoked_at IS NULL",
+                     WHERE p.task_id='t' AND p.role_id='orchestrator' AND p.status='ready'
+                        AND ch.role='coordinator' AND ch.assignment_id IS NULL AND ch.revoked_at IS NULL",
                     [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
                 )?;
                 assert_ne!(fresh.0, "old-attempt");
-                assert_eq!(fresh.1, "replacement-wire-session");
+                assert_eq!(fresh.1, "coordinator-wire-session");
                 assert_ne!(fresh.2, "old-channel");
             }
             Ok(())
@@ -3625,7 +3729,7 @@ done
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn restart_unregistered_worker_with_proven_exit_provisions_exact_replacement() {
+    async fn restart_unregistered_worker_with_proven_exit_returns_to_coordinator() {
         restart_unregistered_worker(false, false).await;
     }
 
@@ -3635,7 +3739,7 @@ done
     }
 
     /// The startup decision, end to end, with an excluded unreadable neighbor in the
-    /// table: the replacement is provisioned exactly as with a clean table.
+    /// table: recovery returns to the coordinator just as with a clean table.
     #[tokio::test(flavor = "multi_thread")]
     async fn restart_unregistered_worker_ignores_an_excluded_unreadable_neighbor() {
         restart_unregistered_worker(false, true).await;
@@ -4205,29 +4309,54 @@ mod restart_tests {
     fn late_command_receipt_releases_only_its_restart_question_once() {
         for answer_first in [true, false] {
             let (root, store) = store();
-            let second = store.write(|db| {
-                db.execute("UPDATE delegation_provisioning SET status='ready'", [])?;
-                db.execute("UPDATE runtime_requests SET operation='outside_command',result_json=?
-                    WHERE request_key='w1'", [json!({"tool_call_ref":"cmd","complete":false,
-                        "settled":false}).to_string()])?;
-                let forms = ["First choice?", "Second choice?"].map(|question| waits::QuestionForm {
-                    question: question.into(),
-                    description: None,
-                    options: vec![json!("Detailed"), json!("Brief")],
-                });
-                let batch = waits::request_tx_bound(db, "t", "c1", "ask", &forms)?;
-                assert!(waits::answer_selected_tx(
-                    db, "t", batch["questions"][0]["question_id"].as_str().unwrap(),
-                    "Detailed", "text", Some("owner"), Some(0),
-                )?);
-                db.execute("UPDATE delegation_provisioning SET status='terminated'", [])?;
-                assert!(recover_task_tx(db, "t", "EXECUTING", "owner".into(), 1, false,
-                    true, Some("boot"), false)?.is_none());
-                assert_eq!(domain::task_tx(db, "t")?, (TaskState::Recovering, 4));
-                assert!(unconfirmed_attempts(db)?.is_empty());
-                assert!(late_question_commands(db, None)?.is_empty());
-                Ok(batch["questions"][1]["question_id"].as_str().unwrap().to_owned())
-            }).unwrap();
+            let second = store
+                .write(|db| {
+                    db.execute("UPDATE delegation_provisioning SET status='ready'", [])?;
+                    db.execute(
+                        "UPDATE runtime_requests SET operation='outside_command',result_json=?
+                    WHERE request_key='w1'",
+                        [json!({"tool_call_ref":"cmd","complete":false,
+                        "settled":false})
+                        .to_string()],
+                    )?;
+                    let forms =
+                        ["First choice?", "Second choice?"].map(|question| waits::QuestionForm {
+                            question: question.into(),
+                            description: None,
+                            options: vec![json!("Detailed"), json!("Brief")],
+                        });
+                    let batch = waits::request_tx_bound(db, "t", "c1", "ask", &forms)?;
+                    assert!(waits::answer_selected_tx(
+                        db,
+                        "t",
+                        batch["questions"][0]["question_id"].as_str().unwrap(),
+                        "Detailed",
+                        "text",
+                        Some("owner"),
+                        Some(0),
+                    )?);
+                    db.execute("UPDATE delegation_provisioning SET status='terminated'", [])?;
+                    assert!(recover_task_tx(
+                        db,
+                        "t",
+                        "EXECUTING",
+                        "owner".into(),
+                        1,
+                        false,
+                        true,
+                        Some("boot"),
+                        false
+                    )?
+                    .is_none());
+                    assert_eq!(domain::task_tx(db, "t")?, (TaskState::Recovering, 4));
+                    assert!(unconfirmed_attempts(db)?.is_empty());
+                    assert!(late_question_commands(db, None)?.is_empty());
+                    Ok(batch["questions"][1]["question_id"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned())
+                })
+                .unwrap();
             let answer = |db: &rusqlite::Transaction<'_>| {
                 waits::answer_selected_tx(db, "t", &second, "Brief", "text", Some("owner"), Some(1))
             };
@@ -4815,6 +4944,92 @@ mod restart_tests {
             drop(store);
             std::fs::remove_dir_all(root).unwrap();
         }
+    }
+
+    #[test]
+    fn restart_preserves_coordinator_phase_and_an_explicit_owner_pause() {
+        for phase in [TaskState::Planning, TaskState::Reconciling] {
+            let (root, store) = empty_store();
+            store
+                .write(|db| {
+                    db.execute(
+                        "UPDATE runtime_tasks SET state=?,revision=2",
+                        [phase.as_str()],
+                    )?;
+                    let owner = OwnerEpoch {
+                        owner: "owner".into(),
+                        epoch: 1,
+                    };
+                    domain::owner_pause_tx(db, "t", &owner, "pause", false, 0)?;
+                    assert!(recover_task_tx(
+                        db,
+                        "t",
+                        "PAUSED",
+                        "owner".into(),
+                        1,
+                        false,
+                        true,
+                        Some("boot"),
+                        false
+                    )?
+                    .is_none());
+                    assert_eq!(domain::task_tx(db, "t")?, (TaskState::Paused, 2));
+                    let version = domain::pause_version_tx(db, "t")?;
+                    domain::owner_pause_tx(db, "t", &owner, "resume", true, version)?;
+                    assert_eq!(domain::task_tx(db, "t")?, (phase, 2));
+                    let driven = recover_task_tx(
+                        db,
+                        "t",
+                        phase.as_str(),
+                        "owner".into(),
+                        1,
+                        false,
+                        true,
+                        Some("boot"),
+                        false,
+                    )?;
+                    assert_eq!(driven, Some(("t".into(), owner, phase)));
+                    assert_eq!(domain::task_tx(db, "t")?, (phase, 2));
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(count(&store, "PLAN_ACCEPTED"), 0);
+            drop(store);
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn restart_delivers_an_unconsumed_coordinator_return() {
+        let (root, store) = empty_store();
+        store
+            .write(|db| {
+                db.execute("UPDATE runtime_tasks SET state='REVIEWING',revision=2", [])?;
+                assert!(domain::return_to_coordinator_tx(
+                    db,
+                    "t",
+                    "runtime_restart"
+                )?);
+                let driven = recover_task_tx(
+                    db,
+                    "t",
+                    "RECOVERING",
+                    "owner".into(),
+                    1,
+                    false,
+                    true,
+                    Some("boot"),
+                    false,
+                )?;
+                assert!(matches!(driven, Some((_, _, TaskState::Recovering))));
+                assert_eq!(domain::task_tx(db, "t")?, (TaskState::Recovering, 2));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(count(&store, "RETURNED_TO_COORDINATOR"), 1);
+        assert_eq!(count(&store, "ASSIGNMENT_RETRIED"), 0);
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// Owner stores 2026-11-21 13:54 (cortex 323970-323984, Youtube 49909): a restart

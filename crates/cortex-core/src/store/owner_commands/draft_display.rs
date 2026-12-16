@@ -23,7 +23,7 @@ pub struct DraftDisplay {
     pub(super) checkout: PathBuf,
     pub(super) project: String,
     pub(super) actor: String,
-    pub(super) request_id: String,
+    pub(crate) request_id: String,
     pub(super) order: u64,
     #[serde(skip)]
     pub(super) source: PathBuf,
@@ -94,7 +94,9 @@ impl DraftDisplay {
         }
     }
 
-    pub(crate) fn full_description(&self) -> CoreResult<String> {
+    /// Read the complete description while the caller still holds the owner
+    /// command pin used to obtain this display record.
+    pub fn full_description(&self) -> CoreResult<String> {
         if !self.description_truncated {
             return Ok(self.description.clone());
         }

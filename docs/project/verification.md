@@ -12,7 +12,13 @@ and run it. Run Rust builds and tests under `umask 022` with `~/.cargo/bin/cargo
 
 ### Credential-file review coverage
 
-Changed credential files, including `.env` variants, are never sent to a
+Reviewers read templates named exactly `.env.example` as ordinary text at the
+project root or in ordinary subdirectories. Normal line coverage applies. A
+property-only receipt from an earlier review cannot satisfy a text read.
+Resumed reviews use the same rule when reading an older packet. The original
+event, file hashes and assigned read scope stay unchanged.
+
+Changed credential files, including all other `.env` variants, are never sent to a
 reviewer as complete text. The review packet marks them
 `review_content: "sensitive_properties"`. A reviewer may use
 `project_read` with `metadata_only: true` (optionally naming
@@ -1121,7 +1127,30 @@ umask 022
 bash scripts/web-dev.sh run
 # Or start with synthetic history and run the bounded headless smoke:
 timeout --kill-after=5 300 bash scripts/web-dev.sh run --seed -- node scripts/web-dev-check.mjs
+# Separate no-paid Chromium latency regression, with four synthetic task histories
+WEBDEV_SEED_PROFILE=latency timeout --kill-after=5 300 bash scripts/web-dev.sh run --seed -- node scripts/web-dev-check.mjs
 ```
+
+The latency profile measures 20 pairs of chat and Task plan openings in rotation,
+including the first visit to each task. Each history has 1,200 rows and four
+synthetic worker nodes. Startup holds prevent recovery from launching engines.
+There is no concurrent engine workload. The evidence directory contains
+`latency.json` with the projected worker states and individual measurements.
+Timing starts at pointer down and ends at the second consecutive animation frame
+with matching visible content. This allows a paint opportunity but cannot
+measure hardware presentation. The 19th fastest sample in each series must be
+at most 300 ms. Local feedback for one message and one fifth-task draft save
+must each appear within 100 ms. The report separates the bridge refusal of
+the message from the real service receipt for the draft. It cannot establish
+message delivery or the latency of starting a fifth execution.
+
+Each opening also records the click at window capture and at the target,
+the first matching DOM text, and the first visible frame. Network times
+share the pointer-down origin. A negative start marks a request already in
+flight. Headers and decoded replies are observed in the page, so their times
+include browser scheduling. A null reply time means the reply had not been
+observed by the sample snapshot. The driver polls for completion outside the
+measured interval.
 
 The foreground launcher creates a private HOME and XDG roots, a disposable Git
 project, and an isolated Dev service. Vite serves a development-only entry with
@@ -1775,10 +1804,10 @@ running harness. A different harness or fake engine in the image fails the
 build. The builder also checks the harness digest in the returned result.
 The harness checks the project-side anchor and its matching store database in
 the disposable user's channel state root before using store rows as evidence.
-It reads format-13 rows through Core's read-only projection of the committed
-generation and reads archived format-12 rows from SQLite. Removal and upgrade
-checks compare the anchor and database hashes. For format 13 they also compare
-the selected generation's head, transaction log and task segment hashes.
+It reads format-14 rows through Core's read-only open of the database and its
+history file, and reads archived format-12 rows from SQLite. Removal and upgrade
+checks compare the anchor and database hashes. For format 14 they also compare
+the `history.index` hash.
 
 The installed gate and the standalone bundled-engine check build without a shared
 image tag. Each invocation loads its image into the local Docker store and
@@ -2067,7 +2096,7 @@ They cover pairing, the tunnel, refusals, revoke, restart, private-file permissi
 
 - `cargo test --locked` covers the default member, the headless protocol crate. Focused service checks use `cargo test --locked -p workspace-service`; headless native bridge checks use `cargo test --locked -p cortex-workspace-desktop --no-default-features`. Full native-feature tests require the Docker builder, not host development packages.
 - `scripts/cortex-xtask.sh build-deb --test-workspace` (or the `scripts/build-dev-deb.sh` wrapper with the same option) builds the `.deb` for the dev channel in the Docker builder image and runs the locked Cargo workspace tests there. It requires Docker usable without sudo and creates artifacts under `.workspace-build/`. `--release` requires a GitHub Actions manual workflow on clean `main`; `--ci-dev` requires the same on clean `dev`. Local builds default to dev. Explicit owner-run `./scripts/build-prod-deb.sh --check-install` selects `--local-release`, accepts `local-owner-test` at the Rust and packaging guards, and produces a non-official production-channel archive under `.workspace-build/local-prod/build-*/`. Its version ends in `.local` and cannot pass the GitHub publisher's version check. The install smoke is not release-channel installed desktop acceptance; that handoff remains unqualified.
-- `scripts/cortex-xtask.sh build-deb --check-install` also runs `scripts/cortex-xtask.sh check-install --artifacts <build>/artifacts` in a clean Ubuntu 26.04 container without build tools or a checkout. It installs runtime dependencies through apt, runs the bundled unit ExecStart as a normal user, checks activation and data-preserving removal, and rehearses upgrading the former archive shape. The removal and upgrade checks compare the project anchor and store database, plus the selected generation head, transaction log and task segments for format 13. It attempts a user manager and app-driven start; an unavailable manager and denied namespaces are explicitly unverified, never a pass. Synthetic adapter discovery stubs installation/model refresh and is not live engine qualification.
+- `scripts/cortex-xtask.sh build-deb --check-install` also runs `scripts/cortex-xtask.sh check-install --artifacts <build>/artifacts` in a clean Ubuntu 26.04 container without build tools or a checkout. It installs runtime dependencies through apt, runs the bundled unit ExecStart as a normal user, checks activation and data-preserving removal, and rehearses upgrading the former archive shape. The removal and upgrade checks compare the project anchor and store database, plus the `history.index` file for format 14. It attempts a user manager and app-driven start; an unavailable manager and denied namespaces are explicitly unverified, never a pass. Synthetic adapter discovery stubs installation/model refresh and is not live engine qualification.
 - The native fake-engine journey and visual audit run in a disposable no-network Docker container through `scripts/cortex-xtask.sh check-rendered --artifacts <build>/artifacts`, after a Docker build. `<build>/artifacts` is the build's artifact directory: it holds `cortex-workspace-dev`, `cortex-workspace-service-dev` and `native-fake-engine` (the build container emits the last beside the archive) and optionally `voice-model/` and `voice-fixture.wav`. The default `--display x11` runs the whole journey on a private Xvfb with Openbox and then a separate native Wayland frame and control stage; `--display wayland` runs the whole journey on headless GNOME Mutter instead (the `--journey-wayland yes` spelling is also accepted). `--only common|typography|conversation-workers|review-history|lifecycle|controls|wayland|terminal|voice|attachments` runs one stage, which is for iteration and is never a complete series run; `--build-image no` reuses the image and `--image` names another tag. The harness is the `cortex-xtask` binary itself, copied into the container, so the container needs no interpreter; it runs `--cap-drop=ALL` with seccomp and AppArmor unconfined and `--security-opt=systempaths=unconfined` (the worker sandbox mounts `--proc /proc`), mounts the artifacts and the checkout read-only, and has no network.
 - Inside, the harness makes a disposable account (home, config, state and runtime directories under a scratch tree, a private session bus), writes the same engine connection, defaults, routing and catalog files the installed gate writes so the no-paid peer is the only engine, starts the native service with the two-argument form (`<service> <home> <checkout>`) and launches the unmodified desktop binary with a preload compiled in the image, which adds a request file to its web view: the harness reads computed styles and rectangles from the real page while the local WebKit inspector stays closed. Keyboard and pointer input is XTEST through xdotool on X11 and Mutter's remote-desktop session on Wayland, and controls are found in the accessibility tree of the exact process group the harness spawned. The stages are: the common screens with no project in dark and light, window controls and edges (X11 pointer; Wayland through its own stage), project registration through the add-project dialog and its inertness (only `.cortex-dev/owner.json`), activation, task form and draft, a second project, task start, the coordinator question and a multi-line answer, reopening during the question, the result, requesting changes and the second result, a held worker (streaming survives a window close, queue, edit and steer), worker, command and guidance controls, the project views, a Git refusal that stays readable in its form, the offline and disconnected screens, a terminal on a real PTY (resize, theme, retained across a window close, reaped), attachments and the voice round trip. Every screen is audited against the Concept E font order for interface, prose and code. Latin and Cyrillic WebKit metrics check the named system faces before fallback. The probe records which specimens resolve to a named system face and which use a bundled face. A separate forced-font probe loads each bundled fallback from the build and measures its supported scripts. Missing or indistinguishable font evidence cannot establish that a specific system face rendered. It checks each screen against the theme surface and the title-band geometry, for unstyled native controls, box and text shadows, drop-shadow filters, dashes standing for data, clipped control text and plain icons. Any regression exits 1.
 - The focused `conversation-workers` stage uses the native service and fixture peer to record an edit and two worker deliveries. It physically opens the worker rows in retained delivery order and checks that each link, route and visible panel agree on the assignment. A primary click on the recorded file reveals the exact inline diff. A secondary click opens the file menu and its Code action opens that file.

@@ -133,7 +133,7 @@ pub(crate) struct Spec {
     pub stop: PathBuf,
     pub reference: String,
     pub timeout: u64,
-    /// Absolute Linux boot-time launch deadline; never renew on preparation or retry.
+    /// Initial boot-time deadline. Only the trusted release pipe can update it after parking.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch_deadline_ns: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -202,16 +202,42 @@ pub(crate) fn preparation_cause(e: &io::Error) -> String {
         _ => format!("preparation_io_{:?}", e.kind()),
     }
 }
-pub(super) fn handshake(input: &mut impl BufRead, message: Value) -> io::Result<()> {
+/// A supervisor can already be prepared when the service parks its request
+/// or pauses its admission budget. Send the actual absolute deadline at release.
+pub(super) fn release_message(wire: Option<&cortex_engine::broker::CommandRequest>) -> String {
+    match wire {
+        Some(request) if request.parked() => format!("go {}\n", request.deadline()),
+        _ => "go\n".to_owned(),
+    }
+}
+
+fn handshake(input: &mut impl BufRead, message: Value) -> io::Result<()> {
+    release_handshake(input, message, None).map(|_| ())
+}
+
+pub(super) fn release_handshake(
+    input: &mut impl BufRead,
+    message: Value,
+    initial: Option<u64>,
+) -> io::Result<Option<u64>> {
     let mut out = io::stdout().lock();
     writeln!(out, "{message}")?;
     out.flush()?;
     let mut answer = String::new();
     input.take(128).read_line(&mut answer)?;
-    if answer != "go\n" {
-        return Err(io::Error::other("command_launch_not_authorized"));
+    if answer == "go\n" {
+        return Ok(initial);
     }
-    Ok(())
+    if initial.is_some() {
+        if let Some(deadline) = answer
+            .strip_prefix("go ")
+            .and_then(|s| s.strip_suffix('\n'))
+            .and_then(|s| s.parse::<u64>().ok())
+        {
+            return Ok(Some(deadline));
+        }
+    }
+    Err(io::Error::other("command_launch_not_authorized"))
 }
 // Check the marker again on lease loss. A monitor publishes its marker before
 // closing the pipe, possibly between our first marker check and poll().
@@ -411,7 +437,11 @@ pub fn run() -> io::Result<()> {
         &json!({"ref":spec.reference,"supervisor":own,"state":"ready"}),
     )?;
     // The service durably binds this exact supervisor before granting launch.
-    handshake(&mut input, json!({"ready":own,"timings":timings}))?;
+    let deadline = release_handshake(
+        &mut input,
+        json!({"ready":own,"timings":timings}),
+        spec.launch_deadline_ns,
+    )?;
     let launched_at = Instant::now();
     let output = Arc::new(Mutex::new(private(&spec.output)?));
     let mut command: Command = sandbox.command_at(&spec.argv, Some(&spec.cwd))?;
@@ -432,7 +462,6 @@ pub fn run() -> io::Result<()> {
         .env("GH_PROMPT_DISABLED", "1")
         .env("GH_NO_UPDATE_NOTIFIER", "1")
         .env("GIT_TERMINAL_PROMPT", "0");
-    let deadline = spec.launch_deadline_ns;
     // The parent can be scheduled out after authorizing go. Recheck in the
     // forked child after the sandbox's own pre-exec preparation.
     unsafe {
@@ -590,6 +619,28 @@ pub fn run() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn prepared_supervisor_uses_resumed_deadline_only_on_final_release() {
+        let request = cortex_engine::broker::CommandRequest::new(
+            tokio::sync::watch::channel(false).1,
+            Duration::from_millis(100),
+        );
+        let initial = Some(request.deadline());
+        assert_eq!(release_message(Some(&request)), "go\n");
+        assert!(request.park(Duration::from_millis(200)));
+        request.set_waiting_for_memory(true);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        request.set_waiting_for_memory(false);
+        assert!(check_launch_deadline(initial).is_err());
+        let reply = release_message(Some(&request));
+        let resumed =
+            release_handshake(&mut reply.as_bytes(), json!({"ready":true}), initial).unwrap();
+        assert_eq!(resumed, Some(request.deadline()));
+        check_launch_deadline(resumed).unwrap();
+        assert!(handshake(&mut reply.as_bytes(), json!({"authorize":true})).is_err());
+        assert!(release_handshake(&mut &b"go 12"[..], json!({"ready":true}), initial).is_err());
+    }
 
     #[test]
     fn only_read_only_commands_get_private_cargo_output() {

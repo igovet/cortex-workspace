@@ -1042,9 +1042,22 @@ async fn loaded_history_is_observed_and_never_delivered() {
         calls: AtomicUsize::new(0),
         option: "yes",
     });
-    let second = Engine::launch(spec("load-session", EngineKind::Codex), policy.clone())
-        .await
-        .unwrap();
+    let mut launch_spec = spec("load-session", EngineKind::Codex);
+    let fixture = std::mem::replace(&mut launch_spec.executable, PathBuf::from("/bin/sh"));
+    launch_spec.args = vec![
+        "-c".into(),
+        r#"case "$CODEX_CONFIG" in
+            *'"model":"fixture-model"'*) exec "$1" load-session ;;
+            *) exit 21 ;;
+        esac"#
+            .into(),
+        "codex-fixture".into(),
+        fixture.into_os_string().into_string().unwrap(),
+    ];
+    let second =
+        Engine::launch_with_model_config(launch_spec, policy.clone(), None, Some("fixture-model"))
+            .await
+            .unwrap();
     second.initialize(D).await.unwrap();
     let (loaded, replay) = second
         .load_session_with_meta(&id, &cwd, vec![], None, D)

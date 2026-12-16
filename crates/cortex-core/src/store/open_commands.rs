@@ -1,6 +1,52 @@
 //! Derived index of starts without a later recorded outcome in the same task.
 use crate::CoreResult;
+use crate::lifecycle::waits::{self, CommandReceipt};
 use rusqlite::Connection;
+use serde_json::Value;
+
+impl super::Store {
+    /// Resolve a standalone command receipt from the committed store.
+    pub fn read_command_receipt(
+        &self,
+        task: &str,
+        channel: &str,
+        reference: &str,
+    ) -> CoreResult<Option<CommandReceipt>> {
+        if self.file_state.is_none() {
+            return self.read(|db| waits::command_receipt(db, task, channel, reference));
+        }
+        self.read_command_files(task, channel, reference)
+            .map(|(receipt, _)| receipt)
+    }
+
+    /// Read a receipt and any unknown recovery outcome from one committed view.
+    pub fn read_command_status(
+        &self,
+        task: &str,
+        channel: &str,
+        reference: &str,
+    ) -> CoreResult<Option<(CommandReceipt, Option<Value>)>> {
+        if self.file_state.is_none() {
+            return self.read(|db| {
+                let Some(receipt) = waits::command_receipt(db, task, channel, reference)? else {
+                    return Ok(None);
+                };
+                let recovery = if receipt.record["settled"] == true {
+                    None
+                } else {
+                    waits::recovered_command_outcome(db, task, reference, &receipt.operation)?
+                };
+                Ok(Some((receipt, recovery)))
+            });
+        }
+        let (receipt, recovered) = self.read_command_files(task, channel, reference)?;
+        Ok(receipt.map(|receipt| {
+            let recovery = (recovered && receipt.record["settled"] != true)
+                .then(|| waits::unknown_outcome(reference, &receipt.operation));
+            (receipt, recovery)
+        }))
+    }
+}
 
 const SCHEMA: &str = include_str!("open_commands.sql");
 const OBJECTS: &str = "('runtime_command_outcomes_ref','runtime_open_commands',

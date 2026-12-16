@@ -322,11 +322,12 @@ fn format12_optional_group_is_installed_only_by_writable_initialize() {
     TaskMachine::new(&s)
         .create("preserve", "goal", "owner")
         .unwrap();
-    s.write(|db| {
-        db.execute_batch("DROP TABLE code_writer_reservations; DROP TABLE code_owner_file_leases; DROP TABLE code_editor_epoch")?;
-        Ok(())
-    }).unwrap();
     drop(s);
+    support::make_format12(&p.key().database());
+    rusqlite::Connection::open(p.key().database())
+        .unwrap()
+        .execute_batch("DROP TABLE code_writer_reservations; DROP TABLE code_owner_file_leases; DROP TABLE code_editor_epoch")
+        .unwrap();
     for mode in [
         OpenMode::InspectImmutable,
         OpenMode::LiveReadOnly,
@@ -419,6 +420,40 @@ fn only_overlapping_writer_scope_waits_for_owner_lease() {
             .len(),
         1
     );
+}
+
+#[test]
+fn a_waiting_writer_does_not_count_as_a_stalled_task() {
+    let p = Project::new();
+    let store = p.open();
+    TaskMachine::new(&store)
+        .create("t", "goal", "runtime")
+        .unwrap();
+    let epoch = EditorEpoch::new();
+    let editor = Editor {
+        epoch: &epoch,
+        session: "window",
+    };
+    let checkout = Checkout::identify(&p.0).unwrap();
+    let path = RelativePath::new("owner.txt").unwrap();
+    store.write(|db| {
+        use cortex_core::lifecycle::{liveness, stall};
+        db.execute("UPDATE runtime_tasks SET state='EXECUTING',revision=1 WHERE task_id='t'", [])?;
+        db.execute(
+            "INSERT INTO runtime_nodes(task_id,revision,node_id,role,objective,dependencies_json,scope_json,stage,status)
+             VALUES ('t',1,'writer','worker-backend-dev','goal','[]','[\"owner.txt\"]','execution','pending')",
+            [],
+        )?;
+        activate_editor_tx(db, &epoch)?;
+        let token = acquire_tx(db, editor, &checkout, &path)?;
+        let later = chrono::Utc::now().timestamp() + stall::STALL_SECS + 60;
+        assert_eq!(liveness::verdict(db, "t")?, liveness::Verdict::Waiting("write_access"));
+        assert!(!stall::detect_tx(db, "t", later, stall::STALL_SECS)?);
+        assert!(liveness::recover_tx(db, "t", later)?.is_none());
+        release_tx(db, editor, &checkout, &path, token.expose())?;
+        assert!(stall::stalled(db, "t", later, stall::STALL_SECS)?);
+        Ok(())
+    }).unwrap();
 }
 
 #[test]
