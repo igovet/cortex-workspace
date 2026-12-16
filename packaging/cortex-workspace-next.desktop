@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Cortex Workspace Next
+Comment=Minimal desktop orchestrator
+Exec=cortex-workspace-next
+Icon=cortex-workspace-next
+StartupWMClass=dev.cortex.workspace.next
+Terminal=false
+Categories=Development;

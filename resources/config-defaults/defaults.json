@@ -1,0 +1,30 @@
+{
+  "defaults": {
+    "coordinator": {
+      "engine": "claude-agent-acp",
+      "model": "opus",
+      "parameters": {
+        "thought_level": "medium"
+      }
+    },
+    "language": "ru",
+    "parameters": {
+      "thought_level": "medium"
+    }
+  },
+  "ceiling": {
+    "allowed_connections": null,
+    "allowed_data_recipients": null,
+    "allowed_routes": null,
+    "fallback_policy": {
+      "allowed_failure_classes": null,
+      "allowed_target_routes": null,
+      "budget": null,
+      "data_recipient_consent": false
+    },
+    "limits": {},
+    "permission_level": null,
+    "spend_limit": null,
+    "spend_limit_enforceable": false
+  }
+}

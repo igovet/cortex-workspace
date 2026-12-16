@@ -1,0 +1,28 @@
+[package]
+name = "cortex-tools"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[bin]]
+name = "cortex-tools-mcp"
+path = "src/bin/cortex-tools-mcp.rs"
+
+[dependencies]
+cortex-domain.workspace = true
+cortex-store.workspace = true
+cortex-mcp.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+sha2.workspace = true
+hex.workspace = true
+glob.workspace = true
+regex.workspace = true
+libc.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+cortex-domain = { workspace = true, features = ["test-support"] }

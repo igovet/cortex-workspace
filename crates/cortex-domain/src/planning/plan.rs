@@ -74,6 +74,9 @@ struct RawPlanNode {
     extra: Map<String, Value>,
 }
 
+/// Default for `Plan::parallel_limit` when the plan does not set `max_parallel_workers`.
+pub const DEFAULT_PARALLEL_WORKERS: usize = 3;
+
 fn valid_plan_id(id: &str) -> bool {
     let mut c = id.chars();
     id.len() <= 64 && c.next().is_some_and(|f| f.is_ascii_alphabetic()) && c.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
@@ -313,6 +316,17 @@ fn find_cycle(tasks: &[PlanNode]) -> Option<Vec<String>> {
 }
 
 impl Plan {
+    /// Replace the verification commands (argv lists). Needs 1..=16 non-empty argvs.
+    pub fn replace_verification(&mut self, verification: Vec<Vec<String>>) -> Result<(), DomainError> {
+        if verification.is_empty() || verification.len() > 16 {
+            return Err(DomainError::Invalid("verification needs 1 to 16 commands".into()));
+        }
+        if verification.iter().any(|a| a.is_empty() || a[0].trim().is_empty()) {
+            return Err(DomainError::Invalid("every verification command needs a non-empty argv".into()));
+        }
+        self.verification = verification;
+        Ok(())
+    }
     /// Parse and validate the `plan` argument of `plan_submit`. Collects every issue.
     pub fn from_value(v: &Value) -> Result<Plan, DomainError> {
         let raw: RawPlan = serde_json::from_value(v.clone()).map_err(|e| DomainError::Parse(e.to_string()))?;
@@ -336,6 +350,10 @@ impl Plan {
     pub fn max_parallel_workers(&self) -> Option<u32> {
         self.max_parallel_workers
     }
+    /// Concurrent workers allowed for this plan (`max_parallel_workers`, default 3).
+    pub fn parallel_limit(&self) -> usize {
+        self.max_parallel_workers.map_or(DEFAULT_PARALLEL_WORKERS, |n| n as usize)
+    }
     pub fn extra(&self) -> &Map<String, Value> {
         &self.extra
     }
@@ -354,6 +372,17 @@ mod tests {
     }
     fn err(r: Result<Plan, DomainError>) -> String {
         r.unwrap_err().to_string()
+    }
+
+    #[test]
+    fn replace_verification_validates_and_replaces() {
+        let mut p = plan(json!([t("a", &[])])).unwrap();
+        p.replace_verification(vec![vec!["make".into(), "check".into()]]).unwrap();
+        assert_eq!(p.verification(), &[vec!["make".to_string(), "check".to_string()]]);
+        for bad in [vec![], vec![vec![]], vec![vec!["".to_string()]]] {
+            assert!(matches!(p.replace_verification(bad), Err(DomainError::Invalid(_))));
+        }
+        assert_eq!(p.verification().len(), 1, "failed replacement keeps the old commands");
     }
 
     #[test]
@@ -426,5 +455,17 @@ mod tests {
         assert!(!p.tasks()[0].is_read_only());
         assert_eq!(p.tasks()[0].complexity(), Complexity::Normal);
         assert_eq!(p.tasks()[0].role(), Role::General);
+    }
+
+    #[test]
+    fn parallel_limit_defaults_to_three() {
+        let with = |extra: serde_json::Value| {
+            let mut v = json!({"tasks":[{"id":"a","role":"general","objective":"o","scope":["x"]}]});
+            v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            Plan::from_value(&v).unwrap()
+        };
+        assert_eq!(with(json!({})).parallel_limit(), 3);
+        assert_eq!(with(json!({"max_parallel_workers":5})).parallel_limit(), 5);
+        assert_eq!(with(json!({"max_parallel_workers":1})).parallel_limit(), 1);
     }
 }

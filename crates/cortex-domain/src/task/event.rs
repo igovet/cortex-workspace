@@ -14,6 +14,7 @@ pub enum DomainEvent {
     NodeStarted { node_id: NodeId, route: Route, attempt: u32, at: DateTime<Utc> },
     NodeCompleted { node_id: NodeId, summary: String, at: DateTime<Utc> },
     NodeFailed { node_id: NodeId, error: String, at: DateTime<Utc> },
+    VerificationRecorded { task_id: TaskId, passed: bool, failed: u32, run: u32, at: DateTime<Utc> },
     QuestionAsked { question_id: QuestionId, at: DateTime<Utc> },
     QuestionAnswered { question_id: QuestionId, at: DateTime<Utc> },
     ReportPublished { report_id: ReportId, node_id: Option<NodeId>, at: DateTime<Utc> },
@@ -28,7 +29,7 @@ impl DomainEvent {
             TaskCreated { at, .. } | StateChanged { at, .. } | PlanAccepted { at, .. }
             | NodeStarted { at, .. } | NodeCompleted { at, .. } | NodeFailed { at, .. }
             | QuestionAsked { at, .. } | QuestionAnswered { at, .. } | ReportPublished { at, .. }
-            | OwnerMessage { at, .. } | Note { at, .. } => *at,
+            | VerificationRecorded { at, .. } | OwnerMessage { at, .. } | Note { at, .. } => *at,
         }
     }
     pub fn note(text: impl Into<String>) -> Self {

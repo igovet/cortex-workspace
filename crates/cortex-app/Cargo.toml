@@ -5,3 +5,18 @@ edition.workspace = true
 publish = false
 
 [dependencies]
+cortex-domain.workspace = true
+cortex-store.workspace = true
+cortex-acp.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+hex.workspace = true
+libc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+cortex-domain = { workspace = true, features = ["test-support"] }

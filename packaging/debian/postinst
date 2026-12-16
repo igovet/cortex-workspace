@@ -1,35 +1,7 @@
 #!/bin/sh
-# cortex-workspace postinst. Best effort, never fails dpkg, never touches user data.
+# cortex-workspace-next postinst: refresh desktop/icon caches only. Never touches user data.
 set -e
-case "$1" in configure|abort-upgrade) ;; *) exit 0;; esac
-
-# Cleanup of the 1.x systemd user service (cortex-workspace-service). Its unit files and binary
-# are removed by dpkg when upgrading; 1.x prerm left a runtime mask + marker files behind.
-# Lift the runtime mask, stop any leftover instance and reload the user managers. Active user
-# managers only; linger and unit files in $HOME are left alone.
-for directory in /run/user/[0-9]*; do
-    [ -S "$directory/bus" ] || continue
-    uid="${directory##*/}"
-    case "$uid" in *[!0-9]*|'') continue;; esac
-    user="$(getent passwd "$uid" | cut -d: -f1)" || user=""
-    [ -n "$user" ] || continue
-    command -v runuser >/dev/null 2>&1 || continue
-    userctl() {
-        timeout 10 runuser -u "$user" -- \
-            env XDG_RUNTIME_DIR="$directory" DBUS_SESSION_BUS_ADDRESS="unix:path=$directory/bus" \
-            systemctl --user "$@" >/dev/null 2>&1 || :
-    }
-    for unit in cortex-workspace.service cortex-workspace-dev.service; do
-        if [ ! -e "/usr/lib/systemd/user/$unit" ]; then
-            userctl stop "$unit"
-            userctl unmask --runtime "$unit"
-        fi
-    done
-    userctl daemon-reload
-done
-rm -rf /run/cortex-workspace/upgrade-active 2>/dev/null || :
-rmdir /run/cortex-workspace 2>/dev/null || :
-
+case "$1" in configure) ;; *) exit 0;; esac
 if command -v update-desktop-database >/dev/null 2>&1; then
     update-desktop-database -q /usr/share/applications 2>/dev/null || :
 fi

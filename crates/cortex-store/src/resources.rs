@@ -4,6 +4,9 @@ use cortex_domain::{parse_profiles, WorkerProfile};
 use std::io;
 use std::path::{Path, PathBuf};
 
+/// Where packaged installs keep the bundled resources.
+pub const SYSTEM_RESOURCES_DIR: &str = "/usr/lib/cortex-workspace-next/resources";
+
 #[derive(Debug, Clone)]
 pub struct Resources {
     /// Search order; the first directory that contains the file wins.
@@ -21,12 +24,20 @@ impl Resources {
     pub fn from_dirs(dirs: Vec<PathBuf>) -> Self {
         Self { dirs }
     }
-    /// `CORTEX_RESOURCES` (single dir), else `<home>/resources` override then the repo `resources` dir.
+    /// `CORTEX_RESOURCES` (single dir), else `<home>/resources`, `/usr/lib/cortex-workspace-next/resources`, repo `resources`.
     pub fn locate_in(home: &Home) -> Self {
         if let Some(p) = std::env::var_os("CORTEX_RESOURCES").filter(|p| !p.is_empty()) {
             return Self { dirs: vec![PathBuf::from(p)] };
         }
-        Self { dirs: vec![home.resources_dir(), PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../resources")] }
+        Self { dirs: Self::default_dirs(home) }
+    }
+    /// `<home>/resources`, the system install dir, then the repo `resources` dir.
+    pub fn default_dirs(home: &Home) -> Vec<PathBuf> {
+        vec![
+            home.resources_dir(),
+            PathBuf::from(SYSTEM_RESOURCES_DIR),
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../resources"),
+        ]
     }
     pub fn locate() -> Self {
         Self::locate_in(&Home::from_env())
@@ -111,6 +122,17 @@ mod tests {
         assert!(r.competency("a/b").is_err());
         assert_eq!(r.skill("nope").unwrap_err().kind(), io::ErrorKind::NotFound);
     }
+    #[test]
+    fn locate_order_includes_system_install_dir() {
+        let home = Home::new("/nonexistent-home-for-test");
+        let dirs = Resources::default_dirs(&home);
+        assert_eq!(dirs[0], home.resources_dir());
+        assert_eq!(dirs[1], PathBuf::from(SYSTEM_RESOURCES_DIR));
+        assert_eq!(dirs[1], PathBuf::from("/usr/lib/cortex-workspace-next/resources"));
+        assert!(dirs[2].ends_with("resources"));
+        assert_eq!(dirs.len(), 3);
+    }
+
     #[test]
     fn user_override_wins() {
         let d = tempfile::tempdir().unwrap();

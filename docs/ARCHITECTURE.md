@@ -37,7 +37,9 @@ Desktop only. Rust backend + Rust (Slint) frontend. DDD layering, TDD (tests wri
 ```
 apps/cortex-desktop   Slint UI (Rust). Runs the orchestrator in-process. Also handles `mcp` argv.
 crates/cortex-app     Application layer: use cases, orchestrator runtime, instruction composer,
-                      tool handlers (implements cortex-mcp::ToolHandler), settings import, `cortex` CLI bin.
+                      engine sessions (via an `AgentRuntime` port, ACP adapter), settings import.
+crates/cortex-tools   Application layer behind the MCP channel: channel auth, tool use cases
+                      (implements cortex-mcp::ToolHandler), `run_mcp_from_env()` entry.
 crates/cortex-store   Infrastructure: file repositories implementing domain ports.
 crates/cortex-acp     Infrastructure: outgoing ACP client (spawn engine, JSON-RPC NDJSON) + `fake-engine` bin.
 crates/cortex-mcp     Infrastructure: MCP stdio server (protocol, catalogue, schema validation),
@@ -47,11 +49,11 @@ crates/cortex-domain  Pure domain: entities, value objects, state machine, plan 
 ```
 
 ## Data home (file database)
-`CORTEX_HOME` env, default `~/.cortex-workspace/`.
+`CORTEX_HOME` env, default `$XDG_CONFIG_HOME/cortex-workspace/` (i.e. `~/.config/cortex-workspace/`).
 
 ```
-~/.cortex-workspace/
-  config/                       # copied 1:1 from ~/.config/cortex on first run (import)
+~/.config/cortex-workspace/
+  config/                       # original format; seeded on first run from resources/config-defaults (Claude + Codex preset)
     routing.json                # active routing (original schema)
     routing-profiles.json       # presets (balance/default/economy/infinity/quality)
     defaults.json               # coordinator default, language, ceiling

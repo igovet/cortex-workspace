@@ -19,6 +19,17 @@ pub enum NodeStatus {
     Failed,
 }
 
+/// What a node is for: planned execution, the runtime-reserved review, or a repair spawned by a review.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeKind {
+    Execution,
+    Review,
+    Repair,
+}
+
+const RESERVED_KEY: &str = "x_reserved";
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Node {
     id: NodeId,
@@ -60,6 +71,60 @@ impl Node {
             started_at: None,
             finished_at: None,
         })
+    }
+
+    fn reserved(
+        kind: &str,
+        id: String,
+        order: u32,
+        objective: String,
+        scope: Vec<String>,
+        extra: serde_json::Value,
+    ) -> Result<Self, DomainError> {
+        let mut v = serde_json::json!({"id": id, "role": if kind == "review" { "explorer" } else { "general" },
+            "objective": objective, "scope": scope, RESERVED_KEY: kind});
+        if kind == "review" {
+            v["model"] = "deep".into();
+            v["work_kind"] = "review".into();
+            v["read_only"] = true.into();
+        }
+        if let (Some(o), Some(e)) = (v.as_object_mut(), extra.as_object()) {
+            o.extend(e.clone());
+        }
+        let plan: PlanNode = serde_json::from_value(v).map_err(|e| DomainError::Invalid(e.to_string()))?;
+        Self::from_plan(plan, order)
+    }
+
+    /// The runtime-reserved review of `revision`/`cycle`: read-only, deep tier.
+    pub fn review(revision: u32, cycle: u32, order: u32, objective: String, scope: Vec<String>) -> Result<Self, DomainError> {
+        Self::reserved("review", format!("review_r{revision}_c{cycle}"), order, objective, scope, serde_json::json!({}))
+    }
+
+    /// A repair assignment for review findings: a `general` writer over the reviewed scope.
+    pub fn repair(
+        revision: u32,
+        cycle: u32,
+        order: u32,
+        objective: String,
+        scope: Vec<String>,
+        competencies: Vec<String>,
+    ) -> Result<Self, DomainError> {
+        Self::reserved(
+            "repair",
+            format!("repair_r{revision}_c{cycle}"),
+            order,
+            objective,
+            scope,
+            serde_json::json!({"competencies": competencies}),
+        )
+    }
+
+    pub fn kind(&self) -> NodeKind {
+        match self.plan.extra().get(RESERVED_KEY).and_then(|v| v.as_str()) {
+            Some("review") => NodeKind::Review,
+            Some("repair") => NodeKind::Repair,
+            _ => NodeKind::Execution,
+        }
     }
 
     pub fn id(&self) -> &NodeId {
@@ -207,5 +272,24 @@ mod tests {
         let mut n = node();
         n.fail("dependency failed").unwrap();
         assert_eq!(n.error(), Some("dependency failed"));
+    }
+
+    #[test]
+    fn reserved_review_and_repair_nodes() {
+        let r = Node::review(1, 2, 7, "check".into(), vec!["src/**".into()]).unwrap();
+        assert_eq!(r.id().as_str(), "n_review_r1_c2");
+        assert_eq!(r.kind(), NodeKind::Review);
+        assert!(r.plan().is_read_only());
+        assert_eq!(r.order(), 7);
+        assert_eq!(r.plan().work_kind(), Some("review"));
+        let w = Node::repair(0, 1, 9, "fix".into(), vec!["src/**".into()], vec![]).unwrap();
+        assert_eq!(w.id().as_str(), "n_repair_r0_c1");
+        assert_eq!(w.kind(), NodeKind::Repair);
+        assert!(!w.plan().is_read_only());
+        assert_eq!(node().kind(), NodeKind::Execution);
+        assert!(Node::review(0, 1, 0, " ".into(), vec!["x".into()]).is_err());
+        assert!(Node::review(0, 1, 0, "o".into(), vec![]).is_err());
+        let back: Node = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
+        assert_eq!(back.kind(), NodeKind::Review);
     }
 }

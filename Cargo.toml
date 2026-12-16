@@ -5,6 +5,7 @@ members = [
     "crates/cortex-store",
     "crates/cortex-acp",
     "crates/cortex-mcp",
+    "crates/cortex-tools",
     "crates/cortex-app",
     "apps/cortex-desktop",
 ]
@@ -20,6 +21,7 @@ cortex-domain = { path = "crates/cortex-domain" }
 cortex-store = { path = "crates/cortex-store" }
 cortex-acp = { path = "crates/cortex-acp" }
 cortex-mcp = { path = "crates/cortex-mcp" }
+cortex-tools = { path = "crates/cortex-tools" }
 cortex-app = { path = "crates/cortex-app" }
 
 serde = { version = "1", features = ["derive"] }

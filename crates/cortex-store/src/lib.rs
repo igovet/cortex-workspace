@@ -6,7 +6,7 @@ pub mod resources;
 pub mod store;
 
 pub use fsutil::with_lock;
-pub use home::Home;
+pub use home::{default_root, Home};
 pub use resources::Resources;
 pub use store::FileStore;
 

@@ -8,17 +8,6 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-/// Legacy settings files copied from `~/.config/cortex` (never `secrets/` or backups).
-pub const LEGACY_FILES: [&str; 7] = [
-    "routing.json",
-    "routing-profiles.json",
-    "defaults.json",
-    "connections.json",
-    "auxiliary-models.json",
-    "model-availability.json",
-    "mcp-servers.json",
-];
-
 #[derive(Debug, Clone)]
 pub struct FileStore {
     home: Home,
@@ -93,24 +82,6 @@ impl FileStore {
             Some(v) => Ok(v),
             None => serde_json::from_value(empty).map_err(|e| PortError::Corrupt(e.to_string())),
         }
-    }
-
-    /// Copy the legacy settings files from `src_dir` (normally `~/.config/cortex`) into
-    /// `<home>/config/` when not already present. Returns the names copied.
-    /// Only the whitelisted files are copied: never `secrets/`, backups or lock files.
-    pub fn import_from_legacy(&self, src_dir: &Path) -> PortResult<Vec<String>> {
-        let dst = self.home.config_dir();
-        fs::create_dir_all(&dst).map_err(io_err)?;
-        let mut copied = vec![];
-        for name in LEGACY_FILES {
-            let (from, to) = (src_dir.join(name), dst.join(name));
-            if to.exists() || !from.is_file() {
-                continue;
-            }
-            write_atomic(&to, &fs::read(&from).map_err(io_err)?).map_err(io_err)?;
-            copied.push(name.to_string());
-        }
-        Ok(copied)
     }
 }
 
@@ -535,38 +506,6 @@ mod tests {
 
     // ---- settings / legacy import -------------------------------------------------------------
 
-    fn legacy_dir() -> tempfile::TempDir {
-        let d = tempfile::tempdir().unwrap();
-        for f in LEGACY_FILES {
-            fs::write(d.path().join(f), json!({"file": f}).to_string()).unwrap();
-        }
-        fs::create_dir_all(d.path().join("secrets")).unwrap();
-        fs::write(d.path().join("secrets/key"), "x").unwrap();
-        fs::write(d.path().join("routing.json.cortex-backup-1"), "bak").unwrap();
-        fs::write(d.path().join("connections.lock"), "").unwrap();
-        d
-    }
-
-    #[test]
-    fn import_copies_only_whitelisted_files_and_never_overwrites() {
-        let (_d, s) = store();
-        let src = legacy_dir();
-        let copied = s.import_from_legacy(src.path()).unwrap();
-        assert_eq!(copied.len(), 7);
-        let cfg = s.home().config_dir();
-        let mut names: Vec<_> = fs::read_dir(&cfg).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
-        names.sort();
-        let mut expect: Vec<_> = LEGACY_FILES.iter().map(|s| s.to_string()).collect();
-        expect.sort();
-        assert_eq!(names, expect, "no secrets, backups or locks");
-        // local edits survive a second import
-        fs::write(cfg.join("routing.json"), "{\"mine\":1}").unwrap();
-        assert!(s.import_from_legacy(src.path()).unwrap().is_empty());
-        assert_eq!(fs::read_to_string(cfg.join("routing.json")).unwrap(), "{\"mine\":1}");
-        // missing source dir is not an error
-        assert!(s.import_from_legacy(Path::new("/nonexistent-cortex")).unwrap().is_empty());
-    }
-
     #[test]
     fn missing_settings_files_load_as_empty() {
         let (_d, s) = store();
@@ -575,41 +514,4 @@ mod tests {
         assert!(s.profiles().unwrap().profiles.is_empty());
     }
 
-    /// Uses a COPY of the user's real settings when present; skipped otherwise.
-    #[test]
-    fn real_user_settings_round_trip_losslessly_and_activation_works() {
-        let Some(real) = std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config/cortex")).filter(|p| p.join("routing-profiles.json").is_file()) else {
-            eprintln!("skipped: no ~/.config/cortex");
-            return;
-        };
-        let (_d, s) = store();
-        s.import_from_legacy(&real).unwrap();
-        let cfg = s.home().config_dir();
-        let sem = |n: &str| serde_json::from_str::<Value>(&fs::read_to_string(cfg.join(n)).unwrap()).unwrap();
-
-        let (before_profiles, before_routing, before_defaults, before_conn) =
-            (sem("routing-profiles.json"), sem("routing.json"), sem("defaults.json"), sem("connections.json"));
-        let original_profiles_bytes = fs::read(cfg.join("routing-profiles.json")).unwrap();
-
-        let profiles = s.profiles().unwrap();
-        s.save_profiles(&profiles).unwrap();
-        s.save_routing(&s.routing().unwrap()).unwrap();
-        s.save_defaults(&s.defaults().unwrap()).unwrap();
-        s.save_connections(&s.connections().unwrap()).unwrap();
-
-        assert_eq!(sem("routing-profiles.json"), before_profiles);
-        assert_eq!(sem("routing.json"), before_routing);
-        assert_eq!(sem("defaults.json"), before_defaults);
-        assert_eq!(sem("connections.json"), before_conn);
-        // informational: byte identity (the originals are pretty JSON, so usually identical)
-        eprintln!("routing-profiles.json byte-identical: {}", fs::read(cfg.join("routing-profiles.json")).unwrap() == original_profiles_bytes);
-
-        // every preset can be activated and yields exactly its routing section
-        for name in profiles.profiles.keys().cloned().collect::<Vec<_>>() {
-            s.activate_profile(&name).unwrap();
-            let preset_routing = profiles.preset(&name).unwrap().routing().unwrap().unwrap();
-            assert_eq!(s.routing().unwrap(), preset_routing, "{name}");
-            assert_eq!(s.profiles().unwrap().active.as_deref(), Some(name.as_str()));
-        }
-    }
 }

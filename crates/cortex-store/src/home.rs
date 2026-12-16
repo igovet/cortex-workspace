@@ -2,7 +2,19 @@ use crate::fsutil::sha256_hex;
 use cortex_domain::{ProjectId, TaskRef};
 use std::path::{Path, PathBuf};
 
-/// The data home (`CORTEX_HOME`, default `~/.cortex-workspace`) and its layout.
+/// Default data home: `CORTEX_HOME`, else `$XDG_CONFIG_HOME/cortex-workspace`,
+/// else `~/.config/cortex-workspace`. Empty variables count as unset.
+pub fn default_root(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> PathBuf {
+    let var = |k: &str| env(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+    if let Some(p) = var("CORTEX_HOME") {
+        return p;
+    }
+    let config = var("XDG_CONFIG_HOME")
+        .unwrap_or_else(|| var("HOME").unwrap_or_else(|| PathBuf::from(".")).join(".config"));
+    config.join("cortex-workspace")
+}
+
+/// The data home (see [`default_root`]) and its layout.
 #[derive(Debug, Clone)]
 pub struct Home {
     root: PathBuf,
@@ -13,11 +25,7 @@ impl Home {
         Self { root: root.into() }
     }
     pub fn from_env() -> Self {
-        if let Some(p) = std::env::var_os("CORTEX_HOME").filter(|p| !p.is_empty()) {
-            return Self::new(p);
-        }
-        let base = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
-        Self::new(base.join(".cortex-workspace"))
+        Self::new(default_root(|k| std::env::var_os(k)))
     }
     pub fn root(&self) -> &Path {
         &self.root
@@ -63,5 +71,17 @@ mod tests {
         let id = ProjectId::parse("p_1").unwrap();
         assert_eq!(Home::project_hash(&id).len(), 8);
         assert!(h.find_project_dir(&id).is_none());
+    }
+
+    #[test]
+    fn default_root_prefers_cortex_home_then_xdg_config_then_home_config() {
+        use std::ffi::OsString;
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |k: &str| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| OsString::from(v))
+        };
+        assert_eq!(default_root(env(&[("CORTEX_HOME", "/x"), ("HOME", "/h")])), PathBuf::from("/x"));
+        assert_eq!(default_root(env(&[("XDG_CONFIG_HOME", "/c"), ("HOME", "/h")])), PathBuf::from("/c/cortex-workspace"));
+        assert_eq!(default_root(env(&[("HOME", "/h")])), PathBuf::from("/h/.config/cortex-workspace"));
+        assert_eq!(default_root(env(&[("CORTEX_HOME", ""), ("XDG_CONFIG_HOME", ""), ("HOME", "/h")])), PathBuf::from("/h/.config/cortex-workspace"));
     }
 }

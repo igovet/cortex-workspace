@@ -1,5 +1,5 @@
 #!/bin/sh
-# cortex-workspace postrm. Refreshes desktop caches only. User data (~/.cortex-workspace,
+# cortex-workspace-next postrm. Refreshes desktop caches only. User data (~/.cortex-workspace,
 # ~/.config/cortex) is never removed.
 set -e
 case "$1" in remove|purge|upgrade|disappear) ;; *) exit 0;; esac
