@@ -1,0 +1,29 @@
+{
+  "connections": {
+    "cn_3aec66405544": {
+      "id": "cn_3aec66405544",
+      "engine": "claude-agent-acp",
+      "launch_command": [
+        "/usr/lib/cortex-workspace/engines/node/bin/node",
+        "/usr/lib/cortex-workspace/engines/node_modules/@agentclientprotocol/claude-agent-acp/dist/index.js"
+      ]
+    },
+    "cn_8944f22487be": {
+      "id": "cn_8944f22487be",
+      "engine": "codex-acp",
+      "launch_command": [
+        "/usr/lib/cortex-workspace/engines/node/bin/node",
+        "/usr/lib/cortex-workspace/engines/node_modules/@agentclientprotocol/codex-acp/dist/index.js"
+      ]
+    },
+    "cn_8aabf186506d": {
+      "id": "cn_8aabf186506d",
+      "engine": "opencode",
+      "launch_command": [
+        "/usr/bin/opencode",
+        "acp"
+      ]
+    }
+  },
+  "schema_version": 1
+}

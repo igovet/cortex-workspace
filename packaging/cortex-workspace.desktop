@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Cortex Workspace
+Comment=Minimal desktop orchestrator
+Exec=cortex-workspace
+Icon=cortex-workspace
+StartupWMClass=dev.cortex.workspace
+Terminal=false
+Categories=Development;

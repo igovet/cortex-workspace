@@ -1,0 +1,570 @@
+{
+  "model_policy_version": 2,
+  "deny": [
+    "opencode/*"
+  ],
+  "enabled": {
+    "claude-agent-acp": [
+      "opus",
+      "haiku",
+      "sonnet"
+    ],
+    "codex-acp": [
+      "gpt-6.2-sol",
+      "gpt-6.2-astra",
+      "gpt-6-luna",
+      "gpt-6.1-terra"
+    ],
+    "opencode": [
+      "openkodo/deepseek-v4.1-flash-1017",
+      "openkodo/glm-5.3-flash",
+      "openkodo/muse-ember-1.1"
+    ]
+  },
+  "auto_allow": [
+    "opencode/nexum/xiaomi-mimo-2.6",
+    "opencode/nexum/qwen-4-max-thinking",
+    "opencode/nexum/qwen-4-max",
+    "opencode/strata/qwen4-35b-a3b",
+    "opencode/openkodo/glm-5.3-flash",
+    "opencode/openkodo/deepseek-v4.1-flash-1017"
+  ],
+  "providers": [
+    "claude-agent-acp",
+    "codex-acp"
+  ],
+  "models": {
+    "claude-agent-acp": {
+      "auto": [
+        "opus",
+        "fable",
+        "claude-sonnet-5",
+        "haiku",
+        "sonnet"
+      ],
+      "tiers": {
+        "claude-sonnet-5": [
+          "standard",
+          "light"
+        ],
+        "fable": "flagship",
+        "haiku": "light",
+        "opus": [
+          "flagship",
+          "deep"
+        ],
+        "sonnet": [
+          "deep",
+          "standard"
+        ]
+      },
+      "policy": {
+        "claude-sonnet-5": {
+          "effort_floor": "medium",
+          "max_effort": "xhigh",
+          "preferred_for": [
+            "implementation_frontend",
+            "investigation",
+            "review",
+            "analysis",
+            "operations",
+            "writing",
+            "debugging",
+            "testing",
+            "design",
+            "planning",
+            "implementation_backend"
+          ]
+        },
+        "fable": {
+          "effort_floor": "low",
+          "max_effort": "high",
+          "preferred_for": [
+            "design"
+          ],
+          "request_names": [
+            "fable",
+            "фейбл",
+            "фэйбл"
+          ]
+        },
+        "haiku": {
+          "effort_floor": "high",
+          "max_effort": "max",
+          "effort_ladder": [
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "tier_efforts": {
+            "light": {
+              "max": "high",
+              "min": "medium"
+            }
+          },
+          "preferred_for": [
+            "investigation"
+          ]
+        },
+        "opus": {
+          "effort_floor": "low",
+          "max_effort": "xhigh",
+          "tier_efforts": {
+            "deep": {
+              "max": "high",
+              "min": "low"
+            },
+            "flagship": {
+              "max": "xhigh",
+              "min": "high"
+            }
+          },
+          "preferred_for": [
+            "design",
+            "planning",
+            "implementation_frontend_design",
+            "consultation",
+            "writing"
+          ],
+          "request_names": [
+            "opus",
+            "опус"
+          ]
+        },
+        "sonnet": {
+          "effort_floor": "medium",
+          "max_effort": "xhigh",
+          "tier_efforts": {
+            "deep": {
+              "max": "xhigh",
+              "min": "high"
+            },
+            "standard": {
+              "max": "high",
+              "min": "medium"
+            }
+          },
+          "preferred_for": [
+            "implementation_backend",
+            "implementation_frontend",
+            "operations",
+            "debugging",
+            "planning",
+            "analysis",
+            "review",
+            "testing",
+            "writing"
+          ],
+          "preferred_when": "Use this model normally for all selected work types except implementation. For implementation work, use this model only if the Codex engine is unavailable or has already attempted the task and failed to complete it successfully."
+        }
+      }
+    },
+    "codex-acp": {
+      "auto": [
+        "gpt-6.2-sol",
+        "gpt-6.2-astra",
+        "gpt-6-luna",
+        "gpt-6.1-terra"
+      ],
+      "tiers": {
+        "gpt-6-luna": "light",
+        "gpt-6.1-terra": "standard",
+        "gpt-6.2-astra": [
+          "flagship",
+          "deep"
+        ],
+        "gpt-6.2-sol": "deep"
+      },
+      "policy": {
+        "gpt-6-luna": {
+          "effort_floor": "high",
+          "max_effort": "max",
+          "effort_ladder": [
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "tier_efforts": {
+            "light": {
+              "max": "high",
+              "min": "medium"
+            }
+          },
+          "preferred_for": [
+            "investigation"
+          ]
+        },
+        "gpt-6.1-terra": {
+          "effort_floor": "high",
+          "max_effort": "max",
+          "tier_efforts": {
+            "standard": {
+              "max": "max",
+              "min": "high"
+            }
+          },
+          "preferred_for": [
+            "testing",
+            "debugging",
+            "implementation_backend",
+            "implementation_frontend",
+            "operations",
+            "review",
+            "design",
+            "planning",
+            "analysis"
+          ]
+        },
+        "gpt-6.2-astra": {
+          "effort_floor": "low",
+          "max_effort": "high",
+          "tier_efforts": {
+            "deep": {
+              "max": "high",
+              "min": "low"
+            },
+            "flagship": {
+              "max": "xhigh",
+              "min": "high"
+            }
+          },
+          "preferred_for": [
+            "design",
+            "planning",
+            "implementation_frontend_design",
+            "consultation",
+            "writing"
+          ],
+          "request_names": [
+            "astra",
+            "астр"
+          ]
+        },
+        "gpt-6.2-sol": {
+          "effort_floor": "medium",
+          "max_effort": "xhigh",
+          "tier_efforts": {
+            "deep": {
+              "max": "xhigh",
+              "min": "medium"
+            }
+          },
+          "preferred_for": [
+            "implementation_backend",
+            "implementation_frontend",
+            "planning",
+            "review",
+            "operations",
+            "analysis",
+            "writing",
+            "debugging",
+            "testing"
+          ]
+        }
+      }
+    },
+    "opencode": {
+      "auto": [
+        "nexum/xiaomi-mimo-2.6",
+        "nexum/qwen-4-max",
+        "nexum/qwen-4-max-thinking",
+        "strata/qwen4-35b-a3b",
+        "openkodo/deepseek-v4.1-flash-1017",
+        "openkodo/glm-5.3-flash"
+      ],
+      "tiers": {
+        "nexum/qwen-4-max": "standard",
+        "nexum/qwen-4-max-thinking": [
+          "flagship",
+          "deep"
+        ],
+        "nexum/xiaomi-mimo-2.6": [
+          "standard",
+          "light"
+        ],
+        "openkodo/deepseek-v4.1-flash-1017": [
+          "standard",
+          "light"
+        ],
+        "openkodo/glm-5.3-flash": [
+          "standard",
+          "light"
+        ],
+        "strata/qwen4-35b-a3b": [
+          "standard",
+          "light"
+        ]
+      },
+      "policy": {
+        "nexum/qwen-4-max": {
+          "effort_floor": "low",
+          "max_effort": "high",
+          "tier_efforts": {
+            "standard": {
+              "max": "high",
+              "min": "medium"
+            }
+          },
+          "preferred_for": [
+            "implementation_backend",
+            "implementation_frontend",
+            "implementation_frontend_design",
+            "operations",
+            "testing",
+            "design",
+            "debugging",
+            "planning",
+            "consultation",
+            "analysis",
+            "writing",
+            "review"
+          ]
+        },
+        "nexum/qwen-4-max-thinking": {
+          "effort_floor": "low",
+          "max_effort": "high",
+          "tier_efforts": {
+            "deep": {
+              "max": "high",
+              "min": "low"
+            },
+            "flagship": {
+              "max": "high",
+              "min": "medium"
+            }
+          },
+          "preferred_for": [
+            "implementation_frontend_design",
+            "implementation_backend",
+            "implementation_frontend",
+            "operations",
+            "debugging",
+            "testing",
+            "review",
+            "design",
+            "writing",
+            "analysis",
+            "planning",
+            "consultation"
+          ]
+        },
+        "nexum/xiaomi-mimo-2.6": {
+          "effort_floor": "medium",
+          "max_effort": "high",
+          "tier_efforts": {
+            "light": {
+              "max": "high",
+              "min": "medium"
+            },
+            "standard": {
+              "max": "high",
+              "min": "high"
+            }
+          },
+          "preferred_for": [
+            "investigation",
+            "implementation_backend",
+            "implementation_frontend",
+            "review",
+            "testing",
+            "debugging",
+            "operations"
+          ]
+        },
+        "openkodo/deepseek-v4.1-flash-1017": {
+          "effort_floor": "low",
+          "max_effort": "max",
+          "effort_ladder": [
+            "medium",
+            "high",
+            "max"
+          ],
+          "tier_efforts": {
+            "light": {
+              "max": "high",
+              "min": "low"
+            },
+            "standard": {
+              "max": "max",
+              "min": "high"
+            }
+          },
+          "preferred_for": [
+            "implementation_backend",
+            "implementation_frontend",
+            "testing",
+            "debugging",
+            "review",
+            "investigation"
+          ]
+        },
+        "openkodo/glm-5.3-flash": {
+          "effort_floor": "low",
+          "max_effort": "high",
+          "effort_ladder": [
+            "low",
+            "medium",
+            "high"
+          ],
+          "tier_efforts": {
+            "light": {
+              "max": "medium",
+              "min": "low"
+            },
+            "standard": {
+              "max": "high",
+              "min": "medium"
+            }
+          },
+          "preferred_for": [
+            "implementation_backend",
+            "implementation_frontend",
+            "testing",
+            "debugging",
+            "review",
+            "investigation"
+          ]
+        },
+        "openkodo/muse-ember-1.1": {
+          "effort_floor": "low",
+          "max_effort": "xhigh"
+        },
+        "strata/qwen4-35b-a3b": {
+          "effort_floor": "medium",
+          "max_effort": "high",
+          "effort_ladder": [
+            "low",
+            "medium",
+            "high"
+          ],
+          "tier_efforts": {
+            "light": {
+              "max": "high",
+              "min": "medium"
+            },
+            "standard": {
+              "max": "high",
+              "min": "medium"
+            }
+          },
+          "preferred_for": [
+            "implementation_backend",
+            "implementation_frontend",
+            "review",
+            "debugging",
+            "testing"
+          ]
+        }
+      }
+    }
+  },
+  "quota_windows": {
+    "claude-agent-acp": [
+      {
+        "models": [
+          "opus"
+        ],
+        "window": "seven_day_opus"
+      },
+      {
+        "models": [
+          "sonnet",
+          "claude-sonnet-5"
+        ],
+        "window": "seven_day_sonnet"
+      },
+      {
+        "models": [
+          "fable"
+        ],
+        "window": "seven_day_fable"
+      },
+      {
+        "models": [
+          "haiku"
+        ],
+        "window": "seven_day_haiku"
+      }
+    ]
+  },
+  "coordinator_models": [
+    {
+      "engine": "claude-agent-acp",
+      "model": "opus",
+      "tiers": {
+        "flagship": {
+          "min": "low",
+          "max": "xhigh"
+        }
+      }
+    },
+    {
+      "engine": "codex-acp",
+      "model": "gpt-6.2-astra",
+      "tiers": {
+        "flagship": {
+          "min": "low",
+          "max": "xhigh"
+        }
+      }
+    },
+    {
+      "engine": "codex-acp",
+      "model": "gpt-6.2-sol",
+      "tiers": {
+        "deep": {
+          "min": "high",
+          "max": "xhigh"
+        },
+        "standard": {
+          "min": "medium",
+          "max": "high"
+        },
+        "light": {
+          "min": "medium",
+          "max": "medium"
+        }
+      }
+    },
+    {
+      "engine": "claude-agent-acp",
+      "model": "sonnet",
+      "tiers": {
+        "deep": {
+          "min": "high",
+          "max": "xhigh"
+        },
+        "standard": {
+          "min": "medium",
+          "max": "high"
+        },
+        "light": {
+          "min": "medium",
+          "max": "medium"
+        }
+      }
+    },
+    {
+      "engine": "opencode",
+      "model": "nexum/qwen-4-max-thinking",
+      "tiers": {
+        "flagship": {
+          "min": "high",
+          "max": "high"
+        },
+        "deep": {
+          "min": "medium",
+          "max": "high"
+        },
+        "standard": {
+          "min": "medium",
+          "max": "high"
+        },
+        "light": {
+          "min": "medium",
+          "max": "medium"
+        }
+      }
+    }
+  ]
+}

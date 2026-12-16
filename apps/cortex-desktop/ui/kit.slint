@@ -1,0 +1,216 @@
+// Trimmed control kit: Button, LineField, AreaField, ScrollArea, Modal, Card.
+import { Theme, Metrics, Typography } from "tokens.slint";
+import { Motion } from "motion.slint";
+
+export component Button inherits Rectangle {
+    in property <string> text;
+    in property <bool> primary: false;
+    in property <bool> ghost: false;
+    in property <bool> danger: false;
+    in property <bool> enabled: true;
+    in property <length> button-height: Metrics.control-standard;
+    callback clicked();
+    height: button-height;
+    border-radius: Metrics.control-radius;
+    background: !enabled ? Theme.input-surface.with-alpha(0.5)
+        : primary ? (ta.has-hover ? Theme.accent.brighter(0.1) : Theme.accent)
+        : ta.pressed ? Theme.hover-surface
+        : ta.has-hover ? Theme.hover-surface
+        : ghost ? transparent : Theme.input-surface;
+    border-width: (primary || ghost) ? 0px : 1px;
+    border-color: danger ? Theme.danger.with-alpha(0.5) : Theme.strong-line;
+    opacity: enabled ? 1 : 0.55;
+    animate background { duration: Motion.fast; }
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-action-default => { if (root.enabled) { root.clicked(); } }
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 14px;
+        Text {
+            text: root.text;
+            font-size: Typography.ui-size;
+            font-weight: Typography.control-weight;
+            color: root.primary ? Theme.accent-text : root.danger ? Theme.danger : Theme.text;
+            vertical-alignment: center;
+            horizontal-alignment: center;
+        }
+    }
+}
+
+// Single-line text input with placeholder and accent focus border.
+export component LineField inherits Rectangle {
+    in-out property <string> text <=> ti.text;
+    in property <string> placeholder;
+    in property <bool> mono: false;
+    callback accepted(string);
+    callback edited(string);
+    height: Metrics.control-dialog;
+    border-radius: Metrics.control-radius;
+    background: Theme.field-surface;
+    border-width: 1px;
+    border-color: ti.has-focus ? Theme.accent : Theme.strong-line;
+    forward-focus: ti;
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        Rectangle {
+            ti := TextInput {
+                width: parent.width;
+                height: parent.height;
+                vertical-alignment: center;
+                font-size: Typography.ui-size;
+                font-family: root.mono ? Typography.mono-family : Typography.ui-family;
+                color: Theme.text;
+                selection-background-color: Theme.accent.with-alpha(0.4);
+                selection-foreground-color: Theme.text;
+                single-line: true;
+                accepted => { root.accepted(self.text); }
+                edited => { root.edited(self.text); }
+            }
+            Text {
+                visible: ti.text == "" && ti.preedit-text == "";
+                text: root.placeholder;
+                color: Theme.muted;
+                font-size: Typography.ui-size;
+                vertical-alignment: center;
+                width: parent.width;
+                height: parent.height;
+                overflow: elide;
+            }
+        }
+    }
+}
+
+// Multi-line text input that grows between min and max height. With `submit-on-enter`
+// Enter fires `submit` and Shift+Enter inserts a newline.
+export component AreaField inherits Rectangle {
+    in-out property <string> text <=> ti.text;
+    in property <string> placeholder;
+    in property <length> field-min: 44px;
+    in property <length> field-max: 160px;
+    in property <bool> submit-on-enter: false;
+    in property <bool> framed: true;
+    in property <length> font-size: Typography.content-size;
+    callback submit(string);
+    callback edited(string);
+    public function focus-input() { ti.focus(); }
+    height: clamp(ti.preferred-height + 20px, field-min, field-max);
+    border-radius: Metrics.control-radius;
+    background: framed ? Theme.field-surface : transparent;
+    border-width: framed ? 1px : 0px;
+    border-color: ti.has-focus ? Theme.accent : Theme.strong-line;
+    forward-focus: ti;
+    Flickable {
+        x: 12px;
+        y: 10px;
+        width: parent.width - 24px;
+        height: parent.height - 20px;
+        content-height: ti.preferred-height;
+        ti := TextInput {
+            width: parent.width;
+            wrap: word-wrap;
+            font-size: root.font-size;
+            color: Theme.text;
+            selection-background-color: Theme.accent.with-alpha(0.4);
+            selection-foreground-color: Theme.text;
+            edited => { root.edited(self.text); }
+            key-pressed(event) => {
+                if (root.submit-on-enter && event.text == Key.Return && !event.modifiers.shift) {
+                    root.submit(self.text);
+                    return accept;
+                }
+                return reject;
+            }
+        }
+        Text {
+            visible: ti.text == "" && ti.preedit-text == "";
+            text: root.placeholder;
+            color: Theme.muted;
+            font-size: root.font-size;
+            width: parent.width;
+            wrap: word-wrap;
+        }
+    }
+}
+
+// Scrolling container with a slim thumb. `stick-bottom` keeps the view pinned to the end
+// while content grows, unless the reader scrolled away.
+export component ScrollArea inherits Rectangle {
+    in property <bool> stick-bottom: false;
+    in property <int> reset-key: 0;
+    out property <bool> pinned: true;
+    out property <length> content-height <=> fl.content-height;
+    public function scroll-to-end() {
+        fl.content-y = min(0px, fl.height - fl.content-height);
+        root.pinned = true;
+    }
+    clip: true;
+    fl := Flickable {
+        interactive: false;
+        content-width: self.width;
+        changed content-height => {
+            if (root.stick-bottom && root.pinned) {
+                self.content-y = min(0px, self.height - self.content-height);
+            }
+            if (self.content-height <= self.height) { root.pinned = true; }
+        }
+        changed content-y => {
+            root.pinned = self.content-y <= self.height - self.content-height + 24px;
+        }
+        @children
+    }
+    // Reset: new key = new content, pin to the end again.
+    changed reset-key => { root.scroll-to-end(); }
+    if fl.content-height > fl.height: Rectangle {
+        x: parent.width - Metrics.scroll-track;
+        width: Metrics.scroll-track;
+        y: 0;
+        height: parent.height;
+        Rectangle {
+            x: 3px;
+            width: 4px;
+            border-radius: 2px;
+            background: Theme.scroll-thumb;
+            height: max(28px, parent.height * fl.height / fl.content-height);
+            y: (parent.height - self.height) * (-fl.content-y / max(1px, fl.content-height - fl.height));
+        }
+    }
+}
+
+export component Card inherits Rectangle {
+    in property <brush> fill: Theme.raised;
+    border-radius: Metrics.card-radius;
+    background: fill;
+    border-width: 1px;
+    border-color: Theme.line;
+}
+
+// Modal layer: scrim plus a centered card. Clicking the scrim closes it.
+export component Modal inherits Rectangle {
+    in property <length> dialog-width: 460px;
+    callback dismissed();
+    background: Theme.scrim;
+    TouchArea { clicked => { root.dismissed(); } }
+    Rectangle {
+        width: min(root.dialog-width, root.width - 32px);
+        height: content.preferred-height;
+        x: (root.width - self.width) / 2;
+        y: max(24px, (root.height - self.height) / 3);
+        border-radius: Metrics.dialog-radius;
+        background: Theme.raised;
+        border-width: 1px;
+        border-color: Theme.strong-line;
+        TouchArea { }
+        content := VerticalLayout {
+            padding: 20px;
+            spacing: 14px;
+            @children
+        }
+    }
+}

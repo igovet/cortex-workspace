@@ -1,0 +1,74 @@
+{
+  "profiles": [
+    {
+      "name": "build_verification",
+      "source": "build-verification.md",
+      "description": "Build and test verifier for exact command outcomes and release-readiness proof.",
+      "select_when": "Runtime-reserved, never planned: independent build, test, packaging, installation, or release-readiness evidence is required.",
+      "avoid_when": "Any planned work, including a failing check that must be diagnosed or repaired.",
+      "report_template": "verification",
+      "access_class": "read_only",
+      "base": "verifier"
+    },
+    {
+      "name": "code_reviewer",
+      "source": "code-reviewer.md",
+      "description": "Code reviewer for correctness, regressions, security, performance, and missing tests.",
+      "select_when": "A completed or proposed change needs independent defect-focused review.",
+      "avoid_when": "The primary need is implementation, planning, or broad repository discovery.",
+      "report_template": "general",
+      "access_class": "read_only",
+      "base": "reviewer"
+    },
+    {
+      "name": "explorer",
+      "source": "explorer.md",
+      "description": "Read-only investigator for evidence, execution paths, analysis, and design recommendations.",
+      "select_when": "The objective is evidence collection, analysis, or a design recommendation without project writes.",
+      "avoid_when": "The objective requires changing project files.",
+      "report_template": "investigation",
+      "access_class": "read_only",
+      "base": "investigator"
+    },
+    {
+      "name": "general",
+      "source": "general.md",
+      "description": "Implementation worker specialized by the competencies attached to a bounded objective.",
+      "select_when": "A bounded objective requires implementation or a writing tool.",
+      "avoid_when": "The objective can be completed through read-only investigation.",
+      "report_template": "general",
+      "access_class": "write",
+      "base": "implementer"
+    },
+    {
+      "name": "senior_consultant",
+      "source": "senior-consultant.md",
+      "description": "Senior consultant that answers one bounded decision question from a runtime-built packet of selected published reports.",
+      "select_when": "The runtime can schedule this role for a bounded unresolved decision or during its recovery ladder.",
+      "avoid_when": "Fresh evidence, commands, implementation, verification, acceptance, or pipeline ownership is needed.",
+      "report_template": "general",
+      "access_class": "consultant",
+      "base": "consultant"
+    }
+  ],
+  "legacy_report_templates": {
+    "worker-accessibility-auditor": "verification",
+    "worker-accessibility-fixer": "implementation",
+    "worker-architect": "planning",
+    "worker-backend-dev": "implementation",
+    "worker-data-engineer": "implementation",
+    "worker-database-architect": "planning",
+    "worker-debugger": "investigation",
+    "worker-devops-engineer": "implementation",
+    "worker-frontend-dev": "implementation",
+    "worker-fullstack-dev": "implementation",
+    "worker-mobile-dev": "implementation",
+    "worker-performance-engineer": "verification",
+    "worker-planner": "planning",
+    "worker-qa-engineer": "verification",
+    "worker-refactorer": "implementation",
+    "worker-security-auditor": "verification",
+    "worker-technical-writer": "documentation",
+    "worker-ux-designer": "planning"
+  }
+}

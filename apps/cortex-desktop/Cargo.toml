@@ -1,0 +1,43 @@
+[package]
+name = "cortex-desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Cortex Workspace desktop UI (Slint)."
+build = "build.rs"
+
+[lib]
+name = "cortex_desktop"
+path = "src/lib.rs"
+
+[[bin]]
+name = "cortex-desktop"
+path = "src/main.rs"
+
+[features]
+default = ["file-dialog"]
+# Native folder picker through the XDG portal.
+file-dialog = ["dep:rfd"]
+
+[dependencies]
+slint = { workspace = true, features = [
+    "std",
+    "compat-1-2",
+    "accessibility",
+    "backend-winit",
+    "backend-winit-wayland",
+    "backend-winit-x11",
+    "renderer-femtovg",
+    "renderer-software",
+] }
+# Turns on fontique's `fontconfig-dlopen`: no libfontconfig dev package needed to build.
+fontique = { version = "0.12", default-features = false, features = ["fontconfig-dlopen"] }
+png = { workspace = true }
+rfd = { workspace = true, optional = true }
+
+[build-dependencies]
+slint-build = { workspace = true }
+
+[dev-dependencies]
+i-slint-backend-testing = { workspace = true }

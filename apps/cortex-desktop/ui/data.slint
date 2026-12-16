@@ -1,0 +1,24 @@
+import { StatusKind } from "status.slint";
+
+export struct ProjectRow { id: string, name: string, root: string, selected: bool }
+export struct TaskRow { id: string, title: string, status: StatusKind, status-label: string, updated: string, selected: bool }
+
+export enum FeedKind { owner, coordinator, code, worker, plan-head, plan-node, note }
+
+// One flat row model drives the whole feed. Field use depends on `kind`:
+//   owner/coordinator/code/note: text; coordinator also `first` (shows the label)
+//   worker: title=role, text=objective, route, detail=summary, status
+//   plan-head: title; plan-node: title=id+role, text=objective, status
+export struct FeedRow {
+    id: string,
+    kind: FeedKind,
+    title: string,
+    text: string,
+    status: StatusKind,
+    status-label: string,
+    route: string,
+    detail: string,
+    first: bool,
+}
+
+export struct CheckRow { name: string, status: StatusKind, label: string }

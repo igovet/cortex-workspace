@@ -1,0 +1,10 @@
+{
+  "name": "cortex-workspace-engines",
+  "version": "2.0.0",
+  "private": true,
+  "description": "Pinned ACP engine adapters bundled by the cortex-workspace Debian package (same pins as cortex-orch-acp 1.0.6).",
+  "dependencies": {
+    "@agentclientprotocol/claude-agent-acp": "0.107.0",
+    "@agentclientprotocol/codex-acp": "2.6.0"
+  }
+}

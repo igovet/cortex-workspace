@@ -1,0 +1,133 @@
+import { Theme, Metrics, Typography } from "../tokens.slint";
+import { StatusLabel } from "../status.slint";
+import { Button, ScrollArea, Card, AreaField } from "../kit.slint";
+import { T } from "../strings.slint";
+import { TaskRow } from "../data.slint";
+
+export component EmptyState inherits Rectangle {
+    callback new-project();
+    VerticalLayout {
+        alignment: center;
+        spacing: 10px;
+        Text { text: "◇"; font-size: 40px; color: Theme.accent; horizontal-alignment: center; }
+        Text { text: T.empty-title; font-size: Typography.page-title-size; font-weight: Typography.group-weight; color: Theme.text; horizontal-alignment: center; }
+        HorizontalLayout {
+            alignment: center;
+            Text { text: T.empty-body; wrap: word-wrap; max-width: 420px; font-size: Typography.ui-size; color: Theme.muted; horizontal-alignment: center; }
+        }
+        HorizontalLayout { alignment: center; padding-top: 8px; Button { text: T.new-project; primary: true; button-height: 34px; clicked => { root.new-project(); } } }
+    }
+}
+
+component TaskListRow inherits Rectangle {
+    in property <TaskRow> item;
+    callback clicked();
+    height: 56px;
+    border-radius: Metrics.card-radius;
+    background: ta.has-hover ? Theme.hover-surface : Theme.raised;
+    border-width: 1px;
+    border-color: Theme.line;
+    accessible-role: button;
+    accessible-label: item.title;
+    ta := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+    HorizontalLayout {
+        padding-left: 16px;
+        padding-right: 16px;
+        spacing: 16px;
+        Text { text: item.title; font-size: Typography.content-size; font-weight: Typography.control-weight; color: Theme.text; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+        StatusLabel { kind: item.status; label: item.status-label; width: 130px; }
+        Text { text: item.updated; font-size: Typography.cap-size; color: Theme.muted; vertical-alignment: center; horizontal-alignment: right; width: 100px; }
+    }
+}
+
+export component ProjectPage inherits Rectangle {
+    in property <string> name;
+    in property <string> root-path;
+    in property <[TaskRow]> tasks;
+    callback new-task();
+    callback open-task(string);
+    ScrollArea {
+        VerticalLayout {
+            width: parent.width;
+            padding: Metrics.page-padding;
+            alignment: start;
+            HorizontalLayout {
+                alignment: center;
+                VerticalLayout {
+                    max-width: Metrics.reading-width;
+                    horizontal-stretch: 1;
+                    spacing: 6px;
+                    HorizontalLayout {
+                        spacing: 12px;
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 4px;
+                            Text { text: root.name; font-size: Typography.page-title-size; font-weight: Typography.group-weight; color: Theme.text; overflow: elide; }
+                            Text { text: T.project-root + ": " + root.root-path; font-size: Typography.cap-size; font-family: Typography.mono-family; color: Theme.muted; overflow: elide; }
+                        }
+                        VerticalLayout { alignment: center; Button { text: T.new-task; primary: true; clicked => { root.new-task(); } } }
+                    }
+                    Rectangle { height: 14px; }
+                    Text { text: T.tasks; font-size: Typography.section-size; font-weight: Typography.group-weight; color: Theme.muted; }
+                    Rectangle { height: 2px; }
+                    if root.tasks.length == 0: Text { text: T.task-hint-empty; font-size: Typography.ui-size; color: Theme.muted; }
+                    VerticalLayout {
+                        spacing: 8px;
+                        for t in root.tasks: TaskListRow { item: t; clicked => { root.open-task(t.id); } }
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component NewTaskPage inherits Rectangle {
+    in property <string> project-name;
+    callback create(string);
+    callback back();
+    in-out property <string> goal <=> area.text;
+    ScrollArea {
+        VerticalLayout {
+            width: parent.width;
+            padding: Metrics.page-padding;
+            HorizontalLayout {
+                alignment: center;
+                VerticalLayout {
+                    max-width: Metrics.reading-width;
+                    horizontal-stretch: 1;
+                    spacing: 10px;
+                    HorizontalLayout { alignment: start; Button { text: T.back; ghost: true; clicked => { root.back(); } } }
+                    Text { text: T.new-task-title; font-size: Typography.page-title-size; font-weight: Typography.group-weight; color: Theme.text; }
+                    Text { text: root.project-name + " · " + T.new-task-lead; font-size: Typography.ui-size; color: Theme.muted; wrap: word-wrap; }
+                    Rectangle { height: 6px; }
+                    Rectangle {
+                        border-radius: Metrics.composer-radius;
+                        background: Theme.raised;
+                        border-width: 1px;
+                        border-color: Theme.strong-line;
+                        height: box.preferred-height;
+                        box := VerticalLayout {
+                            padding: 10px;
+                            spacing: 8px;
+                            area := AreaField {
+                                framed: false;
+                                field-min: 140px;
+                                field-max: 320px;
+                                placeholder: T.new-task-placeholder;
+                            }
+                            HorizontalLayout {
+                                alignment: end;
+                                Button {
+                                    text: T.start;
+                                    primary: true;
+                                    enabled: area.text != "";
+                                    clicked => { root.create(area.text); }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

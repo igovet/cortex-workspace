@@ -1,0 +1,125 @@
+import { Theme, Metrics, Typography } from "tokens.slint";
+import { StatusLabel } from "status.slint";
+import { Button, ScrollArea } from "kit.slint";
+import { T } from "strings.slint";
+import { ProjectRow, TaskRow } from "data.slint";
+
+component SidebarProject inherits Rectangle {
+    in property <ProjectRow> item;
+    callback clicked();
+    height: 34px;
+    border-radius: Metrics.control-radius;
+    background: item.selected ? Theme.selected-surface : ta.has-hover ? Theme.hover-surface : transparent;
+    accessible-role: button;
+    accessible-label: item.name;
+    ta := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 8px;
+        Text { text: item.selected ? "▾" : "▸"; color: Theme.muted; font-size: 11px; vertical-alignment: center; width: 10px; }
+        Text {
+            text: item.name;
+            color: Theme.text;
+            font-size: Typography.ui-size;
+            font-weight: item.selected ? Typography.group-weight : Typography.control-weight;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+}
+
+component SidebarTask inherits Rectangle {
+    in property <TaskRow> item;
+    callback clicked();
+    height: 46px;
+    border-radius: Metrics.control-radius;
+    background: item.selected ? Theme.accent-tint : ta.has-hover ? Theme.hover-surface : transparent;
+    accessible-role: button;
+    accessible-label: item.title;
+    ta := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+    VerticalLayout {
+        padding-left: 30px;
+        padding-right: 8px;
+        padding-top: 5px;
+        padding-bottom: 5px;
+        spacing: 2px;
+        Text { text: item.title; color: Theme.text; font-size: Typography.section-size; overflow: elide; }
+        StatusLabel { kind: item.status; label: item.status-label; }
+    }
+}
+
+export component Sidebar inherits Rectangle {
+    in property <[ProjectRow]> projects;
+    in property <[TaskRow]> tasks;
+    callback new-project();
+    callback select-project(string);
+    callback open-task(string);
+    callback toggle-theme();
+    width: Metrics.sidebar-width;
+    background: Theme.sidebar;
+    Rectangle {
+        x: parent.width - 1px;
+        width: 1px;
+        background: Theme.line;
+    }
+    VerticalLayout {
+        padding-top: 14px;
+        padding-bottom: 10px;
+        spacing: 10px;
+        VerticalLayout {
+            padding-left: 16px;
+            padding-right: 16px;
+            spacing: 1px;
+            alignment: start;
+            Text { text: T.app-title; font-size: Typography.subheading-size; font-weight: 700; color: Theme.text; }
+            Text { text: T.app-subtitle; font-size: Typography.cap-size; color: Theme.muted; }
+        }
+        HorizontalLayout {
+            padding-left: 12px;
+            padding-right: 12px;
+            Button { text: T.new-project; primary: true; clicked => { root.new-project(); } }
+        }
+        HorizontalLayout {
+            padding-left: 16px;
+            Text {
+                text: T.projects;
+                font-size: Typography.small-size;
+                font-weight: Typography.group-weight;
+                color: Theme.muted;
+            }
+        }
+        ScrollArea {
+            vertical-stretch: 1;
+            VerticalLayout {
+                width: parent.width;
+                padding-left: 8px;
+                padding-right: 12px;
+                spacing: 2px;
+                alignment: start;
+                for p in root.projects: VerticalLayout {
+                    spacing: 2px;
+                    SidebarProject { item: p; clicked => { root.select-project(p.id); } }
+                    if p.selected && root.tasks.length == 0: Text {
+                        text: T.no-tasks;
+                        color: Theme.muted;
+                        font-size: Typography.cap-size;
+                        height: 28px;
+                        vertical-alignment: center;
+                    }
+                    for t in (p.selected ? root.tasks : []): SidebarTask { item: t; clicked => { root.open-task(t.id); } }
+                }
+            }
+        }
+        Rectangle { height: 1px; background: Theme.line; }
+        HorizontalLayout {
+            padding-left: 12px;
+            padding-right: 12px;
+            Button {
+                text: Theme.dark ? T.theme-light : T.theme-dark;
+                ghost: true;
+                clicked => { root.toggle-theme(); }
+            }
+        }
+    }
+}

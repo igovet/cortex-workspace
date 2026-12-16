@@ -1,0 +1,6 @@
+// Motion tokens. Durations are kept short and calm.
+export global Motion {
+    in-out property <bool> reduced: false;
+    out property <duration> fast: reduced ? 0ms : 120ms;
+    out property <duration> normal: reduced ? 0ms : 180ms;
+}

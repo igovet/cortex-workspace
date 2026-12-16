@@ -1,0 +1,20 @@
+[package]
+name = "cortex-store"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+cortex-domain.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+sha2.workspace = true
+hex.workspace = true
+libc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+cortex-domain = { workspace = true, features = ["test-support"] }

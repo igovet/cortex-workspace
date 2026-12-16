@@ -1,0 +1,164 @@
+import { Theme, Metrics, Typography } from "tokens.slint";
+import { StatusKind } from "status.slint";
+import { Button, LineField, Modal } from "kit.slint";
+import { T } from "strings.slint";
+import { ProjectRow, TaskRow, FeedRow, FeedKind, CheckRow } from "data.slint";
+import { Sidebar } from "shell.slint";
+import { EmptyState, ProjectPage, NewTaskPage } from "screens/home.slint";
+import { TaskPage } from "screens/conversation.slint";
+
+export { StatusKind, ProjectRow, TaskRow, FeedRow, FeedKind, CheckRow, Theme }
+
+export enum Page { empty, project, new-task, task }
+
+component NewProjectDialog inherits Modal {
+    callback create(string, string);
+    callback browse() -> string;
+    in-out property <string> name <=> name-field.text;
+    in-out property <string> root-path <=> root-field.text;
+    in property <string> error;
+    Text { text: T.dialog-title; font-size: Typography.subheading-size; font-weight: Typography.group-weight; color: Theme.text; }
+    VerticalLayout {
+        spacing: 4px;
+        Text { text: T.field-name; font-size: Typography.cap-size; color: Theme.muted; }
+        name-field := LineField { placeholder: T.field-name-hint; }
+    }
+    VerticalLayout {
+        spacing: 4px;
+        Text { text: T.field-root; font-size: Typography.cap-size; color: Theme.muted; }
+        HorizontalLayout {
+            spacing: 8px;
+            root-field := LineField { placeholder: T.field-root-hint; mono: true; horizontal-stretch: 1; }
+            Button {
+                text: T.browse;
+                button-height: Metrics.control-dialog;
+                clicked => {
+                    let picked = root.browse();
+                    if (picked != "") { root-field.text = picked; }
+                }
+            }
+        }
+    }
+    if root.error != "": Text { text: root.error; color: Theme.danger; font-size: Typography.cap-size; wrap: word-wrap; }
+    HorizontalLayout {
+        spacing: 8px;
+        alignment: end;
+        Button { text: T.cancel; button-height: Metrics.control-dialog; clicked => { root.dismissed(); } }
+        Button {
+            text: T.create;
+            primary: true;
+            button-height: Metrics.control-dialog;
+            enabled: name-field.text != "" && root-field.text != "";
+            clicked => { root.create(name-field.text, root-field.text); }
+        }
+    }
+}
+
+export component MainWindow inherits Window {
+    title: "Cortex Workspace";
+    icon: @image-url("icon.png");
+    preferred-width: 1200px;
+    preferred-height: 780px;
+    min-width: 760px;
+    min-height: 480px;
+    background: Theme.canvas;
+    default-font-family: Typography.ui-family;
+    default-font-size: Typography.ui-size;
+
+    in-out property <Page> page: Page.empty;
+    in property <[ProjectRow]> projects;
+    in property <[TaskRow]> tasks;
+    in property <string> project-name;
+    in property <string> project-root;
+    // Task page
+    in property <string> task-key;
+    in property <string> task-title;
+    in property <StatusKind> task-status;
+    in property <string> task-status-label;
+    in property <bool> task-active;
+    in property <[FeedRow]> feed;
+    in property <bool> question-visible;
+    in property <string> question-id;
+    in property <string> question-from;
+    in property <string> question-text;
+    in property <[string]> question-options;
+    in property <bool> result-visible;
+    in property <string> result-text;
+    in property <[CheckRow]> result-checks;
+    in property <int> task-reset-key: 0;
+    in-out property <bool> dialog-open: false;
+    in property <string> dialog-error;
+
+    callback select-project(string);
+    callback open-task(string);
+    callback open-new-task();
+    callback back-to-project();
+    callback create-project(string, string);
+    callback browse-folder() -> string;
+    callback create-task(string);
+    callback send-message(string);
+    callback answer-question(string, string);
+    callback stop-task();
+    callback refresh-requested();
+
+    public function toggle-theme() { Theme.dark = !Theme.dark; }
+
+    HorizontalLayout {
+        Sidebar {
+            projects: root.projects;
+            tasks: root.tasks;
+            new-project => { root.dialog-open = true; }
+            select-project(id) => { root.select-project(id); }
+            open-task(id) => { root.open-task(id); }
+            toggle-theme => { root.toggle-theme(); }
+        }
+        Rectangle {
+            horizontal-stretch: 1;
+            if root.page == Page.empty: EmptyState { new-project => { root.dialog-open = true; } }
+            if root.page == Page.project: ProjectPage {
+                name: root.project-name;
+                root-path: root.project-root;
+                tasks: root.tasks;
+                new-task => { root.open-new-task(); }
+                open-task(id) => { root.open-task(id); }
+            }
+            if root.page == Page.new-task: NewTaskPage {
+                project-name: root.project-name;
+                back => { root.back-to-project(); }
+                create(goal) => { root.create-task(goal); }
+            }
+            if root.page == Page.task: TaskPage {
+                task-key: root.task-key;
+                title: root.task-title;
+                status: root.task-status;
+                status-label: root.task-status-label;
+                active: root.task-active;
+                feed: root.feed;
+                question-visible: root.question-visible;
+                question-id: root.question-id;
+                question-from: root.question-from;
+                question-text: root.question-text;
+                question-options: root.question-options;
+                result-visible: root.result-visible;
+                result-text: root.result-text;
+                result-checks: root.result-checks;
+                reset-key: root.task-reset-key;
+                back => { root.back-to-project(); }
+                stop => { root.stop-task(); }
+                send(t) => { root.send-message(t); }
+                answer(q, a) => { root.answer-question(q, a); }
+            }
+        }
+    }
+
+    if root.dialog-open: dlg := NewProjectDialog {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        error: root.dialog-error;
+        dismissed => { root.dialog-open = false; }
+        create(n, r) => { root.create-project(n, r); }
+        browse => { return root.browse-folder(); }
+    }
+}

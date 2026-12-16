@@ -1,0 +1,12 @@
+#!/bin/sh
+# cortex-workspace postrm. Refreshes desktop caches only. User data (~/.cortex-workspace,
+# ~/.config/cortex) is never removed.
+set -e
+case "$1" in remove|purge|upgrade|disappear) ;; *) exit 0;; esac
+if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database -q /usr/share/applications 2>/dev/null || :
+fi
+if command -v gtk-update-icon-cache >/dev/null 2>&1 && [ -f /usr/share/icons/hicolor/index.theme ]; then
+    gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor 2>/dev/null || :
+fi
+exit 0

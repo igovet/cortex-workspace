@@ -1,0 +1,307 @@
+import { Theme, Metrics, Typography } from "../tokens.slint";
+import { StatusLabel, StatusKind } from "../status.slint";
+import { Button, ScrollArea, Card, AreaField, LineField } from "../kit.slint";
+import { T } from "../strings.slint";
+import { FeedRow, FeedKind, CheckRow } from "../data.slint";
+
+// Owner message: right-aligned bubble on the input surface.
+component OwnerBubble inherits HorizontalLayout {
+    in property <string> text;
+    alignment: end;
+    padding-top: 10px;
+    Rectangle {
+        max-width: 560px;
+        border-radius: Metrics.bubble-radius;
+        background: Theme.input-surface;
+        HorizontalLayout {
+            padding-left: 16px;
+            padding-right: 16px;
+            padding-top: 10px;
+            padding-bottom: 10px;
+            Text { text: root.text; wrap: word-wrap; font-size: Typography.content-size; color: Theme.text; }
+        }
+    }
+}
+
+// Coordinator message: unboxed, under a muted label.
+component CoordinatorText inherits VerticalLayout {
+    in property <string> text;
+    in property <bool> first;
+    spacing: 4px;
+    padding-top: first ? 12px : 0px;
+    if root.first: Text { text: T.coordinator; font-size: Typography.cap-size; font-weight: Typography.group-weight; color: Theme.muted; }
+    Text { text: root.text; wrap: word-wrap; font-size: Typography.content-size; color: Theme.text; }
+}
+
+component CodeBlock inherits Rectangle {
+    in property <string> text;
+    border-radius: Metrics.control-radius;
+    background: Theme.code-surface;
+    border-width: 1px;
+    border-color: Theme.line;
+    height: l.preferred-height;
+    l := HorizontalLayout {
+        padding: 10px;
+        Text { text: root.text; wrap: word-wrap; font-family: Typography.mono-family; font-size: Typography.code-size; color: Theme.secondary; }
+    }
+}
+
+component WorkerRow inherits Rectangle {
+    in property <FeedRow> item;
+    private property <bool> expanded: false;
+    border-radius: Metrics.card-radius;
+    background: Theme.raised;
+    border-width: 1px;
+    border-color: Theme.line;
+    height: col.preferred-height;
+    col := VerticalLayout {
+        Rectangle {
+            height: head.preferred-height;
+            ta := TouchArea {
+                enabled: root.item.detail != "";
+                mouse-cursor: pointer;
+                clicked => { root.expanded = !root.expanded; }
+            }
+            head := VerticalLayout {
+                padding: 12px;
+                spacing: 4px;
+                HorizontalLayout {
+                    spacing: 10px;
+                    Text { text: root.item.title; font-size: Typography.section-size; font-weight: Typography.group-weight; color: Theme.accent; vertical-alignment: center; }
+                    StatusLabel { kind: root.item.status; label: root.item.status-label; }
+                    Rectangle { horizontal-stretch: 1; }
+                    Text { text: root.item.route; font-size: Typography.cap-size; font-family: Typography.mono-family; color: Theme.muted; vertical-alignment: center; }
+                    if root.item.detail != "": Text { text: root.expanded ? "▾" : "▸"; color: Theme.muted; font-size: 11px; vertical-alignment: center; }
+                }
+                Text { text: root.item.text; wrap: word-wrap; font-size: Typography.ui-size; color: Theme.secondary; }
+            }
+        }
+        if root.expanded: Rectangle {
+            height: sum.preferred-height;
+            Rectangle { y: 0; height: 1px; background: Theme.line; }
+            sum := HorizontalLayout {
+                padding: 12px;
+                Text { text: root.item.detail; wrap: word-wrap; font-size: Typography.ui-size; color: Theme.text; }
+            }
+        }
+    }
+}
+
+component PlanHead inherits HorizontalLayout {
+    in property <string> title;
+    padding-top: 10px;
+    Text { text: root.title; font-size: Typography.section-size; font-weight: Typography.group-weight; color: Theme.muted; }
+}
+
+component PlanNode inherits Rectangle {
+    in property <FeedRow> item;
+    height: l.preferred-height;
+    l := HorizontalLayout {
+        padding-left: 4px;
+        padding-top: 5px;
+        padding-bottom: 5px;
+        spacing: 12px;
+        StatusLabel { kind: root.item.status; label: root.item.status-label; width: 118px; }
+        Text { text: root.item.title; font-size: Typography.cap-size; font-family: Typography.mono-family; color: Theme.muted; width: 200px; overflow: elide; vertical-alignment: center; }
+        Text { text: root.item.text; wrap: word-wrap; horizontal-stretch: 1; font-size: Typography.ui-size; color: Theme.text; }
+    }
+}
+
+component FeedItemView inherits Rectangle {
+    in property <FeedRow> item;
+    height: content.preferred-height;
+    content := VerticalLayout {
+        if root.item.kind == FeedKind.owner: OwnerBubble { text: root.item.text; }
+        if root.item.kind == FeedKind.coordinator: CoordinatorText { text: root.item.text; first: root.item.first; }
+        if root.item.kind == FeedKind.code: CodeBlock { text: root.item.text; }
+        if root.item.kind == FeedKind.worker: WorkerRow { item: root.item; }
+        if root.item.kind == FeedKind.plan-head: PlanHead { title: root.item.title; }
+        if root.item.kind == FeedKind.plan-node: PlanNode { item: root.item; }
+        if root.item.kind == FeedKind.note: Text { text: root.item.text; wrap: word-wrap; font-size: Typography.cap-size; color: Theme.muted; horizontal-alignment: center; }
+    }
+}
+
+component QuestionCard inherits Rectangle {
+    in property <string> question-id;
+    in property <string> from;
+    in property <string> text;
+    in property <[string]> options;
+    callback answer(string, string);
+    border-radius: Metrics.card-radius;
+    background: Theme.accent-tint;
+    border-width: 1px;
+    border-color: Theme.accent.with-alpha(0.5);
+    height: l.preferred-height;
+    l := VerticalLayout {
+        padding: 14px;
+        spacing: 10px;
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: start;
+            Text { text: T.question; font-size: Typography.section-size; font-weight: Typography.group-weight; color: Theme.accent; }
+            Text { text: root.from; font-size: Typography.cap-size; color: Theme.muted; vertical-alignment: center; }
+        }
+        Text { text: root.text; wrap: word-wrap; font-size: Typography.content-size; color: Theme.text; }
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: start;
+            for o in root.options: Button { text: o; clicked => { root.answer(root.question-id, o); } }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            free := LineField {
+                horizontal-stretch: 1;
+                placeholder: T.question-free;
+                accepted(t) => { if (t != "") { root.answer(root.question-id, t); self.text = ""; } }
+            }
+            Button {
+                text: T.answer;
+                primary: true;
+                enabled: free.text != "";
+                button-height: Metrics.control-dialog;
+                clicked => { root.answer(root.question-id, free.text); free.text = ""; }
+            }
+        }
+    }
+}
+
+component ResultCard inherits Rectangle {
+    in property <string> text;
+    in property <[CheckRow]> checks;
+    border-radius: Metrics.card-radius;
+    background: Theme.raised;
+    border-width: 1px;
+    border-color: Theme.strong-line;
+    height: l.preferred-height;
+    l := VerticalLayout {
+        padding: 14px;
+        spacing: 10px;
+        Text { text: T.result; font-size: Typography.section-size; font-weight: Typography.group-weight; color: Theme.accent; }
+        Text { text: root.text; wrap: word-wrap; font-size: Typography.content-size; color: Theme.text; }
+        if root.checks.length > 0: VerticalLayout {
+            spacing: 4px;
+            Rectangle { height: 1px; background: Theme.line; }
+            Text { text: T.checks; font-size: Typography.cap-size; font-weight: Typography.group-weight; color: Theme.muted; }
+            for c in root.checks: HorizontalLayout {
+                spacing: 10px;
+                StatusLabel { kind: c.status; label: c.label; width: 110px; }
+                Text { text: c.name; font-family: Typography.mono-family; font-size: Typography.cap-size; color: Theme.secondary; vertical-alignment: center; overflow: elide; }
+            }
+        }
+    }
+}
+
+component Composer inherits Rectangle {
+    callback send(string);
+    border-radius: Metrics.composer-radius;
+    background: Theme.raised;
+    border-width: 1px;
+    border-color: Theme.strong-line;
+    height: l.preferred-height;
+    l := HorizontalLayout {
+        padding: 8px;
+        spacing: 8px;
+        input := AreaField {
+            framed: false;
+            horizontal-stretch: 1;
+            field-min: 40px;
+            field-max: 150px;
+            placeholder: T.composer-placeholder;
+            submit-on-enter: true;
+            submit(t) => { if (t != "") { root.send(t); self.text = ""; } }
+        }
+        VerticalLayout {
+            alignment: end;
+            padding-bottom: 4px;
+            Button {
+                text: T.send;
+                primary: true;
+                enabled: input.text != "";
+                button-height: Metrics.control-dialog;
+                clicked => { root.send(input.text); input.text = ""; }
+            }
+        }
+    }
+}
+
+export component TaskPage inherits Rectangle {
+    in property <string> task-key;
+    in property <string> title;
+    in property <StatusKind> status;
+    in property <string> status-label;
+    in property <bool> active;
+    in property <[FeedRow]> feed;
+    in property <bool> question-visible;
+    in property <string> question-id;
+    in property <string> question-from;
+    in property <string> question-text;
+    in property <[string]> question-options;
+    in property <bool> result-visible;
+    in property <string> result-text;
+    in property <[CheckRow]> result-checks;
+    callback back();
+    callback stop();
+    callback send(string);
+    callback answer(string, string);
+    // Increments whenever a different task is opened, so the feed re-pins to the bottom.
+    in property <int> reset-key: 0;
+    out property <length> feed-height <=> scroller.content-height;
+    VerticalLayout {
+        // Header
+        Rectangle {
+            height: 56px;
+            Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
+            HorizontalLayout {
+                padding-left: 20px;
+                padding-right: 20px;
+                spacing: 12px;
+                Button { text: T.back; ghost: true; y: 13px; clicked => { root.back(); } }
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    alignment: center;
+                    spacing: 2px;
+                    Text { text: root.title; font-size: Typography.subheading-size; font-weight: Typography.group-weight; color: Theme.text; overflow: elide; }
+                    StatusLabel { kind: root.status; label: root.status-label; }
+                }
+                VerticalLayout { alignment: center; Button { text: T.stop; danger: true; enabled: root.active; clicked => { root.stop(); } } }
+            }
+        }
+        scroller := ScrollArea {
+            vertical-stretch: 1;
+            stick-bottom: true;
+            reset-key: root.reset-key;
+            VerticalLayout {
+                width: parent.width;
+                padding: Metrics.page-padding;
+                alignment: start;
+                HorizontalLayout {
+                    alignment: center;
+                    VerticalLayout {
+                        max-width: Metrics.reading-width;
+                        horizontal-stretch: 1;
+                        spacing: 10px;
+                        for item in root.feed: FeedItemView { item: item; }
+                        if root.question-visible: QuestionCard {
+                            question-id: root.question-id;
+                            from: root.question-from;
+                            text: root.question-text;
+                            options: root.question-options;
+                            answer(q, a) => { root.answer(q, a); }
+                        }
+                        if root.result-visible: ResultCard { text: root.result-text; checks: root.result-checks; }
+                    }
+                }
+            }
+        }
+        // Composer
+        Rectangle {
+            height: composer.height + 22px;
+            composer := Composer {
+                y: 6px;
+                width: min(parent.width - 40px, Metrics.reading-width);
+                x: (parent.width - self.width) / 2;
+                send(t) => { root.send(t); }
+            }
+        }
+    }
+}

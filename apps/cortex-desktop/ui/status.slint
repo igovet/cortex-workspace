@@ -1,0 +1,48 @@
+import { Theme, Metrics, Typography } from "tokens.slint";
+
+export enum StatusKind { idle, running, warning, danger, okay, merged }
+
+export struct StatusStyle {
+    label: string,
+    icon: string,
+    color: color,
+}
+
+export global StatusStyles {
+    public pure function for-kind(kind: StatusKind) -> StatusStyle {
+        return kind == StatusKind.running
+            ? { label: "Running", icon: "↻", color: Theme.dark ? #8cc198 : #3e7f4d }
+            : kind == StatusKind.warning
+            ? { label: "Warning", icon: "!", color: Theme.dark ? #ddb45e : #7a5200 }
+            : kind == StatusKind.danger
+            ? { label: "Error", icon: "×", color: Theme.dark ? #e8907f : #9b2f22 }
+            : kind == StatusKind.okay
+            ? { label: "OK", icon: "✓", color: Theme.dark ? #8cc198 : #2f6b3a }
+            : kind == StatusKind.merged
+            ? { label: "Merged", icon: "⑂", color: Theme.dark ? #b9a3e3 : #7347af }
+            : { label: "Idle", icon: "○", color: Theme.dark ? #a1a5a4 : #5b5b65 };
+    }
+}
+
+export component StatusLabel inherits HorizontalLayout {
+    in property <StatusKind> kind: StatusKind.idle;
+    // Localized label supplied by the caller.
+    in property <string> label;
+    private property <StatusStyle> style: StatusStyles.for-kind(kind);
+    spacing: Metrics.status-gap;
+    alignment: start;
+    Text {
+        text: root.style.icon;
+        color: root.style.color;
+        width: Metrics.status-icon-size;
+        font-size: Typography.cap-size;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    Text {
+        text: root.label == "" ? root.style.label : root.label;
+        color: root.style.color;
+        font-size: Typography.cap-size;
+        vertical-alignment: center;
+    }
+}

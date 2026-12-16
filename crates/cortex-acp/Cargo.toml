@@ -1,0 +1,23 @@
+[package]
+name = "cortex-acp"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+libc = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[[bin]]
+name = "fake-engine"
+path = "src/bin/fake-engine.rs"
+
+[[bin]]
+name = "echo-mcp"
+path = "src/bin/echo-mcp.rs"

@@ -1,0 +1,65 @@
+// Design tokens, trimmed from the source Concept E system. Warm dark/light palette,
+// accent #e0915f (dark) / #a3461f (light), calm density. Metrics are logical pixels.
+
+import "fonts/Inter-Variable.ttf";
+import "fonts/JetBrainsMono-Regular.ttf";
+import "fonts/JetBrainsMono-Bold.ttf";
+import "fonts/NotoSans-Regular.ttf";
+import "fonts/NotoSans-Bold.ttf";
+
+export global Theme {
+    in-out property <bool> dark: true;
+    out property <color> sidebar: dark ? #211f1d : #efede6;
+    out property <color> canvas: dark ? #1b1a18 : #f8f7f3;
+    out property <color> raised: dark ? #252321 : #ffffff;
+    out property <color> input-surface: dark ? #2d2b28 : #ece9e0;
+    out property <color> field-surface: dark ? #2d2b28 : #ffffff;
+    out property <color> hover-surface: dark ? #34312d : #e5e2d8;
+    out property <color> selected-surface: dark ? #2d2b28 : #e6e2d7;
+    out property <color> code-surface: dark ? #211f1d : #efede6;
+    out property <color> line: dark ? #33302c : #e0dcd1;
+    out property <color> strong-line: dark ? #45413c : #cfcac0;
+    out property <color> text: dark ? #ece9e2 : #1e1d1a;
+    out property <color> secondary: dark ? #c4c0b7 : #4d4a43;
+    out property <color> muted: dark ? #9c978d : #625e55;
+    out property <color> primary-text: dark ? #1b1a18 : #ffffff;
+    out property <color> accent: dark ? #e0915f : #a3461f;
+    out property <color> accent-tint: dark ? #e0915f26 : #a3461f1a;
+    out property <color> accent-text: dark ? #1b1a18 : #ffffff;
+    out property <color> danger: dark ? #e8907f : #9b2f22;
+    out property <color> scroll-thumb: dark ? #ffffff2b : #00000033;
+    out property <color> scrim: dark ? #0000008c : #14141866;
+}
+
+export global Metrics {
+    out property <length> control-standard: 30px;
+    out property <length> control-dialog: 34px;
+    out property <length> control-radius: 6px;
+    out property <length> card-radius: 10px;
+    out property <length> dialog-radius: 12px;
+    out property <length> composer-radius: 16px;
+    out property <length> bubble-radius: 18px;
+    out property <length> sidebar-width: 272px;
+    out property <length> inset: 12px;
+    out property <length> page-padding: 28px;
+    out property <length> reading-width: 760px;
+    out property <length> scroll-track: 10px;
+    out property <length> status-gap: 5px;
+    out property <length> status-icon-size: 12px;
+}
+
+export global Typography {
+    out property <string> ui-family: "Inter";
+    out property <string> fallback-family: "Noto Sans";
+    out property <string> mono-family: "JetBrains Mono";
+    out property <length> small-size: 11px;
+    out property <length> cap-size: 12px;
+    out property <length> section-size: 13px;
+    out property <length> ui-size: 14px;
+    out property <length> content-size: 15px;
+    out property <length> subheading-size: 17px;
+    out property <length> page-title-size: 22px;
+    out property <length> code-size: 12.5px;
+    out property <int> control-weight: 500;
+    out property <int> group-weight: 600;
+}
